@@ -8,15 +8,11 @@ Type=simple
 User=hpql
 Group=git
 EnvironmentFile=/etc/hpqld/mysql-bridge.env
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/hpqld/hpql.sock ] && exit 0; sleep 0.1; done; exit 1'
 ExecStart=/usr/local/bin/hpql-mysql-bridge \
   --mysql-socket /run/hpqld/mysql.sock \
   --socket-mode 0660 \
-  --hpql-socket /run/hpqld/hpql.sock \
-  --hpql-user ${HPQL_USER} \
-  --hpql-password ${HPQL_PASSWORD} \
-  --hpql-database ${HPQL_DATABASE} \
-  --mysql-user ${HPQL_MYSQL_USER} \
-  --mysql-password ${HPQL_MYSQL_PASSWORD}
+  --hpql-socket /run/hpqld/hpql.sock
 
 Restart=on-failure
 RestartSec=2s
