@@ -584,7 +584,7 @@ fn handle_import_ndjson(
     if verify {
         let res = engine.execute_str(
             &mut session,
-            &format!("GET {table} SCAN SELECT COUNT(*);"),
+            &format!("GET `{table}` SCAN SELECT COUNT(*);"),
             &Params::new(),
         )?;
         print_query_result(&res);

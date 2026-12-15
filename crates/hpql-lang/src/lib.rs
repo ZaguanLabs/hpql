@@ -22,6 +22,7 @@ pub struct Span {
 #[non_exhaustive]
 pub enum TokenKind {
     Ident(String),
+    QuotedIdent(String),
     Param(String),
     StringLit(String),
     IntLit(String),
@@ -131,7 +132,7 @@ fn lex_backtick_ident(input: &str, bytes: &[u8], start: usize) -> Result<(Token,
     let end = i + 1;
     Ok((
         Token {
-            kind: TokenKind::Ident(input[name_start..i].to_owned()),
+            kind: TokenKind::QuotedIdent(input[name_start..i].to_owned()),
             span: Span { start, end },
         },
         end,

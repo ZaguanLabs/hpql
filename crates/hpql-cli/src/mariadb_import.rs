@@ -67,7 +67,7 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     let body = &block[open + 1..close];
 
     let mut pk_cols: Vec<String> = Vec::new();
-    let mut cols: Vec<(String, String, bool)> = Vec::new();
+    let mut cols: Vec<(String, String, bool, bool)> = Vec::new();
     let mut indexes: Vec<(String, Vec<String>, bool)> = Vec::new();
     let mut fks: Vec<(String, String, String, &'static str)> = Vec::new();
 
@@ -89,7 +89,11 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
             if let Some(fk) = parse_fk_line(line) {
                 fks.push(fk);
             }
-        } else if !upper.starts_with("CONSTRAINT") && !upper.starts_with("CHECK") {
+        } else if !upper.starts_with("CONSTRAINT")
+            && !upper.starts_with("CHECK")
+            && !upper.starts_with("FULLTEXT")
+            && !upper.starts_with("SPATIAL")
+        {
             if let Some(col) = parse_column_line(line) {
                 cols.push(col);
             }
@@ -97,25 +101,34 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "TABLE {table_name} {{");
+    let _ = writeln!(out, "TABLE `{table_name}` {{");
     let mut items = Vec::new();
     let mut pk_emitted = false;
+    let is_composite_pk = pk_cols.len() > 1;
 
-    for (name, ty, nullable) in &cols {
-        let null_mark = if *nullable { "?" } else { "" };
-        let mut line = format!("  {name} {ty}{null_mark}");
-        if !pk_emitted && pk_cols.first().is_some_and(|pk| pk == name) {
+    for (name, ty, nullable, auto_inc) in &cols {
+        let is_single_pk = !is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|pk| pk == name);
+        let null_mark = if *nullable && !is_single_pk { "?" } else { "" };
+        let mut line = format!("  `{name}` {ty}{null_mark}");
+        if is_single_pk {
             line.push_str(" PRIMARY KEY");
             pk_emitted = true;
         }
+        if *auto_inc {
+            line.push_str(" AUTO_INCREMENT");
+        }
         if let Some((_, tgt_tbl, tgt_col, on_del)) = fks.iter().find(|(c, _, _, _)| c == name) {
-            let _ = write!(line, " REFERENCES {tgt_tbl}({tgt_col}) ON DELETE {on_del}");
+            let _ = write!(line, " REFERENCES `{tgt_tbl}`(`{tgt_col}`) ON DELETE {on_del}");
         }
         items.push(line);
     }
 
     if !pk_emitted {
-        items.insert(0, "  _hpql_id uuid7 PRIMARY KEY".to_owned());
+        items.insert(0, "  `_hpql_id` uuid7 PRIMARY KEY".to_owned());
+        if is_composite_pk {
+            let quoted: Vec<String> = pk_cols.iter().map(|c| format!("`{c}`")).collect();
+            items.push(format!("  UNIQUE `pk_composite` ({})", quoted.join(", ")));
+        }
     }
 
     let mut idx_count = 0;
@@ -124,7 +137,8 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
             continue;
         }
         let kw = if *is_unique { "UNIQUE" } else { "INDEX" };
-        items.push(format!("  {kw} {idx_name} ({})", idx_cols.join(", ")));
+        let quoted: Vec<String> = idx_cols.iter().map(|c| format!("`{c}`")).collect();
+        items.push(format!("  {kw} `{idx_name}` ({})", quoted.join(", ")));
         idx_count += 1;
     }
 
@@ -134,12 +148,13 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     Some((out, idx_count, fks.len()))
 }
 
-fn parse_column_line(line: &str) -> Option<(String, String, bool)> {
+fn parse_column_line(line: &str) -> Option<(String, String, bool, bool)> {
     let mut parts = line.split_whitespace();
     let name = parts.next()?.trim_matches('`').to_owned();
     let raw_type = parts.next()?.to_ascii_lowercase();
     let rest_upper = line.to_ascii_uppercase();
     let nullable = !rest_upper.contains("NOT NULL");
+    let auto_inc = rest_upper.contains("AUTO_INCREMENT");
 
     let hpql_ty = if raw_type.starts_with("tinyint(1)") {
         "bool".to_owned()
@@ -167,7 +182,7 @@ fn parse_column_line(line: &str) -> Option<(String, String, bool)> {
         "str".to_owned()
     };
 
-    Some((name, hpql_ty, nullable))
+    Some((name, hpql_ty, nullable, auto_inc))
 }
 
 fn extract_index_name(line: &str) -> Option<String> {
@@ -185,7 +200,22 @@ fn extract_paren_cols(line: &str) -> Vec<String> {
         return Vec::new();
     };
     let rest = &line[start + 1..];
-    let Some(end) = rest.find(')') else {
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
         return Vec::new();
     };
     rest[..end]

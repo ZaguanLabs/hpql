@@ -122,7 +122,7 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self) -> Result<String, HpqlError> {
         match self.bump() {
             Some(Token {
-                kind: TokenKind::Ident(s),
+                kind: TokenKind::Ident(s) | TokenKind::QuotedIdent(s),
                 ..
             }) => Ok(s.clone()),
             _ => Err(self.err("expected identifier")),
@@ -780,12 +780,13 @@ impl<'a> Parser<'a> {
     }
 
     fn is_alias_candidate(&self) -> bool {
-        let Some(Token {
-            kind: TokenKind::Ident(s),
-            ..
-        }) = self.peek()
-        else {
+        let Some(tok) = self.peek() else {
             return false;
+        };
+        let s = match &tok.kind {
+            TokenKind::QuotedIdent(_) => return true,
+            TokenKind::Ident(s) => s,
+            _ => return false,
         };
         !matches!(
             s.to_ascii_uppercase().as_str(),
@@ -847,8 +848,13 @@ impl<'a> Parser<'a> {
         }
 
         // Detect nested relational projection: `rel { ... }` or `rel(WHERE ...) { ... }`
-        if matches!(self.peek(), Some(Token { kind: TokenKind::Ident(_), .. }))
-            && self.is_nested_select_ahead()
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Ident(_) | TokenKind::QuotedIdent(_),
+                ..
+            })
+        ) && self.is_nested_select_ahead()
         {
             let relation = self.expect_ident()?;
             let mut filter = None;
@@ -1257,7 +1263,7 @@ impl<'a> Parser<'a> {
                 ..
             }) => Ok(Expr::Param(p.clone())),
             Some(Token {
-                kind: TokenKind::Ident(name),
+                kind: TokenKind::Ident(name) | TokenKind::QuotedIdent(name),
                 ..
             }) => self.parse_ident_or_call(name.clone()),
             _ => Err(self.err("expected expression")),

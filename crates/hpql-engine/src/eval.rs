@@ -365,6 +365,8 @@ pub fn coerce_value(
 
     match (col_type, val) {
         (ColumnType::Bool, Value::Bool(b)) => Ok(Value::Bool(b)),
+        (ColumnType::Bool, Value::I64(v)) => Ok(Value::Bool(v != 0)),
+        (ColumnType::Bool, Value::I32(v)) => Ok(Value::Bool(v != 0)),
         (ColumnType::I32, Value::I32(v)) => Ok(Value::I32(v)),
         (ColumnType::I32, Value::I64(v)) => i32::try_from(v)
             .map(Value::I32)
