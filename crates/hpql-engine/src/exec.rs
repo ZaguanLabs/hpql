@@ -140,6 +140,24 @@ impl Engine {
         Ok(true)
     }
 
+    /// Returns all live user records matching `username` and `client_host` (without verifying passwords).
+    pub fn find_matching_users(
+        &self,
+        username: &str,
+        client_host: &str,
+    ) -> Result<Vec<UserRecord>, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        Ok(cat
+            .users
+            .values()
+            .filter(|u| u.username == username && host_matches(&u.host, client_host))
+            .cloned()
+            .collect())
+    }
+
     /// Authenticates a user with `Argon2id` and `MariaDB`-style host pattern matching.
     pub fn authenticate(
         &self,
@@ -798,9 +816,11 @@ impl Engine {
         table_name: &str,
         actions: &[AlterAction],
     ) -> Result<QueryResult, HpqlError> {
-        let mut tbl = (*self.get_table(&session.database, table_name)?).clone();
+        let old_tbl = (*self.get_table(&session.database, table_name)?).clone();
+        let mut tbl = old_tbl.clone();
         let mut new_indexes: Vec<IndexDef> = Vec::new();
         let mut rebuild_vectors = false;
+        let mut dropped_column = false;
 
         for action in actions {
             match action {
@@ -835,6 +855,7 @@ impl Engine {
                             "column `{col_name}` does not exist on `{table_name}`"
                         )));
                     }
+                    dropped_column = true;
                 }
                 AlterAction::DropIndex(idx_name) => {
                     let before = tbl.indexes.len();
@@ -856,10 +877,16 @@ impl Engine {
 
         Self::validate_table(&tbl)?;
 
+        // Rewrite positional row payloads when columns are dropped so column ordinals stay aligned.
+        if dropped_column {
+            self.rewrite_rows_for_schema(&session.database, &old_tbl, &tbl)?;
+        }
+
         // Backfill newly added secondary indexes atomically from existing rows.
         if !new_indexes.is_empty() {
             let pk_col = Self::pk_col(&tbl)?;
-            let existing = self.scan_table_rows(&session.database, &tbl)?;
+            let read_schema = if dropped_column { &tbl } else { &old_tbl };
+            let existing = self.scan_table_rows(&session.database, read_schema)?;
             let mut ops = Vec::with_capacity(existing.len() * new_indexes.len());
             for row in &existing {
                 if let Some(pk_val) = row.get(&pk_col.name) {
@@ -893,6 +920,30 @@ impl Engine {
         }
 
         Ok(QueryResult::Message(format!("ALTERED TABLE `{table_name}`")))
+    }
+
+    fn rewrite_rows_for_schema(
+        &self,
+        db: &str,
+        old_tbl: &TableDef,
+        new_tbl: &TableDef,
+    ) -> Result<(), HpqlError> {
+        let pk_col = Self::pk_col(new_tbl)?;
+        let existing = self.scan_table_rows(db, old_tbl)?;
+        let data_tbl = Self::data_table_name(db, &new_tbl.name);
+        let mut ops = Vec::with_capacity(existing.len());
+        for row in &existing {
+            if let Some(pk_val) = row.get(&pk_col.name) {
+                let pk_bytes = encode_key_value(pk_val);
+                let payload = encode_row_for_table(new_tbl, row)?;
+                ops.push(BatchOp::Put {
+                    table: data_tbl.clone(),
+                    key: pk_bytes,
+                    value: payload,
+                });
+            }
+        }
+        self.storage.apply_batch(&ops)
     }
 
     fn exec_drop_table(
@@ -1116,7 +1167,7 @@ impl Engine {
                 .get(&pk_col.name)
                 .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?;
             let pk_bytes = encode_key_value(pk_val);
-            let payload = encode_row_payload(&row)?;
+            let payload = encode_row_for_table(&tbl, &row)?;
 
             ops.push(BatchOp::Put {
                 table: data_tbl.clone(),
@@ -1144,7 +1195,7 @@ impl Engine {
         let now = now_micros();
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            let map = decode_row_payload(&raw)?;
+            let map = decode_row_for_table(table, &raw)?;
             if !Self::is_expired(table, &map, now) {
                 rows.push(map);
             }
@@ -1164,7 +1215,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let map = decode_row_payload(&raw)?;
+        let map = decode_row_for_table(table, &raw)?;
         if Self::is_expired(table, &map, now_micros()) {
             return Ok(None);
         }
@@ -1458,7 +1509,7 @@ impl Engine {
         let mut ops = Vec::new();
         let indexes = Self::all_indexes(tbl);
 
-        let payload = encode_row_payload(new_row)?;
+        let payload = encode_row_for_table(tbl, new_row)?;
         ops.push(BatchOp::Put {
             table: Self::data_table_name(db, &tbl.name),
             key: pk_bytes.to_vec(),
@@ -1498,7 +1549,7 @@ impl Engine {
                 });
             }
             if let Some(old) = old_row {
-                let old_payload = encode_row_payload(old)?;
+                let old_payload = encode_row_for_table(tbl, old)?;
                 undo.push(BatchOp::Put {
                     table: Self::data_table_name(db, &tbl.name),
                     key: pk_bytes.to_vec(),
@@ -1710,7 +1761,7 @@ impl Engine {
                 let now = now_micros();
                 let mut rows = Vec::with_capacity(raw_rows.len());
                 for raw in raw_rows {
-                    let map = decode_row_payload(&raw)?;
+                    let map = decode_row_for_table(tbl, &raw)?;
                     if !Self::is_expired(tbl, &map, now) {
                         rows.push(map);
                     }
@@ -2303,7 +2354,7 @@ impl Engine {
         pk_bytes: &[u8],
         undo: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
-        let old_payload = encode_row_payload(row)?;
+        let old_payload = encode_row_for_table(tbl, row)?;
         undo.push(BatchOp::Put {
             table: Self::data_table_name(db, &tbl.name),
             key: pk_bytes.to_vec(),
@@ -2322,11 +2373,74 @@ impl Engine {
 
 const ROW_CODEC_RAW: u8 = 0x00;
 const ROW_CODEC_LZ4: u8 = 0x01;
+const ROW_CODEC_POS_RAW: u8 = 0x02;
+const ROW_CODEC_POS_LZ4: u8 = 0x03;
 const LZ4_MIN_ROW_BYTES: usize = 256;
 
+/// Encodes a row positionally in `tbl.columns` order (omitting repeated column-name
+/// strings from disk) and applies transparent pure-Rust LZ4 compression when `>= 256` bytes.
+pub(crate) fn encode_row_for_table(tbl: &TableDef, row: &RowMap) -> Result<Vec<u8>, HpqlError> {
+    let values: Vec<&Value> = tbl
+        .columns
+        .iter()
+        .map(|col| row.get(&col.name).unwrap_or(&Value::Null))
+        .collect();
+    let raw = postcard::to_allocvec(&values)
+        .map_err(|e| HpqlError::Storage(format!("positional row encoding failed: {e}")))?;
+    if raw.len() >= LZ4_MIN_ROW_BYTES {
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        if compressed.len() < raw.len() {
+            let mut out = Vec::with_capacity(1 + compressed.len());
+            out.push(ROW_CODEC_POS_LZ4);
+            out.extend_from_slice(&compressed);
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(ROW_CODEC_POS_RAW);
+    out.extend_from_slice(&raw);
+    Ok(out)
+}
+
+/// Decodes a row stored with either the positional codec (`0x02`/`0x03`) or legacy
+/// map codecs (`0x00`/`0x01`/untagged `postcard` `RowMap`).
+pub(crate) fn decode_row_for_table(tbl: &TableDef, bytes: &[u8]) -> Result<RowMap, HpqlError> {
+    if let Some((&tag, rest)) = bytes.split_first() {
+        match tag {
+            ROW_CODEC_POS_RAW => {
+                let vals: Vec<Value> = postcard::from_bytes(rest).map_err(|e| {
+                    HpqlError::Storage(format!("positional row decode failed: {e}"))
+                })?;
+                return Ok(hydrate_positional_row(tbl, vals));
+            }
+            ROW_CODEC_POS_LZ4 => {
+                let plain = lz4_flex::decompress_size_prepended(rest).map_err(|e| {
+                    HpqlError::Storage(format!("lz4 positional row decompression failed: {e}"))
+                })?;
+                let vals: Vec<Value> = postcard::from_bytes(&plain).map_err(|e| {
+                    HpqlError::Storage(format!("lz4 positional row decode failed: {e}"))
+                })?;
+                return Ok(hydrate_positional_row(tbl, vals));
+            }
+            _ => {}
+        }
+    }
+    decode_row_payload(bytes)
+}
+
+fn hydrate_positional_row(tbl: &TableDef, vals: Vec<Value>) -> RowMap {
+    let mut map = RowMap::new();
+    let mut iter = vals.into_iter();
+    for col in &tbl.columns {
+        let val = iter.next().unwrap_or(Value::Null);
+        map.insert(col.name.clone(), val);
+    }
+    map
+}
+
 /// Encodes a row with `postcard` and applies transparent pure-Rust LZ4 compression
-/// when the serialized row is `>= 256` bytes and compresses smaller (ideal for Gitea
-/// CI logs/workflow YAML blobs and wide multi-column rows while keeping tiny rows zero-overhead).
+/// when the serialized row is `>= 256` bytes and compresses smaller.
+#[allow(dead_code)]
 pub(crate) fn encode_row_payload(row: &RowMap) -> Result<Vec<u8>, HpqlError> {
     let raw = postcard::to_allocvec(row)
         .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;

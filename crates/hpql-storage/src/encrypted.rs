@@ -5,15 +5,17 @@
 //! Every 4 KiB logical block is encrypted and bound to its block index via AAD,
 //! preventing offline inspection, silent bit-rot, and block-swap tampering.
 //!
-//! On Unix, reads use positional `pread` (`FileExt::read_exact_at`) with a shared
-//! `RwLock` and perform AEAD decryption completely lock-free across all CPU cores.
+//! On Unix, reads are **completely wait-free** against concurrent writes: `logical_len`
+//! and `phys_len` are tracked via `AtomicU64`, and reads use positional `pread`
+//! (`FileExt::read_exact_at`) with lock-free parallel AEAD decryption across all CPU cores.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hpql_crypto::{MasterKey, NONCE_LEN, PageCipher};
 use redb::StorageBackend;
@@ -25,16 +27,14 @@ const TAG_LEN: usize = 16;
 const PHYSICAL_BLOCK_LEN: u64 = (NONCE_LEN + LOGICAL_BLOCK_LEN + TAG_LEN) as u64;
 const PHYSICAL_BLOCK_USIZE: usize = NONCE_LEN + LOGICAL_BLOCK_LEN + TAG_LEN;
 
-struct FileLengths {
-    logical_len: u64,
-    phys_len: u64,
-}
-
 /// Encrypted file storage backend for `redb` implementing [`StorageBackend`].
 pub struct EncryptedFileBackend {
     cipher: PageCipher,
     file: File,
-    lengths: RwLock<FileLengths>,
+    logical_len: AtomicU64,
+    phys_len: AtomicU64,
+    /// Serializes concurrent writers/truncates only — never acquired by `read()` or `len()`.
+    write_mu: Mutex<()>,
 }
 
 impl std::fmt::Debug for EncryptedFileBackend {
@@ -89,10 +89,9 @@ impl EncryptedFileBackend {
         Ok(Self {
             cipher: PageCipher::new(master_key),
             file,
-            lengths: RwLock::new(FileLengths {
-                logical_len,
-                phys_len,
-            }),
+            logical_len: AtomicU64::new(logical_len),
+            phys_len: AtomicU64::new(phys_len),
+            write_mu: Mutex::new(()),
         })
     }
 
@@ -125,7 +124,7 @@ impl EncryptedFileBackend {
     }
 
     /// Reads and decrypts a single 4 KiB block using `phys_len` snapshot.
-    /// Safe to run concurrently across threads without holding any exclusive lock.
+    /// Completely wait-free and safe to run concurrently across all CPU cores.
     fn read_block_with_phys_len(
         &self,
         phys_len: u64,
@@ -159,12 +158,7 @@ impl EncryptedFileBackend {
         Ok(block)
     }
 
-    fn write_block(
-        &self,
-        lengths: &mut FileLengths,
-        block_id: u64,
-        plain: &[u8; LOGICAL_BLOCK_LEN],
-    ) -> io::Result<()> {
+    fn write_block(&self, block_id: u64, plain: &[u8; LOGICAL_BLOCK_LEN]) -> io::Result<()> {
         let sealed = self
             .cipher
             .encrypt_page(block_id, plain)
@@ -172,35 +166,21 @@ impl EncryptedFileBackend {
         let phys_offset = HEADER_LEN + block_id * PHYSICAL_BLOCK_LEN;
         self.write_all_pos(phys_offset, &sealed)?;
         let phys_end = phys_offset + PHYSICAL_BLOCK_LEN;
-        if phys_end > lengths.phys_len {
-            lengths.phys_len = phys_end;
-        }
+        self.phys_len.fetch_max(phys_end, Ordering::Release);
         Ok(())
     }
 }
 
 impl StorageBackend for EncryptedFileBackend {
     fn len(&self) -> io::Result<u64> {
-        let guard = self
-            .lengths
-            .read()
-            .map_err(|_| io::Error::other("storage lock poisoned"))?;
-        Ok(guard.logical_len)
+        Ok(self.logical_len.load(Ordering::Acquire))
     }
 
     fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        // Snapshot physical length under a shared read lock, then release before
-        // running positional pread + XChaCha20-Poly1305 decryption in parallel!
-        let phys_len = {
-            let guard = self
-                .lengths
-                .read()
-                .map_err(|_| io::Error::other("storage lock poisoned"))?;
-            guard.phys_len
-        };
+        let phys_len = self.phys_len.load(Ordering::Acquire);
 
         let mut out = Vec::with_capacity(len);
         let mut remaining = len;
@@ -222,16 +202,16 @@ impl StorageBackend for EncryptedFileBackend {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut guard = self
-            .lengths
-            .write()
+        let _guard = self
+            .write_mu
+            .lock()
             .map_err(|_| io::Error::other("storage lock poisoned"))?;
 
         let blocks = len.div_ceil(LOGICAL_BLOCK_LEN as u64);
         let phys_len = HEADER_LEN + blocks * PHYSICAL_BLOCK_LEN;
         self.file.set_len(phys_len)?;
-        guard.phys_len = phys_len;
-        guard.logical_len = len;
+        self.phys_len.store(phys_len, Ordering::Release);
+        self.logical_len.store(len, Ordering::Release);
         self.write_logical_len(len)
     }
 
@@ -243,9 +223,9 @@ impl StorageBackend for EncryptedFileBackend {
         if data.is_empty() {
             return Ok(());
         }
-        let mut guard = self
-            .lengths
-            .write()
+        let _guard = self
+            .write_mu
+            .lock()
             .map_err(|_| io::Error::other("storage lock poisoned"))?;
 
         let mut data_pos = 0;
@@ -259,20 +239,21 @@ impl StorageBackend for EncryptedFileBackend {
             let mut block = if in_block == 0 && to_write == LOGICAL_BLOCK_LEN {
                 [0u8; LOGICAL_BLOCK_LEN]
             } else {
-                self.read_block_with_phys_len(guard.phys_len, block_id)?
+                let phys_len = self.phys_len.load(Ordering::Acquire);
+                self.read_block_with_phys_len(phys_len, block_id)?
             };
 
             block[in_block..in_block + to_write]
                 .copy_from_slice(&data[data_pos..data_pos + to_write]);
-            self.write_block(&mut guard, block_id, &block)?;
+            self.write_block(block_id, &block)?;
 
             cursor += to_write as u64;
             data_pos += to_write;
         }
 
         let end = offset + data.len() as u64;
-        if end > guard.logical_len {
-            guard.logical_len = end;
+        if end > self.logical_len.load(Ordering::Acquire) {
+            self.logical_len.store(end, Ordering::Release);
             self.write_logical_len(end)?;
         }
 

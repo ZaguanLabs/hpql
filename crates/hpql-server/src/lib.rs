@@ -10,9 +10,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hpql_core::HpqlError;
+use hpql_crypto::AuthTokenHasher;
 use hpql_engine::{Engine, QueryResult, Session, UserRecord};
 use hpql_lang::{Statement, parse_statement};
 use hpql_wire::{
@@ -32,8 +34,67 @@ use tracing::{debug, info, warn};
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
 static AUTH_WORKER: OnceLock<mpsc::Sender<AuthJob>> = OnceLock::new();
+static AUTH_CACHE: OnceLock<AuthCache> = OnceLock::new();
 static PLAN_CACHE: OnceLock<RwLock<HashMap<String, Arc<Statement>>>> = OnceLock::new();
 const MAX_CACHED_PLANS: usize = 4096;
+const MAX_AUTH_CACHE_ENTRIES: usize = 4096;
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Short-TTL verified-credential cache modeled on `MySQL`'s `caching_sha2_password`:
+/// repeat short-lived connections verify in `<50µs` via keyed `BLAKE2b-256` without
+/// storing plaintext passwords, while wrong passwords and cold logins still serialize
+/// through full `Argon2id` verification.
+struct AuthCache {
+    hasher: AuthTokenHasher,
+    entries: RwLock<HashMap<[u8; 32], Instant>>,
+}
+
+impl AuthCache {
+    fn global() -> &'static Self {
+        AUTH_CACHE.get_or_init(|| Self {
+            hasher: AuthTokenHasher::new_ephemeral(),
+            entries: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn try_fast_auth(
+        &self,
+        engine: &Engine,
+        username: &str,
+        password: &str,
+        client_host: &str,
+    ) -> Option<UserRecord> {
+        let candidates = engine.find_matching_users(username, client_host).ok()?;
+        let now = Instant::now();
+        let guard = self.entries.read().ok()?;
+        for user in candidates {
+            let token = self
+                .hasher
+                .derive_token(&user.username, &user.host, &user.password_hash, password);
+            if guard.get(&token).is_some_and(|exp| *exp > now) {
+                return Some(user);
+            }
+        }
+        None
+    }
+
+    fn record_verified(&self, user: &UserRecord, password: &str) {
+        let token = self
+            .hasher
+            .derive_token(&user.username, &user.host, &user.password_hash, password);
+        let exp = Instant::now() + AUTH_CACHE_TTL;
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= MAX_AUTH_CACHE_ENTRIES {
+                let now = Instant::now();
+                guard.retain(|_, v| *v > now);
+                if guard.len() >= MAX_AUTH_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(token, exp);
+        }
+    }
+}
 
 struct AuthJob {
     engine: Arc<Engine>,
@@ -51,10 +112,28 @@ fn auth_worker() -> &'static mpsc::Sender<AuthJob> {
         let _ = thread::Builder::new()
             .name("hpql-auth".to_owned())
             .spawn(move || {
+                let cache = AuthCache::global();
                 while let Ok(job) = rx.recv() {
-                    let res =
-                        job.engine
-                            .authenticate(&job.username, &job.password, &job.client_host);
+                    // Re-check the verified-credential cache inside the worker to coalesce
+                    // simultaneous cold reconnect storms into a single Argon2id evaluation.
+                    let res = if let Some(cached) = cache.try_fast_auth(
+                        &job.engine,
+                        &job.username,
+                        &job.password,
+                        &job.client_host,
+                    ) {
+                        Ok(cached)
+                    } else {
+                        let verified = job.engine.authenticate(
+                            &job.username,
+                            &job.password,
+                            &job.client_host,
+                        );
+                        if let Ok(ref user) = verified {
+                            cache.record_verified(user, &job.password);
+                        }
+                        verified
+                    };
                     let _ = job.reply.send(res);
                 }
             });
@@ -244,7 +323,12 @@ where
         return Ok(());
     }
     let auth_req: AuthRequest = auth_frame.decode_json()?;
-    let user = {
+    let auth_cache = AuthCache::global();
+    let user = if let Some(cached_user) =
+        auth_cache.try_fast_auth(&engine, &auth_req.username, &auth_req.password, client_host)
+    {
+        cached_user
+    } else {
         let (reply_tx, reply_rx) = oneshot::channel();
         auth_worker()
             .send(AuthJob {
@@ -260,6 +344,7 @@ where
             send_error(&mut stream, auth_frame.stream_id, 401, "authentication failed").await?;
             return Ok(());
         };
+        auth_cache.record_verified(&user, &auth_req.password);
         user
     };
 

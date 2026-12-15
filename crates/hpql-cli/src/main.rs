@@ -153,6 +153,8 @@ enum Command {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Compact an offline `--local` encrypted database file in place to reclaim `CoW` slack pages.
+    Compact,
     /// Generate typed client bindings (`ts`).
     Codegen {
         /// Target language (`ts`).
@@ -934,6 +936,7 @@ async fn main() -> Result<()> {
             backup_key_file,
             force,
         } => handle_restore(&args, backup, backup_key_file.as_deref(), *force)?,
+        Command::Compact => handle_compact(&args)?,
         Command::Codegen {
             target,
             schema,
@@ -958,5 +961,29 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn handle_compact(args: &CliArgs) -> Result<()> {
+    let db_path = args
+        .local
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("`hpql compact` requires `--local <db-file>`"))?;
+    let key = load_key(args.key_file.as_deref())?;
+    let before = fs::metadata(db_path)
+        .with_context(|| format!("failed to stat `{}`", db_path.display()))?
+        .len();
+    let started = Instant::now();
+    let compacted = RedbStorage::compact_encrypted(db_path, &key)?;
+    let after = fs::metadata(db_path)?.len();
+    #[allow(clippy::cast_precision_loss)]
+    let before_mb = (before as f64) / 1_048_576.0;
+    #[allow(clippy::cast_precision_loss)]
+    let after_mb = (after as f64) / 1_048_576.0;
+    println!(
+        "Compacted `{}` in {:.3}s (changed={compacted}): {before_mb:.2} MiB -> {after_mb:.2} MiB",
+        db_path.display(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }

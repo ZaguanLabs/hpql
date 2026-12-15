@@ -210,9 +210,11 @@ print(f"\nTOTAL BULK LOAD: {total_rows} real rows across {loaded_tables} non-emp
 PYEOF
 
 echo ""
-echo "=== 3. Real On-Disk Size: Encrypted + LZ4 hpql.hpqldb vs MariaDB 10.11.18 ==="
+echo "=== 3. Real On-Disk Size: Positional + LZ4 + AEAD hpql.hpqldb (Pre & Post Compact) vs MariaDB 10.11.18 ==="
+echo -n "Pre-compact  du: "; du -h "$WORK/data/hpql.hpqldb"
+"$HPQL" --local "$WORK/data/hpql.hpqldb" --key-file "$WORK/master.key" compact
+echo -n "Post-compact du: "; du -h "$WORK/data/hpql.hpqldb"
 ls -lh "$WORK/data/hpql.hpqldb"
-du -h "$WORK/data/hpql.hpqldb"
 
 echo ""
 echo "=== 4. Starting encrypted hpqld over Unix socket ==="
@@ -341,6 +343,14 @@ echo "========================================================================"
   -q "GET \`action_task_step\` WHERE id = ${STEP_ID} SELECT id;" \
   -w "UPDATE \`action_task_step\` WHERE id = ${STEP_ID} SET status = 6;" \
   --write-ratio 100
+
+echo ""
+echo "========================================================================"
+echo " WORKLOAD 7b: hpqld Short-Lived Connection Auth Cache (Warm 32-Worker Reconnect)"
+echo "========================================================================"
+"$HPQL" -S "$HPQL_SOCK" -u root -p "$HPQL_PW" -d "$DB_NAME" bench \
+  -c 32 -n 3200 \
+  -q "GET \`action_artifact\` WHERE id = ${ARTIFACT_ID} SELECT id;"
 
 echo ""
 echo "========================================================================"

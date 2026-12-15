@@ -455,4 +455,47 @@ mod tests {
         assert_eq!(rows[0].values[0], Value::Str(yaml_blob));
         Ok(())
     }
+
+    #[test]
+    fn positional_codec_and_alter_drop_column_round_trip() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE posdb;", &p)?;
+        engine.execute_str(&mut s, "USE posdb;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE items { id i64 PRIMARY KEY AUTO_INCREMENT, legacy str, title str, count i32 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT items { legacy: 'dropme', title: 'alpha', count: 7 };",
+            &p,
+        )?;
+
+        // Add a trailing column, then drop a middle column — positional rows must stay aligned.
+        engine.execute_str(&mut s, "ALTER TABLE items ADD tag str?;", &p)?;
+        engine.execute_str(&mut s, "ALTER TABLE items DROP COLUMN legacy;", &p)?;
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET items WHERE id = 1 SELECT id, title, count, tag;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows[0].values,
+            vec![
+                Value::I64(1),
+                Value::Str("alpha".to_owned()),
+                Value::I32(7),
+                Value::Null,
+            ]
+        );
+        Ok(())
+    }
 }

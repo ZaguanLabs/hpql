@@ -90,6 +90,35 @@ impl RedbStorage {
         Self::open_encrypted_with_cache(path, master_key, 64 * 1024 * 1024)
     }
 
+    /// Compacts an encrypted `redb` database file in place, reclaiming `CoW` B-tree slack pages
+    /// and shrinking the underlying encrypted file via `set_len`.
+    ///
+    /// Must be called offline (not concurrently with another open handle on `path`).
+    pub fn compact_encrypted(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+    ) -> Result<bool, HpqlError> {
+        let backend = EncryptedFileBackend::open(path, master_key)
+            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted backend: {e}")))?;
+        let mut db = Database::builder()
+            .set_cache_size(64 * 1024 * 1024)
+            .create_with_backend(backend)
+            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
+        let mut compacted_any = false;
+        // `redb::Database::compact` may take up to two passes to reclaim freed CoW regions.
+        for _ in 0..2 {
+            let did_work = db
+                .compact()
+                .map_err(|e| HpqlError::Storage(format!("compaction failed: {e}")))?;
+            if did_work {
+                compacted_any = true;
+            } else {
+                break;
+            }
+        }
+        Ok(compacted_any)
+    }
+
     /// Creates an ephemeral in-memory `redb` database (ideal for unit/integration tests).
     pub fn in_memory() -> Result<Self, HpqlError> {
         let db = Database::builder()

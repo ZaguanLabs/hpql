@@ -8,6 +8,7 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
+use blake2::{Blake2bMac, digest::Mac, digest::consts::U32};
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadCore, KeyInit, Payload},
@@ -135,6 +136,53 @@ pub fn verify_password(password: &str, stored_hash: &str) -> Result<bool, HpqlEr
         .is_ok())
 }
 
+/// Keyed `BLAKE2b-256` MAC hasher for short-lived verified-credential caching.
+///
+/// Uses an ephemeral per-process 256-bit key (zeroized on drop) and length-prefixed
+/// domain separation across `(username, host, stored_hash, password)` so plaintext
+/// passwords are never stored in memory and any password rotation invalidates cache hits.
+pub struct AuthTokenHasher {
+    key: MasterKey,
+}
+
+impl std::fmt::Debug for AuthTokenHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthTokenHasher([REDACTED])")
+    }
+}
+
+impl AuthTokenHasher {
+    /// Creates a new hasher keyed with a fresh cryptographically random 256-bit secret.
+    #[must_use]
+    pub fn new_ephemeral() -> Self {
+        Self {
+            key: MasterKey::generate(),
+        }
+    }
+
+    /// Derives a 32-byte keyed `BLAKE2b-256` cache token for a verified credential tuple.
+    #[must_use]
+    pub fn derive_token(
+        &self,
+        username: &str,
+        host: &str,
+        stored_hash: &str,
+        password: &str,
+    ) -> [u8; 32] {
+        let mut mac = Blake2bMac::<U32>::new_with_salt_and_personal(&self.key.0, &[], &[])
+            .unwrap_or_else(|_| unreachable!("32-byte key is always valid for BLAKE2b-256"));
+        for field in [username, host, stored_hash, password] {
+            let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+            mac.update(&len.to_le_bytes());
+            mac.update(field.as_bytes());
+        }
+        let tag = mac.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&tag);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +213,23 @@ mod tests {
         assert!(verify_password("correct-horse-battery-staple", &hash)?);
         assert!(!verify_password("wrong-password", &hash)?);
         Ok(())
+    }
+
+    #[test]
+    fn auth_token_hasher_domain_separates_and_rotates_with_hash() {
+        let h1 = AuthTokenHasher::new_ephemeral();
+        let h2 = AuthTokenHasher::new_ephemeral();
+        let t1 = h1.derive_token("root", "%", "phc1", "secret");
+        assert_eq!(t1, h1.derive_token("root", "%", "phc1", "secret"));
+        // Password change or stored-hash rotation invalidates token immediately.
+        assert_ne!(t1, h1.derive_token("root", "%", "phc2", "secret"));
+        assert_ne!(t1, h1.derive_token("root", "%", "phc1", "wrong"));
+        // Length-prefixed domain separation prevents boundary collisions.
+        assert_ne!(
+            h1.derive_token("ab", "c", "h", "p"),
+            h1.derive_token("a", "bc", "h", "p")
+        );
+        // Ephemeral process keys produce distinct tokens.
+        assert_ne!(t1, h2.derive_token("root", "%", "phc1", "secret"));
     }
 }
