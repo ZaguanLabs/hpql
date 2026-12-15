@@ -13,3 +13,6 @@ hpql-core.workspace = true
 hpql-crypto.workspace = true
 redb.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

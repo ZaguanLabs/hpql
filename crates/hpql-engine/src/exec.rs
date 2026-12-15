@@ -1,0 +1,1884 @@
+#![forbid(unsafe_code)]
+
+//! Deterministic planner and query executor for `hpql-engine`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+
+use hpql_core::{
+    ColumnDef, ColumnType, FkAction, HpqlError, IndexDef, Row, SortOrder, TableDef, Value,
+    VectorMetric,
+};
+use hpql_crypto::hash_password;
+use hpql_lang::ast::{
+    BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinKind, NestedSelect, PutQuery,
+    SelectItem, Statement, UpdateQuery,
+};
+use hpql_storage::{BatchOp, FlatVectorIndex, StorageEngine, VectorIndex};
+use uuid::Uuid;
+
+use crate::catalog::{Catalog, DatabaseMeta, GrantRecord, Privilege, UserRecord};
+use crate::eval::{
+    Params, RowMap, coerce_value, compare_values, encode_key_value, eval_expr, is_truthy,
+    now_micros, resolve_col, values_equal,
+};
+
+/// Result returned by executing an HPQL statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    Message(String),
+    Explain(String),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Row>,
+        next_cursor: Option<String>,
+        affected: u64,
+    },
+}
+
+/// Per-session execution state.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub database: String,
+    pub strict_indexes: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            database: "default".to_owned(),
+            strict_indexes: true,
+        }
+    }
+}
+
+/// Chosen physical access path for a query.
+#[derive(Debug, Clone)]
+enum AccessPlan {
+    PkLookup { key_val: Value },
+    IndexScan { index_name: String, prefix_val: Value },
+    VectorSearch { index_name: String, column: String, metric: VectorMetric, limit: usize },
+    FullScan,
+}
+
+type VectorIndexMap = HashMap<(String, String, String), Arc<FlatVectorIndex>>;
+
+/// Core `hpql` execution engine.
+pub struct Engine {
+    storage: Arc<dyn StorageEngine>,
+    catalog: RwLock<Catalog>,
+    vectors: RwLock<VectorIndexMap>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine").finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// Opens an [`Engine`] backed by `storage`, loading catalog metadata and rebuilding vector indexes.
+    pub fn open(storage: Arc<dyn StorageEngine>) -> Result<Self, HpqlError> {
+        let catalog = Catalog::load(storage.as_ref())?;
+        let engine = Self {
+            storage,
+            catalog: RwLock::new(catalog),
+            vectors: RwLock::new(HashMap::new()),
+        };
+        engine.rebuild_vector_indexes()?;
+        Ok(engine)
+    }
+
+    /// Parses and executes a single HPQL statement string.
+    pub fn execute_str(
+        &self,
+        session: &mut Session,
+        sql: &str,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let stmt = hpql_lang::parse_statement(sql)?;
+        self.execute(session, &stmt, params)
+    }
+
+    /// Executes a parsed [`Statement`].
+    pub fn execute(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        match stmt {
+            Statement::CreateDatabase {
+                name,
+                if_not_exists,
+            } => self.exec_create_db(name, *if_not_exists),
+            Statement::DropDatabase { name, if_exists } => self.exec_drop_db(name, *if_exists),
+            Statement::UseDatabase { name } => self.exec_use_db(session, name),
+            Statement::ShowDatabases => self.exec_show_databases(),
+            Statement::ShowTables => self.exec_show_tables(session),
+            Statement::ShowUsers => self.exec_show_users(),
+            Statement::ShowIndexes { table } => self.exec_show_indexes(session, table),
+            Statement::CreateUser {
+                username,
+                host,
+                password,
+                if_not_exists,
+            } => self.exec_create_user(username, host, password, *if_not_exists),
+            Statement::Grant {
+                privileges,
+                database,
+                table,
+                username,
+                host,
+            } => self.exec_grant(privileges, database, table, username, host),
+            Statement::Revoke {
+                privileges,
+                database,
+                table,
+                username,
+                host,
+            } => self.exec_revoke(privileges, database, table, username, host),
+            Statement::CreateTable {
+                table,
+                if_not_exists,
+            } => self.exec_create_table(session, table, *if_not_exists),
+            Statement::DropTable { name, if_exists } => {
+                self.exec_drop_table(session, name, *if_exists)
+            }
+            Statement::Get(q) => self.exec_get(session, q, params),
+            Statement::Put(q) => self.exec_put(session, q, params),
+            Statement::Update(q) => self.exec_update(session, q, params),
+            Statement::Delete(q) => self.exec_delete(session, q, params),
+            Statement::Explain(inner) => self.exec_explain(session, inner, params),
+            Statement::Begin => Ok(QueryResult::Message("TX BEGIN".to_owned())),
+            Statement::Commit => Ok(QueryResult::Message("TX COMMIT".to_owned())),
+            Statement::Rollback => Ok(QueryResult::Message("TX ROLLBACK".to_owned())),
+            _ => Err(HpqlError::Syntax {
+                offset: 0,
+                message: "unsupported statement".to_owned(),
+            }),
+        }
+    }
+
+    /// Validates that a table definition is well-formed.
+    pub fn validate_table(table: &TableDef) -> Result<(), HpqlError> {
+        if table.name.is_empty() {
+            return Err(HpqlError::InvalidIdentifier(
+                "table name cannot be empty".to_owned(),
+            ));
+        }
+        if !table.columns.iter().any(|c| c.primary_key) {
+            return Err(HpqlError::Storage(format!(
+                "table `{}` must define a PRIMARY KEY column",
+                table.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn data_table_name(db: &str, table: &str) -> String {
+        format!("db:{db}:tbl:{table}")
+    }
+
+    fn idx_table_name(db: &str, table: &str, idx: &str) -> String {
+        format!("db:{db}:idx:{table}:{idx}")
+    }
+
+    fn pk_col(table: &TableDef) -> Result<&ColumnDef, HpqlError> {
+        table
+            .columns
+            .iter()
+            .find(|c| c.primary_key)
+            .ok_or_else(|| HpqlError::Storage(format!("table `{}` has no PRIMARY KEY", table.name)))
+    }
+
+    fn all_indexes(table: &TableDef) -> Vec<IndexDef> {
+        let mut out = table.indexes.clone();
+        for col in &table.columns {
+            if col.unique && !col.primary_key {
+                let name = format!("__uq_{}", col.name);
+                if !out.iter().any(|i| i.name == name) {
+                    out.push(IndexDef {
+                        name,
+                        columns: vec![(col.name.clone(), SortOrder::Asc)],
+                        unique: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn get_table(&self, db: &str, table: &str) -> Result<TableDef, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let db_meta = cat
+            .databases
+            .get(db)
+            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+        db_meta
+            .tables
+            .get(table)
+            .cloned()
+            .ok_or_else(|| HpqlError::Storage(format!("table `{db}.{table}` does not exist")))
+    }
+
+    fn rebuild_vector_indexes(&self) -> Result<(), HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?
+            .clone();
+
+        for (db_name, db_meta) in &cat.databases {
+            for (tbl_name, tbl_def) in &db_meta.tables {
+                if tbl_def.vector_indexes.is_empty() {
+                    continue;
+                }
+                let rows = self.scan_table_rows(db_name, tbl_def)?;
+                for vidx in &tbl_def.vector_indexes {
+                    let dim = tbl_def
+                        .columns
+                        .iter()
+                        .find(|c| c.name == vidx.column)
+                        .and_then(|c| match c.col_type {
+                            ColumnType::VecF32(d) | ColumnType::VecF16(d) => Some(d as usize),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let index = Arc::new(FlatVectorIndex::new(dim, vidx.metric));
+                    let pk_name = &Self::pk_col(tbl_def)?.name;
+                    for row in &rows {
+                        if let (Some(pk), Some(Value::VecF32(vec))) =
+                            (row.get(pk_name), row.get(&vidx.column))
+                        {
+                            index.upsert(&encode_key_value(pk), vec)?;
+                        }
+                    }
+                    let mut guard = self
+                        .vectors
+                        .write()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+                    guard.insert(
+                        (db_name.clone(), tbl_name.clone(), vidx.column.clone()),
+                        index,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Admin & DDL ---
+
+    fn exec_create_db(&self, name: &str, if_not_exists: bool) -> Result<QueryResult, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        if cat.databases.contains_key(name) {
+            if if_not_exists {
+                return Ok(QueryResult::Message(format!(
+                    "DATABASE `{name}` already exists"
+                )));
+            }
+            return Err(HpqlError::Storage(format!(
+                "database `{name}` already exists"
+            )));
+        }
+        cat.databases.insert(
+            name.to_owned(),
+            DatabaseMeta {
+                name: name.to_owned(),
+                tables: BTreeMap::new(),
+            },
+        );
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!("CREATED DATABASE `{name}`")))
+    }
+
+    fn exec_drop_db(&self, name: &str, if_exists: bool) -> Result<QueryResult, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        if cat.databases.remove(name).is_none() {
+            if if_exists {
+                return Ok(QueryResult::Message(format!(
+                    "DATABASE `{name}` did not exist"
+                )));
+            }
+            return Err(HpqlError::Storage(format!(
+                "database `{name}` does not exist"
+            )));
+        }
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")))
+    }
+
+    fn exec_use_db(&self, session: &mut Session, name: &str) -> Result<QueryResult, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        if !cat.databases.contains_key(name) {
+            return Err(HpqlError::Storage(format!(
+                "database `{name}` does not exist"
+            )));
+        }
+        session.database.clear();
+        session.database.push_str(name);
+        Ok(QueryResult::Message(format!("USING DATABASE `{name}`")))
+    }
+
+    fn exec_show_databases(&self) -> Result<QueryResult, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let rows = cat
+            .databases
+            .keys()
+            .map(|db| Row {
+                values: vec![Value::Str(db.clone())],
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: vec!["database".to_owned()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+        })
+    }
+
+    fn exec_show_tables(&self, session: &Session) -> Result<QueryResult, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let db = cat.databases.get(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        let rows = db
+            .tables
+            .keys()
+            .map(|t| Row {
+                values: vec![Value::Str(t.clone())],
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: vec!["table".to_owned()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+        })
+    }
+
+    fn exec_show_users(&self) -> Result<QueryResult, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let rows = cat
+            .users
+            .values()
+            .map(|u| Row {
+                values: vec![
+                    Value::Str(u.username.clone()),
+                    Value::Str(u.host.clone()),
+                    Value::I64(i64::try_from(u.grants.len()).unwrap_or(0)),
+                ],
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: vec![
+                "username".to_owned(),
+                "host".to_owned(),
+                "grants".to_owned(),
+            ],
+            rows,
+            next_cursor: None,
+            affected: 0,
+        })
+    }
+
+    fn exec_show_indexes(&self, session: &Session, table: &str) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, table)?;
+        let mut rows = Vec::new();
+        for idx in Self::all_indexes(&tbl) {
+            let cols = idx
+                .columns
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(Row {
+                values: vec![
+                    Value::Str(idx.name),
+                    Value::Str(if idx.unique { "UNIQUE" } else { "BTREE" }.to_owned()),
+                    Value::Str(cols),
+                ],
+            });
+        }
+        for vidx in &tbl.vector_indexes {
+            rows.push(Row {
+                values: vec![
+                    Value::Str(vidx.name.clone()),
+                    Value::Str(format!("VECTOR({:?})", vidx.metric)),
+                    Value::Str(vidx.column.clone()),
+                ],
+            });
+        }
+        Ok(QueryResult::Rows {
+            columns: vec!["index".to_owned(), "kind".to_owned(), "columns".to_owned()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+        })
+    }
+
+    fn exec_create_user(
+        &self,
+        username: &str,
+        host: &str,
+        password: &str,
+        if_not_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        let key = Catalog::user_key(username, host);
+        let password_hash = hash_password(password)?;
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        if cat.users.contains_key(&key) {
+            if if_not_exists {
+                return Ok(QueryResult::Message(format!("USER `{key}` already exists")));
+            }
+            return Err(HpqlError::Storage(format!("user `{key}` already exists")));
+        }
+        cat.users.insert(
+            key.clone(),
+            UserRecord {
+                username: username.to_owned(),
+                host: host.to_owned(),
+                password_hash,
+                grants: Vec::new(),
+            },
+        );
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!("CREATED USER `{key}`")))
+    }
+
+    fn exec_grant(
+        &self,
+        privileges: &[String],
+        database: &str,
+        table: &str,
+        username: &str,
+        host: &str,
+    ) -> Result<QueryResult, HpqlError> {
+        let key = Catalog::user_key(username, host);
+        let parsed: Vec<Privilege> = privileges
+            .iter()
+            .map(|p| Privilege::parse(p))
+            .collect::<Result<_, _>>()?;
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let user = cat
+            .users
+            .get_mut(&key)
+            .ok_or_else(|| HpqlError::Storage(format!("user `{key}` does not exist")))?;
+        for priv_kind in parsed {
+            let rec = GrantRecord {
+                privilege: priv_kind,
+                database: database.to_owned(),
+                table: table.to_owned(),
+            };
+            if !user.grants.contains(&rec) {
+                user.grants.push(rec);
+            }
+        }
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!(
+            "GRANTED ON `{database}.{table}` TO `{key}`"
+        )))
+    }
+
+    fn exec_revoke(
+        &self,
+        privileges: &[String],
+        database: &str,
+        table: &str,
+        username: &str,
+        host: &str,
+    ) -> Result<QueryResult, HpqlError> {
+        let key = Catalog::user_key(username, host);
+        let parsed: Vec<Privilege> = privileges
+            .iter()
+            .map(|p| Privilege::parse(p))
+            .collect::<Result<_, _>>()?;
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let user = cat
+            .users
+            .get_mut(&key)
+            .ok_or_else(|| HpqlError::Storage(format!("user `{key}` does not exist")))?;
+        user.grants.retain(|g| {
+            !(g.database == database && g.table == table && parsed.contains(&g.privilege))
+        });
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!(
+            "REVOKED ON `{database}.{table}` FROM `{key}`"
+        )))
+    }
+
+    fn exec_create_table(
+        &self,
+        session: &Session,
+        table: &TableDef,
+        if_not_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        Self::validate_table(table)?;
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        if db.tables.contains_key(&table.name) {
+            if if_not_exists {
+                return Ok(QueryResult::Message(format!(
+                    "TABLE `{}` already exists",
+                    table.name
+                )));
+            }
+            return Err(HpqlError::Storage(format!(
+                "table `{}` already exists",
+                table.name
+            )));
+        }
+
+        // Register any native vector indexes in memory.
+        for vidx in &table.vector_indexes {
+            let dim = table
+                .columns
+                .iter()
+                .find(|c| c.name == vidx.column)
+                .and_then(|c| match c.col_type {
+                    ColumnType::VecF32(d) | ColumnType::VecF16(d) => Some(d as usize),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "vector index column `{}` must have type vec<f32, N>",
+                        vidx.column
+                    ))
+                })?;
+            let mut vecs = self
+                .vectors
+                .write()
+                .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+            vecs.insert(
+                (
+                    session.database.clone(),
+                    table.name.clone(),
+                    vidx.column.clone(),
+                ),
+                Arc::new(FlatVectorIndex::new(dim, vidx.metric)),
+            );
+        }
+
+        db.tables.insert(table.name.clone(), table.clone());
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!(
+            "CREATED TABLE `{}`",
+            table.name
+        )))
+    }
+
+    fn exec_drop_table(
+        &self,
+        session: &Session,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        if db.tables.remove(name).is_none() {
+            if if_exists {
+                return Ok(QueryResult::Message(format!(
+                    "TABLE `{name}` did not exist"
+                )));
+            }
+            return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
+        }
+        cat.save(self.storage.as_ref())?;
+        Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")))
+    }
+
+    // --- Deterministic Planner ---
+
+    fn plan_access(
+        table: &TableDef,
+        filter: Option<&Expr>,
+        near: Option<&hpql_lang::ast::NearClause>,
+        allow_scan: bool,
+        strict: bool,
+        params: &Params,
+    ) -> Result<AccessPlan, HpqlError> {
+        if let Some(near_clause) = near {
+            let vidx = table
+                .vector_indexes
+                .iter()
+                .find(|v| v.column == near_clause.column)
+                .ok_or_else(|| HpqlError::UnindexedQuery {
+                    table: table.name.clone(),
+                    hint: format!(
+                        "VECTOR INDEX idx_{} ({}) USING HNSW METRIC cosine",
+                        near_clause.column, near_clause.column
+                    ),
+                })?;
+            return Ok(AccessPlan::VectorSearch {
+                index_name: vidx.name.clone(),
+                column: vidx.column.clone(),
+                metric: vidx.metric,
+                limit: near_clause.limit,
+            });
+        }
+
+        let pk_col = Self::pk_col(table)?;
+        let eq_preds = filter.map_or_else(Vec::new, |f| collect_eq_predicates(f, params));
+
+        // 1. Primary key exact lookup
+        if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
+            return Ok(AccessPlan::PkLookup {
+                key_val: val.clone(),
+            });
+        }
+
+        // 2. Secondary or unique index leading-column lookup
+        for idx in Self::all_indexes(table) {
+            if let Some((lead_col, _)) = idx.columns.first()
+                && let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == lead_col)
+            {
+                return Ok(AccessPlan::IndexScan {
+                    index_name: idx.name,
+                    prefix_val: val.clone(),
+                });
+            }
+        }
+
+        // 3. Explicit full scan or non-strict mode
+        if allow_scan || !strict {
+            return Ok(AccessPlan::FullScan);
+        }
+
+        let hint_col = eq_preds
+            .first()
+            .map_or_else(|| "<column>".to_owned(), |(c, _)| c.clone());
+        Err(HpqlError::UnindexedQuery {
+            table: table.name.clone(),
+            hint: format!("add `INDEX idx_{hint_col} ({hint_col})` or use explicit `SCAN`"),
+        })
+    }
+
+    fn exec_explain(
+        &self,
+        session: &Session,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        match stmt {
+            Statement::Get(q) => {
+                let tbl = self.get_table(&session.database, &q.table)?;
+                let plan = Self::plan_access(
+                    &tbl,
+                    q.filter.as_ref(),
+                    q.near.as_ref(),
+                    q.allow_scan,
+                    session.strict_indexes,
+                    params,
+                )?;
+                let plan_desc = match &plan {
+                    AccessPlan::PkLookup { .. } => "PK_LOOKUP".to_owned(),
+                    AccessPlan::IndexScan { index_name, .. } => {
+                        format!("INDEX_SCAN USING {index_name}")
+                    }
+                    AccessPlan::VectorSearch {
+                        index_name,
+                        column,
+                        metric,
+                        limit,
+                    } => {
+                        format!("VECTOR_SEARCH {index_name}({column}, {metric:?}, limit={limit})")
+                    }
+                    AccessPlan::FullScan => "FULL_SCAN (explicit SCAN)".to_owned(),
+                };
+                let mut lines = vec![format!("ACCESS {}: {plan_desc}", tbl.name)];
+                for j in &q.joins {
+                    lines.push(format!("JOIN {:?} {}", j.kind, j.table));
+                }
+                for item in &q.select {
+                    if let SelectItem::Nested(n) = item {
+                        lines.push(format!("NESTED_FK {}", n.relation));
+                    }
+                }
+                if q.for_update {
+                    lines.push("LOCK FOR_UPDATE".to_owned());
+                }
+                Ok(QueryResult::Explain(lines.join("\n")))
+            }
+            _ => Ok(QueryResult::Explain(format!("DIRECT_EXEC {stmt:?}"))),
+        }
+    }
+
+    // --- Row I/O & Index Helpers ---
+
+    fn scan_table_rows(&self, db: &str, table: &TableDef) -> Result<Vec<RowMap>, HpqlError> {
+        let pairs = self
+            .storage
+            .scan_all(&Self::data_table_name(db, &table.name))?;
+        let now = now_micros();
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            let map: RowMap = serde_json::from_slice(&raw)
+                .map_err(|e| HpqlError::Storage(format!("corrupt row payload: {e}")))?;
+            if !Self::is_expired(table, &map, now) {
+                rows.push(map);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn fetch_row_by_pk_bytes(
+        &self,
+        db: &str,
+        table: &TableDef,
+        pk_bytes: &[u8],
+    ) -> Result<Option<RowMap>, HpqlError> {
+        let Some(raw) = self
+            .storage
+            .get(&Self::data_table_name(db, &table.name), pk_bytes)?
+        else {
+            return Ok(None);
+        };
+        let map: RowMap = serde_json::from_slice(&raw)
+            .map_err(|e| HpqlError::Storage(format!("corrupt row payload: {e}")))?;
+        if Self::is_expired(table, &map, now_micros()) {
+            return Ok(None);
+        }
+        Ok(Some(map))
+    }
+
+    fn is_expired(table: &TableDef, row: &RowMap, now: i64) -> bool {
+        let Some(ttl_col) = &table.ttl_column else {
+            return false;
+        };
+        matches!(row.get(ttl_col), Some(Value::Timestamp(ts)) if *ts < now)
+    }
+
+    fn encode_index_key(idx: &IndexDef, row: &RowMap, pk_bytes: &[u8]) -> Vec<u8> {
+        let mut key = Vec::new();
+        for (col, _) in &idx.columns {
+            let val = row.get(col).unwrap_or(&Value::Null);
+            key.extend_from_slice(&encode_key_value(val));
+            key.push(0x00);
+        }
+        key.extend_from_slice(pk_bytes);
+        key
+    }
+
+    fn encode_index_prefix(val: &Value) -> Vec<u8> {
+        let mut key = encode_key_value(val);
+        key.push(0x00);
+        key
+    }
+
+    // --- PUT (Insert / Upsert) ---
+
+    fn exec_put(
+        &self,
+        session: &Session,
+        q: &PutQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, &q.table)?;
+        let pk_col = Self::pk_col(&tbl)?;
+
+        let mut incoming = RowMap::new();
+        for (col_name, expr) in &q.fields {
+            let val = eval_expr(expr, None, params)?;
+            incoming.insert(col_name.clone(), val);
+        }
+
+        // Auto-generate uuid7 PK if omitted.
+        if !incoming.contains_key(&pk_col.name) && pk_col.col_type == ColumnType::Uuid7 {
+            incoming.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
+        }
+
+        // Validate and coerce all columns.
+        let mut row = RowMap::new();
+        for col in &tbl.columns {
+            let raw_val = incoming.remove(&col.name).unwrap_or(Value::Null);
+            let coerced = coerce_value(raw_val, &col.col_type, col.nullable, &col.name)?;
+            row.insert(col.name.clone(), coerced);
+        }
+
+        // Enforce foreign key references (parent must exist).
+        self.verify_foreign_keys(&session.database, &tbl, &row)?;
+
+        let pk_val = row
+            .get(&pk_col.name)
+            .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?
+            .clone();
+        let pk_bytes = encode_key_value(&pk_val);
+
+        // Check PK / unique conflicts.
+        let existing_pk = self.find_conflict_pk(&session.database, &tbl, &row, &pk_bytes)?;
+        let (final_row, old_row, final_pk_bytes) = if let Some((conflict_pk, old)) = existing_pk {
+            match &q.on_conflict {
+                None => {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
+                }
+                Some(oc) => match &oc.action {
+                    ConflictAction::Nothing => {
+                        return Ok(QueryResult::Rows {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            next_cursor: None,
+                            affected: 0,
+                        });
+                    }
+                    ConflictAction::Update(updates) => {
+                        let mut merged = old.clone();
+                        for (col_name, expr) in updates {
+                            let val = eval_expr(expr, Some(&merged), params)?;
+                            let col_def = tbl
+                                .columns
+                                .iter()
+                                .find(|c| &c.name == col_name)
+                                .ok_or_else(|| {
+                                    HpqlError::Storage(format!("unknown column `{col_name}`"))
+                                })?;
+                            let coerced = coerce_value(
+                                val,
+                                &col_def.col_type,
+                                col_def.nullable,
+                                &col_def.name,
+                            )?;
+                            merged.insert(col_name.clone(), coerced);
+                        }
+                        self.verify_foreign_keys(&session.database, &tbl, &merged)?;
+                        (merged, Some(old), conflict_pk)
+                    }
+                },
+            }
+        } else {
+            (row, None, pk_bytes)
+        };
+
+        self.write_row_with_indexes(
+            &session.database,
+            &tbl,
+            &final_pk_bytes,
+            &final_row,
+            old_row.as_ref(),
+        )?;
+
+        if q.returning.is_empty() {
+            Ok(QueryResult::Rows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                next_cursor: None,
+                affected: 1,
+            })
+        } else {
+            let (cols, projected) = self.project_rows(
+                session,
+                &tbl,
+                None,
+                &[final_row],
+                &q.returning,
+                params,
+            )?;
+            Ok(QueryResult::Rows {
+                columns: cols,
+                rows: projected,
+                next_cursor: None,
+                affected: 1,
+            })
+        }
+    }
+
+    fn verify_foreign_keys(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+    ) -> Result<(), HpqlError> {
+        for col in &tbl.columns {
+            if let Some(fk) = &col.foreign_key
+                && let Some(val) = row.get(&col.name)
+                && !matches!(val, Value::Null)
+            {
+                let parent_tbl = self.get_table(db, &fk.target_table)?;
+                let parent_pk = Self::pk_col(&parent_tbl)?;
+                let exists = if parent_pk.name == fk.target_column {
+                    self.fetch_row_by_pk_bytes(db, &parent_tbl, &encode_key_value(val))?
+                        .is_some()
+                } else {
+                    self.scan_table_rows(db, &parent_tbl)?
+                        .iter()
+                        .any(|r| r.get(&fk.target_column).is_some_and(|pv| values_equal(pv, val)))
+                };
+                if !exists {
+                    return Err(HpqlError::Storage(format!(
+                        "foreign key violation: `{}.{}` references missing `{}.{}`",
+                        tbl.name, col.name, fk.target_table, fk.target_column
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_conflict_pk(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        pk_bytes: &[u8],
+    ) -> Result<Option<(Vec<u8>, RowMap)>, HpqlError> {
+        if let Some(existing) = self.fetch_row_by_pk_bytes(db, tbl, pk_bytes)? {
+            return Ok(Some((pk_bytes.to_vec(), existing)));
+        }
+        for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+            if let Some((lead_col, _)) = idx.columns.first()
+                && let Some(val) = row.get(lead_col)
+                && !matches!(val, Value::Null)
+            {
+                let prefix = Self::encode_index_prefix(val);
+                let hits = self
+                    .storage
+                    .scan_prefix(&Self::idx_table_name(db, &tbl.name, &idx.name), &prefix)?;
+                for (_, existing_pk) in hits {
+                    if let Some(existing_row) = self.fetch_row_by_pk_bytes(db, tbl, &existing_pk)? {
+                        let all_match = idx.columns.iter().all(|(c, _)| {
+                            matches!(
+                                (row.get(c), existing_row.get(c)),
+                                (Some(a), Some(b)) if values_equal(a, b)
+                            )
+                        });
+                        if all_match {
+                            return Ok(Some((existing_pk, existing_row)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn write_row_with_indexes(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_bytes: &[u8],
+        new_row: &RowMap,
+        old_row: Option<&RowMap>,
+    ) -> Result<(), HpqlError> {
+        let mut ops = Vec::new();
+        let indexes = Self::all_indexes(tbl);
+
+        if let Some(old) = old_row {
+            for idx in &indexes {
+                ops.push(BatchOp::Delete {
+                    table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                    key: Self::encode_index_key(idx, old, pk_bytes),
+                });
+            }
+        }
+
+        let payload = serde_json::to_vec(new_row)
+            .map_err(|e| HpqlError::Storage(format!("row serialization failed: {e}")))?;
+        ops.push(BatchOp::Put {
+            table: Self::data_table_name(db, &tbl.name),
+            key: pk_bytes.to_vec(),
+            value: payload,
+        });
+
+        for idx in &indexes {
+            ops.push(BatchOp::Put {
+                table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                key: Self::encode_index_key(idx, new_row, pk_bytes),
+                value: pk_bytes.to_vec(),
+            });
+        }
+
+        self.storage.apply_batch(&ops)?;
+
+        // Sync native vector indexes.
+        for vidx in &tbl.vector_indexes {
+            if let Some(Value::VecF32(vec)) = new_row.get(&vidx.column) {
+                let guard = self
+                    .vectors
+                    .read()
+                    .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+                if let Some(index) =
+                    guard.get(&(db.to_owned(), tbl.name.clone(), vidx.column.clone()))
+                {
+                    index.upsert(pk_bytes, vec)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- GET (CRUD, Joins, Nested FK, Vector NEAR, GROUP BY) ---
+
+    fn exec_get(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, &q.table)?;
+        let plan = Self::plan_access(
+            &tbl,
+            q.filter.as_ref(),
+            q.near.as_ref(),
+            q.allow_scan,
+            session.strict_indexes,
+            params,
+        )?;
+
+        let mut rows = self.fetch_candidates(&session.database, &tbl, &plan, q.near.as_ref(), params)?;
+
+        // Qualify base table columns if alias is present.
+        if let Some(alias) = &q.alias {
+            for r in &mut rows {
+                let qualified: Vec<(String, Value)> = r
+                    .iter()
+                    .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
+                    .collect();
+                r.extend(qualified);
+            }
+        }
+
+        // Execute indexed INNER / LEFT JOINs.
+        for join in &q.joins {
+            rows = self.apply_join(&session.database, &rows, join, params)?;
+        }
+
+        // Apply WHERE predicate (including EXISTS).
+        if let Some(filter) = &q.filter {
+            let mut filtered = Vec::with_capacity(rows.len());
+            for row in rows {
+                if self.eval_filter(&session.database, &tbl, filter, &row, params)? {
+                    filtered.push(row);
+                }
+            }
+            rows = filtered;
+        }
+
+        // Handle GROUP BY / aggregate-only SELECT.
+        if !q.group_by.is_empty() || has_aggregates(&q.select) {
+            return Self::exec_grouped(&rows, q, params);
+        }
+
+        // Sort ORDER BY.
+        if !q.order_by.is_empty() {
+            rows.sort_by(|a, b| {
+                for item in &q.order_by {
+                    let va = resolve_col(&item.col, Some(a));
+                    let vb = resolve_col(&item.col, Some(b));
+                    let ord = compare_values(&va, &vb);
+                    let ord = match item.order {
+                        SortOrder::Asc => ord,
+                        SortOrder::Desc => ord.reverse(),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+
+        // Keyset cursor pagination (`AFTER`).
+        let pk_name = &Self::pk_col(&tbl)?.name;
+        if let Some(cursor_key) = &q.after {
+            let cursor_val = params
+                .get(cursor_key)
+                .cloned()
+                .unwrap_or_else(|| Value::Str(cursor_key.clone()));
+            if let Some(pos) = rows
+                .iter()
+                .position(|r| r.get(pk_name).is_some_and(|v| values_equal(v, &cursor_val)))
+            {
+                rows = rows.split_off(pos + 1);
+            }
+        }
+
+        let mut next_cursor = None;
+        if let Some(limit) = q.limit
+            && rows.len() > limit
+        {
+            rows.truncate(limit);
+            if let Some(last_pk) = rows.last().and_then(|r| r.get(pk_name)) {
+                next_cursor = Some(match last_pk {
+                    Value::Uuid(u) => u.to_string(),
+                    Value::Str(s) => s.clone(),
+                    Value::I64(n) => n.to_string(),
+                    other => format!("{other:?}"),
+                });
+            }
+        }
+
+        let (columns, projected) =
+            self.project_rows(session, &tbl, q.alias.as_deref(), &rows, &q.select, params)?;
+        Ok(QueryResult::Rows {
+            columns,
+            rows: projected,
+            next_cursor,
+            affected: 0,
+        })
+    }
+
+    fn fetch_candidates(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        plan: &AccessPlan,
+        near: Option<&hpql_lang::ast::NearClause>,
+        params: &Params,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        match plan {
+            AccessPlan::PkLookup { key_val } => {
+                let pk_col = Self::pk_col(tbl)?;
+                let coerced =
+                    coerce_value(key_val.clone(), &pk_col.col_type, false, &pk_col.name)?;
+                let pk_bytes = encode_key_value(&coerced);
+                Ok(self
+                    .fetch_row_by_pk_bytes(db, tbl, &pk_bytes)?
+                    .into_iter()
+                    .collect())
+            }
+            AccessPlan::IndexScan {
+                index_name,
+                prefix_val,
+            } => {
+                let prefix = Self::encode_index_prefix(prefix_val);
+                let entries = self
+                    .storage
+                    .scan_prefix(&Self::idx_table_name(db, &tbl.name, index_name), &prefix)?;
+                let mut rows = Vec::with_capacity(entries.len());
+                for (_, pk_bytes) in entries {
+                    if let Some(row) = self.fetch_row_by_pk_bytes(db, tbl, &pk_bytes)? {
+                        rows.push(row);
+                    }
+                }
+                Ok(rows)
+            }
+            AccessPlan::VectorSearch { column, limit, .. } => {
+                let near_clause = near.ok_or_else(|| {
+                    HpqlError::Storage("missing NEAR clause for vector search".to_owned())
+                })?;
+                let Value::VecF32(qvec) = eval_expr(&near_clause.query_vec, None, params)? else {
+                    return Err(HpqlError::TypeMismatch {
+                        expected: "vec<f32, N>".to_owned(),
+                        actual: "non-vector".to_owned(),
+                    });
+                };
+                let index = {
+                    let guard = self
+                        .vectors
+                        .read()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+                    guard
+                        .get(&(db.to_owned(), tbl.name.clone(), column.clone()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            HpqlError::Storage(format!("vector index on `{column}` not loaded"))
+                        })?
+                };
+                // Fetch extra candidates to allow hybrid relational WHERE filtering.
+                let hits = index.search(&qvec, (*limit).saturating_mul(4).max(*limit))?;
+                let mut rows = Vec::with_capacity(hits.len());
+                for (pk_bytes, dist) in hits {
+                    if let Some(mut row) = self.fetch_row_by_pk_bytes(db, tbl, &pk_bytes)? {
+                        row.insert("_distance".to_owned(), Value::F64(f64::from(dist)));
+                        rows.push(row);
+                    }
+                }
+                Ok(rows)
+            }
+            AccessPlan::FullScan => self.scan_table_rows(db, tbl),
+        }
+    }
+
+    fn apply_join(
+        &self,
+        db: &str,
+        left_rows: &[RowMap],
+        join: &hpql_lang::ast::JoinClause,
+        params: &Params,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        let right_tbl = self.get_table(db, &join.table)?;
+        let right_rows = self.scan_table_rows(db, &right_tbl)?;
+        let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+
+        let mut out = Vec::new();
+        for lrow in left_rows {
+            let mut matched = false;
+            for rrow in &right_rows {
+                let mut combined = lrow.clone();
+                for (k, v) in rrow {
+                    combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if is_truthy(&eval_expr(&join.on, Some(&combined), params)?) {
+                    matched = true;
+                    out.push(combined);
+                }
+            }
+            if !matched && join.kind == JoinKind::Left {
+                let mut combined = lrow.clone();
+                for col in &right_tbl.columns {
+                    combined.insert(format!("{right_prefix}.{}", col.name), Value::Null);
+                }
+                out.push(combined);
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_filter(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        expr: &Expr,
+        row: &RowMap,
+        params: &Params,
+    ) -> Result<bool, HpqlError> {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => Ok(self.eval_filter(db, tbl, left, row, params)?
+                && self.eval_filter(db, tbl, right, row, params)?),
+            Expr::Binary {
+                left,
+                op: BinOp::Or,
+                right,
+            } => Ok(self.eval_filter(db, tbl, left, row, params)?
+                || self.eval_filter(db, tbl, right, row, params)?),
+            Expr::Exists { relation, filter } => {
+                let child_rows = self.resolve_fk_children(db, tbl, row, relation)?;
+                for child in &child_rows {
+                    let ok = match filter {
+                        Some(f) => is_truthy(&eval_expr(f, Some(child), params)?),
+                        None => true,
+                    };
+                    if ok {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(is_truthy(&eval_expr(expr, Some(row), params)?)),
+        }
+    }
+
+    fn resolve_fk_children(
+        &self,
+        db: &str,
+        parent_tbl: &TableDef,
+        parent_row: &RowMap,
+        relation: &str,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        // Case 1: `relation` is a child table that has an FK pointing to `parent_tbl`.
+        if let Ok(child_tbl) = self.get_table(db, relation) {
+            if let Some(fk_col) = child_tbl.columns.iter().find(|c| {
+                c.foreign_key
+                    .as_ref()
+                    .is_some_and(|fk| fk.target_table == parent_tbl.name)
+            }) && let Some(fk) = &fk_col.foreign_key
+                && let Some(parent_val) = parent_row.get(&fk.target_column)
+            {
+                let rows = self.scan_table_rows(db, &child_tbl)?;
+                return Ok(rows
+                    .into_iter()
+                    .filter(|r| r.get(&fk_col.name).is_some_and(|v| values_equal(v, parent_val)))
+                    .collect());
+            }
+        }
+
+        // Case 2: `parent_tbl` has a column with FK pointing to `relation` (singular or table name).
+        if let Some(fk_col) = parent_tbl.columns.iter().find(|c| {
+            c.foreign_key.as_ref().is_some_and(|fk| {
+                fk.target_table == relation
+                    || c.name == format!("{relation}_id")
+                    || fk.target_table == format!("{relation}s")
+            })
+        }) && let Some(fk) = &fk_col.foreign_key
+            && let Some(fk_val) = parent_row.get(&fk_col.name)
+            && !matches!(fk_val, Value::Null)
+        {
+            let target_tbl = self.get_table(db, &fk.target_table)?;
+            let pk_bytes = encode_key_value(fk_val);
+            return Ok(self
+                .fetch_row_by_pk_bytes(db, &target_tbl, &pk_bytes)?
+                .into_iter()
+                .collect());
+        }
+
+        Err(HpqlError::Storage(format!(
+            "cannot resolve foreign key relation `{relation}` from table `{}`",
+            parent_tbl.name
+        )))
+    }
+
+    fn resolve_nested_table(&self, db: &str, parent_tbl: &TableDef, relation: &str) -> Result<TableDef, HpqlError> {
+        if let Ok(t) = self.get_table(db, relation) {
+            return Ok(t);
+        }
+        if let Some(fk_col) = parent_tbl.columns.iter().find(|c| {
+            c.foreign_key.as_ref().is_some_and(|fk| {
+                c.name == format!("{relation}_id") || fk.target_table == format!("{relation}s")
+            })
+        }) && let Some(fk) = &fk_col.foreign_key
+        {
+            return self.get_table(db, &fk.target_table);
+        }
+        Err(HpqlError::Storage(format!(
+            "unknown nested relation `{relation}`"
+        )))
+    }
+
+    fn project_rows(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        _alias: Option<&str>,
+        rows: &[RowMap],
+        select: &[SelectItem],
+        params: &Params,
+    ) -> Result<(Vec<String>, Vec<Row>), HpqlError> {
+        let columns = select_column_names(tbl, select);
+        let mut out_rows = Vec::with_capacity(rows.len());
+
+        for r in rows {
+            let mut vals = Vec::with_capacity(columns.len());
+            for item in select {
+                match item {
+                    SelectItem::Star => {
+                        for col in &tbl.columns {
+                            vals.push(r.get(&col.name).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        vals.push(eval_expr(expr, Some(r), params)?);
+                    }
+                    SelectItem::Nested(nested) => {
+                        let nested_rows = self.exec_nested(session, tbl, r, nested, params)?;
+                        vals.push(Value::NestedRows(nested_rows));
+                    }
+                }
+            }
+            out_rows.push(Row { values: vals });
+        }
+
+        Ok((columns, out_rows))
+    }
+
+    fn exec_nested(
+        &self,
+        session: &Session,
+        parent_tbl: &TableDef,
+        parent_row: &RowMap,
+        nested: &NestedSelect,
+        params: &Params,
+    ) -> Result<Vec<Row>, HpqlError> {
+        let child_tbl = self.resolve_nested_table(&session.database, parent_tbl, &nested.relation)?;
+        let mut children =
+            self.resolve_fk_children(&session.database, parent_tbl, parent_row, &nested.relation)?;
+
+        if let Some(filter) = &nested.filter {
+            children.retain(|c| {
+                eval_expr(filter, Some(c), params).is_ok_and(|v| is_truthy(&v))
+            });
+        }
+        if !nested.order_by.is_empty() {
+            children.sort_by(|a, b| {
+                for item in &nested.order_by {
+                    let ord = compare_values(
+                        &resolve_col(&item.col, Some(a)),
+                        &resolve_col(&item.col, Some(b)),
+                    );
+                    let ord = match item.order {
+                        SortOrder::Asc => ord,
+                        SortOrder::Desc => ord.reverse(),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        if let Some(limit) = nested.limit {
+            children.truncate(limit);
+        }
+
+        let (_, projected) =
+            self.project_rows(session, &child_tbl, None, &children, &nested.items, params)?;
+        Ok(projected)
+    }
+
+    fn exec_grouped(
+        rows: &[RowMap],
+        q: &GetQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let mut groups: Vec<(Vec<Value>, Vec<&RowMap>)> = Vec::new();
+        for r in rows {
+            let key: Vec<Value> = q
+                .group_by
+                .iter()
+                .map(|c| resolve_col(c, Some(r)))
+                .collect();
+            if let Some((_, bucket)) = groups.iter_mut().find(|(k, _)| k == &key) {
+                bucket.push(r);
+            } else {
+                groups.push((key, vec![r]));
+            }
+        }
+        if groups.is_empty() && q.group_by.is_empty() {
+            groups.push((Vec::new(), Vec::new()));
+        }
+
+        let columns: Vec<String> = q
+            .select
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| match item {
+                SelectItem::Expr {
+                    alias: Some(a), ..
+                } => a.clone(),
+                SelectItem::Expr {
+                    expr: Expr::Col(c), ..
+                } => c.name.clone(),
+                SelectItem::Expr {
+                    expr: Expr::FuncCall { name, .. },
+                    ..
+                } => name.to_ascii_lowercase(),
+                _ => format!("col_{idx}"),
+            })
+            .collect();
+
+        let mut out_rows = Vec::with_capacity(groups.len());
+        for (_, bucket) in groups {
+            let mut vals = Vec::with_capacity(q.select.len());
+            for item in &q.select {
+                if let SelectItem::Expr { expr, .. } = item {
+                    vals.push(eval_aggregate_expr(expr, &bucket, params)?);
+                } else {
+                    vals.push(Value::Null);
+                }
+            }
+            out_rows.push(Row { values: vals });
+        }
+
+        Ok(QueryResult::Rows {
+            columns,
+            rows: out_rows,
+            next_cursor: None,
+            affected: 0,
+        })
+    }
+
+    // --- UPDATE ---
+
+    fn exec_update(
+        &self,
+        session: &Session,
+        q: &UpdateQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, &q.table)?;
+        let pk_col = Self::pk_col(&tbl)?;
+        let plan = Self::plan_access(
+            &tbl,
+            Some(&q.filter),
+            None,
+            q.allow_scan,
+            session.strict_indexes,
+            params,
+        )?;
+        let candidates = self.fetch_candidates(&session.database, &tbl, &plan, None, params)?;
+
+        let mut updated_rows = Vec::new();
+        for old in candidates {
+            if !self.eval_filter(&session.database, &tbl, &q.filter, &old, params)? {
+                continue;
+            }
+            let mut new_row = old.clone();
+            for (col_name, expr) in &q.assignments {
+                let col_def = tbl
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == col_name)
+                    .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+                let val = eval_expr(expr, Some(&new_row), params)?;
+                let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
+                new_row.insert(col_name.clone(), coerced);
+            }
+            self.verify_foreign_keys(&session.database, &tbl, &new_row)?;
+            let pk_bytes = encode_key_value(
+                new_row
+                    .get(&pk_col.name)
+                    .ok_or_else(|| HpqlError::Storage("missing primary key".to_owned()))?,
+            );
+            self.write_row_with_indexes(&session.database, &tbl, &pk_bytes, &new_row, Some(&old))?;
+            updated_rows.push(new_row);
+        }
+
+        let affected = u64::try_from(updated_rows.len()).unwrap_or(0);
+        if q.returning.is_empty() {
+            Ok(QueryResult::Rows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                next_cursor: None,
+                affected,
+            })
+        } else {
+            let (columns, projected) =
+                self.project_rows(session, &tbl, None, &updated_rows, &q.returning, params)?;
+            Ok(QueryResult::Rows {
+                columns,
+                rows: projected,
+                next_cursor: None,
+                affected,
+            })
+        }
+    }
+
+    // --- DELETE (with FK RESTRICT / CASCADE / SET NULL) ---
+
+    fn exec_delete(
+        &self,
+        session: &Session,
+        q: &DeleteQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, &q.table)?;
+        let plan = Self::plan_access(
+            &tbl,
+            Some(&q.filter),
+            None,
+            q.allow_scan,
+            session.strict_indexes,
+            params,
+        )?;
+        let candidates = self.fetch_candidates(&session.database, &tbl, &plan, None, params)?;
+
+        let mut deleted = Vec::new();
+        for row in candidates {
+            if !self.eval_filter(&session.database, &tbl, &q.filter, &row, params)? {
+                continue;
+            }
+            self.delete_row_with_fk(&session.database, &tbl, &row)?;
+            deleted.push(row);
+        }
+
+        let affected = u64::try_from(deleted.len()).unwrap_or(0);
+        if q.returning.is_empty() {
+            Ok(QueryResult::Rows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                next_cursor: None,
+                affected,
+            })
+        } else {
+            let (columns, projected) =
+                self.project_rows(session, &tbl, None, &deleted, &q.returning, params)?;
+            Ok(QueryResult::Rows {
+                columns,
+                rows: projected,
+                next_cursor: None,
+                affected,
+            })
+        }
+    }
+
+    fn delete_row_with_fk(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+    ) -> Result<(), HpqlError> {
+        // Inspect all tables in `db` for incoming FKs referencing `tbl`.
+        let all_tables: Vec<TableDef> = {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            cat.databases
+                .get(db)
+                .map(|d| d.tables.values().cloned().collect())
+                .unwrap_or_default()
+        };
+
+        for child_tbl in &all_tables {
+            for col in &child_tbl.columns {
+                let Some(fk) = &col.foreign_key else {
+                    continue;
+                };
+                if fk.target_table != tbl.name {
+                    continue;
+                }
+                let Some(parent_val) = row.get(&fk.target_column) else {
+                    continue;
+                };
+                let matching_children: Vec<RowMap> = self
+                    .scan_table_rows(db, child_tbl)?
+                    .into_iter()
+                    .filter(|r| r.get(&col.name).is_some_and(|v| values_equal(v, parent_val)))
+                    .collect();
+                if matching_children.is_empty() {
+                    continue;
+                }
+                match fk.on_delete {
+                    FkAction::Restrict => {
+                        return Err(HpqlError::Storage(format!(
+                            "foreign key RESTRICT violation: `{}.{}` references `{}`",
+                            child_tbl.name, col.name, tbl.name
+                        )));
+                    }
+                    FkAction::Cascade => {
+                        for child in &matching_children {
+                            self.delete_row_with_fk(db, child_tbl, child)?;
+                        }
+                    }
+                    FkAction::SetNull => {
+                        let child_pk = Self::pk_col(child_tbl)?;
+                        for child in &matching_children {
+                            let mut updated = child.clone();
+                            updated.insert(col.name.clone(), Value::Null);
+                            let child_pk_bytes = encode_key_value(
+                                child.get(&child_pk.name).unwrap_or(&Value::Null),
+                            );
+                            self.write_row_with_indexes(
+                                db,
+                                child_tbl,
+                                &child_pk_bytes,
+                                &updated,
+                                Some(child),
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Remove primary row + secondary indexes + vector indexes.
+        let pk_col = Self::pk_col(tbl)?;
+        let pk_bytes = encode_key_value(row.get(&pk_col.name).unwrap_or(&Value::Null));
+        let mut ops = vec![BatchOp::Delete {
+            table: Self::data_table_name(db, &tbl.name),
+            key: pk_bytes.clone(),
+        }];
+        for idx in Self::all_indexes(tbl) {
+            ops.push(BatchOp::Delete {
+                table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                key: Self::encode_index_key(&idx, row, &pk_bytes),
+            });
+        }
+        self.storage.apply_batch(&ops)?;
+
+        for vidx in &tbl.vector_indexes {
+            let guard = self
+                .vectors
+                .read()
+                .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+            if let Some(index) = guard.get(&(db.to_owned(), tbl.name.clone(), vidx.column.clone()))
+            {
+                index.remove(&pk_bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_eq_predicates(left, params));
+            out.extend(collect_eq_predicates(right, params));
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if let Expr::Col(col) = left.as_ref()
+                && let Ok(val) = eval_expr(right, None, params)
+            {
+                out.push((col.name.clone(), val));
+            } else if let Expr::Col(col) = right.as_ref()
+                && let Ok(val) = eval_expr(left, None, params)
+            {
+                out.push((col.name.clone(), val));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn select_column_names(tbl: &TableDef, select: &[SelectItem]) -> Vec<String> {
+    let mut cols = Vec::new();
+    for (i, item) in select.iter().enumerate() {
+        match item {
+            SelectItem::Star => {
+                for c in &tbl.columns {
+                    cols.push(c.name.clone());
+                }
+            }
+            SelectItem::Expr {
+                alias: Some(a), ..
+            } => cols.push(a.clone()),
+            SelectItem::Expr {
+                expr: Expr::Col(ColRef { name, .. }),
+                ..
+            } => cols.push(name.clone()),
+            SelectItem::Expr { .. } => cols.push(format!("col_{i}")),
+            SelectItem::Nested(n) => cols.push(n.relation.clone()),
+        }
+    }
+    cols
+}
+
+fn has_aggregates(select: &[SelectItem]) -> bool {
+    select.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Expr {
+                expr: Expr::FuncCall { name, .. },
+                ..
+            } if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+            )
+        )
+    })
+}
+
+fn eval_aggregate_expr(
+    expr: &Expr,
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    match expr {
+        Expr::Col(c) => Ok(bucket
+            .first()
+            .map_or(Value::Null, |r| resolve_col(c, Some(r)))),
+        Expr::FuncCall { name, args } => match name.to_ascii_uppercase().as_str() {
+            "COUNT" => Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0))),
+            "SUM" | "AVG" => {
+                let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("{name}() expects 1 argument"),
+                })?;
+                let mut sum = 0.0_f64;
+                let mut count = 0_u64;
+                for r in bucket {
+                    match eval_expr(arg, Some(r), params)? {
+                        Value::I32(v) => {
+                            sum += f64::from(v);
+                            count += 1;
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        Value::I64(v) => {
+                            sum += v as f64;
+                            count += 1;
+                        }
+                        Value::F64(v) => {
+                            sum += v;
+                            count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if name.eq_ignore_ascii_case("AVG") {
+                    if count == 0 {
+                        Ok(Value::Null)
+                    } else {
+                        #[allow(clippy::cast_precision_loss)]
+                        let avg = sum / (count as f64);
+                        Ok(Value::F64(avg))
+                    }
+                } else {
+                    Ok(Value::F64(sum))
+                }
+            }
+            "MIN" | "MAX" => {
+                let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("{name}() expects 1 argument"),
+                })?;
+                let mut best: Option<Value> = None;
+                for r in bucket {
+                    let v = eval_expr(arg, Some(r), params)?;
+                    if matches!(v, Value::Null) {
+                        continue;
+                    }
+                    best = Some(match best {
+                        None => v,
+                        Some(curr) => {
+                            let ord = compare_values(&v, &curr);
+                            let take_new = if name.eq_ignore_ascii_case("MIN") {
+                                ord == std::cmp::Ordering::Less
+                            } else {
+                                ord == std::cmp::Ordering::Greater
+                            };
+                            if take_new { v } else { curr }
+                        }
+                    });
+                }
+                Ok(best.unwrap_or(Value::Null))
+            }
+            _ => {
+                let first = bucket.first().copied();
+                eval_expr(expr, first, params)
+            }
+        },
+        _ => {
+            let first = bucket.first().copied();
+            eval_expr(expr, first, params)
+        }
+    }
+}

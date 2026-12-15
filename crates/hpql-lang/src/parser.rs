@@ -1,0 +1,1226 @@
+#![forbid(unsafe_code)]
+
+//! Recursive-descent parser for HPQL statements.
+
+use hpql_core::{
+    ColumnDef, ColumnType, FkAction, ForeignKeyDef, HpqlError, IndexDef, SortOrder, TableDef,
+    VectorIndexDef, VectorMetric,
+};
+
+use crate::ast::{
+    BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinClause, JoinKind, NearClause,
+    NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
+};
+use crate::{Token, TokenKind, tokenize};
+
+/// Parses a single HPQL statement from source text.
+pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(&tokens);
+    let stmt = parser.parse_stmt()?;
+    parser.eat_kind(&TokenKind::Semicolon);
+    if !parser.is_eof() {
+        return Err(parser.err("unexpected trailing tokens after statement"));
+    }
+    Ok(stmt)
+}
+
+/// Parses one or more semicolon-separated HPQL statements.
+pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(&tokens);
+    let mut stmts = Vec::new();
+    while !parser.is_eof() {
+        stmts.push(parser.parse_stmt()?);
+        parser.eat_kind(&TokenKind::Semicolon);
+    }
+    Ok(stmts)
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    const fn is_eof(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_n(&self, n: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + n)
+    }
+
+    fn bump(&mut self) -> Option<&'a Token> {
+        let tok = self.tokens.get(self.pos);
+        if tok.is_some() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn current_offset(&self) -> usize {
+        self.peek()
+            .map(|t| t.span.start)
+            .or_else(|| self.tokens.last().map(|t| t.span.end))
+            .unwrap_or(0)
+    }
+
+    fn err(&self, message: impl Into<String>) -> HpqlError {
+        HpqlError::Syntax {
+            offset: self.current_offset(),
+            message: message.into(),
+        }
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Token { kind: TokenKind::Ident(s), .. }) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), HpqlError> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected keyword `{kw}`")))
+        }
+    }
+
+    fn eat_kind(&mut self, expected: &TokenKind) -> bool {
+        if self.peek().is_some_and(|t| &t.kind == expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kind(&mut self, expected: &TokenKind) -> Result<(), HpqlError> {
+        if self.eat_kind(expected) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{expected:?}`")))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, HpqlError> {
+        match self.bump() {
+            Some(Token {
+                kind: TokenKind::Ident(s),
+                ..
+            }) => Ok(s.clone()),
+            _ => Err(self.err("expected identifier")),
+        }
+    }
+
+    fn expect_string(&mut self) -> Result<String, HpqlError> {
+        match self.bump() {
+            Some(Token {
+                kind: TokenKind::StringLit(s),
+                ..
+            }) => Ok(s.clone()),
+            _ => Err(self.err("expected string literal")),
+        }
+    }
+
+    fn expect_usize(&mut self) -> Result<usize, HpqlError> {
+        match self.bump() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                ..
+            }) => s
+                .parse::<usize>()
+                .map_err(|_| self.err(format!("invalid unsigned integer `{s}`"))),
+            _ => Err(self.err("expected integer literal")),
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Statement, HpqlError> {
+        if self.eat_kw("CREATE") {
+            return self.parse_create();
+        }
+        if self.eat_kw("DROP") {
+            return self.parse_drop();
+        }
+        if self.eat_kw("USE") {
+            return Ok(Statement::UseDatabase {
+                name: self.expect_ident()?,
+            });
+        }
+        if self.eat_kw("SHOW") {
+            return self.parse_show();
+        }
+        if self.eat_kw("GRANT") {
+            return self.parse_grant_or_revoke(true);
+        }
+        if self.eat_kw("REVOKE") {
+            return self.parse_grant_or_revoke(false);
+        }
+        if self.eat_kw("TABLE") {
+            return self.parse_create_table();
+        }
+        if self.eat_kw("GET") {
+            return Ok(Statement::Get(self.parse_get()?));
+        }
+        if self.eat_kw("PUT") {
+            return Ok(Statement::Put(self.parse_put()?));
+        }
+        if self.eat_kw("UPDATE") {
+            return Ok(Statement::Update(self.parse_update()?));
+        }
+        if self.eat_kw("DELETE") {
+            return Ok(Statement::Delete(self.parse_delete()?));
+        }
+        if self.eat_kw("BEGIN") {
+            return Ok(Statement::Begin);
+        }
+        if self.eat_kw("COMMIT") {
+            return Ok(Statement::Commit);
+        }
+        if self.eat_kw("ROLLBACK") {
+            return Ok(Statement::Rollback);
+        }
+        if self.eat_kw("EXPLAIN") {
+            let inner = self.parse_stmt()?;
+            return Ok(Statement::Explain(Box::new(inner)));
+        }
+        Err(self.err("expected statement keyword"))
+    }
+
+    fn parse_create(&mut self) -> Result<Statement, HpqlError> {
+        if self.eat_kw("DATABASE") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::CreateDatabase {
+                name,
+                if_not_exists,
+            })
+        } else if self.eat_kw("USER") {
+            let if_not_exists = self.eat_if_not_exists()?;
+            let (username, host) = self.parse_user_spec()?;
+            self.expect_kw("IDENTIFIED")?;
+            self.expect_kw("BY")?;
+            let password = self.expect_string()?;
+            Ok(Statement::CreateUser {
+                username,
+                host,
+                password,
+                if_not_exists,
+            })
+        } else if self.eat_kw("TABLE") {
+            self.parse_create_table()
+        } else {
+            Err(self.err("expected DATABASE, USER, or TABLE after CREATE"))
+        }
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement, HpqlError> {
+        if self.eat_kw("DATABASE") {
+            let if_exists = self.eat_if_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropDatabase { name, if_exists })
+        } else if self.eat_kw("TABLE") {
+            let if_exists = self.eat_if_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropTable { name, if_exists })
+        } else {
+            Err(self.err("expected DATABASE or TABLE after DROP"))
+        }
+    }
+
+    fn parse_show(&mut self) -> Result<Statement, HpqlError> {
+        if self.eat_kw("DATABASES") {
+            Ok(Statement::ShowDatabases)
+        } else if self.eat_kw("TABLES") {
+            Ok(Statement::ShowTables)
+        } else if self.eat_kw("USERS") {
+            Ok(Statement::ShowUsers)
+        } else if self.eat_kw("INDEXES") {
+            self.expect_kw("ON")?;
+            Ok(Statement::ShowIndexes {
+                table: self.expect_ident()?,
+            })
+        } else {
+            Err(self.err("expected DATABASES, TABLES, USERS, or INDEXES after SHOW"))
+        }
+    }
+
+    fn parse_grant_or_revoke(&mut self, is_grant: bool) -> Result<Statement, HpqlError> {
+        let mut privileges = vec![self.expect_ident()?.to_ascii_uppercase()];
+        while self.eat_kind(&TokenKind::Comma) {
+            privileges.push(self.expect_ident()?.to_ascii_uppercase());
+        }
+        self.expect_kw("ON")?;
+        let database = if self.eat_kind(&TokenKind::Star) {
+            "*".to_owned()
+        } else {
+            self.expect_ident()?
+        };
+        self.expect_kind(&TokenKind::Dot)?;
+        let table = if self.eat_kind(&TokenKind::Star) {
+            "*".to_owned()
+        } else {
+            self.expect_ident()?
+        };
+        if is_grant {
+            self.expect_kw("TO")?;
+        } else {
+            self.expect_kw("FROM")?;
+        }
+        let (username, host) = self.parse_user_spec()?;
+        if is_grant {
+            Ok(Statement::Grant {
+                privileges,
+                database,
+                table,
+                username,
+                host,
+            })
+        } else {
+            Ok(Statement::Revoke {
+                privileges,
+                database,
+                table,
+                username,
+                host,
+            })
+        }
+    }
+
+    fn parse_user_spec(&mut self) -> Result<(String, String), HpqlError> {
+        let username = match self.peek() {
+            Some(Token {
+                kind: TokenKind::StringLit(_),
+                ..
+            }) => self.expect_string()?,
+            _ => self.expect_ident()?,
+        };
+        let host = if self.eat_kind(&TokenKind::At) {
+            match self.peek() {
+                Some(Token {
+                    kind: TokenKind::StringLit(_),
+                    ..
+                }) => self.expect_string()?,
+                _ => self.expect_ident()?,
+            }
+        } else {
+            "%".to_owned()
+        };
+        Ok((username, host))
+    }
+
+    fn eat_if_not_exists(&mut self) -> Result<bool, HpqlError> {
+        if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn eat_if_exists(&mut self) -> Result<bool, HpqlError> {
+        if self.eat_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_create_table(&mut self) -> Result<Statement, HpqlError> {
+        let if_not_exists = self.eat_if_not_exists()?;
+        let name = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LBrace)?;
+
+        let mut columns = Vec::new();
+        let mut indexes = Vec::new();
+        let mut vector_indexes = Vec::new();
+        let mut ttl_column = None;
+
+        while !self.eat_kind(&TokenKind::RBrace) {
+            if self.eat_kw("INDEX") {
+                indexes.push(self.parse_index_def(false)?);
+            } else if self.eat_kw("UNIQUE") {
+                indexes.push(self.parse_index_def(true)?);
+            } else if self.eat_kw("VECTOR") {
+                self.expect_kw("INDEX")?;
+                vector_indexes.push(self.parse_vector_index_def()?);
+            } else if self.eat_kw("TTL") {
+                ttl_column = Some(self.expect_ident()?);
+            } else {
+                columns.push(self.parse_column_def()?);
+            }
+            let _ = self.eat_kind(&TokenKind::Comma);
+        }
+
+        Ok(Statement::CreateTable {
+            table: TableDef {
+                name,
+                columns,
+                indexes,
+                vector_indexes,
+                ttl_column,
+            },
+            if_not_exists,
+        })
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, HpqlError> {
+        let name = self.expect_ident()?;
+        let col_type = self.parse_type_spec()?;
+        let nullable = self.eat_kind(&TokenKind::Question);
+        let mut primary_key = false;
+        let mut unique = false;
+        let mut foreign_key = None;
+
+        loop {
+            if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                primary_key = true;
+            } else if self.eat_kw("UNIQUE") {
+                unique = true;
+            } else if self.eat_kw("DEFAULT") {
+                let _default_expr = self.parse_expr()?;
+            } else if self.eat_kw("CHECK") {
+                self.expect_kind(&TokenKind::LParen)?;
+                let _check_expr = self.parse_expr()?;
+                self.expect_kind(&TokenKind::RParen)?;
+            } else if self.eat_kw("REFERENCES") {
+                foreign_key = Some(self.parse_fk_def()?);
+            } else {
+                break;
+            }
+        }
+
+        Ok(ColumnDef {
+            name,
+            col_type,
+            nullable,
+            primary_key,
+            unique,
+            foreign_key,
+        })
+    }
+
+    fn parse_type_spec(&mut self) -> Result<ColumnType, HpqlError> {
+        let ty = self.expect_ident()?;
+        match ty.to_ascii_lowercase().as_str() {
+            "bool" => Ok(ColumnType::Bool),
+            "i32" => Ok(ColumnType::I32),
+            "i64" => Ok(ColumnType::I64),
+            "f64" => Ok(ColumnType::F64),
+            "bytes" => Ok(ColumnType::Bytes),
+            "uuid" => Ok(ColumnType::Uuid),
+            "uuid7" => Ok(ColumnType::Uuid7),
+            "timestamp" => Ok(ColumnType::Timestamp),
+            "date" => Ok(ColumnType::Date),
+            "json" => Ok(ColumnType::Json),
+            "str" => {
+                let max_len = if self.eat_kind(&TokenKind::LParen) {
+                    let n = u32::try_from(self.expect_usize()?)
+                        .map_err(|_| self.err("string max length overflow"))?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    Some(n)
+                } else {
+                    None
+                };
+                Ok(ColumnType::Str { max_len })
+            }
+            "decimal" => {
+                self.expect_kind(&TokenKind::LParen)?;
+                let precision = u8::try_from(self.expect_usize()?)
+                    .map_err(|_| self.err("decimal precision overflow"))?;
+                self.expect_kind(&TokenKind::Comma)?;
+                let scale = u8::try_from(self.expect_usize()?)
+                    .map_err(|_| self.err("decimal scale overflow"))?;
+                self.expect_kind(&TokenKind::RParen)?;
+                Ok(ColumnType::Decimal { precision, scale })
+            }
+            "enum" => {
+                self.expect_kind(&TokenKind::LParen)?;
+                let mut variants = vec![self.expect_string()?];
+                while self.eat_kind(&TokenKind::Comma) {
+                    variants.push(self.expect_string()?);
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                Ok(ColumnType::Enum(variants))
+            }
+            "vec" => {
+                self.expect_kind(&TokenKind::Lt)?;
+                let elem = self.expect_ident()?;
+                self.expect_kind(&TokenKind::Comma)?;
+                let dim = u32::try_from(self.expect_usize()?)
+                    .map_err(|_| self.err("vector dimension overflow"))?;
+                self.expect_kind(&TokenKind::Gt)?;
+                match elem.to_ascii_lowercase().as_str() {
+                    "f32" => Ok(ColumnType::VecF32(dim)),
+                    "f16" => Ok(ColumnType::VecF16(dim)),
+                    _ => Err(self.err(format!("unsupported vector element type `{elem}`"))),
+                }
+            }
+            _ => Err(self.err(format!("unknown column type `{ty}`"))),
+        }
+    }
+
+    fn parse_fk_def(&mut self) -> Result<ForeignKeyDef, HpqlError> {
+        let target_table = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let target_column = self.expect_ident()?;
+        self.expect_kind(&TokenKind::RParen)?;
+
+        let mut on_delete = FkAction::Restrict;
+        let mut on_update = FkAction::Restrict;
+
+        while self.eat_kw("ON") {
+            let is_delete = if self.eat_kw("DELETE") {
+                true
+            } else if self.eat_kw("UPDATE") {
+                false
+            } else {
+                return Err(self.err("expected DELETE or UPDATE after ON"));
+            };
+            let action = if self.eat_kw("RESTRICT") {
+                FkAction::Restrict
+            } else if self.eat_kw("CASCADE") {
+                FkAction::Cascade
+            } else if self.eat_kw("SET") {
+                self.expect_kw("NULL")?;
+                FkAction::SetNull
+            } else {
+                return Err(self.err("expected RESTRICT, CASCADE, or SET NULL"));
+            };
+            if is_delete {
+                on_delete = action;
+            } else {
+                on_update = action;
+            }
+        }
+
+        Ok(ForeignKeyDef {
+            target_table,
+            target_column,
+            on_delete,
+            on_update,
+        })
+    }
+
+    fn parse_index_def(&mut self, unique: bool) -> Result<IndexDef, HpqlError> {
+        let name = if matches!(self.peek(), Some(Token { kind: TokenKind::LParen, .. })) {
+            String::new()
+        } else {
+            self.expect_ident()?
+        };
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            let order = if self.eat_kw("DESC") {
+                SortOrder::Desc
+            } else {
+                let _ = self.eat_kw("ASC");
+                SortOrder::Asc
+            };
+            columns.push((col, order));
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(IndexDef {
+            name,
+            columns,
+            unique,
+        })
+    }
+
+    fn parse_vector_index_def(&mut self) -> Result<VectorIndexDef, HpqlError> {
+        let name = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let column = self.expect_ident()?;
+        self.expect_kind(&TokenKind::RParen)?;
+        self.expect_kw("USING")?;
+        self.expect_kw("HNSW")?;
+        self.expect_kw("METRIC")?;
+        let metric_kw = self.expect_ident()?;
+        let metric = match metric_kw.to_ascii_lowercase().as_str() {
+            "cosine" => VectorMetric::Cosine,
+            "l2" => VectorMetric::L2,
+            "dot" => VectorMetric::Dot,
+            _ => return Err(self.err(format!("unknown vector metric `{metric_kw}`"))),
+        };
+        Ok(VectorIndexDef {
+            name,
+            column,
+            metric,
+        })
+    }
+
+    fn parse_joins(&mut self) -> Result<Vec<JoinClause>, HpqlError> {
+        let mut joins = Vec::new();
+        while self.is_kw("INNER") || self.is_kw("LEFT") {
+            let kind = if self.eat_kw("INNER") {
+                JoinKind::Inner
+            } else {
+                self.expect_kw("LEFT")?;
+                JoinKind::Left
+            };
+            self.expect_kw("JOIN")?;
+            let join_table = self.expect_ident()?;
+            let join_alias = if self.is_kw("ON") {
+                None
+            } else {
+                Some(self.expect_ident()?)
+            };
+            self.expect_kw("ON")?;
+            let on = self.parse_expr()?;
+            joins.push(JoinClause {
+                kind,
+                table: join_table,
+                alias: join_alias,
+                on,
+            });
+        }
+        Ok(joins)
+    }
+
+    fn parse_near(&mut self) -> Result<Option<NearClause>, HpqlError> {
+        if !self.eat_kw("NEAR") {
+            return Ok(None);
+        }
+        self.expect_kind(&TokenKind::LParen)?;
+        let column = self.expect_ident()?;
+        self.expect_kind(&TokenKind::Comma)?;
+        let query_vec = self.parse_expr()?;
+        self.expect_kind(&TokenKind::Comma)?;
+        self.expect_kw("LIMIT")?;
+        let limit = self.expect_usize()?;
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Some(NearClause {
+            column,
+            query_vec,
+            limit,
+        }))
+    }
+
+    fn parse_after(&mut self) -> Result<Option<String>, HpqlError> {
+        if !self.eat_kw("AFTER") {
+            return Ok(None);
+        }
+        match self.bump() {
+            Some(Token {
+                kind: TokenKind::Param(p) | TokenKind::StringLit(p),
+                ..
+            }) => Ok(Some(p.clone())),
+            _ => Err(self.err("expected cursor parameter or string after AFTER")),
+        }
+    }
+
+    fn parse_get(&mut self) -> Result<GetQuery, HpqlError> {
+        let table = self.expect_ident()?;
+        let mut allow_scan = self.eat_kw("SCAN");
+        let alias = if !allow_scan && self.is_alias_candidate() {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if !allow_scan {
+            allow_scan = self.eat_kw("SCAN");
+        }
+
+        let joins = self.parse_joins()?;
+        let filter = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let near = self.parse_near()?;
+
+        let group_by = if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            let mut cols = vec![self.parse_col_ref()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                cols.push(self.parse_col_ref()?);
+            }
+            cols
+        } else {
+            Vec::new()
+        };
+
+        let mut order_by = self.parse_order_by()?;
+        let mut after = self.parse_after()?;
+        let mut limit = if self.eat_kw("LIMIT") {
+            Some(self.expect_usize()?)
+        } else {
+            None
+        };
+        let mut for_update = if self.eat_kw("FOR") {
+            self.expect_kw("UPDATE")?;
+            true
+        } else {
+            false
+        };
+
+        let select = if self.eat_kw("SELECT") {
+            self.parse_select_list()?
+        } else {
+            vec![SelectItem::Star]
+        };
+
+        if order_by.is_empty() {
+            order_by = self.parse_order_by()?;
+        }
+        if after.is_none() {
+            after = self.parse_after()?;
+        }
+        if limit.is_none() && self.eat_kw("LIMIT") {
+            limit = Some(self.expect_usize()?);
+        }
+        if !for_update && self.eat_kw("FOR") {
+            self.expect_kw("UPDATE")?;
+            for_update = true;
+        }
+
+        Ok(GetQuery {
+            table,
+            alias,
+            allow_scan,
+            joins,
+            filter,
+            near,
+            group_by,
+            order_by,
+            after,
+            limit,
+            for_update,
+            select,
+        })
+    }
+
+    fn is_alias_candidate(&self) -> bool {
+        let Some(Token {
+            kind: TokenKind::Ident(s),
+            ..
+        }) = self.peek()
+        else {
+            return false;
+        };
+        !matches!(
+            s.to_ascii_uppercase().as_str(),
+            "SCAN"
+                | "INNER"
+                | "LEFT"
+                | "WHERE"
+                | "NEAR"
+                | "GROUP"
+                | "ORDER"
+                | "AFTER"
+                | "LIMIT"
+                | "FOR"
+                | "SELECT"
+        )
+    }
+
+    fn parse_order_by(&mut self) -> Result<Vec<OrderItem>, HpqlError> {
+        if !self.eat_kw("ORDER") {
+            return Ok(Vec::new());
+        }
+        self.expect_kw("BY")?;
+        let mut items = Vec::new();
+        loop {
+            let col = self.parse_col_ref()?;
+            let order = if self.eat_kw("DESC") {
+                SortOrder::Desc
+            } else {
+                let _ = self.eat_kw("ASC");
+                SortOrder::Asc
+            };
+            items.push(OrderItem { col, order });
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_select_list(&mut self) -> Result<Vec<SelectItem>, HpqlError> {
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+            if matches!(self.peek(), Some(Token { kind: TokenKind::RBrace, .. })) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem, HpqlError> {
+        if self.eat_kind(&TokenKind::Star) {
+            return Ok(SelectItem::Star);
+        }
+
+        // Detect nested relational projection: `rel { ... }` or `rel(WHERE ...) { ... }`
+        if matches!(self.peek(), Some(Token { kind: TokenKind::Ident(_), .. }))
+            && self.is_nested_select_ahead()
+        {
+            let relation = self.expect_ident()?;
+            let mut filter = None;
+            let mut order_by = Vec::new();
+            let mut limit = None;
+            if self.eat_kind(&TokenKind::LParen) {
+                if self.eat_kw("WHERE") {
+                    filter = Some(self.parse_expr()?);
+                }
+                order_by = self.parse_order_by()?;
+                if self.eat_kw("LIMIT") {
+                    limit = Some(self.expect_usize()?);
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+            self.expect_kind(&TokenKind::LBrace)?;
+            let items = self.parse_select_list()?;
+            self.expect_kind(&TokenKind::RBrace)?;
+            return Ok(SelectItem::Nested(NestedSelect {
+                relation,
+                filter,
+                order_by,
+                limit,
+                items,
+            }));
+        }
+
+        let expr = self.parse_expr()?;
+        let alias = if self.eat_kw("AS") {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    fn is_nested_select_ahead(&self) -> bool {
+        match self.peek_n(1).map(|t| &t.kind) {
+            Some(TokenKind::LBrace) => true,
+            Some(TokenKind::LParen) => {
+                // Scan balanced parens and check if immediately followed by `{`.
+                let mut depth = 0usize;
+                let mut idx = self.pos + 1;
+                while let Some(tok) = self.tokens.get(idx) {
+                    match tok.kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return matches!(
+                                    self.tokens.get(idx + 1).map(|t| &t.kind),
+                                    Some(TokenKind::LBrace)
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
+        let table = self.expect_ident()?;
+        let fields = self.parse_field_block()?;
+
+        let on_conflict = if self.eat_kw("ON") {
+            self.expect_kw("CONFLICT")?;
+            self.expect_kind(&TokenKind::LParen)?;
+            let mut columns = vec![self.expect_ident()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                columns.push(self.expect_ident()?);
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            let action = if self.eat_kw("NOTHING") {
+                ConflictAction::Nothing
+            } else {
+                self.expect_kw("UPDATE")?;
+                ConflictAction::Update(self.parse_field_block()?)
+            };
+            Some(OnConflict { columns, action })
+        } else {
+            None
+        };
+
+        let returning = if self.eat_kw("RETURN") {
+            self.parse_select_list()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(PutQuery {
+            table,
+            fields,
+            on_conflict,
+            returning,
+        })
+    }
+
+    fn parse_field_block(&mut self) -> Result<Vec<(String, Expr)>, HpqlError> {
+        self.expect_kind(&TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.eat_kind(&TokenKind::RBrace) {
+            let name = self.expect_ident()?;
+            if !self.eat_kind(&TokenKind::Colon) {
+                self.expect_kind(&TokenKind::Eq)?;
+            }
+            let expr = self.parse_expr()?;
+            fields.push((name, expr));
+            let _ = self.eat_kind(&TokenKind::Comma);
+        }
+        Ok(fields)
+    }
+
+    fn parse_update(&mut self) -> Result<UpdateQuery, HpqlError> {
+        let table = self.expect_ident()?;
+        let allow_scan = self.eat_kw("SCAN");
+        self.expect_kw("WHERE")?;
+        let filter = self.parse_expr()?;
+        self.expect_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect_kind(&TokenKind::Eq)?;
+            let expr = self.parse_expr()?;
+            assignments.push((col, expr));
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let returning = if self.eat_kw("RETURN") {
+            self.parse_select_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(UpdateQuery {
+            table,
+            allow_scan,
+            filter,
+            assignments,
+            returning,
+        })
+    }
+
+    fn parse_delete(&mut self) -> Result<DeleteQuery, HpqlError> {
+        let table = self.expect_ident()?;
+        let allow_scan = self.eat_kw("SCAN");
+        self.expect_kw("WHERE")?;
+        let filter = self.parse_expr()?;
+        let returning = if self.eat_kw("RETURN") {
+            self.parse_select_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(DeleteQuery {
+            table,
+            allow_scan,
+            filter,
+            returning,
+        })
+    }
+
+    fn parse_col_ref(&mut self) -> Result<ColRef, HpqlError> {
+        let first = self.expect_ident()?;
+        if self.eat_kind(&TokenKind::Dot) {
+            let name = self.expect_ident()?;
+            Ok(ColRef {
+                qualifier: Some(first),
+                name,
+            })
+        } else {
+            Ok(ColRef {
+                qualifier: None,
+                name: first,
+            })
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, HpqlError> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::Or,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let right = self.parse_not()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::And,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr, HpqlError> {
+        if self.eat_kw("NOT") {
+            Ok(Expr::Not(Box::new(self.parse_cmp()?)))
+        } else {
+            self.parse_cmp()
+        }
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
+        let left = self.parse_add()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            self.expect_kw("NULL")?;
+            return Ok(Expr::IsNull {
+                expr: Box::new(left),
+                negated,
+            });
+        }
+        if self.eat_kw("IN") {
+            self.expect_kind(&TokenKind::LParen)?;
+            let mut list = vec![self.parse_expr()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                list.push(self.parse_expr()?);
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::InList {
+                expr: Box::new(left),
+                list,
+            });
+        }
+
+        let op = if self.eat_kind(&TokenKind::Eq) {
+            Some(BinOp::Eq)
+        } else if self.eat_kind(&TokenKind::NotEq) {
+            Some(BinOp::NotEq)
+        } else if self.eat_kind(&TokenKind::Lt) {
+            Some(BinOp::Lt)
+        } else if self.eat_kind(&TokenKind::LtEq) {
+            Some(BinOp::LtEq)
+        } else if self.eat_kind(&TokenKind::Gt) {
+            Some(BinOp::Gt)
+        } else if self.eat_kind(&TokenKind::GtEq) {
+            Some(BinOp::GtEq)
+        } else if self.eat_kw("CONTAINS") {
+            Some(BinOp::Contains)
+        } else if self.eat_kw("STARTS") {
+            self.expect_kw("WITH")?;
+            Some(BinOp::StartsWith)
+        } else {
+            None
+        };
+
+        if let Some(op) = op {
+            let right = self.parse_add()?;
+            Ok(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            })
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_mul()?;
+        loop {
+            let op = if self.eat_kind(&TokenKind::Plus) {
+                BinOp::Add
+            } else if self.eat_kind(&TokenKind::Minus) {
+                BinOp::Sub
+            } else {
+                break;
+            };
+            let right = self.parse_mul()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_primary()?;
+        loop {
+            let op = if self.eat_kind(&TokenKind::Star) {
+                BinOp::Mul
+            } else if self.eat_kind(&TokenKind::Slash) {
+                BinOp::Div
+            } else {
+                break;
+            };
+            let right = self.parse_primary()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, HpqlError> {
+        if self.eat_kind(&TokenKind::LParen) {
+            let expr = self.parse_expr()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(expr);
+        }
+        if self.eat_kind(&TokenKind::LBracket) {
+            return self.parse_vec_literal();
+        }
+        if self.eat_kind(&TokenKind::Minus) {
+            return match self.parse_primary()? {
+                Expr::Int(v) => Ok(Expr::Int(-v)),
+                Expr::Float(v) => Ok(Expr::Float(-v)),
+                other => Ok(Expr::Binary {
+                    left: Box::new(Expr::Int(0)),
+                    op: BinOp::Sub,
+                    right: Box::new(other),
+                }),
+            };
+        }
+        if self.eat_kw("TRUE") {
+            return Ok(Expr::Bool(true));
+        }
+        if self.eat_kw("FALSE") {
+            return Ok(Expr::Bool(false));
+        }
+        if self.eat_kw("NULL") {
+            return Ok(Expr::Null);
+        }
+        if self.eat_kw("EXISTS") {
+            let relation = self.expect_ident()?;
+            self.expect_kind(&TokenKind::LParen)?;
+            let filter = if self.eat_kw("WHERE") {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::Exists { relation, filter });
+        }
+
+        match self.bump() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                ..
+            }) => s
+                .parse::<i64>()
+                .map(Expr::Int)
+                .map_err(|_| self.err(format!("invalid integer `{s}`"))),
+            Some(Token {
+                kind: TokenKind::FloatLit(s),
+                ..
+            }) => s
+                .parse::<f64>()
+                .map(Expr::Float)
+                .map_err(|_| self.err(format!("invalid float `{s}`"))),
+            Some(Token {
+                kind: TokenKind::StringLit(s),
+                ..
+            }) => Ok(Expr::Str(s.clone())),
+            Some(Token {
+                kind: TokenKind::Param(p),
+                ..
+            }) => Ok(Expr::Param(p.clone())),
+            Some(Token {
+                kind: TokenKind::Ident(name),
+                ..
+            }) => {
+                if self.eat_kind(&TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    if !self.eat_kind(&TokenKind::RParen) {
+                        loop {
+                            if self.eat_kind(&TokenKind::Star) {
+                                args.push(Expr::Str("*".to_owned()));
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                            if !self.eat_kind(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect_kind(&TokenKind::RParen)?;
+                    }
+                    Ok(Expr::FuncCall {
+                        name: name.clone(),
+                        args,
+                    })
+                } else if self.eat_kind(&TokenKind::Dot) {
+                    let col = self.expect_ident()?;
+                    Ok(Expr::Col(ColRef {
+                        qualifier: Some(name.clone()),
+                        name: col,
+                    }))
+                } else {
+                    Ok(Expr::Col(ColRef {
+                        qualifier: None,
+                        name: name.clone(),
+                    }))
+                }
+            }
+            _ => Err(self.err("expected expression")),
+        }
+    }
+
+    fn parse_vec_literal(&mut self) -> Result<Expr, HpqlError> {
+        let mut vals = Vec::new();
+        if !self.eat_kind(&TokenKind::RBracket) {
+            loop {
+                let neg = self.eat_kind(&TokenKind::Minus);
+                let val: f32 = match self.bump() {
+                    Some(Token {
+                        kind: TokenKind::IntLit(s) | TokenKind::FloatLit(s),
+                        ..
+                    }) => s
+                        .parse::<f32>()
+                        .map_err(|_| self.err(format!("invalid vector element `{s}`")))?,
+                    _ => return Err(self.err("expected number in vector literal")),
+                };
+                vals.push(if neg { -val } else { val });
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RBracket)?;
+        }
+        Ok(Expr::VecLit(vals))
+    }
+}

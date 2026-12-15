@@ -1,0 +1,234 @@
+#![forbid(unsafe_code)]
+
+//! Abstract Syntax Tree (AST) for HPQL statements and expressions.
+
+use hpql_core::{SortOrder, TableDef};
+
+/// Top-level HPQL statement.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Statement {
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    UseDatabase {
+        name: String,
+    },
+    ShowDatabases,
+    ShowTables,
+    ShowUsers,
+    ShowIndexes {
+        table: String,
+    },
+    CreateUser {
+        username: String,
+        host: String,
+        password: String,
+        if_not_exists: bool,
+    },
+    Grant {
+        privileges: Vec<String>,
+        database: String,
+        table: String,
+        username: String,
+        host: String,
+    },
+    Revoke {
+        privileges: Vec<String>,
+        database: String,
+        table: String,
+        username: String,
+        host: String,
+    },
+    CreateTable {
+        table: TableDef,
+        if_not_exists: bool,
+    },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    Get(GetQuery),
+    Put(PutQuery),
+    Update(UpdateQuery),
+    Delete(DeleteQuery),
+    Begin,
+    Commit,
+    Rollback,
+    Explain(Box<Statement>),
+}
+
+/// Column reference (`col` or `table_alias.col`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColRef {
+    pub qualifier: Option<String>,
+    pub name: String,
+}
+
+/// Join kind supported by HPQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+/// Explicit indexed join clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinClause {
+    pub kind: JoinKind,
+    pub table: String,
+    pub alias: Option<String>,
+    pub on: Expr,
+}
+
+/// Native vector similarity search clause: `NEAR(col, [..]/$p, LIMIT k)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearClause {
+    pub column: String,
+    pub query_vec: Expr,
+    pub limit: usize,
+}
+
+/// Ordering term in `ORDER BY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderItem {
+    pub col: ColRef,
+    pub order: SortOrder,
+}
+
+/// Nested FK relational projection: `orders(WHERE ... ORDER BY ... LIMIT k) { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedSelect {
+    pub relation: String,
+    pub filter: Option<Expr>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<usize>,
+    pub items: Vec<SelectItem>,
+}
+
+/// Item in a `SELECT` or `RETURN` list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Star,
+    Expr { expr: Expr, alias: Option<String> },
+    Nested(NestedSelect),
+}
+
+/// `GET` query statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetQuery {
+    pub table: String,
+    pub alias: Option<String>,
+    pub allow_scan: bool,
+    pub joins: Vec<JoinClause>,
+    pub filter: Option<Expr>,
+    pub near: Option<NearClause>,
+    pub group_by: Vec<ColRef>,
+    pub order_by: Vec<OrderItem>,
+    pub after: Option<String>,
+    pub limit: Option<usize>,
+    pub for_update: bool,
+    pub select: Vec<SelectItem>,
+}
+
+/// Conflict resolution strategy for `PUT ... ON CONFLICT`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictAction {
+    Nothing,
+    Update(Vec<(String, Expr)>),
+}
+
+/// `ON CONFLICT (cols...) ...` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    pub columns: Vec<String>,
+    pub action: ConflictAction,
+}
+
+/// `PUT` (insert / upsert) statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PutQuery {
+    pub table: String,
+    pub fields: Vec<(String, Expr)>,
+    pub on_conflict: Option<OnConflict>,
+    pub returning: Vec<SelectItem>,
+}
+
+/// `UPDATE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateQuery {
+    pub table: String,
+    pub allow_scan: bool,
+    pub filter: Expr,
+    pub assignments: Vec<(String, Expr)>,
+    pub returning: Vec<SelectItem>,
+}
+
+/// `DELETE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteQuery {
+    pub table: String,
+    pub allow_scan: bool,
+    pub filter: Expr,
+    pub returning: Vec<SelectItem>,
+}
+
+/// Binary operators in HPQL expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Contains,
+    StartsWith,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Expression AST node.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    VecLit(Vec<f32>),
+    Param(String),
+    Col(ColRef),
+    Not(Box<Expr>),
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinOp,
+        right: Box<Expr>,
+    },
+    FuncCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Exists {
+        relation: String,
+        filter: Option<Box<Expr>>,
+    },
+}

@@ -2,7 +2,13 @@
 
 //! Lexer, parser, and AST for the HPQL query language.
 
+pub mod ast;
+pub mod parser;
+
 use hpql_core::HpqlError;
+
+pub use ast::Statement;
+pub use parser::{parse_program, parse_statement};
 
 /// Byte span in the source query text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +269,54 @@ mod tests {
         let tokens = tokenize(q)?;
         assert!(tokens.iter().any(|t| t.kind == TokenKind::At));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::StringLit("10.0.0.%".to_owned())));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_ddl_nested_join_and_vector_queries() -> Result<(), HpqlError> {
+        let ddl = r"
+            TABLE products {
+                id uuid7 PRIMARY KEY,
+                category_id uuid7 REFERENCES categories(id) ON DELETE RESTRICT,
+                name str,
+                embedding vec<f32, 3>,
+                INDEX idx_cat (category_id),
+                VECTOR INDEX idx_emb (embedding) USING HNSW METRIC cosine
+            };
+        ";
+        let stmt = parse_statement(ddl)?;
+        assert!(matches!(stmt, Statement::CreateTable { .. }));
+
+        let nested = r"
+            GET users
+              WHERE email = $email
+              SELECT id, name,
+                orders(WHERE status = 'paid' ORDER BY created_at DESC LIMIT 5) {
+                  id, total_cents
+                }
+              LIMIT 1;
+        ";
+        let stmt = parse_statement(nested)?;
+        assert!(matches!(stmt, Statement::Get(_)));
+
+        let hybrid = r"
+            GET products
+              WHERE in_stock = true
+              NEAR(embedding, [0.1, 0.2, 0.3], LIMIT 5)
+              SELECT id, name, _distance;
+        ";
+        let stmt = parse_statement(hybrid)?;
+        assert!(matches!(stmt, Statement::Get(_)));
+
+        let join = r"
+            GET orders o
+              INNER JOIN users u ON o.user_id = u.id
+              WHERE o.status = 'paid'
+              FOR UPDATE
+              SELECT o.id, u.name;
+        ";
+        let stmt = parse_statement(join)?;
+        assert!(matches!(stmt, Statement::Get(_)));
         Ok(())
     }
 }
