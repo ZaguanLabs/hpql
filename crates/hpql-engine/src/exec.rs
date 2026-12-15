@@ -37,6 +37,7 @@ pub enum QueryResult {
         rows: Vec<Row>,
         next_cursor: Option<String>,
         affected: u64,
+        last_insert_id: Option<i64>,
     },
 }
 
@@ -533,6 +534,7 @@ impl Engine {
             rows,
             next_cursor: None,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -556,6 +558,7 @@ impl Engine {
             rows,
             next_cursor: None,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -584,6 +587,7 @@ impl Engine {
             rows,
             next_cursor: None,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -619,6 +623,7 @@ impl Engine {
             rows,
             next_cursor: None,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -1110,8 +1115,7 @@ impl Engine {
                 .get(&pk_col.name)
                 .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?;
             let pk_bytes = encode_key_value(pk_val);
-            let payload = postcard::to_allocvec(&row)
-                .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
+            let payload = encode_row_payload(&row)?;
 
             ops.push(BatchOp::Put {
                 table: data_tbl.clone(),
@@ -1139,8 +1143,7 @@ impl Engine {
         let now = now_micros();
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            let map: RowMap = postcard::from_bytes(&raw)
-                .map_err(|e| HpqlError::Storage(format!("corrupt binary row payload: {e}")))?;
+            let map = decode_row_payload(&raw)?;
             if !Self::is_expired(table, &map, now) {
                 rows.push(map);
             }
@@ -1160,8 +1163,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let map: RowMap = postcard::from_bytes(&raw)
-            .map_err(|e| HpqlError::Storage(format!("corrupt binary row payload: {e}")))?;
+        let map = decode_row_payload(&raw)?;
         if Self::is_expired(table, &map, now_micros()) {
             return Ok(None);
         }
@@ -1245,28 +1247,12 @@ impl Engine {
                             rows: Vec::new(),
                             next_cursor: None,
                             affected: 0,
+                            last_insert_id: None,
                         });
                     }
                     ConflictAction::Update(updates) => {
-                        let mut merged = old.clone();
-                        for (col_name, expr) in updates {
-                            let val = eval_expr(expr, Some(&merged), params)?;
-                            let col_def = tbl
-                                .columns
-                                .iter()
-                                .find(|c| &c.name == col_name)
-                                .ok_or_else(|| {
-                                    HpqlError::Storage(format!("unknown column `{col_name}`"))
-                                })?;
-                            let coerced = coerce_value(
-                                val,
-                                &col_def.col_type,
-                                col_def.nullable,
-                                &col_def.name,
-                            )?;
-                            merged.insert(col_name.clone(), coerced);
-                        }
-                        self.verify_foreign_keys(&session.database, &tbl, &merged)?;
+                        let merged =
+                            self.apply_conflict_updates(&session.database, &tbl, &old, updates, params)?;
                         (merged, Some(old), conflict_pk)
                     }
                 },
@@ -1284,12 +1270,19 @@ impl Engine {
             session.tx_undo.as_mut(),
         )?;
 
+        let last_insert_id = match final_row.get(&pk_col.name) {
+            Some(Value::I64(n)) => Some(*n),
+            Some(Value::I32(n)) => Some(i64::from(*n)),
+            _ => None,
+        };
+
         if q.returning.is_empty() {
             Ok(QueryResult::Rows {
                 columns: Vec::new(),
                 rows: Vec::new(),
                 next_cursor: None,
                 affected: 1,
+                last_insert_id,
             })
         } else {
             let (cols, projected) = self.project_rows(
@@ -1305,8 +1298,32 @@ impl Engine {
                 rows: projected,
                 next_cursor: None,
                 affected: 1,
+                last_insert_id,
             })
         }
+    }
+
+    fn apply_conflict_updates(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        old: &RowMap,
+        updates: &[(String, Expr)],
+        params: &Params,
+    ) -> Result<RowMap, HpqlError> {
+        let mut merged = old.clone();
+        for (col_name, expr) in updates {
+            let val = eval_expr(expr, Some(&merged), params)?;
+            let col_def = tbl
+                .columns
+                .iter()
+                .find(|c| &c.name == col_name)
+                .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+            let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
+            merged.insert(col_name.clone(), coerced);
+        }
+        self.verify_foreign_keys(db, tbl, &merged)?;
+        Ok(merged)
     }
 
     fn populate_auto_pk(
@@ -1449,8 +1466,7 @@ impl Engine {
             }
         }
 
-        let payload = postcard::to_allocvec(new_row)
-            .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
+        let payload = encode_row_payload(new_row)?;
         ops.push(BatchOp::Put {
             table: Self::data_table_name(db, &tbl.name),
             key: pk_bytes.to_vec(),
@@ -1474,9 +1490,7 @@ impl Engine {
                 });
             }
             if let Some(old) = old_row {
-                let old_payload = postcard::to_allocvec(old).map_err(|e| {
-                    HpqlError::Storage(format!("undo row encoding failed: {e}"))
-                })?;
+                let old_payload = encode_row_payload(old)?;
                 undo.push(BatchOp::Put {
                     table: Self::data_table_name(db, &tbl.name),
                     key: pk_bytes.to_vec(),
@@ -1611,6 +1625,7 @@ impl Engine {
             rows: projected,
             next_cursor,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -2016,6 +2031,7 @@ impl Engine {
             rows: out_rows,
             next_cursor: None,
             affected: 0,
+            last_insert_id: None,
         })
     }
 
@@ -2086,6 +2102,7 @@ impl Engine {
                 rows: Vec::new(),
                 next_cursor: None,
                 affected,
+                last_insert_id: None,
             })
         } else {
             let (columns, projected) =
@@ -2095,6 +2112,7 @@ impl Engine {
                 rows: projected,
                 next_cursor: None,
                 affected,
+                last_insert_id: None,
             })
         }
     }
@@ -2134,6 +2152,7 @@ impl Engine {
                 rows: Vec::new(),
                 next_cursor: None,
                 affected,
+                last_insert_id: None,
             })
         } else {
             let (columns, projected) =
@@ -2143,6 +2162,7 @@ impl Engine {
                 rows: projected,
                 next_cursor: None,
                 affected,
+                last_insert_id: None,
             })
         }
     }
@@ -2258,8 +2278,7 @@ impl Engine {
         pk_bytes: &[u8],
         undo: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
-        let old_payload = postcard::to_allocvec(row)
-            .map_err(|e| HpqlError::Storage(format!("undo delete encoding failed: {e}")))?;
+        let old_payload = encode_row_payload(row)?;
         undo.push(BatchOp::Put {
             table: Self::data_table_name(db, &tbl.name),
             key: pk_bytes.to_vec(),
@@ -2274,6 +2293,54 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+const ROW_CODEC_RAW: u8 = 0x00;
+const ROW_CODEC_LZ4: u8 = 0x01;
+const LZ4_MIN_ROW_BYTES: usize = 512;
+
+/// Encodes a row with `postcard` and applies transparent pure-Rust LZ4 compression
+/// when the serialized row is `>= 512` bytes and compresses smaller (ideal for Gitea
+/// CI logs/workflow YAML blobs while keeping small Giggin rows zero-overhead).
+pub(crate) fn encode_row_payload(row: &RowMap) -> Result<Vec<u8>, HpqlError> {
+    let raw = postcard::to_allocvec(row)
+        .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
+    if raw.len() >= LZ4_MIN_ROW_BYTES {
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        if compressed.len() < raw.len() {
+            let mut out = Vec::with_capacity(1 + compressed.len());
+            out.push(ROW_CODEC_LZ4);
+            out.extend_from_slice(&compressed);
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(ROW_CODEC_RAW);
+    out.extend_from_slice(&raw);
+    Ok(out)
+}
+
+/// Decodes a row previously encoded by [`encode_row_payload`] (with backwards compatibility
+/// for untagged legacy `postcard` rows).
+pub(crate) fn decode_row_payload(bytes: &[u8]) -> Result<RowMap, HpqlError> {
+    if let Some((&tag, rest)) = bytes.split_first() {
+        match tag {
+            ROW_CODEC_RAW => {
+                if let Ok(map) = postcard::from_bytes(rest) {
+                    return Ok(map);
+                }
+            }
+            ROW_CODEC_LZ4 => {
+                let plain = lz4_flex::decompress_size_prepended(rest)
+                    .map_err(|e| HpqlError::Storage(format!("lz4 row decompression failed: {e}")))?;
+                return postcard::from_bytes(&plain)
+                    .map_err(|e| HpqlError::Storage(format!("corrupt lz4 row payload: {e}")));
+            }
+            _ => {}
+        }
+    }
+    postcard::from_bytes(bytes)
+        .map_err(|e| HpqlError::Storage(format!("corrupt binary row payload: {e}")))
 }
 
 fn paginate_rows(

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	hpql "github.com/zaguan/hpql/sdk/go"
@@ -66,9 +67,40 @@ func TestGoSDKAndDatabaseSQLBridgeE2E(t *testing.T) {
 		t.Fatalf("sql.Ping: %v", err)
 	}
 
-	// INSERT via standard SQL -> translated to HPQL PUT
-	if _, err := db.ExecContext(ctx, "INSERT INTO `repository` (owner_id, name) VALUES (?, ?)", int64(42), "hpql-go"); err != nil {
+	// INSERT via standard SQL -> translated to HPQL PUT + verifies LastInsertId()
+	res, err := db.ExecContext(ctx, "INSERT INTO `repository` (owner_id, name) VALUES (?, ?)", int64(42), "hpql-go")
+	if err != nil {
 		t.Fatalf("sql INSERT: %v", err)
+	}
+	lid, err := res.LastInsertId()
+	if err != nil || lid != 2 {
+		t.Fatalf("expected LastInsertId()=2, got %d err=%v", lid, err)
+	}
+
+	// XORM-style CREATE TABLE + CREATE INDEX + IN (SELECT ...) subquery + large LZ4 row round-trip via database/sql!
+	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS `action_run` (`id` BIGINT NOT NULL PRIMARY KEY AUTO_INCREMENT, `repo_id` BIGINT NOT NULL, `workflow_yaml` LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"); err != nil {
+		t.Fatalf("sql CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE INDEX idx_action_repo ON `action_run` (`repo_id`)"); err != nil {
+		t.Fatalf("sql CREATE INDEX: %v", err)
+	}
+	bigYAML := strings.Repeat("name: ci-build\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n", 160)
+	if _, err := db.ExecContext(ctx, "INSERT INTO `action_run` (repo_id, workflow_yaml) VALUES (?, ?)", int64(2), bigYAML); err != nil {
+		t.Fatalf("sql INSERT action_run: %v", err)
+	}
+	var gotYAML string
+	if err := db.QueryRowContext(ctx, "SELECT workflow_yaml FROM `action_run` WHERE repo_id = ?", int64(2)).Scan(&gotYAML); err != nil {
+		t.Fatalf("sql SELECT large workflow_yaml: %v", err)
+	}
+	if gotYAML != bigYAML {
+		t.Fatalf("LZ4 large row mismatch: got len %d, want %d", len(gotYAML), len(bigYAML))
+	}
+	var subName string
+	if err := db.QueryRowContext(ctx, "SELECT name FROM `repository` WHERE id IN (SELECT repo_id FROM `action_run`)").Scan(&subName); err != nil {
+		t.Fatalf("sql IN (SELECT ...) subquery: %v", err)
+	}
+	if subName != "hpql-go" {
+		t.Fatalf("expected 'hpql-go' from IN subquery, got %q", subName)
 	}
 
 	// SELECT with LIKE + ORDER BY + LIMIT + OFFSET

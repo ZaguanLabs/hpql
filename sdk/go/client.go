@@ -31,12 +31,13 @@ type Config struct {
 
 // Result represents a response returned from an HPQL query.
 type Result struct {
-	Kind       string // "rows", "message", or "explain"
-	Text       string
-	Columns    []string
-	Rows       [][]any
-	NextCursor string
-	Affected   int64
+	Kind         string // "rows", "message", or "explain"
+	Text         string
+	Columns      []string
+	Rows         [][]any
+	NextCursor   string
+	Affected     int64
+	LastInsertID int64
 }
 
 // Client is a thread-safe `HPQL/1` binary protocol client for `hpqld`.
@@ -249,6 +250,9 @@ func (c *Client) Query(_ context.Context, statement string, params map[string]an
 		}
 		if aff, ok := rowsObj["affected"].(float64); ok {
 			res.Affected = int64(aff)
+		}
+		if lid, ok := rowsObj["last_insert_id"].(float64); ok {
+			res.LastInsertID = int64(lid)
 		}
 		return res, nil
 	}

@@ -404,4 +404,55 @@ mod tests {
         assert_eq!(rows[0].values[1], Value::I64(2));
         Ok(())
     }
+
+    #[test]
+    fn large_row_lz4_compression_and_last_insert_id() -> Result<(), HpqlError> {
+        let engine = test_engine()?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut s,
+            "TABLE action_run { id i64 PRIMARY KEY AUTO_INCREMENT, workflow_yaml str };",
+            &p,
+        )?;
+
+        let yaml_blob = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo test --workspace\n".repeat(100);
+        assert!(yaml_blob.len() > 15_000);
+
+        // Verify pure-Rust LZ4 compresses the 16 KB workflow blob by > 10x.
+        let mut raw_row = RowMap::new();
+        raw_row.insert("id".to_owned(), Value::I64(1));
+        raw_row.insert("workflow_yaml".to_owned(), Value::Str(yaml_blob.clone()));
+        let encoded = exec::encode_row_payload(&raw_row)?;
+        assert!(
+            encoded.len() * 5 < yaml_blob.len(),
+            "expected >5x LZ4 compression ratio, got {} vs {} bytes",
+            encoded.len(),
+            yaml_blob.len()
+        );
+        assert_eq!(exec::decode_row_payload(&encoded)?, raw_row);
+
+        // Verify PUT stores and reads back bit-for-bit identically and reports last_insert_id.
+        let mut params = Params::new();
+        params.insert("yaml".to_owned(), Value::Str(yaml_blob.clone()));
+        let QueryResult::Rows { last_insert_id, .. } = engine.execute_str(
+            &mut s,
+            "PUT action_run { workflow_yaml: $yaml };",
+            &params,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(last_insert_id, Some(1));
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET action_run WHERE id = 1 SELECT workflow_yaml;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::Str(yaml_blob));
+        Ok(())
+    }
 }

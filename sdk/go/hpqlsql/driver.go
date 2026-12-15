@@ -116,7 +116,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err != nil {
 		return nil, err
 	}
-	return &execResult{affected: res.Affected}, nil
+	return &execResult{affected: res.Affected, lastInsertID: res.LastInsertID}, nil
 }
 
 func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -182,10 +182,11 @@ func (t *Tx) Rollback() error {
 }
 
 type execResult struct {
-	affected int64
+	affected     int64
+	lastInsertID int64
 }
 
-func (r *execResult) LastInsertId() (int64, error) { return 0, nil }
+func (r *execResult) LastInsertId() (int64, error) { return r.lastInsertID, nil }
 func (r *execResult) RowsAffected() (int64, error) { return r.affected, nil }
 
 // Rows implements `driver.Rows`.

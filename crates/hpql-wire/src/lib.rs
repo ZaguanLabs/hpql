@@ -106,6 +106,8 @@ pub enum QueryResponse {
         rows: Vec<Row>,
         next_cursor: Option<String>,
         affected: u64,
+        #[serde(default)]
+        last_insert_id: Option<i64>,
     },
 }
 

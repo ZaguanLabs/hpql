@@ -381,11 +381,13 @@ fn execute_authorized(
             rows,
             next_cursor,
             affected,
+            last_insert_id,
         } => QueryResponse::Rows {
             columns,
             rows,
             next_cursor,
             affected,
+            last_insert_id,
         },
     })
 }

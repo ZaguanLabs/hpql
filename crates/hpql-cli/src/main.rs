@@ -289,6 +289,7 @@ fn print_query_result(res: &QueryResult) {
             rows,
             next_cursor,
             affected,
+            ..
         } => print_rows(columns, rows, next_cursor.as_deref(), *affected),
     }
 }
@@ -302,6 +303,7 @@ fn print_wire_response(res: &QueryResponse) {
             rows,
             next_cursor,
             affected,
+            ..
         } => print_rows(columns, rows, next_cursor.as_deref(), *affected),
         _ => println!("{res:?}"),
     }
