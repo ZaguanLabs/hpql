@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! `redb`-backed implementation of [`StorageEngine`] supporting both
-//! encrypted on-disk persistence and in-memory testing.
+//! `redb`-backed implementation of [`StorageEngine`] supporting encrypted on-disk
+//! persistence, in-memory testing, and **group-commit write batching**.
+//!
+//! Concurrent writers enqueue batches to a single dedicated commit thread that drains
+//! all pending batches into one `redb::WriteTransaction` and a single `fsync`, drastically
+//! reducing encrypted page write amplification while preserving full ACID durability.
 
 use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use hpql_core::HpqlError;
 use hpql_crypto::MasterKey;
@@ -11,9 +17,17 @@ use redb::{Database, TableDefinition, backends::InMemoryBackend};
 
 use crate::{BatchOp, KvPairs, StorageEngine, encrypted::EncryptedFileBackend};
 
-/// `redb`-backed ACID storage engine.
+const MAX_GROUP_COMMIT_BATCH: usize = 64;
+
+struct CommitRequest {
+    ops: Vec<BatchOp>,
+    reply: mpsc::SyncSender<Result<(), HpqlError>>,
+}
+
+/// `redb`-backed ACID storage engine with group-commit write batching.
 pub struct RedbStorage {
-    db: Database,
+    db: Arc<Database>,
+    writer_tx: mpsc::Sender<CommitRequest>,
 }
 
 impl std::fmt::Debug for RedbStorage {
@@ -23,6 +37,18 @@ impl std::fmt::Debug for RedbStorage {
 }
 
 impl RedbStorage {
+    fn from_database(db: Database) -> Self {
+        let db = Arc::new(db);
+        let (writer_tx, writer_rx) = mpsc::channel::<CommitRequest>();
+        let writer_db = Arc::clone(&db);
+
+        let _ = thread::Builder::new()
+            .name("hpql-group-commit".to_owned())
+            .spawn(move || group_commit_loop(&writer_db, &writer_rx));
+
+        Self { db, writer_tx }
+    }
+
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` with a bounded cache.
     pub fn open_encrypted_with_cache(
         path: impl AsRef<Path>,
@@ -35,7 +61,7 @@ impl RedbStorage {
             .set_cache_size(cache_bytes)
             .create_with_backend(backend)
             .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
-        Ok(Self { db })
+        Ok(Self::from_database(db))
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` (default 64 MiB cache).
@@ -51,8 +77,56 @@ impl RedbStorage {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .map_err(|e| HpqlError::Storage(format!("failed to create in-memory database: {e}")))?;
-        Ok(Self { db })
+        Ok(Self::from_database(db))
     }
+}
+
+fn group_commit_loop(db: &Database, rx: &mpsc::Receiver<CommitRequest>) {
+    let mut group: Vec<CommitRequest> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+
+    while let Ok(first) = rx.recv() {
+        group.clear();
+        group.push(first);
+        while group.len() < MAX_GROUP_COMMIT_BATCH {
+            match rx.try_recv() {
+                Ok(req) => group.push(req),
+                Err(_) => break,
+            }
+        }
+
+        let res = apply_group_tx(db, &group);
+        for req in group.drain(..) {
+            let outcome = match &res {
+                Ok(()) => Ok(()),
+                Err(msg) => Err(HpqlError::Storage(msg.clone())),
+            };
+            let _ = req.reply.send(outcome);
+        }
+    }
+}
+
+fn apply_group_tx(db: &Database, group: &[CommitRequest]) -> Result<(), String> {
+    let write_tx = db.begin_write().map_err(|e| e.to_string())?;
+    for req in group {
+        for op in &req.ops {
+            match op {
+                BatchOp::Put { table, key, value } => {
+                    let def: TableDefinition<'_, &[u8], &[u8]> =
+                        TableDefinition::new(table.as_str());
+                    let mut tbl = write_tx.open_table(def).map_err(|e| e.to_string())?;
+                    tbl.insert(key.as_slice(), value.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+                BatchOp::Delete { table, key } => {
+                    let def: TableDefinition<'_, &[u8], &[u8]> =
+                        TableDefinition::new(table.as_str());
+                    let mut tbl = write_tx.open_table(def).map_err(|e| e.to_string())?;
+                    tbl.remove(key.as_slice()).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    write_tx.commit().map_err(|e| e.to_string())
 }
 
 impl StorageEngine for RedbStorage {
@@ -75,40 +149,21 @@ impl StorageEngine for RedbStorage {
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
-        let write_tx = self
-            .db
-            .begin_write()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        {
-            let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-            let mut tbl = write_tx
-                .open_table(def)
-                .map_err(|e| HpqlError::Storage(e.to_string()))?;
-            tbl.insert(key, value)
-                .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        }
-        write_tx
-            .commit()
-            .map_err(|e| HpqlError::Storage(e.to_string()))
+        self.apply_batch(&[BatchOp::Put {
+            table: table.to_owned(),
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }])
     }
 
     fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError> {
-        let write_tx = self
-            .db
-            .begin_write()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        let existed = {
-            let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-            let mut tbl = write_tx
-                .open_table(def)
-                .map_err(|e| HpqlError::Storage(e.to_string()))?;
-            tbl.remove(key)
-                .map_err(|e| HpqlError::Storage(e.to_string()))?
-                .is_some()
-        };
-        write_tx
-            .commit()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let existed = self.get(table, key)?.is_some();
+        if existed {
+            self.apply_batch(&[BatchOp::Delete {
+                table: table.to_owned(),
+                key: key.to_vec(),
+            }])?;
+        }
         Ok(existed)
     }
 
@@ -147,34 +202,15 @@ impl StorageEngine for RedbStorage {
         if ops.is_empty() {
             return Ok(());
         }
-        let write_tx = self
-            .db
-            .begin_write()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        for op in ops {
-            match op {
-                BatchOp::Put { table, key, value } => {
-                    let def: TableDefinition<'_, &[u8], &[u8]> =
-                        TableDefinition::new(table.as_str());
-                    let mut tbl = write_tx
-                        .open_table(def)
-                        .map_err(|e| HpqlError::Storage(e.to_string()))?;
-                    tbl.insert(key.as_slice(), value.as_slice())
-                        .map_err(|e| HpqlError::Storage(e.to_string()))?;
-                }
-                BatchOp::Delete { table, key } => {
-                    let def: TableDefinition<'_, &[u8], &[u8]> =
-                        TableDefinition::new(table.as_str());
-                    let mut tbl = write_tx
-                        .open_table(def)
-                        .map_err(|e| HpqlError::Storage(e.to_string()))?;
-                    tbl.remove(key.as_slice())
-                        .map_err(|e| HpqlError::Storage(e.to_string()))?;
-                }
-            }
-        }
-        write_tx
-            .commit()
-            .map_err(|e| HpqlError::Storage(e.to_string()))
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(CommitRequest {
+                ops: ops.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| HpqlError::Storage("group-commit writer thread stopped".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| HpqlError::Storage("group-commit writer dropped reply".to_owned()))?
     }
 }

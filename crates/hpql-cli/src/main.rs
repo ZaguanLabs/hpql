@@ -125,9 +125,15 @@ enum Command {
     },
     /// Run built-in latency and throughput benchmarks against `hpqld`.
     Bench {
-        /// HPQL query to benchmark (defaults to `SHOW TABLES;`).
+        /// HPQL read query to benchmark (defaults to `SHOW TABLES;`).
         #[arg(short = 'q', long, default_value = "SHOW TABLES;")]
         query: String,
+        /// Optional HPQL write query (`PUT` / `UPDATE`) for mixed or write-only benchmarks.
+        #[arg(short = 'w', long)]
+        write_query: Option<String>,
+        /// Percentage of requests that execute `--write-query` (`0..=100`, default `0`).
+        #[arg(long, default_value_t = 0)]
+        write_ratio: u8,
         /// Number of concurrent worker tasks.
         #[arg(short = 'c', long, default_value_t = 16)]
         concurrency: usize,
@@ -349,10 +355,20 @@ async fn run_remote_repl(cfg: &ClientConfig) -> Result<()> {
     Ok(())
 }
 
-async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests: usize) -> Result<()> {
+async fn run_bench(
+    cfg: &ClientConfig,
+    read_query: &str,
+    write_query: Option<&str>,
+    write_ratio: u8,
+    concurrency: usize,
+    requests: usize,
+) -> Result<()> {
     let workers = concurrency.max(1);
     let per_worker = (requests / workers).max(1);
-    let total_planned = workers * per_worker;
+    let ratio = usize::from(write_ratio.min(100));
+    if ratio > 0 && write_query.is_none() {
+        bail!("--write-ratio > 0 requires --write-query");
+    }
 
     // Connect and authenticate all workers first (matching mysqlslap / pgbench methodology).
     let connect_start = Instant::now();
@@ -364,48 +380,73 @@ async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests
 
     let barrier = Arc::new(tokio::sync::Barrier::new(workers + 1));
     let mut handles = Vec::with_capacity(workers);
-    for mut client in clients {
-        let w_query = query.to_owned();
+    for (wid, mut client) in clients.into_iter().enumerate() {
+        let r_query = read_query.to_owned();
+        let w_query = write_query.map(ToOwned::to_owned);
         let w_barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            let mut latencies_us = Vec::with_capacity(per_worker);
+            let mut read_lat = Vec::new();
+            let mut write_lat = Vec::new();
             w_barrier.wait().await;
-            for _ in 0..per_worker {
+            for step in 0..per_worker {
+                let is_write = ratio > 0 && ((step + wid) % 100) < ratio;
+                let stmt = if is_write {
+                    w_query.as_deref().unwrap_or(&r_query)
+                } else {
+                    &r_query
+                };
                 let t0 = Instant::now();
-                let _ = client.query(&w_query, HashMap::new()).await?;
-                latencies_us.push(t0.elapsed().as_micros());
+                let _ = client.query(stmt, HashMap::new()).await?;
+                let us = t0.elapsed().as_micros();
+                if is_write {
+                    write_lat.push(us);
+                } else {
+                    read_lat.push(us);
+                }
             }
             client.close().await?;
-            Ok::<Vec<u128>, anyhow::Error>(latencies_us)
+            Ok::<(Vec<u128>, Vec<u128>), anyhow::Error>((read_lat, write_lat))
         }));
     }
 
     barrier.wait().await;
     let started = Instant::now();
-    let mut all_lat = Vec::with_capacity(total_planned);
+    let mut read_lat = Vec::new();
+    let mut write_lat = Vec::new();
     for h in handles {
-        all_lat.extend(h.await??);
+        let (r, w) = h.await??;
+        read_lat.extend(r);
+        write_lat.extend(w);
     }
     let elapsed = started.elapsed();
-    all_lat.sort_unstable();
-
-    let p50 = all_lat[all_lat.len() / 2];
-    let p95 = all_lat[(all_lat.len() * 95) / 100];
-    let p99 = all_lat[(all_lat.len() * 99) / 100];
+    let total = read_lat.len() + write_lat.len();
     #[allow(clippy::cast_precision_loss)]
-    let rps = (all_lat.len() as f64) / elapsed.as_secs_f64();
+    let rps = (total as f64) / elapsed.as_secs_f64();
 
     println!(
-        "hpql bench: {} reqs across {} workers in {:.4}s (connect/auth={}ms) -> {:.0} req/s | p50={}µs p95={}µs p99={}µs",
-        all_lat.len(),
-        workers,
+        "hpql bench: {total} reqs ({} reads, {} writes) across {workers} workers in {:.4}s (connect/auth={connect_ms}ms) -> {rps:.0} req/s",
+        read_lat.len(),
+        write_lat.len(),
         elapsed.as_secs_f64(),
-        connect_ms,
-        rps,
-        p50,
-        p95,
-        p99
     );
+    if !read_lat.is_empty() {
+        read_lat.sort_unstable();
+        println!(
+            "  reads : p50={}µs p95={}µs p99={}µs",
+            read_lat[read_lat.len() / 2],
+            read_lat[(read_lat.len() * 95) / 100],
+            read_lat[(read_lat.len() * 99) / 100],
+        );
+    }
+    if !write_lat.is_empty() {
+        write_lat.sort_unstable();
+        println!(
+            "  writes: p50={}µs p95={}µs p99={}µs",
+            write_lat[write_lat.len() / 2],
+            write_lat[(write_lat.len() * 95) / 100],
+            write_lat[(write_lat.len() * 99) / 100],
+        );
+    }
     Ok(())
 }
 
@@ -713,10 +754,20 @@ async fn main() -> Result<()> {
         } => handle_codegen(target, schema, output.as_deref())?,
         Command::Bench {
             query,
+            write_query,
+            write_ratio,
             concurrency,
             requests,
         } => {
-            run_bench(&build_client_config(&args), query, *concurrency, *requests).await?;
+            run_bench(
+                &build_client_config(&args),
+                query,
+                write_query.as_deref(),
+                *write_ratio,
+                *concurrency,
+                *requests,
+            )
+            .await?;
         }
     }
 

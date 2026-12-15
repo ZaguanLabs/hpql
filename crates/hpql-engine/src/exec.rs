@@ -64,11 +64,13 @@ enum AccessPlan {
 }
 
 type VectorIndexMap = HashMap<(String, String, String), Arc<FlatVectorIndex>>;
+type TableCacheMap = HashMap<(String, String), Arc<TableDef>>;
 
 /// Core `hpql` execution engine.
 pub struct Engine {
     storage: Arc<dyn StorageEngine>,
     catalog: RwLock<Catalog>,
+    table_cache: RwLock<TableCacheMap>,
     vectors: RwLock<VectorIndexMap>,
 }
 
@@ -85,6 +87,7 @@ impl Engine {
         let engine = Self {
             storage,
             catalog: RwLock::new(catalog),
+            table_cache: RwLock::new(HashMap::new()),
             vectors: RwLock::new(HashMap::new()),
         };
         engine.rebuild_vector_indexes()?;
@@ -322,20 +325,46 @@ impl Engine {
         out
     }
 
-    fn get_table(&self, db: &str, table: &str) -> Result<TableDef, HpqlError> {
-        let cat = self
-            .catalog
-            .read()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
-        let db_meta = cat
-            .databases
-            .get(db)
-            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
-        db_meta
-            .tables
-            .get(table)
-            .cloned()
-            .ok_or_else(|| HpqlError::Storage(format!("table `{db}.{table}` does not exist")))
+    fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
+        let key = (db.to_owned(), table.to_owned());
+        if let Ok(cache) = self.table_cache.read()
+            && let Some(def) = cache.get(&key)
+        {
+            return Ok(Arc::clone(def));
+        }
+        let def = {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let db_meta = cat
+                .databases
+                .get(db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            let tbl = db_meta
+                .tables
+                .get(table)
+                .cloned()
+                .ok_or_else(|| HpqlError::Storage(format!("table `{db}.{table}` does not exist")))?;
+            Arc::new(tbl)
+        };
+        if let Ok(mut cache) = self.table_cache.write() {
+            cache.insert(key, Arc::clone(&def));
+        }
+        Ok(def)
+    }
+
+    fn invalidate_table_cache(&self, db: &str, table: Option<&str>) {
+        if let Ok(mut cache) = self.table_cache.write() {
+            match table {
+                Some(t) => {
+                    cache.remove(&(db.to_owned(), t.to_owned()));
+                }
+                None => {
+                    cache.retain(|(d, _), _| d != db);
+                }
+            }
+        }
     }
 
     fn rebuild_vector_indexes(&self) -> Result<(), HpqlError> {
@@ -428,6 +457,7 @@ impl Engine {
             )));
         }
         cat.save(self.storage.as_ref())?;
+        self.invalidate_table_cache(name, None);
         Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")))
     }
 
@@ -710,6 +740,7 @@ impl Engine {
 
         db.tables.insert(table.name.clone(), table.clone());
         cat.save(self.storage.as_ref())?;
+        self.invalidate_table_cache(&session.database, Some(&table.name));
         Ok(QueryResult::Message(format!(
             "CREATED TABLE `{}`",
             table.name
@@ -738,6 +769,7 @@ impl Engine {
             return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
         }
         cat.save(self.storage.as_ref())?;
+        self.invalidate_table_cache(&session.database, Some(name));
         Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")))
     }
 
@@ -1557,7 +1589,7 @@ impl Engine {
         )))
     }
 
-    fn resolve_nested_table(&self, db: &str, parent_tbl: &TableDef, relation: &str) -> Result<TableDef, HpqlError> {
+    fn resolve_nested_table(&self, db: &str, parent_tbl: &TableDef, relation: &str) -> Result<Arc<TableDef>, HpqlError> {
         if let Ok(t) = self.get_table(db, relation) {
             return Ok(t);
         }

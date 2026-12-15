@@ -8,11 +8,12 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use hpql_core::HpqlError;
-use hpql_engine::{Engine, QueryResult, Session};
+use hpql_engine::{Engine, QueryResult, Session, UserRecord};
 use hpql_lang::{Statement, parse_statement};
 use hpql_wire::{
     AuthOk, AuthRequest, ErrorResponse, Frame, Opcode, QueryRequest, QueryResponse, read_frame,
@@ -24,18 +25,41 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
-static AUTH_CONCURRENCY: OnceLock<Semaphore> = OnceLock::new();
+static AUTH_WORKER: OnceLock<mpsc::Sender<AuthJob>> = OnceLock::new();
 static PLAN_CACHE: OnceLock<RwLock<HashMap<String, Arc<Statement>>>> = OnceLock::new();
 const MAX_CACHED_PLANS: usize = 4096;
 
-fn auth_semaphore() -> &'static Semaphore {
-    AUTH_CONCURRENCY.get_or_init(|| Semaphore::new(4))
+struct AuthJob {
+    engine: Arc<Engine>,
+    username: String,
+    password: String,
+    client_host: String,
+    reply: oneshot::Sender<Result<UserRecord, HpqlError>>,
+}
+
+/// Dedicated single-thread `Argon2id` auth worker preventing per-thread glibc arena
+/// proliferation (keeps peak auth scratch memory bounded to ~20 MiB regardless of CPU count).
+fn auth_worker() -> &'static mpsc::Sender<AuthJob> {
+    AUTH_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<AuthJob>();
+        let _ = thread::Builder::new()
+            .name("hpql-auth".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let res =
+                        job.engine
+                            .authenticate(&job.username, &job.password, &job.client_host);
+                    let _ = job.reply.send(res);
+                }
+            });
+        tx
+    })
 }
 
 fn parse_cached(statement: &str) -> Result<Arc<Statement>, HpqlError> {
@@ -221,17 +245,17 @@ where
     }
     let auth_req: AuthRequest = auth_frame.decode_json()?;
     let user = {
-        let _permit = auth_semaphore()
-            .acquire()
-            .await
+        let (reply_tx, reply_rx) = oneshot::channel();
+        auth_worker()
+            .send(AuthJob {
+                engine: Arc::clone(&engine),
+                username: auth_req.username.clone(),
+                password: auth_req.password.clone(),
+                client_host: client_host.to_owned(),
+                reply: reply_tx,
+            })
             .map_err(|_| HpqlError::AuthFailed)?;
-        let eng = Arc::clone(&engine);
-        let u = auth_req.username.clone();
-        let p = auth_req.password.clone();
-        let h = client_host.to_owned();
-        let verified = tokio::task::spawn_blocking(move || eng.authenticate(&u, &p, &h))
-            .await
-            .map_err(|_| HpqlError::AuthFailed)?;
+        let verified = reply_rx.await.map_err(|_| HpqlError::AuthFailed)?;
         let Ok(user) = verified else {
             send_error(&mut stream, auth_frame.stream_id, 401, "authentication failed").await?;
             return Ok(());

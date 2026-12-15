@@ -15,8 +15,12 @@ use hpql_server::{
     spawn_unix_accept_loop,
 };
 use hpql_storage::RedbStorage;
+use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 /// `hpqld` — lean, secure, Rust-native relational + vector database server.
 #[derive(Debug, Parser)]

@@ -22,6 +22,7 @@ hpql-engine.workspace = true
 hpql-lang.workspace = true
 hpql-storage.workspace = true
 hpql-wire.workspace = true
+mimalloc.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 tokio.workspace = true
