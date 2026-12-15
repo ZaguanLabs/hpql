@@ -195,6 +195,32 @@ impl StorageEngine for RedbStorage {
         Ok(value)
     }
 
+    fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_tx = self
+            .db
+            .begin_read()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match read_tx.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = tbl
+                .get(k.as_slice())
+                .map_err(|e| HpqlError::Storage(e.to_string()))?
+            {
+                out.push(v.value().to_vec());
+            }
+        }
+        Ok(out)
+    }
+
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
         self.apply_batch(&[BatchOp::Put {
             table: table.to_owned(),
@@ -286,6 +312,56 @@ impl StorageEngine for RedbStorage {
                     && rows.len() >= lim
                 {
                     break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn scan_index_multi_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_tx = self
+            .db
+            .begin_read()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
+        let idx_tbl = match read_tx.open_table(idx_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
+        let data_tbl = match read_tx.open_table(data_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+
+        let mut rows = Vec::with_capacity(prefixes.len());
+        let mut seen_pks = std::collections::HashSet::new();
+        for prefix in prefixes {
+            let iter = idx_tbl
+                .range(prefix.as_slice()..)
+                .map_err(|e| HpqlError::Storage(e.to_string()))?;
+            for entry in iter {
+                let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+                if !k.value().starts_with(prefix) {
+                    break;
+                }
+                let pk_bytes = pk.value();
+                if seen_pks.insert(pk_bytes.to_vec())
+                    && let Some(raw) = data_tbl
+                        .get(pk_bytes)
+                        .map_err(|e| HpqlError::Storage(e.to_string()))?
+                {
+                    rows.push(raw.value().to_vec());
                 }
             }
         }

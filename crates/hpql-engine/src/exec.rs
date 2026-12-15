@@ -64,9 +64,27 @@ impl Default for Session {
 /// Chosen physical access path for a query.
 #[derive(Debug, Clone)]
 enum AccessPlan {
-    PkLookup { key_val: Value },
-    IndexScan { index_name: String, index_col: String, prefix_val: Value },
-    VectorSearch { index_name: String, column: String, metric: VectorMetric, limit: usize },
+    PkLookup {
+        key_val: Value,
+    },
+    PkMultiLookup {
+        key_vals: Vec<Value>,
+    },
+    IndexScan {
+        index_name: String,
+        index_col: String,
+        prefix_vals: Vec<Value>,
+    },
+    IndexMultiScan {
+        index_name: String,
+        prefixes: Vec<Vec<Value>>,
+    },
+    VectorSearch {
+        index_name: String,
+        column: String,
+        metric: VectorMetric,
+        limit: usize,
+    },
     FullScan,
 }
 
@@ -1038,25 +1056,23 @@ impl Engine {
 
         let pk_col = Self::pk_col(table)?;
         let eq_preds = filter.map_or_else(Vec::new, |f| collect_eq_predicates(f, params));
+        let in_preds = filter.map_or_else(Vec::new, |f| collect_in_predicates(f, params));
 
-        // 1. Primary key exact lookup
+        // 1. Primary key exact or IN-list lookup
         if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
             return Ok(AccessPlan::PkLookup {
                 key_val: val.clone(),
             });
         }
+        if let Some((_, vals)) = in_preds.iter().find(|(col, _)| col == &pk_col.name) {
+            return Ok(AccessPlan::PkMultiLookup {
+                key_vals: vals.clone(),
+            });
+        }
 
-        // 2. Secondary or unique index leading-column lookup
-        for idx in Self::all_indexes(table) {
-            if let Some((lead_col, _)) = idx.columns.first()
-                && let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == lead_col)
-            {
-                return Ok(AccessPlan::IndexScan {
-                    index_name: idx.name,
-                    index_col: lead_col.clone(),
-                    prefix_val: val.clone(),
-                });
-            }
+        // 2. Best secondary or unique index (multi-column composite prefix + trailing IN-list + selectivity scoring)
+        if let Some(best) = select_best_index_plan(table, &eq_preds, &in_preds) {
+            return Ok(best);
         }
 
         // 3. Explicit full scan or non-strict mode
@@ -1092,8 +1108,24 @@ impl Engine {
                 )?;
                 let plan_desc = match &plan {
                     AccessPlan::PkLookup { .. } => "PK_LOOKUP".to_owned(),
-                    AccessPlan::IndexScan { index_name, .. } => {
-                        format!("INDEX_SCAN USING {index_name}")
+                    AccessPlan::PkMultiLookup { key_vals } => {
+                        format!("PK_MULTI_LOOKUP (keys={})", key_vals.len())
+                    }
+                    AccessPlan::IndexScan {
+                        index_name,
+                        prefix_vals,
+                        ..
+                    } => {
+                        format!("INDEX_SCAN USING {index_name} (cols={})", prefix_vals.len())
+                    }
+                    AccessPlan::IndexMultiScan {
+                        index_name,
+                        prefixes,
+                    } => {
+                        format!(
+                            "INDEX_MULTI_SCAN USING {index_name} (prefixes={})",
+                            prefixes.len()
+                        )
                     }
                     AccessPlan::VectorSearch {
                         index_name,
@@ -1288,9 +1320,12 @@ impl Engine {
         key
     }
 
-    fn encode_index_prefix(val: &Value) -> Vec<u8> {
-        let mut key = encode_key_value(val);
-        key.push(0x00);
+    fn encode_index_prefix_vals(vals: &[Value]) -> Vec<u8> {
+        let mut key = Vec::new();
+        for val in vals {
+            key.extend_from_slice(&encode_key_value(val));
+            key.push(0x00);
+        }
         key
     }
 
@@ -1523,7 +1558,7 @@ impl Engine {
                 && let Some(val) = row.get(lead_col)
                 && !matches!(val, Value::Null)
             {
-                let prefix = Self::encode_index_prefix(val);
+                let prefix = Self::encode_index_prefix_vals(std::slice::from_ref(val));
                 let hits = self
                     .storage
                     .scan_prefix(&Self::idx_table_name(db, &tbl.name, &idx.name), &prefix)?;
@@ -1805,27 +1840,49 @@ impl Engine {
                     .into_iter()
                     .collect())
             }
+            AccessPlan::PkMultiLookup { key_vals } => {
+                let pk_col = Self::pk_col(tbl)?;
+                let mut keys = Vec::with_capacity(key_vals.len());
+                for kv in key_vals {
+                    if let Ok(coerced) =
+                        coerce_value(kv.clone(), &pk_col.col_type, false, &pk_col.name)
+                    {
+                        keys.push(encode_key_value(&coerced));
+                    }
+                }
+                let raw_rows = self
+                    .storage
+                    .get_many(&Self::data_table_name(db, &tbl.name), &keys)?;
+                decode_live_rows(tbl, &raw_rows)
+            }
             AccessPlan::IndexScan {
                 index_name,
-                prefix_val,
+                prefix_vals,
                 ..
             } => {
-                let prefix = Self::encode_index_prefix(prefix_val);
+                let prefix = Self::encode_index_prefix_vals(prefix_vals);
                 let raw_rows = self.storage.scan_index_lookup(
                     &Self::idx_table_name(db, &tbl.name, index_name),
                     &Self::data_table_name(db, &tbl.name),
                     &prefix,
                     index_limit,
                 )?;
-                let now = now_micros();
-                let mut rows = Vec::with_capacity(raw_rows.len());
-                for raw in raw_rows {
-                    let map = decode_row_for_table(tbl, &raw)?;
-                    if !Self::is_expired(tbl, &map, now) {
-                        rows.push(map);
-                    }
-                }
-                Ok(rows)
+                decode_live_rows(tbl, &raw_rows)
+            }
+            AccessPlan::IndexMultiScan {
+                index_name,
+                prefixes,
+            } => {
+                let encoded: Vec<Vec<u8>> = prefixes
+                    .iter()
+                    .map(|vals| Self::encode_index_prefix_vals(vals))
+                    .collect();
+                let raw_rows = self.storage.scan_index_multi_lookup(
+                    &Self::idx_table_name(db, &tbl.name, index_name),
+                    &Self::data_table_name(db, &tbl.name),
+                    &encoded,
+                )?;
+                decode_live_rows(tbl, &raw_rows)
             }
             AccessPlan::VectorSearch { column, limit, .. } => {
                 let near_clause = near.ok_or_else(|| {
@@ -1874,6 +1931,51 @@ impl Engine {
         let right_tbl = self.get_table(db, &join.table)?;
         let right_rows = self.scan_table_rows(db, &right_tbl)?;
         let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+
+        // Fast O(N + M) hash join when `ON` contains an equijoin between a left and right column.
+        if let Some((left_col, right_col)) = extract_equijoin_cols(&join.on, right_prefix, &join.table) {
+            let mut hash_map: HashMap<Vec<u8>, Vec<&RowMap>> =
+                HashMap::with_capacity(right_rows.len());
+            for rrow in &right_rows {
+                if let Some(rv) = rrow.get(&right_col.name)
+                    && !matches!(rv, Value::Null)
+                {
+                    hash_map
+                        .entry(encode_key_value(rv))
+                        .or_default()
+                        .push(rrow);
+                }
+            }
+
+            let mut out = Vec::with_capacity(left_rows.len());
+            for lrow in left_rows {
+                let lv = resolve_col(&left_col, Some(lrow));
+                let mut matched = false;
+                if !matches!(lv, Value::Null)
+                    && let Some(bucket) = hash_map.get(&encode_key_value(&lv))
+                {
+                    for rrow in bucket {
+                        let mut combined = lrow.clone();
+                        for (k, v) in *rrow {
+                            combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                            combined.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        if is_truthy(&eval_expr(&join.on, Some(&combined), params)?) {
+                            matched = true;
+                            out.push(combined);
+                        }
+                    }
+                }
+                if !matched && join.kind == JoinKind::Left {
+                    let mut combined = lrow.clone();
+                    for col in &right_tbl.columns {
+                        combined.insert(format!("{right_prefix}.{}", col.name), Value::Null);
+                    }
+                    out.push(combined);
+                }
+            }
+            return Ok(out);
+        }
 
         let mut out = Vec::new();
         for lrow in left_rows {
@@ -2940,5 +3042,195 @@ fn expr_has_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_subquery)
         }
         _ => false,
+    }
+}
+
+fn decode_live_rows(tbl: &TableDef, raw_rows: &[Vec<u8>]) -> Result<Vec<RowMap>, HpqlError> {
+    let now = now_micros();
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for raw in raw_rows {
+        let map = decode_row_for_table(tbl, raw)?;
+        if !Engine::is_expired(tbl, &map, now) {
+            rows.push(map);
+        }
+    }
+    Ok(rows)
+}
+
+fn collect_in_predicates(expr: &Expr, params: &Params) -> Vec<(String, Vec<Value>)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_in_predicates(left, params));
+            out.extend(collect_in_predicates(right, params));
+        }
+        Expr::InList {
+            expr: lhs,
+            list,
+            negated: false,
+        } => {
+            if let Expr::Col(col) = lhs.as_ref() {
+                let mut vals = Vec::with_capacity(list.len());
+                let mut all_ok = true;
+                for item in list {
+                    if let Ok(v) = eval_expr(item, None, params) {
+                        vals.push(v);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && !vals.is_empty() {
+                    out.push((col.name.clone(), vals));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn coerce_for_table_col(table: &TableDef, col_name: &str, val: &Value) -> Value {
+    if let Some(col) = table.columns.iter().find(|c| c.name == col_name)
+        && let Ok(coerced) = coerce_value(val.clone(), &col.col_type, col.nullable, &col.name)
+    {
+        return coerced;
+    }
+    val.clone()
+}
+
+fn select_best_index_plan(
+    table: &TableDef,
+    eq_preds: &[(String, Value)],
+    in_preds: &[(String, Vec<Value>)],
+) -> Option<AccessPlan> {
+    let mut best: Option<(i32, AccessPlan)> = None;
+
+    for idx in Engine::all_indexes(table) {
+        let mut eq_prefix: Vec<Value> = Vec::new();
+        let mut matched_cols: Vec<&str> = Vec::new();
+        let mut trailing_in: Option<(&str, &Vec<Value>)> = None;
+
+        for (col_name, _) in &idx.columns {
+            if let Some((_, val)) = eq_preds.iter().find(|(c, _)| c == col_name) {
+                eq_prefix.push(coerce_for_table_col(table, col_name, val));
+                matched_cols.push(col_name.as_str());
+            } else if let Some((_, vals)) = in_preds.iter().find(|(c, _)| c == col_name) {
+                trailing_in = Some((col_name.as_str(), vals));
+                matched_cols.push(col_name.as_str());
+                break;
+            } else {
+                break;
+            }
+        }
+
+        if matched_cols.is_empty() {
+            continue;
+        }
+
+        let col_count = i32::try_from(matched_cols.len()).unwrap_or(1);
+        let mut score = col_count * 100;
+        if idx.unique && matched_cols.len() == idx.columns.len() {
+            score += 50;
+        }
+        for col_name in &matched_cols {
+            score += column_selectivity_bonus(col_name);
+        }
+        if trailing_in.is_some() {
+            score -= 10;
+        }
+
+        let plan = if let Some((in_col, vals)) = trailing_in {
+            let prefixes = vals
+                .iter()
+                .map(|v| {
+                    let mut p = eq_prefix.clone();
+                    p.push(coerce_for_table_col(table, in_col, v));
+                    p
+                })
+                .collect();
+            AccessPlan::IndexMultiScan {
+                index_name: idx.name,
+                prefixes,
+            }
+        } else {
+            AccessPlan::IndexScan {
+                index_name: idx.name,
+                index_col: idx.columns[0].0.clone(),
+                prefix_vals: eq_prefix,
+            }
+        };
+
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, plan));
+        }
+    }
+
+    best.map(|(_, plan)| plan)
+}
+
+fn column_selectivity_bonus(col_name: &str) -> i32 {
+    let low = col_name.to_ascii_lowercase();
+    if low == "sha"
+        || low.ends_with("_sha")
+        || low == "uuid"
+        || low == "email"
+        || low == "token_hash"
+        || low == "token"
+        || low == "context_hash"
+        || low == "full_path"
+        || low == "lower_name"
+        || low == "name"
+    {
+        30
+    } else if low == "task_id" || low == "run_id" || low == "job_id" || low == "issue_id" {
+        15
+    } else if low.starts_with("is_") || low == "status" || low == "type" {
+        -10
+    } else {
+        0
+    }
+}
+
+fn extract_equijoin_cols(
+    expr: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+) -> Option<(ColRef, ColRef)> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => extract_equijoin_cols(left, right_prefix, right_table)
+            .or_else(|| extract_equijoin_cols(right, right_prefix, right_table)),
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if let (Expr::Col(lc), Expr::Col(rc)) = (left.as_ref(), right.as_ref()) {
+                let l_is_right = lc
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|q| q == right_prefix || q == right_table);
+                let r_is_right = rc
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|q| q == right_prefix || q == right_table);
+                if r_is_right && !l_is_right {
+                    return Some((lc.clone(), rc.clone()));
+                }
+                if l_is_right && !r_is_right {
+                    return Some((rc.clone(), lc.clone()));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }

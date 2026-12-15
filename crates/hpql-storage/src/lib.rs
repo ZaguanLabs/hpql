@@ -38,6 +38,17 @@ pub trait StorageEngine: Send + Sync {
     /// Fetches a single value by key from a named logical table.
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError>;
 
+    /// Fetches multiple values by key from `table` in a single read transaction.
+    fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = self.get(table, k)? {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
     /// Inserts or replaces a key-value pair in a named logical table.
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError>;
 
@@ -71,6 +82,22 @@ pub trait StorageEngine: Send + Sync {
             }
         }
         Ok(rows)
+    }
+
+    /// Scans `index_table` for multiple prefixes (e.g., `WHERE col IN (...)` or composite
+    /// `(repo_id = ?, sha IN (...))`) and fetches the matching row payloads from `data_table`
+    /// in a single consistent read transaction.
+    fn scan_index_multi_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        let mut out = Vec::new();
+        for prefix in prefixes {
+            out.extend(self.scan_index_lookup(index_table, data_table, prefix, None)?);
+        }
+        Ok(out)
     }
 
     /// Scans all key-value pairs in a logical table, in lexicographic order.

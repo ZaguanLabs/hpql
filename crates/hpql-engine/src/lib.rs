@@ -546,4 +546,80 @@ mod tests {
         assert_eq!(rows[0].values, vec![Value::I64(2), Value::I32(99)]);
         Ok(())
     }
+
+    #[test]
+    fn composite_prefix_in_list_and_selectivity_planner() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE giteap;", &p)?;
+        engine.execute_str(&mut s, "USE giteap;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE commit_status { id i64 PRIMARY KEY, repo_id i64, sha str, state str, INDEX idx_repo (repo_id), INDEX idx_sha (sha) };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE commit_status_summary { id i64 PRIMARY KEY, repo_id i64, sha str, state str, UNIQUE uq_repo_sha (repo_id, sha), INDEX idx_repo (repo_id) };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT commit_status { id: 1, repo_id: 54, sha: 'aaa', state: 'success' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT commit_status { id: 2, repo_id: 54, sha: 'bbb', state: 'failure' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT commit_status_summary { id: 1, repo_id: 54, sha: 'aaa', state: 'success' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT commit_status_summary { id: 2, repo_id: 54, sha: 'bbb', state: 'failure' };",
+            &p,
+        )?;
+
+        // Must choose high-selectivity `idx_sha` over `idx_repo`!
+        let QueryResult::Explain(plan1) = engine.execute_str(
+            &mut s,
+            "EXPLAIN GET commit_status WHERE repo_id = 54 AND sha = 'aaa' SELECT id, state;",
+            &p,
+        )? else {
+            panic!("expected explain");
+        };
+        assert!(plan1.contains("idx_sha"), "expected idx_sha, got: {plan1}");
+
+        // Must choose 2-column composite `uq_repo_sha` for `(repo_id = 54 AND sha IN ('aaa', 'bbb'))`!
+        let QueryResult::Explain(plan2) = engine.execute_str(
+            &mut s,
+            "EXPLAIN GET commit_status_summary WHERE repo_id = 54 AND sha IN ('aaa', 'bbb') SELECT id, sha, state;",
+            &p,
+        )? else {
+            panic!("expected explain");
+        };
+        assert!(
+            plan2.contains("INDEX_MULTI_SCAN USING uq_repo_sha (prefixes=2)"),
+            "expected composite IN multi-scan, got: {plan2}"
+        );
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET commit_status_summary WHERE repo_id = 54 AND sha IN ('aaa', 'bbb') ORDER BY id ASC SELECT id, sha, state;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values[1], Value::Str("aaa".to_owned()));
+        assert_eq!(rows[1].values[1], Value::Str("bbb".to_owned()));
+        Ok(())
+    }
 }
