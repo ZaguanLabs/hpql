@@ -265,7 +265,7 @@ run_mariadb_slap() {
     --number-of-queries="$n" \
     --query="$sql")
   echo "$out"
-  echo "$out" | awk -v n="$n" '/Average number of seconds/{secs=$NF; if (secs > 0) printf "  => Throughput: %.0f req/s (%.3fs)\n", n/secs, secs}'
+  echo "$out" | awk -v n="$n" '/Average number of seconds/{secs=$(NF-1)+0; if (secs > 0) printf "  => Throughput: %.0f req/s (%.3fs)\n", n/secs, secs}'
 }
 
 run_hpql_bench() {

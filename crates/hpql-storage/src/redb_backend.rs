@@ -27,7 +27,20 @@ struct CommitRequest {
 /// `redb`-backed ACID storage engine with group-commit write batching.
 pub struct RedbStorage {
     db: Arc<Database>,
-    writer_tx: mpsc::Sender<CommitRequest>,
+    writer_tx: Option<mpsc::Sender<CommitRequest>>,
+    writer_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for RedbStorage {
+    fn drop(&mut self) {
+        // Signal the group-commit worker to exit and join it BEFORE `self.db` drops,
+        // ensuring `redb::Database::drop` marks the database header cleanly closed
+        // and avoids expensive crash-recovery scans on the next open.
+        let _ = self.writer_tx.take();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for RedbStorage {
@@ -42,11 +55,16 @@ impl RedbStorage {
         let (writer_tx, writer_rx) = mpsc::channel::<CommitRequest>();
         let writer_db = Arc::clone(&db);
 
-        let _ = thread::Builder::new()
+        let writer_handle = thread::Builder::new()
             .name("hpql-group-commit".to_owned())
-            .spawn(move || group_commit_loop(&writer_db, &writer_rx));
+            .spawn(move || group_commit_loop(&writer_db, &writer_rx))
+            .ok();
 
-        Self { db, writer_tx }
+        Self {
+            db,
+            writer_tx: Some(writer_tx),
+            writer_handle,
+        }
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` with a bounded cache.
@@ -203,12 +221,15 @@ impl StorageEngine for RedbStorage {
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.writer_tx
-            .send(CommitRequest {
-                ops: ops.to_vec(),
-                reply: reply_tx,
-            })
-            .map_err(|_| HpqlError::Storage("group-commit writer thread stopped".to_owned()))?;
+        let tx = self
+            .writer_tx
+            .as_ref()
+            .ok_or_else(|| HpqlError::Storage("group-commit writer shutting down".to_owned()))?;
+        tx.send(CommitRequest {
+            ops: ops.to_vec(),
+            reply: reply_tx,
+        })
+        .map_err(|_| HpqlError::Storage("group-commit writer thread stopped".to_owned()))?;
         reply_rx
             .recv()
             .map_err(|_| HpqlError::Storage("group-commit writer dropped reply".to_owned()))?

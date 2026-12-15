@@ -2297,11 +2297,11 @@ impl Engine {
 
 const ROW_CODEC_RAW: u8 = 0x00;
 const ROW_CODEC_LZ4: u8 = 0x01;
-const LZ4_MIN_ROW_BYTES: usize = 512;
+const LZ4_MIN_ROW_BYTES: usize = 256;
 
 /// Encodes a row with `postcard` and applies transparent pure-Rust LZ4 compression
-/// when the serialized row is `>= 512` bytes and compresses smaller (ideal for Gitea
-/// CI logs/workflow YAML blobs while keeping small Giggin rows zero-overhead).
+/// when the serialized row is `>= 256` bytes and compresses smaller (ideal for Gitea
+/// CI logs/workflow YAML blobs and wide multi-column rows while keeping tiny rows zero-overhead).
 pub(crate) fn encode_row_payload(row: &RowMap) -> Result<Vec<u8>, HpqlError> {
     let raw = postcard::to_allocvec(row)
         .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
