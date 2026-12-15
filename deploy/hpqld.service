@@ -1,0 +1,42 @@
+[Unit]
+Description=hpqld — High Performance Query Language Database Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hpql
+Group=hpql
+RuntimeDirectory=hpqld
+RuntimeDirectoryMode=0750
+StateDirectory=hpqld
+StateDirectoryMode=0700
+ConfigurationDirectory=hpqld
+ConfigurationDirectoryMode=0750
+
+EnvironmentFile=/etc/hpqld/hpqld.env
+ExecStart=/usr/local/bin/hpqld \
+  --data-dir /var/lib/hpqld \
+  --key-file /etc/hpqld/master.key \
+  --unix-socket /run/hpqld/hpql.sock \
+  --max-memory-mb ${HPQL_MAX_MEMORY_MB:-256}
+
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/hpqld /run/hpqld
+
+[Install]
+WantedBy=multi-user.target

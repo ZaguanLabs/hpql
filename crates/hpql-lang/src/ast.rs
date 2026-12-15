@@ -2,7 +2,7 @@
 
 //! Abstract Syntax Tree (AST) for HPQL statements and expressions.
 
-use hpql_core::{SortOrder, TableDef};
+use hpql_core::{ColumnDef, IndexDef, SortOrder, TableDef, VectorIndexDef};
 
 /// Top-level HPQL statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +49,10 @@ pub enum Statement {
         table: TableDef,
         if_not_exists: bool,
     },
+    AlterTable {
+        table: String,
+        actions: Vec<AlterAction>,
+    },
     DropTable {
         name: String,
         if_exists: bool,
@@ -61,6 +65,17 @@ pub enum Statement {
     Commit,
     Rollback,
     Explain(Box<Statement>),
+}
+
+/// Action performed by `ALTER TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AlterAction {
+    AddColumn(ColumnDef),
+    AddIndex(IndexDef),
+    AddVectorIndex(VectorIndexDef),
+    DropColumn(String),
+    DropIndex(String),
 }
 
 /// Column reference (`col` or `table_alias.col`).

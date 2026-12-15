@@ -8,8 +8,8 @@ use hpql_core::{
 };
 
 use crate::ast::{
-    BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinClause, JoinKind, NearClause,
-    NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinClause, JoinKind,
+    NearClause, NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use crate::{Token, TokenKind, tokenize};
 
@@ -175,6 +175,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("TABLE") {
             return self.parse_create_table();
         }
+        if self.eat_kw("ALTER") {
+            return self.parse_alter();
+        }
         if self.eat_kw("GET") {
             return Ok(Statement::Get(self.parse_get()?));
         }
@@ -228,6 +231,41 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.err("expected DATABASE, USER, or TABLE after CREATE"))
         }
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement, HpqlError> {
+        self.expect_kw("TABLE")?;
+        let table = self.expect_ident()?;
+        let mut actions = Vec::new();
+        loop {
+            if self.eat_kw("ADD") {
+                if self.eat_kw("INDEX") {
+                    actions.push(AlterAction::AddIndex(self.parse_index_def(false)?));
+                } else if self.eat_kw("UNIQUE") {
+                    actions.push(AlterAction::AddIndex(self.parse_index_def(true)?));
+                } else if self.eat_kw("VECTOR") {
+                    self.expect_kw("INDEX")?;
+                    actions.push(AlterAction::AddVectorIndex(self.parse_vector_index_def()?));
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    actions.push(AlterAction::AddColumn(self.parse_column_def()?));
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("COLUMN") {
+                    actions.push(AlterAction::DropColumn(self.expect_ident()?));
+                } else if self.eat_kw("INDEX") {
+                    actions.push(AlterAction::DropIndex(self.expect_ident()?));
+                } else {
+                    return Err(self.err("expected COLUMN or INDEX after DROP"));
+                }
+            } else {
+                return Err(self.err("expected ADD or DROP in ALTER TABLE"));
+            }
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::AlterTable { table, actions })
     }
 
     fn parse_drop(&mut self) -> Result<Statement, HpqlError> {

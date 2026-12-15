@@ -11,6 +11,7 @@
 
 - [Product Plan](docs/PRODUCT_PLAN.md)
 - [Benchmark Report (`hpqld` vs. MariaDB on `fidelity`)](docs/BENCHMARKS.md)
+- [Production Deployment & Migration Guide](docs/DEPLOYMENT.md)
 - [HPQL Grammar Specification](docs/GRAMMAR.md)
 - [Binary Wire Protocol Specification](docs/WIRE_PROTOCOL.md)
 - [Official AI Agent Skill](skills/hpql/SKILL.md)

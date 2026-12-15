@@ -263,11 +263,12 @@ where
         user
     };
 
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let mut session = Session::default();
+    session.id = session_id;
     if let Some(db) = auth_req.database {
         session.database = db;
     }
-    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let auth_ok = Frame::from_json(
         auth_frame.stream_id,
         Opcode::AuthOk,
@@ -279,62 +280,88 @@ where
     )?;
     write_frame(&mut stream, &auth_ok).await?;
 
-    while let Some(frame) = read_frame(&mut stream).await? {
-        match frame.opcode {
-            Opcode::Ping => {
-                let pong = Frame {
-                    stream_id: frame.stream_id,
-                    opcode: Opcode::Pong,
-                    flags: 0,
-                    payload: frame.payload,
-                };
-                write_frame(&mut stream, &pong).await?;
+    let loop_result: Result<(), HpqlError> = async {
+        while let Some(frame) = read_frame(&mut stream).await? {
+            if frame.opcode == Opcode::Close {
+                break;
             }
-            Opcode::Close => break,
-            Opcode::Query => {
-                let req: QueryRequest = match frame.decode_json() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        send_error(&mut stream, frame.stream_id, 400, &e.to_string()).await?;
-                        continue;
-                    }
-                };
-                match execute_authorized(&engine, &user, &mut session, &req) {
-                    Ok(resp) => {
-                        let out = Frame::from_json(frame.stream_id, Opcode::ResultSet, &resp)?;
-                        write_frame(&mut stream, &out).await?;
-                    }
-                    Err(e) => {
-                        let code = error_code(&e);
-                        send_error(&mut stream, frame.stream_id, code, &e.to_string()).await?;
-                    }
+            dispatch_frame(&engine, &user, &mut session, &mut stream, frame).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    // Always release any row locks held by this session upon disconnect or error.
+    engine.release_session_locks(session.id);
+    loop_result
+}
+
+async fn dispatch_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    engine: &Engine,
+    user: &UserRecord,
+    session: &mut Session,
+    stream: &mut S,
+    frame: Frame,
+) -> Result<(), HpqlError> {
+    match frame.opcode {
+        Opcode::Ping => {
+            let pong = Frame {
+                stream_id: frame.stream_id,
+                opcode: Opcode::Pong,
+                flags: 0,
+                payload: frame.payload,
+            };
+            write_frame(stream, &pong).await
+        }
+        Opcode::Query => {
+            let req: QueryRequest = match frame.decode_json() {
+                Ok(r) => r,
+                Err(e) => return send_error(stream, frame.stream_id, 400, &e.to_string()).await,
+            };
+            match execute_authorized(engine, user, session, &req) {
+                Ok(resp) => {
+                    let out = Frame::from_json(frame.stream_id, Opcode::ResultSet, &resp)?;
+                    write_frame(stream, &out).await
+                }
+                Err(e) => {
+                    let code = error_code(&e);
+                    send_error(stream, frame.stream_id, code, &e.to_string()).await
                 }
             }
-            Opcode::TxBegin => {
-                let tx_id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
-                let out = Frame {
-                    stream_id: frame.stream_id,
-                    opcode: Opcode::TxStarted,
-                    flags: 0,
-                    payload: bytes::Bytes::copy_from_slice(&tx_id.to_le_bytes()),
-                };
-                write_frame(&mut stream, &out).await?;
-            }
-            Opcode::TxCommit | Opcode::TxRollback => {
-                let out = Frame {
-                    stream_id: frame.stream_id,
-                    opcode: Opcode::TxOk,
-                    flags: 0,
-                    payload: frame.payload,
-                };
-                write_frame(&mut stream, &out).await?;
-            }
-            _ => {
-                send_error(&mut stream, frame.stream_id, 400, "unsupported opcode").await?;
-            }
         }
+        Opcode::TxBegin => {
+            let tx_id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
+            let _ = engine.execute(session, &Statement::Begin, &HashMap::new());
+            let out = Frame {
+                stream_id: frame.stream_id,
+                opcode: Opcode::TxStarted,
+                flags: 0,
+                payload: bytes::Bytes::copy_from_slice(&tx_id.to_le_bytes()),
+            };
+            write_frame(stream, &out).await
+        }
+        Opcode::TxCommit => {
+            let _ = engine.execute(session, &Statement::Commit, &HashMap::new());
+            let out = Frame {
+                stream_id: frame.stream_id,
+                opcode: Opcode::TxOk,
+                flags: 0,
+                payload: frame.payload,
+            };
+            write_frame(stream, &out).await
+        }
+        Opcode::TxRollback => {
+            let _ = engine.execute(session, &Statement::Rollback, &HashMap::new());
+            let out = Frame {
+                stream_id: frame.stream_id,
+                opcode: Opcode::TxOk,
+                flags: 0,
+                payload: frame.payload,
+            };
+            write_frame(stream, &out).await
+        }
+        _ => send_error(stream, frame.stream_id, 400, "unsupported opcode").await,
     }
-    Ok(())
 }
 
 fn execute_authorized(

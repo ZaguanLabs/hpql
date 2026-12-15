@@ -3,6 +3,7 @@
 //! Deterministic planner and query executor for `hpql-engine`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hpql_core::{
@@ -11,8 +12,8 @@ use hpql_core::{
 };
 use hpql_crypto::{hash_password, verify_password};
 use hpql_lang::ast::{
-    BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinKind, NestedSelect, PutQuery,
-    SelectItem, Statement, UpdateQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinKind,
+    NestedSelect, PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use hpql_storage::{BatchOp, FlatVectorIndex, StorageEngine, VectorIndex};
 use uuid::Uuid;
@@ -22,6 +23,9 @@ use crate::eval::{
     Params, RowMap, coerce_value, compare_values, encode_key_value, eval_expr, is_truthy,
     now_micros, resolve_col, values_equal,
 };
+use crate::locks::RowLockManager;
+
+static NEXT_LOCAL_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Result returned by executing an HPQL statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +43,7 @@ pub enum QueryResult {
 /// Per-session execution state.
 #[derive(Debug, Clone)]
 pub struct Session {
+    pub id: u64,
     pub database: String,
     pub strict_indexes: bool,
     tx_undo: Option<Vec<BatchOp>>,
@@ -47,6 +52,7 @@ pub struct Session {
 impl Default for Session {
     fn default() -> Self {
         Self {
+            id: NEXT_LOCAL_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             database: "default".to_owned(),
             strict_indexes: true,
             tx_undo: None,
@@ -72,6 +78,7 @@ pub struct Engine {
     catalog: RwLock<Catalog>,
     table_cache: RwLock<TableCacheMap>,
     vectors: RwLock<VectorIndexMap>,
+    locks: RowLockManager,
 }
 
 impl std::fmt::Debug for Engine {
@@ -89,9 +96,15 @@ impl Engine {
             catalog: RwLock::new(catalog),
             table_cache: RwLock::new(HashMap::new()),
             vectors: RwLock::new(HashMap::new()),
+            locks: RowLockManager::default(),
         };
         engine.rebuild_vector_indexes()?;
         Ok(engine)
+    }
+
+    /// Releases all `FOR UPDATE` row locks held by `session_id` (call on disconnect).
+    pub fn release_session_locks(&self, session_id: u64) {
+        self.locks.release_all(session_id);
     }
 
     /// Creates a bootstrap admin user with `ALL ON *.*` if no users exist yet.
@@ -156,6 +169,7 @@ impl Engine {
             Statement::Update(q) => (Privilege::Write, db, q.table.as_str()),
             Statement::Delete(q) => (Privilege::Write, db, q.table.as_str()),
             Statement::CreateTable { table, .. } => (Privilege::Ddl, db, table.name.as_str()),
+            Statement::AlterTable { table, .. } => (Privilege::Ddl, db, table.as_str()),
             Statement::DropTable { name, .. } => (Privilege::Ddl, db, name.as_str()),
             Statement::Explain(inner) => return Self::authorize(user, db, inner),
             Statement::UseDatabase { .. }
@@ -239,6 +253,9 @@ impl Engine {
                 table,
                 if_not_exists,
             } => self.exec_create_table(session, table, *if_not_exists),
+            Statement::AlterTable { table, actions } => {
+                self.exec_alter_table(session, table, actions)
+            }
             Statement::DropTable { name, if_exists } => {
                 self.exec_drop_table(session, name, *if_exists)
             }
@@ -258,6 +275,7 @@ impl Engine {
                 if session.tx_undo.take().is_none() {
                     return Err(HpqlError::Storage("no active transaction to commit".to_owned()));
                 }
+                self.locks.release_all(session.id);
                 Ok(QueryResult::Message("TX COMMIT".to_owned()))
             }
             Statement::Rollback => {
@@ -265,7 +283,9 @@ impl Engine {
                     return Err(HpqlError::Storage("no active transaction to rollback".to_owned()));
                 };
                 undo_ops.reverse();
-                self.storage.apply_batch(&undo_ops)?;
+                let res = self.storage.apply_batch(&undo_ops);
+                self.locks.release_all(session.id);
+                res?;
                 self.rebuild_vector_indexes()?;
                 Ok(QueryResult::Message("TX ROLLBACK".to_owned()))
             }
@@ -745,6 +765,109 @@ impl Engine {
             "CREATED TABLE `{}`",
             table.name
         )))
+    }
+
+    fn exec_alter_table(
+        &self,
+        session: &Session,
+        table_name: &str,
+        actions: &[AlterAction],
+    ) -> Result<QueryResult, HpqlError> {
+        let mut tbl = (*self.get_table(&session.database, table_name)?).clone();
+        let mut new_indexes: Vec<IndexDef> = Vec::new();
+        let mut rebuild_vectors = false;
+
+        for action in actions {
+            match action {
+                AlterAction::AddColumn(col) => {
+                    if tbl.columns.iter().any(|c| c.name == col.name) {
+                        return Err(HpqlError::Storage(format!(
+                            "column `{}` already exists on `{table_name}`",
+                            col.name
+                        )));
+                    }
+                    tbl.columns.push(col.clone());
+                }
+                AlterAction::AddIndex(idx) => {
+                    if tbl.indexes.iter().any(|i| i.name == idx.name) {
+                        return Err(HpqlError::Storage(format!(
+                            "index `{}` already exists on `{table_name}`",
+                            idx.name
+                        )));
+                    }
+                    tbl.indexes.push(idx.clone());
+                    new_indexes.push(idx.clone());
+                }
+                AlterAction::AddVectorIndex(vidx) => {
+                    tbl.vector_indexes.push(vidx.clone());
+                    rebuild_vectors = true;
+                }
+                AlterAction::DropColumn(col_name) => {
+                    let before = tbl.columns.len();
+                    tbl.columns.retain(|c| &c.name != col_name);
+                    if tbl.columns.len() == before {
+                        return Err(HpqlError::Storage(format!(
+                            "column `{col_name}` does not exist on `{table_name}`"
+                        )));
+                    }
+                }
+                AlterAction::DropIndex(idx_name) => {
+                    let before = tbl.indexes.len();
+                    tbl.indexes.retain(|i| &i.name != idx_name);
+                    if tbl.indexes.len() == before {
+                        return Err(HpqlError::Storage(format!(
+                            "index `{idx_name}` does not exist on `{table_name}`"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: "unsupported ALTER TABLE action".to_owned(),
+                    });
+                }
+            }
+        }
+
+        Self::validate_table(&tbl)?;
+
+        // Backfill newly added secondary indexes atomically from existing rows.
+        if !new_indexes.is_empty() {
+            let pk_col = Self::pk_col(&tbl)?;
+            let existing = self.scan_table_rows(&session.database, &tbl)?;
+            let mut ops = Vec::with_capacity(existing.len() * new_indexes.len());
+            for row in &existing {
+                if let Some(pk_val) = row.get(&pk_col.name) {
+                    let pk_bytes = encode_key_value(pk_val);
+                    for idx in &new_indexes {
+                        ops.push(BatchOp::Put {
+                            table: Self::idx_table_name(&session.database, &tbl.name, &idx.name),
+                            key: Self::encode_index_key(idx, row, &pk_bytes),
+                            value: pk_bytes.clone(),
+                        });
+                    }
+                }
+            }
+            self.storage.apply_batch(&ops)?;
+        }
+
+        {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{}` does not exist", session.database))
+            })?;
+            db.tables.insert(tbl.name.clone(), tbl);
+            cat.save(self.storage.as_ref())?;
+        }
+        self.invalidate_table_cache(&session.database, Some(table_name));
+        if rebuild_vectors {
+            self.rebuild_vector_indexes()?;
+        }
+
+        Ok(QueryResult::Message(format!("ALTERED TABLE `{table_name}`")))
     }
 
     fn exec_drop_table(
@@ -1353,8 +1476,13 @@ impl Engine {
             });
         }
 
-        // Keyset cursor pagination (`AFTER`).
+        // Acquire pessimistic exclusive row locks when `FOR UPDATE` is requested.
         let pk_name = &Self::pk_col(&tbl)?.name;
+        if q.for_update {
+            rows = self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
+        }
+
+        // Keyset cursor pagination (`AFTER`).
         if let Some(cursor_key) = &q.after {
             let cursor_val = params
                 .get(cursor_key)
@@ -1392,6 +1520,34 @@ impl Engine {
             next_cursor,
             affected: 0,
         })
+    }
+
+    fn acquire_for_update_locks(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        pk_name: &str,
+        rows: &[RowMap],
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        let mut locked_pks = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Some(pk_val) = r.get(pk_name) {
+                let pk_bytes = encode_key_value(pk_val);
+                self.locks
+                    .lock_row(session.id, &session.database, &tbl.name, &pk_bytes)?;
+                locked_pks.push(pk_bytes);
+            }
+        }
+        let mut refreshed = Vec::with_capacity(locked_pks.len());
+        for pk_bytes in &locked_pks {
+            if let Some(fresh) = self.fetch_row_by_pk_bytes(&session.database, tbl, pk_bytes)? {
+                refreshed.push(fresh);
+            }
+        }
+        if session.tx_undo.is_none() {
+            self.locks.release_all(session.id);
+        }
+        Ok(refreshed)
     }
 
     fn fetch_candidates(
@@ -1773,7 +1929,16 @@ impl Engine {
             if !self.eval_filter(&session.database, &tbl, &q.filter, &old, params)? {
                 continue;
             }
-            let mut new_row = old.clone();
+            let pk_bytes = encode_key_value(
+                old.get(&pk_col.name)
+                    .ok_or_else(|| HpqlError::Storage("missing primary key".to_owned()))?,
+            );
+            self.locks
+                .lock_row(session.id, &session.database, &tbl.name, &pk_bytes)?;
+            let fresh_old = self
+                .fetch_row_by_pk_bytes(&session.database, &tbl, &pk_bytes)?
+                .unwrap_or(old);
+            let mut new_row = fresh_old.clone();
             for (col_name, expr) in &q.assignments {
                 let col_def = tbl
                     .columns
@@ -1785,19 +1950,17 @@ impl Engine {
                 new_row.insert(col_name.clone(), coerced);
             }
             self.verify_foreign_keys(&session.database, &tbl, &new_row)?;
-            let pk_bytes = encode_key_value(
-                new_row
-                    .get(&pk_col.name)
-                    .ok_or_else(|| HpqlError::Storage("missing primary key".to_owned()))?,
-            );
             self.write_row_with_indexes(
                 &session.database,
                 &tbl,
                 &pk_bytes,
                 &new_row,
-                Some(&old),
+                Some(&fresh_old),
                 session.tx_undo.as_mut(),
             )?;
+            if session.tx_undo.is_none() {
+                self.locks.release_all(session.id);
+            }
             updated_rows.push(new_row);
         }
 

@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod eval;
 pub mod exec;
+pub mod locks;
 
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
 pub use eval::{Params, RowMap};
@@ -244,6 +245,94 @@ mod tests {
             panic!("expected rows");
         };
         assert_eq!(rows[0].values[0], Value::I64(750));
+        Ok(())
+    }
+
+    #[test]
+    fn alter_table_add_column_and_backfill_index() -> Result<(), HpqlError> {
+        let engine = test_engine()?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut s,
+            "TABLE listings { id i64 PRIMARY KEY, title str };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT listings { id: 1, title: 'Fender Strat' };",
+            &p,
+        )?;
+
+        // Unindexed lookup on `title` is rejected in strict mode before ALTER TABLE.
+        assert!(matches!(
+            engine.execute_str(&mut s, "GET listings WHERE title = 'Fender Strat';", &p),
+            Err(HpqlError::UnindexedQuery { .. })
+        ));
+
+        // Online ALTER TABLE adds nullable column and backfills new index on existing rows.
+        engine.execute_str(
+            &mut s,
+            "ALTER TABLE listings ADD notes str?, ADD INDEX idx_title (title);",
+            &p,
+        )?;
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET listings WHERE title = 'Fender Strat' SELECT id, title, notes;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::I64(1));
+        assert_eq!(rows[0].values[2], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn for_update_serializes_concurrent_sessions() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Arc::new(Engine::open(storage)?);
+        let mut setup = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut setup,
+            "TABLE inventory { id i64 PRIMARY KEY, qty i64 };",
+            &p,
+        )?;
+        engine.execute_str(&mut setup, "PUT inventory { id: 1, qty: 10 };", &p)?;
+
+        // Session A locks row 1 with FOR UPDATE inside BEGIN..COMMIT.
+        let mut s_a = Session::default();
+        engine.execute_str(&mut s_a, "BEGIN;", &p)?;
+        engine.execute_str(&mut s_a, "GET inventory WHERE id = 1 FOR UPDATE SELECT qty;", &p)?;
+
+        // Session B tries to lock row 1 concurrently; it must wait until A commits and see qty=7.
+        let eng_b = Arc::clone(&engine);
+        let handle = std::thread::spawn(move || -> Result<Value, HpqlError> {
+            let mut s_b = Session::default();
+            let pb = Params::new();
+            eng_b.execute_str(&mut s_b, "BEGIN;", &pb)?;
+            let QueryResult::Rows { rows, .. } = eng_b.execute_str(
+                &mut s_b,
+                "GET inventory WHERE id = 1 FOR UPDATE SELECT qty;",
+                &pb,
+            )? else {
+                panic!("expected rows");
+            };
+            eng_b.execute_str(&mut s_b, "COMMIT;", &pb)?;
+            Ok(rows[0].values[0].clone())
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        engine.execute_str(&mut s_a, "UPDATE inventory WHERE id = 1 SET qty = 7;", &p)?;
+        engine.execute_str(&mut s_a, "COMMIT;", &p)?;
+
+        let seen_by_b = handle.join().expect("session B thread should not panic")?;
+        assert_eq!(seen_by_b, Value::I64(7));
         Ok(())
     }
 }
