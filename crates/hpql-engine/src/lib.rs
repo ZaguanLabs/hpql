@@ -498,4 +498,52 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn correlated_scalar_subquery_not_exists_and_table_star() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE giteacorr;", &p)?;
+        engine.execute_str(&mut s, "USE giteacorr;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE repository { id i64 PRIMARY KEY, num_issues i32 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE issue { id i64 PRIMARY KEY, repo_id i64, is_pull bool };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "PUT repository { id: 1, num_issues: 1 };", &p)?;
+        engine.execute_str(&mut s, "PUT repository { id: 2, num_issues: 99 };", &p)?;
+        engine.execute_str(&mut s, "PUT issue { id: 10, repo_id: 1, is_pull: false };", &p)?;
+
+        // Correlated scalar subquery: only repo 2 has mismatched num_issues (99 != 0).
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET repository repo WHERE repo.num_issues != (GET issue WHERE repo_id = repo.id AND is_pull = false SELECT COUNT(*)) SELECT repo.id;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Value::I64(2)]);
+
+        // Correlated NOT EXISTS + table.* wildcard: only repo 2 has no issues.
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET repository WHERE NOT EXISTS (GET issue WHERE issue.repo_id = repository.id SELECT issue.id) SELECT repository.*;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Value::I64(2), Value::I32(99)]);
+        Ok(())
+    }
 }

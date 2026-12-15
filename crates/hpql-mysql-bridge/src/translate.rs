@@ -313,7 +313,7 @@ fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
 }
 
 fn translate_dml_or_ddl(q: &str) -> Vec<String> {
-    let q = translate_inline_in_subqueries(q);
+    let q = translate_inline_subqueries(q);
     let upper = q.to_ascii_uppercase();
 
     if upper.starts_with("SELECT ") {
@@ -379,10 +379,45 @@ fn normalize_select_cols(cols: &str) -> String {
 }
 
 fn normalize_from_rest(rest: &str) -> String {
-    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`, and rewrite MySQL `LIMIT offset, count` -> `LIMIT count OFFSET offset`.
+    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`, bare `JOIN` -> `INNER JOIN`,
+    // implicit comma-joins `tbl1, tbl2` -> `tbl1 INNER JOIN tbl2 ON true`,
+    // and MySQL `LIMIT offset, count` -> `LIMIT count OFFSET offset`.
     let mut s = replace_case_insensitive(rest, "LEFT OUTER JOIN", "LEFT JOIN");
+    s = rewrite_implicit_comma_join(&s);
     s = rewrite_mysql_limit_comma(&s);
     s
+}
+
+/// Rewrites `FROM tbl1, tbl2 WHERE ...` into `tbl1 INNER JOIN tbl2 ON true WHERE ...`.
+fn rewrite_implicit_comma_join(rest: &str) -> String {
+    // Find first clause keyword (`WHERE`, `ORDER`, `GROUP`, `LIMIT`, `INNER`, `LEFT`, `JOIN`).
+    let stop = ["WHERE", "ORDER", "GROUP", "LIMIT", "INNER", "LEFT", "JOIN"]
+        .iter()
+        .filter_map(|kw| find_top_level_kw(rest, kw))
+        .min()
+        .unwrap_or(rest.len());
+    let from_part = rest[..stop].trim();
+    if !from_part.contains(',') {
+        return rest.to_owned();
+    }
+    let tables: Vec<&str> = split_top_level_csv(from_part)
+        .into_iter()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tables.len() < 2 {
+        return rest.to_owned();
+    }
+    let mut joined = tables[0].to_owned();
+    for t in &tables[1..] {
+        let _ = write!(joined, " INNER JOIN {t} ON true");
+    }
+    let tail = rest[stop..].trim();
+    if tail.is_empty() {
+        joined
+    } else {
+        format!("{joined} {tail}")
+    }
 }
 
 /// Rewrites `LIMIT <offset>, <count>` into `LIMIT <count> OFFSET <offset>`.
@@ -414,10 +449,10 @@ fn rewrite_mysql_limit_comma(s: &str) -> String {
     }
 }
 
-/// For single-table SELECTs (no JOINs), strips redundant `` `table`. `` prefixes that XORM
-/// emits (e.g. ``SELECT `repository`.`id` FROM `repository` WHERE `repository`.`owner_id` = $p1``).
+/// For simple single-table SELECTs (no JOINs, no correlated subqueries), strips redundant
+/// `` `table`. `` prefixes that XORM emits.
 fn strip_self_table_qualifier(rest: &str, cols: &str) -> (String, String) {
-    if contains_top_level_kw(rest, "JOIN") {
+    if contains_top_level_kw(rest, "JOIN") || rest.contains("(GET ") || cols.contains(".*") {
         return (rest.to_owned(), cols.to_owned());
     }
     let first_tok = rest.split_whitespace().next().unwrap_or("");
@@ -513,32 +548,51 @@ fn translate_delete(q: &str) -> Option<String> {
     }
 }
 
-fn translate_inline_in_subqueries(q: &str) -> String {
+/// Recursively rewrites any parenthesized `(SELECT ... FROM ...)` subquery anywhere in `q`
+/// (covering `IN (SELECT ...)`, `!= (SELECT COUNT(*) ...)`, `EXISTS (SELECT ...)`, `NOT EXISTS (...)`)
+/// into `(GET ... SELECT ...)`.
+fn translate_inline_subqueries(q: &str) -> String {
     let mut current = q.to_owned();
-    let mut search_from = 0usize;
-    while let Some(rel) = find_top_level_kw(&current[search_from..], "IN") {
-        let in_pos = search_from + rel;
-        let after_in = current[in_pos + 2..].trim_start();
-        let ws_len = current[in_pos + 2..].len() - after_in.len();
-        if let Some(rest_after_paren) = after_in.strip_prefix('(') {
-            if let Some((inner, after_close)) = extract_balanced_parens(rest_after_paren) {
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < current.len() {
+        let b = current.as_bytes()[i];
+        if in_single {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if let Some((inner, after_close)) = extract_balanced_parens(&current[i + 1..]) {
                 let inner_trim = inner.trim();
                 if inner_trim
                     .get(..7)
                     .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
                 {
-                    if let Some(sub_hpql) = translate_select(inner_trim) {
+                    let inner_recursed = translate_inline_subqueries(inner_trim);
+                    if let Some(sub_hpql) = translate_select(&inner_recursed) {
                         let sub_no_semi = sub_hpql.trim_end_matches(';');
-                        let prefix = &current[..in_pos + 2 + ws_len];
+                        let prefix = &current[..i];
                         let rebuilt = format!("{prefix}({sub_no_semi}){after_close}");
-                        search_from = prefix.len() + 1 + sub_no_semi.len() + 1;
+                        i = prefix.len() + 1 + sub_no_semi.len() + 1;
                         current = rebuilt;
                         continue;
                     }
                 }
             }
         }
-        search_from = in_pos + 2;
+        i += 1;
     }
     current
 }

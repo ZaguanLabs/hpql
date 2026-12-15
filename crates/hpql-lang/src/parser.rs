@@ -852,6 +852,32 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::Star);
         }
 
+        // Qualified wildcard: `table.*` or `alias.*`
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Ident(_) | TokenKind::QuotedIdent(_),
+                ..
+            })
+        ) && matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::Dot,
+                ..
+            })
+        ) && matches!(
+            self.peek_n(2),
+            Some(Token {
+                kind: TokenKind::Star,
+                ..
+            })
+        ) {
+            let qual = self.expect_ident()?;
+            self.expect_kind(&TokenKind::Dot)?;
+            self.expect_kind(&TokenKind::Star)?;
+            return Ok(SelectItem::TableStar(qual));
+        }
+
         // Detect nested relational projection: `rel { ... }` or `rel(WHERE ...) { ... }`
         if matches!(
             self.peek(),
@@ -1202,6 +1228,11 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
+            if self.eat_kw("GET") {
+                let sub = self.parse_get()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::ScalarSubquery(Box::new(sub)));
+            }
             let expr = self.parse_expr()?;
             self.expect_kind(&TokenKind::RParen)?;
             return Ok(expr);
@@ -1233,6 +1264,15 @@ impl<'a> Parser<'a> {
             return self.parse_case();
         }
         if self.eat_kw("EXISTS") {
+            if self.eat_kind(&TokenKind::LParen) {
+                self.expect_kw("GET")?;
+                let sub = self.parse_get()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::ExistsSubquery {
+                    subquery: Box::new(sub),
+                    negated: false,
+                });
+            }
             let relation = self.expect_ident()?;
             self.expect_kind(&TokenKind::LParen)?;
             let filter = if self.eat_kw("WHERE") {

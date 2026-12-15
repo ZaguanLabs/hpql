@@ -137,6 +137,7 @@ pub struct NestedSelect {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Star,
+    TableStar(String),
     Expr { expr: Expr, alias: Option<String> },
     Nested(NestedSelect),
 }
@@ -248,6 +249,11 @@ pub enum Expr {
     },
     InSubquery {
         expr: Box<Expr>,
+        subquery: Box<GetQuery>,
+        negated: bool,
+    },
+    ScalarSubquery(Box<GetQuery>),
+    ExistsSubquery {
         subquery: Box<GetQuery>,
         negated: bool,
     },

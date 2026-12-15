@@ -1647,17 +1647,31 @@ impl Engine {
         q: &GetQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
+        self.exec_get_with_outer(session, q, None, params)
+    }
+
+    fn exec_get_with_outer(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
         let tbl = self.get_table(&session.database, &q.table)?;
         let plan = Self::plan_access(
             &tbl,
             q.filter.as_ref(),
             q.near.as_ref(),
-            q.allow_scan,
-            session.strict_indexes,
+            q.allow_scan || outer_row.is_some(),
+            session.strict_indexes && outer_row.is_none(),
             params,
         )?;
 
-        let index_limit = compute_index_limit_pushdown(q, &tbl, &plan);
+        let index_limit = if outer_row.is_some() {
+            None
+        } else {
+            compute_index_limit_pushdown(q, &tbl, &plan)
+        };
         let mut rows = self.fetch_candidates(
             &session.database,
             &tbl,
@@ -1667,15 +1681,12 @@ impl Engine {
             params,
         )?;
 
-        // Qualify base table columns if alias is present.
-        if let Some(alias) = &q.alias {
-            for r in &mut rows {
-                let qualified: Vec<(String, Value)> = r
-                    .iter()
-                    .map(|(k, v)| (format!("{alias}.{k}"), v.clone()))
-                    .collect();
-                r.extend(qualified);
-            }
+        // Qualify base table columns when an alias, JOIN, or subquery is present.
+        let need_table_qual = !q.joins.is_empty()
+            || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || outer_row.is_some();
+        if q.alias.is_some() || need_table_qual {
+            qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row);
         }
 
         // Execute indexed INNER / LEFT JOINs.
@@ -1930,9 +1941,9 @@ impl Engine {
                 subquery,
                 negated,
             } => {
-                let lhs = eval_expr(lhs_expr, Some(row), params)?;
+                let lhs = self.eval_expr_with_subquery(session, lhs_expr, row, params)?;
                 let QueryResult::Rows { rows: sub_rows, .. } =
-                    self.exec_get(session, subquery, params)?
+                    self.exec_get_with_outer(session, subquery, Some(row), params)?
                 else {
                     return Ok(*negated);
                 };
@@ -1941,8 +1952,54 @@ impl Engine {
                     .any(|r| r.values.first().is_some_and(|v| values_equal(&lhs, v)));
                 Ok(if *negated { !matched } else { matched })
             }
+            Expr::ExistsSubquery { subquery, negated } => {
+                let QueryResult::Rows { rows: sub_rows, .. } =
+                    self.exec_get_with_outer(session, subquery, Some(row), params)?
+                else {
+                    return Ok(*negated);
+                };
+                let exists = !sub_rows.is_empty();
+                Ok(if *negated { !exists } else { exists })
+            }
+            Expr::Binary { left, op, right }
+                if expr_has_subquery(left) || expr_has_subquery(right) =>
+            {
+                let l = self.eval_expr_with_subquery(session, left, row, params)?;
+                let r = self.eval_expr_with_subquery(session, right, row, params)?;
+                Ok(match op {
+                    BinOp::Eq => values_equal(&l, &r),
+                    BinOp::NotEq => !values_equal(&l, &r),
+                    BinOp::Lt => compare_values(&l, &r) == std::cmp::Ordering::Less,
+                    BinOp::LtEq => compare_values(&l, &r) != std::cmp::Ordering::Greater,
+                    BinOp::Gt => compare_values(&l, &r) == std::cmp::Ordering::Greater,
+                    BinOp::GtEq => compare_values(&l, &r) != std::cmp::Ordering::Less,
+                    _ => false,
+                })
+            }
             _ => Ok(is_truthy(&eval_expr(expr, Some(row), params)?)),
         }
+    }
+
+    fn eval_expr_with_subquery(
+        &self,
+        session: &Session,
+        expr: &Expr,
+        row: &RowMap,
+        params: &Params,
+    ) -> Result<Value, HpqlError> {
+        if let Expr::ScalarSubquery(sub) = expr {
+            let QueryResult::Rows { rows, .. } =
+                self.exec_get_with_outer(session, sub, Some(row), params)?
+            else {
+                return Ok(Value::Null);
+            };
+            return Ok(rows
+                .first()
+                .and_then(|r| r.values.first())
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+        eval_expr(expr, Some(row), params)
     }
 
     fn resolve_fk_children(
@@ -2030,6 +2087,16 @@ impl Engine {
                     SelectItem::Star => {
                         for col in &tbl.columns {
                             vals.push(r.get(&col.name).cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                    SelectItem::TableStar(qual) => {
+                        for col in &tbl.columns {
+                            let v = r
+                                .get(&format!("{qual}.{}", col.name))
+                                .or_else(|| r.get(&col.name))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            vals.push(v);
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
@@ -2618,7 +2685,7 @@ fn select_column_names(tbl: &TableDef, select: &[SelectItem]) -> Vec<String> {
     let mut cols = Vec::new();
     for (i, item) in select.iter().enumerate() {
         match item {
-            SelectItem::Star => {
+            SelectItem::Star | SelectItem::TableStar(_) => {
                 for c in &tbl.columns {
                     cols.push(c.name.clone());
                 }
@@ -2826,5 +2893,52 @@ fn format_col_type(ty: &ColumnType) -> String {
         ColumnType::VecF32(d) => format!("vec<f32,{d}>"),
         ColumnType::VecF16(d) => format!("vec<f16,{d}>"),
         _ => "str".to_owned(),
+    }
+}
+
+fn qualify_base_rows(
+    rows: &mut [RowMap],
+    table_name: &str,
+    alias: Option<&str>,
+    outer_row: Option<&RowMap>,
+) {
+    for r in rows {
+        let base_entries: Vec<(String, Value)> = r
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &base_entries {
+            r.entry(format!("{table_name}.{k}"))
+                .or_insert_with(|| v.clone());
+            if let Some(a) = alias {
+                r.entry(format!("{a}.{k}")).or_insert_with(|| v.clone());
+            }
+        }
+        if let Some(outer) = outer_row {
+            for (ok, ov) in outer {
+                if ok.contains('.') {
+                    r.entry(ok.clone()).or_insert_with(|| ov.clone());
+                }
+            }
+        }
+    }
+}
+
+fn expr_has_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarSubquery(_) | Expr::ExistsSubquery { .. } | Expr::InSubquery { .. } => true,
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_has_subquery(inner),
+        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_has_subquery(c) || expr_has_subquery(v))
+                || else_expr.as_deref().is_some_and(expr_has_subquery)
+        }
+        _ => false,
     }
 }

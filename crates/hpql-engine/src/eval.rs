@@ -89,7 +89,10 @@ pub fn eval_expr(
         }
         Expr::Binary { left, op, right } => eval_binary(left, *op, right, row, params),
         Expr::FuncCall { name, args } => eval_func(name, args, row, params),
-        Expr::Exists { .. } | Expr::InSubquery { .. } => Err(HpqlError::Syntax {
+        Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::ExistsSubquery { .. } => Err(HpqlError::Syntax {
             offset: 0,
             message: "subquery must be evaluated by query executor".to_owned(),
         }),
