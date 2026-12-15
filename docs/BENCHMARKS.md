@@ -46,8 +46,36 @@ Early Phase 5 runs on `fidelity` (EL9 / glibc 2.34) showed an unexpected RSS jum
 
 ---
 
-## 3. Go / No-Go Verdict: **DECISIVE GO**
+## 3. Go / No-Go Verdict (Giggin Global): **DECISIVE GO**
 
 - **46% faster than unencrypted MariaDB 10.11.18** on real Giggin production data while running full page-level `XChaCha20-Poly1305` encryption.
 - **18.3x lower resident memory under sustained mixed read/write load (`35.9 MB` vs. `658.9 MB`)**, easily supporting tens of thousands of concurrent Giggin users on a single `fidelity`-class host.
 - **2,864 durable encrypted writes/sec** and **49,403 req/s on 95/5 mixed read/write**, exceeding Giggin's current write rate (~3.7 writes/sec average on `fidelity`) by **~750x**.
+
+---
+
+## 4. Customer #1 Benchmark: Live Gitea Production DB (`phoenix_git_repo`)
+
+**Dataset:** Live Gitea `phoenix_git_repo` on `fidelity` — **117 tables, 191,880 real rows, 390 secondary/unique indexes, 251.97 MB** (`163.05 MB` data + `88.92 MB` indexes), dominated by CI/Actions tables (`action_artifact` 89k rows, `action_task_step` 54k, `action` 19.5k, `action_run` up to **47.8 KB/row**).  
+**Method:** 100% read-only export from live MariaDB via [`scripts/bench-gitea-fidelity.sh`](../scripts/bench-gitea-fidelity.sh), full schema migration + bulk ingest into encrypted + LZ4 `hpqld`, then 32-worker head-to-head benchmarks over Unix socket (`hpql bench` vs. `mysqlslap`).
+
+### Head-to-Head Results (32 Concurrent Workers, Unix Socket)
+
+| Workload / Metric | `hpqld` v0.1 *(Encrypted AEAD + LZ4)* | `MariaDB 10.11.18` *(Unencrypted)* | Result |
+| :--- | :--- | :--- | :--- |
+| **1. `action_artifact` (89k rows) PK Lookup** *(100k reqs)* | **0.435s — `229,893 req/s`** (`p50=103µs`, `p99=345µs`) | **0.520s — `192,308 req/s`** | **`hpqld` 1.20x faster** |
+| **2. `action_artifact` Index Lookup (`run_id`, LIMIT 25)** *(50k reqs)* | **0.692s — `72,232 req/s`** (`p50=422µs`, `p99=907µs`) | **0.658s — `75,988 req/s`** | **95% parity** *(w/ AEAD + LZ4)* |
+| **3. `action_task_step` (54k rows) Index Lookup (`task_id`)** *(50k reqs)* | **0.695s — `71,913 req/s`** (`p50=423µs`, `p99=938µs`) | **0.680s — `73,529 req/s`** | **98% parity** *(w/ AEAD + LZ4)* |
+| **4. `action` (19k rows, Activity Feed `repo_id`, LIMIT 20)** *(50k reqs)* | **0.559s — `89,475 req/s`** (`p50=330µs`, `p99=827µs`) | **0.623s — `80,257 req/s`** | **`hpqld` 1.11x faster** |
+| **5. `action_run` (47,794 B real payload!) LZ4 + AEAD PK** *(20k reqs)* | **0.335s — `59,644 req/s`** (`p50=486µs`, `p99=1.36ms`) | **0.492s — `40,650 req/s`** | **`hpqld` 1.47x faster** |
+| **6. 90% Read / 10% Durable Encrypted Write (CI Heartbeat)** *(20k reqs)* | **3.796s — `5,269 req/s`** (`read p50=1.86ms`, `write p50=28.6ms`) | *(prod kept read-only)* | Safe concurrent R/W |
+| **7. 100% Durable Encrypted `UPDATE`s (`fsync`)** *(2k reqs)* | **3.791s — `523 tx/s`** (`p50=52.7ms`) | *(prod kept read-only)* | Group-commit AEAD + `fsync` |
+| **Full Migration + Bulk Load (117 tables, 191,880 rows, 390 idx)** | **11.02s (`17,408 rows/s`)** | — | Zero errors |
+| **On-Disk Database Footprint** | **`331 MB`** *(CoW B-tree + AEAD + LZ4)* | **`252 MB`** *(unencrypted InnoDB)* | 1.31x *(pre-compaction)* |
+| **Post-Benchmark RSS (after 322,000 queries on 117 tables)** | **`44.8 MB`** (`45,876 kB`) | **`761.7 MB`** (`779,996 kB`) | **`hpqld` uses 17.0x LESS RAM** |
+
+### Key Bottlenecks Found & Fixed During Live Gitea Profiling
+1. **Clean `redb` Shutdown (`RedbStorage::drop`):** Joining the `hpql-group-commit` thread before `Arc<Database>` drops fixed crash-recovery scans on reopen — cutting full 117-table ingest from **100.05s → 11.02s (9x)** and idle RSS from **376.1 MB → 45.5 MB (8.3x)**.
+2. **Single-Transaction `scan_index_lookup` + Exact `LIMIT` Pushdown:** Eliminated N+1 read transactions and full-bucket scans on high-cardinality keys — boosting `action_artifact (run_id)` from **2,396 → 72,232 req/s (30x)** and `action (repo_id LIMIT 20)` from **245 → 89,475 req/s (365x)**.
+3. **Lock-Free Parallel `pread` + AEAD Decryption (`EncryptedFileBackend`):** Replaced global `Mutex` + `fstat`/`seek` with `RwLock` + Unix `FileExt::read_exact_at`, allowing all 16 CPU cores to decrypt 4 KiB pages in parallel.
+4. **Unchanged-Index Skip on `UPDATE`:** Skipped secondary index mutations when indexed columns did not change, improving multi-index `UPDATE` throughput and cutting dirty encrypted page churn.
