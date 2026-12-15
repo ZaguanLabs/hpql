@@ -2,13 +2,19 @@
 
 //! Compact, multiplexed binary wire protocol (`HPQL/1`) for `hpqld` and clients.
 
+use std::collections::HashMap;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use hpql_core::HpqlError;
+use hpql_core::{HpqlError, Row, Value};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 4-byte protocol magic sent at the start of every connection.
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"HPQL";
 /// Current binary wire protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Full 8-byte handshake preamble (`HPQL` + version `1` u16 BE + 2 reserved zero bytes).
+pub const HANDSHAKE_PREAMBLE: [u8; 8] = [b'H', b'P', b'Q', b'L', 0, 1, 0, 0];
 /// Fixed length of a frame header in bytes (`len: u32 + stream_id: u32 + opcode: u8 + flags: u8`).
 pub const FRAME_HEADER_LEN: usize = 10;
 /// Default maximum frame payload size (16 MiB).
@@ -65,6 +71,51 @@ impl TryFrom<u8> for Opcode {
     }
 }
 
+/// Client authentication payload (`Opcode::AuthRequest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRequest {
+    pub username: String,
+    pub password: String,
+    pub database: Option<String>,
+}
+
+/// Server authentication success payload (`Opcode::AuthOk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthOk {
+    pub server_version: String,
+    pub session_id: u64,
+    pub database: String,
+}
+
+/// Client query payload (`Opcode::Query`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryRequest {
+    pub tx_id: u64,
+    pub statement: String,
+    pub params: HashMap<String, Value>,
+}
+
+/// Server query result payload (`Opcode::ResultSet`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum QueryResponse {
+    Message(String),
+    Explain(String),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Row>,
+        next_cursor: Option<String>,
+        affected: u64,
+    },
+}
+
+/// Server error payload (`Opcode::Error`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub code: u16,
+    pub message: String,
+}
+
 /// A single multiplexed wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -75,6 +126,28 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Serializes a payload struct into a [`Frame`].
+    pub fn from_json<T: Serialize>(
+        stream_id: u32,
+        opcode: Opcode,
+        value: &T,
+    ) -> Result<Self, HpqlError> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| HpqlError::Wire(format!("failed to encode payload: {e}")))?;
+        Ok(Self {
+            stream_id,
+            opcode,
+            flags: 0,
+            payload: Bytes::from(bytes),
+        })
+    }
+
+    /// Deserializes the frame payload as `T`.
+    pub fn decode_json<T: for<'de> Deserialize<'de>>(&self) -> Result<T, HpqlError> {
+        serde_json::from_slice(&self.payload)
+            .map_err(|e| HpqlError::Wire(format!("failed to decode payload: {e}")))
+    }
+
     /// Encodes the frame into `dst`.
     pub fn encode(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
         if self.payload.len() > MAX_PAYLOAD_LEN {
@@ -126,6 +199,89 @@ impl Frame {
             payload,
         }))
     }
+}
+
+/// Writes the 8-byte `HPQL/1` client handshake preamble.
+pub async fn write_handshake<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<(), HpqlError> {
+    writer
+        .write_all(&HANDSHAKE_PREAMBLE)
+        .await
+        .map_err(|e| HpqlError::Wire(format!("handshake write failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| HpqlError::Wire(format!("handshake flush failed: {e}")))
+}
+
+/// Reads and validates the 8-byte `HPQL/1` handshake preamble.
+pub async fn read_handshake<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(), HpqlError> {
+    let mut buf = [0u8; 8];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| HpqlError::Wire(format!("handshake read failed: {e}")))?;
+    if buf[..4] != PROTOCOL_MAGIC {
+        return Err(HpqlError::Wire("invalid protocol magic".to_owned()));
+    }
+    let version = u16::from_be_bytes([buf[4], buf[5]]);
+    if version != PROTOCOL_VERSION {
+        return Err(HpqlError::Wire(format!(
+            "unsupported protocol version {version}"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a single framed message to `writer` and flushes.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &Frame,
+) -> Result<(), HpqlError> {
+    let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
+    frame.encode(&mut buf)?;
+    writer
+        .write_all(&buf)
+        .await
+        .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| HpqlError::Wire(format!("frame flush failed: {e}")))
+}
+
+/// Reads a single framed message from `reader`, returning `Ok(None)` on clean EOF.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>, HpqlError> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(HpqlError::Wire(format!("frame header read failed: {e}"))),
+    }
+
+    let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(HpqlError::Wire(format!(
+            "frame payload {payload_len} exceeds limit {MAX_PAYLOAD_LEN}"
+        )));
+    }
+    let stream_id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let opcode = Opcode::try_from(header[8])?;
+    let flags = header[9];
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader
+            .read_exact(&mut payload)
+            .await
+            .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
+    }
+
+    Ok(Some(Frame {
+        stream_id,
+        opcode,
+        flags,
+        payload: Bytes::from(payload),
+    }))
 }
 
 #[cfg(test)]

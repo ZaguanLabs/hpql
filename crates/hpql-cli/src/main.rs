@@ -2,17 +2,27 @@
 
 //! `hpql` — CLI client, REPL, migration tool, `MariaDB`/Prisma importer, and benchmarker.
 
+mod mariadb_import;
+mod prisma_import;
+
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use hpql_client::{Client, ClientConfig, Endpoint};
 use hpql_crypto::{MASTER_KEY_LEN, MasterKey};
 use hpql_engine::{Engine, Params, QueryResult, Session};
 use hpql_lang::{parse_program, tokenize};
 use hpql_storage::RedbStorage;
+use hpql_wire::QueryResponse;
+
+use crate::mariadb_import::translate_mariadb_dump;
+use crate::prisma_import::translate_prisma_schema;
 
 /// `hpql` — command-line client and administration tool for `hpqld`.
 #[derive(Debug, Parser)]
@@ -38,13 +48,21 @@ struct CliArgs {
     #[arg(short = 'P', long, env = "HPQL_PORT", default_value_t = 7432)]
     port: u16,
 
+    /// Path to CA certificate PEM for TLS 1.3 verification.
+    #[arg(long, env = "HPQL_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+
     /// Allow plaintext TCP connection instead of TLS 1.3.
     #[arg(long, default_value_t = false)]
     insecure: bool,
 
     /// Database user name.
-    #[arg(short = 'u', long, env = "HPQL_USER")]
-    user: Option<String>,
+    #[arg(short = 'u', long, env = "HPQL_USER", default_value = "root")]
+    user: String,
+
+    /// Database password.
+    #[arg(short = 'p', long, env = "HPQL_PASSWORD", default_value = "")]
+    password: String,
 
     /// Target database name.
     #[arg(short = 'd', long, env = "HPQL_DATABASE")]
@@ -83,7 +101,7 @@ enum Command {
         #[command(subcommand)]
         source: ImportSource,
     },
-    /// Apply declarative schema migrations.
+    /// Apply a `.hpql` schema file to the target database.
     Migrate {
         /// Path to the `.hpql` schema file.
         schema: PathBuf,
@@ -102,36 +120,42 @@ enum Command {
     },
     /// Run built-in latency and throughput benchmarks against `hpqld`.
     Bench {
+        /// HPQL query to benchmark (defaults to `SHOW TABLES;`).
+        #[arg(short = 'q', long, default_value = "SHOW TABLES;")]
+        query: String,
         /// Number of concurrent worker tasks.
-        #[arg(short = 'c', long, default_value_t = 32)]
+        #[arg(short = 'c', long, default_value_t = 16)]
         concurrency: usize,
-        /// Total requests to issue.
-        #[arg(short = 'n', long, default_value_t = 10_000)]
+        /// Total requests to issue across all workers.
+        #[arg(short = 'n', long, default_value_t = 5_000)]
         requests: usize,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum ImportSource {
-    /// Import schema and data from a live `MariaDB` instance or dump.
+    /// Translate a `MariaDB` SQL schema dump into HPQL DDL.
     Mariadb {
-        /// `MariaDB` connection URL (e.g., `mysql://user:pass@127.0.0.1:3306/db`).
-        #[arg(long, env = "DATABASE_URL")]
-        url: String,
-        /// Verify row counts and checksums after import.
-        #[arg(long, default_value_t = false)]
-        verify: bool,
+        /// Path to a `MariaDB` `.sql` dump file (e.g., from `mysqldump --no-data`).
+        #[arg(long)]
+        dump: PathBuf,
+        /// Optional output path for the generated `.hpql` schema.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
     /// Translate a Prisma `schema.prisma` file into `.hpql` DDL.
     Prisma {
         /// Path to `schema.prisma`.
         schema: PathBuf,
+        /// Optional output path for the generated `.hpql` schema.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
 }
 
-fn load_or_create_key(key_file: Option<&Path>) -> Result<MasterKey> {
+fn load_key(key_file: Option<&Path>) -> Result<MasterKey> {
     let Some(path) = key_file else {
-        bail!("--key-file is required when opening an encrypted --local database (generate one with `hpql keygen <path>`)");
+        bail!("--key-file is required for --local encrypted mode (generate with `hpql keygen <path>`)");
     };
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read master key file `{}`", path.display()))?;
@@ -151,8 +175,8 @@ fn open_local_engine(args: &CliArgs) -> Result<(Engine, Session)> {
     let db_path = args
         .local
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("specify `--local <path.hpqldb> --key-file <key>` for Phase 1 embedded execution"))?;
-    let key = load_or_create_key(args.key_file.as_deref())?;
+        .ok_or_else(|| anyhow::anyhow!("--local path not provided"))?;
+    let key = load_key(args.key_file.as_deref())?;
     let storage = Arc::new(RedbStorage::open_encrypted(db_path, &key)?);
     let engine = Engine::open(storage)?;
     let mut session = Session::default();
@@ -162,7 +186,30 @@ fn open_local_engine(args: &CliArgs) -> Result<(Engine, Session)> {
     Ok((engine, session))
 }
 
-fn print_result(res: &QueryResult) {
+fn build_client_config(args: &CliArgs) -> ClientConfig {
+    let endpoint = if let Some(sock) = &args.socket {
+        Endpoint::UnixSocket(sock.clone())
+    } else if args.insecure {
+        Endpoint::InsecureTcp {
+            host: args.host.clone(),
+            port: args.port,
+        }
+    } else {
+        Endpoint::Tls {
+            host: args.host.clone(),
+            port: args.port,
+            ca_cert_pem: args.ca_cert.clone(),
+        }
+    };
+    ClientConfig {
+        endpoint,
+        username: args.user.clone(),
+        password: args.password.clone(),
+        database: args.database.clone(),
+    }
+}
+
+fn print_query_result(res: &QueryResult) {
     match res {
         QueryResult::Message(msg) => println!("{msg}"),
         QueryResult::Explain(plan) => println!("{plan}"),
@@ -171,29 +218,50 @@ fn print_result(res: &QueryResult) {
             rows,
             next_cursor,
             affected,
-        } => {
-            if columns.is_empty() {
-                println!("OK ({affected} rows affected)");
-                return;
-            }
-            println!("{}", columns.join(" | "));
-            println!("{}", "-".repeat(columns.len() * 12));
-            for row in rows {
-                let cells: Vec<String> = row
-                    .values
-                    .iter()
-                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}")))
-                    .collect();
-                println!("{}", cells.join(" | "));
-            }
-            if let Some(cur) = next_cursor {
-                println!("(next_cursor: {cur})");
-            }
-        }
+        } => print_rows(columns, rows, next_cursor.as_deref(), *affected),
     }
 }
 
-fn run_repl(engine: &Engine, session: &mut Session) -> Result<()> {
+fn print_wire_response(res: &QueryResponse) {
+    match res {
+        QueryResponse::Message(msg) => println!("{msg}"),
+        QueryResponse::Explain(plan) => println!("{plan}"),
+        QueryResponse::Rows {
+            columns,
+            rows,
+            next_cursor,
+            affected,
+        } => print_rows(columns, rows, next_cursor.as_deref(), *affected),
+        _ => println!("{res:?}"),
+    }
+}
+
+fn print_rows(
+    columns: &[String],
+    rows: &[hpql_core::Row],
+    next_cursor: Option<&str>,
+    affected: u64,
+) {
+    if columns.is_empty() {
+        println!("OK ({affected} rows affected)");
+        return;
+    }
+    println!("{}", columns.join(" | "));
+    println!("{}", "-".repeat(columns.len() * 12));
+    for row in rows {
+        let cells: Vec<String> = row
+            .values
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}")))
+            .collect();
+        println!("{}", cells.join(" | "));
+    }
+    if let Some(cur) = next_cursor {
+        println!("(next_cursor: {cur})");
+    }
+}
+
+fn run_local_repl(engine: &Engine, session: &mut Session) -> Result<()> {
     println!("hpql embedded REPL (type `.exit` to quit)");
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -217,12 +285,145 @@ fn run_repl(engine: &Engine, session: &mut Session) -> Result<()> {
             Ok(stmts) => {
                 for stmt in stmts {
                     match engine.execute(session, &stmt, &params) {
-                        Ok(res) => print_result(&res),
+                        Ok(res) => print_query_result(&res),
                         Err(e) => eprintln!("ERROR: {e}"),
                     }
                 }
             }
             Err(e) => eprintln!("SYNTAX ERROR: {e}"),
+        }
+    }
+    Ok(())
+}
+
+async fn run_remote_repl(cfg: &ClientConfig) -> Result<()> {
+    let mut client = Client::connect(cfg).await?;
+    println!(
+        "Connected to hpqld v{} (session #{}; type `.exit` to quit)",
+        client.server_version(),
+        client.session_id()
+    );
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("hpql> ");
+        stdout.flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, ".exit" | ".quit" | "exit" | "quit") {
+            break;
+        }
+        match client.query(trimmed, HashMap::new()).await {
+            Ok(res) => print_wire_response(&res),
+            Err(e) => eprintln!("ERROR: {e}"),
+        }
+    }
+    client.close().await?;
+    Ok(())
+}
+
+async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests: usize) -> Result<()> {
+    let workers = concurrency.max(1);
+    let per_worker = (requests / workers).max(1);
+    let total_planned = workers * per_worker;
+
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let w_cfg = cfg.clone();
+        let w_query = query.to_owned();
+        handles.push(tokio::spawn(async move {
+            let mut client = Client::connect(&w_cfg).await?;
+            let mut latencies_us = Vec::with_capacity(per_worker);
+            for _ in 0..per_worker {
+                let t0 = Instant::now();
+                let _ = client.query(&w_query, HashMap::new()).await?;
+                latencies_us.push(t0.elapsed().as_micros());
+            }
+            client.close().await?;
+            Ok::<Vec<u128>, anyhow::Error>(latencies_us)
+        }));
+    }
+
+    let mut all_lat = Vec::with_capacity(total_planned);
+    for h in handles {
+        all_lat.extend(h.await??);
+    }
+    let elapsed = started.elapsed();
+    all_lat.sort_unstable();
+
+    let p50 = all_lat[all_lat.len() / 2];
+    let p95 = all_lat[(all_lat.len() * 95) / 100];
+    let p99 = all_lat[(all_lat.len() * 99) / 100];
+    #[allow(clippy::cast_precision_loss)]
+    let rps = (all_lat.len() as f64) / elapsed.as_secs_f64();
+
+    println!(
+        "hpql bench: {} reqs across {} workers in {:.3}s -> {:.0} req/s | p50={}µs p95={}µs p99={}µs",
+        all_lat.len(),
+        workers,
+        elapsed.as_secs_f64(),
+        rps,
+        p50,
+        p95,
+        p99
+    );
+    Ok(())
+}
+
+fn handle_import(source: &ImportSource) -> Result<()> {
+    match source {
+        ImportSource::Prisma { schema, output } => {
+            let src = fs::read_to_string(schema)
+                .with_context(|| format!("failed to read `{}`", schema.display()))?;
+            let report = translate_prisma_schema(&src);
+            // Validate every generated statement parses cleanly.
+            let parsed = parse_program(&report.ddl)
+                .context("generated HPQL DDL failed parser verification")?;
+            if let Some(out_path) = output {
+                fs::write(out_path, &report.ddl)?;
+                println!(
+                    "Translated Prisma schema ({} models, {} enums, {} indexes, {} FKs -> {} HPQL statements) to `{}`",
+                    report.models,
+                    report.enums,
+                    report.indexes,
+                    report.foreign_keys,
+                    parsed.len(),
+                    out_path.display()
+                );
+            } else {
+                println!("{}", report.ddl);
+            }
+        }
+        ImportSource::Mariadb { dump, output } => {
+            let src = fs::read_to_string(dump)
+                .with_context(|| format!("failed to read `{}`", dump.display()))?;
+            let report = translate_mariadb_dump(&src);
+            let parsed = parse_program(&report.ddl)
+                .context("generated HPQL DDL failed parser verification")?;
+            for w in &report.warnings {
+                eprintln!("WARN: {w}");
+            }
+            if let Some(out_path) = output {
+                fs::write(out_path, &report.ddl)?;
+                println!(
+                    "Translated MariaDB dump ({} tables, {} indexes, {} FKs -> {} HPQL statements) to `{}`",
+                    report.tables,
+                    report.indexes,
+                    report.foreign_keys,
+                    parsed.len(),
+                    out_path.display()
+                );
+            } else {
+                println!("{}", report.ddl);
+            }
         }
     }
     Ok(())
@@ -235,7 +436,6 @@ async fn main() -> Result<()> {
     match &args.command {
         Command::Keygen { output } => {
             let key = MasterKey::generate();
-            // Write a fresh random 32-byte key via OsRng-backed page cipher seed.
             let mut raw = [0u8; MASTER_KEY_LEN];
             let sample = hpql_crypto::PageCipher::new(&key).encrypt_page(0, &[0u8; 32])?;
             raw.copy_from_slice(&sample[..MASTER_KEY_LEN]);
@@ -246,33 +446,88 @@ async fn main() -> Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
             }
-            println!("Generated 256-bit master key at `{}` (mode 0600)", output.display());
+            println!(
+                "Generated 256-bit master key at `{}` (mode 0600)",
+                output.display()
+            );
         }
         Command::Lex { statement } => {
-            let tokens = tokenize(statement)?;
-            for tok in tokens {
+            for tok in tokenize(statement)? {
                 println!("{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end);
             }
         }
+        Command::Import { source } => handle_import(source)?,
         Command::Query { statement } => {
-            let (engine, mut session) = open_local_engine(&args)?;
-            let params = Params::new();
-            for stmt in parse_program(statement)? {
-                let res = engine.execute(&mut session, &stmt, &params)?;
-                print_result(&res);
+            if args.local.is_some() {
+                let (engine, mut session) = open_local_engine(&args)?;
+                let params = Params::new();
+                for stmt in parse_program(statement)? {
+                    let res = engine.execute(&mut session, &stmt, &params)?;
+                    print_query_result(&res);
+                }
+            } else {
+                let mut client = Client::connect(&build_client_config(&args)).await?;
+                let res = client.query(statement, HashMap::new()).await?;
+                print_wire_response(&res);
+                client.close().await?;
             }
         }
         Command::Explain { statement } => {
-            let (engine, mut session) = open_local_engine(&args)?;
-            let res = engine.execute_str(&mut session, &format!("EXPLAIN {statement}"), &Params::new())?;
-            print_result(&res);
+            let explain_q = format!("EXPLAIN {statement}");
+            if args.local.is_some() {
+                let (engine, mut session) = open_local_engine(&args)?;
+                let res = engine.execute_str(&mut session, &explain_q, &Params::new())?;
+                print_query_result(&res);
+            } else {
+                let mut client = Client::connect(&build_client_config(&args)).await?;
+                let res = client.query(&explain_q, HashMap::new()).await?;
+                print_wire_response(&res);
+                client.close().await?;
+            }
+        }
+        Command::Migrate { schema } => {
+            let ddl = fs::read_to_string(schema)
+                .with_context(|| format!("failed to read `{}`", schema.display()))?;
+            let stmts = parse_program(&ddl)?;
+            if args.local.is_some() {
+                let (engine, mut session) = open_local_engine(&args)?;
+                let params = Params::new();
+                for stmt in &stmts {
+                    let _ = engine.execute(&mut session, stmt, &params)?;
+                }
+                println!("Applied {} statements locally", stmts.len());
+            } else {
+                let mut client = Client::connect(&build_client_config(&args)).await?;
+                let mut applied = 0usize;
+                for raw_stmt in ddl.split(';') {
+                    let s = raw_stmt.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let _ = client.query(s, HashMap::new()).await?;
+                    applied += 1;
+                }
+                client.close().await?;
+                println!("Applied {applied} statements to server");
+            }
         }
         Command::Repl => {
-            let (engine, mut session) = open_local_engine(&args)?;
-            run_repl(&engine, &mut session)?;
+            if args.local.is_some() {
+                let (engine, mut session) = open_local_engine(&args)?;
+                run_local_repl(&engine, &mut session)?;
+            } else {
+                run_remote_repl(&build_client_config(&args)).await?;
+            }
+        }
+        Command::Bench {
+            query,
+            concurrency,
+            requests,
+        } => {
+            run_bench(&build_client_config(&args), query, *concurrency, *requests).await?;
         }
         other => {
-            println!("Command `{other:?}` will be enabled in Phase 2/3");
+            println!("Command `{other:?}` scheduled for Phase 3");
         }
     }
 

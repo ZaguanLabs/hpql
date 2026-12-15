@@ -9,7 +9,7 @@ use hpql_core::{
     ColumnDef, ColumnType, FkAction, HpqlError, IndexDef, Row, SortOrder, TableDef, Value,
     VectorMetric,
 };
-use hpql_crypto::hash_password;
+use hpql_crypto::{hash_password, verify_password};
 use hpql_lang::ast::{
     BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinKind, NestedSelect, PutQuery,
     SelectItem, Statement, UpdateQuery,
@@ -87,6 +87,98 @@ impl Engine {
         };
         engine.rebuild_vector_indexes()?;
         Ok(engine)
+    }
+
+    /// Creates a bootstrap admin user with `ALL ON *.*` if no users exist yet.
+    pub fn ensure_bootstrap_admin(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<bool, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        if !cat.users.is_empty() {
+            return Ok(false);
+        }
+        let password_hash = hash_password(password)?;
+        let key = Catalog::user_key(username, "%");
+        cat.users.insert(
+            key,
+            UserRecord {
+                username: username.to_owned(),
+                host: "%".to_owned(),
+                password_hash,
+                grants: vec![GrantRecord {
+                    privilege: Privilege::All,
+                    database: "*".to_owned(),
+                    table: "*".to_owned(),
+                }],
+            },
+        );
+        cat.save(self.storage.as_ref())?;
+        Ok(true)
+    }
+
+    /// Authenticates a user with `Argon2id` and `MariaDB`-style host pattern matching.
+    pub fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+        client_host: &str,
+    ) -> Result<UserRecord, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        for user in cat.users.values() {
+            if user.username == username
+                && host_matches(&user.host, client_host)
+                && verify_password(password, &user.password_hash).unwrap_or(false)
+            {
+                return Ok(user.clone());
+            }
+        }
+        Err(HpqlError::AuthFailed)
+    }
+
+    /// Checks whether `user` holds sufficient privileges to execute `stmt` in `db`.
+    pub fn authorize(user: &UserRecord, db: &str, stmt: &Statement) -> Result<(), HpqlError> {
+        let (needed, target_db, target_table) = match stmt {
+            Statement::Get(q) => (Privilege::Read, db, q.table.as_str()),
+            Statement::Put(q) => (Privilege::Write, db, q.table.as_str()),
+            Statement::Update(q) => (Privilege::Write, db, q.table.as_str()),
+            Statement::Delete(q) => (Privilege::Write, db, q.table.as_str()),
+            Statement::CreateTable { table, .. } => (Privilege::Ddl, db, table.name.as_str()),
+            Statement::DropTable { name, .. } => (Privilege::Ddl, db, name.as_str()),
+            Statement::Explain(inner) => return Self::authorize(user, db, inner),
+            Statement::UseDatabase { .. }
+            | Statement::ShowDatabases
+            | Statement::ShowTables
+            | Statement::ShowIndexes { .. }
+            | Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback => return Ok(()),
+            // Admin DDL (`CREATE/DROP DATABASE`, `CREATE USER`, `GRANT`, `REVOKE`, `SHOW USERS`) and any future variants.
+            _ => (Privilege::Admin, "*", "*"),
+        };
+
+        let allowed = user.grants.iter().any(|g| {
+            let priv_ok = g.privilege == Privilege::All || g.privilege == needed;
+            let db_ok = g.database == "*" || g.database == target_db;
+            let tbl_ok = g.table == "*" || g.table == target_table;
+            priv_ok && db_ok && tbl_ok
+        });
+
+        if allowed {
+            Ok(())
+        } else {
+            Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks {:?} privilege on `{target_db}.{target_table}`",
+                user.username, user.host, needed
+            )))
+        }
     }
 
     /// Parses and executes a single HPQL statement string.
@@ -1726,6 +1818,19 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+fn host_matches(pattern: &str, client_host: &str) -> bool {
+    if pattern == "%" || pattern == client_host {
+        return true;
+    }
+    if pattern == "localhost" && matches!(client_host, "127.0.0.1" | "::1" | "unix") {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('%') {
+        return client_host.starts_with(prefix);
+    }
+    false
 }
 
 fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {

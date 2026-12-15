@@ -23,17 +23,27 @@ impl std::fmt::Debug for RedbStorage {
 }
 
 impl RedbStorage {
-    /// Opens or creates an **encrypted-at-rest** `redb` database at `path`.
-    pub fn open_encrypted(
+    /// Opens or creates an **encrypted-at-rest** `redb` database at `path` with a bounded cache.
+    pub fn open_encrypted_with_cache(
         path: impl AsRef<Path>,
         master_key: &MasterKey,
+        cache_bytes: usize,
     ) -> Result<Self, HpqlError> {
         let backend = EncryptedFileBackend::open(path, master_key)
             .map_err(|e| HpqlError::Storage(format!("failed to open encrypted backend: {e}")))?;
         let db = Database::builder()
+            .set_cache_size(cache_bytes)
             .create_with_backend(backend)
             .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
         Ok(Self { db })
+    }
+
+    /// Opens or creates an **encrypted-at-rest** `redb` database at `path` (default 64 MiB cache).
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+    ) -> Result<Self, HpqlError> {
+        Self::open_encrypted_with_cache(path, master_key, 64 * 1024 * 1024)
     }
 
     /// Creates an ephemeral in-memory `redb` database (ideal for unit/integration tests).
