@@ -1034,6 +1034,50 @@ impl Engine {
 
     // --- Row I/O & Index Helpers ---
 
+    /// Returns a consistent clone of the persisted [`Catalog`].
+    pub fn catalog_snapshot(&self) -> Result<Catalog, HpqlError> {
+        self.catalog
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))
+    }
+
+    /// Exports all live (non-expired) rows of `db.table`.
+    pub fn export_table_rows(&self, db: &str, table: &str) -> Result<Vec<RowMap>, HpqlError> {
+        let tbl = self.get_table(db, table)?;
+        self.scan_table_rows(db, &tbl)
+    }
+
+    /// Restores a full [`Catalog`] and all table rows atomically, rebuilding secondary & vector indexes.
+    pub fn restore_snapshot(
+        &self,
+        catalog: Catalog,
+        data: Vec<(String, String, Vec<RowMap>)>,
+    ) -> Result<(usize, usize), HpqlError> {
+        {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            *cat = catalog;
+            cat.save(self.storage.as_ref())?;
+        }
+        if let Ok(mut cache) = self.table_cache.write() {
+            cache.clear();
+        }
+
+        let mut restored_tables = 0usize;
+        let mut restored_rows = 0usize;
+        for (db_name, tbl_name, rows) in data {
+            restored_tables += 1;
+            if !rows.is_empty() {
+                restored_rows += self.bulk_insert_rows(&db_name, &tbl_name, rows)?;
+            }
+        }
+        self.rebuild_vector_indexes()?;
+        Ok((restored_tables, restored_rows))
+    }
+
     /// High-speed bulk insert committing a chunk of rows + secondary indexes in one atomic batch.
     pub fn bulk_insert_rows(
         &self,

@@ -88,12 +88,28 @@ Add the web application user (e.g., `stig` or `www-data`) to the `hpql` group so
 
 ---
 
-## 5. Encrypted Backups
+## 5. Backups, Restore & Logical Dumps
 
-Create verified, `0600`-protected encrypted snapshots (still encrypted with your `master.key`):
+Create portable `HPQLBAK1` backup archives (encrypted with `XChaCha20-Poly1305` by default, or unencrypted with FNV-1a checksum when `--no-encrypt` is passed):
 
 ```bash
+# Encrypted backup (defaults to --key-file, or pass a separate --backup-key-file)
 hpql --local /var/lib/hpqld/hpql.hpqldb \
   --key-file /etc/hpqld/master.key \
-  backup "/backups/hpql-$(date +%F-%H%M).hpqldb"
+  backup "/backups/hpql-$(date +%F-%H%M).hpqlbak"
+
+# Unencrypted checksummed backup (e.g., when shipping to Restic / Borg / S3-KMS)
+hpql --local /var/lib/hpqld/hpql.hpqldb \
+  --key-file /etc/hpqld/master.key \
+  backup --no-encrypt "/backups/hpql-plain-$(date +%F-%H%M).hpqlbak"
+
+# Restore (auto-detects encrypted vs. unencrypted; works even onto a new master.key!)
+hpql --local /var/lib/hpqld/restored.hpqldb \
+  --key-file /etc/hpqld/new-master.key \
+  restore /backups/hpql-2026-12-15.hpqlbak \
+  --backup-key-file /etc/hpqld/master.key
+
+# Logical portable dump / export and re-import
+hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d giggin dump -o giggin.dump.hpql
+hpql --local /var/lib/hpqld/target.hpqldb --key-file /etc/hpqld/master.key import hpql giggin.dump.hpql
 ```

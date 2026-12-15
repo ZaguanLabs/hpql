@@ -190,8 +190,15 @@ hpql codegen ts schema.hpql -o src/db/hpql.types.ts
 hpql -S /run/hpqld/hpql.sock -u root -p "$PW" -d myapp migrate schema.hpql
 hpql -S /run/hpqld/hpql.sock -u root -p "$PW" -d myapp bench -c 32 -n 10000 -q "GET users WHERE email = 'a@b.c' SELECT id;"
 
-# 5. Encrypted snapshot backup
-hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup /backups/hpql.bak
+# 5. Logical dump / export and re-import (portable `.hpql` or NDJSON)
+hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp dump -o dump.hpql
+hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp export --table users --format ndjson -o users.ndjson
+hpql -S /run/hpqld/hpql.sock -u root -p "$PW" import hpql dump.hpql
+
+# 6. Portable backup (encrypted by default, or `--no-encrypt`) & restore
+hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup /backups/hpql.hpqlbak
+hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup --no-encrypt /backups/hpql-plain.hpqlbak
+hpql --local /var/lib/hpqld/restored.hpqldb --key-file /etc/hpqld/new-master.key restore /backups/hpql.hpqlbak --backup-key-file /etc/hpqld/master.key
 ```
 
 ---

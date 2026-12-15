@@ -22,5 +22,10 @@ hpql-engine.workspace = true
 hpql-lang.workspace = true
 hpql-storage.workspace = true
 hpql-wire.workspace = true
+postcard.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

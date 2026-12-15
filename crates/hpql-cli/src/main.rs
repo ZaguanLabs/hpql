@@ -2,7 +2,9 @@
 
 //! `hpql` — CLI client, REPL, migration tool, `MariaDB`/Prisma importer, and benchmarker.
 
+mod backup;
 mod codegen_ts;
+mod dump;
 mod mariadb_import;
 mod prisma_import;
 
@@ -22,7 +24,9 @@ use hpql_lang::{parse_program, tokenize};
 use hpql_storage::RedbStorage;
 use hpql_wire::QueryResponse;
 
+use crate::backup::{create_backup, restore_backup};
 use crate::codegen_ts::generate_typescript;
+use crate::dump::{DumpOptions, dump_table_ndjson, dump_to_hpql};
 use crate::mariadb_import::translate_mariadb_dump;
 use crate::prisma_import::translate_prisma_schema;
 
@@ -98,7 +102,26 @@ enum Command {
         /// HPQL statement to tokenize.
         statement: String,
     },
-    /// Import schema and data from `MariaDB` or Prisma.
+    /// Export schema and/or data to a portable `.hpql` dump or NDJSON.
+    #[command(visible_alias = "export")]
+    Dump {
+        /// Optional single table name to dump (required for `--format ndjson`).
+        #[arg(long)]
+        table: Option<String>,
+        /// Output format: `hpql` (portable DDL + PUT script) or `ndjson`.
+        #[arg(short = 'f', long, default_value = "hpql")]
+        format: String,
+        /// Emit table DDL only (omit rows).
+        #[arg(long, default_value_t = false)]
+        schema_only: bool,
+        /// Emit row `PUT` statements only (omit DDL).
+        #[arg(long, default_value_t = false)]
+        data_only: bool,
+        /// Write dump to file instead of stdout.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Import schema and/or data from `.hpql`, NDJSON, `MariaDB`, or Prisma.
     Import {
         #[command(subcommand)]
         source: ImportSource,
@@ -108,10 +131,27 @@ enum Command {
         /// Path to the `.hpql` schema file.
         schema: PathBuf,
     },
-    /// Create an encrypted online backup snapshot.
+    /// Create a portable `HPQLBAK1` backup archive (encrypted by default, or `--no-encrypt`).
     Backup {
-        /// Destination path for the backup archive.
+        /// Destination path for the `.hpqlbak` archive.
         output: PathBuf,
+        /// Write an unencrypted (checksummed) backup archive instead of `XChaCha20-Poly1305`.
+        #[arg(long, default_value_t = false)]
+        no_encrypt: bool,
+        /// Optional separate 256-bit key file used to encrypt the backup (defaults to `--key-file`).
+        #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
+        backup_key_file: Option<PathBuf>,
+    },
+    /// Restore a portable `HPQLBAK1` backup archive (encrypted or unencrypted) into `--local`.
+    Restore {
+        /// Path to the `.hpqlbak` backup archive.
+        backup: PathBuf,
+        /// Optional key file used to decrypt an encrypted backup (defaults to `--key-file`).
+        #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
+        backup_key_file: Option<PathBuf>,
+        /// Overwrite target `--local` database file if it already exists.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Generate typed client bindings (`ts`).
     Codegen {
@@ -145,6 +185,11 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ImportSource {
+    /// Import a portable `.hpql` logical dump (schema + data) into `--local` or remote `hpqld`.
+    Hpql {
+        /// Path to the `.hpql` dump file.
+        input: PathBuf,
+    },
     /// Translate a `MariaDB` SQL schema dump into HPQL DDL.
     Mariadb {
         /// Path to a `MariaDB` `.sql` dump file (e.g., from `mysqldump --no-data`).
@@ -545,8 +590,44 @@ fn handle_import_ndjson(
     Ok(())
 }
 
-fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
+async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
     match source {
+        ImportSource::Hpql { input } => {
+            let script = fs::read_to_string(input)
+                .with_context(|| format!("failed to read `{}`", input.display()))?;
+            let stmts = parse_program(&script)?;
+            let started = Instant::now();
+            if args.local.is_some() {
+                let (engine, mut session) = open_local_engine(args)?;
+                let params = Params::new();
+                for stmt in &stmts {
+                    let _ = engine.execute(&mut session, stmt, &params)?;
+                }
+                println!(
+                    "Imported {} HPQL statements locally from `{}` in {:.3}s",
+                    stmts.len(),
+                    input.display(),
+                    started.elapsed().as_secs_f64()
+                );
+            } else {
+                let mut client = Client::connect(&build_client_config(args)).await?;
+                let mut count = 0usize;
+                for raw in script.split(';') {
+                    let s = raw.trim();
+                    if s.is_empty() || s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with("--")) {
+                        continue;
+                    }
+                    let _ = client.query(s, HashMap::new()).await?;
+                    count += 1;
+                }
+                client.close().await?;
+                println!(
+                    "Imported {count} HPQL statements to server from `{}` in {:.3}s",
+                    input.display(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        }
         ImportSource::Ndjson {
             table,
             input,
@@ -602,34 +683,112 @@ fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
     Ok(())
 }
 
-fn handle_backup(args: &CliArgs, output: &Path) -> Result<()> {
-    let db_path = args.local.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "specify `--local <path.hpqldb> --key-file <key>` to create an encrypted snapshot backup"
-        )
-    })?;
-    let key = load_key(args.key_file.as_deref())?;
-    let _verified = RedbStorage::open_encrypted(db_path, &key)?;
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+fn handle_dump(
+    args: &CliArgs,
+    table: Option<&str>,
+    format: &str,
+    schema_only: bool,
+    data_only: bool,
+    output: Option<&Path>,
+) -> Result<()> {
+    let (engine, session) = open_local_engine(args)?;
+    let (summary, content) = match format.to_ascii_lowercase().as_str() {
+        "hpql" => {
+            let (tables, rows, script) = dump_to_hpql(
+                &engine,
+                &DumpOptions {
+                    database: args.database.clone(),
+                    table: table.map(ToOwned::to_owned),
+                    schema_only,
+                    data_only,
+                },
+            )?;
+            (format!("Dumped {tables} tables, {rows} rows (HPQL)"), script)
+        }
+        "ndjson" => {
+            let tbl = table.ok_or_else(|| {
+                anyhow::anyhow!("`--table <name>` is required when using `--format ndjson`")
+            })?;
+            let (rows, ndjson) = dump_table_ndjson(&engine, &session.database, tbl)?;
+            (
+                format!("Exported {rows} rows from `{}.{tbl}` (NDJSON)", session.database),
+                ndjson,
+            )
+        }
+        other => bail!("unsupported dump format `{other}` (use `hpql` or `ndjson`)"),
+    };
+
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, &content)?;
+        println!("{summary} -> `{}`", out_path.display());
+    } else {
+        print!("{content}");
     }
-    let bytes = fs::copy(db_path, output).with_context(|| {
-        format!(
-            "failed to copy `{}` to `{}`",
-            db_path.display(),
-            output.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
-    }
+    Ok(())
+}
+
+fn handle_backup(
+    args: &CliArgs,
+    output: &Path,
+    no_encrypt: bool,
+    backup_key_file: Option<&Path>,
+) -> Result<()> {
+    let (engine, _) = open_local_engine(args)?;
+    let enc_key = if no_encrypt {
+        None
+    } else {
+        let path = backup_key_file.or(args.key_file.as_deref());
+        Some(load_key(path)?)
+    };
+    let summary = create_backup(&engine, output, enc_key.as_ref())?;
+    let mode = if summary.encrypted {
+        "encrypted (XChaCha20-Poly1305)"
+    } else {
+        "unencrypted (checksummed)"
+    };
     println!(
-        "Created verified encrypted backup at `{}` ({bytes} bytes, mode 0600)",
-        output.display()
+        "Created {mode} backup `{}` ({} bytes: {} databases, {} tables, {} rows)",
+        output.display(),
+        summary.bytes,
+        summary.databases,
+        summary.tables,
+        summary.rows
+    );
+    Ok(())
+}
+
+fn handle_restore(
+    args: &CliArgs,
+    backup_path: &Path,
+    backup_key_file: Option<&Path>,
+    force: bool,
+) -> Result<()> {
+    let target_db = args.local.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("specify `--local <target.hpqldb> --key-file <key>` to restore a backup")
+    })?;
+    let target_key = load_key(args.key_file.as_deref())?;
+    let bak_key = match backup_key_file.or(args.key_file.as_deref()) {
+        Some(p) => Some(load_key(Some(p))?),
+        None => None,
+    };
+    let summary = restore_backup(target_db, &target_key, backup_path, bak_key.as_ref(), force)?;
+    let src_mode = if summary.was_encrypted {
+        "encrypted"
+    } else {
+        "unencrypted"
+    };
+    println!(
+        "Restored {src_mode} backup `{}` -> `{}` ({} databases, {} tables, {} rows)",
+        backup_path.display(),
+        target_db.display(),
+        summary.databases,
+        summary.tables,
+        summary.rows
     );
     Ok(())
 }
@@ -672,6 +831,34 @@ fn handle_keygen(output: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn handle_migrate(args: &CliArgs, schema: &Path) -> Result<()> {
+    let ddl = fs::read_to_string(schema)
+        .with_context(|| format!("failed to read `{}`", schema.display()))?;
+    let stmts = parse_program(&ddl)?;
+    if args.local.is_some() {
+        let (engine, mut session) = open_local_engine(args)?;
+        let params = Params::new();
+        for stmt in &stmts {
+            let _ = engine.execute(&mut session, stmt, &params)?;
+        }
+        println!("Applied {} statements locally", stmts.len());
+    } else {
+        let mut client = Client::connect(&build_client_config(args)).await?;
+        let mut applied = 0usize;
+        for raw_stmt in ddl.split(';') {
+            let s = raw_stmt.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let _ = client.query(s, HashMap::new()).await?;
+            applied += 1;
+        }
+        client.close().await?;
+        println!("Applied {applied} statements to server");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = CliArgs::parse();
@@ -683,7 +870,21 @@ async fn main() -> Result<()> {
                 println!("{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end);
             }
         }
-        Command::Import { source } => handle_import(&args, source)?,
+        Command::Dump {
+            table,
+            format,
+            schema_only,
+            data_only,
+            output,
+        } => handle_dump(
+            &args,
+            table.as_deref(),
+            format,
+            *schema_only,
+            *data_only,
+            output.as_deref(),
+        )?,
+        Command::Import { source } => handle_import(&args, source).await?,
         Command::Query { statement } => {
             if args.local.is_some() {
                 let (engine, mut session) = open_local_engine(&args)?;
@@ -712,32 +913,7 @@ async fn main() -> Result<()> {
                 client.close().await?;
             }
         }
-        Command::Migrate { schema } => {
-            let ddl = fs::read_to_string(schema)
-                .with_context(|| format!("failed to read `{}`", schema.display()))?;
-            let stmts = parse_program(&ddl)?;
-            if args.local.is_some() {
-                let (engine, mut session) = open_local_engine(&args)?;
-                let params = Params::new();
-                for stmt in &stmts {
-                    let _ = engine.execute(&mut session, stmt, &params)?;
-                }
-                println!("Applied {} statements locally", stmts.len());
-            } else {
-                let mut client = Client::connect(&build_client_config(&args)).await?;
-                let mut applied = 0usize;
-                for raw_stmt in ddl.split(';') {
-                    let s = raw_stmt.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    let _ = client.query(s, HashMap::new()).await?;
-                    applied += 1;
-                }
-                client.close().await?;
-                println!("Applied {applied} statements to server");
-            }
-        }
+        Command::Migrate { schema } => handle_migrate(&args, schema).await?,
         Command::Repl => {
             if args.local.is_some() {
                 let (engine, mut session) = open_local_engine(&args)?;
@@ -746,7 +922,16 @@ async fn main() -> Result<()> {
                 run_remote_repl(&build_client_config(&args)).await?;
             }
         }
-        Command::Backup { output } => handle_backup(&args, output)?,
+        Command::Backup {
+            output,
+            no_encrypt,
+            backup_key_file,
+        } => handle_backup(&args, output, *no_encrypt, backup_key_file.as_deref())?,
+        Command::Restore {
+            backup,
+            backup_key_file,
+            force,
+        } => handle_restore(&args, backup, backup_key_file.as_deref(), *force)?,
         Command::Codegen {
             target,
             schema,
