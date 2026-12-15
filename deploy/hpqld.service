@@ -20,7 +20,7 @@ ExecStart=/usr/local/bin/hpqld \
   --data-dir /var/lib/hpqld \
   --key-file /etc/hpqld/master.key \
   --unix-socket /run/hpqld/hpql.sock \
-  --max-memory-mb ${HPQL_MAX_MEMORY_MB:-256}
+  --max-memory-mb ${HPQL_MAX_MEMORY_MB}
 
 Restart=on-failure
 RestartSec=2s
