@@ -312,15 +312,22 @@ pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool
 /// Returns whether a value evaluates to boolean true.
 #[must_use]
 pub const fn is_truthy(v: &Value) -> bool {
-    matches!(v, Value::Bool(true))
+    match v {
+        Value::Bool(b) => *b,
+        Value::I64(n) => *n != 0,
+        Value::I32(n) => *n != 0,
+        _ => false,
+    }
 }
 
-/// Checks semantic equality between two [`Value`]s (handling `I32`/`I64` and `Uuid`/`Str`).
+/// Checks semantic equality between two [`Value`]s (handling `I32`/`I64`, `Bool`/`0|1`, and `Uuid`/`Str`).
 #[must_use]
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::I32(x), Value::I64(y)) => i64::from(*x) == *y,
         (Value::I64(x), Value::I32(y)) => *x == i64::from(*y),
+        (Value::Bool(b), Value::I64(n)) | (Value::I64(n), Value::Bool(b)) => *b == (*n != 0),
+        (Value::Bool(b), Value::I32(n)) | (Value::I32(n), Value::Bool(b)) => *b == (*n != 0),
         (Value::Uuid(u), Value::Str(s)) | (Value::Str(s), Value::Uuid(u)) => {
             Uuid::parse_str(s).is_ok_and(|parsed| parsed == *u)
         }
@@ -337,6 +344,10 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Bool(x), Value::I64(y)) => i64::from(*x).cmp(y),
+        (Value::I64(x), Value::Bool(y)) => x.cmp(&i64::from(*y)),
+        (Value::Bool(x), Value::I32(y)) => i32::from(*x).cmp(y),
+        (Value::I32(x), Value::Bool(y)) => x.cmp(&i32::from(*y)),
         (Value::I32(x), Value::I32(y)) | (Value::Date(x), Value::Date(y)) => x.cmp(y),
         (Value::I64(x) | Value::Timestamp(x), Value::I64(y) | Value::Timestamp(y)) => x.cmp(y),
         (Value::I32(x), Value::I64(y)) => i64::from(*x).cmp(y),

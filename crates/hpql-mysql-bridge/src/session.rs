@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use hpql_client::{Client, ClientConfig};
 use hpql_core::{HpqlError, Row, Value};
@@ -294,6 +295,20 @@ async fn handle_stmt_execute<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn execute_sql(
+    session: &mut BridgeSession,
+    sql: &str,
+    bound: &[Value],
+) -> Result<ExecOutcome, HpqlError> {
+    let started = Instant::now();
+    let res = execute_sql_inner(session, sql, bound).await;
+    let elapsed = started.elapsed();
+    if elapsed >= Duration::from_millis(20) {
+        warn!(elapsed_ms = elapsed.as_millis(), sql = %sql, "SLOW SQL");
+    }
+    res
+}
+
+async fn execute_sql_inner(
     session: &mut BridgeSession,
     sql: &str,
     bound: &[Value],
