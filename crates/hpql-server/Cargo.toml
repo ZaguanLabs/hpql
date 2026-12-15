@@ -33,4 +33,5 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 hpql-client.workspace = true
 rcgen.workspace = true
+sha1 = "0.10"
 tempfile.workspace = true

@@ -211,7 +211,7 @@ enum ImportSource {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
-    /// High-speed bulk load rows from NDJSON (one JSON object per line) into `--local` encrypted DB.
+    /// High-speed bulk load rows from NDJSON into `--local` or a live `hpqld` server (`--socket`/TCP).
     Ndjson {
         /// Target table name (must already exist in the database).
         #[arg(long)]
@@ -568,61 +568,104 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn handle_import_ndjson(
+async fn handle_import_ndjson(
     args: &CliArgs,
     table: &str,
     input: &Path,
     chunk_size: usize,
     verify: bool,
 ) -> Result<()> {
-    let (engine, mut session) = open_local_engine(args)?;
     let file =
         fs::File::open(input).with_context(|| format!("failed to open `{}`", input.display()))?;
     let reader = io::BufReader::new(file);
     let started = Instant::now();
     let batch_cap = chunk_size.max(1);
-    let mut batch = Vec::with_capacity(batch_cap);
     let mut total = 0usize;
 
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    if args.local.is_some() {
+        let (engine, mut session) = open_local_engine(args)?;
+        let mut batch = Vec::with_capacity(batch_cap);
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(trimmed).context("each NDJSON line must be a JSON object")?;
+            let mut row = hpql_engine::RowMap::new();
+            for (k, v) in obj {
+                row.insert(k, json_to_hpql_value(v));
+            }
+            batch.push(row);
+            if batch.len() >= batch_cap {
+                total +=
+                    engine.bulk_insert_rows(&session.database, table, std::mem::take(&mut batch))?;
+            }
         }
-        let obj: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(trimmed).context("each NDJSON line must be a JSON object")?;
-        let mut row = hpql_engine::RowMap::new();
-        for (k, v) in obj {
-            row.insert(k, json_to_hpql_value(v));
+        if !batch.is_empty() {
+            total += engine.bulk_insert_rows(&session.database, table, batch)?;
         }
-        batch.push(row);
-        if batch.len() >= batch_cap {
-            total +=
-                engine.bulk_insert_rows(&session.database, table, std::mem::take(&mut batch))?;
+        print_bulk_summary(&session.database, table, total, started);
+        if verify {
+            let res = engine.execute_str(
+                &mut session,
+                &format!("GET `{table}` SCAN SELECT COUNT(*);"),
+                &Params::new(),
+            )?;
+            print_query_result(&res);
         }
+    } else {
+        const MAX_REMOTE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+        let mut client = Client::connect(&build_client_config(args)).await?;
+        let db_name = args.database.as_deref().unwrap_or("default");
+        let mut batch: Vec<HashMap<String, hpql_core::Value>> = Vec::with_capacity(batch_cap);
+        let mut batch_bytes = 0usize;
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(trimmed).context("each NDJSON line must be a JSON object")?;
+            let mut row = HashMap::with_capacity(obj.len());
+            for (k, v) in obj {
+                row.insert(k, json_to_hpql_value(v));
+            }
+            batch_bytes += trimmed.len();
+            batch.push(row);
+            if batch.len() >= batch_cap || batch_bytes >= MAX_REMOTE_BATCH_BYTES {
+                let n = client.bulk_insert(table, std::mem::take(&mut batch)).await?;
+                total += usize::try_from(n).unwrap_or(0);
+                batch_bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            let n = client.bulk_insert(table, batch).await?;
+            total += usize::try_from(n).unwrap_or(0);
+        }
+        print_bulk_summary(db_name, table, total, started);
+        if verify {
+            let res = client
+                .query(&format!("GET `{table}` SCAN SELECT COUNT(*);"), HashMap::new())
+                .await?;
+            print_wire_response(&res);
+        }
+        client.close().await?;
     }
-    if !batch.is_empty() {
-        total += engine.bulk_insert_rows(&session.database, table, batch)?;
-    }
+    Ok(())
+}
+
+fn print_bulk_summary(db: &str, table: &str, total: usize, started: Instant) {
     let elapsed = started.elapsed();
     #[allow(clippy::cast_precision_loss)]
     let rate = (total as f64) / elapsed.as_secs_f64().max(0.000_001);
     println!(
-        "Bulk-loaded {total} rows into `{}.{table}` in {:.3}s ({:.0} rows/s)",
-        session.database,
+        "Bulk-loaded {total} rows into `{db}.{table}` in {:.3}s ({:.0} rows/s)",
         elapsed.as_secs_f64(),
         rate
     );
-    if verify {
-        let res = engine.execute_str(
-            &mut session,
-            &format!("GET `{table}` SCAN SELECT COUNT(*);"),
-            &Params::new(),
-        )?;
-        print_query_result(&res);
-    }
-    Ok(())
 }
 
 async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
@@ -668,7 +711,7 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
             input,
             chunk_size,
             verify,
-        } => handle_import_ndjson(args, table, input, *chunk_size, *verify)?,
+        } => handle_import_ndjson(args, table, input, *chunk_size, *verify).await?,
         ImportSource::Prisma { schema, output } => {
             let src = fs::read_to_string(schema)
                 .with_context(|| format!("failed to read `{}`", schema.display()))?;

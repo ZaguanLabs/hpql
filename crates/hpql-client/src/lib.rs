@@ -11,8 +11,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use hpql_core::{HpqlError, Value};
 use hpql_wire::{
-    AuthOk, AuthRequest, ErrorResponse, Frame, Opcode, QueryRequest, QueryResponse, read_frame,
-    write_frame, write_handshake,
+    AuthOk, AuthRequest, BulkInsertRequest, ErrorResponse, Frame, MysqlNativeAuth, Opcode,
+    QueryRequest, QueryResponse, read_frame, write_frame, write_handshake,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
@@ -72,7 +72,41 @@ impl std::fmt::Debug for Client {
 impl Client {
     /// Connects to `hpqld`, completes the `HPQL/1` handshake, and authenticates.
     pub async fn connect(config: &ClientConfig) -> Result<Self, HpqlError> {
-        let mut stream: Box<dyn Transport> = match &config.endpoint {
+        let auth = AuthRequest {
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: config.database.clone(),
+            mysql_native: None,
+        };
+        Self::connect_with_auth(&config.endpoint, &auth).await
+    }
+
+    /// Connects to `hpqld` using a `mysql_native_password` challenge-response proof
+    /// (used by the stateless `hpql-mysql-bridge` so `hpqld` enforces per-user RBAC directly).
+    pub async fn connect_mysql_native(
+        endpoint: &Endpoint,
+        username: &str,
+        salt: &[u8],
+        scramble: &[u8],
+        database: Option<String>,
+    ) -> Result<Self, HpqlError> {
+        let auth = AuthRequest {
+            username: username.to_owned(),
+            password: String::new(),
+            database,
+            mysql_native: Some(MysqlNativeAuth {
+                salt: salt.to_vec(),
+                scramble: scramble.to_vec(),
+            }),
+        };
+        Self::connect_with_auth(endpoint, &auth).await
+    }
+
+    async fn connect_with_auth(
+        endpoint: &Endpoint,
+        auth: &AuthRequest,
+    ) -> Result<Self, HpqlError> {
+        let mut stream: Box<dyn Transport> = match endpoint {
             #[cfg(unix)]
             Endpoint::UnixSocket(path) => {
                 let s = UnixStream::connect(path).await.map_err(|e| {
@@ -116,15 +150,7 @@ impl Client {
 
         write_handshake(&mut stream).await?;
 
-        let auth_frame = Frame::from_json(
-            0,
-            Opcode::AuthRequest,
-            &AuthRequest {
-                username: config.username.clone(),
-                password: config.password.clone(),
-                database: config.database.clone(),
-            },
-        )?;
+        let auth_frame = Frame::from_json(0, Opcode::AuthRequest, auth)?;
         write_frame(&mut stream, &auth_frame).await?;
 
         let reply = read_frame(&mut stream)
@@ -144,10 +170,10 @@ impl Client {
             }
             Opcode::Error => {
                 let err: ErrorResponse = reply.decode_json()?;
-                if err.code == 401 {
-                    Err(HpqlError::AuthFailed)
-                } else {
-                    Err(HpqlError::Wire(err.message))
+                match err.code {
+                    401 => Err(HpqlError::AuthFailed),
+                    403 => Err(HpqlError::PermissionDenied(err.message)),
+                    _ => Err(HpqlError::Wire(err.message)),
                 }
             }
             other => Err(HpqlError::Wire(format!(
@@ -223,6 +249,49 @@ impl Client {
             }
             other => Err(HpqlError::Wire(format!(
                 "unexpected response opcode `{other:?}`"
+            ))),
+        }
+    }
+
+    /// Atomically bulk-inserts a batch of rows into `table` on the live `hpqld` server
+    /// in a single transaction (`Opcode::BulkInsert`), returning the number of inserted rows.
+    pub async fn bulk_insert(
+        &mut self,
+        table: &str,
+        rows: Vec<HashMap<String, Value>>,
+    ) -> Result<u64, HpqlError> {
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+
+        let frame = Frame::from_json(
+            stream_id,
+            Opcode::BulkInsert,
+            &BulkInsertRequest {
+                table: table.to_owned(),
+                rows,
+            },
+        )?;
+        write_frame(&mut self.stream, &frame).await?;
+
+        let reply = read_frame(&mut self.stream)
+            .await?
+            .ok_or_else(|| HpqlError::Wire("connection closed waiting for bulk insert result".to_owned()))?;
+
+        match reply.opcode {
+            Opcode::ResultSet => match reply.decode_json::<QueryResponse>()? {
+                QueryResponse::Rows { affected, .. } => Ok(affected),
+                _ => Ok(0),
+            },
+            Opcode::Error => {
+                let err: ErrorResponse = reply.decode_json()?;
+                match err.code {
+                    401 => Err(HpqlError::AuthFailed),
+                    403 => Err(HpqlError::PermissionDenied(err.message)),
+                    _ => Err(HpqlError::Wire(err.message)),
+                }
+            }
+            other => Err(HpqlError::Wire(format!(
+                "unexpected bulk insert response opcode `{other:?}`"
             ))),
         }
     }

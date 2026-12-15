@@ -26,7 +26,7 @@ license: Apache-2.0
 2. **Non-Null by Default:** Columns are `NOT NULL` unless suffixed with `?` (e.g., `bio str?`).
 3. **Always Bind `$params`:** Never interpolate untrusted user input into HPQL strings—always use `$param` bindings in SDK calls.
 4. **Encryption at Rest Is Mandatory:** Always generate a 256-bit key (`hpql keygen master.key`) and pass `--key-file`. Never commit key files, and pass daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`).
-5. **Prefer Unix Sockets for Co-Located Apps:** Use `--unix-socket /run/hpqld/hpql.sock` (mode `0600`) for native SDKs and `/run/hpqld/mysql.sock` (mode `0660`) for `hpql-mysql-bridge`. Use TLS 1.3 (`--listen-tls`) across networks; only enable `--listen-insecure --allow-insecure-tcp` on trusted private networks.
+5. **Single-Socket MariaDB-Style Model:** Run **one** `hpqld` daemon on `/run/hpqld/hpql.sock` (`0600 hpql:hpql`) and **one** stateless, zero-secret `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (`0777`, same as `/var/lib/mysql/mysql.sock`). Just run `CREATE DATABASE`, `CREATE USER`, and `GRANT ALL ON db.* TO 'user'@'localhost'` — every app immediately connects to the same `/run/hpqld/mysql.sock` with full per-database RBAC enforced by `hpqld` (zero bridge user files, zero restarts). Use TLS 1.3 (`--listen-tls`) across networks; only enable `--listen-insecure --allow-insecure-tcp` on trusted private networks.
 
 ---
 
@@ -195,20 +195,22 @@ hpqld \
   --unix-socket /run/hpqld/hpql.sock \
   --max-memory-mb 256
 
-# 3. Boot hpql-mysql-bridge for drop-in MySQL/MariaDB apps (reads HPQL_* env vars)
+# 3. Boot stateless, zero-secret hpql-mysql-bridge (single socket for all DBs/users, like MariaDB)
 hpql-mysql-bridge \
   --hpql-socket /run/hpqld/hpql.sock \
   --mysql-socket /run/hpqld/mysql.sock \
-  --mysql-socket-mode 0660
+  --socket-mode 0777
 
-# 4. Migrate from Prisma or MariaDB dump -> .hpql -> TypeScript types
-hpql import prisma prisma/schema.prisma -o schema.hpql
-hpql import mariadb --dump dump.sql -o schema.hpql
-hpql codegen ts schema.hpql -o src/db/hpql.types.ts
+# 4. Create any new database & user directly via mysql CLI or hpql CLI (zero restarts!)
+mysql -S /run/hpqld/mysql.sock -u root -p -e "
+  CREATE DATABASE myapp;
+  CREATE USER 'myapp_user'@'localhost' IDENTIFIED BY 'strong-password';
+  GRANT ALL PRIVILEGES ON myapp.* TO 'myapp_user'@'localhost';
+"
 
-# 5. Bulk load NDJSON locally (supports `{"$hex": "DEADBEEF"}` for lossless `bytes` columns)
-hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp \
-  import ndjson --table sessions --input sessions.ndjson --chunk-size 5000
+# 5. Bulk load NDJSON online into live hpqld (zero downtime!) or offline with `--local`
+hpql -S /run/hpqld/hpql.sock -u root -p "$PW" -d myapp \
+  import ndjson --table sessions --input sessions.ndjson --chunk-size 2500
 
 # 6. Logical dump / export (`.hpql`, `ndjson`, or online streaming `mariadb` SQL)
 hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp dump -o dump.hpql

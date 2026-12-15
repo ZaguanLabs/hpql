@@ -14,6 +14,7 @@ use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, Payload},
 };
 use hpql_core::HpqlError;
+use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Size of a 256-bit master encryption key in bytes.
@@ -134,6 +135,44 @@ pub fn verify_password(password: &str, stored_hash: &str) -> Result<bool, HpqlEr
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
+}
+
+/// Computes the 20-byte `mysql_native_password` double-SHA1 verifier (`SHA1(SHA1(password))`).
+///
+/// Stored alongside the primary `Argon2id` hash inside the encrypted catalog so `MySQL` /
+/// `MariaDB` wire clients can authenticate directly against `hpqld`'s user table without
+/// storing plaintext passwords or maintaining separate bridge credential files.
+#[must_use]
+pub fn mysql_native_hash(password: &str) -> [u8; 20] {
+    let stage1 = Sha1::digest(password.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&stage2);
+    out
+}
+
+/// Constant-time verification of a `mysql_native_password` client scramble against
+/// a stored `stage2 = SHA1(SHA1(password))` digest and the 20-byte handshake `salt`.
+#[must_use]
+pub fn verify_mysql_native_scramble(stage2: &[u8; 20], salt: &[u8], scramble: &[u8]) -> bool {
+    if salt.len() != 20 || scramble.len() != 20 {
+        return false;
+    }
+    let mut mask_hasher = Sha1::new();
+    mask_hasher.update(salt);
+    mask_hasher.update(stage2);
+    let mask = mask_hasher.finalize();
+
+    let mut candidate_stage1 = [0u8; 20];
+    for i in 0..20 {
+        candidate_stage1[i] = scramble[i] ^ mask[i];
+    }
+    let candidate_stage2 = Sha1::digest(candidate_stage1);
+    let mut diff = 0u8;
+    for i in 0..20 {
+        diff |= candidate_stage2[i] ^ stage2[i];
+    }
+    diff == 0
 }
 
 /// Keyed `BLAKE2b-256` MAC hasher for short-lived verified-credential caching.

@@ -312,8 +312,10 @@ impl<'a> Parser<'a> {
 
     fn parse_grant_or_revoke(&mut self, is_grant: bool) -> Result<Statement, HpqlError> {
         let mut privileges = vec![self.expect_ident()?.to_ascii_uppercase()];
+        let _ = self.eat_kw("PRIVILEGES");
         while self.eat_kind(&TokenKind::Comma) {
             privileges.push(self.expect_ident()?.to_ascii_uppercase());
+            let _ = self.eat_kw("PRIVILEGES");
         }
         self.expect_kw("ON")?;
         let database = if self.eat_kind(&TokenKind::Star) {

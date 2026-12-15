@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use hpql_core::HpqlError;
 use hpql_crypto::AuthTokenHasher;
-use hpql_engine::{Engine, QueryResult, Session, UserRecord};
+use hpql_engine::{Engine, Privilege, QueryResult, Session, UserRecord};
 use hpql_lang::{Statement, parse_statement};
 use hpql_wire::{
-    AuthOk, AuthRequest, ErrorResponse, Frame, Opcode, QueryRequest, QueryResponse, read_frame,
-    read_handshake, write_frame,
+    AuthOk, AuthRequest, BulkInsertRequest, ErrorResponse, Frame, Opcode, QueryRequest,
+    QueryResponse, read_frame, read_handshake, write_frame,
 };
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -323,35 +323,53 @@ where
         return Ok(());
     }
     let auth_req: AuthRequest = auth_frame.decode_json()?;
-    let auth_cache = AuthCache::global();
-    let user = if let Some(cached_user) =
-        auth_cache.try_fast_auth(&engine, &auth_req.username, &auth_req.password, client_host)
-    {
-        cached_user
-    } else {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        auth_worker()
-            .send(AuthJob {
-                engine: Arc::clone(&engine),
-                username: auth_req.username.clone(),
-                password: auth_req.password.clone(),
-                client_host: client_host.to_owned(),
-                reply: reply_tx,
-            })
-            .map_err(|_| HpqlError::AuthFailed)?;
-        let verified = reply_rx.await.map_err(|_| HpqlError::AuthFailed)?;
-        let Ok(user) = verified else {
+    let user = if let Some(ref native) = auth_req.mysql_native {
+        if let Ok(u) = engine.authenticate_mysql_native(
+            &auth_req.username,
+            client_host,
+            &native.salt,
+            &native.scramble,
+        ) {
+            u
+        } else {
             send_error(&mut stream, auth_frame.stream_id, 401, "authentication failed").await?;
             return Ok(());
-        };
-        auth_cache.record_verified(&user, &auth_req.password);
-        user
+        }
+    } else {
+        let auth_cache = AuthCache::global();
+        if let Some(cached_user) =
+            auth_cache.try_fast_auth(&engine, &auth_req.username, &auth_req.password, client_host)
+        {
+            cached_user
+        } else {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            auth_worker()
+                .send(AuthJob {
+                    engine: Arc::clone(&engine),
+                    username: auth_req.username.clone(),
+                    password: auth_req.password.clone(),
+                    client_host: client_host.to_owned(),
+                    reply: reply_tx,
+                })
+                .map_err(|_| HpqlError::AuthFailed)?;
+            let verified = reply_rx.await.map_err(|_| HpqlError::AuthFailed)?;
+            let Ok(user) = verified else {
+                send_error(&mut stream, auth_frame.stream_id, 401, "authentication failed").await?;
+                return Ok(());
+            };
+            auth_cache.record_verified(&user, &auth_req.password);
+            user
+        }
     };
 
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let mut session = Session::default();
     session.id = session_id;
     if let Some(db) = auth_req.database {
+        if let Err(e) = Engine::authorize_db_access(&user, &db) {
+            send_error(&mut stream, auth_frame.stream_id, 403, &e.to_string()).await?;
+            return Ok(());
+        }
         session.database = db;
     }
     let auth_ok = Frame::from_json(
@@ -405,6 +423,39 @@ async fn dispatch_frame<S: AsyncRead + AsyncWrite + Unpin>(
             };
             match execute_authorized(engine, user, session, &req) {
                 Ok(resp) => {
+                    let out = Frame::from_json(frame.stream_id, Opcode::ResultSet, &resp)?;
+                    write_frame(stream, &out).await
+                }
+                Err(e) => {
+                    let code = error_code(&e);
+                    send_error(stream, frame.stream_id, code, &e.to_string()).await
+                }
+            }
+        }
+        Opcode::BulkInsert => {
+            let req: BulkInsertRequest = match frame.decode_json() {
+                Ok(r) => r,
+                Err(e) => return send_error(stream, frame.stream_id, 400, &e.to_string()).await,
+            };
+            if let Err(e) =
+                Engine::authorize_table_privilege(user, &session.database, &req.table, Privilege::Write)
+            {
+                return send_error(stream, frame.stream_id, 403, &e.to_string()).await;
+            }
+            let row_maps: Vec<hpql_engine::RowMap> = req
+                .rows
+                .into_iter()
+                .map(|m| m.into_iter().collect())
+                .collect();
+            match engine.bulk_insert_rows(&session.database, &req.table, row_maps) {
+                Ok(count) => {
+                    let resp = QueryResponse::Rows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        next_cursor: None,
+                        affected: u64::try_from(count).unwrap_or(0),
+                        last_insert_id: None,
+                    };
                     let out = Frame::from_json(frame.stream_id, Opcode::ResultSet, &resp)?;
                     write_frame(stream, &out).await
                 }

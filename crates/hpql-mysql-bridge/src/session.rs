@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use hpql_client::{Client, ClientConfig};
+use hpql_client::{Client, ClientConfig, Endpoint};
 use hpql_core::{HpqlError, Row, Value};
 use hpql_wire::QueryResponse;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,7 +27,9 @@ static NEXT_CONN_ID: AtomicU32 = AtomicU32::new(1);
 /// Bridge runtime configuration shared across all incoming `MySQL` connections.
 #[derive(Debug, Clone)]
 pub(crate) struct BridgeConfig {
-    pub hpql_config: ClientConfig,
+    pub hpql_endpoint: Endpoint,
+    pub default_database: Option<String>,
+    pub legacy_hpql_config: Option<ClientConfig>,
     pub mysql_user: Option<String>,
     pub mysql_password: Option<String>,
 }
@@ -98,64 +100,27 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    if let Some(ref expected_user) = cfg.mysql_user
-        && hs.username != *expected_user
-    {
-        let _ = write_err(
-            stream,
-            seq.wrapping_add(1),
-            1045,
-            "28000",
-            &format!("Access denied for user '{}'", hs.username),
-        )
-        .await;
+    let target_db = hs.database.clone().or_else(|| cfg.default_database.clone());
+    let Some(mut hpql) = connect_backend_client(
+        stream,
+        seq,
+        conn_id,
+        cfg,
+        &hs.username,
+        &salt,
+        &hs.auth_response,
+        target_db.as_deref(),
+    )
+    .await?
+    else {
         return Ok(None);
-    }
-    if let Some(ref expected_pw) = cfg.mysql_password
-        && !verify_native_password(expected_pw, &salt, &hs.auth_response)
-    {
-        let _ = write_err(
-            stream,
-            seq.wrapping_add(1),
-            1045,
-            "28000",
-            &format!(
-                "Access denied for user '{}' (using password: YES)",
-                hs.username
-            ),
-        )
-        .await;
-        return Ok(None);
-    }
-
-    let mut hpql_cfg = cfg.hpql_config.clone();
-    if hs.database.is_some() {
-        hpql_cfg.database.clone_from(&hs.database);
-    }
-    let mut hpql = match Client::connect(&hpql_cfg).await {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(conn_id, error = %e, "backend hpqld connection failed");
-            let _ = write_err(
-                stream,
-                seq.wrapping_add(1),
-                2002,
-                "HY000",
-                &format!("hpqld backend unavailable: {e}"),
-            )
-            .await;
-            return Ok(None);
-        }
     };
 
     if let Err(e) = hpql.query("SET strict_indexes = false;", HashMap::new()).await {
         warn!(conn_id, error = %e, "failed to disable strict_indexes on bridged session");
     }
 
-    let initial_db = hs
-        .database
-        .or_else(|| cfg.hpql_config.database.clone())
-        .unwrap_or_else(|| "default".to_owned());
+    let initial_db = target_db.unwrap_or_else(|| "default".to_owned());
 
     write_ok(stream, seq.wrapping_add(1), 0, 0).await?;
     debug!(conn_id, user = %hs.username, db = %initial_db, "MySQL bridge session authenticated");
@@ -168,6 +133,88 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
         next_stmt_id: 1,
         stmts: HashMap::new(),
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_backend_client<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    seq: u8,
+    conn_id: u32,
+    cfg: &BridgeConfig,
+    username: &str,
+    salt: &[u8; 20],
+    auth_response: &[u8],
+    target_db: Option<&str>,
+) -> io::Result<Option<Client>> {
+    let use_legacy = cfg.legacy_hpql_config.is_some()
+        && cfg.mysql_user.as_deref() == Some(username)
+        && cfg.mysql_password.is_some();
+
+    let res = if use_legacy {
+        if let Some(ref expected_pw) = cfg.mysql_password
+            && !verify_native_password(expected_pw, salt, auth_response)
+        {
+            let _ = write_err(
+                stream,
+                seq.wrapping_add(1),
+                1045,
+                "28000",
+                &format!("Access denied for user '{username}' (using password: YES)"),
+            )
+            .await;
+            return Ok(None);
+        }
+        let mut hpql_cfg = cfg
+            .legacy_hpql_config
+            .clone()
+            .expect("checked legacy_hpql_config.is_some()");
+        if let Some(db) = target_db {
+            hpql_cfg.database = Some(db.to_owned());
+        }
+        Client::connect(&hpql_cfg).await
+    } else {
+        // Default MariaDB-style stateless multi-user auth: forward the client's
+        // `mysql_native_password` scramble directly to `hpqld` for per-user RBAC.
+        Client::connect_mysql_native(
+            &cfg.hpql_endpoint,
+            username,
+            salt,
+            auth_response,
+            target_db.map(ToOwned::to_owned),
+        )
+        .await
+    };
+
+    match res {
+        Ok(c) => Ok(Some(c)),
+        Err(HpqlError::AuthFailed) => {
+            let _ = write_err(
+                stream,
+                seq.wrapping_add(1),
+                1045,
+                "28000",
+                &format!("Access denied for user '{username}' (using password: YES)"),
+            )
+            .await;
+            Ok(None)
+        }
+        Err(HpqlError::PermissionDenied(msg)) => {
+            let _ = write_err(stream, seq.wrapping_add(1), 1044, "42000", &msg).await;
+            Ok(None)
+        }
+        Err(e) => {
+            warn!(conn_id, error = %e, "backend hpqld connection failed");
+            let _ = write_err(
+                stream,
+                seq.wrapping_add(1),
+                2002,
+                "HY000",
+                &format!("hpqld backend unavailable: {e}"),
+            )
+            .await;
+            Ok(None)
+        }
+    }
 }
 
 async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(

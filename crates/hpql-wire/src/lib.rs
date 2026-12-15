@@ -36,6 +36,7 @@ pub enum Opcode {
     Query = 0x13,
     ResultSet = 0x14,
     ExecOk = 0x15,
+    BulkInsert = 0x16,
     TxBegin = 0x20,
     TxStarted = 0x21,
     TxCommit = 0x22,
@@ -60,6 +61,7 @@ impl TryFrom<u8> for Opcode {
             0x13 => Ok(Self::Query),
             0x14 => Ok(Self::ResultSet),
             0x15 => Ok(Self::ExecOk),
+            0x16 => Ok(Self::BulkInsert),
             0x20 => Ok(Self::TxBegin),
             0x21 => Ok(Self::TxStarted),
             0x22 => Ok(Self::TxCommit),
@@ -71,12 +73,29 @@ impl TryFrom<u8> for Opcode {
     }
 }
 
+/// Optional `mysql_native_password` challenge-response proof forwarded by `hpql-mysql-bridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MysqlNativeAuth {
+    pub salt: Vec<u8>,
+    pub scramble: Vec<u8>,
+}
+
 /// Client authentication payload (`Opcode::AuthRequest`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRequest {
     pub username: String,
+    #[serde(default)]
     pub password: String,
     pub database: Option<String>,
+    #[serde(default)]
+    pub mysql_native: Option<MysqlNativeAuth>,
+}
+
+/// High-throughput atomic bulk-row insert payload (`Opcode::BulkInsert`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkInsertRequest {
+    pub table: String,
+    pub rows: Vec<HashMap<String, Value>>,
 }
 
 /// Server authentication success payload (`Opcode::AuthOk`).

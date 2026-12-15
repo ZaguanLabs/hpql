@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
-# Isolated staging migration: MariaDB `giggin_global` (204 tables, ~102k rows) ->
-# encrypted `hpqld-giggin-staging` + `hpql-mysql-bridge-giggin-staging` on
-# `/run/hpqld-giggin-staging/mysql.sock` (group `stig`, mode `0660`).
+# Zero-downtime online migration of Giggin Global (204 tables, ~102k rows) into the
+# SINGLE unified `hpqld` server (/run/hpqld/hpql.sock) + single MySQL socket
+# (/run/hpqld/mysql.sock), using native MariaDB-style `CREATE DATABASE`,
+# `CREATE USER`, and `GRANT ALL ON <db>.*` — ZERO extra config files and ZERO
+# Gitea downtime!
 #
-# Run as root on `fidelity`:
-#   bash /home/stig/hpql-gitea-deploy/migrate-giggin-staging.sh
-#   # Or specify a different .env file:
-#   bash /home/stig/hpql-gitea-deploy/migrate-giggin-staging.sh --env-file /home/stig/www/giggin-beta/.env
+# Usage (as root on `fidelity`):
+#   bash /home/stig/hpql-giggin-staging/migrate-giggin-staging.sh
+#   # Optional: load under a different DB name (default: giggin_global) or custom .env:
+#   bash /home/stig/hpql-giggin-staging/migrate-giggin-staging.sh --target-db giggin_staging --env-file /home/stig/www/giggin-beta/.env
 #
 # Safety guarantees:
 # - 100% read-only against MariaDB `giggin_global` (`--single-transaction`).
-# - 100% isolated from live Gitea (`/var/lib/hpqld` & `/run/hpqld` are untouched).
-# - Does NOT edit any `.env` file automatically; prints the 1-line staging
-#   `DATABASE_URL` socket path change once all 204 tables pass row-count verification.
+# - 100% online against live `hpqld` — Gitea stays up the entire time!
+# - Strictly isolated by `hpqld` per-user RBAC (`giggin_admin` can ONLY access its
+#   granted database and cannot read or `USE phoenix_git_repo`).
 set -euo pipefail
 
-DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${ENV_FILE:-/home/stig/www/giggin.es/.env}"
-APP_GROUP="${APP_GROUP:-stig}"
-DATA_DIR="/var/lib/hpqld-giggin-staging"
-ETC_DIR="/etc/hpqld-giggin-staging"
-RUN_DIR="/run/hpqld-giggin-staging"
+TARGET_DB=""
+HPQL_SOCK="${HPQL_SOCK:-/run/hpqld/hpql.sock}"
+MYSQL_BRIDGE_SOCK="${MYSQL_BRIDGE_SOCK:-/run/hpqld/mysql.sock}"
+HPQL_BIN="${HPQL_BIN:-/usr/local/bin/hpql}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,17 +29,17 @@ while [[ $# -gt 0 ]]; do
       ENV_FILE="${2:?missing path after --env-file}"
       shift 2
       ;;
-    --app-group)
-      APP_GROUP="${2:?missing group after --app-group}"
+    --target-db)
+      TARGET_DB="${2:?missing database name after --target-db}"
       shift 2
       ;;
     -h|--help)
       cat <<EOF
-Usage: $0 [--env-file /path/to/.env] [--app-group stig]
+Usage: $0 [--env-file /path/to/.env] [--target-db <db_name>]
 
-Migrates Giggin Global's MariaDB database into an isolated encrypted HPQL
-staging instance on ${RUN_DIR}/mysql.sock without touching production MariaDB
-or live Gitea's hpqld instance.
+Migrates Giggin Global's MariaDB database directly into the single live `hpqld`
+instance over ${HPQL_SOCK}, creates the MySQL user & GRANTs inside `hpqld`,
+and verifies access through the single ${MYSQL_BRIDGE_SOCK} socket.
 EOF
       exit 0
       ;;
@@ -53,22 +54,38 @@ if [[ "$(id -u)" -ne 0 ]]; then
   echo "ERROR: run as root (e.g. 'su -l' then run this script)." >&2
   exit 1
 fi
-
 if [[ ! -r "$ENV_FILE" ]]; then
   echo "ERROR: cannot read env file '${ENV_FILE}'." >&2
   exit 1
 fi
+if [[ ! -r /etc/hpqld/hpqld.env ]]; then
+  echo "ERROR: /etc/hpqld/hpqld.env not found." >&2
+  exit 1
+fi
+if [[ ! -S "$HPQL_SOCK" ]]; then
+  echo "ERROR: live hpqld socket ${HPQL_SOCK} not found (is hpqld running?)." >&2
+  exit 1
+fi
 
-WORK="$(mktemp -d -t hpql-giggin-staging-XXXXXX)"
+# Load hpqld root credentials into environment (never printed or passed on argv)
+set -a
+# shellcheck disable=SC1091
+source /etc/hpqld/hpqld.env
+set +a
+export HPQL_SOCKET="$HPQL_SOCK"
+export HPQL_USER="${HPQL_ROOT_USER:-root}"
+export HPQL_PASSWORD="${HPQL_ROOT_PASSWORD:-}"
+
+WORK="$(mktemp -d -t hpql-giggin-migrate-XXXXXX)"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 umask 077
 
-# 1. Parse DATABASE_URL from .env safely (never prints secrets)
-CNF="$WORK/mariadb.cnf"
+# 1. Parse source DATABASE_URL from Giggin's .env safely (never prints secrets)
+SRC_CNF="$WORK/source-mariadb.cnf"
 META_ENV="$WORK/meta.env"
-python3 - "$ENV_FILE" "$CNF" "$META_ENV" <<'PYEOF'
-import os, sys, urllib.parse
+python3 - "$ENV_FILE" "$SRC_CNF" "$META_ENV" <<'PYEOF'
+import sys, urllib.parse
 
 env_path, cnf_path, meta_path = sys.argv[1:4]
 url = None
@@ -78,7 +95,6 @@ with open(env_path, "r", encoding="utf-8") as f:
         if s.startswith("DATABASE_URL="):
             url = s.split("=", 1)[1].strip().strip('"').strip("'")
             break
-
 if not url:
     raise SystemExit(f"ERROR: DATABASE_URL not found in {env_path}")
 
@@ -103,94 +119,57 @@ with open(cnf_path, "w", encoding="utf-8") as out:
         out.write(f"port={port}\n")
 
 with open(meta_path, "w", encoding="utf-8") as out:
-    out.write(f"DB_NAME={db}\n")
-    out.write(f"DB_USER={user}\n")
-    out.write(f"DB_PASS={pw}\n")
+    out.write(f"SRC_DB={db}\n")
+    out.write(f"APP_USER={user}\n")
+    out.write(f"APP_PASS={pw}\n")
 PYEOF
 
 # shellcheck disable=SC1090
 source "$META_ENV"
+TARGET_DB="${TARGET_DB:-$SRC_DB}"
 
-echo "=== 1. Installing binaries & staging systemd units ==="
-if [[ -f "$DEPLOY_DIR/hpqld" ]]; then
-  install -m 0755 "$DEPLOY_DIR/hpqld" /usr/local/bin/hpqld
-fi
-if [[ -f "$DEPLOY_DIR/hpql" ]]; then
-  install -m 0755 "$DEPLOY_DIR/hpql" /usr/local/bin/hpql
-fi
-if [[ -f "$DEPLOY_DIR/hpql-mysql-bridge" ]]; then
-  install -m 0755 "$DEPLOY_DIR/hpql-mysql-bridge" /usr/local/bin/hpql-mysql-bridge
-fi
-install -m 0644 "$DEPLOY_DIR/hpqld-giggin-staging.service" /etc/systemd/system/hpqld-giggin-staging.service
-install -m 0644 "$DEPLOY_DIR/hpql-mysql-bridge-giggin-staging.service" /etc/systemd/system/hpql-mysql-bridge-giggin-staging.service
-
-id -u hpql >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin hpql
-usermod -aG "$APP_GROUP" hpql 2>/dev/null || true
-
-mkdir -p "$ETC_DIR" "$DATA_DIR" "$RUN_DIR"
-chown "hpql:${APP_GROUP}" "$DATA_DIR" "$RUN_DIR"
-chmod 0750 "$DATA_DIR" "$RUN_DIR"
-chown root:hpql "$ETC_DIR"
-chmod 0750 "$ETC_DIR"
-
-if [[ ! -f "${ETC_DIR}/master.key" ]]; then
-  /usr/local/bin/hpql keygen "${ETC_DIR}/master.key"
-  chown hpql:hpql "${ETC_DIR}/master.key"
-  chmod 0600 "${ETC_DIR}/master.key"
-fi
-
-HPQL_ROOT_PW="$(openssl rand -hex 24)"
-cat > "${ETC_DIR}/hpqld.env" <<EOF
-HPQL_DATA_DIR=${DATA_DIR}
-HPQL_KEY_FILE=${ETC_DIR}/master.key
-HPQL_UNIX_SOCKET=${RUN_DIR}/hpql.sock
-HPQL_MAX_MEMORY_MB=256
-HPQL_ROOT_USER=root
-HPQL_ROOT_PASSWORD=${HPQL_ROOT_PW}
-EOF
-chown root:hpql "${ETC_DIR}/hpqld.env"
-chmod 0640 "${ETC_DIR}/hpqld.env"
-
-cat > "${ETC_DIR}/mysql-bridge.env" <<EOF
-HPQL_USER=root
-HPQL_PASSWORD=${HPQL_ROOT_PW}
-HPQL_DATABASE=${DB_NAME}
-HPQL_MYSQL_USER=${DB_USER}
-HPQL_MYSQL_PASSWORD=${DB_PASS}
-EOF
-chown root:hpql "${ETC_DIR}/mysql-bridge.env"
-chmod 0640 "${ETC_DIR}/mysql-bridge.env"
-
-BRIDGE_CNF="$WORK/bridge.cnf"
+BRIDGE_CNF="$WORK/hpql-bridge.cnf"
 cat > "$BRIDGE_CNF" <<EOF
 [client]
-user=${DB_USER}
-password=${DB_PASS}
-socket=${RUN_DIR}/mysql.sock
+user=${APP_USER}
+password=${APP_PASS}
+socket=${MYSQL_BRIDGE_SOCK}
 default-character-set=utf8mb4
 EOF
-unset DB_PASS HPQL_ROOT_PW
 
-echo "=== 2. Stopping any prior Giggin staging hpqld/bridge for clean ingest ==="
-systemctl stop hpql-mysql-bridge-giggin-staging hpqld-giggin-staging 2>/dev/null || true
-rm -f "${DATA_DIR}/hpql.hpqldb"
+echo "=== 1. Creating database '${TARGET_DB}' & user '${APP_USER}'@'localhost' inside live hpqld ==="
+# Drop & recreate target DB cleanly for idempotent staging reloads (never touches phoenix_git_repo!)
+"$HPQL_BIN" query "DROP DATABASE IF EXISTS \`${TARGET_DB}\`;"
+"$HPQL_BIN" query "CREATE DATABASE \`${TARGET_DB}\`;"
 
-echo "=== 3. Exporting schema & ALL rows from MariaDB '${DB_NAME}' (read-only) ==="
-mysqldump --defaults-extra-file="$CNF" --single-transaction --no-data --skip-triggers --skip-routines "$DB_NAME" > "$WORK/schema.sql"
-/usr/local/bin/hpql import mariadb --dump "$WORK/schema.sql" -o "$WORK/schema.hpql"
-/usr/local/bin/hpql --local "${DATA_DIR}/hpql.hpqldb" --key-file "${ETC_DIR}/master.key" query "CREATE DATABASE \`${DB_NAME}\`;"
-/usr/local/bin/hpql --local "${DATA_DIR}/hpql.hpqldb" --key-file "${ETC_DIR}/master.key" -d "$DB_NAME" migrate "$WORK/schema.hpql"
+# Create the native DB user inside hpqld with exact password & scoped database grant
+python3 - "$HPQL_BIN" "$APP_USER" "$APP_PASS" "$TARGET_DB" <<'PYEOF'
+import subprocess, sys
+hpql_bin, user, pw, db = sys.argv[1:5]
+esc_pw = pw.replace("\\", "\\\\").replace("'", "\\'")
+for stmt in [
+    f"CREATE USER IF NOT EXISTS '{user}'@'localhost' IDENTIFIED BY '{esc_pw}';",
+    f"GRANT ALL ON `{db}`.* TO '{user}'@'localhost';",
+]:
+    subprocess.run([hpql_bin, "query", stmt], check=True)
+PYEOF
+unset APP_PASS
 
-python3 - "$CNF" "$DB_NAME" "$WORK" "${DATA_DIR}/hpql.hpqldb" "${ETC_DIR}/master.key" <<'PYEOF'
+echo "=== 2. Exporting schema (read-only) & migrating 204 tables online into live hpqld ==="
+mysqldump --defaults-extra-file="$SRC_CNF" --single-transaction --no-data --skip-triggers --skip-routines "$SRC_DB" > "$WORK/schema.sql"
+"$HPQL_BIN" import mariadb --dump "$WORK/schema.sql" -o "$WORK/schema.hpql"
+"$HPQL_BIN" -d "$TARGET_DB" migrate "$WORK/schema.hpql"
+
+echo "=== 3. Bulk-loading ALL rows online into live hpqld (zero downtime for Gitea) ==="
+python3 - "$SRC_CNF" "$SRC_DB" "$TARGET_DB" "$WORK" "$HPQL_BIN" <<'PYEOF'
 import json, os, subprocess, sys, time
 
-cnf, db_name, work, db_path, key_path = sys.argv[1:6]
-hpql_bin = "/usr/local/bin/hpql"
+cnf, src_db, target_db, work, hpql_bin = sys.argv[1:6]
 NULL_SENTINEL = "__HPQL_SQL_NULL__"
 
 def mysql_query(sql):
     p = subprocess.run(
-        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--skip-column-names", db_name, "-e", sql],
+        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--skip-column-names", src_db, "-e", sql],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
@@ -212,20 +191,19 @@ def unescape(s):
 
 tables = mysql_query(
     f"SELECT table_name FROM information_schema.tables "
-    f"WHERE table_schema = '{db_name}' AND table_type = 'BASE TABLE' ORDER BY table_rows DESC;"
+    f"WHERE table_schema = '{src_db}' AND table_type = 'BASE TABLE' ORDER BY table_rows DESC;"
 )
 total, non_empty, t_all = 0, 0, time.monotonic()
 for tbl in tables:
     cols_raw = mysql_query(
         f"SELECT column_name, column_type, data_type FROM information_schema.columns "
-        f"WHERE table_schema = '{db_name}' AND table_name = '{tbl}' ORDER BY ordinal_position;"
+        f"WHERE table_schema = '{src_db}' AND table_name = '{tbl}' ORDER BY ordinal_position;"
     )
     cols, exprs = [], []
     for line in cols_raw:
         cname, ctype, dtype = line.split("\t")
         cl, dl = ctype.lower(), dtype.lower()
         if dl in ("datetime", "timestamp"):
-            # Export full DATETIME(3)/DATETIME(6) precision as ISO string (supports pre-1970 & post-2038 dates cleanly).
             expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', DATE_FORMAT(`{cname}`, '%Y-%m-%d %H:%i:%s.%f'))"
             kind = "str"
         elif dl == "date":
@@ -247,7 +225,7 @@ for tbl in tables:
 
     ndjson_path = os.path.join(work, f"{tbl}.ndjson")
     proc = subprocess.Popen(
-        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--quick", "--skip-column-names", db_name,
+        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--quick", "--skip-column-names", src_db,
          "-e", f"SELECT {', '.join(exprs)} FROM `{tbl}`;"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
@@ -279,8 +257,7 @@ for tbl in tables:
         continue
     t0 = time.monotonic()
     subprocess.run(
-        [hpql_bin, "--local", db_path, "--key-file", key_path, "-d", db_name,
-         "import", "ndjson", "--table", tbl, "--input", ndjson_path, "--chunk-size", "5000"],
+        [hpql_bin, "-d", target_db, "import", "ndjson", "--table", tbl, "--input", ndjson_path, "--chunk-size", "2500"],
         check=True, stdout=subprocess.DEVNULL
     )
     os.remove(ndjson_path)
@@ -290,62 +267,50 @@ for tbl in tables:
         dt = time.monotonic() - t0
         print(f"  loaded {tbl:<34} {rc:>8} rows in {dt:5.2f}s ({rc/max(dt,0.001):>7.0f} rows/s)")
 
-print(f"Migrated {total} real rows across {non_empty} non-empty tables ({len(tables)} total) in {time.monotonic() - t_all:.2f}s")
+print(f"Online bulk-loaded {total} rows across {non_empty} non-empty tables ({len(tables)} total) in {time.monotonic() - t_all:.2f}s")
 PYEOF
 
-chown hpql:hpql "${DATA_DIR}/hpql.hpqldb"
-chmod 0600 "${DATA_DIR}/hpql.hpqldb"
-
-echo "=== 4. Starting isolated Giggin staging hpqld + MySQL bridge ==="
-systemctl daemon-reload
-systemctl enable --now hpqld-giggin-staging hpql-mysql-bridge-giggin-staging
-
-for _ in $(seq 1 50); do
-  [[ -S "${RUN_DIR}/mysql.sock" ]] && break
-  sleep 0.1
-done
-ls -l "${RUN_DIR}/hpql.sock" "${RUN_DIR}/mysql.sock"
-
-echo "=== 5. Verifying ALL table row counts (MariaDB vs HPQL staging) ==="
-python3 - "$CNF" "$BRIDGE_CNF" "$DB_NAME" <<'PYEOF'
+echo "=== 4. Verifying ALL 204 tables & native per-user auth over single ${MYSQL_BRIDGE_SOCK} ==="
+python3 - "$SRC_CNF" "$BRIDGE_CNF" "$SRC_DB" "$TARGET_DB" <<'PYEOF'
 import subprocess, sys
 
-m_cnf, h_cnf, db = sys.argv[1:4]
+m_cnf, h_cnf, src_db, target_db = sys.argv[1:5]
 
-def q(cnf, sql):
+def q(cnf, db, sql):
     p = subprocess.run(
         ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--skip-column-names", db, "-e", sql],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
 
-tables = sorted(q(m_cnf, f"SELECT table_name FROM information_schema.tables WHERE table_schema='{db}' AND table_type='BASE TABLE';"))
+tables = sorted(q(m_cnf, src_db, f"SELECT table_name FROM information_schema.tables WHERE table_schema='{src_db}' AND table_type='BASE TABLE';"))
 m_total = h_total = diffs = 0
 for t in tables:
-    mc = int(q(m_cnf, f"SELECT COUNT(*) FROM `{t}`;")[0])
-    hc = int(q(h_cnf, f"SELECT COUNT(*) FROM `{t}`;")[0])
+    mc = int(q(m_cnf, src_db, f"SELECT COUNT(*) FROM `{t}`;")[0])
+    hc = int(q(h_cnf, target_db, f"SELECT COUNT(*) FROM `{t}`;")[0])
     m_total += mc
     h_total += hc
     if mc != hc:
         diffs += 1
         print(f"  MISMATCH {t:<36} mariadb={mc} hpql={hc}")
 
-print(f"Verified {len(tables)} tables | MariaDB={m_total} rows | HPQL staging={h_total} rows | Mismatches={diffs}")
+print(f"Verified {len(tables)} tables as '{target_db}' | MariaDB={m_total} rows | HPQL={h_total} rows | Mismatches={diffs}")
 if diffs > 0:
     raise SystemExit("ERROR: row count mismatch detected!")
 PYEOF
 
-echo "=== 6. Smoke-checking DATETIME(3) & Prisma-style queries over ${RUN_DIR}/mysql.sock ==="
-mysql --defaults-extra-file="$BRIDGE_CNF" "$DB_NAME" -e "SELECT id, createdAt FROM \`Gig\` LIMIT 3;"
-echo "On-disk encrypted DB size: $(du -sh "${DATA_DIR}/hpql.hpqldb" | awk '{print $1}')"
-echo "Staging hpqld RSS: $(ps -o rss= -p "$(systemctl show -p MainPID --value hpqld-giggin-staging)" | awk '{printf "%.1f MB\n", $1/1024}')"
+echo "=== 5. Smoke-checking DATETIME(3) & RBAC isolation as '${APP_USER}' ==="
+mysql --defaults-extra-file="$BRIDGE_CNF" "$TARGET_DB" -e "SELECT id, createdAt FROM \`Gig\` LIMIT 3;"
+if mysql --defaults-extra-file="$BRIDGE_CNF" phoenix_git_repo -e "SELECT 1;" >/dev/null 2>&1; then
+  echo "WARN: expected RBAC to deny ${APP_USER} access to phoenix_git_repo!" >&2
+else
+  echo "RBAC OK: '${APP_USER}' is strictly denied access to 'phoenix_git_repo'!"
+fi
+
 echo ""
 echo "========================================================================"
-echo " GIGGIN STAGING HPQL IS READY (ZERO CHANGES MADE TO PRODUCTION)"
+echo " GIGGIN DATABASE '${TARGET_DB}' IS LIVE ON THE SINGLE SOCKET ${MYSQL_BRIDGE_SOCK}"
 echo "========================================================================"
-echo "Point your STAGING Giggin .env DATABASE_URL to the staging Unix socket:"
-echo "  DATABASE_URL=\"mysql://${DB_USER}:<your-password>@localhost:3306/${DB_NAME}?host=${RUN_DIR}/mysql.sock\""
-echo ""
-echo "Watch live bridge logs / slow SQL while testing staging:"
-echo "  journalctl -fu hpql-mysql-bridge-giggin-staging"
+echo "Point your staging Giggin .env DATABASE_URL at the single hpql MySQL socket:"
+echo "  DATABASE_URL=\"mysql://${APP_USER}:<your-password>@localhost:3306/${TARGET_DB}?host=${MYSQL_BRIDGE_SOCK}\""
 echo "========================================================================"

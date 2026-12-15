@@ -34,8 +34,8 @@ struct BridgeArgs {
     #[arg(long, env = "HPQL_MYSQL_SOCKET")]
     mysql_socket: Option<PathBuf>,
 
-    /// Octal permissions for `--mysql-socket` (e.g., `0600` or `0660`).
-    #[arg(long, default_value = "0600")]
+    /// Octal permissions for `--mysql-socket` (e.g., `0600`, `0660`, or `0777` like `MariaDB`).
+    #[arg(long, alias = "mysql-socket-mode", default_value = "0600")]
     socket_mode: String,
 
     /// Optional local TCP bind address (e.g., `127.0.0.1:3307`).
@@ -46,23 +46,23 @@ struct BridgeArgs {
     #[arg(long, env = "HPQL_SOCKET")]
     hpql_socket: PathBuf,
 
-    /// Username used to authenticate to `hpqld`.
+    /// Optional legacy single-user `hpqld` username (omit for stateless multi-user `MariaDB`-style auth).
     #[arg(long, env = "HPQL_USER", default_value = "root")]
     hpql_user: String,
 
-    /// Password used to authenticate to `hpqld`.
+    /// Optional legacy single-user `hpqld` password (omit for stateless multi-user `MariaDB`-style auth).
     #[arg(long, env = "HPQL_PASSWORD")]
-    hpql_password: String,
+    hpql_password: Option<String>,
 
-    /// Default `hpqld` database name (can be overridden by client handshake or `USE`).
+    /// Optional default `hpqld` database name (overridden by client handshake or `USE`).
     #[arg(long, env = "HPQL_DATABASE")]
     hpql_database: Option<String>,
 
-    /// Expected `MySQL` client username (if omitted, accepts any username on the local socket).
+    /// Optional legacy static `MySQL` username override (omit for native `hpqld` multi-user auth).
     #[arg(long, env = "HPQL_MYSQL_USER")]
     mysql_user: Option<String>,
 
-    /// Expected `MySQL` client password verified via `mysql_native_password` scramble.
+    /// Optional legacy static `MySQL` password override (omit for native `hpqld` multi-user auth).
     #[arg(long, env = "HPQL_MYSQL_PASSWORD")]
     mysql_password: Option<String>,
 }
@@ -81,13 +81,17 @@ async fn main() -> Result<()> {
         bail!("specify at least one of `--mysql-socket` or `--listen-tcp`");
     }
 
+    let legacy_hpql_config = args.hpql_password.as_ref().map(|pw| ClientConfig {
+        endpoint: Endpoint::UnixSocket(args.hpql_socket.clone()),
+        username: args.hpql_user.clone(),
+        password: pw.clone(),
+        database: args.hpql_database.clone(),
+    });
+
     let cfg = Arc::new(BridgeConfig {
-        hpql_config: ClientConfig {
-            endpoint: Endpoint::UnixSocket(args.hpql_socket.clone()),
-            username: args.hpql_user.clone(),
-            password: args.hpql_password.clone(),
-            database: args.hpql_database.clone(),
-        },
+        hpql_endpoint: Endpoint::UnixSocket(args.hpql_socket.clone()),
+        default_database: args.hpql_database.clone(),
+        legacy_hpql_config,
         mysql_user: args.mysql_user.clone(),
         mysql_password: args.mysql_password.clone(),
     });

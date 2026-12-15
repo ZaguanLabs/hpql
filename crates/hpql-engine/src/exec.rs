@@ -10,7 +10,9 @@ use hpql_core::{
     ColumnDef, ColumnType, FkAction, HpqlError, IndexDef, Row, SortOrder, TableDef, Value,
     VectorMetric,
 };
-use hpql_crypto::{hash_password, verify_password};
+use hpql_crypto::{
+    hash_password, mysql_native_hash, verify_mysql_native_scramble, verify_password,
+};
 use hpql_lang::ast::{
     AlterAction, BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinKind,
     NestedSelect, PutQuery, SelectItem, Statement, UpdateQuery,
@@ -137,9 +139,19 @@ impl Engine {
             .write()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
         if !cat.users.is_empty() {
+            // Backfill `mysql_native_hash` on an existing bootstrap admin created prior to v0.2.
+            let key = Catalog::user_key(username, "%");
+            if let Some(existing) = cat.users.get_mut(&key)
+                && existing.mysql_native_hash.is_none()
+                && verify_password(password, &existing.password_hash).unwrap_or(false)
+            {
+                existing.mysql_native_hash = Some(mysql_native_hash(password));
+                cat.save(self.storage.as_ref())?;
+            }
             return Ok(false);
         }
         let password_hash = hash_password(password)?;
+        let native_hash = mysql_native_hash(password);
         let key = Catalog::user_key(username, "%");
         cat.users.insert(
             key,
@@ -147,6 +159,7 @@ impl Engine {
                 username: username.to_owned(),
                 host: "%".to_owned(),
                 password_hash,
+                mysql_native_hash: Some(native_hash),
                 grants: vec![GrantRecord {
                     privilege: Privilege::All,
                     database: "*".to_owned(),
@@ -198,6 +211,70 @@ impl Engine {
         Err(HpqlError::AuthFailed)
     }
 
+    /// Authenticates a user using a `mysql_native_password` challenge-response scramble
+    /// verified in constant time against the user's encrypted catalog hash.
+    pub fn authenticate_mysql_native(
+        &self,
+        username: &str,
+        client_host: &str,
+        salt: &[u8],
+        scramble: &[u8],
+    ) -> Result<UserRecord, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        for user in cat.users.values() {
+            if user.username == username
+                && host_matches(&user.host, client_host)
+                && let Some(ref stage2) = user.mysql_native_hash
+                && verify_mysql_native_scramble(stage2, salt, scramble)
+            {
+                return Ok(user.clone());
+            }
+        }
+        Err(HpqlError::AuthFailed)
+    }
+
+    /// Verifies that `user` holds at least one grant covering `db` (or `*`).
+    pub fn authorize_db_access(user: &UserRecord, db: &str) -> Result<(), HpqlError> {
+        let allowed = user
+            .grants
+            .iter()
+            .any(|g| g.database == "*" || g.database == db);
+        if allowed {
+            Ok(())
+        } else {
+            Err(HpqlError::PermissionDenied(format!(
+                "access denied for user `{}@{}` to database `{db}`",
+                user.username, user.host
+            )))
+        }
+    }
+
+    /// Checks whether `user` holds `needed` privilege on `target_db.target_table`.
+    pub fn authorize_table_privilege(
+        user: &UserRecord,
+        target_db: &str,
+        target_table: &str,
+        needed: Privilege,
+    ) -> Result<(), HpqlError> {
+        let allowed = user.grants.iter().any(|g| {
+            let priv_ok = g.privilege == Privilege::All || g.privilege == needed;
+            let db_ok = g.database == "*" || g.database == target_db;
+            let tbl_ok = g.table == "*" || g.table == target_table;
+            priv_ok && db_ok && tbl_ok
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks {:?} privilege on `{target_db}.{target_table}`",
+                user.username, user.host, needed
+            )))
+        }
+    }
+
     /// Checks whether `user` holds sufficient privileges to execute `stmt` in `db`.
     pub fn authorize(user: &UserRecord, db: &str, stmt: &Statement) -> Result<(), HpqlError> {
         let (needed, target_db, target_table) = match stmt {
@@ -209,8 +286,8 @@ impl Engine {
             Statement::AlterTable { table, .. } => (Privilege::Ddl, db, table.as_str()),
             Statement::DropTable { name, .. } => (Privilege::Ddl, db, name.as_str()),
             Statement::Explain(inner) => return Self::authorize(user, db, inner),
-            Statement::UseDatabase { .. }
-            | Statement::ShowDatabases
+            Statement::UseDatabase { name } => return Self::authorize_db_access(user, name),
+            Statement::ShowDatabases
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
             | Statement::ShowColumns { .. }
@@ -222,21 +299,7 @@ impl Engine {
             _ => (Privilege::Admin, "*", "*"),
         };
 
-        let allowed = user.grants.iter().any(|g| {
-            let priv_ok = g.privilege == Privilege::All || g.privilege == needed;
-            let db_ok = g.database == "*" || g.database == target_db;
-            let tbl_ok = g.table == "*" || g.table == target_table;
-            priv_ok && db_ok && tbl_ok
-        });
-
-        if allowed {
-            Ok(())
-        } else {
-            Err(HpqlError::PermissionDenied(format!(
-                "user `{}@{}` lacks {:?} privilege on `{target_db}.{target_table}`",
-                user.username, user.host, needed
-            )))
-        }
+        Self::authorize_table_privilege(user, target_db, target_table, needed)
     }
 
     /// Parses and executes a single HPQL statement string.
@@ -520,22 +583,52 @@ impl Engine {
         Ok(QueryResult::Message(format!("CREATED DATABASE `{name}`")))
     }
 
-    fn exec_drop_db(&self, name: &str, if_exists: bool) -> Result<QueryResult, HpqlError> {
-        let mut cat = self
-            .catalog
-            .write()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
-        if cat.databases.remove(name).is_none() {
-            if if_exists {
-                return Ok(QueryResult::Message(format!(
-                    "DATABASE `{name}` did not exist"
-                )));
-            }
-            return Err(HpqlError::Storage(format!(
-                "database `{name}` does not exist"
-            )));
+    fn purge_table_storage(&self, db: &str, tbl: &TableDef) -> Result<(), HpqlError> {
+        let mut ops = Vec::new();
+        let data_tbl = Self::data_table_name(db, &tbl.name);
+        for (k, _) in self.storage.scan_all(&data_tbl)? {
+            ops.push(BatchOp::Delete {
+                table: data_tbl.clone(),
+                key: k,
+            });
         }
-        cat.save(self.storage.as_ref())?;
+        for idx in Self::all_indexes(tbl) {
+            let idx_tbl = Self::idx_table_name(db, &tbl.name, &idx.name);
+            for (k, _) in self.storage.scan_all(&idx_tbl)? {
+                ops.push(BatchOp::Delete {
+                    table: idx_tbl.clone(),
+                    key: k,
+                });
+            }
+        }
+        if !ops.is_empty() {
+            self.storage.apply_batch(&ops)?;
+        }
+        Ok(())
+    }
+
+    fn exec_drop_db(&self, name: &str, if_exists: bool) -> Result<QueryResult, HpqlError> {
+        let removed_tables: Vec<TableDef> = {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let Some(db_meta) = cat.databases.remove(name) else {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "DATABASE `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!(
+                    "database `{name}` does not exist"
+                )));
+            };
+            cat.save(self.storage.as_ref())?;
+            db_meta.tables.into_values().collect()
+        };
+        for tbl in &removed_tables {
+            self.purge_table_storage(name, tbl)?;
+        }
         self.invalidate_table_cache(name, None);
         Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")))
     }
@@ -706,6 +799,7 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let key = Catalog::user_key(username, host);
         let password_hash = hash_password(password)?;
+        let native_hash = mysql_native_hash(password);
         let mut cat = self
             .catalog
             .write()
@@ -722,6 +816,7 @@ impl Engine {
                 username: username.to_owned(),
                 host: host.to_owned(),
                 password_hash,
+                mysql_native_hash: Some(native_hash),
                 grants: Vec::new(),
             },
         );
@@ -1004,22 +1099,26 @@ impl Engine {
         name: &str,
         if_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
-        let mut cat = self
-            .catalog
-            .write()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
-        let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
-            HpqlError::Storage(format!("database `{}` does not exist", session.database))
-        })?;
-        if db.tables.remove(name).is_none() {
-            if if_exists {
-                return Ok(QueryResult::Message(format!(
-                    "TABLE `{name}` did not exist"
-                )));
-            }
-            return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
-        }
-        cat.save(self.storage.as_ref())?;
+        let removed_tbl = {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{}` does not exist", session.database))
+            })?;
+            let Some(t) = db.tables.remove(name) else {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TABLE `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
+            };
+            cat.save(self.storage.as_ref())?;
+            t
+        };
+        self.purge_table_storage(&session.database, &removed_tbl)?;
         self.invalidate_table_cache(&session.database, Some(name));
         Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")))
     }

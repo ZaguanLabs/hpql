@@ -133,8 +133,100 @@ async fn unix_socket_tls_and_rbac_end_to_end() -> Result<(), Box<dyn std::error:
     assert!(matches!(write_attempt, Err(HpqlError::PermissionDenied(_))));
     tls_reader.close().await?;
 
+    verify_mysql_native_multi_user_and_bulk_insert(&sock_path).await?;
+
     unix_handle.abort();
     tls_handle.abort();
     tcp_handle.abort();
+    Ok(())
+}
+
+async fn verify_mysql_native_multi_user_and_bulk_insert(
+    sock_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut admin = Client::connect(&ClientConfig {
+        endpoint: Endpoint::UnixSocket(sock_path.to_path_buf()),
+        username: "root".to_owned(),
+        password: "root-secret".to_owned(),
+        database: Some("giggin".to_owned()),
+    })
+    .await?;
+    admin
+        .query("CREATE DATABASE other_app;", HashMap::new())
+        .await?;
+    admin
+        .query(
+            "CREATE USER 'giggin_app'@'localhost' IDENTIFIED BY 'giggin-pw';",
+            HashMap::new(),
+        )
+        .await?;
+    admin
+        .query(
+            "GRANT ALL PRIVILEGES ON giggin.* TO 'giggin_app'@'localhost';",
+            HashMap::new(),
+        )
+        .await?;
+    let mut bulk_row = HashMap::new();
+    bulk_row.insert("id".to_owned(), Value::I64(2));
+    bulk_row.insert("slug".to_owned(), Value::Str("bulk-band".to_owned()));
+    bulk_row.insert("name".to_owned(), Value::Str("Bulk Band".to_owned()));
+    assert_eq!(admin.bulk_insert("artists", vec![bulk_row]).await?, 1);
+    admin.close().await?;
+
+    let salt = [7u8; 20];
+    let stage2 = hpql_crypto::mysql_native_hash("giggin-pw");
+    let mut scramble = [0u8; 20];
+    {
+        use sha1::{Digest, Sha1};
+        let s1 = Sha1::digest(b"giggin-pw");
+        let mut h = Sha1::new();
+        h.update(salt);
+        h.update(stage2);
+        let mask = h.finalize();
+        for i in 0..20 {
+            scramble[i] = s1[i] ^ mask[i];
+        }
+    }
+
+    let mut mysql_user = Client::connect_mysql_native(
+        &Endpoint::UnixSocket(sock_path.to_path_buf()),
+        "giggin_app",
+        &salt,
+        &scramble,
+        Some("giggin".to_owned()),
+    )
+    .await?;
+    let QueryResponse::Rows { rows: bulk_rows, .. } = mysql_user
+        .query(
+            "GET artists WHERE slug = 'bulk-band' SELECT id, name;",
+            HashMap::new(),
+        )
+        .await?
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(bulk_rows.len(), 1);
+    assert_eq!(bulk_rows[0].values[1], Value::Str("Bulk Band".to_owned()));
+    mysql_user.close().await?;
+
+    let cross_db = Client::connect_mysql_native(
+        &Endpoint::UnixSocket(sock_path.to_path_buf()),
+        "giggin_app",
+        &salt,
+        &scramble,
+        Some("other_app".to_owned()),
+    )
+    .await;
+    assert!(matches!(cross_db, Err(HpqlError::PermissionDenied(_))));
+
+    let bad_scramble = Client::connect_mysql_native(
+        &Endpoint::UnixSocket(sock_path.to_path_buf()),
+        "giggin_app",
+        &salt,
+        &[0u8; 20],
+        Some("giggin".to_owned()),
+    )
+    .await;
+    assert!(matches!(bad_scramble, Err(HpqlError::AuthFailed)));
     Ok(())
 }

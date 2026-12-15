@@ -23,13 +23,13 @@ pub enum Privilege {
 }
 
 impl Privilege {
-    /// Parses a privilege keyword string (case-insensitive).
+    /// Parses a privilege keyword string (case-insensitive, accepting both HPQL and `MariaDB` names).
     pub fn parse(s: &str) -> Result<Self, HpqlError> {
-        match s.to_ascii_uppercase().as_str() {
-            "ALL" => Ok(Self::All),
-            "READ" => Ok(Self::Read),
-            "WRITE" => Ok(Self::Write),
-            "DDL" => Ok(Self::Ddl),
+        match s.trim().to_ascii_uppercase().as_str() {
+            "ALL" | "ALL PRIVILEGES" => Ok(Self::All),
+            "READ" | "SELECT" => Ok(Self::Read),
+            "WRITE" | "INSERT" | "UPDATE" | "DELETE" => Ok(Self::Write),
+            "DDL" | "CREATE" | "ALTER" | "DROP" | "INDEX" | "REFERENCES" => Ok(Self::Ddl),
             "ADMIN" => Ok(Self::Admin),
             _ => Err(HpqlError::PermissionDenied(format!(
                 "unknown privilege `{s}`"
@@ -46,12 +46,15 @@ pub struct GrantRecord {
     pub table: String,
 }
 
-/// Persisted database user record with `Argon2id` password hash.
+/// Persisted database user record with `Argon2id` password hash and optional
+/// `mysql_native_password` double-SHA1 verifier (`SHA1(SHA1(password))`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub username: String,
     pub host: String,
     pub password_hash: String,
+    #[serde(default)]
+    pub mysql_native_hash: Option<[u8; 20]>,
     pub grants: Vec<GrantRecord>,
 }
 

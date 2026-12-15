@@ -340,6 +340,24 @@ fn translate_dml_or_ddl(q: &str) -> Vec<String> {
         if let Some(hpql) = translate_create_index(&q) {
             return vec![hpql];
         }
+    } else if upper.starts_with("CREATE DATABASE ") || upper.starts_with("CREATE SCHEMA ") {
+        // Strip MySQL-only `DEFAULT CHARACTER SET ... COLLATE ...` tails.
+        let mut cut = q.len();
+        for kw in ["DEFAULT", "CHARACTER", "CHARSET", "COLLATE"] {
+            if let Some(p) = find_top_level_kw(&q, kw) {
+                cut = cut.min(p);
+            }
+        }
+        let cleaned = q[..cut].trim();
+        let normalized = if upper.starts_with("CREATE SCHEMA ") {
+            format!("CREATE DATABASE {}", cleaned[14..].trim())
+        } else {
+            cleaned.to_owned()
+        };
+        return vec![format!("{normalized};")];
+    } else if upper.starts_with("GRANT ") {
+        let cut = find_top_level_kw(&q, "WITH").unwrap_or(q.len());
+        return vec![format!("{};", q[..cut].trim())];
     } else if upper.starts_with("DROP TABLE ") {
         return vec![format!("{q};")];
     }
