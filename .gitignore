@@ -10,3 +10,7 @@ Cargo.lock
 *.hpqldb.*
 .env
 .env.local
+
+# Python caches
+__pycache__/
+*.py[cod]
