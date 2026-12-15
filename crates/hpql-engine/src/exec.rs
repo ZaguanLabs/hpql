@@ -1028,6 +1028,7 @@ impl Engine {
 
     fn plan_access(
         table: &TableDef,
+        alias: Option<&str>,
         filter: Option<&Expr>,
         near: Option<&hpql_lang::ast::NearClause>,
         allow_scan: bool,
@@ -1055,8 +1056,12 @@ impl Engine {
         }
 
         let pk_col = Self::pk_col(table)?;
-        let eq_preds = filter.map_or_else(Vec::new, |f| collect_eq_predicates(f, params));
-        let in_preds = filter.map_or_else(Vec::new, |f| collect_in_predicates(f, params));
+        let eq_preds = filter.map_or_else(Vec::new, |f| {
+            collect_eq_predicates(f, &table.name, alias, params)
+        });
+        let in_preds = filter.map_or_else(Vec::new, |f| {
+            collect_in_predicates(f, &table.name, alias, params)
+        });
 
         // 1. Primary key exact or IN-list lookup
         if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
@@ -1100,6 +1105,7 @@ impl Engine {
                 let tbl = self.get_table(&session.database, &q.table)?;
                 let plan = Self::plan_access(
                     &tbl,
+                    q.alias.as_deref(),
                     q.filter.as_ref(),
                     q.near.as_ref(),
                     q.allow_scan,
@@ -1424,6 +1430,7 @@ impl Engine {
                 session,
                 &tbl,
                 None,
+                &[],
                 &[final_row],
                 &q.returning,
                 params,
@@ -1695,6 +1702,7 @@ impl Engine {
         let tbl = self.get_table(&session.database, &q.table)?;
         let plan = Self::plan_access(
             &tbl,
+            q.alias.as_deref(),
             q.filter.as_ref(),
             q.near.as_ref(),
             q.allow_scan || outer_row.is_some(),
@@ -1772,8 +1780,15 @@ impl Engine {
 
         let next_cursor = paginate_rows(&mut rows, pk_name, q, params);
 
-        let (columns, mut projected) =
-            self.project_rows(session, &tbl, q.alias.as_deref(), &rows, &q.select, params)?;
+        let (columns, mut projected) = self.project_rows(
+            session,
+            &tbl,
+            q.alias.as_deref(),
+            &q.joins,
+            &rows,
+            &q.select,
+            params,
+        )?;
         if q.distinct {
             let mut deduped: Vec<Row> = Vec::with_capacity(projected.len());
             for row in projected {
@@ -2170,16 +2185,26 @@ impl Engine {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_rows(
         &self,
         session: &Session,
         tbl: &TableDef,
-        _alias: Option<&str>,
+        alias: Option<&str>,
+        joins: &[hpql_lang::ast::JoinClause],
         rows: &[RowMap],
         select: &[SelectItem],
         params: &Params,
     ) -> Result<(Vec<String>, Vec<Row>), HpqlError> {
-        let columns = select_column_names(tbl, select);
+        let mut joined_tables: Vec<(String, Arc<TableDef>)> = Vec::with_capacity(joins.len());
+        for j in joins {
+            let jt = self.get_table(&session.database, &j.table)?;
+            let qual = j.alias.clone().unwrap_or_else(|| j.table.clone());
+            joined_tables.push((qual, jt));
+        }
+
+        let base_qual = alias.unwrap_or(&tbl.name);
+        let columns = select_column_names(tbl, base_qual, &joined_tables, select);
         let mut out_rows = Vec::with_capacity(rows.len());
 
         for r in rows {
@@ -2188,17 +2213,45 @@ impl Engine {
                 match item {
                     SelectItem::Star => {
                         for col in &tbl.columns {
-                            vals.push(r.get(&col.name).cloned().unwrap_or(Value::Null));
-                        }
-                    }
-                    SelectItem::TableStar(qual) => {
-                        for col in &tbl.columns {
                             let v = r
-                                .get(&format!("{qual}.{}", col.name))
+                                .get(&format!("{base_qual}.{}", col.name))
                                 .or_else(|| r.get(&col.name))
                                 .cloned()
                                 .unwrap_or(Value::Null);
                             vals.push(v);
+                        }
+                        for (jqual, jtbl) in &joined_tables {
+                            for col in &jtbl.columns {
+                                let v = r
+                                    .get(&format!("{jqual}.{}", col.name))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                vals.push(v);
+                            }
+                        }
+                    }
+                    SelectItem::TableStar(qual) => {
+                        if let Some((_, jtbl)) = joined_tables
+                            .iter()
+                            .find(|(jq, jt)| jq == qual || jt.name == *qual)
+                        {
+                            for col in &jtbl.columns {
+                                let v = r
+                                    .get(&format!("{qual}.{}", col.name))
+                                    .or_else(|| r.get(&format!("{}.{}", jtbl.name, col.name)))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                vals.push(v);
+                            }
+                        } else {
+                            for col in &tbl.columns {
+                                let v = r
+                                    .get(&format!("{qual}.{}", col.name))
+                                    .or_else(|| r.get(&col.name))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                vals.push(v);
+                            }
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
@@ -2256,7 +2309,7 @@ impl Engine {
         }
 
         let (_, projected) =
-            self.project_rows(session, &child_tbl, None, &children, &nested.items, params)?;
+            self.project_rows(session, &child_tbl, None, &[], &children, &nested.items, params)?;
         Ok(projected)
     }
 
@@ -2340,6 +2393,7 @@ impl Engine {
         let pk_col = Self::pk_col(&tbl)?;
         let plan = Self::plan_access(
             &tbl,
+            None,
             Some(&q.filter),
             None,
             q.allow_scan,
@@ -2398,8 +2452,15 @@ impl Engine {
                 last_insert_id: None,
             })
         } else {
-            let (columns, projected) =
-                self.project_rows(session, &tbl, None, &updated_rows, &q.returning, params)?;
+            let (columns, projected) = self.project_rows(
+                session,
+                &tbl,
+                None,
+                &[],
+                &updated_rows,
+                &q.returning,
+                params,
+            )?;
             Ok(QueryResult::Rows {
                 columns,
                 rows: projected,
@@ -2421,6 +2482,7 @@ impl Engine {
         let tbl = self.get_table(&session.database, &q.table)?;
         let plan = Self::plan_access(
             &tbl,
+            None,
             Some(&q.filter),
             None,
             q.allow_scan,
@@ -2449,7 +2511,7 @@ impl Engine {
             })
         } else {
             let (columns, projected) =
-                self.project_rows(session, &tbl, None, &deleted, &q.returning, params)?;
+                self.project_rows(session, &tbl, None, &[], &deleted, &q.returning, params)?;
             Ok(QueryResult::Rows {
                 columns,
                 rows: projected,
@@ -2752,7 +2814,19 @@ fn host_matches(pattern: &str, client_host: &str) -> bool {
     false
 }
 
-fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {
+fn qualifier_matches_table(qual: Option<&str>, table_name: &str, alias: Option<&str>) -> bool {
+    match qual {
+        None => true,
+        Some(q) => q == table_name || alias == Some(q),
+    }
+}
+
+fn collect_eq_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    params: &Params,
+) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     match expr {
         Expr::Binary {
@@ -2760,8 +2834,8 @@ fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {
             op: BinOp::And,
             right,
         } => {
-            out.extend(collect_eq_predicates(left, params));
-            out.extend(collect_eq_predicates(right, params));
+            out.extend(collect_eq_predicates(left, table_name, alias, params));
+            out.extend(collect_eq_predicates(right, table_name, alias, params));
         }
         Expr::Binary {
             left,
@@ -2769,10 +2843,12 @@ fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {
             right,
         } => {
             if let Expr::Col(col) = left.as_ref()
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Ok(val) = eval_expr(right, None, params)
             {
                 out.push((col.name.clone(), val));
             } else if let Expr::Col(col) = right.as_ref()
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Ok(val) = eval_expr(left, None, params)
             {
                 out.push((col.name.clone(), val));
@@ -2783,13 +2859,38 @@ fn collect_eq_predicates(expr: &Expr, params: &Params) -> Vec<(String, Value)> {
     out
 }
 
-fn select_column_names(tbl: &TableDef, select: &[SelectItem]) -> Vec<String> {
+fn select_column_names(
+    tbl: &TableDef,
+    base_qual: &str,
+    joined_tables: &[(String, Arc<TableDef>)],
+    select: &[SelectItem],
+) -> Vec<String> {
     let mut cols = Vec::new();
     for (i, item) in select.iter().enumerate() {
         match item {
-            SelectItem::Star | SelectItem::TableStar(_) => {
+            SelectItem::Star => {
                 for c in &tbl.columns {
                     cols.push(c.name.clone());
+                }
+                for (_, jtbl) in joined_tables {
+                    for c in &jtbl.columns {
+                        cols.push(c.name.clone());
+                    }
+                }
+            }
+            SelectItem::TableStar(qual) => {
+                if let Some((_, jtbl)) = joined_tables
+                    .iter()
+                    .find(|(jq, jt)| jq == qual || jt.name == *qual)
+                {
+                    for c in &jtbl.columns {
+                        cols.push(c.name.clone());
+                    }
+                } else {
+                    let _ = base_qual;
+                    for c in &tbl.columns {
+                        cols.push(c.name.clone());
+                    }
                 }
             }
             SelectItem::Expr {
@@ -3057,7 +3158,12 @@ fn decode_live_rows(tbl: &TableDef, raw_rows: &[Vec<u8>]) -> Result<Vec<RowMap>,
     Ok(rows)
 }
 
-fn collect_in_predicates(expr: &Expr, params: &Params) -> Vec<(String, Vec<Value>)> {
+fn collect_in_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    params: &Params,
+) -> Vec<(String, Vec<Value>)> {
     let mut out = Vec::new();
     match expr {
         Expr::Binary {
@@ -3065,15 +3171,17 @@ fn collect_in_predicates(expr: &Expr, params: &Params) -> Vec<(String, Vec<Value
             op: BinOp::And,
             right,
         } => {
-            out.extend(collect_in_predicates(left, params));
-            out.extend(collect_in_predicates(right, params));
+            out.extend(collect_in_predicates(left, table_name, alias, params));
+            out.extend(collect_in_predicates(right, table_name, alias, params));
         }
         Expr::InList {
             expr: lhs,
             list,
             negated: false,
         } => {
-            if let Expr::Col(col) = lhs.as_ref() {
+            if let Expr::Col(col) = lhs.as_ref()
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+            {
                 let mut vals = Vec::with_capacity(list.len());
                 let mut all_ok = true;
                 for item in list {

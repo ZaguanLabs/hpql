@@ -622,4 +622,50 @@ mod tests {
         assert_eq!(rows[1].values[1], Value::Str("bbb".to_owned()));
         Ok(())
     }
+
+    #[test]
+    fn join_star_and_table_star_projects_joined_columns() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE jdb;", &p)?;
+        engine.execute_str(&mut s, "USE jdb;", &p)?;
+        engine.execute_str(&mut s, "TABLE label { id i64 PRIMARY KEY, name str };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE issue_label { id i64 PRIMARY KEY, issue_id i64, label_id i64 };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "PUT label { id: 5, name: 'bug' };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT issue_label { id: 99, issue_id: 42, label_id: 5 };",
+            &p,
+        )?;
+
+        // Both `SELECT *` and `SELECT label.*, issue_label.*` must include joined table columns!
+        let QueryResult::Rows { columns, rows, .. } = engine.execute_str(
+            &mut s,
+            "GET label LEFT JOIN issue_label ON issue_label.label_id = label.id WHERE issue_label.issue_id IN (42) SELECT *;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(columns, vec!["id", "name", "id", "issue_id", "label_id"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].values,
+            vec![
+                Value::I64(5),
+                Value::Str("bug".to_owned()),
+                Value::I64(99),
+                Value::I64(42),
+                Value::I64(5),
+            ]
+        );
+        Ok(())
+    }
 }
