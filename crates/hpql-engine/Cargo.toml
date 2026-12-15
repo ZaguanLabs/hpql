@@ -13,6 +13,7 @@ hpql-core.workspace = true
 hpql-crypto.workspace = true
 hpql-lang.workspace = true
 hpql-storage.workspace = true
+postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

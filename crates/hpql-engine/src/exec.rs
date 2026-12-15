@@ -41,6 +41,7 @@ pub enum QueryResult {
 pub struct Session {
     pub database: String,
     pub strict_indexes: bool,
+    tx_undo: Option<Vec<BatchOp>>,
 }
 
 impl Default for Session {
@@ -48,6 +49,7 @@ impl Default for Session {
         Self {
             database: "default".to_owned(),
             strict_indexes: true,
+            tx_undo: None,
         }
     }
 }
@@ -242,9 +244,28 @@ impl Engine {
             Statement::Update(q) => self.exec_update(session, q, params),
             Statement::Delete(q) => self.exec_delete(session, q, params),
             Statement::Explain(inner) => self.exec_explain(session, inner, params),
-            Statement::Begin => Ok(QueryResult::Message("TX BEGIN".to_owned())),
-            Statement::Commit => Ok(QueryResult::Message("TX COMMIT".to_owned())),
-            Statement::Rollback => Ok(QueryResult::Message("TX ROLLBACK".to_owned())),
+            Statement::Begin => {
+                if session.tx_undo.is_some() {
+                    return Err(HpqlError::Storage("transaction already active".to_owned()));
+                }
+                session.tx_undo = Some(Vec::new());
+                Ok(QueryResult::Message("TX BEGIN".to_owned()))
+            }
+            Statement::Commit => {
+                if session.tx_undo.take().is_none() {
+                    return Err(HpqlError::Storage("no active transaction to commit".to_owned()));
+                }
+                Ok(QueryResult::Message("TX COMMIT".to_owned()))
+            }
+            Statement::Rollback => {
+                let Some(mut undo_ops) = session.tx_undo.take() else {
+                    return Err(HpqlError::Storage("no active transaction to rollback".to_owned()));
+                };
+                undo_ops.reverse();
+                self.storage.apply_batch(&undo_ops)?;
+                self.rebuild_vector_indexes()?;
+                Ok(QueryResult::Message("TX ROLLBACK".to_owned()))
+            }
             _ => Err(HpqlError::Syntax {
                 offset: 0,
                 message: "unsupported statement".to_owned(),
@@ -838,6 +859,60 @@ impl Engine {
 
     // --- Row I/O & Index Helpers ---
 
+    /// High-speed bulk insert committing a chunk of rows + secondary indexes in one atomic batch.
+    pub fn bulk_insert_rows(
+        &self,
+        db: &str,
+        table_name: &str,
+        raw_rows: Vec<RowMap>,
+    ) -> Result<usize, HpqlError> {
+        if raw_rows.is_empty() {
+            return Ok(0);
+        }
+        let tbl = self.get_table(db, table_name)?;
+        let pk_col = Self::pk_col(&tbl)?;
+        let indexes = Self::all_indexes(&tbl);
+        let data_tbl = Self::data_table_name(db, &tbl.name);
+
+        let mut ops = Vec::with_capacity(raw_rows.len() * (1 + indexes.len()));
+        let mut count = 0usize;
+
+        for mut incoming in raw_rows {
+            if !incoming.contains_key(&pk_col.name) && pk_col.col_type == ColumnType::Uuid7 {
+                incoming.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
+            }
+            let mut row = RowMap::new();
+            for col in &tbl.columns {
+                let raw_val = incoming.remove(&col.name).unwrap_or(Value::Null);
+                let coerced = coerce_value(raw_val, &col.col_type, col.nullable, &col.name)?;
+                row.insert(col.name.clone(), coerced);
+            }
+            let pk_val = row
+                .get(&pk_col.name)
+                .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?;
+            let pk_bytes = encode_key_value(pk_val);
+            let payload = postcard::to_allocvec(&row)
+                .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
+
+            ops.push(BatchOp::Put {
+                table: data_tbl.clone(),
+                key: pk_bytes.clone(),
+                value: payload,
+            });
+            for idx in &indexes {
+                ops.push(BatchOp::Put {
+                    table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                    key: Self::encode_index_key(idx, &row, &pk_bytes),
+                    value: pk_bytes.clone(),
+                });
+            }
+            count += 1;
+        }
+
+        self.storage.apply_batch(&ops)?;
+        Ok(count)
+    }
+
     fn scan_table_rows(&self, db: &str, table: &TableDef) -> Result<Vec<RowMap>, HpqlError> {
         let pairs = self
             .storage
@@ -845,8 +920,8 @@ impl Engine {
         let now = now_micros();
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            let map: RowMap = serde_json::from_slice(&raw)
-                .map_err(|e| HpqlError::Storage(format!("corrupt row payload: {e}")))?;
+            let map: RowMap = postcard::from_bytes(&raw)
+                .map_err(|e| HpqlError::Storage(format!("corrupt binary row payload: {e}")))?;
             if !Self::is_expired(table, &map, now) {
                 rows.push(map);
             }
@@ -866,8 +941,8 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let map: RowMap = serde_json::from_slice(&raw)
-            .map_err(|e| HpqlError::Storage(format!("corrupt row payload: {e}")))?;
+        let map: RowMap = postcard::from_bytes(&raw)
+            .map_err(|e| HpqlError::Storage(format!("corrupt binary row payload: {e}")))?;
         if Self::is_expired(table, &map, now_micros()) {
             return Ok(None);
         }
@@ -902,7 +977,7 @@ impl Engine {
 
     fn exec_put(
         &self,
-        session: &Session,
+        session: &mut Session,
         q: &PutQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
@@ -990,6 +1065,7 @@ impl Engine {
             &final_pk_bytes,
             &final_row,
             old_row.as_ref(),
+            session.tx_undo.as_mut(),
         )?;
 
         if q.returning.is_empty() {
@@ -1093,6 +1169,7 @@ impl Engine {
         pk_bytes: &[u8],
         new_row: &RowMap,
         old_row: Option<&RowMap>,
+        tx_undo: Option<&mut Vec<BatchOp>>,
     ) -> Result<(), HpqlError> {
         let mut ops = Vec::new();
         let indexes = Self::all_indexes(tbl);
@@ -1106,8 +1183,8 @@ impl Engine {
             }
         }
 
-        let payload = serde_json::to_vec(new_row)
-            .map_err(|e| HpqlError::Storage(format!("row serialization failed: {e}")))?;
+        let payload = postcard::to_allocvec(new_row)
+            .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
         ops.push(BatchOp::Put {
             table: Self::data_table_name(db, &tbl.name),
             key: pk_bytes.to_vec(),
@@ -1120,6 +1197,38 @@ impl Engine {
                 key: Self::encode_index_key(idx, new_row, pk_bytes),
                 value: pk_bytes.to_vec(),
             });
+        }
+
+        if let Some(undo) = tx_undo {
+            // Record inverse operations (replayed in reverse order on ROLLBACK).
+            for idx in &indexes {
+                undo.push(BatchOp::Delete {
+                    table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                    key: Self::encode_index_key(idx, new_row, pk_bytes),
+                });
+            }
+            if let Some(old) = old_row {
+                let old_payload = postcard::to_allocvec(old).map_err(|e| {
+                    HpqlError::Storage(format!("undo row encoding failed: {e}"))
+                })?;
+                undo.push(BatchOp::Put {
+                    table: Self::data_table_name(db, &tbl.name),
+                    key: pk_bytes.to_vec(),
+                    value: old_payload,
+                });
+                for idx in &indexes {
+                    undo.push(BatchOp::Put {
+                        table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                        key: Self::encode_index_key(idx, old, pk_bytes),
+                        value: pk_bytes.to_vec(),
+                    });
+                }
+            } else {
+                undo.push(BatchOp::Delete {
+                    table: Self::data_table_name(db, &tbl.name),
+                    key: pk_bytes.to_vec(),
+                });
+            }
         }
 
         self.storage.apply_batch(&ops)?;
@@ -1611,7 +1720,7 @@ impl Engine {
 
     fn exec_update(
         &self,
-        session: &Session,
+        session: &mut Session,
         q: &UpdateQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
@@ -1649,7 +1758,14 @@ impl Engine {
                     .get(&pk_col.name)
                     .ok_or_else(|| HpqlError::Storage("missing primary key".to_owned()))?,
             );
-            self.write_row_with_indexes(&session.database, &tbl, &pk_bytes, &new_row, Some(&old))?;
+            self.write_row_with_indexes(
+                &session.database,
+                &tbl,
+                &pk_bytes,
+                &new_row,
+                Some(&old),
+                session.tx_undo.as_mut(),
+            )?;
             updated_rows.push(new_row);
         }
 
@@ -1677,7 +1793,7 @@ impl Engine {
 
     fn exec_delete(
         &self,
-        session: &Session,
+        session: &mut Session,
         q: &DeleteQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
@@ -1697,7 +1813,7 @@ impl Engine {
             if !self.eval_filter(&session.database, &tbl, &q.filter, &row, params)? {
                 continue;
             }
-            self.delete_row_with_fk(&session.database, &tbl, &row)?;
+            self.delete_row_with_fk(&session.database, &tbl, &row, session.tx_undo.as_mut())?;
             deleted.push(row);
         }
 
@@ -1726,6 +1842,7 @@ impl Engine {
         db: &str,
         tbl: &TableDef,
         row: &RowMap,
+        mut tx_undo: Option<&mut Vec<BatchOp>>,
     ) -> Result<(), HpqlError> {
         // Inspect all tables in `db` for incoming FKs referencing `tbl`.
         let all_tables: Vec<TableDef> = {
@@ -1767,7 +1884,7 @@ impl Engine {
                     }
                     FkAction::Cascade => {
                         for child in &matching_children {
-                            self.delete_row_with_fk(db, child_tbl, child)?;
+                            self.delete_row_with_fk(db, child_tbl, child, tx_undo.as_deref_mut())?;
                         }
                     }
                     FkAction::SetNull => {
@@ -1784,6 +1901,7 @@ impl Engine {
                                 &child_pk_bytes,
                                 &updated,
                                 Some(child),
+                                tx_undo.as_deref_mut(),
                             )?;
                         }
                     }
@@ -1805,6 +1923,9 @@ impl Engine {
                 key: Self::encode_index_key(&idx, row, &pk_bytes),
             });
         }
+        if let Some(undo) = tx_undo {
+            Self::record_delete_undo(db, tbl, row, &pk_bytes, undo)?;
+        }
         self.storage.apply_batch(&ops)?;
 
         for vidx in &tbl.vector_indexes {
@@ -1816,6 +1937,30 @@ impl Engine {
             {
                 index.remove(&pk_bytes)?;
             }
+        }
+        Ok(())
+    }
+
+    fn record_delete_undo(
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        pk_bytes: &[u8],
+        undo: &mut Vec<BatchOp>,
+    ) -> Result<(), HpqlError> {
+        let old_payload = postcard::to_allocvec(row)
+            .map_err(|e| HpqlError::Storage(format!("undo delete encoding failed: {e}")))?;
+        undo.push(BatchOp::Put {
+            table: Self::data_table_name(db, &tbl.name),
+            key: pk_bytes.to_vec(),
+            value: old_payload,
+        });
+        for idx in Self::all_indexes(tbl) {
+            undo.push(BatchOp::Put {
+                table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                key: Self::encode_index_key(&idx, row, pk_bytes),
+                value: pk_bytes.to_vec(),
+            });
         }
         Ok(())
     }

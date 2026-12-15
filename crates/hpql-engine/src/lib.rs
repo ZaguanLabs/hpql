@@ -188,4 +188,62 @@ mod tests {
         assert!(rows.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn acid_transaction_rollback_and_commit() -> Result<(), HpqlError> {
+        let engine = test_engine()?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut s,
+            "TABLE accounts { id i64 PRIMARY KEY, email str UNIQUE, balance i64 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT accounts { id: 1, email: 'a@giggin.es', balance: 1000 };",
+            &p,
+        )?;
+
+        // Update + insert inside a transaction, then ROLLBACK.
+        engine.execute_str(&mut s, "BEGIN;", &p)?;
+        engine.execute_str(&mut s, "UPDATE accounts WHERE id = 1 SET balance = 500;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT accounts { id: 2, email: 'b@giggin.es', balance: 500 };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "ROLLBACK;", &p)?;
+
+        // Balance must be restored to 1000 and account 2 must not exist (including its unique index).
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET accounts WHERE id = 1 SELECT balance;", &p)?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(1000));
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET accounts WHERE email = 'b@giggin.es' SELECT id;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert!(rows.is_empty());
+
+        // Now COMMIT succeeds and persists.
+        engine.execute_str(&mut s, "BEGIN;", &p)?;
+        engine.execute_str(&mut s, "UPDATE accounts WHERE id = 1 SET balance = 750;", &p)?;
+        engine.execute_str(&mut s, "COMMIT;", &p)?;
+
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET accounts WHERE id = 1 SELECT balance;", &p)?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(750));
+        Ok(())
+    }
 }

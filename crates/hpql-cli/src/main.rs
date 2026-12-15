@@ -156,6 +156,21 @@ enum ImportSource {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// High-speed bulk load rows from NDJSON (one JSON object per line) into `--local` encrypted DB.
+    Ndjson {
+        /// Target table name (must already exist in the database).
+        #[arg(long)]
+        table: String,
+        /// Path to the `.ndjson` file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Rows committed per atomic batch.
+        #[arg(long, default_value_t = 5_000)]
+        chunk_size: usize,
+        /// Verify total row count after bulk load.
+        #[arg(long, default_value_t = false)]
+        verify: bool,
+    },
 }
 
 fn load_key(key_file: Option<&Path>) -> Result<MasterKey> {
@@ -339,14 +354,22 @@ async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests
     let per_worker = (requests / workers).max(1);
     let total_planned = workers * per_worker;
 
-    let started = Instant::now();
-    let mut handles = Vec::with_capacity(workers);
+    // Connect and authenticate all workers first (matching mysqlslap / pgbench methodology).
+    let connect_start = Instant::now();
+    let mut clients = Vec::with_capacity(workers);
     for _ in 0..workers {
-        let w_cfg = cfg.clone();
+        clients.push(Client::connect(cfg).await?);
+    }
+    let connect_ms = connect_start.elapsed().as_millis();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(workers + 1));
+    let mut handles = Vec::with_capacity(workers);
+    for mut client in clients {
         let w_query = query.to_owned();
+        let w_barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            let mut client = Client::connect(&w_cfg).await?;
             let mut latencies_us = Vec::with_capacity(per_worker);
+            w_barrier.wait().await;
             for _ in 0..per_worker {
                 let t0 = Instant::now();
                 let _ = client.query(&w_query, HashMap::new()).await?;
@@ -357,6 +380,8 @@ async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests
         }));
     }
 
+    barrier.wait().await;
+    let started = Instant::now();
     let mut all_lat = Vec::with_capacity(total_planned);
     for h in handles {
         all_lat.extend(h.await??);
@@ -371,10 +396,11 @@ async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests
     let rps = (all_lat.len() as f64) / elapsed.as_secs_f64();
 
     println!(
-        "hpql bench: {} reqs across {} workers in {:.3}s -> {:.0} req/s | p50={}µs p95={}µs p99={}µs",
+        "hpql bench: {} reqs across {} workers in {:.4}s (connect/auth={}ms) -> {:.0} req/s | p50={}µs p95={}µs p99={}µs",
         all_lat.len(),
         workers,
         elapsed.as_secs_f64(),
+        connect_ms,
         rps,
         p50,
         p95,
@@ -383,8 +409,109 @@ async fn run_bench(cfg: &ClientConfig, query: &str, concurrency: usize, requests
     Ok(())
 }
 
-fn handle_import(source: &ImportSource) -> Result<()> {
+fn json_to_hpql_value(v: serde_json::Value) -> hpql_core::Value {
+    match v {
+        serde_json::Value::Null => hpql_core::Value::Null,
+        serde_json::Value::Bool(b) => hpql_core::Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                hpql_core::Value::I64(i)
+            } else if let Some(f) = n.as_f64() {
+                hpql_core::Value::F64(f)
+            } else {
+                hpql_core::Value::Str(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => hpql_core::Value::Str(s),
+        serde_json::Value::Array(arr) => {
+            let mut floats = Vec::with_capacity(arr.len());
+            let mut all_nums = !arr.is_empty();
+            for item in &arr {
+                if let Some(f) = item.as_f64() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    floats.push(f as f32);
+                } else {
+                    all_nums = false;
+                    break;
+                }
+            }
+            if all_nums {
+                hpql_core::Value::VecF32(floats)
+            } else {
+                hpql_core::Value::Json(serde_json::Value::Array(arr).to_string())
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hpql_core::Value::Json(serde_json::Value::Object(map).to_string())
+        }
+    }
+}
+
+fn handle_import_ndjson(
+    args: &CliArgs,
+    table: &str,
+    input: &Path,
+    chunk_size: usize,
+    verify: bool,
+) -> Result<()> {
+    let (engine, mut session) = open_local_engine(args)?;
+    let file =
+        fs::File::open(input).with_context(|| format!("failed to open `{}`", input.display()))?;
+    let reader = io::BufReader::new(file);
+    let started = Instant::now();
+    let batch_cap = chunk_size.max(1);
+    let mut batch = Vec::with_capacity(batch_cap);
+    let mut total = 0usize;
+
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(trimmed).context("each NDJSON line must be a JSON object")?;
+        let mut row = hpql_engine::RowMap::new();
+        for (k, v) in obj {
+            row.insert(k, json_to_hpql_value(v));
+        }
+        batch.push(row);
+        if batch.len() >= batch_cap {
+            total +=
+                engine.bulk_insert_rows(&session.database, table, std::mem::take(&mut batch))?;
+        }
+    }
+    if !batch.is_empty() {
+        total += engine.bulk_insert_rows(&session.database, table, batch)?;
+    }
+    let elapsed = started.elapsed();
+    #[allow(clippy::cast_precision_loss)]
+    let rate = (total as f64) / elapsed.as_secs_f64().max(0.000_001);
+    println!(
+        "Bulk-loaded {total} rows into `{}.{table}` in {:.3}s ({:.0} rows/s)",
+        session.database,
+        elapsed.as_secs_f64(),
+        rate
+    );
+    if verify {
+        let res = engine.execute_str(
+            &mut session,
+            &format!("GET {table} SCAN SELECT COUNT(*);"),
+            &Params::new(),
+        )?;
+        print_query_result(&res);
+    }
+    Ok(())
+}
+
+fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
     match source {
+        ImportSource::Ndjson {
+            table,
+            input,
+            chunk_size,
+            verify,
+        } => handle_import_ndjson(args, table, input, *chunk_size, *verify)?,
         ImportSource::Prisma { schema, output } => {
             let src = fs::read_to_string(schema)
                 .with_context(|| format!("failed to read `{}`", schema.display()))?;
@@ -515,7 +642,7 @@ async fn main() -> Result<()> {
                 println!("{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end);
             }
         }
-        Command::Import { source } => handle_import(source)?,
+        Command::Import { source } => handle_import(&args, source)?,
         Command::Query { statement } => {
             if args.local.is_some() {
                 let (engine, mut session) = open_local_engine(&args)?;
