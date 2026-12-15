@@ -82,8 +82,10 @@ def mysql_query(sql):
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
 
+NULL_SENTINEL = "__HPQL_SQL_NULL__"
+
 def unescape_mysql_batch(s):
-    if s == r"\N":
+    if s in (r"\N", NULL_SENTINEL):
         return None
     out = []
     i = 0
@@ -132,23 +134,24 @@ for tbl in tables_raw:
         ctype_l = ctype.lower()
         dtype_l = dtype.lower()
         if dtype_l in ("datetime", "timestamp"):
-            select_exprs.append(f"CAST(UNIX_TIMESTAMP(`{cname}`) * 1000000 AS SIGNED)")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', CAST(UNIX_TIMESTAMP(`{cname}`) * 1000000 AS SIGNED))"
             kind = "int"
         elif dtype_l in ("blob", "tinyblob", "mediumblob", "longblob", "varbinary", "binary"):
-            select_exprs.append(f"TO_BASE64(`{cname}`)")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', TO_BASE64(`{cname}`))"
             kind = "str"
         elif ctype_l.startswith("tinyint(1)"):
-            select_exprs.append(f"`{cname}`")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', `{cname}`)"
             kind = "bool"
         elif dtype_l in ("bigint", "int", "integer", "smallint", "mediumint", "tinyint"):
-            select_exprs.append(f"`{cname}`")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', `{cname}`)"
             kind = "int"
         elif dtype_l in ("double", "float", "decimal"):
-            select_exprs.append(f"`{cname}`")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', `{cname}`)"
             kind = "float"
         else:
-            select_exprs.append(f"`{cname}`")
+            expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', `{cname}`)"
             kind = "str"
+        select_exprs.append(expr)
         cols.append((cname, kind))
 
     ndjson_path = os.path.join(work, f"{tbl}.ndjson")
