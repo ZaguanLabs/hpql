@@ -192,7 +192,10 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
                     session.database = db;
                     write_ok(stream, reply_seq, 0, 0).await?;
                 }
-                Err(e) => send_hpql_err(stream, reply_seq, &e).await?,
+                Err(e) => {
+                    warn!(db = %db, error = %e, "COM_INIT_DB failed");
+                    send_hpql_err(stream, reply_seq, &e).await?;
+                }
             }
         }
         COM_QUERY => {
@@ -206,7 +209,10 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
                     write_text_resultset(stream, reply_seq, &session.database, &columns, &rows)
                         .await?;
                 }
-                Err(e) => send_hpql_err(stream, reply_seq, &e).await?,
+                Err(e) => {
+                    warn!(sql = %sql, error = %e, "COM_QUERY failed");
+                    send_hpql_err(stream, reply_seq, &e).await?;
+                }
             }
         }
         COM_STMT_PREPARE => {
@@ -280,7 +286,10 @@ async fn handle_stmt_execute<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(ExecOutcome::ResultSet { columns, rows }) => {
             write_binary_resultset(stream, reply_seq, &session.database, &columns, &rows).await
         }
-        Err(e) => send_hpql_err(stream, reply_seq, &e).await,
+        Err(e) => {
+            warn!(sql = %sql, error = %e, "COM_STMT_EXECUTE failed");
+            send_hpql_err(stream, reply_seq, &e).await
+        }
     }
 }
 

@@ -245,6 +245,10 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
         };
     }
 
+    if upper.starts_with("ALTER TABLE ") {
+        return translate_alter_table(trimmed);
+    }
+
     // 4. Table-less system SELECTs (`SELECT 1`, `SELECT VERSION()`, `SELECT DATABASE()`, `SELECT @@...`)
     if upper.starts_with("SELECT ") && !contains_top_level_kw(trimmed, "FROM") {
         if let Some(sys) = try_plan_system_select(trimmed) {
@@ -651,6 +655,104 @@ fn translate_create_index(q: &str) -> Option<String> {
         "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
         qcols.join(", ")
     ))
+}
+
+fn translate_alter_table(q: &str) -> SqlPlan {
+    // Format: ALTER TABLE `tbl` <action...>
+    let after_alter = q[12..].trim();
+    let mut parts = after_alter.splitn(2, char::is_whitespace);
+    let Some(raw_tbl) = parts.next() else {
+        return SqlPlan::OkNoOp;
+    };
+    let tbl = raw_tbl.trim_matches('`');
+    let Some(rest) = parts.next().map(str::trim) else {
+        return SqlPlan::OkNoOp;
+    };
+    let u = rest.to_ascii_uppercase();
+
+    // MySQL-specific column-type / collation / engine / comment alterations are no-ops on HPQL.
+    if u.starts_with("MODIFY ")
+        || u.starts_with("CHANGE ")
+        || u.starts_with("CONVERT ")
+        || u.starts_with("DEFAULT ")
+        || u.starts_with("CHARACTER ")
+        || u.starts_with("CHARSET ")
+        || u.starts_with("COLLATE ")
+        || u.starts_with("ENGINE")
+        || u.starts_with("COMMENT ")
+        || u.starts_with("AUTO_INCREMENT")
+        || u.starts_with("ALTER ")
+        || u.starts_with("DROP FOREIGN KEY")
+        || u.starts_with("ADD CONSTRAINT")
+    {
+        return SqlPlan::OkNoOp;
+    }
+
+    if u.starts_with("ADD UNIQUE ") || u.starts_with("ADD INDEX ") || u.starts_with("ADD KEY ") {
+        let is_unique = u.starts_with("ADD UNIQUE ");
+        let cols = extract_paren_cols(rest);
+        if cols.is_empty() {
+            return SqlPlan::OkNoOp;
+        }
+        let idx_name = extract_index_name(rest).unwrap_or_else(|| "idx_added".to_owned());
+        let kw = if is_unique { "UNIQUE" } else { "INDEX" };
+        let qcols: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
+        return SqlPlan::Hpql(vec![format!(
+            "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
+            qcols.join(", ")
+        )]);
+    }
+
+    if u.starts_with("ADD ") {
+        let mut col_spec = rest[4..].trim();
+        if col_spec
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
+        {
+            col_spec = col_spec[7..].trim();
+        }
+        let mut tokens = col_spec.split_whitespace();
+        let (Some(raw_col), Some(raw_ty)) = (tokens.next(), tokens.next()) else {
+            return SqlPlan::OkNoOp;
+        };
+        let cname = raw_col.trim_matches('`');
+        let hpql_ty = map_mysql_type(&raw_ty.to_ascii_lowercase());
+        // New columns added to populated tables are marked nullable `?` so existing rows stay valid.
+        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` ADD `{cname}` {hpql_ty}?;")]);
+    }
+
+    if u.starts_with("DROP INDEX ") || u.starts_with("DROP KEY ") {
+        let idx_name = rest
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or("")
+            .trim_matches('`');
+        if idx_name.is_empty() {
+            return SqlPlan::OkNoOp;
+        }
+        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;")]);
+    }
+
+    if u.starts_with("DROP ") {
+        let mut col_rest = rest[5..].trim();
+        if col_rest
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
+        {
+            col_rest = col_rest[7..].trim();
+        }
+        let cname = col_rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('`');
+        if cname.is_empty() {
+            return SqlPlan::OkNoOp;
+        }
+        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP COLUMN `{cname}`;")]);
+    }
+
+    SqlPlan::OkNoOp
 }
 
 fn map_mysql_type(raw: &str) -> String {
