@@ -26,7 +26,9 @@ use hpql_wire::QueryResponse;
 
 use crate::backup::{create_backup, restore_backup};
 use crate::codegen_ts::generate_typescript;
-use crate::dump::{DumpOptions, dump_table_ndjson, dump_to_hpql};
+use crate::dump::{
+    DumpOptions, dump_table_ndjson, dump_to_hpql, dump_to_mariadb_local, dump_to_mariadb_remote,
+};
 use crate::mariadb_import::translate_mariadb_dump;
 use crate::prisma_import::translate_prisma_schema;
 
@@ -108,7 +110,7 @@ enum Command {
         /// Optional single table name to dump (required for `--format ndjson`).
         #[arg(long)]
         table: Option<String>,
-        /// Output format: `hpql` (portable DDL + PUT script) or `ndjson`.
+        /// Output format: `hpql` (portable DDL + PUT script), `ndjson`, or `mariadb` (streaming SQL sync).
         #[arg(short = 'f', long, default_value = "hpql")]
         format: String,
         /// Emit table DDL only (omit rows).
@@ -532,8 +534,37 @@ fn json_to_hpql_value(v: serde_json::Value) -> hpql_core::Value {
             }
         }
         serde_json::Value::Object(map) => {
+            if map.len() == 1
+                && let Some(serde_json::Value::String(hex)) = map.get("$hex")
+                && let Some(raw) = decode_hex_str(hex)
+            {
+                return hpql_core::Value::Bytes(raw);
+            }
             hpql_core::Value::Json(serde_json::Value::Object(map).to_string())
         }
+    }
+}
+
+fn decode_hex_str(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -687,7 +718,7 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
     Ok(())
 }
 
-fn handle_dump(
+async fn handle_dump(
     args: &CliArgs,
     table: Option<&str>,
     format: &str,
@@ -695,6 +726,10 @@ fn handle_dump(
     data_only: bool,
     output: Option<&Path>,
 ) -> Result<()> {
+    if format.eq_ignore_ascii_case("mariadb") {
+        return handle_dump_mariadb(args, table, output).await;
+    }
+
     let (engine, session) = open_local_engine(args)?;
     let (summary, content) = match format.to_ascii_lowercase().as_str() {
         "hpql" => {
@@ -719,7 +754,7 @@ fn handle_dump(
                 ndjson,
             )
         }
-        other => bail!("unsupported dump format `{other}` (use `hpql` or `ndjson`)"),
+        other => bail!("unsupported dump format `{other}` (use `hpql`, `ndjson`, or `mariadb`)"),
     };
 
     if let Some(out_path) = output {
@@ -732,6 +767,50 @@ fn handle_dump(
         println!("{summary} -> `{}`", out_path.display());
     } else {
         print!("{content}");
+    }
+    Ok(())
+}
+
+async fn handle_dump_mariadb(
+    args: &CliArgs,
+    table: Option<&str>,
+    output: Option<&Path>,
+) -> Result<()> {
+    let db = args.database.as_deref().unwrap_or("default");
+    let started = Instant::now();
+    let mut writer: Box<dyn Write> = if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Box::new(io::BufWriter::new(fs::File::create(out_path)?))
+    } else {
+        Box::new(io::BufWriter::new(io::stdout().lock()))
+    };
+
+    let (tables, rows) = if args.local.is_some() {
+        let (engine, session) = open_local_engine(args)?;
+        dump_to_mariadb_local(&engine, &session.database, table, &mut writer)?
+    } else {
+        let mut client = Client::connect(&build_client_config(args)).await?;
+        let res = dump_to_mariadb_remote(&mut client, db, table, &mut writer).await?;
+        client.close().await?;
+        res
+    };
+    writer.flush()?;
+
+    if let Some(out_path) = output {
+        println!(
+            "Exported {tables} tables, {rows} rows (MariaDB SQL) in {:.2}s -> `{}`",
+            started.elapsed().as_secs_f64(),
+            out_path.display()
+        );
+    } else {
+        eprintln!(
+            "Exported {tables} tables, {rows} rows (MariaDB SQL) in {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }
@@ -880,14 +959,17 @@ async fn main() -> Result<()> {
             schema_only,
             data_only,
             output,
-        } => handle_dump(
-            &args,
-            table.as_deref(),
-            format,
-            *schema_only,
-            *data_only,
-            output.as_deref(),
-        )?,
+        } => {
+            handle_dump(
+                &args,
+                table.as_deref(),
+                format,
+                *schema_only,
+                *data_only,
+                output.as_deref(),
+            )
+            .await?;
+        }
         Command::Import { source } => handle_import(&args, source).await?,
         Command::Query { statement } => {
             if args.local.is_some() {

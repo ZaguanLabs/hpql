@@ -103,6 +103,18 @@ pub trait StorageEngine: Send + Sync {
     /// Scans all key-value pairs in a logical table, in lexicographic order.
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError>;
 
+    /// Scans a `[offset .. offset + limit)` window of key-value pairs in lexicographic key order,
+    /// avoiding value allocation/copying for skipped leading entries.
+    fn scan_window(
+        &self,
+        table: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<KvPairs, HpqlError> {
+        let all = self.scan_all(table)?;
+        Ok(all.into_iter().skip(offset).take(limit).collect())
+    }
+
     /// Atomically applies a batch of puts and deletes across one or more logical tables.
     fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError>;
 }

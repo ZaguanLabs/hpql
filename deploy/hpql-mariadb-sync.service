@@ -1,0 +1,11 @@
+[Unit]
+Description=HPQL -> MariaDB Online Standby Sync (Gitea phoenix_git_repo)
+After=hpqld.service hpql-mysql-bridge.service mariadb.service
+Requires=hpqld.service hpql-mysql-bridge.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sync-gitea-db.sh hpql-to-mariadb
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

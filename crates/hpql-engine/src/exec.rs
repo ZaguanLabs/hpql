@@ -1274,6 +1274,27 @@ impl Engine {
         Ok(count)
     }
 
+    fn scan_table_rows_window(
+        &self,
+        db: &str,
+        table: &TableDef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        let pairs =
+            self.storage
+                .scan_window(&Self::data_table_name(db, &table.name), offset, limit)?;
+        let now = now_micros();
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            let map = decode_row_for_table(table, &raw)?;
+            if !Self::is_expired(table, &map, now) {
+                rows.push(map);
+            }
+        }
+        Ok(rows)
+    }
+
     fn scan_table_rows(&self, db: &str, table: &TableDef) -> Result<Vec<RowMap>, HpqlError> {
         let pairs = self
             .storage
@@ -1710,19 +1731,25 @@ impl Engine {
             params,
         )?;
 
-        let index_limit = if outer_row.is_some() {
-            None
+        let full_scan_window =
+            compute_full_scan_window(q, &tbl, &plan, outer_row.is_some());
+        let mut rows = if let Some((off, lim)) = full_scan_window {
+            self.scan_table_rows_window(&session.database, &tbl, off, lim)?
         } else {
-            compute_index_limit_pushdown(q, &tbl, &plan)
+            let index_limit = if outer_row.is_some() {
+                None
+            } else {
+                compute_index_limit_pushdown(q, &tbl, &plan)
+            };
+            self.fetch_candidates(
+                &session.database,
+                &tbl,
+                &plan,
+                q.near.as_ref(),
+                index_limit,
+                params,
+            )?
         };
-        let mut rows = self.fetch_candidates(
-            &session.database,
-            &tbl,
-            &plan,
-            q.near.as_ref(),
-            index_limit,
-            params,
-        )?;
 
         // Qualify base table columns when an alias, JOIN, or subquery is present.
         let need_table_qual = !q.joins.is_empty()
@@ -1778,7 +1805,8 @@ impl Engine {
             rows = self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
         }
 
-        let next_cursor = paginate_rows(&mut rows, pk_name, q, params);
+        let next_cursor =
+            paginate_rows(&mut rows, pk_name, q, params, full_scan_window.is_some());
 
         let (columns, mut projected) = self.project_rows(
             session,
@@ -2802,6 +2830,7 @@ fn paginate_rows(
     pk_name: &str,
     q: &GetQuery,
     params: &Params,
+    offset_applied: bool,
 ) -> Option<String> {
     if let Some(cursor_key) = &q.after {
         let cursor_val = params
@@ -2815,7 +2844,9 @@ fn paginate_rows(
             *rows = rows.split_off(pos + 1);
         }
     }
-    if let Some(off) = q.offset {
+    if !offset_applied
+        && let Some(off) = q.offset
+    {
         if off >= rows.len() {
             rows.clear();
         } else {
@@ -3126,6 +3157,31 @@ fn eval_sum_avg_aggregate(
     } else {
         Ok(Value::F64(sum))
     }
+}
+
+/// Returns `(offset, limit + 1)` when a plain full-table scan can push `LIMIT`/`OFFSET`
+/// directly into `RedbStorage::scan_window` without decoding skipped rows.
+fn compute_full_scan_window(
+    q: &GetQuery,
+    tbl: &TableDef,
+    plan: &AccessPlan,
+    has_outer: bool,
+) -> Option<(usize, usize)> {
+    if has_outer
+        || !matches!(plan, AccessPlan::FullScan)
+        || q.filter.is_some()
+        || !q.joins.is_empty()
+        || !q.order_by.is_empty()
+        || !q.group_by.is_empty()
+        || has_aggregates(&q.select)
+        || q.distinct
+        || q.after.is_some()
+        || tbl.ttl_column.is_some()
+    {
+        return None;
+    }
+    q.limit
+        .map(|lim| (q.offset.unwrap_or(0), lim.saturating_add(1)))
 }
 
 /// Returns a safe early-stop row limit to push into `scan_index_lookup` when the

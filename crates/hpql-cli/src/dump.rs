@@ -3,12 +3,15 @@
 //! Logical dump / export helpers (`hpql dump`, `hpql export`) supporting portable
 //! `.hpql` DDL+DML scripts (with FK topological ordering) and NDJSON table export.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Write as IoWrite;
 
 use anyhow::{Result, bail};
-use hpql_core::{ColumnType, FkAction, SortOrder, TableDef, Value, VectorMetric};
+use hpql_client::Client;
+use hpql_core::{ColumnType, FkAction, Row, SortOrder, TableDef, Value, VectorMetric};
 use hpql_engine::{Engine, RowMap};
+use hpql_wire::QueryResponse;
 
 /// Options controlling logical dump output.
 #[derive(Debug, Clone)]
@@ -106,6 +109,290 @@ pub(crate) fn dump_table_ndjson(
         out.push('\n');
     }
     Ok((rows.len(), out))
+}
+
+const MARIADB_BATCH_ROWS: usize = 250;
+const MARIADB_BATCH_BYTES: usize = 512 * 1024;
+const REMOTE_PAGE_SIZE: usize = 250;
+
+/// Streams a `MariaDB`-compatible transactional data sync script (`DELETE` + batched `INSERT`)
+/// from a local embedded engine. Skips synthetic `_hpql_id` columns and preserves raw `Bytes`
+/// (`X'...'`) and `Timestamp` (`FROM_UNIXTIME(...)`).
+pub(crate) fn dump_to_mariadb_local<W: IoWrite>(
+    engine: &Engine,
+    db: &str,
+    table: Option<&str>,
+    out: &mut W,
+) -> Result<(usize, usize)> {
+    let catalog = engine.catalog_snapshot()?;
+    let db_meta = catalog
+        .databases
+        .get(db)
+        .ok_or_else(|| anyhow::anyhow!("database `{db}` does not exist"))?;
+    let ordered = topo_sort_tables(&db_meta.tables);
+    let selected: Vec<&TableDef> = ordered
+        .into_iter()
+        .filter(|t| table.is_none_or(|want| want == t.name))
+        .collect();
+    if let Some(want) = table
+        && selected.is_empty()
+    {
+        bail!("table `{db}.{want}` does not exist");
+    }
+
+    write_mariadb_header(out, db)?;
+    let mut total_rows = 0usize;
+    for tbl in &selected {
+        let col_names: Vec<String> = tbl
+            .columns
+            .iter()
+            .filter(|c| c.name != "_hpql_id")
+            .map(|c| c.name.clone())
+            .collect();
+        if col_names.is_empty() {
+            continue;
+        }
+        let rows = engine.export_table_rows(db, &tbl.name)?;
+        writeln!(out, "DELETE FROM `{}`;", tbl.name)?;
+        if !rows.is_empty() {
+            let mut batch = MariaDbInsertBatch::new(&tbl.name, &col_names);
+            for r in &rows {
+                let vals: Vec<Value> = col_names
+                    .iter()
+                    .map(|c| r.get(c).cloned().unwrap_or(Value::Null))
+                    .collect();
+                batch.push_row(&vals, out)?;
+                total_rows += 1;
+            }
+            batch.flush(out)?;
+        }
+    }
+    write_mariadb_footer(out)?;
+    Ok((selected.len(), total_rows))
+}
+
+/// Streams a `MariaDB`-compatible transactional data sync script directly from a **live**
+/// `hpqld` server (over Unix socket or TCP) using bounded paginated scans (`scan_window`),
+/// keeping both client memory and wire frames small with zero downtime.
+pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
+    client: &mut Client,
+    db: &str,
+    table: Option<&str>,
+    out: &mut W,
+) -> Result<(usize, usize)> {
+    let tables: Vec<String> = if let Some(t) = table {
+        vec![t.to_owned()]
+    } else {
+        match client.query("SHOW TABLES;", HashMap::new()).await? {
+            QueryResponse::Rows { rows, .. } => rows
+                .into_iter()
+                .filter_map(|r| match r.values.into_iter().next() {
+                    Some(Value::Str(name)) => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            other => bail!("unexpected SHOW TABLES response: {other:?}"),
+        }
+    };
+
+    write_mariadb_header(out, db)?;
+    let mut total_rows = 0usize;
+
+    for tbl_name in &tables {
+        writeln!(out, "DELETE FROM `{tbl_name}`;")?;
+        let mut offset = 0usize;
+        let mut page_size = REMOTE_PAGE_SIZE;
+        let mut batch: Option<MariaDbInsertBatch> = None;
+        let mut keep_cols: Vec<usize> = Vec::new();
+
+        loop {
+            let stmt = format!("GET `{tbl_name}` SCAN LIMIT {page_size} OFFSET {offset} SELECT *;");
+            let resp = match client.query(&stmt, HashMap::new()).await {
+                Ok(r) => r,
+                Err(e) if page_size > 1 && e.to_string().contains("frame") => {
+                    page_size = (page_size / 2).max(1);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let QueryResponse::Rows { columns, rows, .. } = resp else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            if batch.is_none() {
+                let mut col_names = Vec::with_capacity(columns.len());
+                for (idx, col) in columns.iter().enumerate() {
+                    if col != "_hpql_id" {
+                        keep_cols.push(idx);
+                        col_names.push(col.clone());
+                    }
+                }
+                if col_names.is_empty() {
+                    break;
+                }
+                batch = Some(MariaDbInsertBatch::new(tbl_name, &col_names));
+            }
+            let fetched = rows.len();
+            if let Some(ref mut b) = batch {
+                for Row { values } in rows {
+                    let filtered: Vec<Value> = keep_cols
+                        .iter()
+                        .map(|&idx| values.get(idx).cloned().unwrap_or(Value::Null))
+                        .collect();
+                    b.push_row(&filtered, out)?;
+                    total_rows += 1;
+                }
+            }
+            offset += fetched;
+            if fetched < page_size {
+                break;
+            }
+        }
+
+        if let Some(mut b) = batch {
+            b.flush(out)?;
+        }
+    }
+
+    write_mariadb_footer(out)?;
+    Ok((tables.len(), total_rows))
+}
+
+fn write_mariadb_header<W: IoWrite>(out: &mut W, db: &str) -> Result<()> {
+    writeln!(out, "-- HPQL -> MariaDB Sync Dump (database `{db}`)")?;
+    writeln!(out, "SET NAMES utf8mb4;")?;
+    writeln!(out, "SET FOREIGN_KEY_CHECKS = 0;")?;
+    writeln!(out, "SET UNIQUE_CHECKS = 0;")?;
+    writeln!(out, "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';")?;
+    writeln!(out, "START TRANSACTION;")?;
+    Ok(())
+}
+
+fn write_mariadb_footer<W: IoWrite>(out: &mut W) -> Result<()> {
+    writeln!(out, "COMMIT;")?;
+    writeln!(out, "SET UNIQUE_CHECKS = 1;")?;
+    writeln!(out, "SET FOREIGN_KEY_CHECKS = 1;")?;
+    out.flush()?;
+    Ok(())
+}
+
+struct MariaDbInsertBatch {
+    prefix: String,
+    buf: String,
+    rows_in_batch: usize,
+}
+
+impl MariaDbInsertBatch {
+    fn new(table: &str, columns: &[String]) -> Self {
+        let cols: Vec<String> = columns.iter().map(|c| format!("`{c}`")).collect();
+        let prefix = format!("INSERT INTO `{table}` ({}) VALUES\n", cols.join(", "));
+        Self {
+            prefix,
+            buf: String::new(),
+            rows_in_batch: 0,
+        }
+    }
+
+    fn push_row<W: IoWrite>(&mut self, values: &[Value], out: &mut W) -> Result<()> {
+        if self.rows_in_batch == 0 {
+            self.buf.clear();
+            self.buf.push_str(&self.prefix);
+        } else {
+            self.buf.push_str(",\n");
+        }
+        self.buf.push('(');
+        for (i, val) in values.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            write_mariadb_literal(&mut self.buf, val);
+        }
+        self.buf.push(')');
+        self.rows_in_batch += 1;
+        if self.rows_in_batch >= MARIADB_BATCH_ROWS || self.buf.len() >= MARIADB_BATCH_BYTES {
+            self.flush(out)?;
+        }
+        Ok(())
+    }
+
+    fn flush<W: IoWrite>(&mut self, out: &mut W) -> Result<()> {
+        if self.rows_in_batch > 0 {
+            self.buf.push_str(";\n");
+            out.write_all(self.buf.as_bytes())?;
+            self.buf.clear();
+            self.rows_in_batch = 0;
+        }
+        Ok(())
+    }
+}
+
+fn write_mariadb_literal(out: &mut String, val: &Value) {
+    match val {
+        Value::Bool(b) => out.push(if *b { '1' } else { '0' }),
+        Value::I32(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::I64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::Date(d) => {
+            let _ = write!(out, "{d}");
+        }
+        Value::F64(f) => {
+            if f.is_finite() {
+                let _ = write!(out, "{f}");
+            } else {
+                out.push_str("NULL");
+            }
+        }
+        Value::Timestamp(us) => {
+            if *us <= 0 {
+                out.push_str("FROM_UNIXTIME(0)");
+            } else {
+                let secs = us / 1_000_000;
+                let rem = us % 1_000_000;
+                let _ = write!(out, "FROM_UNIXTIME({secs}.{rem:06})");
+            }
+        }
+        Value::Bytes(bytes) => {
+            if bytes.is_empty() {
+                out.push_str("''");
+            } else {
+                out.push_str("X'");
+                for b in bytes {
+                    let _ = write!(out, "{b:02X}");
+                }
+                out.push('\'');
+            }
+        }
+        Value::Uuid(u) => {
+            let _ = write!(out, "'{u}'");
+        }
+        Value::Str(s) | Value::Json(s) => write_mysql_escaped_str(out, s),
+        Value::VecF32(v) => {
+            let json = serde_json::to_string(v).unwrap_or_else(|_| "[]".to_owned());
+            write_mysql_escaped_str(out, &json);
+        }
+        _ => out.push_str("NULL"),
+    }
+}
+
+fn write_mysql_escaped_str(out: &mut String, s: &str) {
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\x1a' => out.push_str("\\Z"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
 }
 
 /// Orders tables so FK target (parent) tables always appear before referencing (child) tables.
@@ -377,6 +664,41 @@ mod tests {
         };
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0].values[1], Value::Str("first order".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn mariadb_dump_formats_bytes_timestamps_bools_and_skips_hpql_id() -> Result<()> {
+        let engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE gitea;", &p)?;
+        engine.execute_str(&mut s, "USE gitea;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE sess { `_hpql_id` uuid7 PRIMARY KEY, `key` str, `active` bool, `data` bytes, `created` timestamp, `note` str? };",
+            &p,
+        )?;
+        let mut row = RowMap::new();
+        row.insert("key".to_owned(), Value::Str("k1".to_owned()));
+        row.insert("active".to_owned(), Value::Bool(true));
+        row.insert("data".to_owned(), Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        row.insert("created".to_owned(), Value::Timestamp(1_700_000_000_123_456));
+        row.insert("note".to_owned(), Value::Str("line1\nO'Brien".to_owned()));
+        engine.bulk_insert_rows("gitea", "sess", vec![row])?;
+
+        let mut buf = Vec::new();
+        let (tbls, rows) = dump_to_mariadb_local(&engine, "gitea", None, &mut buf)?;
+        assert_eq!(tbls, 1);
+        assert_eq!(rows, 1);
+        let sql = String::from_utf8(buf)?;
+        assert!(!sql.contains("_hpql_id"), "must skip synthetic _hpql_id: {sql}");
+        assert!(sql.contains("DELETE FROM `sess`;"));
+        assert!(sql.contains("X'DEADBEEF'"));
+        assert!(sql.contains("FROM_UNIXTIME(1700000000.123456)"));
+        assert!(sql.contains("'line1\\nO\\'Brien'"));
+        assert!(sql.contains("SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';"));
         Ok(())
     }
 }

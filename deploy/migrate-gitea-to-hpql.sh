@@ -147,7 +147,7 @@ for tbl in tables:
         if dl in ("datetime", "timestamp"):
             expr, kind = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', CAST(UNIX_TIMESTAMP(`{cname}`) * 1000000 AS SIGNED))", "int"
         elif dl in ("blob", "tinyblob", "mediumblob", "longblob", "varbinary", "binary"):
-            expr, kind = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', TO_BASE64(`{cname}`))", "str"
+            expr, kind = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', HEX(`{cname}`))", "hex"
         elif cl.startswith("tinyint(1)"):
             expr, kind = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', `{cname}`)", "bool"
         elif dl in ("bigint", "int", "integer", "smallint", "mediumint", "tinyint"):
@@ -174,6 +174,8 @@ for tbl in tables:
                 val = unescape(fields[idx]) if idx < len(fields) else None
                 if val is None:
                     obj[cname] = None
+                elif kind == "hex":
+                    obj[cname] = {"$hex": val}
                 elif kind == "bool":
                     obj[cname] = (val != "0" and val.lower() != "false")
                 elif kind == "int":

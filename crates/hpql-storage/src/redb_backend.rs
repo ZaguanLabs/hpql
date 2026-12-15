@@ -13,7 +13,7 @@ use std::thread;
 
 use hpql_core::HpqlError;
 use hpql_crypto::MasterKey;
-use redb::{Database, TableDefinition, backends::InMemoryBackend};
+use redb::{Database, ReadableTable, TableDefinition, backends::InMemoryBackend};
 
 use crate::{BatchOp, KvPairs, StorageEngine, encrypted::EncryptedFileBackend};
 
@@ -370,6 +370,34 @@ impl StorageEngine for RedbStorage {
 
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
         self.scan_prefix(table, &[])
+    }
+
+    fn scan_window(
+        &self,
+        table: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<KvPairs, HpqlError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let read_tx = self
+            .db
+            .begin_read()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match read_tx.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let mut results = Vec::with_capacity(limit.min(4096));
+        let iter = tbl.iter().map_err(|e| HpqlError::Storage(e.to_string()))?;
+        for entry in iter.skip(offset).take(limit) {
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            results.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(results)
     }
 
     fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError> {

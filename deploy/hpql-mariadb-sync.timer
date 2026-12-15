@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly HPQL -> MariaDB Standby Sync Timer
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target
