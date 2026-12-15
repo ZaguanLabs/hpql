@@ -47,6 +47,32 @@ pub trait StorageEngine: Send + Sync {
     /// Scans all key-value pairs whose key starts with `prefix`, in lexicographic order.
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError>;
 
+    /// Scans `index_table` for entries starting with `prefix` (stopping early after `limit`
+    /// matched rows if specified) and fetches the corresponding row payloads from `data_table`
+    /// in a single consistent read transaction.
+    fn scan_index_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefix: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        let entries = self.scan_prefix(index_table, prefix)?;
+        let cap = limit.map_or(entries.len(), |l| l.min(entries.len()));
+        let mut rows = Vec::with_capacity(cap);
+        for (_, pk_bytes) in entries {
+            if let Some(lim) = limit
+                && rows.len() >= lim
+            {
+                break;
+            }
+            if let Some(raw) = self.get(data_table, &pk_bytes)? {
+                rows.push(raw);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Scans all key-value pairs in a logical table, in lexicographic order.
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError>;
 

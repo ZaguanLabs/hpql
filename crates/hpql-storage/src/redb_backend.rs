@@ -212,6 +212,57 @@ impl StorageEngine for RedbStorage {
         Ok(results)
     }
 
+    fn scan_index_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefix: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let read_tx = self
+            .db
+            .begin_read()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
+        let idx_tbl = match read_tx.open_table(idx_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
+        let data_tbl = match read_tx.open_table(data_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+
+        let mut rows = Vec::with_capacity(limit.unwrap_or(32).min(4096));
+        let iter = idx_tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        for entry in iter {
+            let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            if let Some(raw) = data_tbl
+                .get(pk.value())
+                .map_err(|e| HpqlError::Storage(e.to_string()))?
+            {
+                rows.push(raw.value().to_vec());
+                if let Some(lim) = limit
+                    && rows.len() >= lim
+                {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
         self.scan_prefix(table, &[])
     }
