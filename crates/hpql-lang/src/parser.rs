@@ -1328,6 +1328,7 @@ impl<'a> Parser<'a> {
 
     fn parse_ident_or_call(&mut self, name: String) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
+            let distinct = self.eat_kw("DISTINCT");
             let mut args = Vec::new();
             if !self.eat_kind(&TokenKind::RParen) {
                 loop {
@@ -1342,7 +1343,11 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind(&TokenKind::RParen)?;
             }
-            Ok(Expr::FuncCall { name, args })
+            Ok(Expr::FuncCall {
+                name,
+                distinct,
+                args,
+            })
         } else if self.eat_kind(&TokenKind::Dot) {
             let col = self.expect_ident()?;
             Ok(Expr::Col(ColRef {

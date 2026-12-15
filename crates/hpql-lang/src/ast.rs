@@ -269,6 +269,7 @@ pub enum Expr {
     },
     FuncCall {
         name: String,
+        distinct: bool,
         args: Vec<Expr>,
     },
     Exists {

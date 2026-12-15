@@ -88,7 +88,7 @@ pub fn eval_expr(
             }
         }
         Expr::Binary { left, op, right } => eval_binary(left, *op, right, row, params),
-        Expr::FuncCall { name, args } => eval_func(name, args, row, params),
+        Expr::FuncCall { name, args, .. } => eval_func(name, args, row, params),
         Expr::Exists { .. }
         | Expr::InSubquery { .. }
         | Expr::ScalarSubquery(_)
@@ -223,7 +223,7 @@ fn eval_func(
         "now" => Ok(Value::Timestamp(now_micros())),
         "uuid7" => Ok(Value::Uuid(Uuid::now_v7())),
         "uuid" => Ok(Value::Uuid(Uuid::new_v4())),
-        "coalesce" => {
+        "coalesce" | "ifnull" => {
             for arg in args {
                 let v = eval_expr(arg, row, params)?;
                 if !matches!(v, Value::Null) {

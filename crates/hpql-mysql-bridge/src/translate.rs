@@ -1179,5 +1179,13 @@ mod tests {
                 "GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN ($p1,$p2) AND `type` IN ($p3,$p4) AND dismissed=$p5 AND original_author_id=$p6 AND reviewer_team_id=$p7 GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC SELECT *;".to_owned()
             ])
         );
+
+        let activity_sql = "SELECT count(distinct `release`.publisher_id) as `count` FROM `release` WHERE (`release`.repo_id = ?) AND (`release`.is_draft = ?) AND (`release`.published_unix >= ?) LIMIT 1";
+        assert_eq!(
+            plan_sql(activity_sql),
+            SqlPlan::Hpql(vec![
+                "GET `release` WHERE (repo_id = $p1) AND (is_draft = $p2) AND (published_unix >= $p3) LIMIT 1 SELECT count(distinct publisher_id) as `count`;".to_owned()
+            ])
+        );
     }
 }

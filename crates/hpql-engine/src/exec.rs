@@ -2404,6 +2404,9 @@ impl Engine {
             }
             out_rows.push(Row { values: vals });
         }
+        if let Some(limit) = q.limit {
+            out_rows.truncate(limit);
+        }
 
         Ok(QueryResult::Rows {
             columns,
@@ -2995,45 +2998,13 @@ fn eval_aggregate_expr(
         Expr::Col(c) => Ok(bucket
             .first()
             .map_or(Value::Null, |r| resolve_col(c, Some(r)))),
-        Expr::FuncCall { name, args } => match name.to_ascii_uppercase().as_str() {
-            "COUNT" => Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0))),
-            "SUM" | "AVG" => {
-                let arg = args.first().ok_or_else(|| HpqlError::Syntax {
-                    offset: 0,
-                    message: format!("{name}() expects 1 argument"),
-                })?;
-                let mut sum = 0.0_f64;
-                let mut count = 0_u64;
-                for r in bucket {
-                    match eval_expr(arg, Some(r), params)? {
-                        Value::I32(v) => {
-                            sum += f64::from(v);
-                            count += 1;
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        Value::I64(v) => {
-                            sum += v as f64;
-                            count += 1;
-                        }
-                        Value::F64(v) => {
-                            sum += v;
-                            count += 1;
-                        }
-                        _ => {}
-                    }
-                }
-                if name.eq_ignore_ascii_case("AVG") {
-                    if count == 0 {
-                        Ok(Value::Null)
-                    } else {
-                        #[allow(clippy::cast_precision_loss)]
-                        let avg = sum / (count as f64);
-                        Ok(Value::F64(avg))
-                    }
-                } else {
-                    Ok(Value::F64(sum))
-                }
-            }
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => match name.to_ascii_uppercase().as_str() {
+            "COUNT" => eval_count_aggregate(*distinct, args, bucket, params),
+            "SUM" | "AVG" => eval_sum_avg_aggregate(name, *distinct, args, bucket, params),
             "MIN" | "MAX" => {
                 let arg = args.first().ok_or_else(|| HpqlError::Syntax {
                     offset: 0,
@@ -3069,6 +3040,91 @@ fn eval_aggregate_expr(
             let first = bucket.first().copied();
             eval_expr(expr, first, params)
         }
+    }
+}
+
+fn eval_count_aggregate(
+    distinct: bool,
+    args: &[Expr],
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let Some(arg) = args.first() else {
+        return Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0)));
+    };
+    if !distinct && matches!(arg, Expr::Str(s) if s == "*") {
+        return Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0)));
+    }
+    if distinct {
+        let mut seen = std::collections::HashSet::with_capacity(bucket.len());
+        for r in bucket {
+            let v = eval_expr(arg, Some(r), params)?;
+            if !matches!(v, Value::Null) {
+                seen.insert(encode_key_value(&v));
+            }
+        }
+        return Ok(Value::I64(i64::try_from(seen.len()).unwrap_or(0)));
+    }
+    let mut count = 0_i64;
+    for r in bucket {
+        if !matches!(eval_expr(arg, Some(r), params)?, Value::Null) {
+            count += 1;
+        }
+    }
+    Ok(Value::I64(count))
+}
+
+fn eval_sum_avg_aggregate(
+    name: &str,
+    distinct: bool,
+    args: &[Expr],
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+        offset: 0,
+        message: format!("{name}() expects 1 argument"),
+    })?;
+    let mut seen = distinct.then(|| std::collections::HashSet::with_capacity(bucket.len()));
+    let mut sum = 0.0_f64;
+    let mut count = 0_u64;
+    for r in bucket {
+        let val = eval_expr(arg, Some(r), params)?;
+        if matches!(val, Value::Null) {
+            continue;
+        }
+        if let Some(ref mut set) = seen
+            && !set.insert(encode_key_value(&val))
+        {
+            continue;
+        }
+        match val {
+            Value::I32(v) => {
+                sum += f64::from(v);
+                count += 1;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            Value::I64(v) => {
+                sum += v as f64;
+                count += 1;
+            }
+            Value::F64(v) => {
+                sum += v;
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    if name.eq_ignore_ascii_case("AVG") {
+        if count == 0 {
+            Ok(Value::Null)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let avg = sum / (count as f64);
+            Ok(Value::F64(avg))
+        }
+    } else {
+        Ok(Value::F64(sum))
     }
 }
 

@@ -756,6 +756,27 @@ mod tests {
         // Reviewer 6 (id=3, updated=1500) comes before reviewer 5's latest (id=2, updated=2000); old id=1 is excluded!
         assert_eq!(rows[0].values[0], Value::I64(3));
         assert_eq!(rows[1].values[0], Value::I64(2));
+
+        // Exact Gitea `/activity` `COUNT(DISTINCT ...)` and `COUNT(DISTINCT(...))`.
+        let QueryResult::Rows { columns, rows, .. } = engine.execute_str(
+            &mut s,
+            "GET review WHERE issue_id = 100 LIMIT 1 SELECT count(distinct reviewer_id) as `count`;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(columns, vec!["count"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Value::I64(2)]);
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET review WHERE issue_id = 100 SELECT COUNT(DISTINCT(review.reviewer_id)) as `count`;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values, vec![Value::I64(2)]);
         Ok(())
     }
 }
