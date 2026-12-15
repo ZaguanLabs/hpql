@@ -38,6 +38,7 @@ export interface HpqlRowsResult<T = Record<string, unknown>> {
   rows: T[];
   nextCursor: string | null;
   affected: number;
+  lastInsertId: number | null;
 }
 
 export interface HpqlMessageResult {
@@ -217,6 +218,7 @@ export class HpqlClient {
         rows: Array<{ values: unknown[] }>;
         next_cursor: string | null;
         affected: number;
+        last_insert_id?: number | null;
       };
       const hydrated = r.rows.map((row) => {
         const obj: Record<string, unknown> = {};
@@ -232,6 +234,7 @@ export class HpqlClient {
         rows: hydrated,
         nextCursor: r.next_cursor,
         affected: r.affected,
+        lastInsertId: r.last_insert_id ?? null,
       };
     }
 

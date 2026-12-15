@@ -62,6 +62,26 @@ func TestTranslateSQL(t *testing.T) {
 			in:   "GET users WHERE id = $id SELECT id, email;",
 			want: "GET users WHERE id = $id SELECT id, email;",
 		},
+		{
+			name: "mysql limit comma and count(distinct)",
+			in:   "SELECT COUNT(DISTINCT publisher_id) AS `count` FROM `release` WHERE repo_id = ? LIMIT 10, 25",
+			want: "GET `release` WHERE repo_id = $p1 LIMIT 25 OFFSET 10 SELECT COUNT(DISTINCT publisher_id) AS `count`",
+		},
+		{
+			name: "correlated scalar subquery and implicit comma join",
+			in:   "SELECT `label`.id FROM `label` WHERE `label`.num_closed_issues != (SELECT COUNT(*) FROM `issue_label`, `issue` WHERE `issue_label`.label_id = `label`.id AND `issue_label`.issue_id = `issue`.id AND `issue`.is_closed = ?)",
+			want: "GET `label` WHERE `label`.num_closed_issues != (GET `issue_label` INNER JOIN `issue` ON true WHERE `issue_label`.label_id = `label`.id AND `issue_label`.issue_id = `issue`.id AND `issue`.is_closed = $p1 SELECT COUNT(*)) SELECT `label`.id",
+		},
+		{
+			name: "derived table join with AS alias and ORDER BY CASE",
+			in:   "SELECT * FROM `review` AS `latest` INNER JOIN (SELECT max(id) as id FROM review WHERE issue_id IN (?, ?) GROUP BY issue_id, reviewer_id) `review` ON latest.id = review.id ORDER BY CASE WHEN latest.dismissed = 1 THEN 1 ELSE 0 END ASC",
+			want: "GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN ($p1, $p2) GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY CASE WHEN latest.dismissed = 1 THEN 1 ELSE 0 END ASC SELECT *",
+		},
+		{
+			name: "drop index on table",
+			in:   "DROP INDEX `idx_old` ON `repository`",
+			want: "ALTER TABLE `repository` DROP INDEX `idx_old`",
+		},
 	}
 
 	for _, tc := range cases {

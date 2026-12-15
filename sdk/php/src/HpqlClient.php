@@ -172,6 +172,9 @@ final class HpqlClient
                 'rows' => $rows,
                 'nextCursor' => $body['Rows']['next_cursor'] ?? null,
                 'affected' => (int) ($body['Rows']['affected'] ?? 0),
+                'lastInsertId' => isset($body['Rows']['last_insert_id'])
+                    ? (int) $body['Rows']['last_insert_id']
+                    : null,
             ];
         }
 

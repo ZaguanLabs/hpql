@@ -7,13 +7,12 @@ import (
 )
 
 var (
-	reSelect      = regexp.MustCompile(`(?is)^\s*SELECT\s+(DISTINCT\s+)?(.+?)\s+FROM\s+(.+?)\s*;?\s*$`)
 	reInsert      = regexp.MustCompile(`(?is)^\s*INSERT\s+INTO\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)\s*;?\s*$`)
 	reUpdate      = regexp.MustCompile(`(?is)^\s*UPDATE\s+([` + "`" + `a-zA-Z0-9_]+)\s+SET\s+(.+?)\s+WHERE\s+(.+?)\s*;?\s*$`)
 	reDelete      = regexp.MustCompile(`(?is)^\s*DELETE\s+FROM\s+([` + "`" + `a-zA-Z0-9_]+)\s+WHERE\s+(.+?)\s*;?\s*$`)
 	reCreateTable = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([` + "`" + `a-zA-Z0-9_]+)\s*\(`)
 	reCreateIndex = regexp.MustCompile(`(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([` + "`" + `a-zA-Z0-9_]+)\s+ON\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*;?\s*$`)
-	reInSubquery  = regexp.MustCompile(`(?is)\bIN\s*\(\s*SELECT\s+(.+?)\s+FROM\s+([^)]+)\)`)
+	reDropIndex   = regexp.MustCompile(`(?is)^\s*DROP\s+INDEX\s+([` + "`" + `a-zA-Z0-9_]+)\s+ON\s+([` + "`" + `a-zA-Z0-9_]+)\s*;?\s*$`)
 	reInlineKey   = regexp.MustCompile(`(?is)^(?:UNIQUE\s+)?(?:KEY|INDEX)\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)`)
 )
 
@@ -21,19 +20,14 @@ var (
 // and rewrites `?` placeholders into `$p1, $p2, ...`.
 // Native HPQL statements (`GET`, `PUT`, `TABLE`, `ALTER`, `CREATE DATABASE`, `SET`, etc.) pass through unchanged.
 func TranslateSQL(query string) string {
-	q := replacePlaceholders(strings.TrimSpace(query))
+	trimmed := strings.TrimSpace(query)
+	q := replacePlaceholders(trimmed)
 	q = translateInlineSubqueries(q)
 	upper := strings.ToUpper(q)
 
 	if strings.HasPrefix(upper, "SELECT ") {
-		if m := reSelect.FindStringSubmatch(q); m != nil {
-			distinct := strings.TrimSpace(m[1])
-			cols := strings.TrimSpace(m[2])
-			rest := strings.TrimSpace(m[3])
-			if distinct != "" {
-				return fmt.Sprintf("GET DISTINCT %s SELECT %s", rest, cols)
-			}
-			return fmt.Sprintf("GET %s SELECT %s", rest, cols)
+		if hpql, ok := translateSelect(q); ok {
+			return hpql
 		}
 	}
 
@@ -80,40 +74,249 @@ func TranslateSQL(query string) string {
 		}
 	}
 
+	if strings.HasPrefix(upper, "DROP INDEX ") {
+		if m := reDropIndex.FindStringSubmatch(q); m != nil {
+			return fmt.Sprintf("ALTER TABLE %s DROP INDEX %s", m[2], m[1])
+		}
+	}
+
 	return q
 }
 
-func translateInlineSubqueries(q string) string {
-	return reInSubquery.ReplaceAllStringFunc(q, func(match string) string {
-		m := reInSubquery.FindStringSubmatch(match)
-		if m == nil {
-			return match
-		}
-		return fmt.Sprintf("IN (GET %s SELECT %s)", strings.TrimSpace(m[2]), strings.TrimSpace(m[1]))
-	})
+func translateSelect(q string) (string, bool) {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(q), ";"))
+	if len(body) < 7 || !strings.EqualFold(body[:7], "SELECT ") {
+		return "", false
+	}
+	afterSelect := strings.TrimSpace(body[6:])
+	distinct := false
+	if len(afterSelect) >= 9 && strings.EqualFold(afterSelect[:9], "DISTINCT ") {
+		distinct = true
+		afterSelect = strings.TrimSpace(afterSelect[9:])
+	}
+	fromPos := findTopLevelKW(afterSelect, "FROM")
+	if fromPos < 0 {
+		return "", false
+	}
+	cols := normalizeSelectCols(strings.TrimSpace(afterSelect[:fromPos]))
+	rest := normalizeFromRest(strings.TrimSpace(afterSelect[fromPos+4:]))
+	if distinct {
+		return fmt.Sprintf("GET DISTINCT %s SELECT %s", rest, cols), true
+	}
+	return fmt.Sprintf("GET %s SELECT %s", rest, cols), true
 }
 
-func extractBalancedBody(s string) (string, bool) {
-	depth := 1
+func normalizeSelectCols(cols string) string {
+	return replaceCaseInsensitive(cols, "COUNT(1)", "COUNT(*)")
+}
+
+func normalizeFromRest(rest string) string {
+	s := replaceCaseInsensitive(rest, "LEFT OUTER JOIN", "LEFT JOIN")
+	s = rewriteImplicitCommaJoin(s)
+	s = rewriteMySQLLimitComma(s)
+	return s
+}
+
+func rewriteImplicitCommaJoin(rest string) string {
+	stop := len(rest)
+	for _, kw := range []string{"WHERE", "ORDER", "GROUP", "LIMIT", "INNER", "LEFT", "JOIN"} {
+		if pos := findTopLevelKW(rest, kw); pos >= 0 && pos < stop {
+			stop = pos
+		}
+	}
+	fromPart := strings.TrimSpace(rest[:stop])
+	if !strings.Contains(fromPart, ",") {
+		return rest
+	}
+	rawTables := splitTopLevelCSV(fromPart)
+	tables := make([]string, 0, len(rawTables))
+	for _, t := range rawTables {
+		if tt := strings.TrimSpace(t); tt != "" {
+			tables = append(tables, tt)
+		}
+	}
+	if len(tables) < 2 {
+		return rest
+	}
+	var b strings.Builder
+	b.WriteString(tables[0])
+	for _, t := range tables[1:] {
+		b.WriteString(" INNER JOIN ")
+		b.WriteString(t)
+		b.WriteString(" ON true")
+	}
+	if tail := strings.TrimSpace(rest[stop:]); tail != "" {
+		b.WriteByte(' ')
+		b.WriteString(tail)
+	}
+	return b.String()
+}
+
+func rewriteMySQLLimitComma(s string) string {
+	pos := findTopLevelKW(s, "LIMIT")
+	if pos < 0 {
+		return s
+	}
+	before := s[:pos]
+	after := strings.TrimSpace(s[pos+5:])
+	tailSplit := len(after)
+	if f := findTopLevelKW(after, "FOR"); f >= 0 {
+		tailSplit = f
+	}
+	limitPart := strings.TrimSpace(after[:tailSplit])
+	trailing := strings.TrimSpace(after[tailSplit:])
+	idx := strings.IndexByte(limitPart, ',')
+	if idx < 0 {
+		return s
+	}
+	offsetExpr := strings.TrimSpace(limitPart[:idx])
+	countExpr := strings.TrimSpace(limitPart[idx+1:])
+	out := fmt.Sprintf("%sLIMIT %s OFFSET %s", before, countExpr, offsetExpr)
+	if trailing != "" {
+		out += " " + trailing
+	}
+	return out
+}
+
+// Recursively rewrites parenthesized `(SELECT ... FROM ...)` subqueries anywhere in `q`
+// (`IN (SELECT ...)`, `!= (SELECT COUNT(*) ...)`, `EXISTS (SELECT ...)`, `JOIN (SELECT ...)`)
+// into `(GET ... SELECT ...)`.
+func translateInlineSubqueries(q string) string {
+	current := q
 	inSingle := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\'':
-			inSingle = !inSingle
-		case '(':
-			if !inSingle {
-				depth++
+	for i := 0; i < len(current); i++ {
+		ch := current[i]
+		if inSingle {
+			if ch == '\\' {
+				i++
+				continue
 			}
-		case ')':
-			if !inSingle {
-				depth--
-				if depth == 0 {
-					return s[:i], true
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			continue
+		}
+		if ch == '(' {
+			if inner, afterClose, ok := extractBalancedParens(current[i+1:]); ok {
+				innerTrim := strings.TrimSpace(inner)
+				if len(innerTrim) >= 7 && strings.EqualFold(innerTrim[:7], "SELECT ") {
+					recursed := translateInlineSubqueries(innerTrim)
+					if subHPQL, ok := translateSelect(recursed); ok {
+						prefix := current[:i]
+						current = prefix + "(" + subHPQL + ")" + afterClose
+						i = len(prefix) + 1 + len(subHPQL)
+					}
 				}
 			}
 		}
 	}
-	return "", false
+	return current
+}
+
+func extractBalancedParens(s string) (string, string, bool) {
+	depth := 1
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[:i], s[i+1:], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func findTopLevelKW(s, kw string) int {
+	upper := strings.ToUpper(s)
+	kwUpper := strings.ToUpper(kw)
+	kwLen := len(kwUpper)
+	depth := 0
+	inSingle := false
+	inBacktick := false
+	for i := 0; i+kwLen <= len(upper); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '`':
+			inBacktick = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && upper[i:i+kwLen] == kwUpper {
+				beforeOK := i == 0 || !isIdentByte(s[i-1])
+				afterOK := i+kwLen == len(s) || !isIdentByte(s[i+kwLen])
+				if beforeOK && afterOK {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func replaceCaseInsensitive(haystack, needle, replacement string) string {
+	hUpper := strings.ToUpper(haystack)
+	nUpper := strings.ToUpper(needle)
+	var b strings.Builder
+	b.Grow(len(haystack))
+	cursor := 0
+	for {
+		idx := strings.Index(hUpper[cursor:], nUpper)
+		if idx < 0 {
+			b.WriteString(haystack[cursor:])
+			return b.String()
+		}
+		abs := cursor + idx
+		b.WriteString(haystack[cursor:abs])
+		b.WriteString(replacement)
+		cursor = abs + len(needle)
+	}
 }
 
 func translateCreateTable(q string) (string, bool) {
@@ -126,7 +329,7 @@ func translateCreateTable(q string) (string, bool) {
 		ifNotExists = strings.TrimSpace(q[loc[2]:loc[3]])
 	}
 	tbl := q[loc[4]:loc[5]]
-	body, ok := extractBalancedBody(q[loc[1]:])
+	body, _, ok := extractBalancedParens(q[loc[1]:])
 	if !ok {
 		return "", false
 	}
@@ -243,15 +446,40 @@ func replacePlaceholders(q string) string {
 	var b strings.Builder
 	b.Grow(len(q) + 16)
 	inSingle := false
+	inBacktick := false
 	idx := 1
 	for i := 0; i < len(q); i++ {
 		ch := q[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(q) {
+				i++
+				b.WriteByte(q[i])
+				continue
+			}
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(ch)
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
 		if ch == '\'' {
-			inSingle = !inSingle
+			inSingle = true
 			b.WriteByte(ch)
 			continue
 		}
-		if !inSingle && ch == '?' {
+		if ch == '`' {
+			inBacktick = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '?' {
 			fmt.Fprintf(&b, "$p%d", idx)
 			idx++
 			continue

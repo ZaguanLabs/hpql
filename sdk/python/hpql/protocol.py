@@ -97,5 +97,6 @@ def hydrate_response(payload: bytes) -> dict[str, Any]:
             "rows": rows,
             "next_cursor": r.get("next_cursor"),
             "affected": r.get("affected", 0),
+            "last_insert_id": r.get("last_insert_id"),
         }
     raise HpqlError(500, "Malformed ResultSet payload")
