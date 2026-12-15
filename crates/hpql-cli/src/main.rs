@@ -2,6 +2,7 @@
 
 //! `hpql` — CLI client, REPL, migration tool, `MariaDB`/Prisma importer, and benchmarker.
 
+mod codegen_ts;
 mod mariadb_import;
 mod prisma_import;
 
@@ -21,6 +22,7 @@ use hpql_lang::{parse_program, tokenize};
 use hpql_storage::RedbStorage;
 use hpql_wire::QueryResponse;
 
+use crate::codegen_ts::generate_typescript;
 use crate::mariadb_import::translate_mariadb_dump;
 use crate::prisma_import::translate_prisma_schema;
 
@@ -111,12 +113,15 @@ enum Command {
         /// Destination path for the backup archive.
         output: PathBuf,
     },
-    /// Generate typed client bindings (TypeScript, PHP, Python).
+    /// Generate typed client bindings (`ts`).
     Codegen {
-        /// Target language (`ts`, `php`, `python`).
+        /// Target language (`ts`).
         target: String,
         /// Path to the `.hpql` schema file.
         schema: PathBuf,
+        /// Optional output file path.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
     /// Run built-in latency and throughput benchmarks against `hpqld`.
     Bench {
@@ -429,28 +434,82 @@ fn handle_import(source: &ImportSource) -> Result<()> {
     Ok(())
 }
 
+fn handle_backup(args: &CliArgs, output: &Path) -> Result<()> {
+    let db_path = args.local.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "specify `--local <path.hpqldb> --key-file <key>` to create an encrypted snapshot backup"
+        )
+    })?;
+    let key = load_key(args.key_file.as_deref())?;
+    let _verified = RedbStorage::open_encrypted(db_path, &key)?;
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = fs::copy(db_path, output).with_context(|| {
+        format!(
+            "failed to copy `{}` to `{}`",
+            db_path.display(),
+            output.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
+    }
+    println!(
+        "Created verified encrypted backup at `{}` ({bytes} bytes, mode 0600)",
+        output.display()
+    );
+    Ok(())
+}
+
+fn handle_codegen(target: &str, schema: &Path, output: Option<&Path>) -> Result<()> {
+    if !target.eq_ignore_ascii_case("ts") && !target.eq_ignore_ascii_case("typescript") {
+        bail!("unsupported codegen target `{target}` (currently supported: `ts`)");
+    }
+    let ddl = fs::read_to_string(schema)
+        .with_context(|| format!("failed to read `{}`", schema.display()))?;
+    let (count, code) = generate_typescript(&ddl)?;
+    if let Some(out_path) = output {
+        fs::write(out_path, &code)?;
+        println!(
+            "Generated TypeScript types for {count} tables at `{}`",
+            out_path.display()
+        );
+    } else {
+        println!("{code}");
+    }
+    Ok(())
+}
+
+fn handle_keygen(output: &Path) -> Result<()> {
+    let key = MasterKey::generate();
+    let mut raw = [0u8; MASTER_KEY_LEN];
+    let sample = hpql_crypto::PageCipher::new(&key).encrypt_page(0, &[0u8; 32])?;
+    raw.copy_from_slice(&sample[..MASTER_KEY_LEN]);
+    fs::write(output, raw)
+        .with_context(|| format!("failed to write key file `{}`", output.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
+    }
+    println!(
+        "Generated 256-bit master key at `{}` (mode 0600)",
+        output.display()
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = CliArgs::parse();
 
     match &args.command {
-        Command::Keygen { output } => {
-            let key = MasterKey::generate();
-            let mut raw = [0u8; MASTER_KEY_LEN];
-            let sample = hpql_crypto::PageCipher::new(&key).encrypt_page(0, &[0u8; 32])?;
-            raw.copy_from_slice(&sample[..MASTER_KEY_LEN]);
-            fs::write(output, raw)
-                .with_context(|| format!("failed to write key file `{}`", output.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
-            }
-            println!(
-                "Generated 256-bit master key at `{}` (mode 0600)",
-                output.display()
-            );
-        }
+        Command::Keygen { output } => handle_keygen(output)?,
         Command::Lex { statement } => {
             for tok in tokenize(statement)? {
                 println!("{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end);
@@ -519,15 +578,18 @@ async fn main() -> Result<()> {
                 run_remote_repl(&build_client_config(&args)).await?;
             }
         }
+        Command::Backup { output } => handle_backup(&args, output)?,
+        Command::Codegen {
+            target,
+            schema,
+            output,
+        } => handle_codegen(target, schema, output.as_deref())?,
         Command::Bench {
             query,
             concurrency,
             requests,
         } => {
             run_bench(&build_client_config(&args), query, *concurrency, *requests).await?;
-        }
-        other => {
-            println!("Command `{other:?}` scheduled for Phase 3");
         }
     }
 

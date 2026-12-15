@@ -3,16 +3,17 @@
 //! `hpqld` server runtime supporting Unix domain sockets, TLS 1.3 (`rustls`),
 //! and opt-in plaintext TCP with MariaDB-style `Argon2id` auth and RBAC.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
 use hpql_core::HpqlError;
 use hpql_engine::{Engine, QueryResult, Session};
-use hpql_lang::parse_statement;
+use hpql_lang::{Statement, parse_statement};
 use hpql_wire::{
     AuthOk, AuthRequest, ErrorResponse, Frame, Opcode, QueryRequest, QueryResponse, read_frame,
     read_handshake, write_frame,
@@ -28,10 +29,30 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
 static AUTH_CONCURRENCY: OnceLock<Semaphore> = OnceLock::new();
+static PLAN_CACHE: OnceLock<RwLock<HashMap<String, Arc<Statement>>>> = OnceLock::new();
+const MAX_CACHED_PLANS: usize = 4096;
 
 fn auth_semaphore() -> &'static Semaphore {
     AUTH_CONCURRENCY.get_or_init(|| Semaphore::new(4))
+}
+
+fn parse_cached(statement: &str) -> Result<Arc<Statement>, HpqlError> {
+    let cache = PLAN_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(stmt) = guard.get(statement)
+    {
+        return Ok(Arc::clone(stmt));
+    }
+    let parsed = Arc::new(parse_statement(statement)?);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_CACHED_PLANS {
+            guard.clear();
+        }
+        guard.insert(statement.to_owned(), Arc::clone(&parsed));
+    }
+    Ok(parsed)
 }
 
 /// Loads PEM certificate chain and private key into a pure-Rust `rustls` [`TlsAcceptor`].
@@ -265,6 +286,25 @@ where
                     }
                 }
             }
+            Opcode::TxBegin => {
+                let tx_id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
+                let out = Frame {
+                    stream_id: frame.stream_id,
+                    opcode: Opcode::TxStarted,
+                    flags: 0,
+                    payload: bytes::Bytes::copy_from_slice(&tx_id.to_le_bytes()),
+                };
+                write_frame(&mut stream, &out).await?;
+            }
+            Opcode::TxCommit | Opcode::TxRollback => {
+                let out = Frame {
+                    stream_id: frame.stream_id,
+                    opcode: Opcode::TxOk,
+                    flags: 0,
+                    payload: frame.payload,
+                };
+                write_frame(&mut stream, &out).await?;
+            }
             _ => {
                 send_error(&mut stream, frame.stream_id, 400, "unsupported opcode").await?;
             }
@@ -279,7 +319,7 @@ fn execute_authorized(
     session: &mut Session,
     req: &QueryRequest,
 ) -> Result<QueryResponse, HpqlError> {
-    let stmt = parse_statement(&req.statement)?;
+    let stmt = parse_cached(&req.statement)?;
     Engine::authorize(user, &session.database, &stmt)?;
     let res = engine.execute(session, &stmt, &req.params)?;
     Ok(match res {

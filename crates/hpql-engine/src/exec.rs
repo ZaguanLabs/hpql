@@ -1228,7 +1228,8 @@ impl Engine {
         }
 
         let mut next_cursor = None;
-        if let Some(limit) = q.limit
+        let effective_limit = q.limit.or_else(|| q.near.as_ref().map(|n| n.limit));
+        if let Some(limit) = effective_limit
             && rows.len() > limit
         {
             rows.truncate(limit);

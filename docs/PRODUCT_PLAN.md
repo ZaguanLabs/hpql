@@ -176,7 +176,7 @@ PUT users { email: $email, name: $name }
 
 1. **`hpqld` (Server Daemon)**
    - Single stripped Rust binary (`< 15 MB`).
-   - Manages multiple logical databases, users/privileges, encryption-at-rest keys, Unix socket + TLS 1.3 + opt-in plaintext TCP listeners, async connection multiplexing, and Prometheus `/metrics`.
+   - Manages multiple logical databases, users/privileges, encryption-at-rest keys, Unix socket + TLS 1.3 + opt-in plaintext TCP listeners, and async connection multiplexing.
 2. **`hpql` (Client CLI Tool)**
    - Interactive REPL (`hpql -u app_user -p -d myapp` or `--socket /run/hpqld/hpql.sock`).
    - `hpql query` / `hpql explain`, `hpql migrate`, `hpql import mariadb`, `hpql backup` / `hpql restore`, `hpql codegen`, and `hpql bench`.
@@ -297,7 +297,7 @@ Measured on your production server hardware against MariaDB on millions of rows 
 
 ### Phase 3 — Next.js / React SDK & Production Cutover (Weeks 15–20)
 - Ship `@hpql/client`, `@hpql/next`, and `hpql codegen ts`.
-- Add native row `TTL`, online migrations (`hpql migrate`), encrypted hot backups (`hpql backup`), and Prometheus `/metrics`.
+- Add native row `TTL`, online migrations (`hpql migrate`), and encrypted hot backups (`hpql backup`).
 - Cut over Customer #0 from MariaDB to `hpql`.
 
 ### Phase 4 — Multi-Language Ecosystem, AI Skill & Scale (Weeks 21+)
