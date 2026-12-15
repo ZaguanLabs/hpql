@@ -61,21 +61,23 @@ Early Phase 5 runs on `fidelity` (EL9 / glibc 2.34) showed an unexpected RSS jum
 
 ### Head-to-Head Results (32 Concurrent Workers, Unix Socket)
 
-| Workload / Metric | `hpqld` v0.1 *(Encrypted AEAD + LZ4)* | `MariaDB 10.11.18` *(Unencrypted)* | Result |
+| Workload / Metric | `hpqld` v0.1 *(Encrypted AEAD + Positional + LZ4)* | `MariaDB 10.11.18` *(Unencrypted)* | Result |
 | :--- | :--- | :--- | :--- |
-| **1. `action_artifact` (89k rows) PK Lookup** *(100k reqs)* | **0.435s — `229,893 req/s`** (`p50=103µs`, `p99=345µs`) | **0.520s — `192,308 req/s`** | **`hpqld` 1.20x faster** |
-| **2. `action_artifact` Index Lookup (`run_id`, LIMIT 25)** *(50k reqs)* | **0.692s — `72,232 req/s`** (`p50=422µs`, `p99=907µs`) | **0.658s — `75,988 req/s`** | **95% parity** *(w/ AEAD + LZ4)* |
-| **3. `action_task_step` (54k rows) Index Lookup (`task_id`)** *(50k reqs)* | **0.695s — `71,913 req/s`** (`p50=423µs`, `p99=938µs`) | **0.680s — `73,529 req/s`** | **98% parity** *(w/ AEAD + LZ4)* |
-| **4. `action` (19k rows, Activity Feed `repo_id`, LIMIT 20)** *(50k reqs)* | **0.559s — `89,475 req/s`** (`p50=330µs`, `p99=827µs`) | **0.623s — `80,257 req/s`** | **`hpqld` 1.11x faster** |
-| **5. `action_run` (47,794 B real payload!) LZ4 + AEAD PK** *(20k reqs)* | **0.335s — `59,644 req/s`** (`p50=486µs`, `p99=1.36ms`) | **0.492s — `40,650 req/s`** | **`hpqld` 1.47x faster** |
-| **6. 90% Read / 10% Durable Encrypted Write (CI Heartbeat)** *(20k reqs)* | **3.796s — `5,269 req/s`** (`read p50=1.86ms`, `write p50=28.6ms`) | *(prod kept read-only)* | Safe concurrent R/W |
-| **7. 100% Durable Encrypted `UPDATE`s (`fsync`)** *(2k reqs)* | **3.791s — `523 tx/s`** (`p50=52.7ms`) | *(prod kept read-only)* | Group-commit AEAD + `fsync` |
-| **Full Migration + Bulk Load (117 tables, 191,880 rows, 390 idx)** | **11.02s (`17,408 rows/s`)** | — | Zero errors |
-| **On-Disk Database Footprint** | **`331 MB`** *(CoW B-tree + AEAD + LZ4)* | **`252 MB`** *(unencrypted InnoDB)* | 1.31x *(pre-compaction)* |
-| **Post-Benchmark RSS (after 322,000 queries on 117 tables)** | **`44.8 MB`** (`45,876 kB`) | **`761.7 MB`** (`779,996 kB`) | **`hpqld` uses 17.0x LESS RAM** |
+| **1. `action_artifact` (89k rows) PK Lookup** *(100k reqs)* | **0.432s — `231,481 req/s`** (`p50=103µs`, `p99=344µs`) | **0.488s — `204,918 req/s`** | **`hpqld` 1.13x faster** |
+| **2. `action_artifact` Index Lookup (`run_id`, LIMIT 25)** *(50k reqs)* | **0.646s — `77,327 req/s`** (`p50=388µs`, `p99=885µs`) | **0.643s — `77,760 req/s`** | **99.4% parity** *(w/ AEAD + LZ4)* |
+| **3. `action_task_step` (54k rows) Index Lookup (`task_id`)** *(50k reqs)* | **0.698s — `71,573 req/s`** (`p50=419µs`, `p99=941µs`) | **0.651s — `76,805 req/s`** | **93.2% parity** *(w/ AEAD + LZ4)* |
+| **4. `action` (19k rows, Activity Feed `repo_id`, LIMIT 20)** *(50k reqs)* | **0.557s — `89,811 req/s`** (`p50=326µs`, `p99=816µs`) | **0.640s — `78,125 req/s`** | **`hpqld` 1.15x faster** |
+| **5. `action_run` (47,794 B real payload!) LZ4 + AEAD PK** *(20k reqs)* | **0.342s — `58,511 req/s`** (`p50=486µs`, `p99=1.45ms`) | **0.499s — `40,080 req/s`** | **`hpqld` 1.46x faster** |
+| **6. 90% Read / 10% Durable Encrypted Write (CI Heartbeat)** *(20k reqs)* | **3.804s — `5,257 req/s`** (`read p50=1.91ms`, `p99=13.9ms`) | *(prod kept read-only)* | Safe concurrent R/W |
+| **7. 100% Durable Encrypted `UPDATE`s (`fsync`)** *(2k reqs)* | **3.855s — `515 tx/s`** (`p50=54.9ms`) | *(prod kept read-only)* | Group-commit AEAD + `fsync` |
+| **7b. 32-Worker Auth Handshake (Cold / Warm `BLAKE2b` Cache)** | **`18 ms` cold / `1 ms` warm** *(~32k handshakes/s)* | — | **~490x faster** than uncached Argon2id |
+| **Full Migration + Bulk Load (117 tables, 191,967 rows, 390 idx)** | **10.79s (`17,789 rows/s`)** | — | Zero errors |
+| **On-Disk Database Footprint (pre-compact `du`)** | **`291 MB`** *(Positional + LZ4 + AEAD)* | **`253 MB`** *(unencrypted InnoDB)* | **1.15x** *(with full AEAD encryption)* |
+| **Post-Benchmark RSS (after 325,000 queries on 117 tables)** | **`50.2 MB`** (`51,416 kB`) | **`776.1 MB`** (`794,700 kB`) | **`hpqld` uses 15.5x LESS RAM** |
 
 ### Key Bottlenecks Found & Fixed During Live Gitea Profiling
-1. **Clean `redb` Shutdown (`RedbStorage::drop`):** Joining the `hpql-group-commit` thread before `Arc<Database>` drops fixed crash-recovery scans on reopen — cutting full 117-table ingest from **100.05s → 11.02s (9x)** and idle RSS from **376.1 MB → 45.5 MB (8.3x)**.
-2. **Single-Transaction `scan_index_lookup` + Exact `LIMIT` Pushdown:** Eliminated N+1 read transactions and full-bucket scans on high-cardinality keys — boosting `action_artifact (run_id)` from **2,396 → 72,232 req/s (30x)** and `action (repo_id LIMIT 20)` from **245 → 89,475 req/s (365x)**.
-3. **Lock-Free Parallel `pread` + AEAD Decryption (`EncryptedFileBackend`):** Replaced global `Mutex` + `fstat`/`seek` with `RwLock` + Unix `FileExt::read_exact_at`, allowing all 16 CPU cores to decrypt 4 KiB pages in parallel.
-4. **Unchanged-Index Skip on `UPDATE`:** Skipped secondary index mutations when indexed columns did not change, improving multi-index `UPDATE` throughput and cutting dirty encrypted page churn.
+1. **Clean `redb` Shutdown (`RedbStorage::drop`):** Joining the `hpql-group-commit` thread before `Arc<Database>` drops fixed crash-recovery scans on reopen — cutting full 117-table ingest from **100.05s → 10.79s (9.3x)** and idle RSS from **376.1 MB → 45.5 MB (8.3x)**.
+2. **Single-Transaction `scan_index_lookup` + Exact `LIMIT` Pushdown:** Eliminated N+1 read transactions and full-bucket scans on high-cardinality keys — boosting `action_artifact (run_id)` from **2,396 → 77,327 req/s (32x)** and `action (repo_id LIMIT 20)` from **245 → 89,811 req/s (366x)**.
+3. **Wait-Free Parallel `pread` + AEAD Decryption (`EncryptedFileBackend`):** Replaced global `Mutex`/`RwLock` with lock-free `AtomicU64` lengths + Unix `FileExt::read_exact_at`, so readers never block on concurrent writes and all 16 CPU cores decrypt 4 KiB pages in parallel.
+4. **Keyed `BLAKE2b-256` Verified-Credential Auth Cache + Thundering-Herd Coalescing:** Dropped 32-worker `connect/auth` from **~490 ms → `18 ms` cold / `1 ms` warm** with zero plaintext passwords stored, instant revocation on password/grant changes, and full `Argon2id` brute-force rate-limiting on cache misses.
+5. **Positional Schema-Ordered Row Codec (`0x02`/`0x03`) + Unchanged-Index Skip:** Omitted repeated column names from disk (`331 MB → 291 MB` encrypted `du`), boosted `action_artifact` index reads from `72.2k → 77.3k req/s` (99.4% parity with unencrypted MariaDB), and skipped redundant secondary-index writes on `UPDATE`.
