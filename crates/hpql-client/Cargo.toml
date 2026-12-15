@@ -1,0 +1,15 @@
+[package]
+name = "hpql-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hpql-core.workspace = true
+hpql-wire.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

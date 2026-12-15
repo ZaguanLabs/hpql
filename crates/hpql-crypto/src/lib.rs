@@ -1,0 +1,169 @@
+#![forbid(unsafe_code)]
+
+//! Cryptographic primitives for `hpql`:
+//! - Authenticated encryption at rest (`XChaCha20-Poly1305`) with page-index AAD binding.
+//! - Password hashing and verification (`Argon2id`) for MariaDB-style user authentication.
+
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+};
+use chacha20poly1305::{
+    Key, XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadCore, KeyInit, Payload},
+};
+use hpql_core::HpqlError;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Size of a 256-bit master encryption key in bytes.
+pub const MASTER_KEY_LEN: usize = 32;
+/// Size of an `XChaCha20-Poly1305` nonce in bytes.
+pub const NONCE_LEN: usize = 24;
+
+/// A 256-bit encryption key that is automatically zeroized on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey([u8; MASTER_KEY_LEN]);
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKey([REDACTED])")
+    }
+}
+
+impl MasterKey {
+    /// Constructs a [`MasterKey`] from raw 32-byte key material.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; MASTER_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Generates a fresh cryptographically random 256-bit master key.
+    #[must_use]
+    pub fn generate() -> Self {
+        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+        let mut raw = [0u8; MASTER_KEY_LEN];
+        raw.copy_from_slice(key.as_slice());
+        Self(raw)
+    }
+
+    fn as_key(&self) -> &Key {
+        Key::from_slice(&self.0)
+    }
+}
+
+/// Authenticated page cipher for encryption at rest.
+///
+/// Binds every encrypted page to its `page_id` via Additional Authenticated Data (AAD),
+/// preventing silent corruption, tampering, or page-swap attacks on disk.
+pub struct PageCipher {
+    cipher: XChaCha20Poly1305,
+}
+
+impl std::fmt::Debug for PageCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageCipher([REDACTED])")
+    }
+}
+
+impl PageCipher {
+    /// Creates a new [`PageCipher`] from a [`MasterKey`].
+    #[must_use]
+    pub fn new(master_key: &MasterKey) -> Self {
+        Self {
+            cipher: XChaCha20Poly1305::new(master_key.as_key()),
+        }
+    }
+
+    /// Encrypts `plaintext` bound to `page_id`, returning `nonce || ciphertext || tag`.
+    pub fn encrypt_page(&self, page_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, HpqlError> {
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let aad = page_id.to_le_bytes();
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
+
+        let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        out.extend_from_slice(nonce.as_slice());
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Decrypts and authenticates a page previously produced by [`Self::encrypt_page`].
+    pub fn decrypt_page(&self, page_id: u64, sealed: &[u8]) -> Result<Vec<u8>, HpqlError> {
+        if sealed.len() < NONCE_LEN {
+            return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
+        }
+        let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
+        let nonce = XNonce::from_slice(nonce_bytes);
+        let aad = page_id.to_le_bytes();
+
+        self.cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| HpqlError::Crypto("page authentication failed".to_owned()))
+    }
+}
+
+/// Hashes a user password using `Argon2id` with a fresh random salt.
+pub fn hash_password(password: &str) -> Result<String, HpqlError> {
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::default();
+    argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| HpqlError::Crypto(format!("password hashing failed: {e}")))
+}
+
+/// Verifies a plaintext password against a stored `Argon2id` PHC string.
+pub fn verify_password(password: &str, stored_hash: &str) -> Result<bool, HpqlError> {
+    let parsed = PasswordHash::new(stored_hash)
+        .map_err(|e| HpqlError::Crypto(format!("invalid password hash: {e}")))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_cipher_round_trip_and_tamper_detection() -> Result<(), HpqlError> {
+        let key = MasterKey::generate();
+        let cipher = PageCipher::new(&key);
+
+        let plaintext = b"hpql encrypted page payload";
+        let mut sealed = cipher.encrypt_page(42, plaintext)?;
+        let decrypted = cipher.decrypt_page(42, &sealed)?;
+        assert_eq!(decrypted, plaintext);
+
+        // Wrong page_id (page-swap attack) must fail authentication.
+        assert!(cipher.decrypt_page(43, &sealed).is_err());
+
+        // Single bit flip must fail authentication.
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0x01;
+        assert!(cipher.decrypt_page(42, &sealed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn argon2_password_round_trip() -> Result<(), HpqlError> {
+        let hash = hash_password("correct-horse-battery-staple")?;
+        assert!(verify_password("correct-horse-battery-staple", &hash)?);
+        assert!(!verify_password("wrong-password", &hash)?);
+        Ok(())
+    }
+}

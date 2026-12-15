@@ -1,0 +1,12 @@
+# Bit Lantern local data
+.bitlantern/
+
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# Local data and secrets
+*.hpqldb
+*.hpqldb.*
+.env
+.env.local

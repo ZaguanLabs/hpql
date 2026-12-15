@@ -1,0 +1,17 @@
+[package]
+name = "hpql-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hpql-core.workspace = true
+hpql-crypto.workspace = true
+hpql-lang.workspace = true
+hpql-storage.workspace = true
+serde.workspace = true
+thiserror.workspace = true

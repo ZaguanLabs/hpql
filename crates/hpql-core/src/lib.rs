@@ -1,0 +1,160 @@
+#![forbid(unsafe_code)]
+
+//! Core domain types, schema definitions, values, and error taxonomy for `hpql`.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Top-level error type shared across `hpql` library crates.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum HpqlError {
+    #[error("invalid identifier: {0}")]
+    InvalidIdentifier(String),
+
+    #[error("type mismatch: expected {expected}, got {actual}")]
+    TypeMismatch { expected: String, actual: String },
+
+    #[error("syntax error at byte {offset}: {message}")]
+    Syntax { offset: usize, message: String },
+
+    #[error("unindexed query rejected in strict mode on table `{table}` (hint: {hint})")]
+    UnindexedQuery { table: String, hint: String },
+
+    #[error("authentication failed")]
+    AuthFailed,
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("crypto error: {0}")]
+    Crypto(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("wire protocol error: {0}")]
+    Wire(String),
+}
+
+/// Supported column data types in HPQL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ColumnType {
+    Bool,
+    I32,
+    I64,
+    F64,
+    Decimal { precision: u8, scale: u8 },
+    Str { max_len: Option<u32> },
+    Bytes,
+    Uuid,
+    Uuid7,
+    Timestamp,
+    Date,
+    Enum(Vec<String>),
+    Json,
+    VecF32(u32),
+    VecF16(u32),
+}
+
+/// Distance metric for native HNSW vector indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum VectorMetric {
+    Cosine,
+    L2,
+    Dot,
+}
+
+/// Referential integrity action for foreign keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FkAction {
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+/// Foreign key reference attached to a column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyDef {
+    pub target_table: String,
+    pub target_column: String,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
+}
+
+/// Column definition within a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub name: String,
+    pub col_type: ColumnType,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub unique: bool,
+    pub foreign_key: Option<ForeignKeyDef>,
+}
+
+/// Secondary B-tree index definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDef {
+    pub name: String,
+    pub columns: Vec<(String, SortOrder)>,
+    pub unique: bool,
+}
+
+/// Native vector index definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorIndexDef {
+    pub name: String,
+    pub column: String,
+    pub metric: VectorMetric,
+}
+
+/// Index / query sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+/// Full table schema definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableDef {
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    pub indexes: Vec<IndexDef>,
+    pub vector_indexes: Vec<VectorIndexDef>,
+    pub ttl_column: Option<String>,
+}
+
+/// A single row of typed HPQL values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Row {
+    pub values: Vec<Value>,
+}
+
+/// Runtime typed value in HPQL queries, parameters, and result sets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Value {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Decimal { mantissa: i128, scale: u8 },
+    Str(String),
+    Bytes(Vec<u8>),
+    Uuid(Uuid),
+    /// UTC microseconds since Unix epoch.
+    Timestamp(i64),
+    /// Days since `1970-01-01`.
+    Date(i32),
+    Json(String),
+    VecF32(Vec<f32>),
+    /// Tree-structured child rows for nested FK queries.
+    NestedRows(Vec<Row>),
+}

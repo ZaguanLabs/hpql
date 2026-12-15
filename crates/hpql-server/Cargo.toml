@@ -1,0 +1,25 @@
+[package]
+name = "hpql-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hpqld"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hpql-core.workspace = true
+hpql-crypto.workspace = true
+hpql-engine.workspace = true
+hpql-storage.workspace = true
+hpql-wire.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
