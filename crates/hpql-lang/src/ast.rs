@@ -57,13 +57,17 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
-    Get(GetQuery),
+    Get(Box<GetQuery>),
     Put(PutQuery),
     Update(UpdateQuery),
     Delete(DeleteQuery),
     Begin,
     Commit,
     Rollback,
+    SetOption {
+        key: String,
+        value: Expr,
+    },
     Explain(Box<Statement>),
 }
 
@@ -137,6 +141,7 @@ pub enum SelectItem {
 /// `GET` query statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetQuery {
+    pub distinct: bool,
     pub table: String,
     pub alias: Option<String>,
     pub allow_scan: bool,
@@ -144,9 +149,11 @@ pub struct GetQuery {
     pub filter: Option<Expr>,
     pub near: Option<NearClause>,
     pub group_by: Vec<ColRef>,
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
     pub after: Option<String>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
     pub for_update: bool,
     pub select: Vec<SelectItem>,
 }
@@ -206,6 +213,8 @@ pub enum BinOp {
     GtEq,
     Contains,
     StartsWith,
+    Like,
+    ILike,
     Add,
     Sub,
     Mul,
@@ -232,6 +241,16 @@ pub enum Expr {
     InList {
         expr: Box<Expr>,
         list: Vec<Expr>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Box<GetQuery>,
+        negated: bool,
+    },
+    Case {
+        branches: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
     },
     Binary {
         left: Box<Expr>,

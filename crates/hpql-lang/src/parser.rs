@@ -179,7 +179,7 @@ impl<'a> Parser<'a> {
             return self.parse_alter();
         }
         if self.eat_kw("GET") {
-            return Ok(Statement::Get(self.parse_get()?));
+            return Ok(Statement::Get(Box::new(self.parse_get()?)));
         }
         if self.eat_kw("PUT") {
             return Ok(Statement::Put(self.parse_put()?));
@@ -198,6 +198,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("ROLLBACK") {
             return Ok(Statement::Rollback);
+        }
+        if self.eat_kw("SET") {
+            let key = self.expect_ident()?;
+            self.expect_kind(&TokenKind::Eq)?;
+            let value = self.parse_expr()?;
+            return Ok(Statement::SetOption { key, value });
         }
         if self.eat_kw("EXPLAIN") {
             let inner = self.parse_stmt()?;
@@ -425,6 +431,7 @@ impl<'a> Parser<'a> {
         let col_type = self.parse_type_spec()?;
         let nullable = self.eat_kind(&TokenKind::Question);
         let mut primary_key = false;
+        let mut auto_increment = false;
         let mut unique = false;
         let mut foreign_key = None;
 
@@ -432,6 +439,8 @@ impl<'a> Parser<'a> {
             if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 primary_key = true;
+            } else if self.eat_kw("AUTO_INCREMENT") || self.eat_kw("AUTOINCR") {
+                auto_increment = true;
             } else if self.eat_kw("UNIQUE") {
                 unique = true;
             } else if self.eat_kw("DEFAULT") {
@@ -452,6 +461,7 @@ impl<'a> Parser<'a> {
             col_type,
             nullable,
             primary_key,
+            auto_increment,
             unique,
             foreign_key,
         })
@@ -671,6 +681,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_get(&mut self) -> Result<GetQuery, HpqlError> {
+        let distinct = self.eat_kw("DISTINCT");
         let table = self.expect_ident()?;
         let mut allow_scan = self.eat_kw("SCAN");
         let alias = if !allow_scan && self.is_alias_candidate() {
@@ -701,9 +712,20 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        let having = if self.eat_kw("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
         let mut order_by = self.parse_order_by()?;
         let mut after = self.parse_after()?;
         let mut limit = if self.eat_kw("LIMIT") {
+            Some(self.expect_usize()?)
+        } else {
+            None
+        };
+        let mut offset = if self.eat_kw("OFFSET") {
             Some(self.expect_usize()?)
         } else {
             None
@@ -730,12 +752,16 @@ impl<'a> Parser<'a> {
         if limit.is_none() && self.eat_kw("LIMIT") {
             limit = Some(self.expect_usize()?);
         }
+        if offset.is_none() && self.eat_kw("OFFSET") {
+            offset = Some(self.expect_usize()?);
+        }
         if !for_update && self.eat_kw("FOR") {
             self.expect_kw("UPDATE")?;
             for_update = true;
         }
 
         Ok(GetQuery {
+            distinct,
             table,
             alias,
             allow_scan,
@@ -743,9 +769,11 @@ impl<'a> Parser<'a> {
             filter,
             near,
             group_by,
+            having,
             order_by,
             after,
             limit,
+            offset,
             for_update,
             select,
         })
@@ -767,9 +795,11 @@ impl<'a> Parser<'a> {
                 | "WHERE"
                 | "NEAR"
                 | "GROUP"
+                | "HAVING"
                 | "ORDER"
                 | "AFTER"
                 | "LIMIT"
+                | "OFFSET"
                 | "FOR"
                 | "SELECT"
         )
@@ -1048,8 +1078,28 @@ impl<'a> Parser<'a> {
                 negated,
             });
         }
+        let negated_in = self.is_kw("NOT")
+            && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind: TokenKind::Ident(s),
+                    ..
+                }) if s.eq_ignore_ascii_case("IN")
+            );
+        if negated_in {
+            self.pos += 1;
+        }
         if self.eat_kw("IN") {
             self.expect_kind(&TokenKind::LParen)?;
+            if self.eat_kw("GET") {
+                let sub = self.parse_get()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::InSubquery {
+                    expr: Box::new(left),
+                    subquery: Box::new(sub),
+                    negated: negated_in,
+                });
+            }
             let mut list = vec![self.parse_expr()?];
             while self.eat_kind(&TokenKind::Comma) {
                 list.push(self.parse_expr()?);
@@ -1058,6 +1108,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::InList {
                 expr: Box::new(left),
                 list,
+                negated: negated_in,
             });
         }
 
@@ -1075,6 +1126,10 @@ impl<'a> Parser<'a> {
             Some(BinOp::GtEq)
         } else if self.eat_kw("CONTAINS") {
             Some(BinOp::Contains)
+        } else if self.eat_kw("LIKE") {
+            Some(BinOp::Like)
+        } else if self.eat_kw("ILIKE") {
+            Some(BinOp::ILike)
         } else if self.eat_kw("STARTS") {
             self.expect_kw("WITH")?;
             Some(BinOp::StartsWith)
@@ -1163,6 +1218,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("NULL") {
             return Ok(Expr::Null);
         }
+        if self.eat_kw("CASE") {
+            return self.parse_case();
+        }
         if self.eat_kw("EXISTS") {
             let relation = self.expect_ident()?;
             self.expect_kind(&TokenKind::LParen)?;
@@ -1201,41 +1259,60 @@ impl<'a> Parser<'a> {
             Some(Token {
                 kind: TokenKind::Ident(name),
                 ..
-            }) => {
-                if self.eat_kind(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    if !self.eat_kind(&TokenKind::RParen) {
-                        loop {
-                            if self.eat_kind(&TokenKind::Star) {
-                                args.push(Expr::Str("*".to_owned()));
-                            } else {
-                                args.push(self.parse_expr()?);
-                            }
-                            if !self.eat_kind(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                        self.expect_kind(&TokenKind::RParen)?;
-                    }
-                    Ok(Expr::FuncCall {
-                        name: name.clone(),
-                        args,
-                    })
-                } else if self.eat_kind(&TokenKind::Dot) {
-                    let col = self.expect_ident()?;
-                    Ok(Expr::Col(ColRef {
-                        qualifier: Some(name.clone()),
-                        name: col,
-                    }))
-                } else {
-                    Ok(Expr::Col(ColRef {
-                        qualifier: None,
-                        name: name.clone(),
-                    }))
-                }
-            }
+            }) => self.parse_ident_or_call(name.clone()),
             _ => Err(self.err("expected expression")),
         }
+    }
+
+    fn parse_ident_or_call(&mut self, name: String) -> Result<Expr, HpqlError> {
+        if self.eat_kind(&TokenKind::LParen) {
+            let mut args = Vec::new();
+            if !self.eat_kind(&TokenKind::RParen) {
+                loop {
+                    if self.eat_kind(&TokenKind::Star) {
+                        args.push(Expr::Str("*".to_owned()));
+                    } else {
+                        args.push(self.parse_expr()?);
+                    }
+                    if !self.eat_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+            Ok(Expr::FuncCall { name, args })
+        } else if self.eat_kind(&TokenKind::Dot) {
+            let col = self.expect_ident()?;
+            Ok(Expr::Col(ColRef {
+                qualifier: Some(name),
+                name: col,
+            }))
+        } else {
+            Ok(Expr::Col(ColRef {
+                qualifier: None,
+                name,
+            }))
+        }
+    }
+
+    fn parse_case(&mut self) -> Result<Expr, HpqlError> {
+        let mut branches = Vec::new();
+        while self.eat_kw("WHEN") {
+            let cond = self.parse_expr()?;
+            self.expect_kw("THEN")?;
+            let result = self.parse_expr()?;
+            branches.push((cond, result));
+        }
+        let else_expr = if self.eat_kw("ELSE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.expect_kw("END")?;
+        Ok(Expr::Case {
+            branches,
+            else_expr,
+        })
     }
 
     fn parse_vec_literal(&mut self) -> Result<Expr, HpqlError> {

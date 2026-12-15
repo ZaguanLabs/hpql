@@ -20,6 +20,7 @@
 
 - **Rust:** [`crates/hpql-client`](crates/hpql-client)
 - **TypeScript / Next.js:** [`sdk/ts`](sdk/ts) (`@hpql/client` & `@hpql/client/next`)
+- **Go (+ `database/sql` driver):** [`sdk/go`](sdk/go) (`hpql` & `hpqlsql`)
 - **PHP 8.2+:** [`sdk/php`](sdk/php) (`hpql/php-client`)
 - **Python 3.10+ (Sync + Asyncio):** [`sdk/python`](sdk/python) (`hpql`)
 

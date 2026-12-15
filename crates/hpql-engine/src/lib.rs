@@ -335,4 +335,73 @@ mod tests {
         assert_eq!(seen_by_b, Value::I64(7));
         Ok(())
     }
+
+    #[test]
+    fn gitea_style_autoincrement_like_case_distinct_offset_having_subquery() -> Result<(), HpqlError>
+    {
+        let engine = test_engine()?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "SET strict_indexes = false;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE `repository` { id i64 PRIMARY KEY AUTO_INCREMENT, owner_id i64, name str };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE `runner_access` { id i64 PRIMARY KEY AUTO_INCREMENT, repo_id i64 };",
+            &p,
+        )?;
+
+        // AUTO_INCREMENT assigns 1, 2, 3 automatically.
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "PUT `repository` { owner_id: 10, name: 'hpql-core' } RETURN id;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(1));
+
+        engine.execute_str(&mut s, "PUT `repository` { owner_id: 10, name: 'giggin-web' };", &p)?;
+        engine.execute_str(&mut s, "PUT `repository` { owner_id: 20, name: 'hpql-go' };", &p)?;
+        engine.execute_str(&mut s, "PUT `runner_access` { repo_id: 1 };", &p)?;
+        engine.execute_str(&mut s, "PUT `runner_access` { repo_id: 3 };", &p)?;
+
+        // LIKE + IN (GET ...) subquery + CASE WHEN + OFFSET
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET `repository` WHERE name LIKE 'hpql-%' AND id IN (GET `runner_access` SELECT repo_id) ORDER BY id ASC LIMIT 1 OFFSET 1 SELECT id, CASE WHEN owner_id = 20 THEN 'org' ELSE 'personal' END AS kind;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::I64(3));
+        assert_eq!(rows[0].values[1], Value::Str("org".to_owned()));
+
+        // DISTINCT + NOT IN + HAVING
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET DISTINCT `repository` WHERE id NOT IN (2) SELECT owner_id;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET `repository` GROUP BY owner_id HAVING COUNT(*) > 1 SELECT owner_id, COUNT(*);",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::I64(10));
+        assert_eq!(rows[0].values[1], Value::I64(2));
+        Ok(())
+    }
 }

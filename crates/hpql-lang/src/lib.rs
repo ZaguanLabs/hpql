@@ -109,10 +109,33 @@ fn lex_next(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), H
     match bytes[start] {
         b'$' => lex_param(input, bytes, start),
         b'\'' => lex_string(input, bytes, start),
+        b'`' => lex_backtick_ident(input, bytes, start),
         b if b.is_ascii_alphabetic() || b == b'_' => Ok(lex_ident(input, bytes, start)),
         b if b.is_ascii_digit() => Ok(lex_number(input, bytes, start)),
         _ => lex_operator(bytes, start),
     }
+}
+
+fn lex_backtick_ident(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
+    let name_start = start + 1;
+    let mut i = name_start;
+    while i < bytes.len() && bytes[i] != b'`' {
+        i += 1;
+    }
+    if i >= bytes.len() || i == name_start {
+        return Err(HpqlError::Syntax {
+            offset: start,
+            message: "unterminated or empty backtick identifier".to_owned(),
+        });
+    }
+    let end = i + 1;
+    Ok((
+        Token {
+            kind: TokenKind::Ident(input[name_start..i].to_owned()),
+            span: Span { start, end },
+        },
+        end,
+    ))
 }
 
 fn lex_param(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {

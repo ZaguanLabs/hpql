@@ -176,6 +176,7 @@ impl Engine {
             | Statement::ShowDatabases
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
+            | Statement::SetOption { .. }
             | Statement::Begin
             | Statement::Commit
             | Statement::Rollback => return Ok(()),
@@ -288,6 +289,24 @@ impl Engine {
                 res?;
                 self.rebuild_vector_indexes()?;
                 Ok(QueryResult::Message("TX ROLLBACK".to_owned()))
+            }
+            Statement::SetOption { key, value } => {
+                let val = eval_expr(value, None, params)?;
+                if key.eq_ignore_ascii_case("strict_indexes") {
+                    let Value::Bool(flag) = val else {
+                        return Err(HpqlError::TypeMismatch {
+                            expected: "bool".to_owned(),
+                            actual: format!("{val:?}"),
+                        });
+                    };
+                    session.strict_indexes = flag;
+                    Ok(QueryResult::Message(format!("SET strict_indexes = {flag}")))
+                } else {
+                    Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: format!("unknown session option `{key}`"),
+                    })
+                }
             }
             _ => Err(HpqlError::Syntax {
                 offset: 0,
@@ -455,6 +474,7 @@ impl Engine {
             DatabaseMeta {
                 name: name.to_owned(),
                 tables: BTreeMap::new(),
+                sequences: BTreeMap::new(),
             },
         );
         cat.save(self.storage.as_ref())?;
@@ -1145,10 +1165,7 @@ impl Engine {
             incoming.insert(col_name.clone(), val);
         }
 
-        // Auto-generate uuid7 PK if omitted.
-        if !incoming.contains_key(&pk_col.name) && pk_col.col_type == ColumnType::Uuid7 {
-            incoming.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
-        }
+        self.populate_auto_pk(&session.database, &tbl, pk_col, &mut incoming)?;
 
         // Validate and coerce all columns.
         let mut row = RowMap::new();
@@ -1246,6 +1263,56 @@ impl Engine {
                 affected: 1,
             })
         }
+    }
+
+    fn populate_auto_pk(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_col: &ColumnDef,
+        incoming: &mut RowMap,
+    ) -> Result<(), HpqlError> {
+        if !incoming.contains_key(&pk_col.name) {
+            if pk_col.col_type == ColumnType::Uuid7 {
+                incoming.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
+            } else if pk_col.auto_increment {
+                let next_id = self.next_sequence_val(db, &tbl.name, None)?;
+                incoming.insert(pk_col.name.clone(), Value::I64(next_id));
+            }
+        } else if pk_col.auto_increment
+            && let Some(Value::I64(explicit_id)) = incoming.get(&pk_col.name)
+        {
+            let _ = self.next_sequence_val(db, &tbl.name, Some(*explicit_id))?;
+        }
+        Ok(())
+    }
+
+    fn next_sequence_val(
+        &self,
+        db: &str,
+        table: &str,
+        advance_to: Option<i64>,
+    ) -> Result<i64, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let db_meta = cat
+            .databases
+            .get_mut(db)
+            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+        let entry = db_meta.sequences.entry(table.to_owned()).or_insert(0);
+        let assigned = if let Some(explicit) = advance_to {
+            if explicit > *entry {
+                *entry = explicit;
+            }
+            explicit
+        } else {
+            *entry += 1;
+            *entry
+        };
+        cat.save(self.storage.as_ref())?;
+        Ok(assigned)
     }
 
     fn verify_foreign_keys(
@@ -1441,11 +1508,11 @@ impl Engine {
             rows = self.apply_join(&session.database, &rows, join, params)?;
         }
 
-        // Apply WHERE predicate (including EXISTS).
+        // Apply WHERE predicate (including EXISTS and IN (GET ...)).
         if let Some(filter) = &q.filter {
             let mut filtered = Vec::with_capacity(rows.len());
             for row in rows {
-                if self.eval_filter(&session.database, &tbl, filter, &row, params)? {
+                if self.eval_filter(session, &tbl, filter, &row, params)? {
                     filtered.push(row);
                 }
             }
@@ -1482,38 +1549,19 @@ impl Engine {
             rows = self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
         }
 
-        // Keyset cursor pagination (`AFTER`).
-        if let Some(cursor_key) = &q.after {
-            let cursor_val = params
-                .get(cursor_key)
-                .cloned()
-                .unwrap_or_else(|| Value::Str(cursor_key.clone()));
-            if let Some(pos) = rows
-                .iter()
-                .position(|r| r.get(pk_name).is_some_and(|v| values_equal(v, &cursor_val)))
-            {
-                rows = rows.split_off(pos + 1);
-            }
-        }
+        let next_cursor = paginate_rows(&mut rows, pk_name, q, params);
 
-        let mut next_cursor = None;
-        let effective_limit = q.limit.or_else(|| q.near.as_ref().map(|n| n.limit));
-        if let Some(limit) = effective_limit
-            && rows.len() > limit
-        {
-            rows.truncate(limit);
-            if let Some(last_pk) = rows.last().and_then(|r| r.get(pk_name)) {
-                next_cursor = Some(match last_pk {
-                    Value::Uuid(u) => u.to_string(),
-                    Value::Str(s) => s.clone(),
-                    Value::I64(n) => n.to_string(),
-                    other => format!("{other:?}"),
-                });
-            }
-        }
-
-        let (columns, projected) =
+        let (columns, mut projected) =
             self.project_rows(session, &tbl, q.alias.as_deref(), &rows, &q.select, params)?;
+        if q.distinct {
+            let mut deduped: Vec<Row> = Vec::with_capacity(projected.len());
+            for row in projected {
+                if !deduped.contains(&row) {
+                    deduped.push(row);
+                }
+            }
+            projected = deduped;
+        }
         Ok(QueryResult::Rows {
             columns,
             rows: projected,
@@ -1660,25 +1708,27 @@ impl Engine {
 
     fn eval_filter(
         &self,
-        db: &str,
+        session: &Session,
         tbl: &TableDef,
         expr: &Expr,
         row: &RowMap,
         params: &Params,
     ) -> Result<bool, HpqlError> {
+        let db = &session.database;
         match expr {
             Expr::Binary {
                 left,
                 op: BinOp::And,
                 right,
-            } => Ok(self.eval_filter(db, tbl, left, row, params)?
-                && self.eval_filter(db, tbl, right, row, params)?),
+            } => Ok(self.eval_filter(session, tbl, left, row, params)?
+                && self.eval_filter(session, tbl, right, row, params)?),
             Expr::Binary {
                 left,
                 op: BinOp::Or,
                 right,
-            } => Ok(self.eval_filter(db, tbl, left, row, params)?
-                || self.eval_filter(db, tbl, right, row, params)?),
+            } => Ok(self.eval_filter(session, tbl, left, row, params)?
+                || self.eval_filter(session, tbl, right, row, params)?),
+            Expr::Not(inner) => Ok(!self.eval_filter(session, tbl, inner, row, params)?),
             Expr::Exists { relation, filter } => {
                 let child_rows = self.resolve_fk_children(db, tbl, row, relation)?;
                 for child in &child_rows {
@@ -1691,6 +1741,22 @@ impl Engine {
                     }
                 }
                 Ok(false)
+            }
+            Expr::InSubquery {
+                expr: lhs_expr,
+                subquery,
+                negated,
+            } => {
+                let lhs = eval_expr(lhs_expr, Some(row), params)?;
+                let QueryResult::Rows { rows: sub_rows, .. } =
+                    self.exec_get(session, subquery, params)?
+                else {
+                    return Ok(*negated);
+                };
+                let matched = sub_rows
+                    .iter()
+                    .any(|r| r.values.first().is_some_and(|v| values_equal(&lhs, v)));
+                Ok(if *negated { !matched } else { matched })
             }
             _ => Ok(is_truthy(&eval_expr(expr, Some(row), params)?)),
         }
@@ -1885,6 +1951,11 @@ impl Engine {
 
         let mut out_rows = Vec::with_capacity(groups.len());
         for (_, bucket) in groups {
+            if let Some(having_expr) = &q.having
+                && !eval_having_expr(having_expr, &bucket, params)?
+            {
+                continue;
+            }
             let mut vals = Vec::with_capacity(q.select.len());
             for item in &q.select {
                 if let SelectItem::Expr { expr, .. } = item {
@@ -1926,7 +1997,7 @@ impl Engine {
 
         let mut updated_rows = Vec::new();
         for old in candidates {
-            if !self.eval_filter(&session.database, &tbl, &q.filter, &old, params)? {
+            if !self.eval_filter(session, &tbl, &q.filter, &old, params)? {
                 continue;
             }
             let pk_bytes = encode_key_value(
@@ -2005,7 +2076,7 @@ impl Engine {
 
         let mut deleted = Vec::new();
         for row in candidates {
-            if !self.eval_filter(&session.database, &tbl, &q.filter, &row, params)? {
+            if !self.eval_filter(session, &tbl, &q.filter, &row, params)? {
                 continue;
             }
             self.delete_row_with_fk(&session.database, &tbl, &row, session.tx_undo.as_mut())?;
@@ -2161,6 +2232,46 @@ impl Engine {
     }
 }
 
+fn paginate_rows(
+    rows: &mut Vec<RowMap>,
+    pk_name: &str,
+    q: &GetQuery,
+    params: &Params,
+) -> Option<String> {
+    if let Some(cursor_key) = &q.after {
+        let cursor_val = params
+            .get(cursor_key)
+            .cloned()
+            .unwrap_or_else(|| Value::Str(cursor_key.clone()));
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| r.get(pk_name).is_some_and(|v| values_equal(v, &cursor_val)))
+        {
+            *rows = rows.split_off(pos + 1);
+        }
+    }
+    if let Some(off) = q.offset {
+        if off >= rows.len() {
+            rows.clear();
+        } else {
+            *rows = rows.split_off(off);
+        }
+    }
+    let effective_limit = q.limit.or_else(|| q.near.as_ref().map(|n| n.limit));
+    if let Some(limit) = effective_limit
+        && rows.len() > limit
+    {
+        rows.truncate(limit);
+        return rows.last().and_then(|r| r.get(pk_name)).map(|last_pk| match last_pk {
+            Value::Uuid(u) => u.to_string(),
+            Value::Str(s) => s.clone(),
+            Value::I64(n) => n.to_string(),
+            other => format!("{other:?}"),
+        });
+    }
+    None
+}
+
 fn host_matches(pattern: &str, client_host: &str) -> bool {
     if pattern == "%" || pattern == client_host {
         return true;
@@ -2241,6 +2352,37 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
             )
         )
     })
+}
+
+fn eval_having_expr(
+    expr: &Expr,
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<bool, HpqlError> {
+    match expr {
+        Expr::Binary { left, op, right } => {
+            if *op == BinOp::And {
+                return Ok(eval_having_expr(left, bucket, params)?
+                    && eval_having_expr(right, bucket, params)?);
+            }
+            if *op == BinOp::Or {
+                return Ok(eval_having_expr(left, bucket, params)?
+                    || eval_having_expr(right, bucket, params)?);
+            }
+            let l = eval_aggregate_expr(left, bucket, params)?;
+            let r = eval_aggregate_expr(right, bucket, params)?;
+            Ok(match op {
+                BinOp::Eq => values_equal(&l, &r),
+                BinOp::NotEq => !values_equal(&l, &r),
+                BinOp::Lt => compare_values(&l, &r) == std::cmp::Ordering::Less,
+                BinOp::LtEq => compare_values(&l, &r) != std::cmp::Ordering::Greater,
+                BinOp::Gt => compare_values(&l, &r) == std::cmp::Ordering::Greater,
+                BinOp::GtEq => compare_values(&l, &r) != std::cmp::Ordering::Less,
+                _ => false,
+            })
+        }
+        _ => Ok(is_truthy(&eval_aggregate_expr(expr, bucket, params)?)),
+    }
 }
 
 fn eval_aggregate_expr(

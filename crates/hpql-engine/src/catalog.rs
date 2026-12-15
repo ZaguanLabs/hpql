@@ -60,6 +60,8 @@ pub struct UserRecord {
 pub struct DatabaseMeta {
     pub name: String,
     pub tables: BTreeMap<String, TableDef>,
+    #[serde(default)]
+    pub sequences: BTreeMap<String, i64>,
 }
 
 /// Persisted server catalog containing all databases and users.
@@ -77,6 +79,7 @@ impl Default for Catalog {
             DatabaseMeta {
                 name: "default".to_owned(),
                 tables: BTreeMap::new(),
+                sequences: BTreeMap::new(),
             },
         );
         Self {

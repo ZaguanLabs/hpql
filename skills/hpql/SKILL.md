@@ -141,6 +141,25 @@ DELETE orders WHERE id = $id;
 -- Explicit full scan (only when intentional)
 GET users SCAN WHERE name CONTAINS $q LIMIT 20;
 
+-- Auto-increment integer PK + backtick identifiers + LIKE / CASE WHEN / OFFSET / subquery
+TABLE `repository` {
+  id       i64 PRIMARY KEY AUTO_INCREMENT,
+  owner_id i64,
+  name     str,
+  INDEX idx_owner (owner_id)
+};
+
+GET DISTINCT `repository`
+  WHERE name LIKE 'hpql-%' AND id IN (GET `runner_access` SELECT repo_id)
+  ORDER BY id ASC LIMIT 10 OFFSET 0
+  SELECT id, CASE WHEN owner_id = 20 THEN 'org' ELSE 'personal' END AS kind;
+
+-- Online schema evolution (backfills new indexes automatically)
+ALTER TABLE `repository` ADD description str?, ADD INDEX idx_name (name);
+
+-- Opt out of strict-index enforcement per session for ORM queries
+SET strict_indexes = false;
+
 -- Always inspect plans during tuning
 EXPLAIN GET users WHERE email = $email SELECT id, name;
 ```
@@ -213,6 +232,18 @@ $rows = $db->queryRows(
     'GET users WHERE email = $email SELECT id, name;',
     ['email' => $email],
 );
+```
+
+### Go (`sdk/go` — Native Client & `database/sql` Driver)
+```go
+import (
+    "database/sql"
+    _ "github.com/zaguan/hpql/sdk/go/hpqlsql"
+)
+
+db, _ := sql.Open("hpql", "unix:///run/hpqld/hpql.sock?user=app&password=secret&database=myapp&strict_indexes=false")
+var name string
+_ = db.QueryRow("SELECT name FROM `repository` WHERE id = ?", 1).Scan(&name)
 ```
 
 ### Python (`hpql` — Sync & Asyncio)

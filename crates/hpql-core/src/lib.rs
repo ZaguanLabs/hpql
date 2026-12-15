@@ -88,11 +88,14 @@ pub struct ForeignKeyDef {
 
 /// Column definition within a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ColumnDef {
     pub name: String,
     pub col_type: ColumnType,
     pub nullable: bool,
     pub primary_key: bool,
+    #[serde(default)]
+    pub auto_increment: bool,
     pub unique: bool,
     pub foreign_key: Option<ForeignKeyDef>,
 }

@@ -57,21 +57,41 @@ pub fn eval_expr(
             let is_null = matches!(eval_expr(expr, row, params)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
-        Expr::InList { expr, list } => {
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
             let lhs = eval_expr(expr, row, params)?;
+            let mut matched = false;
             for item in list {
                 let rhs = eval_expr(item, row, params)?;
                 if values_equal(&lhs, &rhs) {
-                    return Ok(Value::Bool(true));
+                    matched = true;
+                    break;
                 }
             }
-            Ok(Value::Bool(false))
+            Ok(Value::Bool(if *negated { !matched } else { matched }))
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (cond, result) in branches {
+                if is_truthy(&eval_expr(cond, row, params)?) {
+                    return eval_expr(result, row, params);
+                }
+            }
+            match else_expr {
+                Some(fallback) => eval_expr(fallback, row, params),
+                None => Ok(Value::Null),
+            }
         }
         Expr::Binary { left, op, right } => eval_binary(left, *op, right, row, params),
         Expr::FuncCall { name, args } => eval_func(name, args, row, params),
-        Expr::Exists { .. } => Err(HpqlError::Syntax {
+        Expr::Exists { .. } | Expr::InSubquery { .. } => Err(HpqlError::Syntax {
             offset: 0,
-            message: "EXISTS must be evaluated by query executor".to_owned(),
+            message: "subquery must be evaluated by query executor".to_owned(),
         }),
         _ => Err(HpqlError::Syntax {
             offset: 0,
@@ -139,6 +159,14 @@ fn eval_binary(
             }
             _ => Ok(Value::Bool(false)),
         },
+        BinOp::Like => match (&l, &r) {
+            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(sql_like_match(hay, pat, false))),
+            _ => Ok(Value::Bool(false)),
+        },
+        BinOp::ILike => match (&l, &r) {
+            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(sql_like_match(hay, pat, true))),
+            _ => Ok(Value::Bool(false)),
+        },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(&l, op, &r),
         BinOp::And | BinOp::Or => unreachable!(),
     }
@@ -192,6 +220,15 @@ fn eval_func(
         "now" => Ok(Value::Timestamp(now_micros())),
         "uuid7" => Ok(Value::Uuid(Uuid::now_v7())),
         "uuid" => Ok(Value::Uuid(Uuid::new_v4())),
+        "coalesce" => {
+            for arg in args {
+                let v = eval_expr(arg, row, params)?;
+                if !matches!(v, Value::Null) {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
+        }
         "lower" => {
             let arg = args
                 .first()
@@ -227,6 +264,46 @@ fn eval_func(
             message: format!("unknown function `{name}`"),
         }),
     }
+}
+
+/// Linear-time wildcard matcher for SQL `LIKE` / `ILIKE` (`%` = any sequence, `_` = any char).
+#[must_use]
+pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let t: Vec<char> = if case_insensitive {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let p: Vec<char> = if case_insensitive {
+        pattern.to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+
+    let (mut text_idx, mut pat_idx) = (0usize, 0usize);
+    let mut wildcard_pat: Option<usize> = None;
+    let mut match_pos = 0usize;
+
+    while text_idx < t.len() {
+        if pat_idx < p.len() && (p[pat_idx] == '_' || p[pat_idx] == t[text_idx]) {
+            text_idx += 1;
+            pat_idx += 1;
+        } else if pat_idx < p.len() && p[pat_idx] == '%' {
+            wildcard_pat = Some(pat_idx);
+            pat_idx += 1;
+            match_pos = text_idx;
+        } else if let Some(wp) = wildcard_pat {
+            pat_idx = wp + 1;
+            match_pos += 1;
+            text_idx = match_pos;
+        } else {
+            return false;
+        }
+    }
+    while pat_idx < p.len() && p[pat_idx] == '%' {
+        pat_idx += 1;
+    }
+    pat_idx == p.len()
 }
 
 /// Returns whether a value evaluates to boolean true.
