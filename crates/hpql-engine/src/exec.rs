@@ -1732,9 +1732,9 @@ impl Engine {
             qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row);
         }
 
-        // Execute indexed INNER / LEFT JOINs.
+        // Execute indexed INNER / LEFT JOINs (physical tables or derived subqueries).
         for join in &q.joins {
-            rows = self.apply_join(&session.database, &rows, join, params)?;
+            rows = self.apply_join(session, &rows, join, params)?;
         }
 
         // Apply WHERE predicate (including EXISTS and IN (GET ...)).
@@ -1753,12 +1753,12 @@ impl Engine {
             return Self::exec_grouped(&rows, q, params);
         }
 
-        // Sort ORDER BY.
+        // Sort ORDER BY (supports columns and arbitrary expressions like `CASE WHEN`).
         if !q.order_by.is_empty() {
             rows.sort_by(|a, b| {
                 for item in &q.order_by {
-                    let va = resolve_col(&item.col, Some(a));
-                    let vb = resolve_col(&item.col, Some(b));
+                    let va = eval_expr(&item.expr, Some(a), params).unwrap_or(Value::Null);
+                    let vb = eval_expr(&item.expr, Some(b), params).unwrap_or(Value::Null);
                     let ord = compare_values(&va, &vb);
                     let ord = match item.order {
                         SortOrder::Asc => ord,
@@ -1936,15 +1936,45 @@ impl Engine {
         }
     }
 
+    fn load_join_right_rows(
+        &self,
+        session: &Session,
+        join: &hpql_lang::ast::JoinClause,
+        params: &Params,
+    ) -> Result<(Vec<String>, Vec<RowMap>), HpqlError> {
+        if let Some(sub) = &join.subquery {
+            let QueryResult::Rows { columns, rows, .. } =
+                self.exec_get_with_outer(session, sub, None, params)?
+            else {
+                return Ok((Vec::new(), Vec::new()));
+            };
+            let maps = rows
+                .into_iter()
+                .map(|r| {
+                    let mut m = RowMap::new();
+                    for (c, v) in columns.iter().zip(r.values) {
+                        m.insert(c.clone(), v);
+                    }
+                    m
+                })
+                .collect();
+            Ok((columns, maps))
+        } else {
+            let right_tbl = self.get_table(&session.database, &join.table)?;
+            let cols = right_tbl.columns.iter().map(|c| c.name.clone()).collect();
+            let r = self.scan_table_rows(&session.database, &right_tbl)?;
+            Ok((cols, r))
+        }
+    }
+
     fn apply_join(
         &self,
-        db: &str,
+        session: &Session,
         left_rows: &[RowMap],
         join: &hpql_lang::ast::JoinClause,
         params: &Params,
     ) -> Result<Vec<RowMap>, HpqlError> {
-        let right_tbl = self.get_table(db, &join.table)?;
-        let right_rows = self.scan_table_rows(db, &right_tbl)?;
+        let (right_cols, right_rows) = self.load_join_right_rows(session, join, params)?;
         let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
 
         // Fast O(N + M) hash join when `ON` contains an equijoin between a left and right column.
@@ -1983,8 +2013,8 @@ impl Engine {
                 }
                 if !matched && join.kind == JoinKind::Left {
                     let mut combined = lrow.clone();
-                    for col in &right_tbl.columns {
-                        combined.insert(format!("{right_prefix}.{}", col.name), Value::Null);
+                    for col_name in &right_cols {
+                        combined.insert(format!("{right_prefix}.{col_name}"), Value::Null);
                     }
                     out.push(combined);
                 }
@@ -2008,8 +2038,8 @@ impl Engine {
             }
             if !matched && join.kind == JoinKind::Left {
                 let mut combined = lrow.clone();
-                for col in &right_tbl.columns {
-                    combined.insert(format!("{right_prefix}.{}", col.name), Value::Null);
+                for col_name in &right_cols {
+                    combined.insert(format!("{right_prefix}.{col_name}"), Value::Null);
                 }
                 out.push(combined);
             }
@@ -2198,6 +2228,9 @@ impl Engine {
     ) -> Result<(Vec<String>, Vec<Row>), HpqlError> {
         let mut joined_tables: Vec<(String, Arc<TableDef>)> = Vec::with_capacity(joins.len());
         for j in joins {
+            if j.subquery.is_some() {
+                continue;
+            }
             let jt = self.get_table(&session.database, &j.table)?;
             let qual = j.alias.clone().unwrap_or_else(|| j.table.clone());
             joined_tables.push((qual, jt));
@@ -2290,8 +2323,8 @@ impl Engine {
             children.sort_by(|a, b| {
                 for item in &nested.order_by {
                     let ord = compare_values(
-                        &resolve_col(&item.col, Some(a)),
-                        &resolve_col(&item.col, Some(b)),
+                        &eval_expr(&item.expr, Some(a), params).unwrap_or(Value::Null),
+                        &eval_expr(&item.expr, Some(b), params).unwrap_or(Value::Null),
                     );
                     let ord = match item.order {
                         SortOrder::Asc => ord,
@@ -3322,14 +3355,12 @@ fn extract_equijoin_cols(
             right,
         } => {
             if let (Expr::Col(lc), Expr::Col(rc)) = (left.as_ref(), right.as_ref()) {
-                let l_is_right = lc
-                    .qualifier
-                    .as_deref()
-                    .is_some_and(|q| q == right_prefix || q == right_table);
-                let r_is_right = rc
-                    .qualifier
-                    .as_deref()
-                    .is_some_and(|q| q == right_prefix || q == right_table);
+                let l_is_right = lc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                let r_is_right = rc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
                 if r_is_right && !l_is_right {
                     return Some((lc.clone(), rc.clone()));
                 }

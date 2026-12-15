@@ -1161,4 +1161,23 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn translates_gitea_actions_case_order_by_and_derived_table_join() {
+        let actions_sql = "SELECT `id`, `name` FROM `action_runner` WHERE ((repo_id=?) OR owner_id=(SELECT owner_id FROM repository WHERE id=?)) AND last_online>? AND (`deleted`=? OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 1797342841 THEN 2 WHEN last_active <= 1797342891 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC";
+        assert_eq!(
+            plan_sql(actions_sql),
+            SqlPlan::Hpql(vec![
+                "GET `action_runner` WHERE ((repo_id=$p1) OR owner_id=(GET repository WHERE id=$p2 SELECT owner_id)) AND last_online>$p3 AND (`deleted`=$p4 OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 1797342841 THEN 2 WHEN last_active <= 1797342891 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC SELECT `id`, `name`;".to_owned()
+            ])
+        );
+
+        let reviews_sql = "SELECT * FROM `review` AS `latest` INNER JOIN (SELECT max(id) as id FROM review WHERE issue_id IN (?,?) AND `type` IN (?,?) AND dismissed=? AND original_author_id=? AND reviewer_team_id=? GROUP BY issue_id, reviewer_id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC";
+        assert_eq!(
+            plan_sql(reviews_sql),
+            SqlPlan::Hpql(vec![
+                "GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN ($p1,$p2) AND `type` IN ($p3,$p4) AND dismissed=$p5 AND original_author_id=$p6 AND reviewer_team_id=$p7 GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC SELECT *;".to_owned()
+            ])
+        );
+    }
 }

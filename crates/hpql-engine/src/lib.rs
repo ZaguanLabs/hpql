@@ -668,4 +668,94 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn order_by_case_expression_and_derived_table_join() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE gitea;", &p)?;
+        engine.execute_str(&mut s, "USE gitea;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE repository { id i64 PRIMARY KEY, owner_id i64 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE action_runner { id i64 PRIMARY KEY, name str, owner_id i64, repo_id i64, last_online i64, last_active i64, is_disabled bool, deleted i64? };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "PUT repository { id: 10, owner_id: 7 };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT action_runner { id: 1, name: 'offline', owner_id: 7, repo_id: 0, last_online: 100, last_active: 100, is_disabled: false, deleted: 0 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT action_runner { id: 2, name: 'active', owner_id: 7, repo_id: 0, last_online: 999, last_active: 999, is_disabled: false, deleted: 0 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT action_runner { id: 3, name: 'idle', owner_id: 0, repo_id: 10, last_online: 999, last_active: 200, is_disabled: false, deleted: 0 };",
+            &p,
+        )?;
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET `action_runner` WHERE ((repo_id=10) OR owner_id=(GET repository WHERE id=10 SELECT owner_id)) AND last_online>0 AND (`deleted`=0 OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 500 THEN 2 WHEN last_active <= 500 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC SELECT `id`, `name`;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|r| match &r.values[1] {
+                Value::Str(v) => v.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(names, vec!["active", "idle", "offline"]);
+
+        // Exact Gitea API `/pulls` latest-review query with `AS` table alias + derived-table JOIN.
+        engine.execute_str(
+            &mut s,
+            "TABLE review { id i64 PRIMARY KEY, issue_id i64, reviewer_id i64, `type` i64, dismissed bool, original_author_id i64, reviewer_team_id i64, updated_unix i64, INDEX idx_issue (issue_id) };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT review { id: 1, issue_id: 100, reviewer_id: 5, `type`: 1, dismissed: false, original_author_id: 0, reviewer_team_id: 0, updated_unix: 1000 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT review { id: 2, issue_id: 100, reviewer_id: 5, `type`: 1, dismissed: false, original_author_id: 0, reviewer_team_id: 0, updated_unix: 2000 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT review { id: 3, issue_id: 100, reviewer_id: 6, `type`: 2, dismissed: false, original_author_id: 0, reviewer_team_id: 0, updated_unix: 1500 };",
+            &p,
+        )?;
+
+        let QueryResult::Rows { columns, rows, .. } = engine.execute_str(
+            &mut s,
+            "GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN (100, 101) AND `type` IN (1, 2) AND dismissed=0 AND original_author_id=0 AND reviewer_team_id=0 GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC SELECT *;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(columns[0], "id");
+        assert_eq!(rows.len(), 2);
+        // Reviewer 6 (id=3, updated=1500) comes before reviewer 5's latest (id=2, updated=2000); old id=1 is excluded!
+        assert_eq!(rows[0].values[0], Value::I64(3));
+        assert_eq!(rows[1].values[0], Value::I64(2));
+        Ok(())
+    }
 }

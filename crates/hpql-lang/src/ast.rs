@@ -99,11 +99,12 @@ pub enum JoinKind {
     Left,
 }
 
-/// Explicit indexed join clause.
+/// Explicit indexed join clause (supports both physical tables and derived subqueries).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinClause {
     pub kind: JoinKind,
     pub table: String,
+    pub subquery: Option<Box<GetQuery>>,
     pub alias: Option<String>,
     pub on: Expr,
 }
@@ -116,10 +117,10 @@ pub struct NearClause {
     pub limit: usize,
 }
 
-/// Ordering term in `ORDER BY`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Ordering term in `ORDER BY` (supports columns and arbitrary expressions like `CASE WHEN`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem {
-    pub col: ColRef,
+    pub expr: Expr,
     pub order: SortOrder,
 }
 

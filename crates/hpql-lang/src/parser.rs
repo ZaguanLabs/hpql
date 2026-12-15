@@ -627,15 +627,24 @@ impl<'a> Parser<'a> {
 
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, HpqlError> {
         let mut joins = Vec::new();
-        while self.is_kw("INNER") || self.is_kw("LEFT") {
-            let kind = if self.eat_kw("INNER") {
-                JoinKind::Inner
-            } else {
-                self.expect_kw("LEFT")?;
+        while self.is_kw("INNER") || self.is_kw("LEFT") || self.is_kw("JOIN") {
+            let kind = if self.eat_kw("LEFT") {
+                self.expect_kw("JOIN")?;
                 JoinKind::Left
+            } else {
+                let _ = self.eat_kw("INNER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Inner
             };
-            self.expect_kw("JOIN")?;
-            let join_table = self.expect_ident()?;
+            let (join_table, subquery) = if self.eat_kind(&TokenKind::LParen) {
+                self.expect_kw("GET")?;
+                let sub = self.parse_get()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                (String::new(), Some(Box::new(sub)))
+            } else {
+                (self.expect_ident()?, None)
+            };
+            let _ = self.eat_kw("AS");
             let join_alias = if self.is_kw("ON") {
                 None
             } else {
@@ -646,6 +655,7 @@ impl<'a> Parser<'a> {
             joins.push(JoinClause {
                 kind,
                 table: join_table,
+                subquery,
                 alias: join_alias,
                 on,
             });
@@ -689,7 +699,7 @@ impl<'a> Parser<'a> {
         let distinct = self.eat_kw("DISTINCT");
         let table = self.expect_ident()?;
         let mut allow_scan = self.eat_kw("SCAN");
-        let alias = if !allow_scan && self.is_alias_candidate() {
+        let alias = if !allow_scan && (self.eat_kw("AS") || self.is_alias_candidate()) {
             Some(self.expect_ident()?)
         } else {
             None
@@ -798,6 +808,7 @@ impl<'a> Parser<'a> {
             "SCAN"
                 | "INNER"
                 | "LEFT"
+                | "JOIN"
                 | "WHERE"
                 | "NEAR"
                 | "GROUP"
@@ -818,14 +829,14 @@ impl<'a> Parser<'a> {
         self.expect_kw("BY")?;
         let mut items = Vec::new();
         loop {
-            let col = self.parse_col_ref()?;
+            let expr = self.parse_expr()?;
             let order = if self.eat_kw("DESC") {
                 SortOrder::Desc
             } else {
                 let _ = self.eat_kw("ASC");
                 SortOrder::Asc
             };
-            items.push(OrderItem { col, order });
+            items.push(OrderItem { expr, order });
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
             }
