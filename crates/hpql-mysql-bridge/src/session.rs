@@ -675,6 +675,9 @@ async fn build_info_columns(
         };
         for (ord, r) in src_rows.iter().enumerate() {
             let name = cell_str(r, 0);
+            if name == "_hpql_id" {
+                continue;
+            }
             let hpql_ty = cell_str(r, 1);
             let nullable = cell_bool(r, 2);
             let is_pk = cell_bool(r, 3);
@@ -752,7 +755,12 @@ async fn build_info_statistics(
             continue;
         };
         for r in src_rows {
-            let idx_name = cell_str(&r, 0);
+            let raw_idx_name = cell_str(&r, 0);
+            let idx_name = if raw_idx_name == "pk_composite" {
+                "PRIMARY".to_owned()
+            } else {
+                raw_idx_name
+            };
             if let Some(f) = index_filter
                 && !idx_name.eq_ignore_ascii_case(f)
             {

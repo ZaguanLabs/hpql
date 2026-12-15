@@ -248,6 +248,9 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
     if upper.starts_with("ALTER TABLE ") {
         return translate_alter_table(trimmed);
     }
+    if upper.starts_with("DROP INDEX ") {
+        return translate_drop_index(trimmed);
+    }
 
     // 4. Table-less system SELECTs (`SELECT 1`, `SELECT VERSION()`, `SELECT DATABASE()`, `SELECT @@...`)
     if upper.starts_with("SELECT ") && !contains_top_level_kw(trimmed, "FROM") {
@@ -655,6 +658,26 @@ fn translate_create_index(q: &str) -> Option<String> {
         "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
         qcols.join(", ")
     ))
+}
+
+fn translate_drop_index(q: &str) -> SqlPlan {
+    // Format: DROP INDEX `idx` ON `tbl`
+    let Some(on_pos) = find_top_level_kw(q, "ON") else {
+        return SqlPlan::OkNoOp;
+    };
+    let idx_name = q[10..on_pos]
+        .trim()
+        .trim_matches('`')
+        .to_owned();
+    let tbl = q[on_pos + 2..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('`');
+    if idx_name.is_empty() || tbl.is_empty() || idx_name == "pk_composite" {
+        return SqlPlan::OkNoOp;
+    }
+    SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;")])
 }
 
 fn translate_alter_table(q: &str) -> SqlPlan {
