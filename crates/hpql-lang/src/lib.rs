@@ -231,7 +231,7 @@ fn lex_number(input: &str, bytes: &[u8], start: usize) -> (Token, usize) {
 fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
     if start + 1 < bytes.len() {
         let two = match (bytes[start], bytes[start + 1]) {
-            (b'!', b'=') => Some(TokenKind::NotEq),
+            (b'!', b'=') | (b'<', b'>') => Some(TokenKind::NotEq),
             (b'<', b'=') => Some(TokenKind::LtEq),
             (b'>', b'=') => Some(TokenKind::GtEq),
             _ => None,

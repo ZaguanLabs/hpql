@@ -1,0 +1,827 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust `MySQL` / `MariaDB` wire protocol v10 framing, authentication, text resultsets,
+//! and binary prepared statements (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE`).
+
+use std::io;
+
+use hpql_core::{Row, Value};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub(crate) const SERVER_VERSION: &str = "10.11.18-MariaDB-hpql";
+
+// Capability flags
+const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+pub(crate) const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+
+const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+const CHARSET_UTF8MB4: u16 = 45;
+const CHARSET_BINARY: u16 = 63;
+
+// Command bytes
+pub(crate) const COM_QUIT: u8 = 0x01;
+pub(crate) const COM_INIT_DB: u8 = 0x02;
+pub(crate) const COM_QUERY: u8 = 0x03;
+pub(crate) const COM_PING: u8 = 0x0E;
+pub(crate) const COM_STMT_PREPARE: u8 = 0x16;
+pub(crate) const COM_STMT_EXECUTE: u8 = 0x17;
+pub(crate) const COM_STMT_CLOSE: u8 = 0x19;
+pub(crate) const COM_STMT_RESET: u8 = 0x1A;
+
+// MySQL column / parameter types
+pub(crate) const MYSQL_TYPE_TINY: u8 = 0x01;
+pub(crate) const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub(crate) const MYSQL_TYPE_LONG: u8 = 0x03;
+pub(crate) const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub(crate) const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub(crate) const MYSQL_TYPE_NULL: u8 = 0x06;
+pub(crate) const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
+pub(crate) const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub(crate) const MYSQL_TYPE_INT24: u8 = 0x09;
+pub(crate) const MYSQL_TYPE_DATE: u8 = 0x0A;
+pub(crate) const MYSQL_TYPE_TIME: u8 = 0x0B;
+pub(crate) const MYSQL_TYPE_DATETIME: u8 = 0x0C;
+pub(crate) const MYSQL_TYPE_TINY_BLOB: u8 = 0xF9;
+pub(crate) const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xFA;
+pub(crate) const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
+pub(crate) const MYSQL_TYPE_BLOB: u8 = 0xFC;
+pub(crate) const MYSQL_TYPE_VAR_STRING: u8 = 0xFD;
+
+/// Parsed client handshake response (`Protocol::HandshakeResponse41`).
+#[derive(Debug, Clone)]
+pub(crate) struct ClientHandshake {
+    pub username: String,
+    pub auth_response: Vec<u8>,
+    pub database: Option<String>,
+}
+
+/// Reads a single `MySQL` packet, returning `(seq_id, payload)` or `Ok(None)` on clean EOF.
+pub(crate) async fn read_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = usize::from(header[0])
+        | (usize::from(header[1]) << 8)
+        | (usize::from(header[2]) << 16);
+    let seq = header[3];
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok(Some((seq, payload)))
+}
+
+/// Writes a single `MySQL` packet with the given sequence ID and payload.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let len = payload.len();
+    let header = [
+        (len & 0xFF) as u8,
+        ((len >> 8) & 0xFF) as u8,
+        ((len >> 16) & 0xFF) as u8,
+        seq,
+    ];
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+/// Generates a deterministic-looking but fresh 20-byte ASCII-safe auth scramble salt.
+pub(crate) fn generate_salt(conn_id: u32) -> [u8; 20] {
+    let mut hasher = Sha1::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.update(now.to_le_bytes());
+    hasher.update(conn_id.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut salt = [0u8; 20];
+    for (i, &b) in digest.iter().enumerate() {
+        // Avoid NUL bytes in MySQL handshake scramble.
+        salt[i] = if b == 0 { 0x41 } else { b };
+    }
+    salt
+}
+
+/// Sends `Protocol::HandshakeV10` advertising `mysql_native_password`.
+pub(crate) async fn write_initial_handshake<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    conn_id: u32,
+    salt: &[u8; 20],
+) -> io::Result<()> {
+    let caps = CLIENT_LONG_PASSWORD
+        | CLIENT_FOUND_ROWS
+        | CLIENT_LONG_FLAG
+        | CLIENT_CONNECT_WITH_DB
+        | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+
+    let mut p = Vec::with_capacity(128);
+    p.push(10); // protocol version
+    p.extend_from_slice(SERVER_VERSION.as_bytes());
+    p.push(0); // NUL terminator
+    p.extend_from_slice(&conn_id.to_le_bytes());
+    p.extend_from_slice(&salt[..8]);
+    p.push(0); // filler
+    p.extend_from_slice(&((caps & 0xFFFF) as u16).to_le_bytes());
+    p.push(u8::try_from(CHARSET_UTF8MB4).unwrap_or(45));
+    p.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    p.extend_from_slice(&(((caps >> 16) & 0xFFFF) as u16).to_le_bytes());
+    p.push(21); // auth_plugin_data_len (20 + NUL)
+    p.extend_from_slice(&[0u8; 10]); // reserved
+    p.extend_from_slice(&salt[8..20]);
+    p.push(0); // NUL terminator for salt part 2
+    p.extend_from_slice(b"mysql_native_password\0");
+
+    write_packet(writer, 0, &p).await
+}
+
+/// Parses `Protocol::HandshakeResponse41`.
+pub(crate) fn parse_client_handshake(payload: &[u8]) -> io::Result<ClientHandshake> {
+    if payload.len() < 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated client handshake",
+        ));
+    }
+    let client_flags = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let mut pos = 32; // skip flags(4) + max_packet(4) + charset(1) + reserved(23)
+
+    let username = read_nul_string(payload, &mut pos);
+
+    let auth_response = if (client_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
+        let len = usize::try_from(read_lenenc_int(payload, &mut pos)?).unwrap_or(0);
+        if pos + len > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated auth response",
+            ));
+        }
+        let data = payload[pos..pos + len].to_vec();
+        pos += len;
+        data
+    } else if (client_flags & CLIENT_SECURE_CONNECTION) != 0 {
+        if pos >= payload.len() {
+            Vec::new()
+        } else {
+            let len = usize::from(payload[pos]);
+            pos += 1;
+            let end = (pos + len).min(payload.len());
+            let data = payload[pos..end].to_vec();
+            pos = end;
+            data
+        }
+    } else {
+        read_nul_string(payload, &mut pos).into_bytes()
+    };
+
+    let database = if (client_flags & CLIENT_CONNECT_WITH_DB) != 0 && pos < payload.len() {
+        let db = read_nul_string(payload, &mut pos);
+        if db.is_empty() { None } else { Some(db) }
+    } else {
+        None
+    };
+
+    Ok(ClientHandshake {
+        username,
+        auth_response,
+        database,
+    })
+}
+
+/// Verifies a `mysql_native_password` client scramble against `expected_password`.
+pub(crate) fn verify_native_password(
+    expected_password: &str,
+    salt: &[u8; 20],
+    client_resp: &[u8],
+) -> bool {
+    if expected_password.is_empty() {
+        return client_resp.is_empty();
+    }
+    if client_resp.len() != 20 {
+        return false;
+    }
+    let stage1 = Sha1::digest(expected_password.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut h = Sha1::new();
+    h.update(salt);
+    h.update(stage2);
+    let scramble_mask = h.finalize();
+
+    let mut diff = 0u8;
+    for i in 0..20 {
+        let expected_byte = stage1[i] ^ scramble_mask[i];
+        diff |= expected_byte ^ client_resp[i];
+    }
+    diff == 0
+}
+
+pub(crate) async fn write_ok<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    affected_rows: u64,
+    last_insert_id: u64,
+) -> io::Result<()> {
+    let mut p = Vec::with_capacity(16);
+    p.push(0x00); // OK header
+    put_lenenc_int(&mut p, affected_rows);
+    put_lenenc_int(&mut p, last_insert_id);
+    p.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    p.extend_from_slice(&0u16.to_le_bytes()); // warnings
+    write_packet(writer, seq, &p).await
+}
+
+pub(crate) async fn write_eof<W: AsyncWrite + Unpin>(writer: &mut W, seq: u8) -> io::Result<()> {
+    let mut p = Vec::with_capacity(5);
+    p.push(0xFE);
+    p.extend_from_slice(&0u16.to_le_bytes()); // warnings
+    p.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    write_packet(writer, seq, &p).await
+}
+
+pub(crate) async fn write_err<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    code: u16,
+    sql_state: &str,
+    message: &str,
+) -> io::Result<()> {
+    let mut p = Vec::with_capacity(16 + message.len());
+    p.push(0xFF);
+    p.extend_from_slice(&code.to_le_bytes());
+    p.push(b'#');
+    let state_bytes = sql_state.as_bytes();
+    for i in 0..5 {
+        p.push(*state_bytes.get(i).unwrap_or(&b'0'));
+    }
+    p.extend_from_slice(message.as_bytes());
+    write_packet(writer, seq, &p).await
+}
+
+/// Infers `MySQL` wire column types for each column in a resultset.
+pub(crate) fn infer_column_types(columns: &[String], rows: &[Row]) -> Vec<u8> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, _)| {
+            for r in rows {
+                if let Some(v) = r.values.get(col_idx) {
+                    match v {
+                        Value::Null => {}
+                        Value::Bool(_) => return MYSQL_TYPE_TINY,
+                        Value::I32(_) => return MYSQL_TYPE_LONG,
+                        Value::I64(_) | Value::Timestamp(_) => return MYSQL_TYPE_LONGLONG,
+                        Value::F64(_) => return MYSQL_TYPE_DOUBLE,
+                        Value::Bytes(_) => return MYSQL_TYPE_BLOB,
+                        _ => return MYSQL_TYPE_VAR_STRING,
+                    }
+                }
+            }
+            MYSQL_TYPE_VAR_STRING
+        })
+        .collect()
+}
+
+fn encode_column_def(schema: &str, name: &str, col_type: u8) -> Vec<u8> {
+    let mut p = Vec::with_capacity(64 + name.len() * 2);
+    put_lenenc_str(&mut p, "def");
+    put_lenenc_str(&mut p, schema);
+    put_lenenc_str(&mut p, "");
+    put_lenenc_str(&mut p, "");
+    put_lenenc_str(&mut p, name);
+    put_lenenc_str(&mut p, name);
+    p.push(0x0C);
+    let charset = if col_type == MYSQL_TYPE_BLOB {
+        CHARSET_BINARY
+    } else {
+        CHARSET_UTF8MB4
+    };
+    p.extend_from_slice(&charset.to_le_bytes());
+    let max_len: u32 = match col_type {
+        MYSQL_TYPE_TINY => 1,
+        MYSQL_TYPE_LONG => 11,
+        MYSQL_TYPE_LONGLONG => 20,
+        MYSQL_TYPE_DOUBLE => 22,
+        _ => 65_535,
+    };
+    p.extend_from_slice(&max_len.to_le_bytes());
+    p.push(col_type);
+    p.extend_from_slice(&0u16.to_le_bytes()); // flags
+    p.push(if col_type == MYSQL_TYPE_DOUBLE { 0x1F } else { 0 }); // decimals
+    p.extend_from_slice(&[0u8; 2]); // filler
+    p
+}
+
+/// Sends a full `COM_QUERY` text-protocol resultset (`col_count` + column defs + EOF + text rows + EOF).
+pub(crate) async fn write_text_resultset<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut seq: u8,
+    schema: &str,
+    columns: &[String],
+    rows: &[Row],
+) -> io::Result<()> {
+    let col_types = infer_column_types(columns, rows);
+
+    let mut count_pkt = Vec::with_capacity(9);
+    put_lenenc_int(&mut count_pkt, columns.len() as u64);
+    write_packet(writer, seq, &count_pkt).await?;
+    seq = seq.wrapping_add(1);
+
+    for (name, &ty) in columns.iter().zip(&col_types) {
+        let def = encode_column_def(schema, name, ty);
+        write_packet(writer, seq, &def).await?;
+        seq = seq.wrapping_add(1);
+    }
+
+    write_eof(writer, seq).await?;
+    seq = seq.wrapping_add(1);
+
+    for row in rows {
+        let mut buf = Vec::with_capacity(64);
+        for col_idx in 0..columns.len() {
+            match row.values.get(col_idx).unwrap_or(&Value::Null) {
+                Value::Null => buf.push(0xFB),
+                Value::Bool(b) => put_lenenc_str(&mut buf, if *b { "1" } else { "0" }),
+                Value::I32(n) => put_lenenc_str(&mut buf, &n.to_string()),
+                Value::I64(n) | Value::Timestamp(n) => put_lenenc_str(&mut buf, &n.to_string()),
+                Value::Date(d) => put_lenenc_str(&mut buf, &d.to_string()),
+                Value::F64(f) => put_lenenc_str(&mut buf, &f.to_string()),
+                Value::Decimal { mantissa, scale } => {
+                    put_lenenc_str(&mut buf, &format_decimal(*mantissa, *scale));
+                }
+                Value::Str(s) => put_lenenc_str(&mut buf, s),
+                Value::Bytes(b) => put_lenenc_bytes(&mut buf, b),
+                Value::Uuid(u) => put_lenenc_str(&mut buf, &u.to_string()),
+                Value::Json(v) => put_lenenc_str(&mut buf, v),
+                Value::VecF32(v) => put_lenenc_str(&mut buf, &format!("{v:?}")),
+                other => put_lenenc_str(&mut buf, &format!("{other:?}")),
+            }
+        }
+        write_packet(writer, seq, &buf).await?;
+        seq = seq.wrapping_add(1);
+    }
+
+    write_eof(writer, seq).await
+}
+
+/// Sends `COM_STMT_PREPARE_OK` plus dummy parameter definitions for each `?` placeholder.
+pub(crate) async fn write_stmt_prepare_ok<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut seq: u8,
+    stmt_id: u32,
+    num_params: u16,
+) -> io::Result<()> {
+    let mut p = Vec::with_capacity(12);
+    p.push(0x00); // OK
+    p.extend_from_slice(&stmt_id.to_le_bytes());
+    p.extend_from_slice(&0u16.to_le_bytes()); // num_columns (0 -> sent on execute)
+    p.extend_from_slice(&num_params.to_le_bytes());
+    p.push(0x00); // reserved
+    p.extend_from_slice(&0u16.to_le_bytes()); // warnings
+    write_packet(writer, seq, &p).await?;
+    seq = seq.wrapping_add(1);
+
+    if num_params > 0 {
+        for _ in 0..num_params {
+            let def = encode_column_def("", "?", MYSQL_TYPE_VAR_STRING);
+            write_packet(writer, seq, &def).await?;
+            seq = seq.wrapping_add(1);
+        }
+        write_eof(writer, seq).await?;
+    }
+    Ok(())
+}
+
+/// Decodes binary bound parameters from a `COM_STMT_EXECUTE` payload.
+pub(crate) fn decode_stmt_execute_params(
+    payload: &[u8],
+    num_params: usize,
+    cached_types: &mut Vec<(u8, bool)>,
+) -> io::Result<Vec<Value>> {
+    // payload starts right after COM_STMT_EXECUTE byte:
+    // stmt_id(4) + flags(1) + iteration_count(4) = 9 bytes
+    if payload.len() < 9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated COM_STMT_EXECUTE",
+        ));
+    }
+    if num_params == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut pos = 9;
+    let null_bitmap_len = num_params.div_ceil(8);
+    if pos + null_bitmap_len + 1 > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated COM_STMT_EXECUTE bitmap",
+        ));
+    }
+    let null_bitmap = &payload[pos..pos + null_bitmap_len];
+    pos += null_bitmap_len;
+
+    let new_params_bound = payload[pos];
+    pos += 1;
+
+    if new_params_bound == 1 {
+        if pos + num_params * 2 > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated COM_STMT_EXECUTE param types",
+            ));
+        }
+        cached_types.clear();
+        for _ in 0..num_params {
+            let ty = payload[pos];
+            let unsigned = (payload[pos + 1] & 0x80) != 0;
+            cached_types.push((ty, unsigned));
+            pos += 2;
+        }
+    }
+
+    let mut out = Vec::with_capacity(num_params);
+    for i in 0..num_params {
+        let is_null = (null_bitmap[i / 8] & (1u8 << (i % 8))) != 0;
+        if is_null {
+            out.push(Value::Null);
+            continue;
+        }
+        let (ty, unsigned) = cached_types
+            .get(i)
+            .copied()
+            .unwrap_or((MYSQL_TYPE_VAR_STRING, false));
+        let val = decode_binary_value(payload, &mut pos, ty, unsigned)?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn decode_binary_value(
+    payload: &[u8],
+    pos: &mut usize,
+    ty: u8,
+    unsigned: bool,
+) -> io::Result<Value> {
+    match ty {
+        MYSQL_TYPE_NULL => Ok(Value::Null),
+        MYSQL_TYPE_TINY => {
+            let b = read_u8(payload, pos)?;
+            if unsigned {
+                Ok(Value::I64(i64::from(b)))
+            } else {
+                Ok(Value::I64(i64::from(b as i8)))
+            }
+        }
+        MYSQL_TYPE_SHORT => {
+            let bytes = read_exact_bytes::<2>(payload, pos)?;
+            if unsigned {
+                Ok(Value::I64(i64::from(u16::from_le_bytes(bytes))))
+            } else {
+                Ok(Value::I64(i64::from(i16::from_le_bytes(bytes))))
+            }
+        }
+        MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
+            let bytes = read_exact_bytes::<4>(payload, pos)?;
+            if unsigned {
+                Ok(Value::I64(i64::from(u32::from_le_bytes(bytes))))
+            } else {
+                Ok(Value::I64(i64::from(i32::from_le_bytes(bytes))))
+            }
+        }
+        MYSQL_TYPE_LONGLONG => {
+            let bytes = read_exact_bytes::<8>(payload, pos)?;
+            Ok(Value::I64(i64::from_le_bytes(bytes)))
+        }
+        MYSQL_TYPE_FLOAT => {
+            let bytes = read_exact_bytes::<4>(payload, pos)?;
+            Ok(Value::F64(f64::from(f32::from_le_bytes(bytes))))
+        }
+        MYSQL_TYPE_DOUBLE => {
+            let bytes = read_exact_bytes::<8>(payload, pos)?;
+            Ok(Value::F64(f64::from_le_bytes(bytes)))
+        }
+        MYSQL_TYPE_DATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+            let len = usize::from(read_u8(payload, pos)?);
+            if *pos + len > payload.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated binary datetime",
+                ));
+            }
+            let raw = &payload[*pos..*pos + len];
+            *pos += len;
+            Ok(Value::Str(format_binary_datetime(raw)))
+        }
+        MYSQL_TYPE_TIME => {
+            let len = usize::from(read_u8(payload, pos)?);
+            let end = (*pos + len).min(payload.len());
+            *pos = end;
+            Ok(Value::Str("00:00:00".to_owned()))
+        }
+        MYSQL_TYPE_TINY_BLOB
+        | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB
+        | MYSQL_TYPE_BLOB => {
+            let len = usize::try_from(read_lenenc_int(payload, pos)?).unwrap_or(0);
+            if *pos + len > payload.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated binary blob",
+                ));
+            }
+            let bytes = payload[*pos..*pos + len].to_vec();
+            *pos += len;
+            Ok(Value::Bytes(bytes))
+        }
+        _ => {
+            let len = usize::try_from(read_lenenc_int(payload, pos)?).unwrap_or(0);
+            if *pos + len > payload.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated binary string",
+                ));
+            }
+            let s = String::from_utf8_lossy(&payload[*pos..*pos + len]).into_owned();
+            *pos += len;
+            Ok(Value::Str(s))
+        }
+    }
+}
+
+fn format_binary_datetime(raw: &[u8]) -> String {
+    if raw.len() < 4 {
+        return "1970-01-01 00:00:00".to_owned();
+    }
+    let year = u16::from_le_bytes([raw[0], raw[1]]);
+    let month = raw[2];
+    let day = raw[3];
+    if raw.len() >= 7 {
+        let hour = raw[4];
+        let min = raw[5];
+        let sec = raw[6];
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+/// Sends a full `COM_STMT_EXECUTE` **binary-protocol** resultset.
+pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut seq: u8,
+    schema: &str,
+    columns: &[String],
+    rows: &[Row],
+) -> io::Result<()> {
+    let col_types = infer_column_types(columns, rows);
+
+    let mut count_pkt = Vec::with_capacity(9);
+    put_lenenc_int(&mut count_pkt, columns.len() as u64);
+    write_packet(writer, seq, &count_pkt).await?;
+    seq = seq.wrapping_add(1);
+
+    for (name, &ty) in columns.iter().zip(&col_types) {
+        let def = encode_column_def(schema, name, ty);
+        write_packet(writer, seq, &def).await?;
+        seq = seq.wrapping_add(1);
+    }
+
+    write_eof(writer, seq).await?;
+    seq = seq.wrapping_add(1);
+
+    let bitmap_len = (columns.len() + 9) / 8;
+    for row in rows {
+        let mut buf = Vec::with_capacity(64);
+        buf.push(0x00); // binary row packet header
+        let bitmap_start = buf.len();
+        buf.resize(bitmap_start + bitmap_len, 0u8);
+
+        for (col_idx, &ty) in col_types.iter().enumerate() {
+            let val = row.values.get(col_idx).unwrap_or(&Value::Null);
+            if matches!(val, Value::Null) {
+                let bit_index = col_idx + 2;
+                buf[bitmap_start + bit_index / 8] |= 1u8 << (bit_index % 8);
+                continue;
+            }
+            encode_binary_cell(&mut buf, ty, val);
+        }
+
+        write_packet(writer, seq, &buf).await?;
+        seq = seq.wrapping_add(1);
+    }
+
+    write_eof(writer, seq).await
+}
+
+fn encode_binary_cell(buf: &mut Vec<u8>, ty: u8, val: &Value) {
+    match ty {
+        MYSQL_TYPE_TINY => {
+            let b: u8 = match val {
+                Value::Bool(v) => u8::from(*v),
+                Value::I32(n) => u8::from(*n != 0),
+                Value::I64(n) => u8::from(*n != 0),
+                _ => 0,
+            };
+            buf.push(b);
+        }
+        MYSQL_TYPE_LONG => {
+            let n: i32 = match val {
+                Value::I32(v) => *v,
+                Value::I64(v) => i32::try_from(*v).unwrap_or(0),
+                Value::Bool(b) => i32::from(*b),
+                _ => 0,
+            };
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        MYSQL_TYPE_LONGLONG => {
+            let n: i64 = match val {
+                Value::I64(v) | Value::Timestamp(v) => *v,
+                Value::I32(v) => i64::from(*v),
+                Value::Bool(b) => i64::from(*b),
+                _ => 0,
+            };
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        MYSQL_TYPE_DOUBLE => {
+            #[allow(clippy::cast_precision_loss)]
+            let f: f64 = match val {
+                Value::F64(v) => *v,
+                Value::I64(v) => *v as f64,
+                Value::I32(v) => f64::from(*v),
+                _ => 0.0,
+            };
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        MYSQL_TYPE_BLOB => match val {
+            Value::Bytes(b) => put_lenenc_bytes(buf, b),
+            Value::Str(s) => put_lenenc_bytes(buf, s.as_bytes()),
+            other => put_lenenc_str(buf, &value_to_string(other)),
+        },
+        _ => put_lenenc_str(buf, &value_to_string(val)),
+    }
+}
+
+fn value_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+        Value::I32(n) => n.to_string(),
+        Value::I64(n) | Value::Timestamp(n) => n.to_string(),
+        Value::Date(d) => d.to_string(),
+        Value::F64(f) => f.to_string(),
+        Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
+        Value::Str(s) => s.clone(),
+        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Uuid(u) => u.to_string(),
+        Value::Json(j) => j.clone(),
+        Value::VecF32(v) => format!("{v:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn format_decimal(mantissa: i128, scale: u8) -> String {
+    if scale == 0 {
+        return mantissa.to_string();
+    }
+    let sign = if mantissa < 0 { "-" } else { "" };
+    let digits = mantissa.unsigned_abs().to_string();
+    let s = usize::from(scale);
+    if digits.len() <= s {
+        format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
+    } else {
+        let split = digits.len() - s;
+        format!("{sign}{}.{}", &digits[..split], &digits[split..])
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn put_lenenc_int(buf: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        buf.push(n as u8);
+    } else if n < 65_536 {
+        buf.push(0xFC);
+        buf.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 16_777_216 {
+        buf.push(0xFD);
+        buf.push((n & 0xFF) as u8);
+        buf.push(((n >> 8) & 0xFF) as u8);
+        buf.push(((n >> 16) & 0xFF) as u8);
+    } else {
+        buf.push(0xFE);
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn put_lenenc_str(buf: &mut Vec<u8>, s: &str) {
+    put_lenenc_bytes(buf, s.as_bytes());
+}
+
+fn put_lenenc_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+    put_lenenc_int(buf, b.len() as u64);
+    buf.extend_from_slice(b);
+}
+
+fn read_u8(payload: &[u8], pos: &mut usize) -> io::Result<u8> {
+    if *pos >= payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected EOF in packet",
+        ));
+    }
+    let b = payload[*pos];
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_exact_bytes<const N: usize>(payload: &[u8], pos: &mut usize) -> io::Result<[u8; N]> {
+    if *pos + N > payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected EOF reading fixed bytes",
+        ));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&payload[*pos..*pos + N]);
+    *pos += N;
+    Ok(out)
+}
+
+fn read_nul_string(payload: &[u8], pos: &mut usize) -> String {
+    let start = *pos;
+    while *pos < payload.len() && payload[*pos] != 0 {
+        *pos += 1;
+    }
+    let s = String::from_utf8_lossy(&payload[start..*pos]).into_owned();
+    if *pos < payload.len() {
+        *pos += 1; // consume NUL
+    }
+    s
+}
+
+fn read_lenenc_int(payload: &[u8], pos: &mut usize) -> io::Result<u64> {
+    let first = read_u8(payload, pos)?;
+    match first {
+        0..=250 => Ok(u64::from(first)),
+        0xFC => {
+            let b = read_exact_bytes::<2>(payload, pos)?;
+            Ok(u64::from(u16::from_le_bytes(b)))
+        }
+        0xFD => {
+            let b = read_exact_bytes::<3>(payload, pos)?;
+            Ok(u64::from(b[0]) | (u64::from(b[1]) << 8) | (u64::from(b[2]) << 16))
+        }
+        0xFE => {
+            let b = read_exact_bytes::<8>(payload, pos)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid lenenc prefix 0x{other:02X}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_password_scramble_verifies_and_rejects_wrong_password() {
+        let salt = generate_salt(1);
+        let pw = "gitea-super-secret";
+        let s1 = Sha1::digest(pw.as_bytes());
+        let s2 = Sha1::digest(s1);
+        let mut h = Sha1::new();
+        h.update(salt);
+        h.update(s2);
+        let mask = h.finalize();
+        let mut resp = [0u8; 20];
+        for i in 0..20 {
+            resp[i] = s1[i] ^ mask[i];
+        }
+        assert!(verify_native_password(pw, &salt, &resp));
+        assert!(!verify_native_password("wrong", &salt, &resp));
+    }
+}

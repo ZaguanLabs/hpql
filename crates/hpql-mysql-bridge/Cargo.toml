@@ -1,0 +1,25 @@
+[package]
+name = "hpql-mysql-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hpql-mysql-bridge"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hpql-client.workspace = true
+hpql-core.workspace = true
+hpql-wire.workspace = true
+mimalloc.workspace = true
+sha1.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

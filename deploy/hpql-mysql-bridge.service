@@ -1,0 +1,32 @@
+[Unit]
+Description=hpql-mysql-bridge — Safe-Rust MySQL/MariaDB Unix Socket Bridge for hpqld
+After=network.target hpqld.service
+Requires=hpqld.service
+
+[Service]
+Type=simple
+User=hpql
+Group=git
+EnvironmentFile=/etc/hpqld/mysql-bridge.env
+ExecStart=/usr/local/bin/hpql-mysql-bridge \
+  --mysql-socket /run/hpqld/mysql.sock \
+  --socket-mode 0660 \
+  --hpql-socket /run/hpqld/hpql.sock \
+  --hpql-user ${HPQL_USER} \
+  --hpql-password ${HPQL_PASSWORD} \
+  --hpql-database ${HPQL_DATABASE} \
+  --mysql-user ${HPQL_MYSQL_USER} \
+  --mysql-password ${HPQL_MYSQL_PASSWORD}
+
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RuntimeDirectory=hpqld
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/hpqld
+
+[Install]
+WantedBy=multi-user.target

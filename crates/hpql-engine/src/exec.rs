@@ -195,6 +195,7 @@ impl Engine {
             | Statement::ShowDatabases
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
+            | Statement::ShowColumns { .. }
             | Statement::SetOption { .. }
             | Statement::Begin
             | Statement::Commit
@@ -249,6 +250,7 @@ impl Engine {
             Statement::ShowTables => self.exec_show_tables(session),
             Statement::ShowUsers => self.exec_show_users(),
             Statement::ShowIndexes { table } => self.exec_show_indexes(session, table),
+            Statement::ShowColumns { table } => self.exec_show_columns(session, table),
             Statement::CreateUser {
                 username,
                 host,
@@ -638,6 +640,38 @@ impl Engine {
         }
         Ok(QueryResult::Rows {
             columns: vec!["index".to_owned(), "kind".to_owned(), "columns".to_owned()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
+
+    fn exec_show_columns(&self, session: &Session, table: &str) -> Result<QueryResult, HpqlError> {
+        let tbl = self.get_table(&session.database, table)?;
+        let rows = tbl
+            .columns
+            .iter()
+            .map(|c| Row {
+                values: vec![
+                    Value::Str(c.name.clone()),
+                    Value::Str(format_col_type(&c.col_type)),
+                    Value::Bool(c.nullable),
+                    Value::Bool(c.primary_key),
+                    Value::Bool(c.auto_increment),
+                    Value::Bool(c.unique),
+                ],
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: vec![
+                "column".to_owned(),
+                "type".to_owned(),
+                "nullable".to_owned(),
+                "primary_key".to_owned(),
+                "auto_increment".to_owned(),
+                "unique".to_owned(),
+            ],
             rows,
             next_cursor: None,
             affected: 0,
@@ -1152,6 +1186,7 @@ impl Engine {
 
         let mut ops = Vec::with_capacity(raw_rows.len() * (1 + indexes.len()));
         let mut count = 0usize;
+        let mut max_auto_pk: Option<i64> = None;
 
         for mut incoming in raw_rows {
             if !incoming.contains_key(&pk_col.name) && pk_col.col_type == ColumnType::Uuid7 {
@@ -1166,6 +1201,16 @@ impl Engine {
             let pk_val = row
                 .get(&pk_col.name)
                 .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?;
+            if pk_col.auto_increment {
+                let numeric_pk = match pk_val {
+                    Value::I64(n) => Some(*n),
+                    Value::I32(n) => Some(i64::from(*n)),
+                    _ => None,
+                };
+                if let Some(n) = numeric_pk {
+                    max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
+                }
+            }
             let pk_bytes = encode_key_value(pk_val);
             let payload = encode_row_for_table(&tbl, &row)?;
 
@@ -1185,6 +1230,9 @@ impl Engine {
         }
 
         self.storage.apply_batch(&ops)?;
+        if let Some(max_id) = max_auto_pk {
+            let _ = self.next_sequence_val(db, &tbl.name, Some(max_id))?;
+        }
         Ok(count)
     }
 
@@ -2758,4 +2806,25 @@ fn is_single_eq_on_col(expr: &Expr, col_name: &str) -> bool {
     };
     matches!(left.as_ref(), Expr::Col(c) if c.name == col_name)
         || matches!(right.as_ref(), Expr::Col(c) if c.name == col_name)
+}
+
+fn format_col_type(ty: &ColumnType) -> String {
+    match ty {
+        ColumnType::Bool => "bool".to_owned(),
+        ColumnType::I32 => "i32".to_owned(),
+        ColumnType::I64 => "i64".to_owned(),
+        ColumnType::F64 => "f64".to_owned(),
+        ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+        ColumnType::Str { max_len: Some(n) } => format!("str({n})"),
+        ColumnType::Bytes => "bytes".to_owned(),
+        ColumnType::Uuid => "uuid".to_owned(),
+        ColumnType::Uuid7 => "uuid7".to_owned(),
+        ColumnType::Timestamp => "timestamp".to_owned(),
+        ColumnType::Date => "date".to_owned(),
+        ColumnType::Enum(_) => "enum".to_owned(),
+        ColumnType::Json => "json".to_owned(),
+        ColumnType::VecF32(d) => format!("vec<f32,{d}>"),
+        ColumnType::VecF16(d) => format!("vec<f16,{d}>"),
+        _ => "str".to_owned(),
+    }
 }

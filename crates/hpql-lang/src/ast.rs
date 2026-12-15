@@ -25,6 +25,9 @@ pub enum Statement {
     ShowIndexes {
         table: String,
     },
+    ShowColumns {
+        table: String,
+    },
     CreateUser {
         username: String,
         host: String,

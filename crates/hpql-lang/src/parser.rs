@@ -300,8 +300,13 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowIndexes {
                 table: self.expect_ident()?,
             })
+        } else if self.eat_kw("COLUMNS") {
+            let _ = self.eat_kw("FROM") || self.eat_kw("ON");
+            Ok(Statement::ShowColumns {
+                table: self.expect_ident()?,
+            })
         } else {
-            Err(self.err("expected DATABASES, TABLES, USERS, or INDEXES after SHOW"))
+            Err(self.err("expected DATABASES, TABLES, USERS, INDEXES, or COLUMNS after SHOW"))
         }
     }
 
