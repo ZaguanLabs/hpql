@@ -2,22 +2,43 @@
 
 **High Performance Query Language** — a lean, secure, Rust-native relational + vector CRUD database server built for the 90% of web & AI workloads.
 
-- **Two binaries:** `hpqld` (server daemon) and `hpql` (CLI client, REPL, migrations, MariaDB/Prisma importer, benchmarker).
+- **Two lean binaries (`< 5 MB` stripped):** `hpqld` (server daemon) and `hpql` (CLI client, REPL, migrations, Prisma/MariaDB importer, TypeScript codegen, encrypted backups, benchmarker).
 - **100% safe first-party Rust:** `#![forbid(unsafe_code)]` across every workspace crate.
-- **Security built in:** Native encryption at rest (AEAD), Unix domain sockets, TLS 1.3 (`rustls`), opt-in plaintext TCP, and MariaDB-style `CREATE DATABASE` / `CREATE USER` / `GRANT`.
-- **Index-first relational + vector queries:** Strict schemas, foreign keys, multi-level nested queries, indexed `JOIN`s, `FOR UPDATE`, `TTL`, and native `vec<f32, N>` HNSW search.
+- **Security built in:** Native `XChaCha20-Poly1305` authenticated encryption at rest, Unix domain sockets (`0600`), TLS 1.3 (`rustls`), opt-in plaintext TCP, and MariaDB-style `CREATE DATABASE` / `CREATE USER` / `GRANT` with `Argon2id` password hashing.
+- **Index-first relational + vector queries:** Strict schemas, foreign keys (`RESTRICT`/`CASCADE`/`SET NULL`), multi-level nested FK projections, indexed `INNER`/`LEFT JOIN`s, `FOR UPDATE`, `GROUP BY` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, native row `TTL`, and native `vec<f32, N>` similarity search.
 
-## Documentation
+## Documentation & Agent Skill
 
 - [Product Plan](docs/PRODUCT_PLAN.md)
 - [HPQL Grammar Specification](docs/GRAMMAR.md)
 - [Binary Wire Protocol Specification](docs/WIRE_PROTOCOL.md)
+- [Official AI Agent Skill](skills/hpql/SKILL.md)
 
-## Quick Start (Development)
+## Official SDKs (Zero-Dependency Binary `HPQL/1` Drivers)
+
+- **Rust:** [`crates/hpql-client`](crates/hpql-client)
+- **TypeScript / Next.js:** [`sdk/ts`](sdk/ts) (`@hpql/client` & `@hpql/client/next`)
+- **PHP 8.2+:** [`sdk/php`](sdk/php) (`hpql/php-client`)
+- **Python 3.10+ (Sync + Asyncio):** [`sdk/python`](sdk/python) (`hpql`)
+
+## Quick Start
 
 ```bash
-cargo build --workspace
-cargo test --workspace
-cargo run --bin hpqld -- --help
-cargo run --bin hpql -- --help
+# Build stripped release binaries (`target/release/hpqld` ~4.2MB, `target/release/hpql` ~3.7MB)
+cargo build --release --bin hpqld --bin hpql
+
+# Generate a 256-bit master encryption key
+./target/release/hpql keygen master.key
+
+# Start hpqld on a Unix socket with encryption at rest
+./target/release/hpqld \
+  --data-dir ./data \
+  --key-file master.key \
+  --unix-socket ./hpqld.sock \
+  --max-memory-mb 64 \
+  --root-user root \
+  --root-password secret
+
+# Connect with the CLI REPL
+./target/release/hpql -S ./hpqld.sock -u root -p secret repl
 ```

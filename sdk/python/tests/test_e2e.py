@@ -1,0 +1,58 @@
+"""Live end-to-end test for sync + asyncio Python SDK against `hpqld`."""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hpql import AsyncHpqlClient, HpqlClient
+
+
+def run_sync(socket_path: str, password: str) -> None:
+    with HpqlClient.connect(
+        socket_path=socket_path,
+        username="root",
+        password=password,
+        database="giggin",
+    ) as client:
+        client.ping()
+        users = client.query_rows(
+            "GET users WHERE email = $email SELECT id, name, orders(WHERE status = 'paid') { id, total_cents };",
+            {"email": "stig@giggin.es"},
+        )
+        assert len(users) == 1
+        assert users[0]["name"] == "Stig"
+        assert users[0]["orders"] == [[10, 4500]]
+
+        hits = client.query_rows(
+            "GET products NEAR(embedding, $vec, LIMIT 1) SELECT id, name, _distance;",
+            {"vec": [0.98, 0.02, 0.0]},
+        )
+        assert len(hits) == 1
+        assert hits[0]["name"] == "Acoustic Guitar"
+
+
+async def run_async(socket_path: str, password: str) -> None:
+    async with await AsyncHpqlClient.connect(
+        socket_path=socket_path,
+        username="root",
+        password=password,
+        database="giggin",
+    ) as client:
+        await client.ping()
+        rows = await client.query_rows(
+            "GET users WHERE email = $email SELECT id, name;",
+            {"email": "stig@giggin.es"},
+        )
+        assert len(rows) == 1
+        assert rows[0]["name"] == "Stig"
+
+
+if __name__ == "__main__":
+    sock = os.environ["HPQL_TEST_SOCKET"]
+    pw = os.environ.get("HPQL_TEST_PASSWORD", "sdk-test-password")
+    run_sync(sock, pw)
+    asyncio.run(run_async(sock, pw))
+    print("Python SDK E2E test PASSED (sync + asyncio, nested FK + vector)!")

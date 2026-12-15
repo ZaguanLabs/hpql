@@ -9,7 +9,7 @@ if (!socketPath) {
 const config = {
   socketPath,
   username: "root",
-  password: "ts-test-password",
+  password: process.env.HPQL_TEST_PASSWORD ?? "ts-test-password",
 };
 
 const client = await HpqlClient.connect(config);

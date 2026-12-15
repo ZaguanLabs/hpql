@@ -1,0 +1,162 @@
+"""Asyncio Python client for `hpqld`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import ssl
+from typing import Any
+
+from .protocol import (
+    FRAME_HEADER_LEN,
+    HANDSHAKE_PREAMBLE,
+    OP_AUTH_OK,
+    OP_AUTH_REQUEST,
+    OP_CLOSE,
+    OP_ERROR,
+    OP_PING,
+    OP_PONG,
+    OP_QUERY,
+    OP_RESULT_SET,
+    HpqlError,
+    decode_header,
+    encode_frame,
+    encode_json_frame,
+    encode_param,
+    hydrate_response,
+)
+
+
+class AsyncHpqlClient:
+    """Asyncio `hpqld` client supporting Unix sockets, TLS 1.3, and opt-in TCP."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        server_version: str,
+        session_id: int,
+        database: str,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._next_stream_id = 1
+        self.server_version = server_version
+        self.session_id = session_id
+        self.database = database
+
+    @classmethod
+    async def connect(
+        cls,
+        *,
+        username: str,
+        password: str,
+        database: str | None = None,
+        socket_path: str | None = None,
+        host: str = "127.0.0.1",
+        port: int = 7432,
+        insecure: bool = False,
+        ca_cert_path: str | None = None,
+    ) -> AsyncHpqlClient:
+        if socket_path:
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+        else:
+            ssl_ctx: ssl.SSLContext | None = None
+            if not insecure:
+                ssl_ctx = ssl.create_default_context(cafile=ca_cert_path)
+                ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            reader, writer = await asyncio.open_connection(
+                host,
+                port,
+                ssl=ssl_ctx,
+                server_hostname=host if ssl_ctx else None,
+            )
+
+        writer.write(HANDSHAKE_PREAMBLE)
+        writer.write(
+            encode_json_frame(
+                0,
+                OP_AUTH_REQUEST,
+                {"username": username, "password": password, "database": database},
+            )
+        )
+        await writer.drain()
+
+        opcode, payload = await cls._read_frame(reader)
+        if opcode == OP_ERROR:
+            err = json.loads(payload.decode("utf-8"))
+            writer.close()
+            raise HpqlError(err.get("code", 500), err.get("message", "auth failed"))
+        if opcode != OP_AUTH_OK:
+            writer.close()
+            raise HpqlError(500, f"Unexpected auth opcode: {opcode}")
+
+        ok = json.loads(payload.decode("utf-8"))
+        return cls(
+            reader=reader,
+            writer=writer,
+            server_version=ok["server_version"],
+            session_id=ok["session_id"],
+            database=ok["database"],
+        )
+
+    async def __aenter__(self) -> AsyncHpqlClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def ping(self) -> None:
+        nonce = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        self._writer.write(encode_frame(0, OP_PING, nonce))
+        await self._writer.drain()
+        opcode, payload = await self._read_frame(self._reader)
+        if opcode != OP_PONG or payload != nonce:
+            raise HpqlError(500, "Invalid Pong response")
+
+    async def query(
+        self, statement: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        stream_id = self._next_stream_id
+        self._next_stream_id += 1
+        encoded = {k: encode_param(v) for k, v in (params or {}).items()}
+        self._writer.write(
+            encode_json_frame(
+                stream_id,
+                OP_QUERY,
+                {"tx_id": 0, "statement": statement, "params": encoded},
+            )
+        )
+        await self._writer.drain()
+
+        opcode, payload = await self._read_frame(self._reader)
+        if opcode == OP_ERROR:
+            err = json.loads(payload.decode("utf-8"))
+            raise HpqlError(err.get("code", 500), err.get("message", "query failed"))
+        if opcode != OP_RESULT_SET:
+            raise HpqlError(500, f"Unexpected response opcode: {opcode}")
+        return hydrate_response(payload)
+
+    async def query_rows(
+        self, statement: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        res = await self.query(statement, params)
+        if res["kind"] != "rows":
+            raise HpqlError(500, f"Expected rows result, got {res['kind']}")
+        return res["rows"]
+
+    async def close(self) -> None:
+        try:
+            self._writer.write(encode_frame(0, OP_CLOSE, b""))
+            await self._writer.drain()
+        except OSError:
+            pass
+        self._writer.close()
+        await self._writer.wait_closed()
+
+    @staticmethod
+    async def _read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+        header = await reader.readexactly(FRAME_HEADER_LEN)
+        payload_len, _stream_id, opcode, _flags = decode_header(header)
+        payload = await reader.readexactly(payload_len) if payload_len > 0 else b""
+        return opcode, payload
