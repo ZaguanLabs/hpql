@@ -236,7 +236,8 @@ fn extract_paren_cols(line: &str) -> Vec<String> {
 fn parse_fk_line(line: &str) -> Option<(String, String, String, &'static str)> {
     let upper = line.to_ascii_uppercase();
     let fk_pos = upper.find("FOREIGN KEY")?;
-    let ref_pos = upper.find("REFERENCES")?;
+    let ref_rel = upper[fk_pos..].find("REFERENCES")?;
+    let ref_pos = fk_pos + ref_rel;
     let fk_col = extract_paren_cols(&line[fk_pos..ref_pos])
         .into_iter()
         .next()?;
@@ -275,7 +276,7 @@ mod tests {
               `user_id` bigint NOT NULL,
               PRIMARY KEY (`id`),
               KEY `idx_user` (`user_id`),
-              CONSTRAINT `fk_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+              CONSTRAINT `UserPreferences_user_id_fkey` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
             );
         ";
         let report = translate_mariadb_dump(dump);

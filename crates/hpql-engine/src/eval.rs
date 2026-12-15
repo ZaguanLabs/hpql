@@ -332,6 +332,26 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             Uuid::parse_str(s).is_ok_and(|parsed| parsed == *u)
         }
         (Value::Timestamp(t), Value::I64(n)) | (Value::I64(n), Value::Timestamp(t)) => *t == *n,
+        (Value::Timestamp(t), Value::Str(s)) | (Value::Str(s), Value::Timestamp(t)) => {
+            parse_iso_timestamp_micros(s).is_some_and(|parsed| parsed == *t)
+        }
+        (Value::Date(d), Value::Str(s)) | (Value::Str(s), Value::Date(d)) => {
+            parse_iso_date_days(s).is_some_and(|parsed| parsed == *d)
+        }
+        (
+            Value::Decimal {
+                mantissa: m1,
+                scale: s1,
+            },
+            Value::Decimal {
+                mantissa: m2,
+                scale: s2,
+            },
+        ) => decimal_cmp(*m1, *s1, *m2, *s2) == Ordering::Equal,
+        (Value::Decimal { mantissa, scale }, Value::Str(s))
+        | (Value::Str(s), Value::Decimal { mantissa, scale }) => {
+            parse_decimal_mantissa(s, *scale).is_some_and(|m2| m2 == *mantissa)
+        }
         _ => a == b,
     }
 }
@@ -349,10 +369,32 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
         (Value::Bool(x), Value::I32(y)) => i32::from(*x).cmp(y),
         (Value::I32(x), Value::Bool(y)) => x.cmp(&i32::from(*y)),
         (Value::I32(x), Value::I32(y)) | (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Date(x), Value::Str(s)) => {
+            parse_iso_date_days(s).map_or(Ordering::Less, |y| x.cmp(&y))
+        }
+        (Value::Str(s), Value::Date(y)) => {
+            parse_iso_date_days(s).map_or(Ordering::Greater, |x| x.cmp(y))
+        }
         (Value::I64(x) | Value::Timestamp(x), Value::I64(y) | Value::Timestamp(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Str(s)) => {
+            parse_iso_timestamp_micros(s).map_or(Ordering::Less, |y| x.cmp(&y))
+        }
+        (Value::Str(s), Value::Timestamp(y)) => {
+            parse_iso_timestamp_micros(s).map_or(Ordering::Greater, |x| x.cmp(y))
+        }
         (Value::I32(x), Value::I64(y)) => i64::from(*x).cmp(y),
         (Value::I64(x), Value::I32(y)) => x.cmp(&i64::from(*y)),
         (Value::F64(x), Value::F64(y)) => x.total_cmp(y),
+        (
+            Value::Decimal {
+                mantissa: m1,
+                scale: s1,
+            },
+            Value::Decimal {
+                mantissa: m2,
+                scale: s2,
+            },
+        ) => decimal_cmp(*m1, *s1, *m2, *s2),
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Uuid(x), Value::Uuid(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
@@ -393,13 +435,27 @@ pub fn coerce_value(
         (ColumnType::F64, Value::F64(v)) => Ok(Value::F64(v)),
         #[allow(clippy::cast_precision_loss)]
         (ColumnType::F64, Value::I64(v)) => Ok(Value::F64(v as f64)),
+        (ColumnType::F64, Value::I32(v)) => Ok(Value::F64(f64::from(v))),
+        (ColumnType::Decimal { scale, .. }, v) => coerce_decimal(v, *scale, col_name),
         (ColumnType::Timestamp, Value::Timestamp(v) | Value::I64(v)) => Ok(Value::Timestamp(v)),
+        (ColumnType::Timestamp, Value::Str(s)) => parse_iso_timestamp_micros(&s)
+            .map(Value::Timestamp)
+            .ok_or_else(|| HpqlError::TypeMismatch {
+                expected: format!("timestamp for `{col_name}`"),
+                actual: format!("`{s}`"),
+            }),
         (ColumnType::Date, Value::Date(v)) => Ok(Value::Date(v)),
         (ColumnType::Date, Value::I64(v)) => i32::try_from(v)
             .map(Value::Date)
             .map_err(|_| HpqlError::TypeMismatch {
                 expected: "date".to_owned(),
                 actual: format!("{v}"),
+            }),
+        (ColumnType::Date, Value::Str(s)) => parse_iso_date_days(&s)
+            .map(Value::Date)
+            .ok_or_else(|| HpqlError::TypeMismatch {
+                expected: format!("date for `{col_name}`"),
+                actual: format!("`{s}`"),
             }),
         (ColumnType::Str { max_len }, Value::Str(s)) => {
             if let Some(limit) = max_len
@@ -494,4 +550,182 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
         }
         other => format!("{other:?}").into_bytes(),
     }
+}
+
+fn coerce_decimal(val: Value, scale: u8, col_name: &str) -> Result<Value, HpqlError> {
+    match val {
+        Value::Decimal { mantissa, scale: s } => Ok(rescale_decimal(mantissa, s, scale)),
+        Value::I64(v) => Ok(Value::Decimal {
+            mantissa: i128::from(v) * pow10_i128(scale),
+            scale,
+        }),
+        Value::I32(v) => Ok(Value::Decimal {
+            mantissa: i128::from(v) * pow10_i128(scale),
+            scale,
+        }),
+        Value::F64(v) => {
+            let formatted = format!("{v:.prec$}", prec = usize::from(scale));
+            parse_decimal_mantissa(&formatted, scale)
+                .map(|mantissa| Value::Decimal { mantissa, scale })
+                .ok_or_else(|| HpqlError::TypeMismatch {
+                    expected: format!("decimal(scale={scale}) for `{col_name}`"),
+                    actual: format!("{v}"),
+                })
+        }
+        Value::Str(s) => parse_decimal_mantissa(&s, scale)
+            .map(|mantissa| Value::Decimal { mantissa, scale })
+            .ok_or_else(|| HpqlError::TypeMismatch {
+                expected: format!("decimal(scale={scale}) for `{col_name}`"),
+                actual: format!("`{s}`"),
+            }),
+        actual => Err(HpqlError::TypeMismatch {
+            expected: format!("decimal(scale={scale}) for `{col_name}`"),
+            actual: format!("{actual:?}"),
+        }),
+    }
+}
+
+fn pow10_i128(exp: u8) -> i128 {
+    10_i128.saturating_pow(u32::from(exp))
+}
+
+fn decimal_cmp(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
+    match s1.cmp(&s2) {
+        Ordering::Equal => m1.cmp(&m2),
+        Ordering::Less => m1.saturating_mul(pow10_i128(s2 - s1)).cmp(&m2),
+        Ordering::Greater => m1.cmp(&m2.saturating_mul(pow10_i128(s1 - s2))),
+    }
+}
+
+fn rescale_decimal(mantissa: i128, from_scale: u8, to_scale: u8) -> Value {
+    let adjusted = match from_scale.cmp(&to_scale) {
+        Ordering::Equal => mantissa,
+        Ordering::Less => mantissa.saturating_mul(pow10_i128(to_scale - from_scale)),
+        Ordering::Greater => mantissa / pow10_i128(from_scale - to_scale),
+    };
+    Value::Decimal {
+        mantissa: adjusted,
+        scale: to_scale,
+    }
+}
+
+fn parse_decimal_mantissa(raw: &str, scale: u8) -> Option<i128> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let int_val: i128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let sc = usize::from(scale);
+    let mut frac_buf = String::with_capacity(sc);
+    for ch in frac_part.chars().take(sc) {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        frac_buf.push(ch);
+    }
+    while frac_buf.len() < sc {
+        frac_buf.push('0');
+    }
+    let frac_val: i128 = if frac_buf.is_empty() {
+        0
+    } else {
+        frac_buf.parse().ok()?
+    };
+    let combined = int_val
+        .checked_mul(pow10_i128(scale))?
+        .checked_add(frac_val)?;
+    Some(if neg { -combined } else { combined })
+}
+
+/// Parses `YYYY-MM-DD` (or an ISO-8601 prefix) into days since `1970-01-01`.
+fn parse_iso_date_days(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    i32::try_from(days_from_civil(year, month, day)).ok()
+}
+
+/// Parses `YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z]` into UTC microseconds since Unix epoch.
+fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
+    let s = raw.trim().trim_end_matches('Z').trim_end_matches('z');
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    let days = i64::from(parse_iso_date_days(s)?);
+    if s.len() <= 10 {
+        return Some(days * 86_400_000_000);
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b' ' && sep != b'T' && sep != b't' {
+        return None;
+    }
+    let time_part = &s[11..];
+    if time_part.len() < 8
+        || time_part.as_bytes()[2] != b':'
+        || time_part.as_bytes()[5] != b':'
+    {
+        return None;
+    }
+    let hour: i64 = time_part[0..2].parse().ok()?;
+    let min: i64 = time_part[3..5].parse().ok()?;
+    let sec: i64 = time_part[6..8].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let mut micros: i64 = 0;
+    if let Some(frac) = time_part.get(8..).and_then(|r| r.strip_prefix('.')) {
+        let digits: String = frac.chars().take_while(char::is_ascii_digit).take(6).collect();
+        if !digits.is_empty() {
+            let mut padded = digits;
+            while padded.len() < 6 {
+                padded.push('0');
+            }
+            micros = padded.parse().ok()?;
+        }
+    }
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(total_secs * 1_000_000 + micros)
+}
+
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 {
+        month as i64 - 3
+    } else {
+        month as i64 + 9
+    };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }

@@ -779,4 +779,43 @@ mod tests {
         assert_eq!(rows[0].values, vec![Value::I64(2)]);
         Ok(())
     }
+
+    #[test]
+    fn prisma_datetime_date_and_decimal_coercion_and_comparisons() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(&mut s, "CREATE DATABASE giggin;", &p)?;
+        engine.execute_str(&mut s, "USE giggin;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE invoice { id str PRIMARY KEY, amount decimal(18, 4), due_date date, created_at timestamp, INDEX idx_created (created_at) };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT invoice { id: 'inv_1', amount: '125.50', due_date: '2026-12-15', created_at: '2026-12-15 14:30:00.123' };",
+            &p,
+        )?;
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET invoice WHERE created_at >= '2026-12-15 00:00:00' AND due_date = '2026-12-15' AND amount = '125.50' SELECT id, amount, due_date, created_at;",
+            &p,
+        )? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::Str("inv_1".to_owned()));
+        assert_eq!(
+            rows[0].values[1],
+            Value::Decimal {
+                mantissa: 1_255_000,
+                scale: 4
+            }
+        );
+        Ok(())
+    }
 }

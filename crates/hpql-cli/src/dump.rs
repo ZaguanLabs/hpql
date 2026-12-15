@@ -338,7 +338,22 @@ fn write_mariadb_literal(out: &mut String, val: &Value) {
             let _ = write!(out, "{n}");
         }
         Value::Date(d) => {
-            let _ = write!(out, "{d}");
+            let _ = write!(out, "DATE_ADD('1970-01-01', INTERVAL {d} DAY)");
+        }
+        Value::Decimal { mantissa, scale } => {
+            if *scale == 0 {
+                let _ = write!(out, "{mantissa}");
+            } else {
+                let sign = if *mantissa < 0 { "-" } else { "" };
+                let digits = mantissa.unsigned_abs().to_string();
+                let s = usize::from(*scale);
+                if digits.len() <= s {
+                    let _ = write!(out, "{sign}0.{}{digits}", "0".repeat(s - digits.len()));
+                } else {
+                    let split = digits.len() - s;
+                    let _ = write!(out, "{sign}{}.{}", &digits[..split], &digits[split..]);
+                }
+            }
         }
         Value::F64(f) => {
             if f.is_finite() {

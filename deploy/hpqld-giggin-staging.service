@@ -1,0 +1,30 @@
+[Unit]
+Description=HPQL Encrypted Database Daemon (Giggin Global Staging)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hpql
+Group=hpql
+RuntimeDirectory=hpqld-giggin-staging
+RuntimeDirectoryMode=0750
+StateDirectory=hpqld-giggin-staging
+StateDirectoryMode=0750
+EnvironmentFile=/etc/hpqld-giggin-staging/hpqld.env
+ExecStart=/usr/local/bin/hpqld \
+  --data-dir /var/lib/hpqld-giggin-staging \
+  --key-file /etc/hpqld-giggin-staging/master.key \
+  --unix-socket /run/hpqld-giggin-staging/hpql.sock \
+  --max-memory-mb ${HPQL_MAX_MEMORY_MB}
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hpqld-giggin-staging /run/hpqld-giggin-staging
+ReadOnlyPaths=/etc/hpqld-giggin-staging
+
+[Install]
+WantedBy=multi-user.target

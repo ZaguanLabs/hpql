@@ -49,6 +49,7 @@ pub(crate) const MYSQL_TYPE_INT24: u8 = 0x09;
 pub(crate) const MYSQL_TYPE_DATE: u8 = 0x0A;
 pub(crate) const MYSQL_TYPE_TIME: u8 = 0x0B;
 pub(crate) const MYSQL_TYPE_DATETIME: u8 = 0x0C;
+pub(crate) const MYSQL_TYPE_NEWDECIMAL: u8 = 0xF6;
 pub(crate) const MYSQL_TYPE_TINY_BLOB: u8 = 0xF9;
 pub(crate) const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xFA;
 pub(crate) const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
@@ -290,7 +291,10 @@ pub(crate) fn infer_column_types(columns: &[String], rows: &[Row]) -> Vec<u8> {
                         Value::Null => {}
                         Value::Bool(_) => return MYSQL_TYPE_TINY,
                         Value::I32(_) => return MYSQL_TYPE_LONG,
-                        Value::I64(_) | Value::Timestamp(_) => return MYSQL_TYPE_LONGLONG,
+                        Value::I64(_) => return MYSQL_TYPE_LONGLONG,
+                        Value::Timestamp(_) => return MYSQL_TYPE_DATETIME,
+                        Value::Date(_) => return MYSQL_TYPE_DATE,
+                        Value::Decimal { .. } => return MYSQL_TYPE_NEWDECIMAL,
                         Value::F64(_) => return MYSQL_TYPE_DOUBLE,
                         Value::Bytes(_) => return MYSQL_TYPE_BLOB,
                         _ => return MYSQL_TYPE_VAR_STRING,
@@ -363,8 +367,9 @@ pub(crate) async fn write_text_resultset<W: AsyncWrite + Unpin>(
                 Value::Null => buf.push(0xFB),
                 Value::Bool(b) => put_lenenc_str(&mut buf, if *b { "1" } else { "0" }),
                 Value::I32(n) => put_lenenc_str(&mut buf, &n.to_string()),
-                Value::I64(n) | Value::Timestamp(n) => put_lenenc_str(&mut buf, &n.to_string()),
-                Value::Date(d) => put_lenenc_str(&mut buf, &d.to_string()),
+                Value::I64(n) => put_lenenc_str(&mut buf, &n.to_string()),
+                Value::Timestamp(us) => put_lenenc_str(&mut buf, &format_timestamp_mysql(*us)),
+                Value::Date(d) => put_lenenc_str(&mut buf, &format_date_mysql(*d)),
                 Value::F64(f) => put_lenenc_str(&mut buf, &f.to_string()),
                 Value::Decimal { mantissa, scale } => {
                     put_lenenc_str(&mut buf, &format_decimal(*mantissa, *scale));
@@ -581,6 +586,12 @@ fn format_binary_datetime(raw: &[u8]) -> String {
         let hour = raw[4];
         let min = raw[5];
         let sec = raw[6];
+        if raw.len() >= 11 {
+            let micros = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
+            if micros > 0 {
+                return format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{micros:06}");
+            }
+        }
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
     } else {
         format!("{year:04}-{month:02}-{day:02}")
@@ -674,6 +685,21 @@ fn encode_binary_cell(buf: &mut Vec<u8>, ty: u8, val: &Value) {
             };
             buf.extend_from_slice(&f.to_le_bytes());
         }
+        MYSQL_TYPE_DATETIME => {
+            let us = match val {
+                Value::Timestamp(v) | Value::I64(v) => *v,
+                _ => 0,
+            };
+            encode_binary_datetime(buf, us);
+        }
+        MYSQL_TYPE_DATE => {
+            let days = match val {
+                Value::Date(d) | Value::I32(d) => *d,
+                Value::I64(d) => i32::try_from(*d).unwrap_or(0),
+                _ => 0,
+            };
+            encode_binary_date(buf, days);
+        }
         MYSQL_TYPE_BLOB => match val {
             Value::Bytes(b) => put_lenenc_bytes(buf, b),
             Value::Str(s) => put_lenenc_bytes(buf, s.as_bytes()),
@@ -688,8 +714,9 @@ fn value_to_string(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
         Value::I32(n) => n.to_string(),
-        Value::I64(n) | Value::Timestamp(n) => n.to_string(),
-        Value::Date(d) => d.to_string(),
+        Value::I64(n) => n.to_string(),
+        Value::Timestamp(us) => format_timestamp_mysql(*us),
+        Value::Date(d) => format_date_mysql(*d),
         Value::F64(f) => f.to_string(),
         Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
         Value::Str(s) => s.clone(),
@@ -714,6 +741,80 @@ fn format_decimal(mantissa: i128, scale: u8) -> String {
         let split = digits.len() - s;
         format!("{sign}{}.{}", &digits[..split], &digits[split..])
     }
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (u16, u8, u8) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (
+        u16::try_from(year.clamp(0, 9999)).unwrap_or(1970),
+        u8::try_from(m).unwrap_or(1),
+        u8::try_from(d).unwrap_or(1),
+    )
+}
+
+fn timestamp_parts(us: i64) -> (u16, u8, u8, u8, u8, u8, u32) {
+    let total_secs = us.div_euclid(1_000_000);
+    let micros = u32::try_from(us.rem_euclid(1_000_000)).unwrap_or(0);
+    let days = total_secs.div_euclid(86_400);
+    let sec_of_day = total_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = u8::try_from(sec_of_day / 3600).unwrap_or(0);
+    let min = u8::try_from((sec_of_day % 3600) / 60).unwrap_or(0);
+    let sec = u8::try_from(sec_of_day % 60).unwrap_or(0);
+    (year, month, day, hour, min, sec, micros)
+}
+
+fn format_date_mysql(days: i32) -> String {
+    let (year, month, day) = civil_from_days(i64::from(days));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn format_timestamp_mysql(us: i64) -> String {
+    let (year, month, day, hour, min, sec, micros) = timestamp_parts(us);
+    if micros > 0 {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{micros:06}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    }
+}
+
+fn encode_binary_datetime(buf: &mut Vec<u8>, us: i64) {
+    let (year, month, day, hour, min, sec, micros) = timestamp_parts(us);
+    if micros > 0 {
+        buf.push(11);
+        buf.extend_from_slice(&year.to_le_bytes());
+        buf.push(month);
+        buf.push(day);
+        buf.push(hour);
+        buf.push(min);
+        buf.push(sec);
+        buf.extend_from_slice(&micros.to_le_bytes());
+    } else {
+        buf.push(7);
+        buf.extend_from_slice(&year.to_le_bytes());
+        buf.push(month);
+        buf.push(day);
+        buf.push(hour);
+        buf.push(min);
+        buf.push(sec);
+    }
+}
+
+fn encode_binary_date(buf: &mut Vec<u8>, days: i32) {
+    let (year, month, day) = civil_from_days(i64::from(days));
+    buf.push(4);
+    buf.extend_from_slice(&year.to_le_bytes());
+    buf.push(month);
+    buf.push(day);
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -823,5 +924,23 @@ mod tests {
         }
         assert!(verify_native_password(pw, &salt, &resp));
         assert!(!verify_native_password("wrong", &salt, &resp));
+    }
+
+    #[test]
+    fn datetime_and_date_text_and_binary_round_trip() {
+        // 1970-01-01 00:00:00
+        assert_eq!(format_date_mysql(0), "1970-01-01");
+        assert_eq!(format_timestamp_mysql(0), "1970-01-01 00:00:00");
+        // 2000-03-01 (day 11017) + 14:30:05.123000
+        let us = (11_017_i64 * 86_400 + 14 * 3600 + 30 * 60 + 5) * 1_000_000 + 123_000;
+        assert_eq!(format_timestamp_mysql(us), "2000-03-01 14:30:05.123000");
+
+        let mut buf = Vec::new();
+        encode_binary_datetime(&mut buf, us);
+        assert_eq!(buf[0], 11);
+        assert_eq!(
+            format_binary_datetime(&buf[1..]),
+            "2000-03-01 14:30:05.123000"
+        );
     }
 }
