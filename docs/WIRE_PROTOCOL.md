@@ -34,10 +34,10 @@ All messages after the preamble use a uniform 10-byte little-endian header:
 +---------------+---------------+-------+-------+------------------+
 ```
 
-- **`payload_len`:** Byte length of `payload` (max 16 MiB default, configurable).
-- **`stream_id`:** Client-assigned non-zero ID allowing many concurrent in-flight requests on a single connection (`0` is reserved for connection-level frames: handshake, auth, ping/pong, close).
+- **`payload_len`:** Byte length of `payload`, at most 16 MiB.
+- **`stream_id`:** Client-assigned ID echoed by replies. The server processes requests sequentially per connection. Stream zero is reserved for authentication, ping/pong, health and close.
 - **`type`:** Message opcode (see Section 3).
-- **`flags`:** Bitmask (`0x01` = compressed payload, `0x02` = more frames follow for streaming large result sets).
+- **`flags`:** Reserved. Send zero.
 
 ---
 
@@ -46,23 +46,37 @@ All messages after the preamble use a uniform 10-byte little-endian header:
 ### Connection & Auth (`stream_id = 0`)
 | Opcode | Name | Direction | Payload |
 | :--- | :--- | :--- | :--- |
-| `0x01` | `AuthRequest` | C -> S | `[user: str][password: str][database: opt_str]` |
-| `0x02` | `AuthOk` | S -> C | `[server_version: str][session_id: u64]` |
+| `0x01` | `AuthRequest` | C -> S | JSON with `username`, `password`, optional `database` and optional `mysql_native` |
+| `0x02` | `AuthOk` | S -> C | JSON with `server_version`, `session_id` and `database` |
 | `0x03` | `Ping` | Both | `[nonce: u64]` |
 | `0x04` | `Pong` | Both | `[nonce: u64]` |
 | `0x05` | `Close` | Both | `[code: u16][reason: str]` |
+| `0x06` | `MysqlChallenge` | Both | Empty request followed by a raw 20-byte server challenge |
+| `0x07` | `Health` | C -> S | Empty for readiness, one byte `0x01` to include global metrics |
+| `0x08` | `HealthStatus` | S -> C | JSON containing boolean `ready` and an optional `metrics` object |
 
-### Queries & Prepared Statements (`stream_id > 0`)
+`Health` requires authentication, stream zero and flags zero. The server rechecks the current identity and requires global `ADMIN` or `ALL` for metrics. Invalid requests return code 400, unauthenticated requests 401 and insufficient grants 403. Only a valid `HealthStatus` with `ready` true indicates readiness. See [health and shutdown](DEPLOYMENT.md#health-and-shutdown) for the counters. Existing clients can keep using `Ping`. Older daemons may close the connection on an unknown opcode.
+
+Ordinary HPQL clients send AuthRequest immediately after the preamble. The local MySQL bridge instead requests a challenge on stream zero, forwards it to the MySQL client, and sends a single AuthRequest on the same connection. It supplies an empty password and a `mysql_native` object containing `salt` and `scramble` byte arrays. The server verifies the issued challenge and the proof. A failed login closes the connection. Pre-authentication frames are limited to 64 KiB with a 15-second login deadline. In the Rust client, use `Client::begin_mysql_native` and consume the returned handshake with `finish`.
+
+### Queries (`stream_id > 0`)
+
+The native server accepts Query and BulkInsert. Prepare, Prepared, Execute and ExecOk are reserved. The MySQL bridge handles prepared statements locally.
 | Opcode | Name | Direction | Payload |
 | :--- | :--- | :--- | :--- |
-| `0x10` | `Prepare` | C -> S | `[query: str]` |
-| `0x11` | `Prepared` | S -> C | `[stmt_id: u64][param_count: u16][param_names...]` |
-| `0x12` | `Execute` | C -> S | `[stmt_id: u64][tx_id: u64][params: Value[]]` |
-| `0x13` | `Query` | C -> S | `[tx_id: u64][query: str][params: Value[]]` |
-| `0x14` | `ResultSet` | S -> C | `[schema: ColumnMeta[]][rows: Row[]][next_cursor: opt_bytes][affected: u64]` |
-| `0x15` | `ExecOk` | S -> C | `[affected_rows: u64]` |
+| `0x13` | `Query` | C -> S | JSON with `tx_id`, `statement` and `params` |
+| `0x14` | `ResultSet` | S -> C | JSON containing `Rows`, `Message` or `Explain` |
+| `0x16` | `BulkInsert` | C -> S | JSON with `table` and `rows` |
+
+The server accepts up to 1 MiB and 32,768 tokens per statement, 4,096 bound parameters and 10,000 rows per bulk insert. A JSON request may contain at most 524,288 opening array or object delimiters and commas combined, excluding strings. The parser bounds recursive descent at 16 nested calls and limits chains of logical and arithmetic operators to 64 per outer expression. Foreign key deletion cascades stop at depth 32.
+
+The MySQL bridge supports single command packets up to 8 MiB, SQL text up to 1 MiB, 4,096 placeholders and 256 prepared statements per session. SQL text plus two bytes per placeholder across prepared statements must fit in 1 MiB. SQL translation limits unquoted commas to 16,384, inline subqueries to 64 and their nesting to 16.
 
 ### Interactive Transactions (`stream_id > 0`)
+
+Both control frames and query-based transactions share the configured idle and absolute deadlines. A ping resets the idle wait only. A timeout can close the connection without an error frame. Open transactions roll back on disconnect. An already dispatched commit can complete even if its acknowledgement is lost. Consult [transaction error handling](TRANSACTIONS.md#error-handling) before retrying.
+
+
 | Opcode | Name | Direction | Payload |
 | :--- | :--- | :--- | :--- |
 | `0x20` | `TxBegin` | C -> S | `[flags: u8]` (`0` = read-write, `1` = read-only) |
@@ -71,16 +85,22 @@ All messages after the preamble use a uniform 10-byte little-endian header:
 | `0x23` | `TxRollback` | C -> S | `[tx_id: u64]` |
 | `0x24` | `TxOk` | S -> C | `[tx_id: u64]` |
 
+The transaction ID is an eight-byte little-endian integer in transaction control frames. An empty `TxBegin` payload also selects read-write mode. The ID belongs to one connection. Include it in the JSON `tx_id` field of every `Query` until the matching `TxCommit` or `TxRollback`. A read-only transaction rejects writes and locking reads. `BulkInsert` requires autocommit.
+
+Alternatively, send `BEGIN`, `COMMIT` and `ROLLBACK` as ordinary queries with `tx_id` set to zero throughout. Keep these two modes separate. Transaction state errors and commit conflicts return an `Error` frame with code 409. An incorrect ID leaves the active transaction intact. A failed commit due to a conflict ends it. See [transaction behavior and retries](TRANSACTIONS.md).
+
 ### Errors (Any `stream_id`)
 | Opcode | Name | Direction | Payload |
 | :--- | :--- | :--- | :--- |
-| `0xFF` | `Error` | S -> C | `[code: u16][sqlstate_like: str][message: str][hint: opt_str]` |
+| `0xFF` | `Error` | S -> C | `JSON with code and message` |
 
 ---
 
-## 4. Binary Value Encoding
+A complete request that exceeds a resource allowance normally gets code 413 on its original stream. Reads can request a smaller page. Oversized mutation results are rejected before commit. An invalid frame length, an admission timeout or an I/O timeout closes the connection. See [resource limits](DEPLOYMENT.md#resource-limits).
 
-Every value is prefixed with a 1-byte type tag (all integers/floats little-endian):
+## 4. Value Encoding
+
+Version 1 uses JSON in query payloads and responses. For example, an integer parameter is encoded as `{"I64":42}`. Rows contain a `values` array. The following binary tags are reserved for a future codec.
 
 | Tag | Type | Encoding |
 | :--- | :--- | :--- |

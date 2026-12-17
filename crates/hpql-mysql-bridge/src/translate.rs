@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 /// Execution plan produced from an incoming `MySQL` SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqlPlan {
+    TooComplex,
     /// No-op session/config command (`SET NAMES`, `SET AUTOCOMMIT`, `LOCK TABLES`, etc.).
     OkNoOp,
     /// `USE <database>`.
@@ -27,9 +28,14 @@ pub(crate) enum SqlPlan {
         like_pattern: Option<String>,
     },
     /// `SHOW [FULL] COLUMNS FROM <table>` / `DESCRIBE <table>`.
-    ShowColumns { table: String, full: bool },
+    ShowColumns {
+        table: String,
+        full: bool,
+    },
     /// `SHOW INDEX[ES] FROM <table>`.
-    ShowIndexes { table: String },
+    ShowIndexes {
+        table: String,
+    },
     /// `SELECT ... FROM INFORMATION_SCHEMA.SCHEMATA ...`.
     InfoSchemata,
     /// `SELECT ... FROM INFORMATION_SCHEMA.TABLES ...`.
@@ -48,8 +54,9 @@ pub(crate) enum SqlPlan {
         table_filter: Option<String>,
         index_filter: Option<String>,
     },
-    /// One or more native HPQL statements to execute on `hpqld` with bound `$p1..$pN` params.
-    Hpql(Vec<String>),
+    /// Each translated statement executes as a single unit on `hpqld`.
+    Hpql(String),
+    UnsupportedTransaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,101 +67,101 @@ pub(crate) enum SystemValue {
     ConnectionId,
 }
 
+pub(crate) const MAX_SQL_BYTES: usize = 1024 * 1024;
+
 /// Counts unquoted `?` parameter placeholders in a SQL string.
 #[must_use]
 pub(crate) fn count_placeholders(sql: &str) -> u16 {
-    let bytes = sql.as_bytes();
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut count = 0u16;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-        } else if in_backtick {
-            if b == b'`' {
-                in_backtick = false;
-            }
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == b'`' {
-            in_backtick = true;
-        } else if b == b'?' {
-            count = count.saturating_add(1);
-        }
-        i += 1;
-    }
-    count
+    u16::try_from(unquoted_positions(sql, '?').count()).unwrap_or(u16::MAX)
 }
 
-/// Replaces unquoted `?` placeholders with `$p1`, `$p2`, ...
+fn unquoted_positions(sql: &str, target: char) -> impl Iterator<Item = usize> + '_ {
+    let mut quote = None;
+    let mut escaped = false;
+    sql.char_indices().filter_map(move |(offset, ch)| {
+        if escaped {
+            escaped = false;
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else if ch == '\\' && delimiter != '`' {
+                escaped = true;
+            }
+        } else if matches!(ch, '\'' | '`' | '"') {
+            quote = Some(ch);
+        } else if ch == target {
+            return Some(offset);
+        }
+        None
+    })
+}
+
+/// Replaces unquoted placeholders while preserving the original UTF-8 bytes.
 #[must_use]
 pub(crate) fn replace_placeholders(sql: &str) -> String {
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut idx = 1usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-        } else if in_backtick {
-            out.push(b as char);
-            if b == b'`' {
-                in_backtick = false;
-            }
-        } else if b == b'\'' {
-            in_single = true;
-            out.push('\'');
-        } else if b == b'`' {
-            in_backtick = true;
-            out.push('`');
-        } else if b == b'?' {
-            let _ = write!(out, "$p{idx}");
-            idx += 1;
-        } else {
-            // Preserve UTF-8 characters safely by slicing from `sql`.
-            if let Some(ch) = sql[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-        }
-        i += 1;
+    let mut start = 0;
+    for (idx, offset) in unquoted_positions(sql, '?').enumerate() {
+        out.push_str(&sql[start..offset]);
+        let _ = write!(out, "$p{}", idx + 1);
+        start = offset + 1;
     }
+    out.push_str(&sql[start..]);
     out
+}
+
+fn plan_transaction(upper: &str) -> Option<SqlPlan> {
+    match upper {
+        "BEGIN" | "BEGIN WORK" | "START TRANSACTION" | "START TRANSACTION READ WRITE" => {
+            return Some(SqlPlan::Hpql("BEGIN;".to_owned()));
+        }
+        "COMMIT" | "COMMIT WORK" => return Some(SqlPlan::Hpql("COMMIT;".to_owned())),
+        "ROLLBACK" | "ROLLBACK WORK" => return Some(SqlPlan::Hpql("ROLLBACK;".to_owned())),
+        _ => {}
+    }
+    if upper.starts_with("SET ") && upper.contains("AUTOCOMMIT") {
+        let setting = upper
+            .split_whitespace()
+            .collect::<String>()
+            .replace('`', "");
+        return Some(match setting.as_str() {
+            "SETAUTOCOMMIT=1" | "SETAUTOCOMMIT=ON" => SqlPlan::OkNoOp,
+            _ => SqlPlan::UnsupportedTransaction,
+        });
+    }
+    if [
+        "BEGIN ",
+        "START TRANSACTION ",
+        "COMMIT ",
+        "ROLLBACK ",
+        "SAVEPOINT ",
+        "RELEASE SAVEPOINT ",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+    {
+        return Some(SqlPlan::UnsupportedTransaction);
+    }
+    None
 }
 
 /// Translates an incoming `MySQL` SQL statement into a [`SqlPlan`].
 #[must_use]
 pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
-    let trimmed = strip_leading_comments(raw_sql).trim().trim_end_matches(';').trim();
+    if raw_sql.len() > MAX_SQL_BYTES
+        || count_placeholders(raw_sql) > 4096
+        || unquoted_positions(raw_sql, ',').nth(16_384).is_some()
+    {
+        return SqlPlan::TooComplex;
+    }
+    plan_checked_sql(raw_sql)
+}
+
+fn plan_checked_sql(raw_sql: &str) -> SqlPlan {
+    let trimmed = strip_leading_comments(raw_sql)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     if trimmed.is_empty() {
         return SqlPlan::OkNoOp;
     }
@@ -162,14 +169,8 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
     let upper = trimmed.to_ascii_uppercase();
 
     // 1. Transaction control & session no-ops
-    if upper == "BEGIN" || upper.starts_with("BEGIN ") || upper.starts_with("START TRANSACTION") {
-        return SqlPlan::Hpql(vec!["BEGIN;".to_owned()]);
-    }
-    if upper == "COMMIT" || upper.starts_with("COMMIT ") {
-        return SqlPlan::Hpql(vec!["COMMIT;".to_owned()]);
-    }
-    if upper == "ROLLBACK" || upper.starts_with("ROLLBACK ") {
-        return SqlPlan::Hpql(vec!["ROLLBACK;".to_owned()]);
+    if let Some(plan) = plan_transaction(&upper) {
+        return plan;
     }
     if upper.starts_with("SET ")
         || upper.starts_with("LOCK TABLES")
@@ -185,12 +186,15 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
 
     // 2. SHOW / DESCRIBE commands
     if upper == "SHOW DATABASES" || upper.starts_with("SHOW DATABASES ") {
-        return SqlPlan::Hpql(vec!["SHOW DATABASES;".to_owned()]);
+        return SqlPlan::Hpql("SHOW DATABASES;".to_owned());
     }
     if upper.starts_with("SHOW COLLATION") {
         return SqlPlan::ShowCollation;
     }
-    if upper.starts_with("SHOW VARIABLES") || upper.starts_with("SHOW SESSION VARIABLES") || upper.starts_with("SHOW GLOBAL VARIABLES") {
+    if upper.starts_with("SHOW VARIABLES")
+        || upper.starts_with("SHOW SESSION VARIABLES")
+        || upper.starts_with("SHOW GLOBAL VARIABLES")
+    {
         let like = extract_like_literal(trimmed);
         return SqlPlan::ShowVariables(like);
     }
@@ -212,10 +216,10 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
             return SqlPlan::ShowColumns { table, full: false };
         }
     }
-    if upper.starts_with("SHOW INDEX") || upper.starts_with("SHOW KEYS") {
-        if let Some(table) = extract_table_after_kw(trimmed, "FROM") {
-            return SqlPlan::ShowIndexes { table };
-        }
+    if (upper.starts_with("SHOW INDEX") || upper.starts_with("SHOW KEYS"))
+        && let Some(table) = extract_table_after_kw(trimmed, "FROM")
+    {
+        return SqlPlan::ShowIndexes { table };
     }
 
     // 3. INFORMATION_SCHEMA metadata queries (strip backticks so `` `INFORMATION_SCHEMA`.`TABLES` `` matches)
@@ -253,16 +257,19 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
     }
 
     // 4. Table-less system SELECTs (`SELECT 1`, `SELECT VERSION()`, `SELECT DATABASE()`, `SELECT @@...`)
-    if upper.starts_with("SELECT ") && !contains_top_level_kw(trimmed, "FROM") {
-        if let Some(sys) = try_plan_system_select(trimmed) {
-            return sys;
-        }
+    if upper.starts_with("SELECT ")
+        && !contains_top_level_kw(trimmed, "FROM")
+        && let Some(sys) = try_plan_system_select(trimmed)
+    {
+        return sys;
     }
 
     // 5. Translate DML / DDL into native HPQL
     let with_params = replace_placeholders(trimmed);
-    let stmts = translate_dml_or_ddl(&with_params);
-    SqlPlan::Hpql(stmts)
+    let Some(rewritten) = translate_inline_subqueries(&with_params, 0, &mut 64) else {
+        return SqlPlan::TooComplex;
+    };
+    SqlPlan::Hpql(translate_dml_or_ddl(&rewritten))
 }
 
 fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
@@ -312,39 +319,38 @@ fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
     Some(SqlPlan::SystemSelect { columns, values })
 }
 
-fn translate_dml_or_ddl(q: &str) -> Vec<String> {
-    let q = translate_inline_subqueries(q);
+fn translate_dml_or_ddl(q: &str) -> String {
     let upper = q.to_ascii_uppercase();
 
     if upper.starts_with("SELECT ") {
-        if let Some(hpql) = translate_select(&q) {
-            return vec![hpql];
+        if let Some(hpql) = translate_select(q) {
+            return hpql;
         }
     } else if upper.starts_with("INSERT ") {
-        if let Some(hpqls) = translate_insert(&q) {
-            return hpqls;
+        if let Some(hpql) = translate_insert(q) {
+            return hpql;
         }
     } else if upper.starts_with("UPDATE ") {
-        if let Some(hpql) = translate_update(&q) {
-            return vec![hpql];
+        if let Some(hpql) = translate_update(q) {
+            return hpql;
         }
     } else if upper.starts_with("DELETE ") {
-        if let Some(hpql) = translate_delete(&q) {
-            return vec![hpql];
+        if let Some(hpql) = translate_delete(q) {
+            return hpql;
         }
     } else if upper.starts_with("CREATE TABLE ") {
-        if let Some(hpql) = translate_create_table(&q) {
-            return vec![hpql];
+        if let Some(hpql) = translate_create_table(q) {
+            return hpql;
         }
     } else if upper.starts_with("CREATE INDEX ") || upper.starts_with("CREATE UNIQUE INDEX ") {
-        if let Some(hpql) = translate_create_index(&q) {
-            return vec![hpql];
+        if let Some(hpql) = translate_create_index(q) {
+            return hpql;
         }
     } else if upper.starts_with("CREATE DATABASE ") || upper.starts_with("CREATE SCHEMA ") {
         // Strip MySQL-only `DEFAULT CHARACTER SET ... COLLATE ...` tails.
         let mut cut = q.len();
         for kw in ["DEFAULT", "CHARACTER", "CHARSET", "COLLATE"] {
-            if let Some(p) = find_top_level_kw(&q, kw) {
+            if let Some(p) = find_top_level_kw(q, kw) {
                 cut = cut.min(p);
             }
         }
@@ -354,15 +360,15 @@ fn translate_dml_or_ddl(q: &str) -> Vec<String> {
         } else {
             cleaned.to_owned()
         };
-        return vec![format!("{normalized};")];
+        return format!("{normalized};");
     } else if upper.starts_with("GRANT ") {
-        let cut = find_top_level_kw(&q, "WITH").unwrap_or(q.len());
-        return vec![format!("{};", q[..cut].trim())];
+        let cut = find_top_level_kw(q, "WITH").unwrap_or(q.len());
+        return format!("{};", q[..cut].trim());
     } else if upper.starts_with("DROP TABLE ") {
-        return vec![format!("{q};")];
+        return format!("{q};");
     }
 
-    vec![format!("{q};")]
+    format!("{q};")
 }
 
 fn translate_select(q: &str) -> Option<String> {
@@ -485,13 +491,19 @@ fn strip_self_table_qualifier(rest: &str, cols: &str) -> (String, String) {
     (new_rest, new_cols)
 }
 
-fn translate_insert(q: &str) -> Option<Vec<String>> {
+fn translate_insert(q: &str) -> Option<String> {
     let into_pos = find_top_level_kw(q, "INTO")?;
+    if !q[..into_pos].trim().eq_ignore_ascii_case("INSERT") {
+        return None;
+    }
     let after_into = q[into_pos + 4..].trim();
     let open_cols = after_into.find('(')?;
     let table = after_into[..open_cols].trim();
     let (cols_body, after_cols) = extract_balanced_parens(&after_into[open_cols + 1..])?;
     let vals_pos = find_top_level_kw(after_cols, "VALUES")?;
+    if !after_cols[..vals_pos].trim().is_empty() {
+        return None;
+    }
     let values_tail = after_cols[vals_pos + 6..].trim();
 
     let cols: Vec<&str> = split_top_level_csv(cols_body)
@@ -502,18 +514,41 @@ fn translate_insert(q: &str) -> Option<Vec<String>> {
     // Parse one or more `(...)` value tuples for multi-row INSERTs.
     let mut tuples = Vec::new();
     let mut rem = values_tail;
-    while let Some(open) = rem.find('(') {
-        let (tuple_body, rest) = extract_balanced_parens(&rem[open + 1..])?;
+    loop {
+        let (tuple_body, rest) = extract_balanced_parens(rem.strip_prefix('(')?)?;
         tuples.push(tuple_body);
-        rem = rest.trim().trim_start_matches(',').trim();
-        if rem.is_empty() || rem.to_ascii_uppercase().starts_with("ON ") {
+        rem = rest.trim();
+        let Some(next) = rem.strip_prefix(',') else {
             break;
-        }
-    }
-    if tuples.is_empty() {
-        return None;
+        };
+        rem = next.trim_start();
     }
 
+    // Keep the insert and increment in the same engine statement. A separate
+    // existence check would race concurrent issue number allocations.
+    let mut conflict = String::new();
+    if !rem.is_empty() {
+        for keyword in ["ON", "DUPLICATE", "KEY", "UPDATE"] {
+            let (word, rest) = rem.split_once(char::is_whitespace)?;
+            if !word.eq_ignore_ascii_case(keyword) {
+                return None;
+            }
+            rem = rest.trim_start();
+        }
+        if find_top_level_kw(rem, "VALUES").is_some()
+            || split_top_level_csv(rem).iter().any(|assignment| {
+                !matches!(assignment.split_once('='), Some((lhs, rhs))
+                    if !lhs.trim().is_empty() && !rhs.trim().is_empty())
+            })
+        {
+            return None;
+        }
+        conflict = format!(" ON CONFLICT UPDATE {{ {rem} }}");
+    }
+
+    if cols_body.len().saturating_mul(tuples.len()) > MAX_SQL_BYTES {
+        return None;
+    }
     let mut out = Vec::with_capacity(tuples.len());
     for tuple in tuples {
         let vals: Vec<&str> = split_top_level_csv(tuple)
@@ -528,9 +563,9 @@ fn translate_insert(q: &str) -> Option<Vec<String>> {
             .zip(vals.iter())
             .map(|(c, v)| format!("{c}: {v}"))
             .collect();
-        out.push(format!("PUT {table} {{ {} }};", pairs.join(", ")));
+        out.push(format!("{{ {} }}", pairs.join(", ")));
     }
-    Some(out)
+    Some(format!("PUT {table} {}{conflict};", out.join(", ")))
 }
 
 fn translate_update(q: &str) -> Option<String> {
@@ -544,7 +579,9 @@ fn translate_update(q: &str) -> Option<String> {
     if let Some(where_pos) = find_top_level_kw(after_set, "WHERE") {
         let set_clause = after_set[..where_pos].trim().replace(&q1, "");
         let where_clause = after_set[where_pos + 5..].trim().replace(&q1, "");
-        Some(format!("UPDATE {table} WHERE {where_clause} SET {set_clause};"))
+        Some(format!(
+            "UPDATE {table} WHERE {where_clause} SET {set_clause};"
+        ))
     } else {
         let set_clause = after_set.replace(&q1, "");
         Some(format!("UPDATE {table} SCAN SET {set_clause};"))
@@ -569,7 +606,10 @@ fn translate_delete(q: &str) -> Option<String> {
 /// Recursively rewrites any parenthesized `(SELECT ... FROM ...)` subquery anywhere in `q`
 /// (covering `IN (SELECT ...)`, `!= (SELECT COUNT(*) ...)`, `EXISTS (SELECT ...)`, `NOT EXISTS (...)`)
 /// into `(GET ... SELECT ...)`.
-fn translate_inline_subqueries(q: &str) -> String {
+fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> Option<String> {
+    if depth > 16 || q.len() > MAX_SQL_BYTES {
+        return None;
+    }
     let mut current = q.to_owned();
     let mut i = 0usize;
     let mut in_single = false;
@@ -591,28 +631,30 @@ fn translate_inline_subqueries(q: &str) -> String {
             i += 1;
             continue;
         }
-        if b == b'(' {
+        if b == b'('
+            && current[i + 1..]
+                .trim_start()
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
+        {
+            *remaining = remaining.checked_sub(1)?;
             if let Some((inner, after_close)) = extract_balanced_parens(&current[i + 1..]) {
-                let inner_trim = inner.trim();
-                if inner_trim
-                    .get(..7)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
-                {
-                    let inner_recursed = translate_inline_subqueries(inner_trim);
-                    if let Some(sub_hpql) = translate_select(&inner_recursed) {
-                        let sub_no_semi = sub_hpql.trim_end_matches(';');
-                        let prefix = &current[..i];
-                        let rebuilt = format!("{prefix}({sub_no_semi}){after_close}");
-                        i = prefix.len() + 1 + sub_no_semi.len() + 1;
-                        current = rebuilt;
-                        continue;
+                let inner_recursed =
+                    translate_inline_subqueries(inner.trim(), depth + 1, remaining)?;
+                if let Some(sub_hpql) = translate_select(&inner_recursed) {
+                    let sub = sub_hpql.trim_end_matches(';');
+                    if i + sub.len() + 2 + after_close.len() > MAX_SQL_BYTES {
+                        return None;
                     }
+                    current = format!("{}({sub}){after_close}", &current[..i]);
+                    i += sub.len() + 2;
+                    continue;
                 }
             }
         }
         i += 1;
     }
-    current
+    Some(current)
 }
 
 fn translate_create_table(q: &str) -> Option<String> {
@@ -624,7 +666,7 @@ fn translate_create_table(q: &str) -> Option<String> {
     let (body, _) = extract_balanced_parens(&q[open + 1..])?;
 
     let mut pk_cols: Vec<String> = Vec::new();
-    let mut cols: Vec<(String, String, bool, bool, bool, bool)> = Vec::new();
+    let mut cols = Vec::new();
     let mut indexes: Vec<(String, Vec<String>, bool)> = Vec::new();
 
     for raw in split_top_level_csv(body) {
@@ -652,12 +694,9 @@ fn translate_create_table(q: &str) -> Option<String> {
             let mut parts = item.split_whitespace();
             let cname = parts.next()?.trim_matches('`').to_owned();
             let raw_ty = parts.next()?.to_ascii_lowercase();
-            let hpql_ty = map_mysql_type(&raw_ty);
-            let is_pk = u.contains("PRIMARY KEY");
-            let nullable = !u.contains("NOT NULL") && !is_pk;
-            let auto_inc = u.contains("AUTO_INCREMENT");
-            let unique = u.contains("UNIQUE");
-            cols.push((cname, hpql_ty, nullable, is_pk, auto_inc, unique));
+            let options = hpql_lang::mysql::column_options(item).ok()?;
+            let hpql_ty = map_mysql_type(&raw_ty, options.unsigned);
+            cols.push((cname, hpql_ty, options));
         }
     }
 
@@ -665,19 +704,22 @@ fn translate_create_table(q: &str) -> Option<String> {
     let mut pk_emitted = false;
     let mut items = Vec::new();
 
-    for (name, ty, nullable, col_pk, auto_inc, unique) in &cols {
-        let is_pk = *col_pk
+    for (name, ty, options) in &cols {
+        let is_pk = options.primary_key
             || (!is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|p| p == name));
-        let null_mark = if *nullable && !is_pk { "?" } else { "" };
+        let null_mark = if !options.not_null && !is_pk { "?" } else { "" };
         let mut line = format!("`{name}` {ty}{null_mark}");
         if is_pk {
             line.push_str(" PRIMARY KEY");
             pk_emitted = true;
         }
-        if *auto_inc {
+        if options.auto_increment {
             line.push_str(" AUTO_INCREMENT");
         }
-        if *unique && !is_pk {
+        if let Some(value) = options.default {
+            let _ = write!(line, " DEFAULT {value}");
+        }
+        if options.unique && !is_pk {
             line.push_str(" UNIQUE");
         }
         items.push(line);
@@ -737,10 +779,7 @@ fn translate_drop_index(q: &str) -> SqlPlan {
     let Some(on_pos) = find_top_level_kw(q, "ON") else {
         return SqlPlan::OkNoOp;
     };
-    let idx_name = q[10..on_pos]
-        .trim()
-        .trim_matches('`')
-        .to_owned();
+    let idx_name = q[10..on_pos].trim().trim_matches('`').to_owned();
     let tbl = q[on_pos + 2..]
         .split_whitespace()
         .next()
@@ -749,7 +788,7 @@ fn translate_drop_index(q: &str) -> SqlPlan {
     if idx_name.is_empty() || tbl.is_empty() || idx_name == "pk_composite" {
         return SqlPlan::OkNoOp;
     }
-    SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;")])
+    SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;"))
 }
 
 fn translate_alter_table(q: &str) -> SqlPlan {
@@ -765,6 +804,11 @@ fn translate_alter_table(q: &str) -> SqlPlan {
     };
     let u = rest.to_ascii_uppercase();
 
+    if u.starts_with("ALTER ") {
+        // Both dialects accept ALTER [COLUMN] name SET/DROP DEFAULT.
+        return SqlPlan::Hpql(format!("{q};"));
+    }
+
     // MySQL-specific column-type / collation / engine / comment alterations are no-ops on HPQL.
     if u.starts_with("MODIFY ")
         || u.starts_with("CHANGE ")
@@ -776,7 +820,6 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         || u.starts_with("ENGINE")
         || u.starts_with("COMMENT ")
         || u.starts_with("AUTO_INCREMENT")
-        || u.starts_with("ALTER ")
         || u.starts_with("DROP FOREIGN KEY")
         || u.starts_with("ADD CONSTRAINT")
     {
@@ -792,10 +835,10 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         let idx_name = extract_index_name(rest).unwrap_or_else(|| "idx_added".to_owned());
         let kw = if is_unique { "UNIQUE" } else { "INDEX" };
         let qcols: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
-        return SqlPlan::Hpql(vec![format!(
+        return SqlPlan::Hpql(format!(
             "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
             qcols.join(", ")
-        )]);
+        ));
     }
 
     if u.starts_with("ADD ") {
@@ -811,9 +854,18 @@ fn translate_alter_table(q: &str) -> SqlPlan {
             return SqlPlan::OkNoOp;
         };
         let cname = raw_col.trim_matches('`');
-        let hpql_ty = map_mysql_type(&raw_ty.to_ascii_lowercase());
-        // New columns added to populated tables are marked nullable `?` so existing rows stay valid.
-        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` ADD `{cname}` {hpql_ty}?;")]);
+        let Ok(options) = hpql_lang::mysql::column_options(col_spec) else {
+            return SqlPlan::Hpql(format!("{q};"));
+        };
+        // Additions without a default keep the historical nullable fallback.
+        let mut ty = map_mysql_type(&raw_ty.to_ascii_lowercase(), options.unsigned);
+        if !options.not_null || options.default.is_none() {
+            ty.push('?');
+        }
+        if let Some(value) = options.default {
+            let _ = write!(ty, " DEFAULT {value}");
+        }
+        return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` ADD `{cname}` {ty};"));
     }
 
     if u.starts_with("DROP INDEX ") || u.starts_with("DROP KEY ") {
@@ -825,7 +877,7 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         if idx_name.is_empty() {
             return SqlPlan::OkNoOp;
         }
-        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;")]);
+        return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;"));
     }
 
     if u.starts_with("DROP ") {
@@ -844,13 +896,16 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         if cname.is_empty() {
             return SqlPlan::OkNoOp;
         }
-        return SqlPlan::Hpql(vec![format!("ALTER TABLE `{tbl}` DROP COLUMN `{cname}`;")]);
+        return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP COLUMN `{cname}`;"));
     }
 
     SqlPlan::OkNoOp
 }
 
-fn map_mysql_type(raw: &str) -> String {
+fn map_mysql_type(raw: &str, unsigned: bool) -> String {
+    if let Some(ty) = hpql_lang::mysql::precise_type(raw, unsigned) {
+        return ty;
+    }
     if raw.starts_with("tinyint(1)") || raw == "bool" || raw == "boolean" {
         "bool".to_owned()
     } else if raw.starts_with("bigint") {
@@ -879,11 +934,11 @@ fn map_mysql_type(raw: &str) -> String {
 fn strip_leading_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("/*") {
-            if let Some(end) = rest.find("*/") {
-                s = &rest[end + 2..];
-                continue;
-            }
+        if let Some(rest) = s.strip_prefix("/*")
+            && let Some(end) = rest.find("*/")
+        {
+            s = &rest[end + 2..];
+            continue;
         }
         if let Some(rest) = s.strip_prefix("--") {
             if let Some(nl) = rest.find('\n') {
@@ -930,7 +985,8 @@ fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 _ if depth == 0 && i + kw_bytes.len() <= bytes.len() => {
-                    let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                     let next_ok = i + kw_bytes.len() == bytes.len()
                         || !(bytes[i + kw_bytes.len()].is_ascii_alphanumeric()
                             || bytes[i + kw_bytes.len()] == b'_');
@@ -1081,7 +1137,12 @@ fn extract_select_col_names(sql: &str) -> Vec<String> {
             if let Some(as_pos) = find_top_level_kw(t, "AS") {
                 t[as_pos + 2..].trim().trim_matches('`').to_owned()
             } else {
-                t.rsplit('.').next().unwrap_or(t).trim().trim_matches('`').to_owned()
+                t.rsplit('.')
+                    .next()
+                    .unwrap_or(t)
+                    .trim()
+                    .trim_matches('`')
+                    .to_owned()
             }
         })
         .filter(|c| !c.is_empty())
@@ -1122,14 +1183,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn placeholders_preserve_utf8_and_quoted_question_marks() {
+        let sql = "INSERT INTO `blå?` (txt, n) VALUES ('Grüße? 🌍', ?), ('a''?b', ?)";
+        assert_eq!(count_placeholders(sql), 2);
+        assert_eq!(
+            replace_placeholders(sql),
+            "INSERT INTO `blå?` (txt, n) VALUES ('Grüße? 🌍', $p1), ('a''?b', $p2)"
+        );
+    }
+
+    #[test]
+    fn unsupported_transaction_controls_are_rejected() {
+        for sql in [
+            "SET autocommit=0",
+            "ROLLBACK TO SAVEPOINT x",
+            "START TRANSACTION READ ONLY",
+        ] {
+            assert_eq!(plan_sql(sql), SqlPlan::UnsupportedTransaction);
+        }
+    }
+
+    #[test]
     fn translates_xorm_select_limit_comma_and_self_qualifier() {
         let sql = "SELECT `repository`.`id`, `repository`.`name` FROM `repository` WHERE `repository`.`owner_id` = ? ORDER BY `id` DESC LIMIT 10, 20";
         assert_eq!(
             plan_sql(sql),
-            SqlPlan::Hpql(vec![
-                "GET `repository` WHERE `owner_id` = $p1 ORDER BY `id` DESC LIMIT 20 OFFSET 10 SELECT `id`, `name`;".to_owned()
-            ])
+            SqlPlan::Hpql("GET `repository` WHERE `owner_id` = $p1 ORDER BY `id` DESC LIMIT 20 OFFSET 10 SELECT `id`, `name`;".to_owned())
         );
+    }
+
+    #[test]
+    fn translates_counter_upsert_as_a_single_put() {
+        assert_eq!(
+            plan_sql("INSERT INTO issue_index (group_id, max_index) VALUES (?,1) ON DUPLICATE KEY UPDATE max_index = max_index+1"),
+            SqlPlan::Hpql("PUT issue_index { group_id: $p1, max_index: 1 } ON CONFLICT UPDATE { max_index = max_index+1 };".into())
+        );
+        assert_eq!(
+            plan_sql("insert into t (id, x) values (?, 'a,b'), (?, 'c') on duplicate key update x = 'VALUES?', n = n + ?"),
+            SqlPlan::Hpql("PUT t { id: $p1, x: 'a,b' }, { id: $p2, x: 'c' } ON CONFLICT UPDATE { x = 'VALUES?', n = n + $p3 };".into())
+        );
+        for sql in [
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE n=VALUES(n)",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE n=",
+            "INSERT INTO t (id) VALUES (1) RETURNING id",
+            "INSERT IGNORE INTO t (id) VALUES (1)",
+        ] {
+            assert!(translate_insert(sql).is_none());
+        }
     }
 
     #[test]
@@ -1137,26 +1237,19 @@ mod tests {
         let ins = "INSERT INTO `action_run` (`repo_id`, `title`) VALUES (?, ?), (?, ?)";
         assert_eq!(
             plan_sql(ins),
-            SqlPlan::Hpql(vec![
-                "PUT `action_run` { `repo_id`: $p1, `title`: $p2 };".to_owned(),
-                "PUT `action_run` { `repo_id`: $p3, `title`: $p4 };".to_owned(),
-            ])
+            SqlPlan::Hpql("PUT `action_run` { `repo_id`: $p1, `title`: $p2 }, { `repo_id`: $p3, `title`: $p4 };".to_owned())
         );
 
         let upd = "UPDATE `action_task_step` SET `status` = ?, `log_length` = `log_length` + 1 WHERE `id` = ?";
         assert_eq!(
             plan_sql(upd),
-            SqlPlan::Hpql(vec![
-                "UPDATE `action_task_step` WHERE `id` = $p2 SET `status` = $p1, `log_length` = `log_length` + 1;".to_owned()
-            ])
+            SqlPlan::Hpql("UPDATE `action_task_step` WHERE `id` = $p2 SET `status` = $p1, `log_length` = `log_length` + 1;".to_owned())
         );
 
         let sub = "SELECT name FROM `repository` WHERE id IN (SELECT repo_id FROM `action_run` WHERE status = ?)";
         assert_eq!(
             plan_sql(sub),
-            SqlPlan::Hpql(vec![
-                "GET `repository` WHERE id IN (GET `action_run` WHERE status = $p1 SELECT repo_id) SELECT name;".to_owned()
-            ])
+            SqlPlan::Hpql("GET `repository` WHERE id IN (GET `action_run` WHERE status = $p1 SELECT repo_id) SELECT name;".to_owned())
         );
     }
 
@@ -1167,13 +1260,12 @@ mod tests {
             SqlPlan::ShowCollation
         );
         assert_eq!(
-            plan_sql("SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?"),
+            plan_sql(
+                "SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?"
+            ),
             SqlPlan::InfoSchemata
         );
-        assert_eq!(
-            plan_sql("SET NAMES utf8mb4"),
-            SqlPlan::OkNoOp
-        );
+        assert_eq!(plan_sql("SET NAMES utf8mb4"), SqlPlan::OkNoOp);
         assert_eq!(
             count_placeholders("SELECT * FROM t WHERE a = ? AND b = 'why?' AND c = ?"),
             2
@@ -1185,25 +1277,39 @@ mod tests {
         let actions_sql = "SELECT `id`, `name` FROM `action_runner` WHERE ((repo_id=?) OR owner_id=(SELECT owner_id FROM repository WHERE id=?)) AND last_online>? AND (`deleted`=? OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 1797342841 THEN 2 WHEN last_active <= 1797342891 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC";
         assert_eq!(
             plan_sql(actions_sql),
-            SqlPlan::Hpql(vec![
-                "GET `action_runner` WHERE ((repo_id=$p1) OR owner_id=(GET repository WHERE id=$p2 SELECT owner_id)) AND last_online>$p3 AND (`deleted`=$p4 OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 1797342841 THEN 2 WHEN last_active <= 1797342891 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC SELECT `id`, `name`;".to_owned()
-            ])
+            SqlPlan::Hpql("GET `action_runner` WHERE ((repo_id=$p1) OR owner_id=(GET repository WHERE id=$p2 SELECT owner_id)) AND last_online>$p3 AND (`deleted`=$p4 OR `deleted` IS NULL) ORDER BY CASE WHEN last_online <= 1797342841 THEN 2 WHEN last_active <= 1797342891 THEN 1 ELSE 0 END ASC, is_disabled ASC, last_online DESC, id ASC SELECT `id`, `name`;".to_owned())
         );
 
         let reviews_sql = "SELECT * FROM `review` AS `latest` INNER JOIN (SELECT max(id) as id FROM review WHERE issue_id IN (?,?) AND `type` IN (?,?) AND dismissed=? AND original_author_id=? AND reviewer_team_id=? GROUP BY issue_id, reviewer_id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC";
         assert_eq!(
             plan_sql(reviews_sql),
-            SqlPlan::Hpql(vec![
-                "GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN ($p1,$p2) AND `type` IN ($p3,$p4) AND dismissed=$p5 AND original_author_id=$p6 AND reviewer_team_id=$p7 GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC SELECT *;".to_owned()
-            ])
+            SqlPlan::Hpql("GET `review` AS `latest` INNER JOIN (GET review WHERE issue_id IN ($p1,$p2) AND `type` IN ($p3,$p4) AND dismissed=$p5 AND original_author_id=$p6 AND reviewer_team_id=$p7 GROUP BY issue_id, reviewer_id SELECT max(id) as id) `review` ON latest.id = review.id ORDER BY latest.updated_unix ASC SELECT *;".to_owned())
         );
 
         let activity_sql = "SELECT count(distinct `release`.publisher_id) as `count` FROM `release` WHERE (`release`.repo_id = ?) AND (`release`.is_draft = ?) AND (`release`.published_unix >= ?) LIMIT 1";
         assert_eq!(
             plan_sql(activity_sql),
-            SqlPlan::Hpql(vec![
-                "GET `release` WHERE (repo_id = $p1) AND (is_draft = $p2) AND (published_unix >= $p3) LIMIT 1 SELECT count(distinct publisher_id) as `count`;".to_owned()
-            ])
+            SqlPlan::Hpql("GET `release` WHERE (repo_id = $p1) AND (is_draft = $p2) AND (published_unix >= $p3) LIMIT 1 SELECT count(distinct publisher_id) as `count`;".to_owned())
+        );
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn translation_depth_and_parameters_are_bounded() {
+        let sql = format!(
+            "SELECT * FROM t WHERE id IN {}1{}",
+            "(SELECT id FROM t WHERE id IN ".repeat(17),
+            ")".repeat(17)
+        );
+        assert_eq!(plan_sql(&sql), SqlPlan::TooComplex);
+        assert_eq!(plan_sql(&"?, ".repeat(4097)), SqlPlan::TooComplex);
+        assert_ne!(
+            plan_sql(&format!("SELECT '{}' FROM t", "?, ".repeat(17000))),
+            SqlPlan::TooComplex
         );
     }
 }

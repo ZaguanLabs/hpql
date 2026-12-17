@@ -42,7 +42,9 @@ pub(crate) fn translate_mariadb_dump(sql: &str) -> MariadbImportReport {
         }
         if let Some(pos) = upper.find("CREATE TABLE") {
             let block = &trimmed[pos..];
-            if let Some((table_ddl, idx_count, fk_count)) = parse_create_table(block) {
+            if let Some((table_ddl, idx_count, fk_count)) =
+                parse_create_table(block, &mut report.warnings)
+            {
                 report.tables += 1;
                 report.indexes += idx_count;
                 report.foreign_keys += fk_count;
@@ -55,7 +57,7 @@ pub(crate) fn translate_mariadb_dump(sql: &str) -> MariadbImportReport {
     report
 }
 
-fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
+fn parse_create_table(block: &str, warnings: &mut Vec<String>) -> Option<(String, usize, usize)> {
     let open = block.find('(')?;
     let close = block.rfind(')')?;
     let header = &block[..open];
@@ -67,7 +69,7 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     let body = &block[open + 1..close];
 
     let mut pk_cols: Vec<String> = Vec::new();
-    let mut cols: Vec<(String, String, bool, bool)> = Vec::new();
+    let mut cols = Vec::new();
     let mut indexes: Vec<(String, Vec<String>, bool)> = Vec::new();
     let mut fks: Vec<(String, String, String, &'static str)> = Vec::new();
 
@@ -93,10 +95,9 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
             && !upper.starts_with("CHECK")
             && !upper.starts_with("FULLTEXT")
             && !upper.starts_with("SPATIAL")
+            && let Some(col) = parse_column_line(line, &table_name, warnings)
         {
-            if let Some(col) = parse_column_line(line) {
-                cols.push(col);
-            }
+            cols.push(col);
         }
     }
 
@@ -106,19 +107,30 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     let mut pk_emitted = false;
     let is_composite_pk = pk_cols.len() > 1;
 
-    for (name, ty, nullable, auto_inc) in &cols {
-        let is_single_pk = !is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|pk| pk == name);
-        let null_mark = if *nullable && !is_single_pk { "?" } else { "" };
+    for (name, ty, options) in &cols {
+        let is_single_pk =
+            !is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|pk| pk == name);
+        let null_mark = if !options.not_null && !is_single_pk {
+            "?"
+        } else {
+            ""
+        };
         let mut line = format!("  `{name}` {ty}{null_mark}");
         if is_single_pk {
             line.push_str(" PRIMARY KEY");
             pk_emitted = true;
         }
-        if *auto_inc {
+        if let Some(value) = options.default {
+            let _ = write!(line, " DEFAULT {value}");
+        }
+        if options.auto_increment {
             line.push_str(" AUTO_INCREMENT");
         }
         if let Some((_, tgt_tbl, tgt_col, on_del)) = fks.iter().find(|(c, _, _, _)| c == name) {
-            let _ = write!(line, " REFERENCES `{tgt_tbl}`(`{tgt_col}`) ON DELETE {on_del}");
+            let _ = write!(
+                line,
+                " REFERENCES `{tgt_tbl}`(`{tgt_col}`) ON DELETE {on_del}"
+            );
         }
         items.push(line);
     }
@@ -148,13 +160,14 @@ fn parse_create_table(block: &str) -> Option<(String, usize, usize)> {
     Some((out, idx_count, fks.len()))
 }
 
-fn parse_column_line(line: &str) -> Option<(String, String, bool, bool)> {
+fn parse_column_line<'a>(
+    line: &'a str,
+    table: &str,
+    warnings: &mut Vec<String>,
+) -> Option<(String, String, hpql_lang::mysql::ColumnOptions<'a>)> {
     let mut parts = line.split_whitespace();
     let name = parts.next()?.trim_matches('`').to_owned();
     let raw_type = parts.next()?.to_ascii_lowercase();
-    let rest_upper = line.to_ascii_uppercase();
-    let nullable = !rest_upper.contains("NOT NULL");
-    let auto_inc = rest_upper.contains("AUTO_INCREMENT");
 
     let hpql_ty = if raw_type.starts_with("tinyint(1)") {
         "bool".to_owned()
@@ -182,7 +195,19 @@ fn parse_column_line(line: &str) -> Option<(String, String, bool, bool)> {
         "str".to_owned()
     };
 
-    Some((name, hpql_ty, nullable, auto_inc))
+    let opts = hpql_lang::mysql::column_options(line).unwrap_or_else(|_| {
+        warnings.push(format!(
+            "verify unsupported column attributes on {table}.{name}"
+        ));
+        let upper = line.to_ascii_uppercase();
+        hpql_lang::mysql::ColumnOptions {
+            not_null: upper.contains("NOT NULL"),
+            auto_increment: upper.contains("AUTO_INCREMENT"),
+            ..Default::default()
+        }
+    });
+    let hpql_ty = hpql_lang::mysql::precise_type(&raw_type, opts.unsigned).unwrap_or(hpql_ty);
+    Some((name, hpql_ty, opts))
 }
 
 fn extract_index_name(line: &str) -> Option<String> {

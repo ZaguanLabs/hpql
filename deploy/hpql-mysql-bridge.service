@@ -6,24 +6,28 @@ Requires=hpqld.service
 [Service]
 Type=simple
 User=hpql
-Group=hpql
-# Optional legacy single-user env file (not required once users exist in hpqld via CREATE USER / GRANT).
-EnvironmentFile=-/etc/hpqld/mysql-bridge.env
+Group=hpql-clients
+UMask=0117
+InaccessiblePaths=/etc/hpqld /var/lib/hpqld
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/hpqld/hpql.sock ] && exit 0; sleep 0.1; done; exit 1'
 ExecStart=/usr/local/bin/hpql-mysql-bridge \
   --mysql-socket /run/hpqld/mysql.sock \
-  --socket-mode 0777 \
+  --socket-mode 0660 \
   --hpql-socket /run/hpqld/hpql.sock
+
+# Size these for the host and measured application peaks before deployment.
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
 
 Restart=on-failure
 RestartSec=2s
+# Drain the bridge before its hpqld dependency stops.
+TimeoutStopSec=45s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-RuntimeDirectory=hpqld
-RuntimeDirectoryMode=0755
-RuntimeDirectoryPreserve=yes
 ReadWritePaths=/run/hpqld
 
 [Install]

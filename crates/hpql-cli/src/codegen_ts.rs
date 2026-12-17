@@ -48,13 +48,20 @@ fn emit_table_interface(tbl: &TableDef, out: &mut String) {
 fn map_col_type(ty: &ColumnType) -> String {
     match ty {
         ColumnType::Bool => "boolean".to_owned(),
-        ColumnType::I32 | ColumnType::F64 | ColumnType::Date => "number".to_owned(),
+        ColumnType::I16
+        | ColumnType::U32
+        | ColumnType::I32
+        | ColumnType::F64
+        | ColumnType::Date => "number".to_owned(),
         ColumnType::I64 | ColumnType::Timestamp => "number | bigint".to_owned(),
         ColumnType::Decimal { .. }
         | ColumnType::Str { .. }
+        | ColumnType::Char(_)
+        | ColumnType::MediumText
+        | ColumnType::LongText
         | ColumnType::Uuid
         | ColumnType::Uuid7 => "string".to_owned(),
-        ColumnType::Bytes => "Uint8Array".to_owned(),
+        ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_) => "Uint8Array".to_owned(),
         ColumnType::Enum(variants) => variants
             .iter()
             .map(|v| format!("'{v}'"))

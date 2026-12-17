@@ -2,10 +2,12 @@
 
 //! Query planner, executor, multi-database catalog, and `MariaDB`-style RBAC for `hpql`.
 
+mod access;
 pub mod catalog;
 pub mod eval;
 pub mod exec;
 pub mod locks;
+mod transaction;
 
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
 pub use eval::{Params, RowMap};
@@ -83,19 +85,41 @@ mod tests {
             &p,
         )?;
 
-        engine.execute_str(&mut s, "PUT users { id: 1, email: 'alice@giggin.es', name: 'Alice' };", &p)?;
-        engine.execute_str(&mut s, "PUT orders { id: 100, user_id: 1, status: 'paid', total_cents: 5000 };", &p)?;
-        engine.execute_str(&mut s, "PUT orders { id: 101, user_id: 1, status: 'paid', total_cents: 9000 };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT users { id: 1, email: 'alice@giggin.es', name: 'Alice' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT orders { id: 100, user_id: 1, status: 'paid', total_cents: 5000 };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT orders { id: 101, user_id: 1, status: 'paid', total_cents: 9000 };",
+            &p,
+        )?;
 
         // FK check: missing parent fails.
-        assert!(engine.execute_str(&mut s, "PUT orders { id: 102, user_id: 999, status: 'paid', total_cents: 100 };", &p).is_err());
+        assert!(
+            engine
+                .execute_str(
+                    &mut s,
+                    "PUT orders { id: 102, user_id: 999, status: 'paid', total_cents: 100 };",
+                    &p
+                )
+                .is_err()
+        );
 
         // Strict no-silent-scan guardrail.
         assert!(matches!(
             engine.execute_str(&mut s, "GET users WHERE name = 'Alice';", &p),
             Err(HpqlError::UnindexedQuery { .. })
         ));
-        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, "GET users SCAN WHERE name = 'Alice';", &p)? else {
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET users SCAN WHERE name = 'Alice';", &p)?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows.len(), 1);
@@ -137,7 +161,9 @@ mod tests {
 
         // FK ON DELETE CASCADE removes child orders.
         engine.execute_str(&mut s, "DELETE users WHERE id = 1;", &p)?;
-        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, "GET orders WHERE user_id = 1;", &p)? else {
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET orders WHERE user_id = 1;", &p)?
+        else {
             panic!("expected rows");
         };
         assert!(rows.is_empty());
@@ -167,9 +193,21 @@ mod tests {
             &p,
         )?;
 
-        engine.execute_str(&mut s, "PUT products { id: 1, name: 'Guitar', in_stock: true, embedding: [1.0, 0.0, 0.0] };", &p)?;
-        engine.execute_str(&mut s, "PUT products { id: 2, name: 'Drums', in_stock: false, embedding: [0.99, 0.01, 0.0] };", &p)?;
-        engine.execute_str(&mut s, "PUT products { id: 3, name: 'Synth', in_stock: true, embedding: [0.8, 0.2, 0.0] };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT products { id: 1, name: 'Guitar', in_stock: true, embedding: [1.0, 0.0, 0.0] };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT products { id: 2, name: 'Drums', in_stock: false, embedding: [0.99, 0.01, 0.0] };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT products { id: 3, name: 'Synth', in_stock: true, embedding: [0.8, 0.2, 0.0] };",
+            &p,
+        )?;
 
         let QueryResult::Rows { rows, .. } = engine.execute_str(
             &mut s,
@@ -182,8 +220,14 @@ mod tests {
         assert_eq!(rows[0].values[1], Value::Str("Guitar".to_owned()));
         assert_eq!(rows[1].values[1], Value::Str("Synth".to_owned()));
 
-        engine.execute_str(&mut s, "PUT sessions { token: 'expired', expires_at: 1 };", &p)?;
-        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, "GET sessions WHERE token = 'expired';", &p)? else {
+        engine.execute_str(
+            &mut s,
+            "PUT sessions { token: 'expired', expires_at: 1 };",
+            &p,
+        )?;
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET sessions WHERE token = 'expired';", &p)?
+        else {
             panic!("expected rows");
         };
         assert!(rows.is_empty());
@@ -209,7 +253,11 @@ mod tests {
 
         // Update + insert inside a transaction, then ROLLBACK.
         engine.execute_str(&mut s, "BEGIN;", &p)?;
-        engine.execute_str(&mut s, "UPDATE accounts WHERE id = 1 SET balance = 500;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "UPDATE accounts WHERE id = 1 SET balance = 500;",
+            &p,
+        )?;
         engine.execute_str(
             &mut s,
             "PUT accounts { id: 2, email: 'b@giggin.es', balance: 500 };",
@@ -229,14 +277,19 @@ mod tests {
             &mut s,
             "GET accounts WHERE email = 'b@giggin.es' SELECT id;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert!(rows.is_empty());
 
         // Now COMMIT succeeds and persists.
         engine.execute_str(&mut s, "BEGIN;", &p)?;
-        engine.execute_str(&mut s, "UPDATE accounts WHERE id = 1 SET balance = 750;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "UPDATE accounts WHERE id = 1 SET balance = 750;",
+            &p,
+        )?;
         engine.execute_str(&mut s, "COMMIT;", &p)?;
 
         let QueryResult::Rows { rows, .. } =
@@ -259,11 +312,7 @@ mod tests {
             "TABLE listings { id i64 PRIMARY KEY, title str };",
             &p,
         )?;
-        engine.execute_str(
-            &mut s,
-            "PUT listings { id: 1, title: 'Fender Strat' };",
-            &p,
-        )?;
+        engine.execute_str(&mut s, "PUT listings { id: 1, title: 'Fender Strat' };", &p)?;
 
         // Unindexed lookup on `title` is rejected in strict mode before ALTER TABLE.
         assert!(matches!(
@@ -282,7 +331,8 @@ mod tests {
             &mut s,
             "GET listings WHERE title = 'Fender Strat' SELECT id, title, notes;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows.len(), 1);
@@ -308,7 +358,11 @@ mod tests {
         // Session A locks row 1 with FOR UPDATE inside BEGIN..COMMIT.
         let mut s_a = Session::default();
         engine.execute_str(&mut s_a, "BEGIN;", &p)?;
-        engine.execute_str(&mut s_a, "GET inventory WHERE id = 1 FOR UPDATE SELECT qty;", &p)?;
+        engine.execute_str(
+            &mut s_a,
+            "GET inventory WHERE id = 1 FOR UPDATE SELECT qty;",
+            &p,
+        )?;
 
         // Session B tries to lock row 1 concurrently; it must wait until A commits and see qty=7.
         let eng_b = Arc::clone(&engine);
@@ -320,7 +374,8 @@ mod tests {
                 &mut s_b,
                 "GET inventory WHERE id = 1 FOR UPDATE SELECT qty;",
                 &pb,
-            )? else {
+            )?
+            else {
                 panic!("expected rows");
             };
             eng_b.execute_str(&mut s_b, "COMMIT;", &pb)?;
@@ -360,13 +415,22 @@ mod tests {
             &mut s,
             "PUT `repository` { owner_id: 10, name: 'hpql-core' } RETURN id;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows[0].values[0], Value::I64(1));
 
-        engine.execute_str(&mut s, "PUT `repository` { owner_id: 10, name: 'giggin-web' };", &p)?;
-        engine.execute_str(&mut s, "PUT `repository` { owner_id: 20, name: 'hpql-go' };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT `repository` { owner_id: 10, name: 'giggin-web' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT `repository` { owner_id: 20, name: 'hpql-go' };",
+            &p,
+        )?;
         engine.execute_str(&mut s, "PUT `runner_access` { repo_id: 1 };", &p)?;
         engine.execute_str(&mut s, "PUT `runner_access` { repo_id: 3 };", &p)?;
 
@@ -387,7 +451,8 @@ mod tests {
             &mut s,
             "GET DISTINCT `repository` WHERE id NOT IN (2) SELECT owner_id;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows.len(), 2);
@@ -396,7 +461,8 @@ mod tests {
             &mut s,
             "GET `repository` GROUP BY owner_id HAVING COUNT(*) > 1 SELECT owner_id, COUNT(*);",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows.len(), 1);
@@ -436,11 +502,9 @@ mod tests {
         // Verify PUT stores and reads back bit-for-bit identically and reports last_insert_id.
         let mut params = Params::new();
         params.insert("yaml".to_owned(), Value::Str(yaml_blob.clone()));
-        let QueryResult::Rows { last_insert_id, .. } = engine.execute_str(
-            &mut s,
-            "PUT action_run { workflow_yaml: $yaml };",
-            &params,
-        )? else {
+        let QueryResult::Rows { last_insert_id, .. } =
+            engine.execute_str(&mut s, "PUT action_run { workflow_yaml: $yaml };", &params)?
+        else {
             panic!("expected rows");
         };
         assert_eq!(last_insert_id, Some(1));
@@ -449,7 +513,8 @@ mod tests {
             &mut s,
             "GET action_run WHERE id = 1 SELECT workflow_yaml;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows[0].values[0], Value::Str(yaml_blob));
@@ -484,7 +549,8 @@ mod tests {
             &mut s,
             "GET items WHERE id = 1 SELECT id, title, count, tag;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(
@@ -521,7 +587,11 @@ mod tests {
         )?;
         engine.execute_str(&mut s, "PUT repository { id: 1, num_issues: 1 };", &p)?;
         engine.execute_str(&mut s, "PUT repository { id: 2, num_issues: 99 };", &p)?;
-        engine.execute_str(&mut s, "PUT issue { id: 10, repo_id: 1, is_pull: false };", &p)?;
+        engine.execute_str(
+            &mut s,
+            "PUT issue { id: 10, repo_id: 1, is_pull: false };",
+            &p,
+        )?;
 
         // Correlated scalar subquery: only repo 2 has mismatched num_issues (99 != 0).
         let QueryResult::Rows { rows, .. } = engine.execute_str(
@@ -592,7 +662,8 @@ mod tests {
             &mut s,
             "EXPLAIN GET commit_status WHERE repo_id = 54 AND sha = 'aaa' SELECT id, state;",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected explain");
         };
         assert!(plan1.contains("idx_sha"), "expected idx_sha, got: {plan1}");

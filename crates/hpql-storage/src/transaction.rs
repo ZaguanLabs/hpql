@@ -1,0 +1,195 @@
+//! A transaction pins a read snapshot and stages only changed keys. Reads record
+//! dependencies so the writer can detect changed values and phantoms, including
+//! changes made by earlier requests in the same group commit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use hpql_core::HpqlError;
+use hpql_core::budget::{charge, retain};
+
+use crate::{BatchOp, KvPairs, ReadView, RowScan, RowVisitor};
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Read {
+    Key(String, Vec<u8>),
+    Prefix(String, Vec<u8>),
+}
+
+pub(crate) struct Change {
+    pub(crate) value: Option<Vec<u8>>,
+    // The retained budget covers the largest replacement for this key.
+    reserved: usize,
+}
+
+type Changes = BTreeMap<String, BTreeMap<Vec<u8>, Change>>;
+
+pub struct Transaction {
+    pub(crate) snapshot: Box<dyn ReadView>,
+    pub(crate) reads: Mutex<BTreeSet<Read>>,
+    pub(crate) changes: Changes,
+    pub(crate) revision: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl std::fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("modified_tables", &self.changes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transaction {
+    /// Access the original committed state without building a validation set.
+    pub fn snapshot(&self) -> &dyn ReadView {
+        self.snapshot.as_ref()
+    }
+
+    pub fn new(snapshot: Box<dyn ReadView>) -> Self {
+        Self {
+            snapshot,
+            reads: Mutex::default(),
+            changes: Changes::default(),
+            revision: None,
+        }
+    }
+
+    pub fn is_current(
+        &self,
+        live: &dyn ReadView,
+        table: &str,
+        key: &[u8],
+    ) -> Result<bool, HpqlError> {
+        Ok(self.snapshot.get(table, key)? == live.get(table, key)?)
+    }
+
+    pub fn has_writes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        for op in ops {
+            let (table, key, value) = match op {
+                BatchOp::Put { table, key, value } => (table, key, Some(value)),
+                BatchOp::Delete { table, key } => (table, key, None),
+            };
+            let bytes = value.as_ref().map_or(0, Vec::capacity);
+            if let Some(slot) = self
+                .changes
+                .get_mut(&table)
+                .and_then(|rows| rows.get_mut(&key))
+            {
+                retain(bytes.saturating_sub(slot.reserved))?;
+                slot.reserved = slot.reserved.max(bytes);
+                slot.value = value;
+                continue;
+            }
+            retain(128 + table.len() + key.len() + bytes)?;
+            self.track(Read::Key(table.clone(), key.clone()))?;
+            self.changes.entry(table).or_default().insert(
+                key,
+                Change {
+                    value,
+                    reserved: bytes,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn track(&self, read: Read) -> Result<(), HpqlError> {
+        let (Read::Key(table, key) | Read::Prefix(table, key)) = &read;
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
+        if !reads.contains(&read) {
+            retain(96 + table.len() + key.len())?;
+            reads.insert(read);
+        }
+        Ok(())
+    }
+}
+
+impl ReadView for Transaction {
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
+        if let Some(Change { value, .. }) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+            charge(value.as_ref().map_or(0, Vec::len), 1)?;
+            return Ok(value.clone());
+        }
+        self.track(Read::Key(table.to_owned(), key.to_vec()))?;
+        self.snapshot.get(table, key)
+    }
+
+    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
+        self.track(Read::Prefix(table.to_owned(), prefix.to_vec()))?;
+        let rows = self.snapshot.scan_prefix(table, prefix)?;
+        let Some(changes) = self.changes.get(table) else {
+            return Ok(rows);
+        };
+        let mut merged: BTreeMap<_, _> = rows.into_iter().collect();
+        for (key, Change { value, .. }) in changes.range::<[u8], _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if let Some(value) = value {
+                charge(96 + key.len() + value.len(), 1)?;
+                merged.insert(key.clone(), value.clone());
+            } else {
+                merged.remove(key);
+            }
+        }
+        Ok(merged.into_iter().collect())
+    }
+
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        self.track(Read::Prefix(table.into(), Vec::new()))?;
+        let mut count = self.snapshot.row_count(table)?;
+        if let Some(changes) = self.changes.get(table) {
+            for (key, Change { value, .. }) in changes {
+                match (self.snapshot.get(table, key)?.is_some(), value.is_some()) {
+                    (true, false) => count -= 1,
+                    (false, true) => count += 1,
+                    _ => {}
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
+        if self.changes.contains_key(source) || self.changes.contains_key(scan.data) {
+            return scan.materialized(self, visitor);
+        }
+        self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+        self.snapshot.walk_rows(scan, &mut |key, raw| {
+            if scan.index.is_some() {
+                // A concurrent update can leave the secondary key unchanged.
+                self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+            }
+            visitor(key, raw)
+        })
+    }
+
+    fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
+        if !self.changes.contains_key(table) {
+            self.track(Read::Prefix(table.to_owned(), Vec::new()))?;
+            return self.snapshot.scan_window(table, offset, limit);
+        }
+        Ok(self
+            .scan_all(table)?
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect())
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
+        self.scan_prefix(table, &[])
+    }
+}

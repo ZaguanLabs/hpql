@@ -6,7 +6,6 @@
 use std::io;
 
 use hpql_core::{Row, Value};
-use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const SERVER_VERSION: &str = "10.11.18-MariaDB-hpql";
@@ -64,25 +63,45 @@ pub(crate) struct ClientHandshake {
     pub database: Option<String>,
 }
 
-/// Reads a single `MySQL` packet, returning `(seq_id, payload)` or `Ok(None)` on clean EOF.
-pub(crate) async fn read_packet<R: AsyncRead + Unpin>(
+pub(crate) async fn read_handshake_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let Some((seq, len)) = read_packet_header(reader, 64 * 1024).await? else {
+        return Ok(None);
+    };
+    Ok(Some((seq, read_body(reader, len).await?)))
+}
+
+pub(crate) async fn read_packet_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Option<(u8, usize)>> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
-    let len = usize::from(header[0])
-        | (usize::from(header[1]) << 8)
-        | (usize::from(header[2]) << 16);
-    let seq = header[3];
+    let len =
+        usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized MySQL packet",
+        ));
+    }
+    Ok(Some((header[3], len)))
+}
+
+pub(crate) async fn read_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> io::Result<Vec<u8>> {
     let mut payload = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut payload).await?;
     }
-    Ok(Some((seq, payload)))
+    Ok(payload)
 }
 
 /// Writes a single `MySQL` packet with the given sequence ID and payload.
@@ -93,6 +112,12 @@ pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
     payload: &[u8],
 ) -> io::Result<()> {
     let len = payload.len();
+    if len >= 0x00ff_ffff {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "multi-packet responses unsupported",
+        ));
+    }
     let header = [
         (len & 0xFF) as u8,
         ((len >> 8) & 0xFF) as u8,
@@ -102,23 +127,6 @@ pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
     writer.flush().await
-}
-
-/// Generates a deterministic-looking but fresh 20-byte ASCII-safe auth scramble salt.
-pub(crate) fn generate_salt(conn_id: u32) -> [u8; 20] {
-    let mut hasher = Sha1::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    hasher.update(now.to_le_bytes());
-    hasher.update(conn_id.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut salt = [0u8; 20];
-    for (i, &b) in digest.iter().enumerate() {
-        // Avoid NUL bytes in MySQL handshake scramble.
-        salt[i] = if b == 0 { 0x41 } else { b };
-    }
-    salt
 }
 
 /// Sends `Protocol::HandshakeV10` advertising `mysql_native_password`.
@@ -168,36 +176,27 @@ pub(crate) fn parse_client_handshake(payload: &[u8]) -> io::Result<ClientHandsha
     let client_flags = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let mut pos = 32; // skip flags(4) + max_packet(4) + charset(1) + reserved(23)
 
-    let username = read_nul_string(payload, &mut pos);
-
-    let auth_response = if (client_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
-        let len = usize::try_from(read_lenenc_int(payload, &mut pos)?).unwrap_or(0);
-        if pos + len > payload.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated auth response",
-            ));
-        }
-        let data = payload[pos..pos + len].to_vec();
-        pos += len;
-        data
+    let username = read_nul_string(payload, &mut pos)?;
+    let len = if (client_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
+        read_lenenc_int(payload, &mut pos)?
     } else if (client_flags & CLIENT_SECURE_CONNECTION) != 0 {
-        if pos >= payload.len() {
-            Vec::new()
-        } else {
-            let len = usize::from(payload[pos]);
-            pos += 1;
-            let end = (pos + len).min(payload.len());
-            let data = payload[pos..end].to_vec();
-            pos = end;
-            data
-        }
+        u64::from(read_u8(payload, &mut pos)?)
     } else {
-        read_nul_string(payload, &mut pos).into_bytes()
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "secure handshake required",
+        ));
     };
+    if len != 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid authentication response",
+        ));
+    }
+    let auth_response = read_exact_bytes::<20>(payload, &mut pos)?.to_vec();
 
     let database = if (client_flags & CLIENT_CONNECT_WITH_DB) != 0 && pos < payload.len() {
-        let db = read_nul_string(payload, &mut pos);
+        let db = read_nul_string(payload, &mut pos)?;
         if db.is_empty() { None } else { Some(db) }
     } else {
         None
@@ -208,33 +207,6 @@ pub(crate) fn parse_client_handshake(payload: &[u8]) -> io::Result<ClientHandsha
         auth_response,
         database,
     })
-}
-
-/// Verifies a `mysql_native_password` client scramble against `expected_password`.
-pub(crate) fn verify_native_password(
-    expected_password: &str,
-    salt: &[u8; 20],
-    client_resp: &[u8],
-) -> bool {
-    if expected_password.is_empty() {
-        return client_resp.is_empty();
-    }
-    if client_resp.len() != 20 {
-        return false;
-    }
-    let stage1 = Sha1::digest(expected_password.as_bytes());
-    let stage2 = Sha1::digest(stage1);
-    let mut h = Sha1::new();
-    h.update(salt);
-    h.update(stage2);
-    let scramble_mask = h.finalize();
-
-    let mut diff = 0u8;
-    for i in 0..20 {
-        let expected_byte = stage1[i] ^ scramble_mask[i];
-        diff |= expected_byte ^ client_resp[i];
-    }
-    diff == 0
 }
 
 pub(crate) async fn write_ok<W: AsyncWrite + Unpin>(
@@ -331,7 +303,11 @@ fn encode_column_def(schema: &str, name: &str, col_type: u8) -> Vec<u8> {
     p.extend_from_slice(&max_len.to_le_bytes());
     p.push(col_type);
     p.extend_from_slice(&0u16.to_le_bytes()); // flags
-    p.push(if col_type == MYSQL_TYPE_DOUBLE { 0x1F } else { 0 }); // decimals
+    p.push(if col_type == MYSQL_TYPE_DOUBLE {
+        0x1F
+    } else {
+        0
+    }); // decimals
     p.extend_from_slice(&[0u8; 2]); // filler
     p
 }
@@ -529,7 +505,7 @@ fn decode_binary_value(
         }
         MYSQL_TYPE_DATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
             let len = usize::from(read_u8(payload, pos)?);
-            if *pos + len > payload.len() {
+            if len > payload.len().saturating_sub(*pos) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated binary datetime",
@@ -541,16 +517,13 @@ fn decode_binary_value(
         }
         MYSQL_TYPE_TIME => {
             let len = usize::from(read_u8(payload, pos)?);
-            let end = (*pos + len).min(payload.len());
+            let end = pos.saturating_add(len).min(payload.len());
             *pos = end;
             Ok(Value::Str("00:00:00".to_owned()))
         }
-        MYSQL_TYPE_TINY_BLOB
-        | MYSQL_TYPE_MEDIUM_BLOB
-        | MYSQL_TYPE_LONG_BLOB
-        | MYSQL_TYPE_BLOB => {
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
             let len = usize::try_from(read_lenenc_int(payload, pos)?).unwrap_or(0);
-            if *pos + len > payload.len() {
+            if len > payload.len().saturating_sub(*pos) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated binary blob",
@@ -562,7 +535,7 @@ fn decode_binary_value(
         }
         _ => {
             let len = usize::try_from(read_lenenc_int(payload, pos)?).unwrap_or(0);
-            if *pos + len > payload.len() {
+            if len > payload.len().saturating_sub(*pos) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated binary string",
@@ -589,7 +562,9 @@ fn format_binary_datetime(raw: &[u8]) -> String {
         if raw.len() >= 11 {
             let micros = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
             if micros > 0 {
-                return format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{micros:06}");
+                return format!(
+                    "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{micros:06}"
+                );
             }
         }
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
@@ -869,16 +844,15 @@ fn read_exact_bytes<const N: usize>(payload: &[u8], pos: &mut usize) -> io::Resu
     Ok(out)
 }
 
-fn read_nul_string(payload: &[u8], pos: &mut usize) -> String {
-    let start = *pos;
-    while *pos < payload.len() && payload[*pos] != 0 {
-        *pos += 1;
-    }
-    let s = String::from_utf8_lossy(&payload[start..*pos]).into_owned();
-    if *pos < payload.len() {
-        *pos += 1; // consume NUL
-    }
-    s
+fn read_nul_string(payload: &[u8], pos: &mut usize) -> io::Result<String> {
+    let remaining = &payload[*pos..];
+    let len = remaining.iter().position(|&b| b == 0).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "unterminated handshake field")
+    })?;
+    let value = std::str::from_utf8(&remaining[..len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid handshake text"))?;
+    *pos += len + 1;
+    Ok(value.to_owned())
 }
 
 fn read_lenenc_int(payload: &[u8], pos: &mut usize) -> io::Result<u64> {
@@ -907,24 +881,6 @@ fn read_lenenc_int(payload: &[u8], pos: &mut usize) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn native_password_scramble_verifies_and_rejects_wrong_password() {
-        let salt = generate_salt(1);
-        let pw = "gitea-super-secret";
-        let s1 = Sha1::digest(pw.as_bytes());
-        let s2 = Sha1::digest(s1);
-        let mut h = Sha1::new();
-        h.update(salt);
-        h.update(s2);
-        let mask = h.finalize();
-        let mut resp = [0u8; 20];
-        for i in 0..20 {
-            resp[i] = s1[i] ^ mask[i];
-        }
-        assert!(verify_native_password(pw, &salt, &resp));
-        assert!(!verify_native_password("wrong", &salt, &resp));
-    }
 
     #[test]
     fn datetime_and_date_text_and_binary_round_trip() {

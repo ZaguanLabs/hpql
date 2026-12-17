@@ -3,8 +3,8 @@
 //! Recursive-descent parser for HPQL statements.
 
 use hpql_core::{
-    ColumnDef, ColumnType, FkAction, ForeignKeyDef, HpqlError, IndexDef, SortOrder, TableDef,
-    VectorIndexDef, VectorMetric,
+    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, HpqlError, IndexDef, SortOrder,
+    TableDef, VectorIndexDef, VectorMetric,
 };
 
 use crate::ast::{
@@ -15,7 +15,10 @@ use crate::{Token, TokenKind, tokenize};
 
 /// Parses a single HPQL statement from source text.
 pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
-    let tokens = tokenize(input)?;
+    if input.len() > 1024 * 1024 {
+        return Err(HpqlError::ResourceLimit("statement exceeds 1 MiB".into()));
+    }
+    let tokens = crate::tokenize_limited(input, 32_768)?;
     let mut parser = Parser::new(&tokens);
     let stmt = parser.parse_stmt()?;
     parser.eat_kind(&TokenKind::Semicolon);
@@ -40,11 +43,45 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
+    operators: usize,
 }
 
 impl<'a> Parser<'a> {
     const fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+            operators: 0,
+        }
+    }
+
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, HpqlError>,
+    ) -> Result<T, HpqlError> {
+        if self.depth >= 16 {
+            return Err(HpqlError::ResourceLimit(
+                "statement nesting limit exceeded".into(),
+            ));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    // Left-associative loops also build recursive trees. Bound them before
+    // constructing nodes, including when a later parse error drops the tree.
+    fn binary_operator(&mut self) -> Result<(), HpqlError> {
+        self.operators += 1;
+        if self.operators > 64 {
+            return Err(HpqlError::ResourceLimit(
+                "expression operator limit exceeded".into(),
+            ));
+        }
+        Ok(())
     }
 
     const fn is_eof(&self) -> bool {
@@ -206,7 +243,7 @@ impl<'a> Parser<'a> {
             return Ok(Statement::SetOption { key, value });
         }
         if self.eat_kw("EXPLAIN") {
-            let inner = self.parse_stmt()?;
+            let inner = self.nested(Self::parse_stmt)?;
             return Ok(Statement::Explain(Box::new(inner)));
         }
         Err(self.err("expected statement keyword"))
@@ -264,8 +301,20 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(self.err("expected COLUMN or INDEX after DROP"));
                 }
+            } else if self.eat_kw("ALTER") {
+                self.eat_kw("COLUMN");
+                let name = self.expect_ident()?;
+                let default = if self.eat_kw("SET") {
+                    self.expect_kw("DEFAULT")?;
+                    Some(self.parse_default()?)
+                } else {
+                    self.expect_kw("DROP")?;
+                    self.expect_kw("DEFAULT")?;
+                    None
+                };
+                actions.push(AlterAction::AlterDefault(name, default));
             } else {
-                return Err(self.err("expected ADD or DROP in ALTER TABLE"));
+                return Err(self.err("expected ADD, ALTER or DROP in ALTER TABLE"));
             }
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
@@ -433,6 +482,18 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_default(&mut self) -> Result<ColumnDefault, HpqlError> {
+        let uppercase = matches!(self.peek().map(|t| &t.kind),
+            Some(TokenKind::Ident(s)) if s == "TRUE" || s == "FALSE");
+        match self.parse_expr()? {
+            Expr::Null => Ok(ColumnDefault::Null),
+            Expr::Bool(value) => Ok(ColumnDefault::Bool { value, uppercase }),
+            Expr::Int(n) => Ok(ColumnDefault::Integer(n)),
+            Expr::Str(s) => Ok(ColumnDefault::Text(s)),
+            _ => Err(self.err("DEFAULT requires a null, boolean, integer or string literal")),
+        }
+    }
+
     fn parse_column_def(&mut self) -> Result<ColumnDef, HpqlError> {
         let name = self.expect_ident()?;
         let col_type = self.parse_type_spec()?;
@@ -441,6 +502,7 @@ impl<'a> Parser<'a> {
         let mut auto_increment = false;
         let mut unique = false;
         let mut foreign_key = None;
+        let mut default_value = None;
 
         loop {
             if self.eat_kw("PRIMARY") {
@@ -451,7 +513,10 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("UNIQUE") {
                 unique = true;
             } else if self.eat_kw("DEFAULT") {
-                let _default_expr = self.parse_expr()?;
+                if default_value.is_some() {
+                    return Err(self.err("duplicate DEFAULT"));
+                }
+                default_value = Some(self.parse_default()?);
             } else if self.eat_kw("CHECK") {
                 self.expect_kind(&TokenKind::LParen)?;
                 let _check_expr = self.parse_expr()?;
@@ -471,6 +536,7 @@ impl<'a> Parser<'a> {
             auto_increment,
             unique,
             foreign_key,
+            default_value,
         })
     }
 
@@ -478,6 +544,29 @@ impl<'a> Parser<'a> {
         let ty = self.expect_ident()?;
         match ty.to_ascii_lowercase().as_str() {
             "bool" => Ok(ColumnType::Bool),
+            "i16" => Ok(ColumnType::I16),
+            "u32" => Ok(ColumnType::U32),
+            "blob" => Ok(ColumnType::Blob),
+            "mediumtext" => Ok(ColumnType::MediumText),
+            "longtext" => Ok(ColumnType::LongText),
+            "char" | "varbinary" => {
+                self.expect_kind(&TokenKind::LParen)?;
+                let width = self.expect_usize()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                if width == 0 {
+                    return Err(self.err("expected positive column width"));
+                }
+                if ty.eq_ignore_ascii_case("char") {
+                    Ok(ColumnType::Char(
+                        u8::try_from(width).map_err(|_| self.err("char width exceeds 255"))?,
+                    ))
+                } else {
+                    Ok(ColumnType::VarBinary(
+                        u16::try_from(width)
+                            .map_err(|_| self.err("varbinary width exceeds 65535"))?,
+                    ))
+                }
+            }
             "i32" => Ok(ColumnType::I32),
             "i64" => Ok(ColumnType::I64),
             "f64" => Ok(ColumnType::F64),
@@ -577,7 +666,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_index_def(&mut self, unique: bool) -> Result<IndexDef, HpqlError> {
-        let name = if matches!(self.peek(), Some(Token { kind: TokenKind::LParen, .. })) {
+        let name = if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::LParen,
+                ..
+            })
+        ) {
             String::new()
         } else {
             self.expect_ident()?
@@ -640,7 +735,7 @@ impl<'a> Parser<'a> {
             };
             let (join_table, subquery) = if self.eat_kind(&TokenKind::LParen) {
                 self.expect_kw("GET")?;
-                let sub = self.parse_get()?;
+                let sub = self.nested(Self::parse_get)?;
                 self.expect_kind(&TokenKind::RParen)?;
                 (String::new(), Some(Box::new(sub)))
             } else {
@@ -853,7 +948,13 @@ impl<'a> Parser<'a> {
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
             }
-            if matches!(self.peek(), Some(Token { kind: TokenKind::RBrace, .. })) {
+            if matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::RBrace,
+                    ..
+                })
+            ) {
                 break;
             }
         }
@@ -915,7 +1016,7 @@ impl<'a> Parser<'a> {
                 self.expect_kind(&TokenKind::RParen)?;
             }
             self.expect_kind(&TokenKind::LBrace)?;
-            let items = self.parse_select_list()?;
+            let items = self.nested(Self::parse_select_list)?;
             self.expect_kind(&TokenKind::RBrace)?;
             return Ok(SelectItem::Nested(NestedSelect {
                 relation,
@@ -966,16 +1067,21 @@ impl<'a> Parser<'a> {
 
     fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
         let table = self.expect_ident()?;
-        let fields = self.parse_field_block()?;
+        let mut rows = vec![self.parse_field_block()?];
+        while self.eat_kind(&TokenKind::Comma) {
+            rows.push(self.parse_field_block()?);
+        }
 
         let on_conflict = if self.eat_kw("ON") {
             self.expect_kw("CONFLICT")?;
-            self.expect_kind(&TokenKind::LParen)?;
-            let mut columns = vec![self.expect_ident()?];
-            while self.eat_kind(&TokenKind::Comma) {
+            let mut columns = Vec::new();
+            if self.eat_kind(&TokenKind::LParen) {
                 columns.push(self.expect_ident()?);
+                while self.eat_kind(&TokenKind::Comma) {
+                    columns.push(self.expect_ident()?);
+                }
+                self.expect_kind(&TokenKind::RParen)?;
             }
-            self.expect_kind(&TokenKind::RParen)?;
             let action = if self.eat_kw("NOTHING") {
                 ConflictAction::Nothing
             } else {
@@ -995,7 +1101,7 @@ impl<'a> Parser<'a> {
 
         Ok(PutQuery {
             table,
-            fields,
+            rows,
             on_conflict,
             returning,
         })
@@ -1081,13 +1187,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, HpqlError> {
-        self.parse_or()
+        if self.depth == 0 {
+            self.operators = 0;
+        }
+        self.nested(Self::parse_or)
     }
 
     fn parse_or(&mut self) -> Result<Expr, HpqlError> {
         let mut left = self.parse_and()?;
         while self.eat_kw("OR") {
             let right = self.parse_and()?;
+            self.binary_operator()?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Or,
@@ -1101,6 +1211,7 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_not()?;
         while self.eat_kw("AND") {
             let right = self.parse_not()?;
+            self.binary_operator()?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::And,
@@ -1142,7 +1253,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IN") {
             self.expect_kind(&TokenKind::LParen)?;
             if self.eat_kw("GET") {
-                let sub = self.parse_get()?;
+                let sub = self.nested(Self::parse_get)?;
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::InSubquery {
                     expr: Box::new(left),
@@ -1210,6 +1321,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_mul()?;
+            self.binary_operator()?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1230,6 +1342,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_primary()?;
+            self.binary_operator()?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1242,7 +1355,7 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
             if self.eat_kw("GET") {
-                let sub = self.parse_get()?;
+                let sub = self.nested(Self::parse_get)?;
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::ScalarSubquery(Box::new(sub)));
             }
@@ -1254,7 +1367,7 @@ impl<'a> Parser<'a> {
             return self.parse_vec_literal();
         }
         if self.eat_kind(&TokenKind::Minus) {
-            return match self.parse_primary()? {
+            return match self.nested(Self::parse_primary)? {
                 Expr::Int(v) => Ok(Expr::Int(-v)),
                 Expr::Float(v) => Ok(Expr::Float(-v)),
                 other => Ok(Expr::Binary {
@@ -1279,7 +1392,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("EXISTS") {
             if self.eat_kind(&TokenKind::LParen) {
                 self.expect_kw("GET")?;
-                let sub = self.parse_get()?;
+                let sub = self.nested(Self::parse_get)?;
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::ExistsSubquery {
                     subquery: Box::new(sub),
@@ -1406,5 +1519,37 @@ impl<'a> Parser<'a> {
             self.expect_kind(&TokenKind::RBracket)?;
         }
         Ok(Expr::VecLit(vals))
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_recursion_and_operator_chains() {
+        for text in [
+            format!("{}SHOW TABLES;", "EXPLAIN ".repeat(20)),
+            format!("GET t SCAN WHERE {}true{};", "(".repeat(19), ")".repeat(19)),
+            format!("GET t SCAN SELECT {}1;", "- ".repeat(19)),
+            format!("GET t SCAN WHERE {}true;", "true AND ".repeat(65)),
+            format!("GET t SCAN SELECT {}1;", "1 + ".repeat(65)),
+        ] {
+            assert!(
+                matches!(parse_statement(&text), Err(HpqlError::ResourceLimit(_))),
+                "{text}"
+            );
+        }
+        parse_statement("GET t SCAN WHERE name = '(((EXPLAIN' SELECT id;").unwrap();
+    }
+
+    #[test]
+    fn large_single_statements_are_rejected_during_tokenization() {
+        for text in [" ".repeat(1_048_577), "a ".repeat(32_769)] {
+            assert!(matches!(
+                parse_statement(&text),
+                Err(HpqlError::ResourceLimit(_))
+            ));
+        }
     }
 }

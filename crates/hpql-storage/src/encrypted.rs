@@ -10,10 +10,12 @@
 //! (`FileExt::read_exact_at`) with lock-free parallel AEAD decryption across all CPU cores.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,47 +47,176 @@ impl std::fmt::Debug for EncryptedFileBackend {
     }
 }
 
-impl EncryptedFileBackend {
-    /// Opens or creates an encrypted database file at `path`.
-    pub fn open(path: impl AsRef<Path>, master_key: &MasterKey) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
 
+fn physical_length(logical: u64) -> io::Result<u64> {
+    logical
+        .div_ceil(LOGICAL_BLOCK_LEN as u64)
+        .checked_mul(PHYSICAL_BLOCK_LEN)
+        .and_then(|bytes| bytes.checked_add(HEADER_LEN))
+        .ok_or_else(|| invalid("encrypted database size overflow"))
+}
+
+fn lock(file: &File) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(invalid("expected a regular database file"));
+    }
+    fs2::FileExt::try_lock_exclusive(file).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "database is already open (stop hpqld before offline maintenance)",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+// A process could have opened the old inode just before a restore published
+// its replacement, then acquired the old lock after the restore exited.
+fn check_path(path: &Path, file: &File) -> io::Result<()> {
+    let path_meta = path.symlink_metadata()?;
+    if !path_meta.is_file() {
+        return Err(invalid(
+            "database path must be a regular file, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let held = file.metadata()?;
+        if (held.dev(), held.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(invalid("database path changed while acquiring the lock"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (file, created) = if create {
+        match options.create_new(true).open(path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (options.create_new(false).open(path)?, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        (options.open(path)?, false)
+    };
+    lock(&file)?;
+    check_path(path, &file)?;
+    Ok((file, created))
+}
+
+/// Holds an existing database's exclusive lock across a staged replacement.
+/// A damaged database may still be replaced if it has the HPQL signature.
+#[derive(Debug)]
+pub struct ReplacementGuard {
+    file: File,
+    path: PathBuf,
+}
+
+impl ReplacementGuard {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        let (mut file, _) = open_locked(path, false)?;
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != HEADER_MAGIC {
+            return Err(invalid("refusing to replace a non-HPQL file"));
+        }
+        let guard = Self {
+            file,
+            path: path.into(),
+        };
+        guard.check()?;
+        Ok(guard)
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        check_path(&self.path, &self.file)?;
+        #[cfg(unix)]
+        if self.file.metadata()?.nlink() != 1 {
+            return Err(invalid("refusing to replace a hard-linked database"));
+        }
+        Ok(())
+    }
+
+    /// Keep a root-run recovery from changing the service account's file ownership.
+    #[cfg(unix)]
+    pub fn preserve_owner(&self, replacement: &File) -> io::Result<()> {
+        let old = self.file.metadata()?;
+        let new = replacement.metadata()?;
+        if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+            std::os::unix::fs::fchown(replacement, Some(old.uid()), Some(old.gid()))?;
+        }
+        Ok(())
+    }
+}
+
+impl EncryptedFileBackend {
+    /// Exclusively opens or creates an encrypted database at `path`.
+    pub fn open(path: impl AsRef<Path>, master_key: &MasterKey) -> io::Result<Self> {
+        let path = path.as_ref();
+        let (file, created) = open_locked(path, true)?;
+        let backend = Self::from_locked(file, master_key, created)?;
+        #[cfg(unix)]
+        if created {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(backend)
+    }
+
+    pub(crate) fn existing(path: &Path, master_key: &MasterKey) -> io::Result<Self> {
+        let (file, _) = open_locked(path, false)?;
+        Self::from_locked(file, master_key, false)
+    }
+
+    pub(crate) fn initialize(file: File, master_key: &MasterKey) -> io::Result<Self> {
+        lock(&file)?;
+        Self::from_locked(file, master_key, true)
+    }
+
+    fn from_locked(mut file: File, master_key: &MasterKey, created: bool) -> io::Result<Self> {
         let mut phys_len = file.metadata()?.len();
-        let logical_len = if phys_len == 0 {
+        let logical_len = if created {
+            if phys_len != 0 {
+                return Err(invalid("expected an empty staging file"));
+            }
             let mut header = [0u8; 64];
             header[..8].copy_from_slice(HEADER_MAGIC);
-            file.seek(SeekFrom::Start(0))?;
             file.write_all(&header)?;
-            file.sync_data()?;
+            file.sync_all()?;
             phys_len = HEADER_LEN;
             0
         } else {
-            if phys_len < HEADER_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "encrypted database header truncated",
-                ));
-            }
             let mut header = [0u8; 64];
-            file.seek(SeekFrom::Start(0))?;
             file.read_exact(&mut header)?;
-            if &header[..8] != HEADER_MAGIC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid encrypted database header magic",
+            if &header[..8] != HEADER_MAGIC || header[16..].iter().any(|&b| b != 0) {
+                return Err(invalid("invalid encrypted database header"));
+            }
+            let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            if len == 0 || physical_length(len)? != phys_len {
+                return Err(invalid(
+                    "encrypted database size mismatch or incomplete initialization",
                 ));
             }
-            u64::from_le_bytes([
-                header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-                header[15],
-            ])
+            len
         };
-
         Ok(Self {
             cipher: PageCipher::new(master_key),
             file,
@@ -180,6 +311,15 @@ impl StorageBackend for EncryptedFileBackend {
         if len == 0 {
             return Ok(Vec::new());
         }
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.logical_len.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read exceeds database length",
+            ));
+        }
         let phys_len = self.phys_len.load(Ordering::Acquire);
 
         let mut out = Vec::with_capacity(len);
@@ -207,12 +347,22 @@ impl StorageBackend for EncryptedFileBackend {
             .lock()
             .map_err(|_| io::Error::other("storage lock poisoned"))?;
 
-        let blocks = len.div_ceil(LOGICAL_BLOCK_LEN as u64);
-        let phys_len = HEADER_LEN + blocks * PHYSICAL_BLOCK_LEN;
+        let phys_len = physical_length(len)?;
+        let old_len = self.logical_len.load(Ordering::Acquire);
+        // Truncate the unused tail of a retained block too. Re-extending the
+        // file must not expose bytes from before the truncation.
+        if len < old_len && !len.is_multiple_of(LOGICAL_BLOCK_LEN as u64) {
+            let id = len / LOGICAL_BLOCK_LEN as u64;
+            let mut block =
+                self.read_block_with_phys_len(self.phys_len.load(Ordering::Acquire), id)?;
+            block[usize::try_from(len % LOGICAL_BLOCK_LEN as u64).unwrap()..].fill(0);
+            self.write_block(id, &block)?;
+        }
         self.file.set_len(phys_len)?;
+        self.write_logical_len(len)?;
         self.phys_len.store(phys_len, Ordering::Release);
         self.logical_len.store(len, Ordering::Release);
-        self.write_logical_len(len)
+        Ok(())
     }
 
     fn sync_data(&self, _eventual: bool) -> io::Result<()> {
@@ -228,6 +378,10 @@ impl StorageBackend for EncryptedFileBackend {
             .lock()
             .map_err(|_| io::Error::other("storage lock poisoned"))?;
 
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| invalid("write offset overflow"))?;
+        physical_length(end)?;
         let mut data_pos = 0;
         let mut cursor = offset;
 
@@ -251,10 +405,9 @@ impl StorageBackend for EncryptedFileBackend {
             data_pos += to_write;
         }
 
-        let end = offset + data.len() as u64;
         if end > self.logical_len.load(Ordering::Acquire) {
-            self.logical_len.store(end, Ordering::Release);
             self.write_logical_len(end)?;
+            self.logical_len.store(end, Ordering::Release);
         }
 
         Ok(())

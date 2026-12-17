@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
-# Zero-downtime online migration of Giggin Global (204 tables, ~102k rows) into the
-# SINGLE unified `hpqld` server (/run/hpqld/hpql.sock) + single MySQL socket
-# (/run/hpqld/mysql.sock), using native MariaDB-style `CREATE DATABASE`,
-# `CREATE USER`, and `GRANT ALL ON <db>.*` — ZERO extra config files and ZERO
-# Gitea downtime!
+# Import Giggin Global into a new staging database and a dedicated account.
+# An existing database or local account stops the import for manual review.
 #
 # Usage (as root on `fidelity`):
 #   bash /home/stig/hpql-giggin-staging/migrate-giggin-staging.sh
 #   # Optional: load under a different DB name (default: giggin_global) or custom .env:
 #   bash /home/stig/hpql-giggin-staging/migrate-giggin-staging.sh --target-db giggin_staging --env-file /home/stig/www/giggin-beta/.env
 #
-# Safety guarantees:
-# - 100% read-only against MariaDB `giggin_global` (`--single-transaction`).
-# - 100% online against live `hpqld` — Gitea stays up the entire time!
-# - Strictly isolated by `hpqld` per-user RBAC (`giggin_admin` can ONLY access its
-#   granted database and cannot read or `USE phoenix_git_repo`).
+# The source queries are read-only. Use a quiescent source for consistent row counts.
 set -euo pipefail
 
 ENV_FILE="${ENV_FILE:-/home/stig/www/giggin.es/.env}"
@@ -67,14 +60,8 @@ if [[ ! -S "$HPQL_SOCK" ]]; then
   exit 1
 fi
 
-# Load hpqld root credentials into environment (never printed or passed on argv)
-set -a
-# shellcheck disable=SC1091
-source /etc/hpqld/hpqld.env
-set +a
+unset HPQL_LOCAL_DB HPQL_DATABASE HPQL_ROOT_PASSWORD HPQL_PASSWORD
 export HPQL_SOCKET="$HPQL_SOCK"
-export HPQL_USER="${HPQL_ROOT_USER:-root}"
-export HPQL_PASSWORD="${HPQL_ROOT_PASSWORD:-}"
 
 WORK="$(mktemp -d -t hpql-giggin-migrate-XXXXXX)"
 cleanup() { rm -rf "$WORK"; }
@@ -85,7 +72,7 @@ umask 077
 SRC_CNF="$WORK/source-mariadb.cnf"
 META_ENV="$WORK/meta.env"
 python3 - "$ENV_FILE" "$SRC_CNF" "$META_ENV" <<'PYEOF'
-import sys, urllib.parse
+import re, shlex, sys, urllib.parse
 
 env_path, cnf_path, meta_path = sys.argv[1:4]
 url = None
@@ -107,10 +94,13 @@ sock = qs.get("socketPath", qs.get("host", [""]))[0]
 host = u.hostname or "127.0.0.1"
 port = u.port or 3306
 
+if not all(re.fullmatch(r"[a-zA-Z0-9_.-]+", v) for v in (db, user)) or not pw or any(c in pw + host + sock for c in "\r\n"):
+    raise SystemExit("Invalid database, user, password or endpoint")
+quoted_pw = pw.replace("\\", "\\\\").replace('"', '\\"')
 with open(cnf_path, "w", encoding="utf-8") as out:
     out.write("[client]\n")
     out.write(f"user={user}\n")
-    out.write(f"password={pw}\n")
+    out.write(f'password="{quoted_pw}"\n')
     out.write("default-character-set=utf8mb4\n")
     if sock.startswith("/"):
         out.write(f"socket={sock}\n")
@@ -121,7 +111,7 @@ with open(cnf_path, "w", encoding="utf-8") as out:
 with open(meta_path, "w", encoding="utf-8") as out:
     out.write(f"SRC_DB={db}\n")
     out.write(f"APP_USER={user}\n")
-    out.write(f"APP_PASS={pw}\n")
+    out.write(f"APP_PASS={shlex.quote(pw)}\n")
 PYEOF
 
 # shellcheck disable=SC1090
@@ -129,38 +119,44 @@ source "$META_ENV"
 TARGET_DB="${TARGET_DB:-$SRC_DB}"
 
 BRIDGE_CNF="$WORK/hpql-bridge.cnf"
-cat > "$BRIDGE_CNF" <<EOF
-[client]
-user=${APP_USER}
-password=${APP_PASS}
-socket=${MYSQL_BRIDGE_SOCK}
-default-character-set=utf8mb4
-EOF
+if [[ ! "$TARGET_DB" =~ ^[a-zA-Z0-9_-]+$ || "$TARGET_DB" == phoenix_git_repo || "$APP_USER" == phoenix_gitea ]]; then
+  echo "Invalid staging target or application account" >&2
+  exit 1
+fi
+sed -e '/^host=/d' -e '/^port=/d' -e '/^socket=/d' "$SRC_CNF" > "$BRIDGE_CNF"
+printf 'socket=%s\nprotocol=socket\nskip-ssl\n' "$MYSQL_BRIDGE_SOCK" >> "$BRIDGE_CNF"
 
 echo "=== 1. Creating database '${TARGET_DB}' & user '${APP_USER}'@'localhost' inside live hpqld ==="
-# Drop & recreate target DB cleanly for idempotent staging reloads (never touches phoenix_git_repo!)
-"$HPQL_BIN" query "DROP DATABASE IF EXISTS \`${TARGET_DB}\`;"
-"$HPQL_BIN" query "CREATE DATABASE \`${TARGET_DB}\`;"
-
-# Create the native DB user inside hpqld with exact password & scoped database grant
-python3 - "$HPQL_BIN" "$APP_USER" "$APP_PASS" "$TARGET_DB" <<'PYEOF'
-import subprocess, sys
-hpql_bin, user, pw, db = sys.argv[1:5]
+# Use the generated bootstrap settings only for provisioning.
+python3 - "$HPQL_BIN" "$APP_USER" "$TARGET_DB" 3<<<"$APP_PASS" <<'PYEOF'
+import os, subprocess, sys
+hpql_bin, user, db = sys.argv[1:4]
+with os.fdopen(3, encoding="utf-8") as secret:
+    pw = secret.read().removesuffix("\n")
+with open("/etc/hpqld/hpqld.env", encoding="utf-8") as settings:
+    config = dict(line.strip().split("=", 1) for line in settings if "=" in line)
+admin = config.get("HPQL_ROOT_USER", "root")
+password = config.get("HPQL_ROOT_PASSWORD")
+if not admin or not password or user == admin or pw == password:
+    raise SystemExit("Require separate application and administrator credentials.")
+env = dict(os.environ, HPQL_USER=admin, HPQL_PASSWORD=password)
 esc_pw = pw.replace("\\", "\\\\").replace("'", "\\'")
 for stmt in [
-    f"CREATE USER IF NOT EXISTS '{user}'@'localhost' IDENTIFIED BY '{esc_pw}';",
-    f"GRANT ALL ON `{db}`.* TO '{user}'@'localhost';",
+    f"CREATE DATABASE `{db}`;",
+    f"CREATE USER '{user}'@'localhost' IDENTIFIED BY '{esc_pw}';",
+    f"GRANT READ, WRITE, DDL ON `{db}`.* TO '{user}'@'localhost';",
 ]:
-    subprocess.run([hpql_bin, "query", stmt], check=True)
+    subprocess.run([hpql_bin, "query", "-"], input=stmt, text=True, check=True, env=env)
 PYEOF
+export HPQL_USER="$APP_USER" HPQL_PASSWORD="$APP_PASS"
 unset APP_PASS
 
-echo "=== 2. Exporting schema (read-only) & migrating 204 tables online into live hpqld ==="
+echo "=== 2. Exporting schema and applying it to the new database ==="
 mysqldump --defaults-extra-file="$SRC_CNF" --single-transaction --no-data --skip-triggers --skip-routines "$SRC_DB" > "$WORK/schema.sql"
 "$HPQL_BIN" import mariadb --dump "$WORK/schema.sql" -o "$WORK/schema.hpql"
 "$HPQL_BIN" -d "$TARGET_DB" migrate "$WORK/schema.hpql"
 
-echo "=== 3. Bulk-loading ALL rows online into live hpqld (zero downtime for Gitea) ==="
+echo "=== 3. Bulk-loading rows into hpqld ==="
 python3 - "$SRC_CNF" "$SRC_DB" "$TARGET_DB" "$WORK" "$HPQL_BIN" <<'PYEOF'
 import json, os, subprocess, sys, time
 
@@ -270,15 +266,16 @@ for tbl in tables:
 print(f"Online bulk-loaded {total} rows across {non_empty} non-empty tables ({len(tables)} total) in {time.monotonic() - t_all:.2f}s")
 PYEOF
 
-echo "=== 4. Verifying ALL 204 tables & native per-user auth over single ${MYSQL_BRIDGE_SOCK} ==="
+echo "=== 4. Verifying row counts and application access over ${MYSQL_BRIDGE_SOCK} ==="
 python3 - "$SRC_CNF" "$BRIDGE_CNF" "$SRC_DB" "$TARGET_DB" <<'PYEOF'
 import subprocess, sys
 
 m_cnf, h_cnf, src_db, target_db = sys.argv[1:5]
 
 def q(cnf, db, sql):
+    option = "--defaults-file" if cnf == h_cnf else "--defaults-extra-file"
     p = subprocess.run(
-        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--skip-column-names", db, "-e", sql],
+        ["mysql", f"{option}={cnf}", "--batch", "--skip-column-names", db, "-e", sql],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
@@ -300,11 +297,10 @@ if diffs > 0:
 PYEOF
 
 echo "=== 5. Smoke-checking DATETIME(3) & RBAC isolation as '${APP_USER}' ==="
-mysql --defaults-extra-file="$BRIDGE_CNF" "$TARGET_DB" -e "SELECT id, createdAt FROM \`Gig\` LIMIT 3;"
-if mysql --defaults-extra-file="$BRIDGE_CNF" phoenix_git_repo -e "SELECT 1;" >/dev/null 2>&1; then
-  echo "WARN: expected RBAC to deny ${APP_USER} access to phoenix_git_repo!" >&2
-else
-  echo "RBAC OK: '${APP_USER}' is strictly denied access to 'phoenix_git_repo'!"
+mysql --defaults-file="$BRIDGE_CNF" "$TARGET_DB" -e "SELECT id, createdAt FROM \`Gig\` LIMIT 3;"
+if mysql --defaults-file="$BRIDGE_CNF" phoenix_git_repo -e "SELECT 1;" >/dev/null 2>&1; then
+  echo "ERROR: ${APP_USER} unexpectedly has access to phoenix_git_repo" >&2
+  exit 1
 fi
 
 echo ""

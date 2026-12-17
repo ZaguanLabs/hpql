@@ -4,16 +4,16 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use hpql_core::{HpqlError, Value};
 use hpql_wire::{
-    AuthOk, AuthRequest, BulkInsertRequest, ErrorResponse, Frame, MysqlNativeAuth, Opcode,
-    QueryRequest, QueryResponse, read_frame, write_frame, write_handshake,
+    AuthOk, AuthRequest, BulkInsertRequest, ErrorResponse, Frame, HealthStatus, MysqlNativeAuth,
+    Opcode, QueryRequest, QueryResponse, read_frame, write_frame, write_handshake,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,7 +39,7 @@ pub enum Endpoint {
 }
 
 /// Client connection configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     pub endpoint: Endpoint,
     pub username: String,
@@ -47,12 +47,22 @@ pub struct ClientConfig {
     pub database: Option<String>,
 }
 
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
+}
+
 trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
 
 /// Authenticated async `hpql` client session.
 pub struct Client {
-    stream: Box<dyn Transport>,
+    stream: tokio::io::BufReader<Box<dyn Transport>>,
     next_stream_id: u32,
     server_version: String,
     session_id: u64,
@@ -69,6 +79,42 @@ impl std::fmt::Debug for Client {
     }
 }
 
+/// One pending `MySQL` handshake. The proof must return on this same transport.
+pub struct MysqlHandshake {
+    stream: Box<dyn Transport>,
+    challenge: [u8; 20],
+}
+
+impl std::fmt::Debug for MysqlHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlHandshake").finish_non_exhaustive()
+    }
+}
+
+impl MysqlHandshake {
+    pub fn challenge(&self) -> &[u8; 20] {
+        &self.challenge
+    }
+
+    pub async fn finish(
+        self,
+        username: &str,
+        scramble: &[u8],
+        database: Option<String>,
+    ) -> Result<Client, HpqlError> {
+        let request = AuthRequest {
+            username: username.to_owned(),
+            password: String::new(),
+            database,
+            mysql_native: Some(MysqlNativeAuth {
+                salt: self.challenge.to_vec(),
+                scramble: scramble.to_vec(),
+            }),
+        };
+        Client::authenticate(self.stream, &request).await
+    }
+}
+
 impl Client {
     /// Connects to `hpqld`, completes the `HPQL/1` handshake, and authenticates.
     pub async fn connect(config: &ClientConfig) -> Result<Self, HpqlError> {
@@ -78,34 +124,38 @@ impl Client {
             database: config.database.clone(),
             mysql_native: None,
         };
-        Self::connect_with_auth(&config.endpoint, &auth).await
+        let stream = Self::open_transport(&config.endpoint).await?;
+        Self::authenticate(stream, &auth).await
     }
 
-    /// Connects to `hpqld` using a `mysql_native_password` challenge-response proof
-    /// (used by the stateless `hpql-mysql-bridge` so `hpqld` enforces per-user RBAC directly).
-    pub async fn connect_mysql_native(
-        endpoint: &Endpoint,
-        username: &str,
-        salt: &[u8],
-        scramble: &[u8],
-        database: Option<String>,
-    ) -> Result<Self, HpqlError> {
-        let auth = AuthRequest {
-            username: username.to_owned(),
-            password: String::new(),
-            database,
-            mysql_native: Some(MysqlNativeAuth {
-                salt: salt.to_vec(),
-                scramble: scramble.to_vec(),
-            }),
+    /// Requests a server-issued challenge for a local `MySQL` bridge connection.
+    pub async fn begin_mysql_native(endpoint: &Endpoint) -> Result<MysqlHandshake, HpqlError> {
+        if !matches!(endpoint, Endpoint::UnixSocket(_)) {
+            return Err(HpqlError::AuthFailed);
+        }
+        let mut stream = Self::open_transport(endpoint).await?;
+        let request = Frame {
+            stream_id: 0,
+            opcode: Opcode::MysqlChallenge,
+            flags: 0,
+            payload: Bytes::new(),
         };
-        Self::connect_with_auth(endpoint, &auth).await
+        write_frame(&mut stream, &request).await?;
+        let reply = hpql_wire::read_frame_limited(&mut stream, 1024)
+            .await?
+            .ok_or(HpqlError::AuthFailed)?;
+        if reply.opcode != Opcode::MysqlChallenge || reply.stream_id != 0 {
+            return Err(HpqlError::AuthFailed);
+        }
+        let challenge = reply
+            .payload
+            .as_ref()
+            .try_into()
+            .map_err(|_| HpqlError::AuthFailed)?;
+        Ok(MysqlHandshake { stream, challenge })
     }
 
-    async fn connect_with_auth(
-        endpoint: &Endpoint,
-        auth: &AuthRequest,
-    ) -> Result<Self, HpqlError> {
+    async fn open_transport(endpoint: &Endpoint) -> Result<Box<dyn Transport>, HpqlError> {
         let mut stream: Box<dyn Transport> = match endpoint {
             #[cfg(unix)]
             Endpoint::UnixSocket(path) => {
@@ -149,7 +199,13 @@ impl Client {
         };
 
         write_handshake(&mut stream).await?;
+        Ok(stream)
+    }
 
+    async fn authenticate(
+        mut stream: Box<dyn Transport>,
+        auth: &AuthRequest,
+    ) -> Result<Self, HpqlError> {
         let auth_frame = Frame::from_json(0, Opcode::AuthRequest, auth)?;
         write_frame(&mut stream, &auth_frame).await?;
 
@@ -161,7 +217,8 @@ impl Client {
             Opcode::AuthOk => {
                 let ok: AuthOk = reply.decode_json()?;
                 Ok(Self {
-                    stream,
+                    // Fetch the header and typical result together.
+                    stream: tokio::io::BufReader::with_capacity(1024, stream),
                     next_stream_id: 1,
                     server_version: ok.server_version,
                     session_id: ok.session_id,
@@ -173,6 +230,7 @@ impl Client {
                 match err.code {
                     401 => Err(HpqlError::AuthFailed),
                     403 => Err(HpqlError::PermissionDenied(err.message)),
+                    413 => Err(HpqlError::ResourceLimit(err.message)),
                     _ => Err(HpqlError::Wire(err.message)),
                 }
             }
@@ -207,10 +265,52 @@ impl Client {
         let reply = read_frame(&mut self.stream)
             .await?
             .ok_or_else(|| HpqlError::Wire("connection closed waiting for pong".to_owned()))?;
-        if reply.opcode != Opcode::Pong || reply.payload.as_ref() != nonce {
+        if reply.opcode != Opcode::Pong
+            || reply.stream_id != 0
+            || reply.flags != 0
+            || reply.payload.as_ref() != nonce
+        {
             return Err(HpqlError::Wire("invalid pong response".to_owned()));
         }
         Ok(())
+    }
+
+    /// Check readiness. Requesting server-wide metrics requires global ADMIN.
+    pub async fn health(&mut self, metrics: bool) -> Result<HealthStatus, HpqlError> {
+        let frame = Frame {
+            stream_id: 0,
+            opcode: Opcode::Health,
+            flags: 0,
+            payload: if metrics {
+                Bytes::from_static(&[1])
+            } else {
+                Bytes::new()
+            },
+        };
+        write_frame(&mut self.stream, &frame).await?;
+        let reply = hpql_wire::read_frame_limited(&mut self.stream, 16 * 1024)
+            .await?
+            .ok_or_else(|| HpqlError::Wire("connection closed waiting for health status".into()))?;
+        if reply.stream_id == frame.stream_id && reply.flags == 0 {
+            match reply.opcode {
+                Opcode::HealthStatus => {
+                    let status: HealthStatus = reply.decode_json()?;
+                    if status.metrics.is_some() == metrics {
+                        return Ok(status);
+                    }
+                }
+                Opcode::Error => {
+                    let err: ErrorResponse = reply.decode_json()?;
+                    return Err(match err.code {
+                        401 => HpqlError::AuthFailed,
+                        403 => HpqlError::PermissionDenied("metrics require global ADMIN".into()),
+                        _ => HpqlError::Wire(format!("health check failed (code {})", err.code)),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Err(HpqlError::Wire("invalid health response".into()))
     }
 
     /// Executes a single HPQL statement with bound parameters.
@@ -233,9 +333,9 @@ impl Client {
         )?;
         write_frame(&mut self.stream, &frame).await?;
 
-        let reply = read_frame(&mut self.stream)
-            .await?
-            .ok_or_else(|| HpqlError::Wire("connection closed waiting for query result".to_owned()))?;
+        let reply = read_frame(&mut self.stream).await?.ok_or_else(|| {
+            HpqlError::Wire("connection closed waiting for query result".to_owned())
+        })?;
 
         match reply.opcode {
             Opcode::ResultSet => reply.decode_json(),
@@ -244,6 +344,7 @@ impl Client {
                 match err.code {
                     401 => Err(HpqlError::AuthFailed),
                     403 => Err(HpqlError::PermissionDenied(err.message)),
+                    413 => Err(HpqlError::ResourceLimit(err.message)),
                     _ => Err(HpqlError::Wire(err.message)),
                 }
             }
@@ -273,9 +374,9 @@ impl Client {
         )?;
         write_frame(&mut self.stream, &frame).await?;
 
-        let reply = read_frame(&mut self.stream)
-            .await?
-            .ok_or_else(|| HpqlError::Wire("connection closed waiting for bulk insert result".to_owned()))?;
+        let reply = read_frame(&mut self.stream).await?.ok_or_else(|| {
+            HpqlError::Wire("connection closed waiting for bulk insert result".to_owned())
+        })?;
 
         match reply.opcode {
             Opcode::ResultSet => match reply.decode_json::<QueryResponse>()? {
@@ -287,6 +388,7 @@ impl Client {
                 match err.code {
                     401 => Err(HpqlError::AuthFailed),
                     403 => Err(HpqlError::PermissionDenied(err.message)),
+                    413 => Err(HpqlError::ResourceLimit(err.message)),
                     _ => Err(HpqlError::Wire(err.message)),
                 }
             }
@@ -312,19 +414,23 @@ impl Client {
 fn build_tls_client_config(ca_cert_pem: Option<&Path>) -> Result<RustlsClientConfig, HpqlError> {
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_cert_pem {
-        let file = File::open(path)
-            .map_err(|e| HpqlError::Wire(format!("failed to open CA cert `{}`: {e}", path.display())))?;
-        let mut reader = BufReader::new(file);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        let file = File::open(path).map_err(|e| {
+            HpqlError::Wire(format!("failed to open CA cert `{}`: {e}", path.display()))
+        })?;
+        let certs: Vec<_> = CertificateDer::pem_reader_iter(file)
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| HpqlError::Wire(format!("failed to parse CA PEM: {e}")))?;
+        if certs.is_empty() {
+            return Err(HpqlError::Wire("CA file contains no certificates".into()));
+        }
         for cert in certs {
             roots
                 .add(cert)
                 .map_err(|e| HpqlError::Wire(format!("invalid CA cert: {e}")))?;
         }
     }
-    #[allow(deprecated)] // `ring` avoids CMake/C++ build deps; upgrade to `aws-lc-rs` for PQ TLS when desired.
+    #[allow(deprecated)]
+    // `ring` avoids CMake/C++ build deps; upgrade to `aws-lc-rs` for PQ TLS when desired.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     RustlsClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

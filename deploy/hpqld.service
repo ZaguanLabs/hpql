@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=hpql
 Group=hpql
+UMask=0077
 RuntimeDirectory=hpqld
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
@@ -22,8 +23,15 @@ ExecStart=/usr/local/bin/hpqld \
   --unix-socket /run/hpqld/hpql.sock \
   --max-memory-mb ${HPQL_MAX_MEMORY_MB}
 
+# Size these for the host and measured application peaks before deployment.
+MemoryAccounting=yes
+MemoryHigh=768M
+MemoryMax=1G
+
 Restart=on-failure
 RestartSec=2s
+# Allow the default 30-second drain and time for database cleanup.
+TimeoutStopSec=45s
 LimitNOFILE=65536
 
 # Hardening

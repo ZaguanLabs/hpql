@@ -13,7 +13,7 @@ $socket = getenv('HPQL_TEST_SOCKET') ?: throw new RuntimeException('Set HPQL_TES
 $client = HpqlClient::connect([
     'socketPath' => $socket,
     'username' => 'root',
-    'password' => 'sdk-test-password',
+    'password' => getenv('HPQL_TEST_PASSWORD') ?: 'sdk-test-password',
     'database' => 'giggin',
 ]);
 

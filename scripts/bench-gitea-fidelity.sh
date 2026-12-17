@@ -219,14 +219,13 @@ ls -lh "$WORK/data/hpql.hpqldb"
 echo ""
 echo "=== 4. Starting encrypted hpqld over Unix socket ==="
 HPQL_SOCK="$WORK/hpqld.sock"
-HPQL_PW="bench-only-ephemeral-pw"
-"$HPQLD" \
+HPQL_PW="$(openssl rand -hex 24)"
+HPQL_ROOT_PASSWORD="$HPQL_PW" "$HPQLD" \
   --data-dir "$WORK/data" \
   --key-file "$WORK/master.key" \
   --unix-socket "$HPQL_SOCK" \
   --max-memory-mb 256 \
-  --root-user root \
-  --root-password "$HPQL_PW" > "$WORK/hpqld.log" 2>&1 &
+  --root-user root > "$WORK/hpqld.log" 2>&1 &
 HPQLD_PID=$!
 
 for _ in $(seq 1 50); do
@@ -275,7 +274,7 @@ run_hpql_bench() {
   local n="$2"
   local q="$3"
   echo "--- [hpqld Encrypted + LZ4] ${label} (32 workers, ${n} reqs) ---"
-  "$HPQL" -S "$HPQL_SOCK" -u root -p "$HPQL_PW" -d "$DB_NAME" bench -c 32 -n "$n" -q "$q"
+  HPQL_PASSWORD="$HPQL_PW" "$HPQL" -S "$HPQL_SOCK" -u root -d "$DB_NAME" bench -c 32 -n "$n" -q "$q"
 }
 
 echo ""
@@ -328,7 +327,7 @@ echo "========================================================================"
 echo " WORKLOAD 6: hpqld 90% Read / 10% Durable Encrypted Write (CI Runner Heartbeat)"
 echo " (hpqld only — live production MariaDB kept 100% read-only)"
 echo "========================================================================"
-"$HPQL" -S "$HPQL_SOCK" -u root -p "$HPQL_PW" -d "$DB_NAME" bench \
+HPQL_PASSWORD="$HPQL_PW" "$HPQL" -S "$HPQL_SOCK" -u root -d "$DB_NAME" bench \
   -c 32 -n 20000 \
   -q "GET \`action_task_step\` WHERE id = ${STEP_ID} SELECT id, status, log_length;" \
   -w "UPDATE \`action_task_step\` WHERE id = ${STEP_ID} SET status = 6;" \
@@ -338,7 +337,7 @@ echo ""
 echo "========================================================================"
 echo " WORKLOAD 7: hpqld 100% Durable Encrypted UPDATEs (fsync group commit)"
 echo "========================================================================"
-"$HPQL" -S "$HPQL_SOCK" -u root -p "$HPQL_PW" -d "$DB_NAME" bench \
+HPQL_PASSWORD="$HPQL_PW" "$HPQL" -S "$HPQL_SOCK" -u root -d "$DB_NAME" bench \
   -c 32 -n 2000 \
   -q "GET \`action_task_step\` WHERE id = ${STEP_ID} SELECT id;" \
   -w "UPDATE \`action_task_step\` WHERE id = ${STEP_ID} SET status = 6;" \
@@ -348,7 +347,7 @@ echo ""
 echo "========================================================================"
 echo " WORKLOAD 7b: hpqld Short-Lived Connection Auth Cache (Warm 32-Worker Reconnect)"
 echo "========================================================================"
-"$HPQL" -S "$HPQL_SOCK" -u root -p "$HPQL_PW" -d "$DB_NAME" bench \
+HPQL_PASSWORD="$HPQL_PW" "$HPQL" -S "$HPQL_SOCK" -u root -d "$DB_NAME" bench \
   -c 32 -n 3200 \
   -q "GET \`action_artifact\` WHERE id = ${ARTIFACT_ID} SELECT id;"
 

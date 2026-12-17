@@ -6,11 +6,12 @@ mod backup;
 mod codegen_ts;
 mod dump;
 mod mariadb_import;
+mod output;
 mod prisma_import;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use hpql_client::{Client, ClientConfig, Endpoint};
-use hpql_crypto::{MASTER_KEY_LEN, MasterKey};
+use hpql_crypto::MasterKey;
 use hpql_engine::{Engine, Params, QueryResult, Session};
 use hpql_lang::{parse_program, tokenize};
 use hpql_storage::RedbStorage;
@@ -30,6 +31,7 @@ use crate::dump::{
     DumpOptions, dump_table_ndjson, dump_to_hpql, dump_to_mariadb_local, dump_to_mariadb_remote,
 };
 use crate::mariadb_import::translate_mariadb_dump;
+use crate::output::{Output, write_new};
 use crate::prisma_import::translate_prisma_schema;
 
 /// `hpql` — command-line client and administration tool for `hpqld`.
@@ -69,7 +71,13 @@ struct CliArgs {
     user: String,
 
     /// Database password.
-    #[arg(short = 'p', long, env = "HPQL_PASSWORD", default_value = "")]
+    #[arg(
+        short = 'p',
+        long,
+        env = "HPQL_PASSWORD",
+        hide_env_values = true,
+        default_value = ""
+    )]
     password: String,
 
     /// Target database name.
@@ -82,6 +90,15 @@ struct CliArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check authenticated server readiness. Prints JSON and fails if unavailable.
+    Health {
+        /// Include server-wide counters (requires global ADMIN).
+        #[arg(long)]
+        metrics: bool,
+        /// Deadline for connection, login and readiness response.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        timeout_secs: u32,
+    },
     /// Generate a fresh 256-bit master encryption key file.
     Keygen {
         /// Output file path for the 32-byte key.
@@ -91,7 +108,7 @@ enum Command {
     Repl,
     /// Execute one or more HPQL statements.
     Query {
-        /// HPQL statement(s) to execute.
+        /// HPQL statement(s) to execute. Use - to read from stdin.
         statement: String,
     },
     /// Inspect the deterministic execution plan of a query.
@@ -133,7 +150,7 @@ enum Command {
         /// Path to the `.hpql` schema file.
         schema: PathBuf,
     },
-    /// Create a portable `HPQLBAK1` backup archive (encrypted by default, or `--no-encrypt`).
+    /// Create an offline streaming encrypted backup, or an explicit plaintext archive.
     Backup {
         /// Destination path for the `.hpqlbak` archive.
         output: PathBuf,
@@ -144,17 +161,8 @@ enum Command {
         #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
         backup_key_file: Option<PathBuf>,
     },
-    /// Restore a portable `HPQLBAK1` backup archive (encrypted or unencrypted) into `--local`.
-    Restore {
-        /// Path to the `.hpqlbak` backup archive.
-        backup: PathBuf,
-        /// Optional key file used to decrypt an encrypted backup (defaults to `--key-file`).
-        #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
-        backup_key_file: Option<PathBuf>,
-        /// Overwrite target `--local` database file if it already exists.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
+    /// Restore a verified HPQLBAK3, HPQLBAK2 or legacy HPQLBAK1 archive to an offline database.
+    Restore(RestoreArgs),
     /// Compact an offline `--local` encrypted database file in place to reclaim `CoW` slack pages.
     Compact,
     /// Generate typed client bindings (`ts`).
@@ -230,20 +238,13 @@ enum ImportSource {
 
 fn load_key(key_file: Option<&Path>) -> Result<MasterKey> {
     let Some(path) = key_file else {
-        bail!("--key-file is required for --local encrypted mode (generate with `hpql keygen <path>`)");
-    };
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read master key file `{}`", path.display()))?;
-    if bytes.len() != MASTER_KEY_LEN {
         bail!(
-            "master key file `{}` must be exactly {MASTER_KEY_LEN} bytes (got {})",
-            path.display(),
-            bytes.len()
+            "--key-file is required for --local encrypted mode (generate with `hpql keygen <path>`)"
         );
-    }
-    let mut raw = [0u8; MASTER_KEY_LEN];
-    raw.copy_from_slice(&bytes);
-    Ok(MasterKey::from_bytes(raw))
+    };
+    fs::File::open(path)
+        .and_then(MasterKey::read_from)
+        .with_context(|| format!("failed to read 32-byte master key `{}`", path.display()))
 }
 
 fn open_local_engine(args: &CliArgs) -> Result<(Engine, Session)> {
@@ -252,7 +253,13 @@ fn open_local_engine(args: &CliArgs) -> Result<(Engine, Session)> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--local path not provided"))?;
     let key = load_key(args.key_file.as_deref())?;
-    let storage = Arc::new(RedbStorage::open_encrypted(db_path, &key)?);
+    let storage = Arc::new(
+        if matches!(args.command, Command::Dump { .. } | Command::Backup { .. }) {
+            RedbStorage::open_existing(db_path, &key)?
+        } else {
+            RedbStorage::open_encrypted(db_path, &key)?
+        },
+    );
     let engine = Engine::open(storage)?;
     let mut session = Session::default();
     if let Some(db) = &args.database {
@@ -547,7 +554,7 @@ fn json_to_hpql_value(v: serde_json::Value) -> hpql_core::Value {
 
 fn decode_hex_str(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -599,8 +606,11 @@ async fn handle_import_ndjson(
             }
             batch.push(row);
             if batch.len() >= batch_cap {
-                total +=
-                    engine.bulk_insert_rows(&session.database, table, std::mem::take(&mut batch))?;
+                total += engine.bulk_insert_rows(
+                    &session.database,
+                    table,
+                    std::mem::take(&mut batch),
+                )?;
             }
         }
         if !batch.is_empty() {
@@ -636,7 +646,9 @@ async fn handle_import_ndjson(
             batch_bytes += trimmed.len();
             batch.push(row);
             if batch.len() >= batch_cap || batch_bytes >= MAX_REMOTE_BATCH_BYTES {
-                let n = client.bulk_insert(table, std::mem::take(&mut batch)).await?;
+                let n = client
+                    .bulk_insert(table, std::mem::take(&mut batch))
+                    .await?;
                 total += usize::try_from(n).unwrap_or(0);
                 batch_bytes = 0;
             }
@@ -648,7 +660,10 @@ async fn handle_import_ndjson(
         print_bulk_summary(db_name, table, total, started);
         if verify {
             let res = client
-                .query(&format!("GET `{table}` SCAN SELECT COUNT(*);"), HashMap::new())
+                .query(
+                    &format!("GET `{table}` SCAN SELECT COUNT(*);"),
+                    HashMap::new(),
+                )
                 .await?;
             print_wire_response(&res);
         }
@@ -692,7 +707,10 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
                 let mut count = 0usize;
                 for raw in script.split(';') {
                     let s = raw.trim();
-                    if s.is_empty() || s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with("--")) {
+                    if s.is_empty()
+                        || s.lines()
+                            .all(|l| l.trim().is_empty() || l.trim().starts_with("--"))
+                    {
                         continue;
                     }
                     let _ = client.query(s, HashMap::new()).await?;
@@ -720,7 +738,7 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
             let parsed = parse_program(&report.ddl)
                 .context("generated HPQL DDL failed parser verification")?;
             if let Some(out_path) = output {
-                fs::write(out_path, &report.ddl)?;
+                write_new(out_path, report.ddl.as_bytes())?;
                 println!(
                     "Translated Prisma schema ({} models, {} enums, {} indexes, {} FKs -> {} HPQL statements) to `{}`",
                     report.models,
@@ -744,7 +762,7 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
                 eprintln!("WARN: {w}");
             }
             if let Some(out_path) = output {
-                fs::write(out_path, &report.ddl)?;
+                write_new(out_path, report.ddl.as_bytes())?;
                 println!(
                     "Translated MariaDB dump ({} tables, {} indexes, {} FKs -> {} HPQL statements) to `{}`",
                     report.tables,
@@ -785,7 +803,10 @@ async fn handle_dump(
                     data_only,
                 },
             )?;
-            (format!("Dumped {tables} tables, {rows} rows (HPQL)"), script)
+            (
+                format!("Dumped {tables} tables, {rows} rows (HPQL)"),
+                script,
+            )
         }
         "ndjson" => {
             let tbl = table.ok_or_else(|| {
@@ -793,7 +814,10 @@ async fn handle_dump(
             })?;
             let (rows, ndjson) = dump_table_ndjson(&engine, &session.database, tbl)?;
             (
-                format!("Exported {rows} rows from `{}.{tbl}` (NDJSON)", session.database),
+                format!(
+                    "Exported {rows} rows from `{}.{tbl}` (NDJSON)",
+                    session.database
+                ),
                 ndjson,
             )
         }
@@ -801,12 +825,7 @@ async fn handle_dump(
     };
 
     if let Some(out_path) = output {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(out_path, &content)?;
+        write_new(out_path, content.as_bytes())?;
         println!("{summary} -> `{}`", out_path.display());
     } else {
         print!("{content}");
@@ -821,13 +840,9 @@ async fn handle_dump_mariadb(
 ) -> Result<()> {
     let db = args.database.as_deref().unwrap_or("default");
     let started = Instant::now();
-    let mut writer: Box<dyn Write> = if let Some(out_path) = output {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        Box::new(io::BufWriter::new(fs::File::create(out_path)?))
+    let mut staged = output.map(Output::new).transpose()?;
+    let mut writer: Box<dyn Write + '_> = if let Some(out) = &mut staged {
+        Box::new(io::BufWriter::new(out.file.as_file_mut()))
     } else {
         Box::new(io::BufWriter::new(io::stdout().lock()))
     };
@@ -842,6 +857,10 @@ async fn handle_dump_mariadb(
         res
     };
     writer.flush()?;
+    drop(writer);
+    if let Some(out) = staged {
+        out.publish()?;
+    }
 
     if let Some(out_path) = output {
         println!(
@@ -888,21 +907,71 @@ fn handle_backup(
     Ok(())
 }
 
-fn handle_restore(
-    args: &CliArgs,
-    backup_path: &Path,
-    backup_key_file: Option<&Path>,
+#[derive(Debug, clap::Args)]
+struct RestoreArgs {
+    /// Path to the `.hpqlbak` backup archive.
+    backup: PathBuf,
+    /// Optional key file used to decrypt an encrypted backup (defaults to `--key-file`).
+    #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
+    backup_key_file: Option<PathBuf>,
+    /// Accept a trusted plaintext HPQLBAK1 archive without cryptographic authentication.
+    #[arg(long, default_value_t = false)]
+    allow_plaintext: bool,
+    /// Adapt columns in --database to a trusted offline reference DB during restore.
+    #[arg(long, conflicts_with_all = ["force", "allow_plaintext"])]
+    schema_from: Option<PathBuf>,
+    /// Reference database key (defaults to --key-file).
+    #[arg(long, requires = "schema_from")]
+    schema_key_file: Option<PathBuf>,
+    /// Replace an existing offline HPQL database after verification.
+    #[arg(long, default_value_t = false)]
     force: bool,
-) -> Result<()> {
+}
+
+fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
+    let backup_path = &restore.backup;
+    let backup_key_file = restore.backup_key_file.as_deref();
+    let schema_from = restore.schema_from.as_deref();
+    let schema_key_file = restore.schema_key_file.as_deref();
     let target_db = args.local.as_deref().ok_or_else(|| {
         anyhow::anyhow!("specify `--local <target.hpqldb> --key-file <key>` to restore a backup")
     })?;
     let target_key = load_key(args.key_file.as_deref())?;
-    let bak_key = match backup_key_file.or(args.key_file.as_deref()) {
-        Some(p) => Some(load_key(Some(p))?),
-        None => None,
+    let bak_key = backup_key_file.map(|p| load_key(Some(p))).transpose()?;
+    let reference = if let Some(path) = schema_from {
+        let db = args
+            .database
+            .as_deref()
+            .context("schema migration requires --database")?;
+        let key = load_key(schema_key_file.or(args.key_file.as_deref()))?;
+        let source = Engine::open(Arc::new(RedbStorage::open_existing(path, &key)?))?;
+        Some(
+            source
+                .snapshot()?
+                .catalog()
+                .databases
+                .get(db)
+                .context("selected database absent from schema reference")?
+                .clone(),
+        )
+    } else {
+        None
     };
-    let summary = restore_backup(target_db, &target_key, backup_path, bak_key.as_ref(), force)?;
+    let summary = restore_backup(
+        target_db,
+        &target_key,
+        backup_path,
+        Some(bak_key.as_ref().unwrap_or(&target_key)),
+        restore.force,
+        restore.allow_plaintext,
+        reference.as_ref(),
+    )?;
+    if let Some(changes) = summary.changes {
+        println!(
+            "Updated {} defaults, {} types and {} nullability declarations",
+            changes.defaults, changes.types, changes.nullability
+        );
+    }
     let src_mode = if summary.was_encrypted {
         "encrypted"
     } else {
@@ -927,7 +996,7 @@ fn handle_codegen(target: &str, schema: &Path, output: Option<&Path>) -> Result<
         .with_context(|| format!("failed to read `{}`", schema.display()))?;
     let (count, code) = generate_typescript(&ddl)?;
     if let Some(out_path) = output {
-        fs::write(out_path, &code)?;
+        write_new(out_path, code.as_bytes())?;
         println!(
             "Generated TypeScript types for {count} tables at `{}`",
             out_path.display()
@@ -939,17 +1008,9 @@ fn handle_codegen(target: &str, schema: &Path, output: Option<&Path>) -> Result<
 }
 
 fn handle_keygen(output: &Path) -> Result<()> {
-    let key = MasterKey::generate();
-    let mut raw = [0u8; MASTER_KEY_LEN];
-    let sample = hpql_crypto::PageCipher::new(&key).encrypt_page(0, &[0u8; 32])?;
-    raw.copy_from_slice(&sample[..MASTER_KEY_LEN]);
-    fs::write(output, raw)
-        .with_context(|| format!("failed to write key file `{}`", output.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(output, fs::Permissions::from_mode(0o600))?;
-    }
+    let mut staged = Output::new(output)?;
+    MasterKey::generate().write_to(staged.file.as_file_mut())?;
+    staged.publish()?;
     println!(
         "Generated 256-bit master key at `{}` (mode 0600)",
         output.display()
@@ -985,11 +1046,59 @@ async fn handle_migrate(args: &CliArgs, schema: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn handle_query(args: &CliArgs, statement: &str) -> Result<()> {
+    let mut input = String::new();
+    let statement = if statement == "-" {
+        io::stdin().read_to_string(&mut input)?;
+        input.as_str()
+    } else {
+        statement
+    };
+    if args.local.is_some() {
+        let (engine, mut session) = open_local_engine(args)?;
+        let params = Params::new();
+        for stmt in parse_program(statement)? {
+            let res = engine.execute(&mut session, &stmt, &params)?;
+            print_query_result(&res);
+        }
+    } else {
+        let mut client = Client::connect(&build_client_config(args)).await?;
+        let res = client.query(statement, HashMap::new()).await?;
+        print_wire_response(&res);
+        client.close().await?;
+    }
+    Ok(())
+}
+
+async fn handle_health(args: &CliArgs, metrics: bool, timeout_secs: u32) -> Result<()> {
+    if args.local.is_some() {
+        bail!("health requires a server connection, remove --local or HPQL_LOCAL_DB");
+    }
+    let deadline = std::time::Duration::from_secs((timeout_secs).into());
+    let status = tokio::time::timeout(deadline, async {
+        let mut client = Client::connect(&build_client_config(args)).await?;
+        client.health(metrics).await
+    })
+    .await
+    .context("health check timed out")??;
+    println!("{}", serde_json::to_string(&status)?);
+    if !status.ready {
+        bail!("server not ready, check storage and shutdown logs");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = CliArgs::parse();
 
     match &args.command {
+        Command::Health {
+            metrics,
+            timeout_secs,
+        } => {
+            handle_health(&args, *metrics, *timeout_secs).await?;
+        }
         Command::Keygen { output } => handle_keygen(output)?,
         Command::Lex { statement } => {
             for tok in tokenize(statement)? {
@@ -1014,21 +1123,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Command::Import { source } => handle_import(&args, source).await?,
-        Command::Query { statement } => {
-            if args.local.is_some() {
-                let (engine, mut session) = open_local_engine(&args)?;
-                let params = Params::new();
-                for stmt in parse_program(statement)? {
-                    let res = engine.execute(&mut session, &stmt, &params)?;
-                    print_query_result(&res);
-                }
-            } else {
-                let mut client = Client::connect(&build_client_config(&args)).await?;
-                let res = client.query(statement, HashMap::new()).await?;
-                print_wire_response(&res);
-                client.close().await?;
-            }
-        }
+        Command::Query { statement } => handle_query(&args, statement).await?,
         Command::Explain { statement } => {
             let explain_q = format!("EXPLAIN {statement}");
             if args.local.is_some() {
@@ -1056,11 +1151,7 @@ async fn main() -> Result<()> {
             no_encrypt,
             backup_key_file,
         } => handle_backup(&args, output, *no_encrypt, backup_key_file.as_deref())?,
-        Command::Restore {
-            backup,
-            backup_key_file,
-            force,
-        } => handle_restore(&args, backup, backup_key_file.as_deref(), *force)?,
+        Command::Restore(restore) => handle_restore(&args, restore)?,
         Command::Compact => handle_compact(&args)?,
         Command::Codegen {
             target,

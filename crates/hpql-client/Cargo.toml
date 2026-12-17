@@ -13,7 +13,6 @@ bytes.workspace = true
 hpql-core.workspace = true
 hpql-wire.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

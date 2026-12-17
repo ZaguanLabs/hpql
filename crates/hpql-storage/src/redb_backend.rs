@@ -7,28 +7,46 @@
 //! all pending batches into one `redb::WriteTransaction` and a single `fsync`, drastically
 //! reducing encrypted page write amplification while preserving full ACID durability.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
 use hpql_core::HpqlError;
+use hpql_core::budget::charge;
 use hpql_crypto::MasterKey;
-use redb::{Database, ReadableTable, TableDefinition, backends::InMemoryBackend};
+use redb::{
+    Database, ReadableTable, ReadableTableMetadata, StorageBackend, TableDefinition,
+    backends::InMemoryBackend,
+};
 
-use crate::{BatchOp, KvPairs, StorageEngine, encrypted::EncryptedFileBackend};
+use crate::{
+    BatchOp, DiskReserve, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine, Transaction,
+    encrypted::EncryptedFileBackend, transaction::Read,
+};
 
 const MAX_GROUP_COMMIT_BATCH: usize = 64;
 
+enum Batch {
+    Direct(Vec<BatchOp>),
+    Checked(Transaction),
+}
+
 struct CommitRequest {
-    ops: Vec<BatchOp>,
+    batch: Batch,
+    conflict: bool,
     reply: mpsc::SyncSender<Result<(), HpqlError>>,
 }
 
 /// `redb`-backed ACID storage engine with group-commit write batching.
 pub struct RedbStorage {
     db: Arc<Database>,
+    revision: Arc<AtomicU64>,
     writer_tx: Option<mpsc::Sender<CommitRequest>>,
     writer_handle: Option<thread::JoinHandle<()>>,
+    writer_failed: Arc<AtomicBool>,
+    disk: Option<Arc<DiskReserve>>,
 }
 
 impl Drop for RedbStorage {
@@ -50,21 +68,41 @@ impl std::fmt::Debug for RedbStorage {
 }
 
 impl RedbStorage {
-    fn from_database(db: Database) -> Self {
+    fn from_database(db: Database) -> Result<Self, HpqlError> {
+        Self::start_writer(db, None)
+    }
+
+    fn start_writer(db: Database, disk: Option<Arc<DiskReserve>>) -> Result<Self, HpqlError> {
+        let guard = disk.clone();
         let db = Arc::new(db);
         let (writer_tx, writer_rx) = mpsc::channel::<CommitRequest>();
         let writer_db = Arc::clone(&db);
+        let revision = Arc::new(AtomicU64::new(0));
+        let writer_revision = Arc::clone(&revision);
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::clone(&writer_failed);
 
         let writer_handle = thread::Builder::new()
             .name("hpql-group-commit".to_owned())
-            .spawn(move || group_commit_loop(&writer_db, &writer_rx))
-            .ok();
+            .spawn(move || {
+                group_commit_loop(
+                    &writer_db,
+                    &writer_rx,
+                    &writer_revision,
+                    &failed,
+                    guard.as_deref(),
+                );
+            })
+            .map_err(|e| HpqlError::Storage(format!("failed to start group commit writer: {e}")))?;
 
-        Self {
+        Ok(Self {
             db,
+            revision,
             writer_tx: Some(writer_tx),
-            writer_handle,
-        }
+            writer_handle: Some(writer_handle),
+            writer_failed,
+            disk,
+        })
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` with a bounded cache.
@@ -73,13 +111,72 @@ impl RedbStorage {
         master_key: &MasterKey,
         cache_bytes: usize,
     ) -> Result<Self, HpqlError> {
-        let backend = EncryptedFileBackend::open(path, master_key)
+        let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
+        Self::from_database(db)
+    }
+
+    /// Checks the database filesystem once per commit group before opening
+    /// the write transaction, including direct writes to the catalog.
+    pub fn open_encrypted_guarded(
+        path: &Path,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        minimum_free_bytes: u64,
+    ) -> Result<Self, HpqlError> {
+        let disk = Arc::new(DiskReserve::new(path, minimum_free_bytes)?);
+        let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
+        Self::start_writer(db, Some(disk))
+    }
+
+    pub fn disk_reserve(&self) -> Option<Arc<DiskReserve>> {
+        self.disk.clone()
+    }
+
+    fn database(
+        backend: std::io::Result<EncryptedFileBackend>,
+        cache_bytes: usize,
+    ) -> Result<Database, HpqlError> {
+        let backend = backend
             .map_err(|e| HpqlError::Storage(format!("failed to open encrypted backend: {e}")))?;
-        let db = Database::builder()
+        // redb expects complete pages, including when reconstructing its layout
+        // after an interrupted shutdown. Reject a partial length before repair.
+        let len = backend
+            .len()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        if len % 4096 != 0 {
+            return Err(HpqlError::Storage("incomplete database page".into()));
+        }
+        Database::builder()
             .set_cache_size(cache_bytes)
             .create_with_backend(backend)
-            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
-        Ok(Self::from_database(db))
+            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))
+    }
+
+    /// Open an existing database for offline maintenance. Never initialize a missing file.
+    pub fn open_existing(path: &Path, key: &MasterKey) -> Result<Self, HpqlError> {
+        Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)
+            .and_then(Self::from_database)
+    }
+
+    /// Initialize an empty, private staging file supplied by the caller.
+    pub fn initialize_encrypted(file: std::fs::File, key: &MasterKey) -> Result<Self, HpqlError> {
+        Self::database(
+            EncryptedFileBackend::initialize(file, key),
+            64 * 1024 * 1024,
+        )
+        .and_then(Self::from_database)
+    }
+
+    /// Reopen a closed staging database and verify the committed tree before publication.
+    pub fn verify_staged(path: &Path, key: &MasterKey) -> Result<(), HpqlError> {
+        let mut db = Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)?;
+        if !db
+            .check_integrity()
+            .map_err(|e| HpqlError::Storage(e.to_string()))?
+        {
+            return Err(HpqlError::Storage("staged database required repair".into()));
+        }
+        Ok(())
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` (default 64 MiB cache).
@@ -98,12 +195,10 @@ impl RedbStorage {
         path: impl AsRef<Path>,
         master_key: &MasterKey,
     ) -> Result<bool, HpqlError> {
-        let backend = EncryptedFileBackend::open(path, master_key)
-            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted backend: {e}")))?;
-        let mut db = Database::builder()
-            .set_cache_size(64 * 1024 * 1024)
-            .create_with_backend(backend)
-            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
+        let mut db = Self::database(
+            EncryptedFileBackend::existing(path.as_ref(), master_key),
+            64 * 1024 * 1024,
+        )?;
         let mut compacted_any = false;
         // `redb::Database::compact` may take up to two passes to reclaim freed CoW regions.
         for _ in 0..2 {
@@ -124,11 +219,17 @@ impl RedbStorage {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .map_err(|e| HpqlError::Storage(format!("failed to create in-memory database: {e}")))?;
-        Ok(Self::from_database(db))
+        Self::from_database(db)
     }
 }
 
-fn group_commit_loop(db: &Database, rx: &mpsc::Receiver<CommitRequest>) {
+fn group_commit_loop(
+    db: &Database,
+    rx: &mpsc::Receiver<CommitRequest>,
+    revision: &Arc<AtomicU64>,
+    failed: &AtomicBool,
+    disk: Option<&DiskReserve>,
+) {
     let mut group: Vec<CommitRequest> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
 
     while let Ok(first) = rx.recv() {
@@ -141,9 +242,30 @@ fn group_commit_loop(db: &Database, rx: &mpsc::Receiver<CommitRequest>) {
             }
         }
 
-        let res = apply_group_tx(db, &group);
+        if let Some(disk) = disk
+            && let Err(reason) = disk.check_group(group.len())
+        {
+            // No write has started. Do not poison the writer or advance its
+            // revision. Every later group gets a fresh filesystem check.
+            for req in group.drain(..) {
+                let _ = req.reply.send(Err(HpqlError::ResourceLimit(reason.into())));
+            }
+            continue;
+        }
+        let res = apply_group_tx(db, &mut group, revision);
+        // A failed publish may have an uncertain durable outcome. Conflicts
+        // are individual request results and never set this sticky flag.
+        if res.is_err() && !failed.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                "storage commit failed, readiness disabled until reopen. Check space and storage I/O before restarting"
+            );
+        }
+        // Only this thread can publish a commit. Mark the new revision after
+        // publishing and before accepting another group, even on an I/O error.
+        revision.fetch_add(1, Ordering::Release);
         for req in group.drain(..) {
             let outcome = match &res {
+                Ok(()) if req.conflict => Err(HpqlError::TransactionConflict),
                 Ok(()) => Ok(()),
                 Err(msg) => Err(HpqlError::Storage(msg.clone())),
             };
@@ -152,59 +274,191 @@ fn group_commit_loop(db: &Database, rx: &mpsc::Receiver<CommitRequest>) {
     }
 }
 
-fn apply_group_tx(db: &Database, group: &[CommitRequest]) -> Result<(), String> {
-    let write_tx = db.begin_write().map_err(|e| e.to_string())?;
-    for req in group {
-        for op in &req.ops {
-            match op {
-                BatchOp::Put { table, key, value } => {
-                    let def: TableDefinition<'_, &[u8], &[u8]> =
-                        TableDefinition::new(table.as_str());
-                    let mut tbl = write_tx.open_table(def).map_err(|e| e.to_string())?;
-                    tbl.insert(key.as_slice(), value.as_slice())
-                        .map_err(|e| e.to_string())?;
+// A table opened for a group sees every previous accepted mutation. Keep the
+// handle until commit so validation and writes share the same tree.
+type WriteTable<'t> = redb::Table<'t, &'static [u8], &'static [u8]>;
+
+struct GroupTables<'t> {
+    writer: &'t redb::WriteTransaction,
+    open: BTreeMap<String, WriteTable<'t>>,
+}
+
+impl<'t> GroupTables<'t> {
+    fn table(&mut self, name: &str) -> Result<&mut WriteTable<'t>, String> {
+        if !self.open.contains_key(name) {
+            let def = TableDefinition::new(name);
+            let table = self.writer.open_table(def).map_err(|e| e.to_string())?;
+            self.open.insert(name.to_owned(), table);
+        }
+        Ok(self.open.get_mut(name).expect("opened table"))
+    }
+}
+
+// The write transaction includes prior accepted requests in this group. Check
+// every dependency before modifying any table on behalf of this request.
+fn validate(tables: &mut GroupTables<'_>, tx: &mut Transaction) -> Result<bool, String> {
+    let reads = tx.reads.get_mut().map_err(|e| e.to_string())?;
+    for read in reads.iter() {
+        let name = match read {
+            Read::Key(name, _) | Read::Prefix(name, _) => name,
+        };
+        let table = tables.table(name)?;
+        match read {
+            Read::Key(_, key) => {
+                let current = table.get(key.as_slice()).map_err(|e| e.to_string())?;
+                let value = current.as_ref().map(redb::AccessGuard::value);
+                if !tx
+                    .snapshot
+                    .matches_value(name, key, value)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(false);
                 }
-                BatchOp::Delete { table, key } => {
-                    let def: TableDefinition<'_, &[u8], &[u8]> =
-                        TableDefinition::new(table.as_str());
-                    let mut tbl = write_tx.open_table(def).map_err(|e| e.to_string())?;
-                    tbl.remove(key.as_slice()).map_err(|e| e.to_string())?;
+            }
+            Read::Prefix(_, prefix) => {
+                let mut live = table
+                    .range(prefix.as_slice()..)
+                    .map_err(|e| e.to_string())?;
+                let comparison = tx.snapshot.visit_prefix(name, prefix, &mut |key, value| {
+                    let Some(entry) = live.next() else {
+                        return Err(HpqlError::TransactionConflict);
+                    };
+                    let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+                    if k.value() != key || v.value() != value {
+                        return Err(HpqlError::TransactionConflict);
+                    }
+                    Ok(())
+                });
+                match comparison {
+                    Err(HpqlError::TransactionConflict) => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                    Ok(()) => {}
+                }
+                if let Some((key, _)) = live.next().transpose().map_err(|e| e.to_string())?
+                    && key.value().starts_with(prefix)
+                {
+                    return Ok(false);
                 }
             }
         }
     }
+    Ok(true)
+}
+
+fn apply_group_tx(
+    db: &Database,
+    group: &mut [CommitRequest],
+    revision: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    let write_tx = db.begin_write().map_err(|e| e.to_string())?;
+    let mut tables = GroupTables {
+        writer: &write_tx,
+        open: BTreeMap::new(),
+    };
+    for (position, req) in group.iter_mut().enumerate() {
+        match std::mem::replace(&mut req.batch, Batch::Direct(Vec::new())) {
+            Batch::Direct(ops) => {
+                for op in ops {
+                    let (table, key, value) = match op {
+                        BatchOp::Put { table, key, value } => (table, key, Some(value)),
+                        BatchOp::Delete { table, key } => (table, key, None),
+                    };
+                    apply_changes(tables.table(&table)?, [(key, value)])?;
+                }
+            }
+            Batch::Checked(mut tx) => {
+                // A snapshot pinned since the last published group is still
+                // current only for the first request. Later requests must see
+                // the preceding writes, including newly occupied unique keys.
+                let current = position == 0
+                    && tx.revision.as_ref().is_some_and(|(source, pinned)| {
+                        Arc::ptr_eq(source, revision) && *pinned == revision.load(Ordering::Acquire)
+                    });
+                if !current && !validate(&mut tables, &mut tx)? {
+                    req.conflict = true;
+                    continue;
+                }
+                for (table, changes) in tx.changes {
+                    apply_changes(
+                        tables.table(&table)?,
+                        changes.into_iter().map(|(key, slot)| (key, slot.value)),
+                    )?;
+                }
+            }
+        }
+    }
+    drop(tables);
+    if group.iter().all(|request| request.conflict) {
+        return write_tx.abort().map_err(|e| e.to_string());
+    }
     write_tx.commit().map_err(|e| e.to_string())
 }
 
-impl StorageEngine for RedbStorage {
-    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+fn apply_changes(
+    table: &mut WriteTable<'_>,
+    rows: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+) -> Result<(), String> {
+    for (key, value) in rows {
+        if let Some(value) = value {
+            table
+                .insert(key.as_slice(), value.as_slice())
+                .map_err(|e| e.to_string())?;
+        } else {
+            table.remove(key.as_slice()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+// The exclusive upper bound allows a reverse iterator to start on the last
+// matching key without walking unrelated entries after the prefix.
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|b| *b != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+impl ReadView for redb::ReadTransaction {
+    fn matches_value(
+        &self,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        charge(0, 1)?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-        let tbl = match read_tx.open_table(def) {
+        let table = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(expected.is_none()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let old = table
+            .get(key)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        Ok(old.as_ref().map(redb::AccessGuard::value) == expected)
+    }
+
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(HpqlError::Storage(e.to_string())),
         };
         let value = tbl
             .get(key)
-            .map_err(|e| HpqlError::Storage(e.to_string()))?
-            .map(|guard| guard.value().to_vec());
-        Ok(value)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        charge(value.as_ref().map_or(0, |v| v.value().len()), 1)?;
+        Ok(value.map(|guard| guard.value().to_vec()))
     }
 
     fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-        let tbl = match read_tx.open_table(def) {
+        let tbl = match self.open_table(def) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(e) => return Err(HpqlError::Storage(e.to_string())),
@@ -215,10 +469,323 @@ impl StorageEngine for RedbStorage {
                 .get(k.as_slice())
                 .map_err(|e| HpqlError::Storage(e.to_string()))?
             {
+                charge(32 + v.value().len(), 1)?;
                 out.push(v.value().to_vec());
             }
         }
         Ok(out)
+    }
+
+    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+
+        let mut results = Vec::new();
+        let iter = tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        for entry in iter {
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            let k_bytes = k.value();
+            if !k_bytes.starts_with(prefix) {
+                break;
+            }
+            charge(64 + k_bytes.len() + v.value().len(), 1)?;
+            results.push((k_bytes.to_vec(), v.value().to_vec()));
+        }
+        Ok(results)
+    }
+
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        charge(0, 1)?;
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        match self.open_table(def) {
+            Ok(t) => t.len().map_err(|e| HpqlError::Storage(e.to_string())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(e) => Err(HpqlError::Storage(e.to_string())),
+        }
+    }
+
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(scan.data);
+        let data = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let index;
+        let (source, prefix) = if let Some((table, prefix)) = scan.index {
+            let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+            index = match self.open_table(def) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(e) => return Err(HpqlError::Storage(e.to_string())),
+            };
+            (&index, prefix)
+        } else {
+            (&data, &[][..])
+        };
+        let end = prefix_end(prefix);
+        let bounds = (Included(prefix), end.as_deref().map_or(Unbounded, Excluded));
+        let mut entries = source
+            .range::<&[u8]>(bounds)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        while let Some(entry) = if scan.reverse {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
+            charge(0, 1)?;
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if scan.index.is_some() {
+                if let Some(raw) = data
+                    .get(v.value())
+                    .map_err(|e| HpqlError::Storage(e.to_string()))?
+                    && !visitor(v.value(), raw.value())?
+                {
+                    break;
+                }
+            } else if !visitor(k.value(), v.value())? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_index_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefix: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
+        let idx_tbl = match self.open_table(idx_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
+        let data_tbl = match self.open_table(data_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+
+        let mut rows = Vec::with_capacity(limit.unwrap_or(32).min(4096));
+        let iter = idx_tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        for entry in iter {
+            let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            if let Some(raw) = data_tbl
+                .get(pk.value())
+                .map_err(|e| HpqlError::Storage(e.to_string()))?
+            {
+                charge(32 + raw.value().len(), 1)?;
+                rows.push(raw.value().to_vec());
+                if let Some(lim) = limit
+                    && rows.len() >= lim
+                {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn scan_index_multi_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
+        let idx_tbl = match self.open_table(idx_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
+        let data_tbl = match self.open_table(data_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+
+        let mut rows = Vec::with_capacity(prefixes.len());
+        let mut seen_pks = std::collections::HashSet::new();
+        for prefix in prefixes {
+            let iter = idx_tbl
+                .range(prefix.as_slice()..)
+                .map_err(|e| HpqlError::Storage(e.to_string()))?;
+            for entry in iter {
+                let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+                if !k.value().starts_with(prefix) {
+                    break;
+                }
+                let pk_bytes = pk.value();
+                charge(64 + pk_bytes.len(), 1)?;
+                if seen_pks.insert(pk_bytes.to_vec())
+                    && let Some(raw) = data_tbl
+                        .get(pk_bytes)
+                        .map_err(|e| HpqlError::Storage(e.to_string()))?
+                {
+                    charge(32 + raw.value().len(), 1)?;
+                    rows.push(raw.value().to_vec());
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
+        self.scan_prefix(table, &[])
+    }
+
+    fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
+        self.visit_prefix(table, &[], visitor)
+    }
+
+    fn visit_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        visitor: &mut crate::Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        for row in tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?
+        {
+            let (k, v) = row.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            visitor(k.value(), v.value())?;
+        }
+        Ok(())
+    }
+
+    fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let mut results = Vec::with_capacity(limit.min(4096));
+        let iter = tbl.iter().map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let mut iter = iter;
+        for entry in iter.by_ref().take(offset) {
+            charge(0, 1)?;
+            entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+        }
+        for entry in iter.take(limit) {
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            charge(64 + k.value().len() + v.value().len(), 1)?;
+            results.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(results)
+    }
+}
+
+impl ReadView for RedbStorage {
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
+        self.read()?.get(table, key)
+    }
+
+    fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
+        self.read()?.get_many(table, keys)
+    }
+
+    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
+        self.read()?.scan_prefix(table, prefix)
+    }
+
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        self.read()?.walk_rows(scan, visitor)
+    }
+
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        self.read()?.row_count(table)
+    }
+
+    fn scan_index_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefix: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        self.read()?
+            .scan_index_lookup(index_table, data_table, prefix, limit)
+    }
+
+    fn scan_index_multi_lookup(
+        &self,
+        index_table: &str,
+        data_table: &str,
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, HpqlError> {
+        self.read()?
+            .scan_index_multi_lookup(index_table, data_table, prefixes)
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
+        self.read()?.scan_all(table)
+    }
+
+    fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
+        self.read()?.scan_window(table, offset, limit)
+    }
+}
+
+impl StorageEngine for RedbStorage {
+    fn writer_healthy(&self) -> bool {
+        self.writer_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+            && !self.writer_failed.load(Ordering::Acquire)
+            && self.disk.as_deref().is_none_or(DiskReserve::ready)
+    }
+
+    fn begin_transaction(&self) -> Result<Transaction, HpqlError> {
+        // Read the revision BEFORE pinning. Racing a commit can only cause
+        // extra validation, never label an old snapshot with a newer revision.
+        let pinned = self.revision.load(Ordering::Acquire);
+        let mut tx = Transaction::new(Box::new(self.read()?));
+        tx.revision = Some((Arc::clone(&self.revision), pinned));
+        Ok(tx)
+    }
+
+    fn commit(&self, tx: Transaction) -> Result<(), HpqlError> {
+        if !tx.has_writes() {
+            return Ok(());
+        }
+        self.submit(Batch::Checked(tx))
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
@@ -240,182 +807,184 @@ impl StorageEngine for RedbStorage {
         Ok(existed)
     }
 
-    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-        let tbl = match read_tx.open_table(def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-
-        let mut results = Vec::new();
-        let iter = tbl
-            .range(prefix..)
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        for entry in iter {
-            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
-            let k_bytes = k.value();
-            if !k_bytes.starts_with(prefix) {
-                break;
-            }
-            results.push((k_bytes.to_vec(), v.value().to_vec()));
-        }
-        Ok(results)
-    }
-
-    fn scan_index_lookup(
-        &self,
-        index_table: &str,
-        data_table: &str,
-        prefix: &[u8],
-        limit: Option<usize>,
-    ) -> Result<Vec<Vec<u8>>, HpqlError> {
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
-        let idx_tbl = match read_tx.open_table(idx_def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
-        let data_tbl = match read_tx.open_table(data_def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-
-        let mut rows = Vec::with_capacity(limit.unwrap_or(32).min(4096));
-        let iter = idx_tbl
-            .range(prefix..)
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        for entry in iter {
-            let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
-            if !k.value().starts_with(prefix) {
-                break;
-            }
-            if let Some(raw) = data_tbl
-                .get(pk.value())
-                .map_err(|e| HpqlError::Storage(e.to_string()))?
-            {
-                rows.push(raw.value().to_vec());
-                if let Some(lim) = limit
-                    && rows.len() >= lim
-                {
-                    break;
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    fn scan_index_multi_lookup(
-        &self,
-        index_table: &str,
-        data_table: &str,
-        prefixes: &[Vec<u8>],
-    ) -> Result<Vec<Vec<u8>>, HpqlError> {
-        if prefixes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        let idx_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(index_table);
-        let idx_tbl = match read_tx.open_table(idx_def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-        let data_def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(data_table);
-        let data_tbl = match read_tx.open_table(data_def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-
-        let mut rows = Vec::with_capacity(prefixes.len());
-        let mut seen_pks = std::collections::HashSet::new();
-        for prefix in prefixes {
-            let iter = idx_tbl
-                .range(prefix.as_slice()..)
-                .map_err(|e| HpqlError::Storage(e.to_string()))?;
-            for entry in iter {
-                let (k, pk) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
-                if !k.value().starts_with(prefix) {
-                    break;
-                }
-                let pk_bytes = pk.value();
-                if seen_pks.insert(pk_bytes.to_vec())
-                    && let Some(raw) = data_tbl
-                        .get(pk_bytes)
-                        .map_err(|e| HpqlError::Storage(e.to_string()))?
-                {
-                    rows.push(raw.value().to_vec());
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
-        self.scan_prefix(table, &[])
-    }
-
-    fn scan_window(
-        &self,
-        table: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<KvPairs, HpqlError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let read_tx = self
-            .db
-            .begin_read()
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
-        let tbl = match read_tx.open_table(def) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(HpqlError::Storage(e.to_string())),
-        };
-        let mut results = Vec::with_capacity(limit.min(4096));
-        let iter = tbl.iter().map_err(|e| HpqlError::Storage(e.to_string()))?;
-        for entry in iter.skip(offset).take(limit) {
-            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
-            results.push((k.value().to_vec(), v.value().to_vec()));
-        }
-        Ok(results)
-    }
-
     fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError> {
         if ops.is_empty() {
             return Ok(());
         }
+        self.submit(Batch::Direct(ops.to_vec()))
+    }
+}
+
+impl RedbStorage {
+    fn read(&self) -> Result<redb::ReadTransaction, HpqlError> {
+        self.db
+            .begin_read()
+            .map_err(|e| HpqlError::Storage(e.to_string()))
+    }
+
+    fn submit(&self, batch: Batch) -> Result<(), HpqlError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let tx = self
             .writer_tx
             .as_ref()
             .ok_or_else(|| HpqlError::Storage("group-commit writer shutting down".to_owned()))?;
         tx.send(CommitRequest {
-            ops: ops.to_vec(),
+            batch,
+            conflict: false,
             reply: reply_tx,
         })
         .map_err(|_| HpqlError::Storage("group-commit writer thread stopped".to_owned()))?;
         reply_rx
             .recv()
             .map_err(|_| HpqlError::Storage("group-commit writer dropped reply".to_owned()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct SyncProbe {
+        inner: InMemoryBackend,
+        state: Arc<AtomicU64>,
+    }
+
+    impl StorageBackend for SyncProbe {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            self.inner.read(offset, len)
+        }
+
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.inner.write(offset, data)
+        }
+
+        fn sync_data(&self, eventual: bool) -> std::io::Result<()> {
+            if self.state.load(Ordering::Acquire) == u64::MAX {
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            if !eventual {
+                self.state.fetch_add(1, Ordering::Release);
+            }
+            self.inner.sync_data(eventual)
+        }
+    }
+
+    fn probed() -> (RedbStorage, Arc<AtomicU64>) {
+        let backend = SyncProbe::default();
+        let state = Arc::clone(&backend.state);
+        let db = Database::builder().create_with_backend(backend).unwrap();
+        (RedbStorage::from_database(db).unwrap(), state)
+    }
+
+    #[test]
+    fn unavailable_space_measurement_only_pauses_the_current_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("space-probe");
+        std::fs::write(&marker, []).unwrap();
+        let disk = Arc::new(DiskReserve::new(&marker, 1).unwrap());
+        let database = Database::builder()
+            .create_with_backend(InMemoryBackend::new())
+            .unwrap();
+        let db = RedbStorage::start_writer(database, Some(disk)).unwrap();
+        db.put("t", b"key", b"first").unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!db.writer_healthy());
+        let mut tx = db.begin_transaction().unwrap();
+        tx.stage(vec![BatchOp::Delete {
+            table: "t".into(),
+            key: b"key".to_vec(),
+        }])
+        .unwrap();
+        assert!(matches!(db.commit(tx), Err(HpqlError::ResourceLimit(_))));
+        assert_eq!(db.get("t", b"key").unwrap().unwrap(), b"first");
+        std::fs::write(&marker, []).unwrap();
+        assert!(db.writer_healthy());
+        db.put("t", b"key", b"last").unwrap();
+        assert_eq!(db.get("t", b"key").unwrap().unwrap(), b"last");
+    }
+
+    #[test]
+    fn writer_does_not_acknowledge_a_failed_durable_sync() {
+        let (db, state) = probed();
+        let before = state.load(Ordering::Acquire);
+        db.put("items", b"key", b"saved").unwrap();
+        assert!(state.load(Ordering::Acquire) > before);
+        state.store(u64::MAX, Ordering::Release);
+        let mut tx = db.begin_transaction().unwrap();
+        tx.stage(vec![BatchOp::Put {
+            table: "items".into(),
+            key: b"key".to_vec(),
+            value: b"new".to_vec(),
+        }])
+        .unwrap();
+        let err = db.commit(tx).unwrap_err();
+        assert!(!db.writer_healthy());
+        assert!(err.to_string().contains("injected sync failure"), "{err}");
+        assert!(db.put("items", b"key", b"retry").is_err());
+    }
+
+    #[test]
+    fn a_conflict_only_group_does_not_sync_or_publish_partial_data() {
+        let (db, state) = probed();
+        db.put("items", b"existing", b"first").unwrap();
+        let mut tx = db.begin_transaction().unwrap();
+        assert_eq!(tx.get("items", b"existing").unwrap().unwrap(), b"first");
+        tx.stage(vec![BatchOp::Put {
+            table: "items".into(),
+            key: b"other".to_vec(),
+            value: b"private".to_vec(),
+        }])
+        .unwrap();
+        db.put("items", b"existing", b"changed").unwrap();
+        let before = state.load(Ordering::Acquire);
+        assert!(matches!(db.commit(tx), Err(HpqlError::TransactionConflict)));
+        assert!(db.writer_healthy());
+        assert_eq!(state.load(Ordering::Acquire), before);
+        assert_eq!(db.get("items", b"existing").unwrap().unwrap(), b"changed");
+        assert!(db.get("items", b"other").unwrap().is_none());
+    }
+
+    #[test]
+    fn one_group_can_accept_a_writer_reject_a_phantom_and_accept_an_independent_writer() {
+        let db = RedbStorage::in_memory().unwrap();
+        let request = |key: &[u8]| {
+            let mut tx = db.begin_transaction().unwrap();
+            if key == b"dependent" {
+                assert!(tx.scan_prefix("items", b"prefix").unwrap().is_empty());
+            }
+            tx.stage(vec![BatchOp::Put {
+                table: "items".into(),
+                key: key.to_vec(),
+                value: b"value".to_vec(),
+            }])
+            .unwrap();
+            CommitRequest {
+                batch: Batch::Checked(tx),
+                conflict: false,
+                reply: mpsc::sync_channel(1).0,
+            }
+        };
+        let mut group = [
+            request(b"prefix1"),
+            request(b"dependent"),
+            request(b"other"),
+        ];
+        apply_group_tx(&db.db, &mut group, &db.revision).unwrap();
+        assert!(!group[0].conflict);
+        assert!(group[1].conflict);
+        assert!(!group[2].conflict);
+        let rows = db.scan_all("items").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, b"other");
+        assert_eq!(rows[1].0, b"prefix1");
     }
 }

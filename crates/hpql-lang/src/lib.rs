@@ -3,6 +3,7 @@
 //! Lexer, parser, and AST for the HPQL query language.
 
 pub mod ast;
+pub mod mysql;
 pub mod parser;
 
 use hpql_core::HpqlError;
@@ -60,6 +61,10 @@ pub struct Token {
 
 /// Tokenizes an HPQL source string into a vector of [`Token`]s.
 pub fn tokenize(input: &str) -> Result<Vec<Token>, HpqlError> {
+    tokenize_limited(input, usize::MAX)
+}
+
+fn tokenize_limited(input: &str, limit: usize) -> Result<Vec<Token>, HpqlError> {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut tokens = Vec::new();
@@ -74,6 +79,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, HpqlError> {
             continue;
         }
 
+        if tokens.len() == limit {
+            return Err(HpqlError::ResourceLimit(
+                "statement token limit exceeded".into(),
+            ));
+        }
         let (token, next_i) = lex_next(input, bytes, i)?;
         tokens.push(token);
         i = next_i;
@@ -117,7 +127,11 @@ fn lex_next(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), H
     }
 }
 
-fn lex_backtick_ident(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
+fn lex_backtick_ident(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Result<(Token, usize), HpqlError> {
     let name_start = start + 1;
     let mut i = name_start;
     while i < bytes.len() && bytes[i] != b'`' {
@@ -166,8 +180,12 @@ fn lex_string(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize),
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
-            value.push(bytes[i] as char);
-            i += 1;
+            let ch = input[i..].chars().next().expect("escaped character");
+            value.push(ch);
+            i += ch.len_utf8();
+        } else if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+            value.push('\'');
+            i += 2;
         } else if bytes[i] == b'\'' {
             let end = i + 1;
             return Ok((
@@ -225,7 +243,13 @@ fn lex_number(input: &str, bytes: &[u8], start: usize) -> (Token, usize) {
     } else {
         TokenKind::IntLit(text)
     };
-    (Token { kind, span: Span { start, end: i } }, i)
+    (
+        Token {
+            kind,
+            span: Span { start, end: i },
+        },
+        i,
+    )
 }
 
 fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
@@ -238,7 +262,13 @@ fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError>
         };
         if let Some(kind) = two {
             let end = start + 2;
-            return Ok((Token { kind, span: Span { start, end } }, end));
+            return Ok((
+                Token {
+                    kind,
+                    span: Span { start, end },
+                },
+                end,
+            ));
         }
     }
 
@@ -270,7 +300,13 @@ fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError>
         }
     };
     let end = start + 1;
-    Ok((Token { kind, span: Span { start, end } }, end))
+    Ok((
+        Token {
+            kind,
+            span: Span { start, end },
+        },
+        end,
+    ))
 }
 
 #[cfg(test)]
@@ -281,7 +317,11 @@ mod tests {
     fn tokenize_nested_and_vector_query() -> Result<(), HpqlError> {
         let q = "GET products WHERE in_stock = true NEAR(embedding, $vec, LIMIT 10) SELECT id, category { name };";
         let tokens = tokenize(q)?;
-        assert!(tokens.iter().any(|t| t.kind == TokenKind::Param("vec".to_owned())));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Param("vec".to_owned()))
+        );
         assert!(tokens.iter().any(|t| t.kind == TokenKind::LBrace));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Semicolon));
         Ok(())
@@ -292,7 +332,11 @@ mod tests {
         let q = "CREATE USER 'app'@'10.0.0.%' IDENTIFIED BY 'secret';";
         let tokens = tokenize(q)?;
         assert!(tokens.iter().any(|t| t.kind == TokenKind::At));
-        assert!(tokens.iter().any(|t| t.kind == TokenKind::StringLit("10.0.0.%".to_owned())));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringLit("10.0.0.%".to_owned()))
+        );
         Ok(())
     }
 

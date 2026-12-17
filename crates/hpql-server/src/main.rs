@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use hpql_crypto::{MASTER_KEY_LEN, MasterKey};
+use hpql_crypto::MasterKey;
 use hpql_engine::Engine;
 use hpql_server::{
-    bind_unix, load_tls_acceptor, spawn_insecure_tcp_accept_loop, spawn_tls_accept_loop,
-    spawn_unix_accept_loop,
+    ServerLimits, bind_unix, load_tls_acceptor, spawn_insecure_tcp_accept_loop_with_limits,
+    spawn_tls_accept_loop_with_limits, spawn_unix_accept_loop_with_limits,
 };
 use hpql_storage::RedbStorage;
 use mimalloc::MiMalloc;
@@ -39,7 +39,7 @@ struct ServerArgs {
     root_user: String,
 
     /// Initial admin password created on first boot if no users exist yet.
-    #[arg(long, env = "HPQL_ROOT_PASSWORD")]
+    #[arg(long, env = "HPQL_ROOT_PASSWORD", hide_env_values = true)]
     root_password: Option<String>,
 
     /// Unix domain socket path for local zero-TCP-overhead connections.
@@ -66,24 +66,94 @@ struct ServerArgs {
     #[arg(long, env = "HPQL_ALLOW_INSECURE_TCP", default_value_t = false)]
     allow_insecure_tcp: bool,
 
-    /// Hard memory budget for the buffer pool in MiB.
-    #[arg(long, env = "HPQL_MAX_MEMORY_MB", default_value_t = 256)]
-    max_memory_mb: usize,
+    /// Maximum accepted sessions across all transports, including handshakes.
+    #[arg(long, env = "HPQL_MAX_CONNECTIONS", default_value_t = 256, value_parser = clap::value_parser!(u16).range(1..))]
+    max_connections: u16,
+
+    /// Concurrent requests, including frame reads and response writes.
+    #[arg(long, env = "HPQL_MAX_CONCURRENT_QUERIES", default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
+    max_concurrent_queries: u16,
+
+    /// Log slow operations after this many milliseconds. Zero disables timing.
+    #[arg(long, env = "HPQL_SLOW_QUERY_MS", default_value_t = 250)]
+    slow_query_ms: u32,
+
+    /// Allow in-flight operations this many seconds to complete on shutdown.
+    #[arg(long, env = "HPQL_SHUTDOWN_GRACE_SECS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+    shutdown_grace_secs: u32,
+
+    /// Inactive session timeout in seconds (at most 300 in a transaction).
+    #[arg(long, env = "HPQL_IDLE_TIMEOUT_SECS", default_value_t = 900, value_parser = clap::value_parser!(u32).range(1..))]
+    idle_timeout_secs: u32,
+
+    /// Estimated statement allocations plus retained transaction state, in MiB.
+    #[arg(long, env = "HPQL_MAX_QUERY_MEMORY_MB", default_value = "64")]
+    max_query_memory_mb: std::num::NonZeroUsize,
+
+    /// Shared query and transaction memory allowance, in MiB.
+    #[arg(long, env = "HPQL_QUERY_POOL_MB", default_value = "256")]
+    query_pool_mb: std::num::NonZeroUsize,
+
+    /// Work units per statement.
+    #[arg(long, env = "HPQL_MAX_QUERY_WORK", default_value = "10000000")]
+    max_query_work: std::num::NonZeroUsize,
+
+    /// Absolute lifetime of an explicit transaction, including keepalives.
+    #[arg(long, env = "HPQL_MAX_TRANSACTION_SECS", default_value_t = 900, value_parser = clap::value_parser!(u32).range(1..))]
+    max_transaction_secs: u32,
+
+    /// Maximum idle time waiting for the next header of an open transaction.
+    #[arg(long, env = "HPQL_TRANSACTION_IDLE_SECS", default_value_t = 300, value_parser = clap::value_parser!(u32).range(1..))]
+    transaction_idle_secs: u32,
+
+    /// Reject new commit groups when fewer MiB are available.
+    #[arg(long, env = "HPQL_MIN_FREE_DISK_MB", default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
+    min_free_disk_mb: u32,
+
+    /// redb cache size in MiB. Other allocations are separate.
+    #[arg(long, env = "HPQL_MAX_MEMORY_MB", default_value = "256")]
+    max_memory_mb: std::num::NonZeroUsize,
 }
 
 fn load_key(path: &PathBuf) -> Result<MasterKey> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read master key file `{}`", path.display()))?;
-    if bytes.len() != MASTER_KEY_LEN {
+    fs::File::open(path)
+        .and_then(MasterKey::read_from)
+        .with_context(|| format!("failed to read 32-byte master key `{}`", path.display()))
+}
+
+fn validate_args(args: &ServerArgs) -> Result<(usize, ServerLimits)> {
+    let bytes = |mb: std::num::NonZeroUsize| {
+        mb.get()
+            .checked_mul(1024 * 1024)
+            .context("memory setting exceeds address space")
+    };
+    let cache_bytes = bytes(args.max_memory_mb)?;
+    let limits = ServerLimits::new(
+        args.max_connections,
+        args.max_concurrent_queries,
+        std::time::Duration::from_secs(args.idle_timeout_secs.into()),
+        hpql_core::budget::QueryLimits::new(
+            bytes(args.query_pool_mb)?,
+            bytes(args.max_query_memory_mb)?,
+            args.max_query_work.get(),
+        ),
+    )
+    .with_slow_query_ms(args.slow_query_ms)
+    .with_transaction_limits(args.transaction_idle_secs, args.max_transaction_secs);
+
+    if args.listen_insecure.is_some() && !args.allow_insecure_tcp {
         bail!(
-            "master key `{}` must be exactly {MASTER_KEY_LEN} bytes (got {})",
-            path.display(),
-            bytes.len()
+            "--listen-insecure requires --allow-insecure-tcp to explicitly opt into plaintext TCP"
         );
     }
-    let mut raw = [0u8; MASTER_KEY_LEN];
-    raw.copy_from_slice(&bytes);
-    Ok(MasterKey::from_bytes(raw))
+    if args.listen_tls.is_some() && (args.tls_cert.is_none() || args.tls_key.is_none()) {
+        bail!("--listen-tls requires both --tls-cert and --tls-key");
+    }
+    if args.unix_socket.is_none() && args.listen_tls.is_none() && args.listen_insecure.is_none() {
+        bail!("specify at least one listener: --unix-socket, --listen-tls, or --listen-insecure");
+    }
+
+    Ok((cache_bytes, limits))
 }
 
 #[tokio::main]
@@ -96,17 +166,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = ServerArgs::parse();
-
-    if args.listen_insecure.is_some() && !args.allow_insecure_tcp {
-        bail!("--listen-insecure requires --allow-insecure-tcp to explicitly opt into plaintext TCP");
-    }
-    if args.listen_tls.is_some() && (args.tls_cert.is_none() || args.tls_key.is_none()) {
-        bail!("--listen-tls requires both --tls-cert and --tls-key");
-    }
-    if args.unix_socket.is_none() && args.listen_tls.is_none() && args.listen_insecure.is_none() {
-        bail!("specify at least one listener: --unix-socket, --listen-tls, or --listen-insecure");
-    }
-
+    let (cache_bytes, limits) = validate_args(&args)?;
     let key_path = args.key_file.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "--key-file is required for encryption at rest (generate one with `hpql keygen <path>`)"
@@ -116,26 +176,34 @@ async fn main() -> Result<()> {
 
     fs::create_dir_all(&args.data_dir)?;
     let db_path = args.data_dir.join("hpql.hpqldb");
-    let cache_bytes = args.max_memory_mb.saturating_mul(1024 * 1024);
-    let storage = Arc::new(RedbStorage::open_encrypted_with_cache(
+    let storage = Arc::new(RedbStorage::open_encrypted_guarded(
         &db_path,
         &master_key,
         cache_bytes,
+        u64::from(args.min_free_disk_mb) << 20,
     )?);
+    let limits = Arc::new(limits.with_disk_reserve(storage.disk_reserve()));
     let engine = Arc::new(Engine::open(storage)?);
 
-    if let Some(pw) = &args.root_password {
-        if engine.ensure_bootstrap_admin(&args.root_user, pw)? {
-            info!(user = %args.root_user, "created bootstrap admin user");
-        }
+    if let Some(pw) = &args.root_password
+        && engine.ensure_bootstrap_admin(&args.root_user, pw)?
+    {
+        info!("created bootstrap admin user");
     }
 
     let mut handles = Vec::new();
+    #[cfg(unix)]
+    let mut socket = None;
 
     #[cfg(unix)]
     if let Some(sock_path) = &args.unix_socket {
         let listener = bind_unix(sock_path)?;
-        handles.push(spawn_unix_accept_loop(Arc::clone(&engine), listener));
+        socket = Some(hpql_wire::listener::SocketPath::capture(sock_path)?);
+        handles.push(spawn_unix_accept_loop_with_limits(
+            Arc::clone(&engine),
+            listener,
+            Arc::clone(&limits),
+        ));
     }
 
     if let Some(addr) = &args.listen_tls {
@@ -146,7 +214,12 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("failed to bind TLS listener `{addr}`"))?;
         info!(addr = %addr, "listening on TLS 1.3 TCP");
-        handles.push(spawn_tls_accept_loop(Arc::clone(&engine), listener, acceptor));
+        handles.push(spawn_tls_accept_loop_with_limits(
+            Arc::clone(&engine),
+            listener,
+            acceptor,
+            Arc::clone(&limits),
+        ));
     }
 
     if let Some(addr) = &args.listen_insecure {
@@ -154,24 +227,70 @@ async fn main() -> Result<()> {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("failed to bind insecure TCP listener `{addr}`"))?;
-        handles.push(spawn_insecure_tcp_accept_loop(Arc::clone(&engine), listener));
+        handles.push(spawn_insecure_tcp_accept_loop_with_limits(
+            Arc::clone(&engine),
+            listener,
+            Arc::clone(&limits),
+        ));
     }
 
     info!(
         db = %db_path.display(),
-        max_memory_mb = args.max_memory_mb,
+        max_memory_mb = args.max_memory_mb.get(),
+        min_free_disk_mb = args.min_free_disk_mb,
+        max_transaction_secs = args.max_transaction_secs,
+        transaction_idle_secs = args.transaction_idle_secs,
+        max_connections = args.max_connections,
+        slow_query_ms = args.slow_query_ms,
+        shutdown_grace_secs = args.shutdown_grace_secs,
+        max_concurrent_queries = args.max_concurrent_queries,
         "hpqld ready"
     );
 
-    tokio::signal::ctrl_c().await?;
-    info!("received shutdown signal, stopping hpqld");
-    for h in handles {
-        h.abort();
-    }
+    hpql_wire::listener::shutdown_signal().await?;
+    info!(
+        grace_secs = args.shutdown_grace_secs,
+        "stopping listeners and draining sessions"
+    );
+    hpql_wire::listener::stop_listeners(handles).await;
     #[cfg(unix)]
-    if let Some(sock_path) = &args.unix_socket {
-        let _ = fs::remove_file(sock_path);
+    if let Some(path) = socket
+        && let Err(e) = path.remove()
+    {
+        warn!(error = %e, "could not remove listener socket");
     }
 
+    drain_sessions(&engine, &limits, args.shutdown_grace_secs).await
+}
+
+async fn drain_sessions(
+    engine: &Arc<Engine>,
+    limits: &ServerLimits,
+    grace_secs: u32,
+) -> Result<()> {
+    let grace = std::time::Duration::from_secs(grace_secs.into());
+    let drain = async {
+        limits.drain().await;
+        // A cancelled cold login can still be finishing on the dedicated
+        // authentication worker. Let it release its engine before redb closes.
+        while Arc::strong_count(engine) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(grace, drain).await.is_err() {
+        bail!(
+            "shutdown grace expired with {} active connections. Check outstanding write outcomes before retrying",
+            limits.metrics().active_connections
+        );
+    }
+    let stats = limits.metrics();
+    info!(
+        accepted = stats.accepted_connections,
+        rejected = stats.rejected_connections,
+        statements = stats.statements,
+        statement_errors = stats.statement_errors,
+        slow_statements = stats.slow_statements,
+        "hpqld drained"
+    );
     Ok(())
 }

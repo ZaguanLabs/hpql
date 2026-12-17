@@ -59,10 +59,11 @@ pub(crate) fn translate_prisma_schema(input: &str) -> PrismaImportReport {
                 if cleaned.starts_with('}') {
                     break;
                 }
-                if !cleaned.is_empty() && !cleaned.starts_with("@@") {
-                    if let Some(v) = cleaned.split_whitespace().next() {
-                        variants.push(v.to_owned());
-                    }
+                if !cleaned.is_empty()
+                    && !cleaned.starts_with("@@")
+                    && let Some(v) = cleaned.split_whitespace().next()
+                {
+                    variants.push(v.to_owned());
                 }
             }
             enums.insert(name.to_owned(), variants);
@@ -141,11 +142,12 @@ fn parse_model_block(
             .trim_end_matches('?')
             .to_owned();
 
-        if attrs.contains("@relation(") && attrs.contains("fields:") && attrs.contains("references:")
+        if attrs.contains("@relation(")
+            && attrs.contains("fields:")
+            && attrs.contains("references:")
+            && let Some(rel) = parse_relation_attr(&raw_type, &attrs)
         {
-            if let Some(rel) = parse_relation_attr(&raw_type, &attrs) {
-                relations.insert(rel.fk_field.clone(), rel);
-            }
+            relations.insert(rel.fk_field.clone(), rel);
         }
 
         fields.push(ParsedField {
@@ -189,7 +191,11 @@ fn emit_model_ddl(
         let is_id = field.attrs.contains("@id");
         let is_unique = field.attrs.contains("@unique");
         let is_pk = is_id
-            || (!has_pk && model.composite_ids.first().is_some_and(|c| c == &field.name));
+            || (!has_pk
+                && model
+                    .composite_ids
+                    .first()
+                    .is_some_and(|c| c == &field.name));
         if is_pk {
             def.push_str(" PRIMARY KEY");
             has_pk = true;

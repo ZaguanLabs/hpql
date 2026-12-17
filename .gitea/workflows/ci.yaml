@@ -1,0 +1,26 @@
+name: HPQL checks
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "19 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Disposable runner with the tools in docs/RELEASES.md and no production access.
+    runs-on: hpql-linux-x64
+    timeout-minutes: 45
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Audit, test and reproduce the Linux release
+        run: |
+          set -eu
+          git ls-files --error-unmatch Cargo.lock
+          python3 -B scripts/release.py --output target/ci-release
+          git diff --exit-code -- Cargo.lock

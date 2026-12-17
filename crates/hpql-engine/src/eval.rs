@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Value};
 use hpql_lang::ast::{BinOp, ColRef, Expr};
 use uuid::Uuid;
@@ -24,27 +25,54 @@ pub fn now_micros() -> i64 {
     i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
 }
 
+pub(crate) fn heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) | Value::Json(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::VecF32(v) => v.len() * 4,
+        Value::NestedRows(rows) => rows
+            .iter()
+            .map(|r| {
+                24 + r
+                    .values
+                    .iter()
+                    .map(|v| size_of::<Value>() + heap_bytes(v))
+                    .sum::<usize>()
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
 /// Evaluates an [`Expr`] against an optional row map and bound parameters.
-pub fn eval_expr(
-    expr: &Expr,
-    row: Option<&RowMap>,
-    params: &Params,
-) -> Result<Value, HpqlError> {
+pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    charge(0, 1)?;
     match expr {
         Expr::Null => Ok(Value::Null),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Int(v) => Ok(Value::I64(*v)),
         Expr::Float(v) => Ok(Value::F64(*v)),
-        Expr::Str(s) => Ok(Value::Str(s.clone())),
-        Expr::VecLit(v) => Ok(Value::VecF32(v.clone())),
-        Expr::Param(name) => params
-            .get(name)
-            .cloned()
-            .ok_or_else(|| HpqlError::Syntax {
+        Expr::Str(s) => {
+            charge(s.len(), 0)?;
+            Ok(Value::Str(s.clone()))
+        }
+        Expr::VecLit(v) => {
+            charge(v.len() * 4, 0)?;
+            Ok(Value::VecF32(v.clone()))
+        }
+        Expr::Param(name) => {
+            let value = params.get(name).ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
                 message: format!("unbound parameter `${name}`"),
-            }),
-        Expr::Col(col) => Ok(resolve_col(col, row)),
+            })?;
+            charge(heap_bytes(value), 0)?;
+            Ok(value.clone())
+        }
+        Expr::Col(col) => {
+            let value = resolve_col(col, row);
+            charge(heap_bytes(&value), 0)?;
+            Ok(value)
+        }
         Expr::Not(inner) => match eval_expr(inner, row, params)? {
             Value::Bool(b) => Ok(Value::Bool(!b)),
             Value::Null => Ok(Value::Null),
@@ -163,11 +191,11 @@ fn eval_binary(
             _ => Ok(Value::Bool(false)),
         },
         BinOp::Like => match (&l, &r) {
-            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(sql_like_match(hay, pat, false))),
+            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, false)?)),
             _ => Ok(Value::Bool(false)),
         },
         BinOp::ILike => match (&l, &r) {
-            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(sql_like_match(hay, pat, true))),
+            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
             _ => Ok(Value::Bool(false)),
         },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(&l, op, &r),
@@ -177,6 +205,10 @@ fn eval_binary(
 
 fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
     match (l, r) {
+        // MySQL clients bind counters as 64-bit integers even for INT columns.
+        // Widen before arithmetic. Assignment still checks the target column.
+        (Value::I32(a), Value::I64(_)) => eval_arith(&Value::I64(i64::from(*a)), op, r),
+        (Value::I64(_), Value::I32(b)) => eval_arith(l, op, &Value::I64(i64::from(*b))),
         (Value::I64(a), Value::I64(b)) => {
             let res = match op {
                 BinOp::Add => a.checked_add(*b),
@@ -185,7 +217,9 @@ fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
                 BinOp::Div => a.checked_div(*b),
                 _ => None,
             }
-            .ok_or_else(|| HpqlError::Storage("integer arithmetic overflow or division by zero".to_owned()))?;
+            .ok_or_else(|| {
+                HpqlError::Storage("integer arithmetic overflow or division by zero".to_owned())
+            })?;
             Ok(Value::I64(res))
         }
         (Value::I32(a), Value::I32(b)) => {
@@ -196,7 +230,9 @@ fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
                 BinOp::Div => a.checked_div(*b),
                 _ => None,
             }
-            .ok_or_else(|| HpqlError::Storage("integer arithmetic overflow or division by zero".to_owned()))?;
+            .ok_or_else(|| {
+                HpqlError::Storage("integer arithmetic overflow or division by zero".to_owned())
+            })?;
             Ok(Value::I32(res))
         }
         (Value::F64(a), Value::F64(b)) => Ok(Value::F64(match op {
@@ -213,6 +249,19 @@ fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
     }
 }
 
+pub(crate) fn first_non_null(
+    args: &[Expr],
+    mut evaluate: impl FnMut(&Expr) -> Result<Value, HpqlError>,
+) -> Result<Value, HpqlError> {
+    for arg in args {
+        let value = evaluate(arg)?;
+        if !matches!(value, Value::Null) {
+            return Ok(value);
+        }
+    }
+    Ok(Value::Null)
+}
+
 fn eval_func(
     name: &str,
     args: &[Expr],
@@ -223,22 +272,12 @@ fn eval_func(
         "now" => Ok(Value::Timestamp(now_micros())),
         "uuid7" => Ok(Value::Uuid(Uuid::now_v7())),
         "uuid" => Ok(Value::Uuid(Uuid::new_v4())),
-        "coalesce" | "ifnull" => {
-            for arg in args {
-                let v = eval_expr(arg, row, params)?;
-                if !matches!(v, Value::Null) {
-                    return Ok(v);
-                }
-            }
-            Ok(Value::Null)
-        }
+        "coalesce" | "ifnull" => first_non_null(args, |arg| eval_expr(arg, row, params)),
         "lower" => {
-            let arg = args
-                .first()
-                .ok_or_else(|| HpqlError::Syntax {
-                    offset: 0,
-                    message: "lower() expects 1 argument".to_owned(),
-                })?;
+            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: "lower() expects 1 argument".to_owned(),
+            })?;
             match eval_expr(arg, row, params)? {
                 Value::Str(s) => Ok(Value::Str(s.to_lowercase())),
                 other => Err(HpqlError::TypeMismatch {
@@ -248,12 +287,10 @@ fn eval_func(
             }
         }
         "upper" => {
-            let arg = args
-                .first()
-                .ok_or_else(|| HpqlError::Syntax {
-                    offset: 0,
-                    message: "upper() expects 1 argument".to_owned(),
-                })?;
+            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: "upper() expects 1 argument".to_owned(),
+            })?;
             match eval_expr(arg, row, params)? {
                 Value::Str(s) => Ok(Value::Str(s.to_uppercase())),
                 other => Err(HpqlError::TypeMismatch {
@@ -269,9 +306,17 @@ fn eval_func(
     }
 }
 
-/// Linear-time wildcard matcher for SQL `LIKE` / `ILIKE` (`%` = any sequence, `_` = any char).
+/// Wildcard matcher for SQL `LIKE` / `ILIKE` (`%` = any sequence, `_` = any char).
 #[must_use]
 pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    checked_like(text, pattern, case_insensitive).unwrap_or(false)
+}
+
+fn checked_like(text: &str, pattern: &str, case_insensitive: bool) -> Result<bool, HpqlError> {
+    charge(
+        (text.len() + pattern.len()).saturating_mul(if case_insensitive { 8 } else { 4 }),
+        0,
+    )?;
     let t: Vec<char> = if case_insensitive {
         text.to_lowercase().chars().collect()
     } else {
@@ -288,6 +333,7 @@ pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool
     let mut match_pos = 0usize;
 
     while text_idx < t.len() {
+        charge(0, 1)?;
         if pat_idx < p.len() && (p[pat_idx] == '_' || p[pat_idx] == t[text_idx]) {
             text_idx += 1;
             pat_idx += 1;
@@ -300,13 +346,13 @@ pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool
             match_pos += 1;
             text_idx = match_pos;
         } else {
-            return false;
+            return Ok(false);
         }
     }
     while pat_idx < p.len() && p[pat_idx] == '%' {
         pat_idx += 1;
     }
-    pat_idx == p.len()
+    Ok(pat_idx == p.len())
 }
 
 /// Returns whether a value evaluates to boolean true.
@@ -402,6 +448,77 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+fn width_error(column: &str, ty: &str) -> HpqlError {
+    HpqlError::TypeMismatch {
+        expected: format!("{ty} for `{column}`"),
+        actual: "value out of range".into(),
+    }
+}
+
+fn coerce_string(val: Value, col_type: &ColumnType, col_name: &str) -> Result<Value, HpqlError> {
+    match (col_type, val) {
+        (ColumnType::Char(n), Value::Str(s)) => {
+            if s.chars().nth(usize::from(*n)).is_some() {
+                return Err(width_error(col_name, "char"));
+            }
+            Ok(Value::Str(s))
+        }
+        (ColumnType::MediumText, Value::Str(s)) if s.len() > 0xff_ffff => {
+            Err(width_error(col_name, "mediumtext"))
+        }
+        (ColumnType::LongText, Value::Str(s)) if u32::try_from(s.len()).is_err() => {
+            Err(width_error(col_name, "longtext"))
+        }
+        (ColumnType::MediumText | ColumnType::LongText, Value::Str(s)) => Ok(Value::Str(s)),
+        (ColumnType::Str { max_len }, Value::Str(s)) => {
+            if let Some(limit) = max_len
+                && s.chars().count() > *limit as usize
+            {
+                return Err(HpqlError::TypeMismatch {
+                    expected: format!("str({limit})"),
+                    actual: format!("string of length {}", s.chars().count()),
+                });
+            }
+            Ok(Value::Str(s))
+        }
+        (ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_), Value::Str(s)) => {
+            coerce_string(Value::Bytes(s.into_bytes()), col_type, col_name)
+        }
+        (ColumnType::VarBinary(n), Value::Bytes(b)) if b.len() > usize::from(*n) => {
+            Err(width_error(col_name, "varbinary"))
+        }
+        (ColumnType::Blob, Value::Bytes(b)) if u16::try_from(b.len()).is_err() => {
+            Err(width_error(col_name, "blob"))
+        }
+        (ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_), Value::Bytes(b)) => {
+            Ok(Value::Bytes(b))
+        }
+
+        (expected, _) => Err(HpqlError::TypeMismatch {
+            expected: format!("{expected:?} for `{col_name}`"),
+            actual: "incompatible value".into(),
+        }),
+    }
+}
+
+fn coerce_integer(col_type: &ColumnType, v: i64, col_name: &str) -> Result<Value, HpqlError> {
+    // Use existing wire encodings. Unsigned 32-bit values need the wider
+    // representation even when the supplied value is small.
+    match col_type {
+        ColumnType::I16 => i16::try_from(v)
+            .map(|n| Value::I32(i32::from(n)))
+            .map_err(|_| width_error(col_name, "i16")),
+        ColumnType::U32 => u32::try_from(v)
+            .map(|n| Value::I64(i64::from(n)))
+            .map_err(|_| width_error(col_name, "u32")),
+        ColumnType::I32 => i32::try_from(v)
+            .map(Value::I32)
+            .map_err(|_| width_error(col_name, "i32")),
+        ColumnType::I64 => Ok(Value::I64(v)),
+        _ => Err(width_error(col_name, "integer")),
+    }
+}
+
 /// Validates and coerces a value into the target [`ColumnType`].
 pub fn coerce_value(
     val: Value,
@@ -423,15 +540,12 @@ pub fn coerce_value(
         (ColumnType::Bool, Value::Bool(b)) => Ok(Value::Bool(b)),
         (ColumnType::Bool, Value::I64(v)) => Ok(Value::Bool(v != 0)),
         (ColumnType::Bool, Value::I32(v)) => Ok(Value::Bool(v != 0)),
-        (ColumnType::I32, Value::I32(v)) => Ok(Value::I32(v)),
-        (ColumnType::I32, Value::I64(v)) => i32::try_from(v)
-            .map(Value::I32)
-            .map_err(|_| HpqlError::TypeMismatch {
-                expected: "i32".to_owned(),
-                actual: format!("out-of-range i64 `{v}`"),
-            }),
-        (ColumnType::I64, Value::I64(v)) => Ok(Value::I64(v)),
-        (ColumnType::I64, Value::I32(v)) => Ok(Value::I64(i64::from(v))),
+        (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::I32(v)) => {
+            coerce_integer(col_type, i64::from(v), col_name)
+        }
+        (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::I64(v)) => {
+            coerce_integer(col_type, v, col_name)
+        }
         (ColumnType::F64, Value::F64(v)) => Ok(Value::F64(v)),
         #[allow(clippy::cast_precision_loss)]
         (ColumnType::F64, Value::I64(v)) => Ok(Value::F64(v as f64)),
@@ -445,31 +559,32 @@ pub fn coerce_value(
                 actual: format!("`{s}`"),
             }),
         (ColumnType::Date, Value::Date(v)) => Ok(Value::Date(v)),
-        (ColumnType::Date, Value::I64(v)) => i32::try_from(v)
-            .map(Value::Date)
-            .map_err(|_| HpqlError::TypeMismatch {
-                expected: "date".to_owned(),
-                actual: format!("{v}"),
-            }),
-        (ColumnType::Date, Value::Str(s)) => parse_iso_date_days(&s)
-            .map(Value::Date)
-            .ok_or_else(|| HpqlError::TypeMismatch {
-                expected: format!("date for `{col_name}`"),
-                actual: format!("`{s}`"),
-            }),
-        (ColumnType::Str { max_len }, Value::Str(s)) => {
-            if let Some(limit) = max_len
-                && s.chars().count() > *limit as usize
-            {
-                return Err(HpqlError::TypeMismatch {
-                    expected: format!("str({limit})"),
-                    actual: format!("string of length {}", s.chars().count()),
-                });
-            }
-            Ok(Value::Str(s))
+        (ColumnType::Date, Value::I64(v)) => {
+            i32::try_from(v)
+                .map(Value::Date)
+                .map_err(|_| HpqlError::TypeMismatch {
+                    expected: "date".to_owned(),
+                    actual: format!("{v}"),
+                })
         }
-        (ColumnType::Bytes, Value::Bytes(b)) => Ok(Value::Bytes(b)),
-        (ColumnType::Bytes, Value::Str(s)) => Ok(Value::Bytes(s.into_bytes())),
+        (ColumnType::Date, Value::Str(s)) => {
+            parse_iso_date_days(&s)
+                .map(Value::Date)
+                .ok_or_else(|| HpqlError::TypeMismatch {
+                    expected: format!("date for `{col_name}`"),
+                    actual: format!("`{s}`"),
+                })
+        }
+        (
+            ColumnType::Str { .. }
+            | ColumnType::Char(_)
+            | ColumnType::MediumText
+            | ColumnType::LongText
+            | ColumnType::Bytes
+            | ColumnType::VarBinary(_)
+            | ColumnType::Blob,
+            value,
+        ) => coerce_string(value, col_type, col_name),
         (ColumnType::Uuid | ColumnType::Uuid7, Value::Uuid(u)) => Ok(Value::Uuid(u)),
         (ColumnType::Uuid | ColumnType::Uuid7, Value::Str(s)) => Uuid::parse_str(&s)
             .map(Value::Uuid)
@@ -477,16 +592,11 @@ pub fn coerce_value(
                 expected: "uuid".to_owned(),
                 actual: format!("invalid uuid `{s}`"),
             }),
-        (ColumnType::Enum(variants), Value::Str(s)) => {
-            if variants.contains(&s) {
-                Ok(Value::Str(s))
-            } else {
-                Err(HpqlError::TypeMismatch {
-                    expected: format!("enum({})", variants.join(", ")),
-                    actual: format!("`{s}`"),
-                })
-            }
-        }
+        (ColumnType::Enum(variants), Value::Str(s)) if variants.contains(&s) => Ok(Value::Str(s)),
+        (ColumnType::Enum(variants), Value::Str(s)) => Err(HpqlError::TypeMismatch {
+            expected: format!("enum({})", variants.join(", ")),
+            actual: format!("`{s}`"),
+        }),
         (ColumnType::Json, Value::Json(j) | Value::Str(j)) => {
             serde_json::from_str::<serde_json::Value>(&j).map_err(|_| HpqlError::TypeMismatch {
                 expected: "valid json".to_owned(),
@@ -689,10 +799,7 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
         return None;
     }
     let time_part = &s[11..];
-    if time_part.len() < 8
-        || time_part.as_bytes()[2] != b':'
-        || time_part.as_bytes()[5] != b':'
-    {
+    if time_part.len() < 8 || time_part.as_bytes()[2] != b':' || time_part.as_bytes()[5] != b':' {
         return None;
     }
     let hour: i64 = time_part[0..2].parse().ok()?;
@@ -703,7 +810,11 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     }
     let mut micros: i64 = 0;
     if let Some(frac) = time_part.get(8..).and_then(|r| r.strip_prefix('.')) {
-        let digits: String = frac.chars().take_while(char::is_ascii_digit).take(6).collect();
+        let digits: String = frac
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .take(6)
+            .collect();
         if !digits.is_empty() {
             let mut padded = digits;
             while padded.len() < 6 {

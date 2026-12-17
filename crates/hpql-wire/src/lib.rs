@@ -2,12 +2,53 @@
 
 //! Compact, multiplexed binary wire protocol (`HPQL/1`) for `hpqld` and clients.
 
+pub mod listener;
+
 use std::collections::HashMap;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hpql_core::{HpqlError, Row, Value};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Bind a private Unix listener in a service-owned directory. A leftover
+/// socket is removable only when no server is listening at that path.
+#[cfg(unix)]
+pub fn bind_private_socket(
+    path: &std::path::Path,
+    mode: u32,
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::{fs, io};
+
+    if !matches!(mode, 0o600 | 0o660) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected 0600 or 0660",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_socket()
+            && matches!(UnixStream::connect(path), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+        {
+            fs::remove_file(path)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "refusing to replace existing socket path",
+            ));
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(listener)
+}
 
 /// 4-byte protocol magic sent at the start of every connection.
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"HPQL";
@@ -18,7 +59,7 @@ pub const HANDSHAKE_PREAMBLE: [u8; 8] = [b'H', b'P', b'Q', b'L', 0, 1, 0, 0];
 /// Fixed length of a frame header in bytes (`len: u32 + stream_id: u32 + opcode: u8 + flags: u8`).
 pub const FRAME_HEADER_LEN: usize = 10;
 /// Default maximum frame payload size (16 MiB).
-pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+pub use hpql_core::budget::MAX_PAYLOAD_LEN;
 
 /// Binary wire protocol message opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +71,9 @@ pub enum Opcode {
     Ping = 0x03,
     Pong = 0x04,
     Close = 0x05,
+    MysqlChallenge = 0x06,
+    Health = 0x07,
+    HealthStatus = 0x08,
     Prepare = 0x10,
     Prepared = 0x11,
     Execute = 0x12,
@@ -55,6 +99,9 @@ impl TryFrom<u8> for Opcode {
             0x03 => Ok(Self::Ping),
             0x04 => Ok(Self::Pong),
             0x05 => Ok(Self::Close),
+            0x06 => Ok(Self::MysqlChallenge),
+            0x07 => Ok(Self::Health),
+            0x08 => Ok(Self::HealthStatus),
             0x10 => Ok(Self::Prepare),
             0x11 => Ok(Self::Prepared),
             0x12 => Ok(Self::Execute),
@@ -73,15 +120,68 @@ impl TryFrom<u8> for Opcode {
     }
 }
 
-/// Optional `mysql_native_password` challenge-response proof forwarded by `hpql-mysql-bridge`.
+/// Authenticated readiness response, optionally including admin-only metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ServerMetrics>,
+}
+
+/// Approximate process-local counters and gauges, with no user or query labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerMetrics {
+    pub uptime_secs: u64,
+    pub max_connections: usize,
+    pub active_connections: usize,
+    pub accepted_connections: u64,
+    pub rejected_connections: u64,
+    pub auth_failures: u64,
+    pub session_timeouts: u64,
+    #[serde(default)]
+    pub active_transactions: usize,
+    #[serde(default)]
+    pub oldest_transaction_secs: u64,
+    #[serde(default)]
+    pub transaction_timeouts: u64,
+    #[serde(default)]
+    pub max_transaction_secs: u64,
+    #[serde(default)]
+    pub transaction_idle_secs: u64,
+    #[serde(default)]
+    pub min_free_disk_bytes: u64,
+    #[serde(default)]
+    pub available_disk_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_rejected_writes: u64,
+    pub max_concurrent_queries: usize,
+    pub busy_slots: usize,
+    pub admission_timeouts: u64,
+    pub statements: u64,
+    pub statement_errors: u64,
+    pub resource_limit_errors: u64,
+    pub transaction_conflicts: u64,
+    pub slow_query_ms: u64,
+    pub slow_statements: u64,
+    pub suppressed_slow_logs: u64,
+    pub response_write_errors: u64,
+}
+
+/// Optional `mysql_native_password` challenge-response proof forwarded by `hpql-mysql-bridge`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MysqlNativeAuth {
     pub salt: Vec<u8>,
     pub scramble: Vec<u8>,
 }
 
+impl std::fmt::Debug for MysqlNativeAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlNativeAuth").finish_non_exhaustive()
+    }
+}
+
 /// Client authentication payload (`Opcode::AuthRequest`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRequest {
     pub username: String,
     #[serde(default)]
@@ -89,6 +189,15 @@ pub struct AuthRequest {
     pub database: Option<String>,
     #[serde(default)]
     pub mysql_native: Option<MysqlNativeAuth>,
+}
+
+impl std::fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRequest")
+            .field("username", &self.username)
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
 }
 
 /// High-throughput atomic bulk-row insert payload (`Opcode::BulkInsert`).
@@ -153,13 +262,21 @@ impl Frame {
         opcode: Opcode,
         value: &T,
     ) -> Result<Self, HpqlError> {
-        let bytes = serde_json::to_vec(value)
-            .map_err(|e| HpqlError::Wire(format!("failed to encode payload: {e}")))?;
+        let mut data = Vec::with_capacity(128);
+        let mut bytes = hpql_core::budget::PayloadWriter::new(&mut data);
+        if let Err(e) = serde_json::to_writer(&mut bytes, value) {
+            if bytes.oversized {
+                return Err(HpqlError::ResourceLimit(
+                    "JSON payload exceeds 16 MiB frame limit".into(),
+                ));
+            }
+            return Err(HpqlError::Wire(format!("failed to encode payload: {e}")));
+        }
         Ok(Self {
             stream_id,
             opcode,
             flags: 0,
-            payload: Bytes::from(bytes),
+            payload: Bytes::from(data),
         })
     }
 
@@ -171,6 +288,12 @@ impl Frame {
 
     /// Encodes the frame into `dst`.
     pub fn encode(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
+        self.encode_header(dst)?;
+        dst.put_slice(&self.payload);
+        Ok(())
+    }
+
+    fn encode_header(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
         if self.payload.len() > MAX_PAYLOAD_LEN {
             return Err(HpqlError::Wire(format!(
                 "payload length {} exceeds limit {MAX_PAYLOAD_LEN}",
@@ -180,12 +303,11 @@ impl Frame {
         let payload_len = u32::try_from(self.payload.len())
             .map_err(|_| HpqlError::Wire("payload length overflow".to_owned()))?;
 
-        dst.reserve(FRAME_HEADER_LEN + self.payload.len());
+        dst.reserve(FRAME_HEADER_LEN);
         dst.put_u32_le(payload_len);
         dst.put_u32_le(self.stream_id);
         dst.put_u8(self.opcode as u8);
         dst.put_u8(self.flags);
-        dst.put_slice(&self.payload);
         Ok(())
     }
 
@@ -258,12 +380,24 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), HpqlError> {
-    let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
-    frame.encode(&mut buf)?;
+    // Coalesce small responses into one write. Stream large bodies from Bytes.
+    let small = frame.payload.len() <= 8192;
+    let mut buf =
+        BytesMut::with_capacity(FRAME_HEADER_LEN + if small { frame.payload.len() } else { 0 });
+    frame.encode_header(&mut buf)?;
+    if small {
+        buf.put_slice(&frame.payload);
+    }
     writer
         .write_all(&buf)
         .await
         .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
+    if !small {
+        writer
+            .write_all(&frame.payload)
+            .await
+            .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
+    }
     writer
         .flush()
         .await
@@ -272,6 +406,34 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads a single framed message from `reader`, returning `Ok(None)` on clean EOF.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>, HpqlError> {
+    read_frame_limited(reader, MAX_PAYLOAD_LEN).await
+}
+
+/// Reject oversized unauthenticated frames before allocating their payload.
+pub async fn read_frame_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<Frame>, HpqlError> {
+    let Some(header) = read_header(reader, limit).await? else {
+        return Ok(None);
+    };
+    header.read_body(reader).await.map(Some)
+}
+
+/// A validated header, so servers can obtain capacity before allocating a body.
+#[derive(Debug)]
+pub struct FrameHeader {
+    payload_len: usize,
+    stream_id: u32,
+    opcode: Opcode,
+    flags: u8,
+}
+
+pub async fn read_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<FrameHeader>, HpqlError> {
+    let limit = limit.min(MAX_PAYLOAD_LEN);
     let mut header = [0u8; FRAME_HEADER_LEN];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -280,29 +442,50 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
     }
 
     let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    if payload_len > MAX_PAYLOAD_LEN {
+    if payload_len > limit {
         return Err(HpqlError::Wire(format!(
-            "frame payload {payload_len} exceeds limit {MAX_PAYLOAD_LEN}"
+            "frame payload {payload_len} exceeds limit {limit}"
         )));
     }
     let stream_id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     let opcode = Opcode::try_from(header[8])?;
     let flags = header[9];
 
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .await
-            .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
-    }
-
-    Ok(Some(Frame {
+    Ok(Some(FrameHeader {
+        payload_len,
         stream_id,
         opcode,
         flags,
-        payload: Bytes::from(payload),
     }))
+}
+
+impl FrameHeader {
+    pub fn payload_len(&self) -> usize {
+        self.payload_len
+    }
+
+    pub async fn read_body<R: AsyncRead + Unpin>(self, reader: &mut R) -> Result<Frame, HpqlError> {
+        let Self {
+            payload_len,
+            stream_id,
+            opcode,
+            flags,
+        } = self;
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader
+                .read_exact(&mut payload)
+                .await
+                .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
+        }
+
+        Ok(Frame {
+            stream_id,
+            opcode,
+            flags,
+            payload: Bytes::from(payload),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -326,5 +509,35 @@ mod tests {
         assert_eq!(decoded, frame);
         assert!(buf.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn json_encoding_accounts_for_escaping() {
+        let expanded = "\0".repeat(MAX_PAYLOAD_LEN / 6 + 1);
+        assert!(matches!(
+            Frame::from_json(1, Opcode::ResultSet, &expanded),
+            Err(HpqlError::ResourceLimit(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn large_payload_roundtrip_uses_separate_header_and_body() {
+        let frame = Frame {
+            stream_id: 17,
+            opcode: Opcode::Ping,
+            flags: 0,
+            payload: vec![9; 16384].into(),
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &frame).await.unwrap();
+        assert_eq!(
+            read_frame(&mut bytes.as_slice()).await.unwrap(),
+            Some(frame)
+        );
     }
 }

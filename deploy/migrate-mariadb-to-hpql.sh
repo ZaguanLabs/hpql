@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Read-only MariaDB -> encrypted hpql full-database migrator with row-count verification.
+# Read from MariaDB and load a separate encrypted HPQL file.
 #
 # Usage:
-#   DATABASE_URL="mysql://user:pass@127.0.0.1:3306/mydb" \
+#   Supply DATABASE_URL via the environment, then run
 #     ./deploy/migrate-mariadb-to-hpql.sh \
 #       --prisma /path/to/schema.prisma \
-#       --out-db /var/lib/hpqld/hpql.hpqldb \
+#       --out-db ./staging.hpqldb \
 #       --key-file /etc/hpqld/master.key \
 #       --db-name giggin
 
@@ -34,6 +34,8 @@ if [[ -z "${DATABASE_URL:-}" || -z "$OUT_DB" || -z "$KEY_FILE" || -z "$DB_NAME" 
   exit 1
 fi
 
+export -n DATABASE_URL
+umask 077
 TMP_WORK=$(mktemp -d)
 trap 'rm -rf "$TMP_WORK"' EXIT
 
@@ -45,16 +47,17 @@ fi
 if [[ -n "$PRISMA_SCHEMA" ]]; then
   "$HPQL_BIN" import prisma "$PRISMA_SCHEMA" -o "$TMP_WORK/schema.hpql"
 else
-  python3 - "$DATABASE_URL" "$TMP_WORK/schema.sql" <<'PY'
-import sys, urllib.parse, subprocess
-u = urllib.parse.urlparse(sys.argv[1])
+  python3 - "$TMP_WORK/schema.sql" 3<<<"$DATABASE_URL" <<'PY'
+import os, sys, urllib.parse, subprocess
+with os.fdopen(3, encoding="utf-8") as secret:
+    u = urllib.parse.urlparse(secret.read().strip())
 env = {"MYSQL_PWD": urllib.parse.unquote(u.password or ""), "PATH": "/usr/bin:/bin:/usr/local/bin"}
 cmd = [
     "mysqldump", "--no-data", "--skip-triggers", "--skip-comments",
     "-h", u.hostname or "127.0.0.1", "-P", str(u.port or 3306),
     "-u", urllib.parse.unquote(u.username or ""), u.path.lstrip("/")
 ]
-with open(sys.argv[2], "w", encoding="utf-8") as out:
+with open(sys.argv[1], "w", encoding="utf-8") as out:
     subprocess.run(cmd, env=env, stdout=out, check=True)
 PY
   "$HPQL_BIN" import mariadb --dump "$TMP_WORK/schema.sql" -o "$TMP_WORK/schema.hpql"
@@ -65,11 +68,12 @@ fi
 "$HPQL_BIN" --local "$OUT_DB" --key-file "$KEY_FILE" -d "$DB_NAME" migrate "$TMP_WORK/schema.hpql"
 
 # 3. Export every non-empty table from MariaDB (read-only) and bulk-load into hpql
-python3 - "$DATABASE_URL" "$TMP_WORK" "$HPQL_BIN" "$OUT_DB" "$KEY_FILE" "$DB_NAME" "$CHUNK_SIZE" <<'PY'
+python3 - "$TMP_WORK" "$HPQL_BIN" "$OUT_DB" "$KEY_FILE" "$DB_NAME" "$CHUNK_SIZE" 3<<<"$DATABASE_URL" <<'PY'
 import sys, os, json, urllib.parse, subprocess
 
-db_url, work, hpql_bin, out_db, key_file, db_name, chunk_size = sys.argv[1:]
-u = urllib.parse.urlparse(db_url)
+work, hpql_bin, out_db, key_file, db_name, chunk_size = sys.argv[1:]
+with os.fdopen(3, encoding="utf-8") as secret:
+    u = urllib.parse.urlparse(secret.read().strip())
 host = u.hostname or "127.0.0.1"
 port = str(u.port or 3306)
 user = urllib.parse.unquote(u.username or "")
@@ -114,7 +118,7 @@ for tbl in tables:
         for raw in p.stdout:
             parts = raw.decode("utf-8", errors="replace").rstrip("\r\n").split("\t")
             if len(parts) != len(col_meta):
-                continue
+                raise SystemExit(f"Unexpected column count while reading {tbl}")
             obj = {}
             for (cname, dtype, ctype), raw_val in zip(col_meta, parts):
                 if raw_val == "__HPQL_NULL__":
@@ -129,7 +133,8 @@ for tbl in tables:
                     obj[cname] = raw_val
             out.write(json.dumps(obj, ensure_ascii=False) + "\n")
             row_count += 1
-    p.wait()
+    if p.wait() != 0:
+        raise SystemExit(f"Failed to read {tbl}")
 
     if row_count == 0:
         continue
@@ -144,7 +149,7 @@ for tbl in tables:
         total_rows += row_count
         print(f"  [OK] {tbl}: {row_count} rows")
     else:
-        print(f"  [WARN] {tbl}: {r.stderr.strip()}")
+        raise SystemExit(f"Failed to load {tbl}: {r.stderr.strip()}")
     os.remove(ndjson_path)
 
 print(f"\nMigration complete: {migrated_tables} non-empty tables, {total_rows} total rows -> {out_db}")

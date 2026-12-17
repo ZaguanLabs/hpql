@@ -98,10 +98,15 @@ impl VectorIndex for FlatVectorIndex {
             .read()
             .map_err(|_| HpqlError::Storage("vector index lock poisoned".to_owned()))?;
 
-        let mut scored: Vec<(Vec<u8>, f32)> = guard
-            .iter()
-            .map(|(k, v)| (k.clone(), self.distance(query, v)))
-            .collect();
+        hpql_core::budget::charge(
+            guard.len().saturating_mul(32),
+            guard.len().saturating_mul(self.dim.max(1)),
+        )?;
+        let mut scored = Vec::with_capacity(guard.len());
+        for (k, v) in &*guard {
+            hpql_core::budget::charge(k.len(), 1)?;
+            scored.push((k.clone(), self.distance(query, v)));
+        }
         scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(limit);
         Ok(scored)

@@ -2,6 +2,8 @@
 
 //! Core domain types, schema definitions, values, and error taxonomy for `hpql`.
 
+pub mod budget;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -31,8 +33,17 @@ pub enum HpqlError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    #[error("transaction conflict, retry the transaction")]
+    TransactionConflict,
+
+    #[error("transaction state error: {0}")]
+    TransactionState(&'static str),
+
     #[error("storage error: {0}")]
     Storage(String),
+
+    #[error("{0}")]
+    ResourceLimit(String),
 
     #[error("wire protocol error: {0}")]
     Wire(String),
@@ -57,6 +68,14 @@ pub enum ColumnType {
     Json,
     VecF32(u32),
     VecF16(u32),
+    // Append only. Legacy archives encode these discriminants positionally.
+    I16,
+    U32,
+    Char(u8),
+    VarBinary(u16),
+    Blob,
+    MediumText,
+    LongText,
 }
 
 /// Distance metric for native HNSW vector indexes.
@@ -86,6 +105,42 @@ pub struct ForeignKeyDef {
     pub on_update: FkAction,
 }
 
+/// A constant schema default. Expressions are never evaluated on behalf
+/// of another session when inserting rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnDefault {
+    Null,
+    Bool { value: bool, uppercase: bool },
+    Integer(i64),
+    Text(String),
+}
+
+impl ColumnDefault {
+    /// Preserve the case used by schema introspection clients. Quote strings
+    /// so the text 'NULL' is distinct from a declared SQL NULL.
+    pub fn literal(&self) -> String {
+        match self {
+            Self::Null => "NULL".into(),
+            Self::Bool {
+                value,
+                uppercase: true,
+            } => value.to_string().to_ascii_uppercase(),
+            Self::Bool { value, .. } => value.to_string(),
+            Self::Integer(n) => n.to_string(),
+            Self::Text(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool { value, .. } => Value::Bool(*value),
+            Self::Integer(n) => Value::I64(*n),
+            Self::Text(s) => Value::Str(s.clone()),
+        }
+    }
+}
+
 /// Column definition within a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -98,6 +153,8 @@ pub struct ColumnDef {
     pub auto_increment: bool,
     pub unique: bool,
     pub foreign_key: Option<ForeignKeyDef>,
+    #[serde(default)]
+    pub default_value: Option<ColumnDefault>,
 }
 
 /// Secondary B-tree index definition.
@@ -148,7 +205,10 @@ pub enum Value {
     I32(i32),
     I64(i64),
     F64(f64),
-    Decimal { mantissa: i128, scale: u8 },
+    Decimal {
+        mantissa: i128,
+        scale: u8,
+    },
     Str(String),
     Bytes(Vec<u8>),
     Uuid(Uuid),

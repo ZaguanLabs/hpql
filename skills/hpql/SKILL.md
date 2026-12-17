@@ -26,7 +26,7 @@ license: Apache-2.0
 2. **Non-Null by Default:** Columns are `NOT NULL` unless suffixed with `?` (e.g., `bio str?`).
 3. **Always Bind `$params`:** Never interpolate untrusted user input into HPQL strings—always use `$param` bindings in SDK calls.
 4. **Encryption at Rest Is Mandatory:** Always generate a 256-bit key (`hpql keygen master.key`) and pass `--key-file`. Never commit key files, and pass daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`).
-5. **Single-Socket MariaDB-Style Model:** Run **one** `hpqld` daemon on `/run/hpqld/hpql.sock` (`0600 hpql:hpql`) and **one** stateless, zero-secret `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (`0777`, same as `/var/lib/mysql/mysql.sock`). Just run `CREATE DATABASE`, `CREATE USER`, and `GRANT ALL ON db.* TO 'user'@'localhost'` — every app immediately connects to the same `/run/hpqld/mysql.sock` with full per-database RBAC enforced by `hpqld` (zero bridge user files, zero restarts). Use TLS 1.3 (`--listen-tls`) across networks; only enable `--listen-insecure --allow-insecure-tcp` on trusted private networks.
+5. **Single-Socket MariaDB-Style Model:** Run **one** `hpqld` daemon on `/run/hpqld/hpql.sock` (`0600 hpql:hpql`) and **one** stateless, zero-secret `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (`0660 hpql:hpql-clients`). Just run `CREATE DATABASE`, `CREATE USER`, and `GRANT ALL ON db.* TO 'user'@'localhost'` — every app immediately connects to the same `/run/hpqld/mysql.sock` with full per-database RBAC enforced by `hpqld` (zero bridge user files, zero restarts). Use TLS 1.3 (`--listen-tls`) across networks; only enable `--listen-insecure --allow-insecure-tcp` on trusted private networks.
 
 ---
 
@@ -53,6 +53,8 @@ Privileges: `ALL`, `READ`, `WRITE`, `DDL`, `ADMIN`.
 
 ## 3. Schema DDL & Types
 
+Column defaults accept null, Boolean, integer and string constants. Pass dynamic timestamps explicitly when inserting rows.
+
 Supported column types:
 `bool`, `i32`, `i64`, `f64`, `decimal(p, s)`, `str`, `str(N)`, `bytes`, `uuid`, `uuid7`, `timestamp` (UTC µs), `date`, `enum('a', 'b')`, `json`, `vec<f32, N>`, `vec<f16, N>`.
 
@@ -63,7 +65,7 @@ TABLE users {
   name       str,
   bio        str?,
   role       enum('member', 'admin') DEFAULT 'member',
-  created_at timestamp DEFAULT now()
+  created_at timestamp?
 };
 
 TABLE orders {
@@ -71,7 +73,7 @@ TABLE orders {
   user_id     uuid7 REFERENCES users(id) ON DELETE CASCADE,
   status      enum('pending', 'paid', 'refunded'),
   total_cents i64,
-  created_at  timestamp DEFAULT now(),
+  created_at  timestamp?,
 
   INDEX idx_user_recent (user_id, created_at DESC),
   INDEX idx_status (status)
@@ -184,6 +186,8 @@ EXPLAIN GET `repository` WHERE owner_id = 54 AND name IN ('a', 'b') SELECT id, n
 
 ## 5. CLI, Bridge, Compaction & Bidirectional MariaDB Sync
 
+Use `hpql health --timeout-secs 5` with a dedicated native login and no selected database for readiness. Global `ADMIN` or `ALL` is required for `hpql health --metrics`. Check the exit status even when stdout is empty. See [health and shutdown](../../docs/DEPLOYMENT.md#health-and-shutdown) before restarting either service.
+
 ```bash
 # 1. Generate 256-bit encryption key (mode 0600)
 hpql keygen /etc/hpqld/master.key
@@ -199,36 +203,35 @@ hpqld \
 hpql-mysql-bridge \
   --hpql-socket /run/hpqld/hpql.sock \
   --mysql-socket /run/hpqld/mysql.sock \
-  --socket-mode 0777
+  --socket-mode 0660
 
-# 4. Create any new database & user directly via mysql CLI or hpql CLI (zero restarts!)
-mysql -S /run/hpqld/mysql.sock -u root -p -e "
-  CREATE DATABASE myapp;
-  CREATE USER 'myapp_user'@'localhost' IDENTIFIED BY 'strong-password';
-  GRANT ALL PRIVILEGES ON myapp.* TO 'myapp_user'@'localhost';
-"
+# 4. Use the private native socket for administration. Supply HPQL_PASSWORD securely.
+export HPQL_SOCKET=/run/hpqld/hpql.sock HPQL_USER=root
+hpql query "CREATE DATABASE myapp;"
+hpql query - < /run/secrets/create-myapp-user.hpql
+hpql query "GRANT READ, WRITE ON myapp.* TO 'myapp_user'@'localhost';"
 
 # 5. Bulk load NDJSON online into live hpqld (zero downtime!) or offline with `--local`
-hpql -S /run/hpqld/hpql.sock -u root -p "$PW" -d myapp \
+hpql -S /run/hpqld/hpql.sock -u root -d myapp \
   import ndjson --table sessions --input sessions.ndjson --chunk-size 2500
 
-# 6. Logical dump / export (`.hpql`, `ndjson`, or online streaming `mariadb` SQL)
+# 6. Stop the server before local access to its database file. Logical dump / export (`.hpql`, `ndjson`, or online streaming `mariadb` SQL)
 hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp dump -o dump.hpql
 hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myapp export --table users --format ndjson -o users.ndjson
 # Online zero-downtime sync straight from live hpqld -> MariaDB:
 hpql -S /run/hpqld/hpql.sock -d myapp dump --format mariadb | mysql myapp
 
-# 7. Portable backup (encrypted by default, or `--no-encrypt`), restore, and offline compact
+# 7. Stop the server before any --local operation on its file. Use fresh output names.
+# Encrypted HPQLBAK3 is the default. Restore also accepts HPQLBAK2 and HPQLBAK1.
 hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup /backups/hpql.hpqlbak
-hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup --no-encrypt /backups/hpql-plain.hpqlbak
 hpql --local /var/lib/hpqld/restored.hpqldb --key-file /etc/hpqld/new-master.key restore /backups/hpql.hpqlbak --backup-key-file /etc/hpqld/master.key
 hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key compact
 
-# 8. Production Gitea bidirectional sync & zero-data-loss switcher (`deploy/sync-gitea-db.sh`)
+# 8. Gitea standby sync and planned cutover (`deploy/sync-gitea-db.sh`)
 sync-gitea-db.sh status             # Compare row counts across all tables
 sync-gitea-db.sh hpql-to-mariadb    # Online sync: live hpqld -> MariaDB standby
 sync-gitea-db.sh switch mariadb     # Stop Gitea -> final sync -> switch app.ini -> start
-sync-gitea-db.sh switch hpql        # Stop Gitea -> staging sync -> switch app.ini -> start
+sync-gitea-db.sh switch hpql        # Offline copy and import. All HPQL databases pause during refresh.
 ```
 
 ---

@@ -3,11 +3,14 @@
 
 # Rust build artifacts
 /target/
-Cargo.lock
+!/Cargo.lock
 
 # Local data and secrets
 *.hpqldb
 *.hpqldb.*
+*.hpqlbak
+*.key
+.hpql-*
 .env
 .env.local
 

@@ -1,0 +1,74 @@
+//! Session-owned transactions. A dropped transaction discards its private
+//! writes and releases its locks even on cancellation or connection loss.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use hpql_core::HpqlError;
+use hpql_storage::Transaction;
+
+use crate::locks::RowLockManager;
+
+#[derive(Debug)]
+pub(crate) struct Locks {
+    pub manager: Arc<RowLockManager>,
+    owner: u64,
+    acquired: AtomicBool,
+}
+
+impl Locks {
+    pub(crate) fn new(manager: Arc<RowLockManager>) -> Arc<Self> {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            manager,
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            acquired: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn lock(&self, db: &str, table: &str, pk: &[u8]) -> Result<(), HpqlError> {
+        self.manager.lock_row(self.owner, db, table, pk)?;
+        self.acquired.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        if self.acquired.load(Ordering::Relaxed) {
+            self.manager.release_all(self.owner);
+        }
+    }
+}
+
+pub(crate) type VectorChanges = BTreeMap<(String, String, String, Vec<u8>), Option<Vec<f32>>>;
+
+#[derive(Debug)]
+pub(crate) struct ActiveTx {
+    pub data: Transaction,
+    pub locks: Arc<Locks>,
+    pub generation: u64,
+    pub vectors: VectorChanges,
+    pub budget: Option<hpql_core::budget::Budget>,
+    pub failed: bool,
+    pub first_statement: bool,
+}
+
+impl ActiveTx {
+    pub(crate) fn new(data: Transaction, locks: Arc<Locks>, generation: u64) -> Self {
+        Self {
+            data,
+            locks,
+            generation,
+            vectors: VectorChanges::new(),
+            budget: None,
+            failed: false,
+            first_statement: true,
+        }
+    }
+
+    pub(crate) fn lock(&self, db: &str, table: &str, pk: &[u8]) -> Result<(), HpqlError> {
+        self.locks.lock(db, table, pk)
+    }
+}

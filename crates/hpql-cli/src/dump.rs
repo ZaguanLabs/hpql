@@ -93,11 +93,7 @@ pub(crate) fn dump_to_hpql(engine: &Engine, opts: &DumpOptions) -> Result<(usize
 }
 
 /// Exports a single table's rows to NDJSON (one JSON object per line).
-pub(crate) fn dump_table_ndjson(
-    engine: &Engine,
-    db: &str,
-    table: &str,
-) -> Result<(usize, String)> {
+pub(crate) fn dump_table_ndjson(engine: &Engine, db: &str, table: &str) -> Result<(usize, String)> {
     let rows = engine.export_table_rows(db, table)?;
     let mut out = String::new();
     for row in &rows {
@@ -180,6 +176,9 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
     table: Option<&str>,
     out: &mut W,
 ) -> Result<(usize, usize)> {
+    // The CLI owns this connection and drops it on any failed export.
+    // Pin one snapshot across every table and every LIMIT/OFFSET page.
+    client.query("BEGIN;", HashMap::new()).await?;
     let tables: Vec<String> = if let Some(t) = table {
         vec![t.to_owned()]
     } else {
@@ -209,14 +208,18 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
             let stmt = format!("GET `{tbl_name}` SCAN LIMIT {page_size} OFFSET {offset} SELECT *;");
             let resp = match client.query(&stmt, HashMap::new()).await {
                 Ok(r) => r,
-                Err(e) if page_size > 1 && e.to_string().contains("frame") => {
+                Err(e)
+                    if page_size > 1
+                        && (matches!(e, hpql_core::HpqlError::ResourceLimit(_))
+                            || e.to_string().contains("frame")) =>
+                {
                     page_size = (page_size / 2).max(1);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
             let QueryResponse::Rows { columns, rows, .. } = resp else {
-                break;
+                bail!("unexpected response while exporting `{tbl_name}`");
             };
             if rows.is_empty() {
                 break;
@@ -256,6 +259,8 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
         }
     }
 
+    // Never emit a destination COMMIT if the source snapshot was invalidated.
+    client.query("COMMIT;", HashMap::new()).await?;
     write_mariadb_footer(out)?;
     Ok((tables.len(), total_rows))
 }
@@ -462,6 +467,9 @@ fn format_table_ddl(tbl: &TableDef) -> String {
         if col.auto_increment {
             line.push_str(" AUTO_INCREMENT");
         }
+        if let Some(default) = &col.default_value {
+            let _ = write!(line, " DEFAULT {}", default.literal());
+        }
         if col.unique && !col.primary_key {
             line.push_str(" UNIQUE");
         }
@@ -515,6 +523,13 @@ fn format_table_ddl(tbl: &TableDef) -> String {
 fn format_col_type(ty: &ColumnType) -> String {
     match ty {
         ColumnType::Bool => "bool".to_owned(),
+        ColumnType::I16 => "i16".to_owned(),
+        ColumnType::U32 => "u32".to_owned(),
+        ColumnType::Char(n) => format!("char({n})"),
+        ColumnType::VarBinary(n) => format!("varbinary({n})"),
+        ColumnType::Blob => "blob".to_owned(),
+        ColumnType::MediumText => "mediumtext".to_owned(),
+        ColumnType::LongText => "longtext".to_owned(),
         ColumnType::I32 => "i32".to_owned(),
         ColumnType::I64 => "i64".to_owned(),
         ColumnType::F64 => "f64".to_owned(),
@@ -594,7 +609,9 @@ fn hpql_value_to_json(val: &Value) -> serde_json::Value {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::Str(s) => serde_json::Value::String(s.clone()),
         Value::Uuid(u) => serde_json::Value::String(u.to_string()),
-        Value::Json(j) => serde_json::from_str(j).unwrap_or_else(|_| serde_json::Value::String(j.clone())),
+        Value::Json(j) => {
+            serde_json::from_str(j).unwrap_or_else(|_| serde_json::Value::String(j.clone()))
+        }
         Value::VecF32(v) => serde_json::Value::Array(
             v.iter()
                 .map(|&x| {
@@ -642,8 +659,16 @@ mod tests {
             &p,
         )?;
 
-        src_engine.execute_str(&mut s, "PUT users { email: 'a@b.c', name: 'O\\'Brien' };", &p)?;
-        src_engine.execute_str(&mut s, "PUT orders { user_id: 1, note: 'first order' };", &p)?;
+        src_engine.execute_str(
+            &mut s,
+            "PUT users { email: 'a@b.c', name: 'O\\'Brien' };",
+            &p,
+        )?;
+        src_engine.execute_str(
+            &mut s,
+            "PUT orders { user_id: 1, note: 'first order' };",
+            &p,
+        )?;
         src_engine.execute_str(&mut s, "PUT items { id: 10, emb: [1.0, 0.0, 0.0] };", &p)?;
 
         let (tbls, rows, script) = dump_to_hpql(
@@ -669,7 +694,8 @@ mod tests {
             &mut dst_s,
             "GET users WHERE email = 'a@b.c' SELECT id, name, orders { id, note };",
             &p,
-        )? else {
+        )?
+        else {
             panic!("expected rows");
         };
         assert_eq!(rows.len(), 1);
@@ -698,8 +724,14 @@ mod tests {
         let mut row = RowMap::new();
         row.insert("key".to_owned(), Value::Str("k1".to_owned()));
         row.insert("active".to_owned(), Value::Bool(true));
-        row.insert("data".to_owned(), Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-        row.insert("created".to_owned(), Value::Timestamp(1_700_000_000_123_456));
+        row.insert(
+            "data".to_owned(),
+            Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        );
+        row.insert(
+            "created".to_owned(),
+            Value::Timestamp(1_700_000_000_123_456),
+        );
         row.insert("note".to_owned(), Value::Str("line1\nO'Brien".to_owned()));
         engine.bulk_insert_rows("gitea", "sess", vec![row])?;
 
@@ -708,7 +740,10 @@ mod tests {
         assert_eq!(tbls, 1);
         assert_eq!(rows, 1);
         let sql = String::from_utf8(buf)?;
-        assert!(!sql.contains("_hpql_id"), "must skip synthetic _hpql_id: {sql}");
+        assert!(
+            !sql.contains("_hpql_id"),
+            "must skip synthetic _hpql_id: {sql}"
+        );
         assert!(sql.contains("DELETE FROM `sess`;"));
         assert!(sql.contains("X'DEADBEEF'"));
         assert!(sql.contains("FROM_UNIXTIME(1700000000.123456)"));

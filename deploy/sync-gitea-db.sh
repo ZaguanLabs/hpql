@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bidirectional sync & zero-data-loss switcher between encrypted `hpqld` and `MariaDB`
+# Bidirectional sync and planned cutover between encrypted `hpqld` and `MariaDB`
 # for Gitea (`phoenix_git_repo` on `fidelity`).
 #
 # Usage (as root):
@@ -12,8 +12,8 @@
 # Safety guards:
 # - Refuses to sync in the wrong direction relative to Gitea's active `app.ini` unless `--force`.
 # - Never puts passwords in command arguments (`umask 077` temp cnf + env vars only).
-# - `hpql-to-mariadb` runs inside a single atomic MariaDB transaction and works 100% online.
-# - `mariadb-to-hpql` builds into a staging `.hpqldb` file and swaps atomically.
+# - `hpql-to-mariadb` runs inside a single atomic MariaDB transaction with a pinned source snapshot.
+# - `mariadb-to-hpql` refreshes Gitea in a private copy under an offline file lock.
 set -euo pipefail
 
 DB_NAME="${DB_NAME:-phoenix_git_repo}"
@@ -30,22 +30,15 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ ! -r /etc/hpqld/mysql-bridge.env ]]; then
-  echo "ERROR: /etc/hpqld/mysql-bridge.env not found." >&2
-  exit 1
-fi
+# Serialize the scheduled sync and manual cutovers from this installation.
+exec 8<"${BASH_SOURCE[0]}"
+flock -n 8 || { echo "Another Gitea sync is running" >&2; exit 1; }
+unset HPQL_LOCAL_DB HPQL_DATABASE
 
-# Load credentials into environment (never echoed or passed on argv)
-set -a
-# shellcheck disable=SC1091
-source /etc/hpqld/mysql-bridge.env
-set +a
-
-export HPQL_SOCKET="$HPQL_SOCK"
-export HPQL_DATABASE="${HPQL_DATABASE:-$DB_NAME}"
-DB_NAME="$HPQL_DATABASE"
-DB_USER="${HPQL_MYSQL_USER:-phoenix_gitea}"
-DB_PASS="${HPQL_MYSQL_PASSWORD:-}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gitea-access.sh"
+DB_USER="${DB_USER:-phoenix_gitea}"
+DB_PASS="$(gitea_password)"
+gitea_validate_account
 
 WORK="$(mktemp -d -t hpql-sync-XXXXXX)"
 cleanup() { rm -rf "$WORK"; }
@@ -53,32 +46,21 @@ trap cleanup EXIT
 umask 077
 
 MYSQL_CNF="$WORK/mariadb.cnf"
-cat > "$MYSQL_CNF" <<EOF
-[client]
-user=${DB_USER}
-password=${DB_PASS}
-socket=${MYSQL_SOCK}
-default-character-set=utf8mb4
-max_allowed_packet=64M
-EOF
-
+gitea_client_config "$MYSQL_SOCK" > "$MYSQL_CNF"
+echo 'max_allowed_packet=64M' >> "$MYSQL_CNF"
 HPQL_BRIDGE_CNF="$WORK/hpql-bridge.cnf"
-cat > "$HPQL_BRIDGE_CNF" <<EOF
-[client]
-user=${DB_USER}
-password=${DB_PASS}
-socket=${HPQL_MYSQL_SOCK}
-default-character-set=utf8mb4
-EOF
-unset DB_PASS
+gitea_bridge_config "$HPQL_MYSQL_SOCK" > "$HPQL_BRIDGE_CNF"
 
 active_backend() {
   local host
   host="$(awk -F'=' '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && $1 ~ /^[[:space:]]*HOST[[:space:]]*$/ {sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit}' "$GITEA_APP_INI")"
-  if [[ "$host" == *"hpqld"* ]]; then
+  if [[ "$host" == "$HPQL_MYSQL_SOCK" && "$host" != "$MYSQL_SOCK" ]]; then
     echo "hpql"
-  else
+  elif [[ "$host" == "$MYSQL_SOCK" && "$host" != "$HPQL_MYSQL_SOCK" ]]; then
     echo "mariadb"
+  else
+    echo "Unknown or ambiguous Gitea database socket. Refusing sync." >&2
+    return 1
   fi
 }
 
@@ -92,8 +74,9 @@ import subprocess, sys
 m_cnf, h_cnf, db = sys.argv[1:4]
 
 def q(cnf, sql):
+    option = "--defaults-file" if cnf == h_cnf else "--defaults-extra-file"
     p = subprocess.run(
-        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--skip-column-names", db, "-e", sql],
+        ["mysql", f"{option}={cnf}", "--batch", "--skip-column-names", db, "-e", sql],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
@@ -112,6 +95,8 @@ for t in tables:
         print(f"  DIFF  {t:<36} hpql={hc:<8} mariadb={mc:<8} ({sign}{delta})")
 
 print(f"Tables checked: {len(tables)} | Total rows: hpql={h_total} mariadb={m_total} | Tables differing: {diffs}")
+if not tables or diffs:
+    raise SystemExit("No source tables or row counts differ. Verify before cutover.")
 PYEOF
 }
 
@@ -128,7 +113,7 @@ cmd_hpql_to_mariadb() {
   echo "=== Syncing live hpqld -> MariaDB (${DB_NAME}) inside single atomic transaction ==="
   local t0
   t0="$(date +%s)"
-  "$HPQL_BIN" --socket "$HPQL_SOCK" -d "$DB_NAME" dump --format mariadb \
+  HPQL_USER="$DB_USER" HPQL_PASSWORD="$DB_PASS" "$HPQL_BIN" --socket "$HPQL_SOCK" -d "$DB_NAME" dump --format mariadb \
     | mysql --defaults-extra-file="$MYSQL_CNF" "$DB_NAME"
   local dt=$(( $(date +%s) - t0 ))
   echo "=== Sync completed in ${dt}s; verifying row counts ==="
@@ -145,17 +130,13 @@ cmd_mariadb_to_hpql() {
     exit 1
   fi
 
-  local staging="${HPQL_DB_PATH}.staging"
-  rm -f "$staging"
-
-  echo "=== 1. Exporting schema & rows from MariaDB -> encrypted staging file ==="
+  # Validate the scoped account while the current server is still online.
+  HPQL_USER="$DB_USER" HPQL_PASSWORD="$DB_PASS" "$HPQL_BIN" --socket "$HPQL_SOCK" -d "$DB_NAME" query "SHOW TABLES;" >/dev/null
+  echo "=== 1. Exporting schema and rows from the quiescent MariaDB source ==="
   mysqldump --defaults-extra-file="$MYSQL_CNF" --single-transaction --no-data --skip-triggers --skip-routines "$DB_NAME" > "$WORK/schema.sql"
   "$HPQL_BIN" import mariadb --dump "$WORK/schema.sql" -o "$WORK/schema.hpql"
-  "$HPQL_BIN" --local "$staging" --key-file "$HPQL_KEY_FILE" query "CREATE DATABASE \`${DB_NAME}\`;"
-  "$HPQL_BIN" --local "$staging" --key-file "$HPQL_KEY_FILE" -d "$DB_NAME" migrate "$WORK/schema.hpql"
-
-  python3 - "$MYSQL_CNF" "$DB_NAME" "$WORK" "$staging" "$HPQL_KEY_FILE" "$HPQL_BIN" <<'PYEOF'
-import json, os, subprocess, sys, time
+  python3 - "$MYSQL_CNF" "$DB_NAME" "$WORK" "$HPQL_DB_PATH" "$HPQL_KEY_FILE" "$HPQL_BIN" <<'PYEOF'
+import fcntl, json, os, stat, subprocess, sys, tempfile, time
 
 cnf, db_name, work, db_path, key_path, hpql_bin = sys.argv[1:7]
 NULL_SENTINEL = "__HPQL_SQL_NULL__"
@@ -186,8 +167,11 @@ tables = mysql_query(
     f"SELECT table_name FROM information_schema.tables "
     f"WHERE table_schema = '{db_name}' AND table_type = 'BASE TABLE' ORDER BY table_rows DESC;"
 )
+if not tables:
+    raise SystemExit("No MariaDB source tables, refusing to replace Gitea")
 total, t_all = 0, time.monotonic()
-for tbl in tables:
+imports = []
+for number, tbl in enumerate(tables):
     cols_raw = mysql_query(
         f"SELECT column_name, column_type, data_type FROM information_schema.columns "
         f"WHERE table_schema = '{db_name}' AND table_name = '{tbl}' ORDER BY ordinal_position;"
@@ -211,7 +195,7 @@ for tbl in tables:
         exprs.append(expr)
         cols.append((cname, kind))
 
-    ndjson_path = os.path.join(work, f"{tbl}.ndjson")
+    ndjson_path = os.path.join(work, f"{number}.ndjson")
     proc = subprocess.Popen(
         ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--quick", "--skip-column-names", db_name,
          "-e", f"SELECT {', '.join(exprs)} FROM `{tbl}`;"],
@@ -220,7 +204,9 @@ for tbl in tables:
     rc = 0
     with open(ndjson_path, "w", encoding="utf-8") as out:
         for raw in proc.stdout:
-            fields = raw.rstrip(b"\r\n").decode("utf-8", errors="replace").split("\t")
+            fields = raw.rstrip(b"\r\n").decode("utf-8").split("\t")
+            if len(fields) != len(cols):
+                raise SystemExit(f"Column count mismatch during export of {tbl}")
             obj = {}
             for idx, (cname, kind) in enumerate(cols):
                 val = unescape(fields[idx]) if idx < len(fields) else None
@@ -243,26 +229,65 @@ for tbl in tables:
     if rc == 0:
         os.remove(ndjson_path)
         continue
-    subprocess.run(
-        [hpql_bin, "--local", db_path, "--key-file", key_path, "-d", db_name,
-         "import", "ndjson", "--table", tbl, "--input", ndjson_path, "--chunk-size", "5000"],
-        check=True, stdout=subprocess.DEVNULL
-    )
-    os.remove(ndjson_path)
+    imports.append((tbl, ndjson_path))
     total += rc
 
-print(f"Loaded {total} rows across {len(tables)} tables into staging in {time.monotonic() - t_all:.2f}s")
-PYEOF
+print(f"Exported {total} rows across {len(tables)} tables in {time.monotonic() - t_all:.2f}s", flush=True)
 
-  echo "=== 2. Atomically swapping staging DB into live hpqld ==="
-  chown hpql:hpql "$staging"
-  chmod 0600 "$staging"
-  systemctl stop hpql-mysql-bridge hpqld
-  if [[ -f "$HPQL_DB_PATH" ]]; then
-    cp -a "$HPQL_DB_PATH" "${HPQL_DB_PATH}.prev"
-  fi
-  mv "$staging" "$HPQL_DB_PATH"
-  systemctl start hpqld hpql-mysql-bridge
+def refresh():
+    parent = os.path.dirname(os.path.abspath(db_path))
+    with os.fdopen(os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as live, \
+            tempfile.TemporaryDirectory(prefix=".hpql-sync-", dir=parent) as staging:
+        fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = os.fstat(live.fileno())
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            raise SystemExit("Expected one regular, unaliased HPQL file")
+        staged = os.path.join(staging, "database")
+        subprocess.run(["cp", "--reflink=auto", "--", db_path, staged], check=True)
+        cmd = [hpql_bin, "--local", staged, "--key-file", key_path]
+        # All mutations are confined to the private copy. Keep unrelated databases,
+        # accounts, password hashes, sequences and grants from the original.
+        subprocess.run(cmd + ["query", f"DROP DATABASE `{db_name}`; CREATE DATABASE `{db_name}`;"], check=True)
+        cmd += ["-d", db_name]
+        subprocess.run(cmd + ["migrate", os.path.join(work, "schema.hpql")], check=True)
+        for tbl, path in imports:
+            subprocess.run(cmd + ["import", "ndjson", "--table", tbl, "--input", path,
+                                  "--chunk-size", "5000"], check=True, stdout=subprocess.DEVNULL)
+            os.remove(path)
+        subprocess.run(cmd + ["query", "SHOW TABLES;"], check=True, stdout=subprocess.DEVNULL)
+        with open(staged, "rb") as replacement:
+            fcntl.flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fchown(replacement.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(replacement.fileno(), 0o600)
+            os.fsync(replacement.fileno())
+            if not os.path.samestat(original, os.lstat(db_path)):
+                raise SystemExit("HPQL file changed during staging")
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                rollback = os.path.join(staging, "previous")
+                os.link(db_path, rollback, follow_symlinks=False)
+                os.replace(rollback, db_path + ".prev")
+                os.fsync(directory)
+                os.replace(staged, db_path)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+print("=== 2. Refreshing Gitea in an offline copy ===", flush=True)
+services = ["hpqld", "hpql-mysql-bridge"]
+subprocess.run(["systemctl", "stop", *reversed(services)], check=True)
+try:
+    refresh()
+finally:
+    subprocess.run(["systemctl", "start", *services], check=True)
+PYEOF
+  # Type=simple can return from systemctl before the sockets accept queries.
+  for _ in {1..100}; do
+    if mysql --defaults-file="$HPQL_BRIDGE_CNF" "$DB_NAME" -e 'SELECT 1;' >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
   echo "=== 3. Verifying row counts ==="
   cmd_status
 }
@@ -270,7 +295,7 @@ PYEOF
 update_gitea_host() {
   local new_host="$1"
   python3 - "$GITEA_APP_INI" "$new_host" <<'PYEOF'
-import os, sys
+import os, sys, tempfile
 
 path, new_host = sys.argv[1:3]
 st = os.stat(path)
@@ -295,12 +320,24 @@ for line in lines:
 if not changed:
     raise SystemExit("ERROR: could not find HOST = ... under [database] in app.ini")
 
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.writelines(out)
-os.chown(tmp, st.st_uid, st.st_gid)
-os.chmod(tmp, st.st_mode & 0o7777)
-os.replace(tmp, path)
+parent = os.path.dirname(os.path.abspath(path))
+fd, tmp = tempfile.mkstemp(prefix=".gitea-", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+        f.flush()
+        os.fchown(f.fileno(), st.st_uid, st.st_gid)
+        os.fchmod(f.fileno(), st.st_mode & 0o777)
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
 PYEOF
 }
 
@@ -318,7 +355,7 @@ cmd_switch() {
     return 0
   fi
 
-  echo "=== Switching Gitea from '${active}' -> '${target}' (zero-data-loss cutover) ==="
+  echo "=== Switching Gitea from '${active}' -> '${target}' ==="
   echo "1. Stopping gitea to quiesce writes..."
   systemctl stop gitea
 

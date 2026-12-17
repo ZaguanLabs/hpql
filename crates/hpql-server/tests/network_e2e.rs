@@ -3,6 +3,8 @@
 //! End-to-end networked tests for `hpqld` + `hpql-client` across Unix sockets,
 //! TLS 1.3 (`rustls`), plaintext TCP, `Argon2id` auth, and `MariaDB`-style RBAC.
 
+mod common;
+use common::native_response;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
@@ -60,7 +62,8 @@ async fn unix_socket_tls_and_rbac_end_to_end() -> Result<(), Box<dyn std::error:
     })
     .await?;
     root.ping().await?;
-    root.query("CREATE DATABASE giggin;", HashMap::new()).await?;
+    root.query("CREATE DATABASE giggin;", HashMap::new())
+        .await?;
     root.query("USE giggin;", HashMap::new()).await?;
     root.query(
         "TABLE artists { id i64 PRIMARY KEY, slug str UNIQUE, name str };",
@@ -97,6 +100,16 @@ async fn unix_socket_tls_and_rbac_end_to_end() -> Result<(), Box<dyn std::error:
     .await;
     assert!(matches!(bad, Err(HpqlError::AuthFailed)));
 
+    verify_tls_reader(tls_port, cert_path).await?;
+    verify_mysql_native_multi_user_and_bulk_insert(&sock_path).await?;
+
+    unix_handle.abort();
+    tls_handle.abort();
+    tcp_handle.abort();
+    Ok(())
+}
+
+async fn verify_tls_reader(tls_port: u16, cert_path: std::path::PathBuf) -> Result<(), HpqlError> {
     // Connect as read-only user over TLS 1.3 and verify READ succeeds while WRITE is denied!
     let mut tls_reader = Client::connect(&ClientConfig {
         endpoint: Endpoint::Tls {
@@ -110,13 +123,15 @@ async fn unix_socket_tls_and_rbac_end_to_end() -> Result<(), Box<dyn std::error:
     })
     .await?;
 
+    assert!(tls_reader.health(false).await?.ready);
+    assert!(matches!(
+        tls_reader.health(true).await,
+        Err(HpqlError::PermissionDenied(_))
+    ));
     let mut params = HashMap::new();
     params.insert("slug".to_owned(), Value::Str("the-band".to_owned()));
     let QueryResponse::Rows { rows, .. } = tls_reader
-        .query(
-            "GET artists WHERE slug = $slug SELECT id, name;",
-            params,
-        )
+        .query("GET artists WHERE slug = $slug SELECT id, name;", params)
         .await?
     else {
         panic!("expected rows");
@@ -133,11 +148,6 @@ async fn unix_socket_tls_and_rbac_end_to_end() -> Result<(), Box<dyn std::error:
     assert!(matches!(write_attempt, Err(HpqlError::PermissionDenied(_))));
     tls_reader.close().await?;
 
-    verify_mysql_native_multi_user_and_bulk_insert(&sock_path).await?;
-
-    unix_handle.abort();
-    tls_handle.abort();
-    tcp_handle.abort();
     Ok(())
 }
 
@@ -173,30 +183,16 @@ async fn verify_mysql_native_multi_user_and_bulk_insert(
     assert_eq!(admin.bulk_insert("artists", vec![bulk_row]).await?, 1);
     admin.close().await?;
 
-    let salt = [7u8; 20];
-    let stage2 = hpql_crypto::mysql_native_hash("giggin-pw");
-    let mut scramble = [0u8; 20];
-    {
-        use sha1::{Digest, Sha1};
-        let s1 = Sha1::digest(b"giggin-pw");
-        let mut h = Sha1::new();
-        h.update(salt);
-        h.update(stage2);
-        let mask = h.finalize();
-        for i in 0..20 {
-            scramble[i] = s1[i] ^ mask[i];
-        }
-    }
-
-    let mut mysql_user = Client::connect_mysql_native(
-        &Endpoint::UnixSocket(sock_path.to_path_buf()),
-        "giggin_app",
-        &salt,
-        &scramble,
-        Some("giggin".to_owned()),
-    )
-    .await?;
-    let QueryResponse::Rows { rows: bulk_rows, .. } = mysql_user
+    let endpoint = Endpoint::UnixSocket(sock_path.to_path_buf());
+    let pending = Client::begin_mysql_native(&endpoint).await?;
+    let salt = *pending.challenge();
+    let scramble = native_response(&salt, "giggin-pw");
+    let mut mysql_user = pending
+        .finish("giggin_app", &scramble, Some("giggin".into()))
+        .await?;
+    let QueryResponse::Rows {
+        rows: bulk_rows, ..
+    } = mysql_user
         .query(
             "GET artists WHERE slug = 'bulk-band' SELECT id, name;",
             HashMap::new(),
@@ -209,24 +205,98 @@ async fn verify_mysql_native_multi_user_and_bulk_insert(
     assert_eq!(bulk_rows[0].values[1], Value::Str("Bulk Band".to_owned()));
     mysql_user.close().await?;
 
-    let cross_db = Client::connect_mysql_native(
-        &Endpoint::UnixSocket(sock_path.to_path_buf()),
-        "giggin_app",
-        &salt,
-        &scramble,
-        Some("other_app".to_owned()),
-    )
-    .await;
+    let pending = Client::begin_mysql_native(&endpoint).await?;
+    let proof = native_response(pending.challenge(), "giggin-pw");
+    let cross_db = pending
+        .finish("giggin_app", &proof, Some("other_app".into()))
+        .await;
     assert!(matches!(cross_db, Err(HpqlError::PermissionDenied(_))));
 
-    let bad_scramble = Client::connect_mysql_native(
-        &Endpoint::UnixSocket(sock_path.to_path_buf()),
-        "giggin_app",
-        &salt,
-        &[0u8; 20],
-        Some("giggin".to_owned()),
-    )
-    .await;
-    assert!(matches!(bad_scramble, Err(HpqlError::AuthFailed)));
+    let next = Client::begin_mysql_native(&endpoint).await?;
+    assert_ne!(next.challenge(), &salt);
+    assert!(matches!(
+        next.finish("giggin_app", &scramble, None).await,
+        Err(HpqlError::AuthFailed)
+    ));
+    let root = Client::begin_mysql_native(&endpoint).await?;
+    let proof = native_response(root.challenge(), "root-secret");
+    assert!(matches!(
+        root.finish("root", &proof, None).await,
+        Err(HpqlError::AuthFailed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn transports_share_login_capacity_and_release_it_on_disconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hpql_core::budget::QueryLimits;
+    use hpql_server::{
+        ServerLimits, spawn_insecure_tcp_accept_loop_with_limits,
+        spawn_unix_accept_loop_with_limits,
+    };
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("admission.sock");
+    let engine = Arc::new(Engine::open(Arc::new(RedbStorage::in_memory()?))?);
+    let limits = Arc::new(ServerLimits::new(
+        1,
+        1,
+        Duration::from_secs(30),
+        QueryLimits::new(1024, 1024, 10),
+    ));
+    let unix =
+        spawn_unix_accept_loop_with_limits(engine.clone(), bind_unix(&socket)?, limits.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let tcp = spawn_insecure_tcp_accept_loop_with_limits(engine, listener, limits.clone());
+
+    let endpoint = Endpoint::UnixSocket(socket);
+    let login = Client::begin_mysql_native(&endpoint).await?;
+    let mut excess = tokio::net::TcpStream::connect(address).await?;
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), excess.read(&mut byte)).await??,
+        0
+    );
+    let metrics = limits.metrics();
+    assert_eq!(
+        (metrics.active_connections, metrics.max_connections),
+        (1, 1)
+    );
+    assert_eq!(
+        (metrics.accepted_connections, metrics.rejected_connections),
+        (1, 1)
+    );
+    drop(login);
+    let _stalled = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(pending) = Client::begin_mysql_native(&endpoint).await {
+                break pending;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    hpql_wire::listener::stop_listeners(vec![unix, tcp]).await;
+    tokio::time::timeout(Duration::from_secs(2), limits.drain()).await?;
+    assert_eq!(limits.metrics().active_connections, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_preserves_a_replacement_socket() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("listener.sock");
+    let original = tokio::net::UnixListener::bind(&path)?;
+    let socket = hpql_wire::listener::SocketPath::capture(&path)?;
+    fs::rename(&path, dir.path().join("old.sock"))?;
+    let replacement = tokio::net::UnixListener::bind(&path)?;
+    drop(original);
+    socket.remove()?;
+    let _client = tokio::net::UnixStream::connect(&path).await?;
+    replacement.accept().await?;
     Ok(())
 }

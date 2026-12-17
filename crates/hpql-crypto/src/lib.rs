@@ -4,17 +4,20 @@
 //! - Authenticated encryption at rest (`XChaCha20-Poly1305`) with page-index AAD binding.
 //! - Password hashing and verification (`Argon2id`) for MariaDB-style user authentication.
 
+use argon2::password_hash::rand_core::RngCore;
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use blake2::{Blake2bMac, digest::Mac, digest::consts::U32};
+use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadCore, KeyInit, Payload},
 };
 use hpql_core::HpqlError;
 use sha1::{Digest, Sha1};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Size of a 256-bit master encryption key in bytes.
@@ -46,6 +49,38 @@ impl MasterKey {
         let mut raw = [0u8; MASTER_KEY_LEN];
         raw.copy_from_slice(key.as_slice());
         Self(raw)
+    }
+
+    /// Read exactly one fixed-size key without buffering the rest of the input.
+    pub fn read_from(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut key = Self([0; MASTER_KEY_LEN]);
+        reader.read_exact(&mut key.0)?;
+        if reader.read(&mut [0])? != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected exactly 32 bytes of key material",
+            ));
+        }
+        Ok(key)
+    }
+
+    pub fn write_to(&self, mut writer: impl std::io::Write) -> std::io::Result<()> {
+        writer.write_all(&self.0)
+    }
+
+    /// Start a new `RustCrypto` STREAM with a random 19-byte nonce prefix.
+    pub fn archive_encryptor(
+        &self,
+    ) -> Result<([u8; 19], EncryptorBE32<XChaCha20Poly1305>), HpqlError> {
+        let mut nonce = [0; 19];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|e| HpqlError::Crypto(format!("archive nonce generation failed: {e}")))?;
+        Ok((nonce, EncryptorBE32::new(self.as_key(), (&nonce).into())))
+    }
+
+    pub fn archive_decryptor(&self, nonce: &[u8; 19]) -> DecryptorBE32<XChaCha20Poly1305> {
+        DecryptorBE32::new(self.as_key(), nonce.into())
     }
 
     fn as_key(&self) -> &Key {
@@ -137,6 +172,19 @@ pub fn verify_password(password: &str, stored_hash: &str) -> Result<bool, HpqlEr
         .is_ok())
 }
 
+/// A fresh, non-NUL challenge for one local `MySQL` handshake.
+pub fn mysql_challenge() -> Result<[u8; 20], HpqlError> {
+    let mut challenge = [0; 20];
+    loop {
+        OsRng
+            .try_fill_bytes(&mut challenge)
+            .map_err(|e| HpqlError::Crypto(format!("challenge generation failed: {e}")))?;
+        if !challenge.contains(&0) {
+            return Ok(challenge);
+        }
+    }
+}
+
 /// Computes the 20-byte `mysql_native_password` double-SHA1 verifier (`SHA1(SHA1(password))`).
 ///
 /// Stored alongside the primary `Argon2id` hash inside the encrypted catalog so `MySQL` /
@@ -168,11 +216,8 @@ pub fn verify_mysql_native_scramble(stage2: &[u8; 20], salt: &[u8], scramble: &[
         candidate_stage1[i] = scramble[i] ^ mask[i];
     }
     let candidate_stage2 = Sha1::digest(candidate_stage1);
-    let mut diff = 0u8;
-    for i in 0..20 {
-        diff |= candidate_stage2[i] ^ stage2[i];
-    }
-    diff == 0
+    candidate_stage1.zeroize();
+    bool::from(candidate_stage2[..].ct_eq(stage2))
 }
 
 /// Keyed `BLAKE2b-256` MAC hasher for short-lived verified-credential caching.

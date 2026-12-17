@@ -191,10 +191,10 @@ PUT users { email: $email, name: $name }
 - **MariaDB-Style Databases & Users** (`CREATE DATABASE`, `CREATE USER`, `GRANT`/`REVOKE`).
 - **ACID Interactive Transactions & Row Locking** (Snapshot Isolation, stateful `BEGIN` / `COMMIT` / `ROLLBACK` for multi-step app transactions, and `FOR UPDATE` row locking for marketplace/finance invariants).
 - **MariaDB & Prisma Migration Tools** (`hpql import mariadb` + `hpql import prisma` — schema translation, parallel bulk ingest, `--verify` checker).
-- **Keyset Cursor Pagination** (`AFTER $cursor`, always $O(\log N)$ on millions of rows).
+- **Cursor Pagination** (`AFTER $cursor` currently searches the ordered results for the previous primary key. See [query plans](QUERY_PLANS.md) for costs and limits).
 - **Native Row `TTL`** (replaces manual cleanup cron jobs for sessions, OAuth tokens, OTPs, rate limits).
 - **No-Silent-Scan Guardrail** (rejects unindexed scans by default unless `SCAN` is explicit).
-- **Essential Aggregations** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `EXISTS`, indexed `GROUP BY`).
+- **Essential Aggregations** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `EXISTS`, hash-based `GROUP BY`).
 - **Online Migrations & Hot Backups** (encrypted snapshots).
 
 ### Explicit Non-Goals (The Bloat We Cut)

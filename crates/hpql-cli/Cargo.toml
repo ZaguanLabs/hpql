@@ -25,7 +25,5 @@ hpql-wire.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }

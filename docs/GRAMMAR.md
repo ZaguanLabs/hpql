@@ -29,12 +29,19 @@ All columns are **non-null by default**. Append `?` to make a column nullable (e
 | HPQL Type | Storage / Semantics | MariaDB Mapping |
 | :--- | :--- | :--- |
 | `bool` | 1-byte boolean | `TINYINT(1)` |
-| `i32` | Signed 32-bit integer | `INT` / `SMALLINT` / `MEDIUMINT` |
+| `i16` | Signed 16-bit range, encoded as `I32` | `SMALLINT` |
+| `i32` | Signed 32-bit integer | `INT` / `MEDIUMINT` |
+| `u32` | 0 through 4,294,967,295, encoded as `I64` | `INT UNSIGNED` |
 | `i64` | Signed 64-bit integer | `BIGINT` |
 | `f64` | IEEE 754 64-bit float | `DOUBLE` / `FLOAT` |
 | `decimal(p, s)` | Exact fixed-point decimal | `DECIMAL(p, s)` |
-| `str` | Valid UTF-8 string (optional max len `str(N)`) | `VARCHAR`, `CHAR`, `TEXT`, `MEDIUMTEXT`, `LONGTEXT` |
-| `bytes` | Arbitrary byte slice | `VARBINARY`, `BINARY`, `BLOB` |
+| `str` | Valid UTF-8 string (optional max len `str(N)`) | `VARCHAR`, `TEXT` |
+| `char(N)` | At most N Unicode scalar values, 1 ≤ N ≤ 255. HPQL preserves trailing spaces without padding. | `CHAR(N)` |
+| `mediumtext` | UTF-8, at most 16,777,215 encoded bytes | `MEDIUMTEXT` |
+| `longtext` | UTF-8, at most 4,294,967,295 encoded bytes | `LONGTEXT` |
+| `bytes` | Arbitrary byte slice | `BINARY`, `LONGBLOB` |
+| `varbinary(N)` | At most N bytes, 1 ≤ N ≤ 65,535 | `VARBINARY(N)` |
+| `blob` | At most 65,535 bytes | `BLOB` |
 | `uuid` | 16-byte UUID (RFC 9562) | `CHAR(36)` / `VARCHAR(36)` / `BINARY(16)` |
 | `uuid7` | 16-byte time-sortable UUIDv7 (auto-defaulting) | `CHAR(36)` |
 | `timestamp` | UTC microsecond epoch (`i64`) | `DATETIME`, `TIMESTAMP` |
@@ -43,6 +50,8 @@ All columns are **non-null by default**. Append `?` to make a column nullable (e
 | `json` | Validated JSON document (stored compactly) | `JSON` / `LONGTEXT` (JSON) |
 | `vec<f32, N>` | Fixed-dimension `N` float32 embedding | *(Native Vector DB)* |
 | `vec<f16, N>` | Fixed-dimension `N` float16 embedding | *(Native Vector DB)* |
+
+These are type bounds. The row, protocol, memory and backup limits may be lower. The engine rejects out-of-range values without truncation. Existing columns keep their types until explicitly migrated. Older binaries cannot read catalogs that use the new types. Keep a [pre-migration backup](DEPLOYMENT.md#restore-with-a-reference-schema).
 
 ---
 
@@ -98,7 +107,8 @@ table_item      = column_def
 
 column_def      = ident type_spec [ "?" ] { col_constraint } ;
 
-type_spec       = "bool" | "i32" | "i64" | "f64" | "bytes" | "uuid" | "uuid7"
+type_spec       = "bool" | "i16" | "i32" | "u32" | "i64" | "f64" | "bytes" | "uuid" | "uuid7"
+                | "blob" | "mediumtext" | "longtext" | ( "char" | "varbinary" ) "(" int_lit ")"
                 | "timestamp" | "date" | "json"
                 | "str" [ "(" int_lit ")" ]
                 | "decimal" "(" int_lit "," int_lit ")"
@@ -107,9 +117,11 @@ type_spec       = "bool" | "i32" | "i64" | "f64" | "bytes" | "uuid" | "uuid7"
 
 col_constraint  = "PRIMARY" "KEY"
                 | "UNIQUE"
-                | "DEFAULT" expr
+                | "DEFAULT" default_literal
                 | "CHECK" "(" expr ")"
                 | "REFERENCES" ident "(" ident ")" { fk_action } ;
+
+default_literal = "NULL" | "TRUE" | "FALSE" | [ "-" ] int_lit | string_lit ;
 
 fk_action       = "ON" ( "DELETE" | "UPDATE" ) ( "RESTRICT" | "CASCADE" | "SET" "NULL" ) ;
 
@@ -122,6 +134,7 @@ ttl_def         = "TTL" ident ;
 
 alter_table_stmt= "ALTER" "TABLE" ident alter_action { "," alter_action } ;
 alter_action    = "ADD" ( column_def | index_def | vector_index_def | unique_def )
+                | "ALTER" [ "COLUMN" ] ident ( "SET" "DEFAULT" default_literal | "DROP" "DEFAULT" )
                 | "DROP" ( "COLUMN" ident | "INDEX" ident ) ;
 
 drop_table_stmt = "DROP" "TABLE" [ "IF" "EXISTS" ] ident ;
@@ -130,20 +143,22 @@ drop_table_stmt = "DROP" "TABLE" [ "IF" "EXISTS" ] ident ;
 
 dml_stmt        = get_stmt | put_stmt | update_stmt | delete_stmt ;
 
-get_stmt        = "GET" ident [ ident ] [ "SCAN" ]
+get_stmt        = "GET" [ "DISTINCT" ] ident [ [ "AS" ] ident ] [ "SCAN" ]
                   { join_clause }
                   [ "WHERE" expr ]
                   [ near_clause ]
                   [ "GROUP" "BY" col_ref { "," col_ref } ]
+                  [ "HAVING" expr ]
                   [ "ORDER" "BY" order_item { "," order_item } ]
-                  [ "AFTER" param ]
-                  [ "LIMIT" ( int_lit | param ) ]
+                  [ "AFTER" ( param | string_lit ) ]
+                  [ "LIMIT" int_lit ]
+                  [ "OFFSET" int_lit ]
                   [ "FOR" "UPDATE" ]
                   [ "SELECT" select_item { "," select_item } ] ;
 
 join_clause     = ( "INNER" | "LEFT" ) "JOIN" ident [ ident ] "ON" expr ;
 near_clause     = "NEAR" "(" ident "," ( param | vec_lit ) "," "LIMIT" ( int_lit | param ) ")" ;
-order_item      = col_ref [ "ASC" | "DESC" ] ;
+order_item      = expr [ "ASC" | "DESC" ] ;
 
 select_item     = "*"
                 | nested_select
@@ -152,11 +167,12 @@ select_item     = "*"
 nested_select   = ident [ "(" nested_opts ")" ] "{" select_item { "," select_item } [ "," ] "}" ;
 nested_opts     = [ "WHERE" expr ] [ "ORDER" "BY" order_item { "," order_item } ] [ "LIMIT" ( int_lit | param ) ] ;
 
-put_stmt        = "PUT" ident "{" field_assign { "," field_assign } [ "," ] "}"
+put_row         = "{" field_assign { "," field_assign } [ "," ] "}" ;
+put_stmt        = "PUT" ident put_row { "," put_row }
                   [ on_conflict_clause ]
                   [ return_clause ] ;
 
-on_conflict_clause = "ON" "CONFLICT" "(" ident { "," ident } ")"
+on_conflict_clause = "ON" "CONFLICT" [ "(" ident { "," ident } ")" ]
                      ( "NOTHING" | "UPDATE" "{" field_assign { "," field_assign } [ "," ] "}" ) ;
 
 update_stmt     = "UPDATE" ident [ "SCAN" ]
@@ -211,3 +227,25 @@ col_ref         = ident [ "." ident ] ;
 1. **Default `strict` mode:** Every `GET`, `UPDATE`, and `DELETE` must bind at least one indexed predicate (`PRIMARY KEY`, `UNIQUE`, `INDEX`, `VECTOR INDEX`, or `JOIN` on an indexed key).
 2. **Explicit escape hatch:** Adding `SCAN` after the table name opts into a full table scan for admin/reporting queries.
 3. **Actionable errors:** Rejecting an unindexed query returns the exact `INDEX` DDL statement needed to satisfy it.
+
+
+## Numeric aggregates
+
+`SUM` and `AVG` accept `i32`, `i64` and `f64` inputs. Both return `NULL` when the group has no numeric inputs, including an empty selection or an all-null column. An ungrouped aggregate still returns one row. Use `COALESCE(SUM(size), 0)` to return zero in that row.
+
+Starting with Phase 13, an integer-only `SUM` returns an exact `i64`. A final total outside the signed 64-bit range raises an error. Earlier builds returned `f64` and could round large integer totals. Clients that match on the result type should handle the integer result. A sum with floating-point input and any non-null `AVG` return `f64`.
+
+## Column defaults
+
+```hpql
+TABLE jobs {id i64 PRIMARY KEY, attempts i32 DEFAULT 0, label str? DEFAULT 'queued'};
+PUT jobs {id: 1}, {id: 2, label: NULL};
+ALTER TABLE jobs ADD enabled bool DEFAULT TRUE;
+ALTER TABLE jobs ALTER COLUMN attempts SET DEFAULT 1;
+ALTER TABLE jobs ALTER COLUMN label DROP DEFAULT;
+SHOW COLUMNS FROM jobs;
+```
+
+Omitting a column in a regular or bulk insert applies its declared default. Explicit `NULL` follows the column's nullability. An added column with a default backfills existing rows atomically. This can be costly on large tables and can exceed query budgets. Changing or dropping the default changes future inserts only. Native `SHOW COLUMNS` appends the typed literal in `default` and its spelling in `default_sql`. The latter distinguishes an explicit `NULL` from no declaration.
+
+Defaults must be constant null, Boolean, integer or string literals compatible with the column. An auto-increment column cannot also have a default. Supply timestamps from the application when an expression such as `now()` would otherwise be needed. Earlier HPQL releases discarded default clauses. Reapply the intended values from reviewed schema definitions after upgrading.

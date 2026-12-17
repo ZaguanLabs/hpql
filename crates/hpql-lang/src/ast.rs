@@ -2,7 +2,7 @@
 
 //! Abstract Syntax Tree (AST) for HPQL statements and expressions.
 
-use hpql_core::{ColumnDef, IndexDef, SortOrder, TableDef, VectorIndexDef};
+use hpql_core::{ColumnDef, ColumnDefault, IndexDef, SortOrder, TableDef, VectorIndexDef};
 
 /// Top-level HPQL statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +79,7 @@ pub enum Statement {
 #[non_exhaustive]
 pub enum AlterAction {
     AddColumn(ColumnDef),
+    AlterDefault(String, Option<ColumnDefault>),
     AddIndex(IndexDef),
     AddVectorIndex(VectorIndexDef),
     DropColumn(String),
@@ -170,7 +171,7 @@ pub enum ConflictAction {
     Update(Vec<(String, Expr)>),
 }
 
-/// `ON CONFLICT (cols...) ...` clause.
+/// An omitted target means any primary or unique key conflict.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflict {
     pub columns: Vec<String>,
@@ -181,7 +182,7 @@ pub struct OnConflict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PutQuery {
     pub table: String,
-    pub fields: Vec<(String, Expr)>,
+    pub rows: Vec<Vec<(String, Expr)>>,
     pub on_conflict: Option<OnConflict>,
     pub returning: Vec<SelectItem>,
 }

@@ -17,9 +17,10 @@ anyhow.workspace = true
 clap.workspace = true
 hpql-client.workspace = true
 hpql-core.workspace = true
+hpql-lang.workspace = true
 hpql-wire.workspace = true
 mimalloc.workspace = true
 sha1.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

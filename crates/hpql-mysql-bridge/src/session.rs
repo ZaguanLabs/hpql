@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use hpql_client::{Client, ClientConfig, Endpoint};
+use hpql_client::{Client, Endpoint};
 use hpql_core::{HpqlError, Row, Value};
 use hpql_wire::QueryResponse;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -16,22 +16,24 @@ use tracing::{debug, warn};
 
 use crate::protocol::{
     COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE,
-    COM_STMT_RESET, decode_stmt_execute_params, generate_salt, parse_client_handshake, read_packet,
-    verify_native_password, write_binary_resultset, write_err, write_initial_handshake, write_ok,
-    write_stmt_prepare_ok, write_text_resultset,
+    COM_STMT_RESET, decode_stmt_execute_params, parse_client_handshake, read_body,
+    read_handshake_packet, read_packet_header, write_binary_resultset, write_err,
+    write_initial_handshake, write_ok, write_stmt_prepare_ok, write_text_resultset,
 };
 use crate::translate::{SqlPlan, SystemValue, count_placeholders, plan_sql};
 
 static NEXT_CONN_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Bridge runtime configuration shared across all incoming `MySQL` connections.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BridgeConfig {
+    pub connections: hpql_wire::listener::Connections,
+    pub slow_threshold: Duration,
+    pub slow_logs: hpql_wire::listener::LogLimiter,
+    pub requests: tokio::sync::Semaphore,
+    pub idle: Duration,
     pub hpql_endpoint: Endpoint,
     pub default_database: Option<String>,
-    pub legacy_hpql_config: Option<ClientConfig>,
-    pub mysql_user: Option<String>,
-    pub mysql_password: Option<String>,
 }
 
 struct PreparedStmt {
@@ -50,8 +52,14 @@ struct BridgeSession {
 }
 
 enum ExecOutcome {
-    Ok { affected: u64, last_insert_id: u64 },
-    ResultSet { columns: Vec<String>, rows: Vec<Row> },
+    Ok {
+        affected: u64,
+        last_insert_id: u64,
+    },
+    ResultSet {
+        columns: Vec<String>,
+        rows: Vec<Row>,
+    },
 }
 
 /// Runs a complete `MySQL` protocol connection from handshake through `COM_QUIT` or EOF.
@@ -59,25 +67,85 @@ pub(crate) async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: Arc<BridgeConfig>,
 ) -> io::Result<()> {
-    let Some(mut session) = handshake_and_connect(&mut stream, &cfg).await? else {
+    let mut stop = std::pin::pin!(cfg.connections.stopping());
+    let handshake = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(15), handshake_and_connect(&mut stream, &cfg)) => result,
+    };
+    let Ok(result) = handshake else { return Ok(()) };
+    let Some(mut session) = result? else {
         return Ok(());
     };
 
-    // Command loop
-    while let Some((cmd_seq, payload)) = read_packet(&mut stream).await? {
+    loop {
+        let request = tokio::select! {
+            biased;
+            () = &mut stop => return Ok(()),
+            result = read_command(&mut stream, &cfg) => result?,
+        };
+        let Some((cmd_seq, payload, _slot)) = request else {
+            break;
+        };
         if payload.is_empty() {
             continue;
         }
         let cmd = payload[0];
         let body = &payload[1..];
         let reply_seq = cmd_seq.wrapping_add(1);
-        if !dispatch_command(&mut stream, &mut session, cmd, body, reply_seq).await? {
+        let started = (!cfg.slow_threshold.is_zero()
+            && matches!(cmd, COM_QUERY | COM_STMT_EXECUTE))
+        .then(Instant::now);
+        let command = dispatch_command(&mut stream, &mut session, cmd, body, reply_seq);
+        // A timed-out backend exchange must never be reused for a different command.
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(120), command).await else {
+            if cfg.slow_logs.allow() {
+                warn!(cmd, "bridge command timed out, closing backend connection");
+            }
+            return Ok(());
+        };
+        if let Some(started) = started
+            && started.elapsed() >= cfg.slow_threshold
+            && cfg.slow_logs.allow()
+        {
+            warn!(
+                cmd,
+                elapsed_ms = started.elapsed().as_millis(),
+                "slow bridge command"
+            );
+        }
+        if !result? {
             break;
         }
     }
 
-    let _ = session.hpql.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), session.hpql.close()).await;
     Ok(())
+}
+
+async fn read_command<'a, S: AsyncRead + Unpin>(
+    stream: &mut S,
+    cfg: &'a BridgeConfig,
+) -> io::Result<Option<(u8, Vec<u8>, tokio::sync::SemaphorePermit<'a>)>> {
+    let Ok(header) = tokio::time::timeout(cfg.idle, read_packet_header(stream, 8 << 20)).await
+    else {
+        return Ok(None);
+    };
+    let Some((seq, len)) = header? else {
+        return Ok(None);
+    };
+    let Ok(Ok(slot)) = tokio::time::timeout(Duration::from_secs(5), cfg.requests.acquire()).await
+    else {
+        if cfg.slow_logs.allow() {
+            warn!("bridge command queue timed out, check concurrency and backend latency");
+        }
+        return Ok(None);
+    };
+    let Ok(payload) = tokio::time::timeout(Duration::from_secs(30), read_body(stream, len)).await
+    else {
+        return Ok(None);
+    };
+    Ok(Some((seq, payload?, slot)))
 }
 
 async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -85,11 +153,13 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: &BridgeConfig,
 ) -> io::Result<Option<BridgeSession>> {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let salt = generate_salt(conn_id);
+    let pending = Client::begin_mysql_native(&cfg.hpql_endpoint)
+        .await
+        .map_err(io::Error::other)?;
 
-    write_initial_handshake(stream, conn_id, &salt).await?;
+    write_initial_handshake(stream, conn_id, pending.challenge()).await?;
 
-    let Some((seq, payload)) = read_packet(stream).await? else {
+    let Some((seq, payload)) = read_handshake_packet(stream).await? else {
         return Ok(None);
     };
     let hs = match parse_client_handshake(&payload) {
@@ -101,29 +171,42 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let target_db = hs.database.clone().or_else(|| cfg.default_database.clone());
-    let Some(mut hpql) = connect_backend_client(
-        stream,
-        seq,
-        conn_id,
-        cfg,
-        &hs.username,
-        &salt,
-        &hs.auth_response,
-        target_db.as_deref(),
-    )
-    .await?
-    else {
-        return Ok(None);
+    let mut hpql = match pending
+        .finish(&hs.username, &hs.auth_response, target_db.clone())
+        .await
+    {
+        Ok(client) => client,
+        Err(e) => {
+            let (code, state, message) = match e {
+                HpqlError::AuthFailed => (1045, "28000", "Access denied"),
+                HpqlError::PermissionDenied(_) => (1044, "42000", "Database access denied"),
+                _ => (2002, "HY000", "HPQL backend unavailable"),
+            };
+            write_err(stream, seq.wrapping_add(1), code, state, message).await?;
+            return Ok(None);
+        }
     };
 
-    if let Err(e) = hpql.query("SET strict_indexes = false;", HashMap::new()).await {
-        warn!(conn_id, error = %e, "failed to disable strict_indexes on bridged session");
+    if hpql
+        .query("SET strict_indexes = false;", HashMap::new())
+        .await
+        .is_err()
+    {
+        write_err(
+            stream,
+            seq.wrapping_add(1),
+            2002,
+            "HY000",
+            "HPQL session setup failed",
+        )
+        .await?;
+        return Ok(None);
     }
 
     let initial_db = target_db.unwrap_or_else(|| "default".to_owned());
 
     write_ok(stream, seq.wrapping_add(1), 0, 0).await?;
-    debug!(conn_id, user = %hs.username, db = %initial_db, "MySQL bridge session authenticated");
+    debug!(conn_id, "MySQL bridge session authenticated");
 
     Ok(Some(BridgeSession {
         conn_id,
@@ -135,88 +218,6 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_backend_client<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    seq: u8,
-    conn_id: u32,
-    cfg: &BridgeConfig,
-    username: &str,
-    salt: &[u8; 20],
-    auth_response: &[u8],
-    target_db: Option<&str>,
-) -> io::Result<Option<Client>> {
-    let use_legacy = cfg.legacy_hpql_config.is_some()
-        && cfg.mysql_user.as_deref() == Some(username)
-        && cfg.mysql_password.is_some();
-
-    let res = if use_legacy {
-        if let Some(ref expected_pw) = cfg.mysql_password
-            && !verify_native_password(expected_pw, salt, auth_response)
-        {
-            let _ = write_err(
-                stream,
-                seq.wrapping_add(1),
-                1045,
-                "28000",
-                &format!("Access denied for user '{username}' (using password: YES)"),
-            )
-            .await;
-            return Ok(None);
-        }
-        let mut hpql_cfg = cfg
-            .legacy_hpql_config
-            .clone()
-            .expect("checked legacy_hpql_config.is_some()");
-        if let Some(db) = target_db {
-            hpql_cfg.database = Some(db.to_owned());
-        }
-        Client::connect(&hpql_cfg).await
-    } else {
-        // Default MariaDB-style stateless multi-user auth: forward the client's
-        // `mysql_native_password` scramble directly to `hpqld` for per-user RBAC.
-        Client::connect_mysql_native(
-            &cfg.hpql_endpoint,
-            username,
-            salt,
-            auth_response,
-            target_db.map(ToOwned::to_owned),
-        )
-        .await
-    };
-
-    match res {
-        Ok(c) => Ok(Some(c)),
-        Err(HpqlError::AuthFailed) => {
-            let _ = write_err(
-                stream,
-                seq.wrapping_add(1),
-                1045,
-                "28000",
-                &format!("Access denied for user '{username}' (using password: YES)"),
-            )
-            .await;
-            Ok(None)
-        }
-        Err(HpqlError::PermissionDenied(msg)) => {
-            let _ = write_err(stream, seq.wrapping_add(1), 1044, "42000", &msg).await;
-            Ok(None)
-        }
-        Err(e) => {
-            warn!(conn_id, error = %e, "backend hpqld connection failed");
-            let _ = write_err(
-                stream,
-                seq.wrapping_add(1),
-                2002,
-                "HY000",
-                &format!("hpqld backend unavailable: {e}"),
-            )
-            .await;
-            Ok(None)
-        }
-    }
-}
-
 async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     session: &mut BridgeSession,
@@ -224,9 +225,23 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
     body: &[u8],
     reply_seq: u8,
 ) -> io::Result<bool> {
+    if matches!(cmd, COM_QUERY | COM_STMT_PREPARE) && body.len() > crate::translate::MAX_SQL_BYTES {
+        write_err(stream, reply_seq, 1153, "08S01", "SQL exceeds 1 MiB").await?;
+        return Ok(true);
+    }
     match cmd {
         COM_QUIT => return Ok(false),
-        COM_PING | COM_STMT_RESET => {
+        COM_PING => {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), session.hpql.ping()).await,
+                Ok(Ok(()))
+            ) {
+                write_err(stream, reply_seq, 2013, "HY000", "HPQL backend unavailable").await?;
+                return Ok(false);
+            }
+            write_ok(stream, reply_seq, 0, 0).await?;
+        }
+        COM_STMT_RESET => {
             write_ok(stream, reply_seq, 0, 0).await?;
         }
         COM_INIT_DB => {
@@ -241,7 +256,7 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
                     write_ok(stream, reply_seq, 0, 0).await?;
                 }
                 Err(e) => {
-                    warn!(db = %db, error = %e, "COM_INIT_DB failed");
+                    debug!(conn_id = session.conn_id, "COM_INIT_DB failed");
                     send_hpql_err(stream, reply_seq, &e).await?;
                 }
             }
@@ -258,7 +273,7 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
                         .await?;
                 }
                 Err(e) => {
-                    warn!(sql = %sql, error = %e, "COM_QUERY failed");
+                    debug!(conn_id = session.conn_id, "COM_QUERY failed");
                     send_hpql_err(stream, reply_seq, &e).await?;
                 }
             }
@@ -266,6 +281,17 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
         COM_STMT_PREPARE => {
             let sql = String::from_utf8_lossy(body).into_owned();
             let num_params = count_placeholders(&sql);
+            if !can_prepare(&session.stmts, sql.len(), num_params) {
+                write_err(
+                    stream,
+                    reply_seq,
+                    1461,
+                    "42000",
+                    "prepared statement limit exceeded",
+                )
+                .await?;
+                return Ok(true);
+            }
             let stmt_id = session.next_stmt_id;
             session.next_stmt_id = session.next_stmt_id.wrapping_add(1).max(1);
             session.stmts.insert(
@@ -297,6 +323,17 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Ok(true)
+}
+
+fn can_prepare(stmts: &HashMap<u32, PreparedStmt>, bytes: usize, params: u16) -> bool {
+    if stmts.len() >= 256 || params > 4096 {
+        return false;
+    }
+    let retained = stmts
+        .values()
+        .map(|stmt| stmt.sql.len() + 2 * stmt.num_params)
+        .sum::<usize>();
+    retained + bytes + 2 * usize::from(params) <= 1024 * 1024
 }
 
 async fn handle_stmt_execute<S: AsyncRead + AsyncWrite + Unpin>(
@@ -335,27 +372,13 @@ async fn handle_stmt_execute<S: AsyncRead + AsyncWrite + Unpin>(
             write_binary_resultset(stream, reply_seq, &session.database, &columns, &rows).await
         }
         Err(e) => {
-            warn!(sql = %sql, error = %e, "COM_STMT_EXECUTE failed");
+            debug!(conn_id = session.conn_id, "COM_STMT_EXECUTE failed");
             send_hpql_err(stream, reply_seq, &e).await
         }
     }
 }
 
 async fn execute_sql(
-    session: &mut BridgeSession,
-    sql: &str,
-    bound: &[Value],
-) -> Result<ExecOutcome, HpqlError> {
-    let started = Instant::now();
-    let res = execute_sql_inner(session, sql, bound).await;
-    let elapsed = started.elapsed();
-    if elapsed >= Duration::from_millis(20) {
-        warn!(elapsed_ms = elapsed.as_millis(), sql = %sql, "SLOW SQL");
-    }
-    res
-}
-
-async fn execute_sql_inner(
     session: &mut BridgeSession,
     sql: &str,
     bound: &[Value],
@@ -435,13 +458,19 @@ async fn execute_sql_inner(
             )
             .await
         }
-        SqlPlan::Hpql(stmts) => execute_hpql_statements(session, &stmts, bound).await,
+        SqlPlan::Hpql(stmt) => execute_hpql_statement(session, &stmt, bound).await,
+        SqlPlan::TooComplex => Err(HpqlError::ResourceLimit(
+            "SQL translation limit exceeded".into(),
+        )),
+        SqlPlan::UnsupportedTransaction => {
+            Err(HpqlError::Wire("unsupported transaction control".into()))
+        }
     }
 }
 
-async fn execute_hpql_statements(
+async fn execute_hpql_statement(
     session: &mut BridgeSession,
-    stmts: &[String],
+    stmt: &str,
     bound: &[Value],
 ) -> Result<ExecOutcome, HpqlError> {
     let mut params = HashMap::with_capacity(bound.len());
@@ -449,37 +478,30 @@ async fn execute_hpql_statements(
         params.insert(format!("p{}", i + 1), val.clone());
     }
 
-    let mut total_affected = 0u64;
-    let mut first_lid: Option<u64> = None;
-
-    for stmt in stmts {
-        let resp = session.hpql.query(stmt, params.clone()).await?;
-        if let QueryResponse::Rows {
-            columns,
-            rows,
-            affected,
-            last_insert_id,
-            ..
-        } = resp
-        {
-            if !columns.is_empty() && stmts.len() == 1 {
-                return Ok(ExecOutcome::ResultSet { columns, rows });
-            }
-            total_affected = total_affected.saturating_add(affected);
-            if let Some(lid) = last_insert_id
-                && let Ok(u) = u64::try_from(lid)
-            {
-                if first_lid.is_none() {
-                    first_lid = Some(u);
-                }
-                session.last_insert_id = u;
-            }
+    let resp = session.hpql.query(stmt, params).await?;
+    if let QueryResponse::Rows {
+        columns,
+        rows,
+        affected,
+        last_insert_id,
+        ..
+    } = resp
+    {
+        if !columns.is_empty() {
+            return Ok(ExecOutcome::ResultSet { columns, rows });
         }
+        let id = last_insert_id.and_then(|id| u64::try_from(id).ok());
+        if let Some(id) = id {
+            session.last_insert_id = id;
+        }
+        return Ok(ExecOutcome::Ok {
+            affected,
+            last_insert_id: id.unwrap_or(0),
+        });
     }
-
     Ok(ExecOutcome::Ok {
-        affected: total_affected,
-        last_insert_id: first_lid.unwrap_or(0),
+        affected: 0,
+        last_insert_id: 0,
     })
 }
 
@@ -508,13 +530,21 @@ fn resolve_index_filter(literal: Option<String>, bound: &[Value]) -> Option<Stri
     None
 }
 
-fn project_info_row(select_cols: &[String], lookup: &dyn Fn(&str) -> Value) -> Row {
-    Row {
-        values: select_cols
-            .iter()
-            .map(|c| lookup(&c.to_ascii_uppercase()))
-            .collect(),
+fn project_info_row(
+    remaining: &mut usize,
+    select_cols: &[String],
+    lookup: &dyn Fn(&str) -> Value,
+) -> Result<Row, HpqlError> {
+    let mut values = Vec::new();
+    for column in select_cols {
+        let v = lookup(&column.to_ascii_uppercase());
+        let bytes = 96 + if let Value::Str(s) = &v { s.len() } else { 0 };
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| HpqlError::ResourceLimit("metadata result too large".into()))?;
+        values.push(v);
     }
+    Ok(Row { values })
 }
 
 async fn list_hpql_tables(session: &mut BridgeSession) -> Result<Vec<String>, HpqlError> {
@@ -601,7 +631,7 @@ async fn build_show_columns(
                 Value::Str(mysql_ty.to_owned()),
                 Value::Str(if nullable { "YES" } else { "NO" }.to_owned()),
                 Value::Str(key_str.to_owned()),
-                Value::Null,
+                column_default(&r),
                 Value::Str(extra.to_owned()),
             ];
             if full {
@@ -680,11 +710,12 @@ async fn build_info_tables(
         select_cols.to_vec()
     };
     let db_name = session.database.clone();
+    let mut remaining = hpql_wire::MAX_PAYLOAD_LEN;
     let rows = tables
         .into_iter()
         .filter(|t| table_filter.is_none_or(|f| t.eq_ignore_ascii_case(f)))
         .map(|t| {
-            project_info_row(&cols, &|col| match col {
+            project_info_row(&mut remaining, &cols, &|col| match col {
                 "TABLE_SCHEMA" => Value::Str(db_name.clone()),
                 "TABLE_NAME" => Value::Str(t.clone()),
                 "ENGINE" => Value::Str("InnoDB".to_owned()),
@@ -694,7 +725,7 @@ async fn build_info_tables(
                 _ => Value::Str(String::new()),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ExecOutcome::ResultSet {
         columns: cols,
         rows,
@@ -726,6 +757,7 @@ async fn build_info_columns(
     } else {
         select_cols.to_vec()
     };
+    let mut remaining = hpql_wire::MAX_PAYLOAD_LEN;
     let mut rows = Vec::new();
     for tbl in tables {
         let Ok(QueryResponse::Rows { rows: src_rows, .. }) = session
@@ -753,21 +785,40 @@ async fn build_info_columns(
                 ""
             };
             let mysql_ty = hpql_to_mysql_type(&hpql_ty);
-            let max_len = if hpql_ty.starts_with("str") {
-                Value::Str("255".to_owned())
-            } else {
-                Value::Null
-            };
-            let collation = if hpql_ty.starts_with("str") {
+            let max_len = match mysql_ty {
+                "mediumtext" => Some("16777215"),
+                "longtext" | "longblob" => Some("4294967295"),
+                "blob" => Some("65535"),
+                _ if mysql_ty.starts_with("varchar(")
+                    || mysql_ty.starts_with("char(")
+                    || mysql_ty.starts_with("varbinary(") =>
+                {
+                    mysql_ty
+                        .split_once('(')
+                        .and_then(|(_, n)| n.strip_suffix(')'))
+                }
+                _ => None,
+            }
+            .map_or(Value::Null, |v| Value::Str(v.into()));
+            let collation = if hpql_ty.starts_with("str")
+                || hpql_ty.starts_with("char(")
+                || matches!(mysql_ty, "mediumtext" | "longtext")
+            {
                 Value::Str("utf8mb4_bin".to_owned())
             } else {
                 Value::Null
             };
-            rows.push(project_info_row(&cols, &|col| match col {
+            rows.push(project_info_row(&mut remaining, &cols, &|col| match col {
                 "COLUMN_NAME" => Value::Str(name.clone()),
                 "IS_NULLABLE" => Value::Str(if nullable { "YES" } else { "NO" }.to_owned()),
-                "COLUMN_DEFAULT" => Value::Null,
-                "COLUMN_TYPE" | "DATA_TYPE" => Value::Str(mysql_ty.to_owned()),
+                "COLUMN_DEFAULT" => r.values.get(7).cloned().unwrap_or(Value::Null),
+                "COLUMN_TYPE" => Value::Str(mysql_ty.to_owned()),
+                "DATA_TYPE" => Value::Str(
+                    mysql_ty
+                        .split_once('(')
+                        .map_or(mysql_ty, |(base, _)| base)
+                        .to_owned(),
+                ),
                 "COLUMN_KEY" => Value::Str(key_str.to_owned()),
                 "EXTRA" => Value::Str(if auto_inc { "auto_increment" } else { "" }.to_owned()),
                 "CHARACTER_MAXIMUM_LENGTH" => max_len.clone(),
@@ -776,7 +827,7 @@ async fn build_info_columns(
                 "TABLE_NAME" => Value::Str(tbl.clone()),
                 "ORDINAL_POSITION" => Value::I64(i64::try_from(ord + 1).unwrap_or(1)),
                 _ => Value::Str(String::new()),
-            }));
+            })?);
         }
     }
     Ok(ExecOutcome::ResultSet {
@@ -807,6 +858,7 @@ async fn build_info_statistics(
     } else {
         select_cols.to_vec()
     };
+    let mut remaining = hpql_wire::MAX_PAYLOAD_LEN;
     let mut rows = Vec::new();
     for tbl in tables {
         let Ok(QueryResponse::Rows { rows: src_rows, .. }) = session
@@ -836,14 +888,14 @@ async fn build_info_statistics(
                 if col_name.is_empty() {
                     continue;
                 }
-                rows.push(project_info_row(&cols, &|c| match c {
+                rows.push(project_info_row(&mut remaining, &cols, &|c| match c {
                     "INDEX_NAME" => Value::Str(idx_name.clone()),
                     "NON_UNIQUE" => Value::I64(non_unique),
                     "COLUMN_NAME" => Value::Str(col_name.to_owned()),
                     "SEQ_IN_INDEX" => Value::I64(i64::try_from(seq + 1).unwrap_or(1)),
                     "TABLE_NAME" => Value::Str(tbl.clone()),
                     _ => Value::Str(String::new()),
-                }));
+                })?);
             }
         }
     }
@@ -899,9 +951,13 @@ fn build_show_collation() -> ExecOutcome {
     }
 }
 
-fn hpql_to_mysql_type(hpql_ty: &str) -> &'static str {
+fn hpql_to_mysql_type(hpql_ty: &str) -> &str {
     match hpql_ty {
         "bool" => "tinyint(1)",
+        "i16" => "smallint(6)",
+        "u32" => "int(10) unsigned",
+        "blob" | "mediumtext" | "longtext" => hpql_ty,
+        _ if hpql_ty.starts_with("char(") || hpql_ty.starts_with("varbinary(") => hpql_ty,
         "i32" => "int(11)",
         "i64" => "bigint(20)",
         "f64" => "double",
@@ -909,6 +965,15 @@ fn hpql_to_mysql_type(hpql_ty: &str) -> &'static str {
         "timestamp" => "datetime",
         "date" => "date",
         _ => "varchar(255)",
+    }
+}
+
+fn column_default(row: &Row) -> Value {
+    match row.values.get(6) {
+        Some(Value::Bool(b)) => Value::Str(if *b { "TRUE" } else { "FALSE" }.into()),
+        Some(Value::I64(n)) => Value::Str(n.to_string()),
+        Some(Value::Str(s)) => Value::Str(s.clone()),
+        _ => Value::Null,
     }
 }
 
@@ -951,9 +1016,97 @@ async fn send_hpql_err<W: AsyncWrite + Unpin>(
     let (code, state) = match err {
         HpqlError::AuthFailed | HpqlError::PermissionDenied(_) => (1045, "28000"),
         HpqlError::Syntax { .. } => (1064, "42000"),
+        HpqlError::ResourceLimit(_) => (1226, "42000"),
         HpqlError::Storage(s) if s.contains("conflict") => (1062, "23000"),
         HpqlError::Storage(s) if s.contains("does not exist") => (1146, "42S02"),
         _ => (1105, "HY000"),
     };
     write_err(writer, seq, code, state, &msg).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ping_checks_the_backend_and_closes_on_loss() -> anyhow::Result<()> {
+        use hpql_wire::{AuthOk, Frame, Opcode, read_frame, read_handshake, write_frame};
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = backend.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            read_handshake(&mut stream).await.unwrap();
+            let auth = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(auth.opcode, Opcode::AuthRequest);
+            let accepted = Frame::from_json(
+                0,
+                Opcode::AuthOk,
+                &AuthOk {
+                    server_version: "test".into(),
+                    session_id: 1,
+                    database: "default".into(),
+                },
+            )
+            .unwrap();
+            write_frame(&mut stream, &accepted).await.unwrap();
+            let mut ping = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(ping.opcode, Opcode::Ping);
+            ping.opcode = Opcode::Pong;
+            write_frame(&mut stream, &ping).await.unwrap();
+        });
+        let hpql = Client::connect(&hpql_client::ClientConfig {
+            endpoint: Endpoint::InsecureTcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            username: "test".into(),
+            password: "test".into(),
+            database: None,
+        })
+        .await?;
+        let mut session = BridgeSession {
+            conn_id: 1,
+            hpql,
+            database: "default".into(),
+            last_insert_id: 0,
+            next_stmt_id: 1,
+            stmts: HashMap::new(),
+        };
+        let (mut stream, mut client) = tokio::io::duplex(1024);
+        for expected in [true, false] {
+            let keep = dispatch_command(&mut stream, &mut session, COM_PING, &[], 1).await?;
+            assert_eq!(keep, expected);
+            let (seq, len) = read_packet_header(&mut client, 1024).await?.unwrap();
+            assert_eq!(seq, 1);
+            let reply = read_body(&mut client, len).await?;
+            if expected {
+                assert_eq!(reply[0], 0);
+            } else {
+                assert_eq!(reply[0], 0xff);
+                assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 2013);
+            }
+        }
+        server.await?;
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_prepared_statement_restores_capacity() {
+        let mut statements = HashMap::new();
+        assert!(!can_prepare(&statements, 1, 4097));
+        assert!(!can_prepare(&statements, 1024 * 1024, 1));
+        for id in 0..256 {
+            statements.insert(
+                id,
+                PreparedStmt {
+                    sql: "SELECT ?".into(),
+                    num_params: 1,
+                    param_types: Vec::new(),
+                },
+            );
+        }
+        assert!(!can_prepare(&statements, 8, 1));
+        statements.remove(&3);
+        assert!(can_prepare(&statements, 8, 1));
+    }
 }

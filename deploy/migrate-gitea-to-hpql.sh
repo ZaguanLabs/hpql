@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end staged migration helper: MariaDB `phoenix_git_repo` -> encrypted `hpqld`
-# + `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (group `git`, mode `0660`).
+# + `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (group `hpql-clients`, mode `0660`).
 #
-# Run as root on `fidelity`:
-#   sudo bash ~/hpql-gitea-deploy/migrate-gitea-to-hpql.sh
+# From a trusted checkout, for a fresh installation only.
+#   sudo bash deploy/migrate-gitea-to-hpql.sh RELEASE_DIR TRUSTED_MANIFEST_SHA256
 #
 # Safety:
 # - Never touches or modifies MariaDB `phoenix_git_repo` (read-only export).
@@ -12,7 +12,11 @@
 #   and have instant rollback back to `/var/lib/mysql/mysql.sock`.
 set -euo pipefail
 
-DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ne 2 ]]; then
+  echo "Usage: $0 RELEASE_DIR TRUSTED_MANIFEST_SHA256" >&2
+  exit 2
+fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB_NAME="${DB_NAME:-phoenix_git_repo}"
 DB_USER="${DB_USER:-phoenix_gitea}"
 MYSQL_SOCK="${MYSQL_SOCK:-/var/lib/mysql/mysql.sock}"
@@ -23,14 +27,9 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-# 1. Extract DB password cleanly from Gitea's app.ini (or prompt if not found)
-DB_PASS=""
-if [[ -r "$GITEA_APP_INI" ]]; then
-  DB_PASS="$(awk -F'=' '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && $1 ~ /^[[:space:]]*PASSWD[[:space:]]*$/ {sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit}' "$GITEA_APP_INI")"
-fi
-if [[ -z "$DB_PASS" ]]; then
-  read -rsp "Enter MariaDB password for '${DB_USER}': " DB_PASS
-  echo ""
+if [[ -e /var/lib/hpqld/hpql.hpqldb || -e /etc/hpqld/hpqld.env ]]; then
+  echo "Fresh installs only. For an existing server, follow the access upgrade in docs/DEPLOYMENT.md." >&2
+  exit 1
 fi
 
 WORK="$(mktemp -d -t hpql-gitea-migrate-XXXXXX)"
@@ -38,13 +37,22 @@ cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
 umask 077
+DEPLOY_DIR="$WORK/release"
+python3 -I -B "$SCRIPT_DIR/verify_release.py" "$1" "$2" --stage "$DEPLOY_DIR"
+source "$DEPLOY_DIR/gitea-access.sh"
+
+DB_PASS=""
+if [[ -r "$GITEA_APP_INI" ]]; then
+  DB_PASS="$(gitea_password)"
+fi
+if [[ -z "$DB_PASS" ]]; then
+  read -rsp "Enter MariaDB password for '${DB_USER}': " DB_PASS
+  echo ""
+fi
+
 CNF="$WORK/gitea.cnf"
-cat > "$CNF" <<EOF
-[client]
-user=${DB_USER}
-password=${DB_PASS}
-socket=${MYSQL_SOCK}
-EOF
+gitea_validate_account
+gitea_client_config "$MYSQL_SOCK" > "$CNF"
 
 echo "=== 1. Installing hpqld, hpql, hpql-mysql-bridge to /usr/local/bin ==="
 install -m 0755 "$DEPLOY_DIR/hpqld" /usr/local/bin/hpqld
@@ -52,11 +60,14 @@ install -m 0755 "$DEPLOY_DIR/hpql" /usr/local/bin/hpql
 install -m 0755 "$DEPLOY_DIR/hpql-mysql-bridge" /usr/local/bin/hpql-mysql-bridge
 
 id -u hpql >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin hpql
-usermod -aG git hpql 2>/dev/null || true
+getent group hpql-clients >/dev/null || groupadd --system hpql-clients
+usermod -aG hpql-clients "${GITEA_OS_USER:-git}"
+install -m 0700 "$DEPLOY_DIR/gitea-access.sh" /usr/local/sbin/gitea-access.sh
 
 mkdir -p /etc/hpqld /var/lib/hpqld /run/hpqld
-chown hpql:git /var/lib/hpqld /run/hpqld
-chmod 0750 /var/lib/hpqld /run/hpqld
+chown hpql:hpql /var/lib/hpqld /run/hpqld
+chmod 0700 /var/lib/hpqld
+chmod 0755 /run/hpqld
 chmod 0750 /etc/hpqld
 chown root:hpql /etc/hpqld
 
@@ -78,25 +89,12 @@ EOF
 chown root:hpql /etc/hpqld/hpqld.env
 chmod 0640 /etc/hpqld/hpqld.env
 
-cat > /etc/hpqld/mysql-bridge.env <<EOF
-HPQL_USER=root
-HPQL_PASSWORD=${HPQL_ROOT_PW}
-HPQL_DATABASE=${DB_NAME}
-HPQL_MYSQL_USER=${DB_USER}
-HPQL_MYSQL_PASSWORD=${DB_PASS}
-EOF
-chown root:hpql /etc/hpqld/mysql-bridge.env
-chmod 0640 /etc/hpqld/mysql-bridge.env
-unset DB_PASS HPQL_ROOT_PW
+unset HPQL_ROOT_PW
 
-echo "=== 2. Stopping existing hpqld/bridge if running for clean offline ingest ==="
-systemctl stop hpql-mysql-bridge hpqld 2>/dev/null || true
-rm -f /var/lib/hpqld/hpql.hpqldb
-
-echo "=== 3. Migrating live schema + ALL rows from MariaDB ${DB_NAME} into encrypted hpql ==="
+echo "=== 2. Migrating live schema + rows from MariaDB ${DB_NAME} into encrypted hpql ==="
 mysqldump --defaults-extra-file="$CNF" --single-transaction --no-data --skip-triggers --skip-routines "$DB_NAME" > "$WORK/schema.sql"
 /usr/local/bin/hpql import mariadb --dump "$WORK/schema.sql" -o "$WORK/schema.hpql"
-/usr/local/bin/hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key query "CREATE DATABASE ${DB_NAME};"
+/usr/local/bin/hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key query "CREATE DATABASE \`${DB_NAME}\`;"
 /usr/local/bin/hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d "$DB_NAME" migrate "$WORK/schema.hpql"
 
 python3 - "$CNF" "$DB_NAME" "$WORK" <<'PYEOF'
@@ -202,10 +200,13 @@ for tbl in tables:
 print(f"Migrated {total} real rows across {len(tables)} tables in {time.monotonic() - t_all:.2f}s")
 PYEOF
 
+hpql_provision_gitea /var/lib/hpqld/hpql.hpqldb
+gitea_bridge_config /run/hpqld/mysql.sock > "$WORK/bridge.cnf"
+unset DB_PASS
 chown hpql:hpql /var/lib/hpqld/hpql.hpqldb
 chmod 0600 /var/lib/hpqld/hpql.hpqldb
 
-echo "=== 4. Installing & starting systemd units (hpqld + hpql-mysql-bridge) ==="
+echo "=== 3. Installing & starting systemd units (hpqld + hpql-mysql-bridge) ==="
 install -m 0644 "$DEPLOY_DIR/hpqld.service" /etc/systemd/system/hpqld.service
 install -m 0644 "$DEPLOY_DIR/hpql-mysql-bridge.service" /etc/systemd/system/hpql-mysql-bridge.service
 systemctl daemon-reload
@@ -213,10 +214,8 @@ systemctl enable --now hpqld hpql-mysql-bridge
 sleep 1
 systemctl --no-pager status hpqld hpql-mysql-bridge
 
-echo "=== 5. Smoke-testing /run/hpqld/mysql.sock with mariadb CLI ==="
-# Swap socket in temp cnf to test the bridge!
-sed -i "s|^socket=.*|socket=/run/hpqld/mysql.sock|" "$CNF"
-mysql --defaults-extra-file="$CNF" "$DB_NAME" -e "SELECT VERSION(); SHOW TABLES;" | head -n 15
+echo "=== 4. Smoke-testing /run/hpqld/mysql.sock with mariadb CLI ==="
+mysql --defaults-file="$WORK/bridge.cnf" "$DB_NAME" -e "SELECT VERSION(); SHOW TABLES;" | sed -n '1,15p'
 
 echo ""
 echo "========================================================================"

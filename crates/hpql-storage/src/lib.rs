@@ -6,18 +6,61 @@
 //! vector index) behind clean traits so custom storage engines can be swapped in later without
 //! changing the language, wire protocol, or clients.
 
+mod disk;
+pub use disk::DiskReserve;
 pub mod encrypted;
 pub mod redb_backend;
+mod transaction;
 pub mod vector;
+
+pub use transaction::Transaction;
 
 use hpql_core::HpqlError;
 
-pub use encrypted::EncryptedFileBackend;
+pub use encrypted::{EncryptedFileBackend, ReplacementGuard};
 pub use redb_backend::RedbStorage;
 pub use vector::FlatVectorIndex;
 
 /// Ordered list of raw key-value byte pairs returned by range/prefix scans.
 pub type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
+pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), HpqlError> + 'a;
+
+/// The visitor receives the primary key and borrowed row. Return false to stop.
+pub type RowVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool, HpqlError> + 'a;
+
+/// A full primary traversal or an equality prefix on a secondary index.
+#[derive(Debug, Clone, Copy)]
+pub struct RowScan<'a> {
+    pub data: &'a str,
+    pub index: Option<(&'a str, &'a [u8])>,
+    pub reverse: bool,
+}
+
+impl RowScan<'_> {
+    fn materialized(
+        self,
+        view: &(impl ReadView + ?Sized),
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let (table, prefix) = self.index.unwrap_or((self.data, &[]));
+        let mut entries = view.scan_prefix(table, prefix)?;
+        if self.reverse {
+            entries.reverse();
+        }
+        for (key, value) in entries {
+            if self.index.is_some() {
+                if let Some(raw) = view.get(self.data, &value)?
+                    && !visitor(&value, &raw)?
+                {
+                    break;
+                }
+            } else if !visitor(&key, &value)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Single mutation inside an atomic [`StorageEngine::apply_batch`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +76,20 @@ pub enum BatchOp {
     },
 }
 
-/// Key-value storage engine abstraction supporting ordered scans and atomic batches.
-pub trait StorageEngine: Send + Sync {
+/// Ordered reads from live storage, a pinned snapshot or a transaction.
+pub trait ReadView: Send + Sync {
     /// Fetches a single value by key from a named logical table.
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError>;
+
+    /// Compare a snapshot value without copying its payload when supported.
+    fn matches_value(
+        &self,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        Ok(self.get(table, key)?.as_deref() == expected)
+    }
 
     /// Fetches multiple values by key from `table` in a single read transaction.
     fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
@@ -49,14 +102,24 @@ pub trait StorageEngine: Send + Sync {
         Ok(out)
     }
 
-    /// Inserts or replaces a key-value pair in a named logical table.
-    fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError>;
-
-    /// Deletes a key from a named logical table, returning whether a key existed.
-    fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError>;
-
     /// Scans all key-value pairs whose key starts with `prefix`, in lexicographic order.
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError>;
+
+    /// Stop as soon as the visitor has enough matching rows. The secondary
+    /// index and data rows must come from the same snapshot.
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        scan.materialized(self, visitor)
+    }
+
+    /// Physical row count. The caller must handle TTL and logical filters.
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        let mut count = 0;
+        self.visit(table, &mut |_, _| {
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
+    }
 
     /// Scans `index_table` for entries starting with `prefix` (stopping early after `limit`
     /// matched rows if specified) and fetches the corresponding row payloads from `data_table`
@@ -94,8 +157,15 @@ pub trait StorageEngine: Send + Sync {
         prefixes: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>, HpqlError> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for prefix in prefixes {
-            out.extend(self.scan_index_lookup(index_table, data_table, prefix, None)?);
+            for (_, pk) in self.scan_prefix(index_table, prefix)? {
+                if seen.insert(pk.clone())
+                    && let Some(raw) = self.get(data_table, &pk)?
+                {
+                    out.push(raw);
+                }
+            }
         }
         Ok(out)
     }
@@ -103,17 +173,53 @@ pub trait StorageEngine: Send + Sync {
     /// Scans all key-value pairs in a logical table, in lexicographic order.
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError>;
 
-    /// Scans a `[offset .. offset + limit)` window of key-value pairs in lexicographic key order,
-    /// avoiding value allocation/copying for skipped leading entries.
-    fn scan_window(
+    /// Visit a prefix in key order without retaining a second validation copy.
+    fn visit_prefix(
         &self,
         table: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<KvPairs, HpqlError> {
+        prefix: &[u8],
+        visitor: &mut Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        for (key, value) in self.scan_prefix(table, prefix)? {
+            visitor(&key, &value)?;
+        }
+        Ok(())
+    }
+
+    /// Visit rows in key order. Disk snapshots override this to borrow one row at a time.
+    fn visit(&self, table: &str, visitor: &mut Visitor<'_>) -> Result<(), HpqlError> {
+        for (key, value) in self.scan_all(table)? {
+            visitor(&key, &value)?;
+        }
+        Ok(())
+    }
+
+    /// Scans a `[offset .. offset + limit)` window of key-value pairs in lexicographic key order,
+    /// avoiding value allocation/copying for skipped leading entries.
+    fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
         let all = self.scan_all(table)?;
         Ok(all.into_iter().skip(offset).take(limit).collect())
     }
+}
+
+/// Key-value storage engine supporting ordered reads and atomic writes.
+pub trait StorageEngine: ReadView {
+    /// False if a background writer failed or exited unexpectedly.
+    fn writer_healthy(&self) -> bool {
+        true
+    }
+
+    /// Pins the committed state used for the lifetime of a transaction.
+    fn begin_transaction(&self) -> Result<Transaction, HpqlError>;
+
+    /// Validates the read set and publishes all changes in the same writer transaction.
+    fn commit(&self, tx: Transaction) -> Result<(), HpqlError>;
+
+    /// Inserts or replaces a key-value pair in a named logical table.
+    fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError>;
+
+    /// Deletes a key from a named logical table, returning whether a key existed.
+    fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError>;
 
     /// Atomically applies a batch of puts and deletes across one or more logical tables.
     fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError>;
@@ -138,7 +244,8 @@ mod tests {
     use hpql_crypto::MasterKey;
 
     #[test]
-    fn encrypted_redb_persists_across_reopen_and_hides_plaintext() -> Result<(), Box<dyn std::error::Error>> {
+    fn encrypted_redb_persists_across_reopen_and_hides_plaintext()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("giggin.hpqldb");
         let key = MasterKey::generate();
@@ -177,6 +284,7 @@ mod tests {
         );
         let rows = reopened.scan_prefix("users", b"user:")?;
         assert_eq!(rows.len(), 2);
+        drop(reopened);
 
         // Reopen with a different key must fail authentication.
         let wrong_key = MasterKey::generate();
@@ -198,3 +306,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
