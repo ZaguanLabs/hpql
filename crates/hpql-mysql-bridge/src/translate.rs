@@ -308,7 +308,22 @@ fn plan_transaction(trimmed: &str, upper: &str) -> Option<SqlPlan> {
         });
     }
     if upper.starts_with("SET ") && contains_top_level_kw(trimmed, "TRANSACTION") {
-        return Some(SqlPlan::UnsupportedTransaction);
+        let normalized = upper.split_whitespace().collect::<Vec<_>>().join(" ");
+        // HPQL runs every transaction under MVCC snapshot isolation with read-set
+        // validation, satisfying all standard SQL isolation levels in read-write mode.
+        return Some(match normalized.as_str() {
+            "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"
+            | "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+            | "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            | "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+            | "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"
+            | "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+            | "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            | "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+            | "SET TRANSACTION READ WRITE"
+            | "SET SESSION TRANSACTION READ WRITE" => SqlPlan::OkNoOp,
+            _ => SqlPlan::UnsupportedTransaction,
+        });
     }
     if upper.starts_with("LOCK TABLES")
         || upper == "UNLOCK TABLES"
@@ -1804,9 +1819,18 @@ mod tests {
     #[test]
     fn unsupported_transaction_and_locking_controls_are_rejected() {
         for sql in [
-            "SET autocommit=0",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
             "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION READ WRITE",
+        ] {
+            assert_eq!(plan_sql(sql), SqlPlan::OkNoOp, "{sql}");
+        }
+        for sql in [
+            "SET autocommit=0",
+            "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "SET TRANSACTION READ ONLY",
+            "SET SESSION TRANSACTION READ ONLY",
             "ROLLBACK TO SAVEPOINT x",
             "START TRANSACTION READ ONLY",
         ] {

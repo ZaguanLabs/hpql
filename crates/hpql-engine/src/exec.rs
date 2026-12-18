@@ -282,7 +282,9 @@ impl Engine {
     }
 
     /// One-time automatic migration for legacy v0 catalogs: rebuilds all secondary indexes
-    /// (and re-keys any Date/F64/Decimal primary keys) into the v1 byte-stuffed binary encoding.
+    /// (and re-keys any Date/F64/Decimal primary keys) into the v1 byte-stuffed binary encoding
+    /// in bounded per-table chunks so large production databases migrate within tight RAM caps.
+    /// Crash-safe: `index_encoding_version` is persisted last, so an interrupted run retries cleanly.
     fn migrate_index_encoding(&self) -> Result<(), HpqlError> {
         let mut cat = self
             .catalog
@@ -291,67 +293,147 @@ impl Engine {
         if cat.index_encoding_version >= crate::catalog::CURRENT_INDEX_ENCODING_VERSION {
             return Ok(());
         }
-        let mut ops = Vec::new();
         let now = now_micros();
-        let tx = self.storage.begin_transaction()?;
-        let view = tx.snapshot();
         for (db_name, db_meta) in &cat.databases {
             for (tbl_name, tbl_def) in &db_meta.tables {
-                let data_tbl = Self::data_table_name(db_name, tbl_name);
-                let indexes = Self::all_indexes(tbl_def);
-                for idx in &indexes {
-                    let idx_tbl = Self::idx_table_name(db_name, tbl_name, &idx.name);
-                    view.visit(&idx_tbl, &mut |key, _| {
-                        ops.push(BatchOp::Delete {
-                            table: idx_tbl.clone(),
-                            key: key.to_vec(),
-                        });
-                        Ok(())
-                    })?;
-                }
-                let pk_col = Self::pk_col(tbl_def)?;
-                view.visit(&data_tbl, &mut |raw_key, raw_val| {
-                    let row = decode_row_for_table(tbl_def, raw_val)?;
-                    let new_pk = row
-                        .get(&pk_col.name)
-                        .map_or_else(|| raw_key.to_vec(), encode_key_value);
-                    if new_pk != raw_key {
-                        ops.push(BatchOp::Delete {
-                            table: data_tbl.clone(),
-                            key: raw_key.to_vec(),
-                        });
-                        ops.push(BatchOp::Put {
-                            table: data_tbl.clone(),
-                            key: new_pk.clone(),
-                            value: raw_val.to_vec(),
-                        });
-                    }
-                    if !Self::is_expired(tbl_def, &row, now) {
-                        for idx in &indexes {
-                            let idx_key = Self::encode_index_key(idx, &row, &new_pk)?;
-                            ops.push(BatchOp::Put {
-                                table: Self::idx_table_name(db_name, tbl_name, &idx.name),
-                                key: idx_key,
-                                value: new_pk.clone(),
-                            });
-                        }
-                    }
-                    Ok(())
-                })?;
+                self.migrate_table_indexes(db_name, tbl_name, tbl_def, now)?;
             }
         }
-        drop(tx);
         let mut next = cat.clone();
         next.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
         let bytes = serde_json::to_vec(&next)
             .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
-        ops.push(BatchOp::Put {
+        self.storage.apply_batch(&[BatchOp::Put {
             table: crate::catalog::META_TABLE.into(),
             key: crate::catalog::CATALOG_KEY.into(),
             value: bytes,
-        });
-        self.storage.apply_batch(&ops)?;
+        }])?;
         *cat = next;
+        Ok(())
+    }
+
+    fn migrate_table_indexes(
+        &self,
+        db_name: &str,
+        tbl_name: &str,
+        tbl_def: &TableDef,
+        now: i64,
+    ) -> Result<(), HpqlError> {
+        const CHUNK_ROWS: usize = 2048;
+        const FLUSH_OPS: usize = 8192;
+        const FLUSH_BYTES: usize = 8 * 1024 * 1024;
+
+        let indexes = Self::all_indexes(tbl_def);
+        let pk_col = Self::pk_col(tbl_def)?;
+        let pk_needs_rekey = matches!(
+            pk_col.col_type,
+            ColumnType::Date | ColumnType::F64 | ColumnType::Decimal { .. }
+        );
+        if indexes.is_empty() && !pk_needs_rekey {
+            return Ok(());
+        }
+        let data_tbl = Self::data_table_name(db_name, tbl_name);
+
+        // 1. Re-key Date/F64/Decimal primary keys before rebuilding secondary indexes.
+        if pk_needs_rekey {
+            self.rekey_table_pks(&data_tbl, tbl_def, pk_col)?;
+        }
+        if indexes.is_empty() {
+            return Ok(());
+        }
+
+        // 2. Clear existing v0 index entries in bounded chunks (frees redb pages between commits).
+        for idx in &indexes {
+            let idx_tbl = Self::idx_table_name(db_name, tbl_name, &idx.name);
+            loop {
+                let pairs = self.storage.scan_window(&idx_tbl, 0, FLUSH_OPS)?;
+                if pairs.is_empty() {
+                    break;
+                }
+                let del_ops: Vec<BatchOp> = pairs
+                    .into_iter()
+                    .map(|(key, _)| BatchOp::Delete {
+                        table: idx_tbl.clone(),
+                        key,
+                    })
+                    .collect();
+                self.storage.apply_batch(&del_ops)?;
+            }
+        }
+
+        // 3. Stream live rows in bounded windows and write v1 index entries without holding a snapshot open.
+        let idx_tables: Vec<String> = indexes
+            .iter()
+            .map(|idx| Self::idx_table_name(db_name, tbl_name, &idx.name))
+            .collect();
+        let mut offset = 0usize;
+        let mut ops = Vec::new();
+        let mut ops_bytes = 0usize;
+        loop {
+            let pairs = self.storage.scan_window(&data_tbl, offset, CHUNK_ROWS)?;
+            let count = pairs.len();
+            if count == 0 {
+                break;
+            }
+            offset = offset.saturating_add(count);
+            for (raw_key, raw_val) in pairs {
+                let row = decode_row_for_table(tbl_def, &raw_val)?;
+                if Self::is_expired(tbl_def, &row, now) {
+                    continue;
+                }
+                for (idx, idx_tbl) in indexes.iter().zip(&idx_tables) {
+                    let idx_key = Self::encode_index_key(idx, &row, &raw_key)?;
+                    ops_bytes += idx_tbl.len() + idx_key.len() + raw_key.len() + 64;
+                    ops.push(BatchOp::Put {
+                        table: idx_tbl.clone(),
+                        key: idx_key,
+                        value: raw_key.clone(),
+                    });
+                }
+                if ops.len() >= FLUSH_OPS || ops_bytes >= FLUSH_BYTES {
+                    self.storage.apply_batch(&ops)?;
+                    ops.clear();
+                    ops_bytes = 0;
+                }
+            }
+            if count < CHUNK_ROWS {
+                break;
+            }
+        }
+        if !ops.is_empty() {
+            self.storage.apply_batch(&ops)?;
+        }
+        Ok(())
+    }
+
+    fn rekey_table_pks(
+        &self,
+        data_tbl: &str,
+        tbl_def: &TableDef,
+        pk_col: &ColumnDef,
+    ) -> Result<(), HpqlError> {
+        let mut rekey_ops = Vec::new();
+        self.storage.visit(data_tbl, &mut |raw_key, raw_val| {
+            let row = decode_row_for_table(tbl_def, raw_val)?;
+            let new_pk = row
+                .get(&pk_col.name)
+                .map_or_else(|| raw_key.to_vec(), encode_key_value);
+            if new_pk != raw_key {
+                rekey_ops.push(BatchOp::Delete {
+                    table: data_tbl.to_owned(),
+                    key: raw_key.to_vec(),
+                });
+                rekey_ops.push(BatchOp::Put {
+                    table: data_tbl.to_owned(),
+                    key: new_pk,
+                    value: raw_val.to_vec(),
+                });
+            }
+            Ok(())
+        })?;
+        if !rekey_ops.is_empty() {
+            self.storage.apply_batch(&rekey_ops)?;
+        }
         Ok(())
     }
 
