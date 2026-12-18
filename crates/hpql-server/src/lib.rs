@@ -1038,7 +1038,8 @@ async fn execute_authorized(
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
             | Statement::ShowColumns { .. }
-            | Statement::ShowUsers => (),
+            | Statement::ShowUsers
+            | Statement::ShowGrants { .. } => (),
             _ if tx.read_only => return Err(HpqlError::TransactionState("read-only transaction")),
             _ => (),
         }

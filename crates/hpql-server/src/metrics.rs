@@ -38,9 +38,11 @@ pub(crate) fn operation(stmt: &Statement) -> &'static str {
         Statement::Begin => "begin",
         Statement::Commit => "commit",
         Statement::Rollback => "rollback",
-        Statement::CreateUser { .. } | Statement::Grant { .. } | Statement::Revoke { .. } => {
-            "admin"
-        }
+        Statement::CreateUser { .. }
+        | Statement::AlterUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. } => "admin",
         Statement::CreateDatabase { .. }
         | Statement::DropDatabase { .. }
         | Statement::CreateTable { .. }

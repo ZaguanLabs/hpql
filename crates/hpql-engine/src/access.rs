@@ -45,42 +45,87 @@ impl Identity {
     }
 }
 
+fn scope_covers(broad_db: &str, broad_tbl: &str, narrow_db: &str, narrow_tbl: &str) -> bool {
+    (broad_db == "*" || broad_db == narrow_db) && (broad_tbl == "*" || broad_tbl == narrow_tbl)
+}
+
 impl UserRecord {
-    pub(crate) fn revoke_at_scope(&mut self, database: &str, table: &str, revoke: &[Privilege]) {
-        let mut split_all = false;
+    /// Revokes `revoke` privileges at `(database, table)` and cascades downward
+    /// across any narrower grants covered by wildcards (`*.*` or `db.*`).
+    ///
+    /// Fails closed instead of silently succeeding when nothing matched or when
+    /// a broader wildcard grant still shadows the requested narrower scope.
+    pub(crate) fn revoke_at_scope(
+        &mut self,
+        database: &str,
+        table: &str,
+        revoke: &[Privilege],
+    ) -> Result<(), HpqlError> {
+        let revoke_all = revoke.contains(&Privilege::All);
+        let mut split_scopes: Vec<(String, String)> = Vec::new();
+        let mut modified = false;
+
         self.grants.retain(|grant| {
-            if grant.database != database || grant.table != table {
+            if !scope_covers(database, table, &grant.database, &grant.table) {
                 return true;
             }
-            if grant.privilege == Privilege::All {
-                split_all = true;
+            if revoke_all || revoke.contains(&grant.privilege) {
+                modified = true;
+                return false;
             }
-            !revoke.contains(&Privilege::All)
-                && grant.privilege != Privilege::All
-                && !revoke.contains(&grant.privilege)
+            if grant.privilege == Privilege::All {
+                modified = true;
+                split_scopes.push((grant.database.clone(), grant.table.clone()));
+                return false;
+            }
+            true
         });
-        if split_all && !revoke.contains(&Privilege::All) {
+
+        for (db, tbl) in split_scopes {
             for privilege in [
                 Privilege::Read,
                 Privilege::Write,
                 Privilege::Ddl,
                 Privilege::Admin,
+                Privilege::Metrics,
             ] {
                 if revoke.contains(&privilege)
-                    || (privilege == Privilege::Admin && (database != "*" || table != "*"))
+                    || (matches!(privilege, Privilege::Admin | Privilege::Metrics)
+                        && (db != "*" || tbl != "*"))
                 {
                     continue;
                 }
                 let grant = GrantRecord {
                     privilege,
-                    database: database.into(),
-                    table: table.into(),
+                    database: db.clone(),
+                    table: tbl.clone(),
                 };
                 if !self.grants.contains(&grant) {
                     self.grants.push(grant);
                 }
             }
         }
+
+        if modified {
+            return Ok(());
+        }
+
+        // Reject attempts to revoke a narrower scope while a broader wildcard grant
+        // still confers those privileges (never report false success).
+        if let Some(broader) = self.grants.iter().find(|g| {
+            scope_covers(&g.database, &g.table, database, table)
+                && (revoke_all || g.privilege == Privilege::All || revoke.contains(&g.privilege))
+        }) {
+            return Err(HpqlError::PermissionDenied(format!(
+                "cannot revoke narrower scope `{database}.{table}` while broader grant `{}.{}` is active; revoke at the broader scope instead",
+                broader.database, broader.table
+            )));
+        }
+
+        Err(HpqlError::Storage(format!(
+            "no matching grant at scope `{database}.{table}` for user `{}@{}`",
+            self.username, self.host
+        )))
     }
 
     pub(crate) fn allows_native_login(&self) -> bool {
@@ -117,7 +162,7 @@ impl Access<'_> {
     }
 
     pub(crate) fn check(&self, stmt: &Statement) -> Result<(), HpqlError> {
-        use Privilege::{Ddl, Read, Write};
+        use Privilege::{Ddl, Read};
         if self
             .user
             .grants
@@ -128,34 +173,9 @@ impl Access<'_> {
         }
         match stmt {
             Statement::Get(q) => self.get(q),
-            Statement::Put(q) => {
-                self.require(&q.table, Write)?;
-                for (_, expr) in q.rows.iter().flatten() {
-                    self.expr(&q.table, expr)?;
-                }
-                if let Some(conflict) = &q.on_conflict
-                    && let ConflictAction::Update(assignments) = &conflict.action
-                {
-                    for (_, expr) in assignments {
-                        self.expr(&q.table, expr)?;
-                    }
-                }
-                self.projection(&q.table, &q.returning)
-            }
-            Statement::Update(q) => {
-                self.require(&q.table, Write)?;
-                self.expr(&q.table, &q.filter)?;
-                for (_, expr) in &q.assignments {
-                    self.expr(&q.table, expr)?;
-                }
-                self.projection(&q.table, &q.returning)
-            }
-            Statement::Delete(q) => {
-                self.require(&q.table, Write)?;
-                self.expr(&q.table, &q.filter)?;
-                self.projection(&q.table, &q.returning)?;
-                self.cascade_targets(&q.table)
-            }
+            Statement::Put(q) => self.put(q),
+            Statement::Update(q) => self.update(q),
+            Statement::Delete(q) => self.delete(q),
             Statement::CreateTable { table, .. } => {
                 self.require(&table.name, Ddl)?;
                 for col in &table.columns {
@@ -188,9 +208,22 @@ impl Access<'_> {
             | Statement::Commit
             | Statement::Rollback => Ok(()),
             Statement::SetOption { value, .. } => self.expr("", value),
+            Statement::ShowGrants { target } => match target {
+                None => Ok(()),
+                Some((u, h)) if u == &self.user.username && h == &self.user.host => Ok(()),
+                Some(_) => Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Admin),
+            },
+            Statement::AlterUser { username, host, .. } => {
+                if username == &self.user.username && host == &self.user.host {
+                    Ok(())
+                } else {
+                    Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Admin)
+                }
+            }
             Statement::CreateDatabase { .. }
             | Statement::DropDatabase { .. }
             | Statement::CreateUser { .. }
+            | Statement::DropUser { .. }
             | Statement::Grant { .. }
             | Statement::Revoke { .. }
             | Statement::ShowUsers => {
@@ -198,6 +231,47 @@ impl Access<'_> {
             }
             _ => Err(HpqlError::PermissionDenied("unsupported statement".into())),
         }
+    }
+
+    fn put(&self, q: &hpql_lang::ast::PutQuery) -> Result<(), HpqlError> {
+        self.require(&q.table, Privilege::Write)?;
+        for (_, expr) in q.rows.iter().flatten() {
+            self.expr(&q.table, expr)?;
+        }
+        if let Some(conflict) = &q.on_conflict
+            && let ConflictAction::Update(assignments) = &conflict.action
+        {
+            if assignments.iter().any(|(_, e)| expr_reads_columns(e)) {
+                self.require(&q.table, Privilege::Read)?;
+            }
+            for (_, expr) in assignments {
+                self.expr(&q.table, expr)?;
+            }
+        }
+        self.projection(&q.table, &q.returning)
+    }
+
+    fn update(&self, q: &hpql_lang::ast::UpdateQuery) -> Result<(), HpqlError> {
+        self.require(&q.table, Privilege::Write)?;
+        if expr_reads_columns(&q.filter) || q.assignments.iter().any(|(_, e)| expr_reads_columns(e))
+        {
+            self.require(&q.table, Privilege::Read)?;
+        }
+        self.expr(&q.table, &q.filter)?;
+        for (_, expr) in &q.assignments {
+            self.expr(&q.table, expr)?;
+        }
+        self.projection(&q.table, &q.returning)
+    }
+
+    fn delete(&self, q: &hpql_lang::ast::DeleteQuery) -> Result<(), HpqlError> {
+        self.require(&q.table, Privilege::Write)?;
+        if expr_reads_columns(&q.filter) {
+            self.require(&q.table, Privilege::Read)?;
+        }
+        self.expr(&q.table, &q.filter)?;
+        self.projection(&q.table, &q.returning)?;
+        self.cascade_targets(&q.table)
     }
 
     fn foreign_key(&self, table: &str, col: &ColumnDef) -> Result<(), HpqlError> {
@@ -358,5 +432,28 @@ impl Access<'_> {
             _ => return Err(HpqlError::PermissionDenied("unsupported expression".into())),
         }
         Ok(())
+    }
+}
+
+fn expr_reads_columns(expr: &Expr) -> bool {
+    match expr {
+        Expr::Col(_) => true,
+        Expr::Binary { left, right, .. } => expr_reads_columns(left) || expr_reads_columns(right),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_reads_columns(inner),
+        Expr::InList { expr, list, .. } => {
+            expr_reads_columns(expr) || list.iter().any(expr_reads_columns)
+        }
+        Expr::InSubquery { expr, .. } => expr_reads_columns(expr),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_reads_columns(c) || expr_reads_columns(v))
+                || else_expr.as_deref().is_some_and(expr_reads_columns)
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(expr_reads_columns),
+        _ => false,
     }
 }

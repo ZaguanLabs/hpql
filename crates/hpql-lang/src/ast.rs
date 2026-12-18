@@ -22,6 +22,9 @@ pub enum Statement {
     ShowDatabases,
     ShowTables,
     ShowUsers,
+    ShowGrants {
+        target: Option<(String, String)>,
+    },
     ShowIndexes {
         table: String,
     },
@@ -33,6 +36,16 @@ pub enum Statement {
         host: String,
         password: String,
         if_not_exists: bool,
+    },
+    AlterUser {
+        username: String,
+        host: String,
+        password: String,
+    },
+    DropUser {
+        username: String,
+        host: String,
+        if_exists: bool,
     },
     Grant {
         privileges: Vec<String>,

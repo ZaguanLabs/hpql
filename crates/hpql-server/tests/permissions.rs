@@ -207,8 +207,19 @@ async fn active_session_and_bulk_use_current_grants() {
         "DELETE posts WHERE id = 2 AND EXISTS (GET users SCAN SELECT id);",
     )
     .await;
-    run(&mut app, "UPDATE posts WHERE id = 2 SET title = 'new';").await;
-    assert_eq!(names(&mut admin, read).await, [Value::Str("new".into())]);
+    // WRITE-only cannot evaluate WHERE column predicates (blind exfiltration oracle),
+    // but pure writes without reading existing columns (PUT) still succeed.
+    denied(&mut app, "UPDATE posts WHERE id = 2 SET title = 'new';").await;
+    denied(&mut app, "DELETE posts WHERE id = 2;").await;
+    run(
+        &mut app,
+        "PUT posts { id: 9, author_id: 1, title: 'write-only' };",
+    )
+    .await;
+    assert_eq!(
+        names(&mut admin, "GET posts WHERE id = 9 SELECT title;").await,
+        [Value::Str("write-only".into())]
+    );
 }
 
 #[tokio::test]
@@ -425,4 +436,111 @@ async fn metrics_privilege_and_structured_errors_and_cidr_hosts() {
     assert!(eng.matching_user("cidr", "::ffff:10.0.0.42").is_ok());
     assert!(eng.matching_user("cidr", "10.0.1.42").is_err());
     assert!(eng.matching_user("partial", "10.0.0.100").is_err());
+}
+
+#[tokio::test]
+async fn revoke_cascades_account_lifecycle_and_fk_redaction() {
+    let f = Fixture::new();
+    let mut admin = f.admin().await;
+    let mut app = f.app().await;
+
+    // 1. SHOW GRANTS works for self; SHOW GRANTS FOR other user requires ADMIN.
+    assert!(!names(&mut app, "SHOW GRANTS;").await.is_empty());
+    denied(&mut app, "SHOW GRANTS FOR 'root'@'%';").await;
+    assert!(
+        !names(&mut admin, "SHOW GRANTS FOR 'app'@'localhost';")
+            .await
+            .is_empty()
+    );
+
+    // 2. Narrower revoke under wildcard fails instead of reporting false success.
+    run(&mut admin, "GRANT WRITE ON default.* TO 'app'@'localhost';").await;
+    assert!(
+        admin
+            .query(
+                "REVOKE WRITE ON default.posts FROM 'app'@'localhost';",
+                HashMap::new()
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. Broad REVOKE ALL ON *.* cascades downward and strips all db.* and db.table grants.
+    run(&mut admin, "REVOKE ALL ON *.* FROM 'app'@'localhost';").await;
+    assert!(
+        names(&mut admin, "SHOW GRANTS FOR 'app'@'localhost';")
+            .await
+            .is_empty()
+    );
+    denied(&mut app, "GET posts WHERE id = 2 SELECT title;").await;
+    // Repeating REVOKE when nothing matches must error instead of succeeding silently.
+    assert!(
+        admin
+            .query("REVOKE ALL ON *.* FROM 'app'@'localhost';", HashMap::new())
+            .await
+            .is_err()
+    );
+
+    // 4. FK RESTRICT error redacts hidden child table name (`notes`) when caller cannot see it.
+    run(
+        &mut admin,
+        "GRANT READ, WRITE ON default.posts TO 'app'@'localhost';",
+    )
+    .await;
+    let err = app
+        .query("DELETE posts WHERE id = 2;", HashMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("RESTRICT"), "{err}");
+    assert!(!err.contains("notes"), "hidden child table leaked: {err}");
+
+    // 5. ALTER USER rotates password and invalidates existing sessions immediately.
+    run(
+        &mut admin,
+        "ALTER USER 'app'@'localhost' IDENTIFIED BY 'rotated-secret';",
+    )
+    .await;
+    assert!(matches!(
+        app.query("GET posts WHERE id = 2 SELECT id;", HashMap::new())
+            .await,
+        Err(HpqlError::AuthFailed)
+    ));
+    assert!(matches!(
+        Client::connect(&f.config).await,
+        Err(HpqlError::AuthFailed)
+    ));
+    let mut rotated = Client::connect(&ClientConfig {
+        password: "rotated-secret".into(),
+        ..f.config.clone()
+    })
+    .await
+    .unwrap();
+    run(&mut rotated, "GET posts WHERE id = 2 SELECT id;").await;
+
+    // 6. DROP USER invalidates active sessions; cannot drop the last global admin.
+    assert!(
+        admin
+            .query("DROP USER 'root'@'%';", HashMap::new())
+            .await
+            .is_err()
+    );
+    run(&mut admin, "DROP USER 'app'@'localhost';").await;
+    assert!(matches!(
+        rotated
+            .query("GET posts WHERE id = 2 SELECT id;", HashMap::new())
+            .await,
+        Err(HpqlError::AuthFailed)
+    ));
+    run(&mut admin, "DROP USER IF EXISTS 'app'@'localhost';").await;
+
+    // 7. CREATE USER without @host defaults to 'localhost', not '%'.
+    run(
+        &mut admin,
+        "CREATE USER 'default_local' IDENTIFIED BY 'pw';",
+    )
+    .await;
+    let users = names(&mut admin, "SHOW USERS;").await;
+    assert!(users.contains(&Value::Str("default_local".into())));
+    run(&mut admin, "DROP USER 'default_local'@'localhost';").await;
 }

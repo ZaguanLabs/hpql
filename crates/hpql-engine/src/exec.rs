@@ -475,6 +475,8 @@ impl Engine {
                 | Statement::CreateDatabase { .. }
                 | Statement::DropDatabase { .. }
                 | Statement::CreateUser { .. }
+                | Statement::AlterUser { .. }
+                | Statement::DropUser { .. }
                 | Statement::Grant { .. }
                 | Statement::Revoke { .. }
         ) {
@@ -644,6 +646,7 @@ impl Engine {
             Statement::ShowDatabases => self.exec_show_databases(session),
             Statement::ShowTables => self.exec_show_tables(session),
             Statement::ShowUsers => self.exec_show_users(),
+            Statement::ShowGrants { target } => self.exec_show_grants(session, target.as_ref()),
             Statement::ShowIndexes { table } => self.exec_show_indexes(session, table),
             Statement::ShowColumns { table } => self.exec_show_columns(session, table),
             Statement::CreateUser {
@@ -652,6 +655,16 @@ impl Engine {
                 password,
                 if_not_exists,
             } => self.exec_create_user(username, host, password, *if_not_exists),
+            Statement::AlterUser {
+                username,
+                host,
+                password,
+            } => self.exec_alter_user(username, host, password),
+            Statement::DropUser {
+                username,
+                host,
+                if_exists,
+            } => self.exec_drop_user(username, host, *if_exists),
             Statement::Grant {
                 privileges,
                 database,
@@ -1219,6 +1232,146 @@ impl Engine {
         Ok(QueryResult::Message(format!("CREATED USER `{key}`")))
     }
 
+    fn exec_alter_user(
+        &self,
+        username: &str,
+        host: &str,
+        password: &str,
+    ) -> Result<QueryResult, HpqlError> {
+        if username.is_empty() || host.is_empty() || host.contains('@') || password.is_empty() {
+            return Err(HpqlError::AuthFailed);
+        }
+        let key = Catalog::user_key(username, host);
+        let password_hash = hash_password(password)?;
+        let candidate_native = mysql_native_hash(password);
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let mut next = cat.clone();
+        let user = next
+            .users
+            .get_mut(&key)
+            .filter(|u| u.username == username && u.host == host)
+            .ok_or_else(|| HpqlError::Storage(format!("user `{key}` does not exist")))?;
+        user.password_hash = password_hash;
+        user.mysql_native_hash = if user.grants.iter().any(|g| {
+            g.database == "*"
+                && g.table == "*"
+                && matches!(g.privilege, Privilege::All | Privilege::Admin)
+        }) {
+            None
+        } else {
+            Some(candidate_native)
+        };
+        next.save(self.storage.as_ref())?;
+        *cat = next;
+        Ok(QueryResult::Message(format!("ALTERED USER `{key}`")))
+    }
+
+    fn exec_drop_user(
+        &self,
+        username: &str,
+        host: &str,
+        if_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        let key = Catalog::user_key(username, host);
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let Some(existing) = cat.users.get(&key) else {
+            if if_exists {
+                return Ok(QueryResult::Message(format!("USER `{key}` does not exist")));
+            }
+            return Err(HpqlError::Storage(format!("user `{key}` does not exist")));
+        };
+        let is_global_admin = |u: &UserRecord| {
+            u.grants.iter().any(|g| {
+                g.database == "*"
+                    && g.table == "*"
+                    && matches!(g.privilege, Privilege::All | Privilege::Admin)
+            })
+        };
+        if is_global_admin(existing) {
+            let remaining_admins = cat
+                .users
+                .iter()
+                .filter(|(k, u)| k.as_str() != key.as_str() && is_global_admin(u))
+                .count();
+            if remaining_admins == 0 {
+                return Err(HpqlError::PermissionDenied(
+                    "cannot drop the last global admin user".into(),
+                ));
+            }
+        }
+        let mut next = cat.clone();
+        next.users.remove(&key);
+        next.save(self.storage.as_ref())?;
+        *cat = next;
+        Ok(QueryResult::Message(format!("DROPPED USER `{key}`")))
+    }
+
+    fn exec_show_grants(
+        &self,
+        session: &Session,
+        target: Option<&(String, String)>,
+    ) -> Result<QueryResult, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let user = if let Some((username, host)) = target {
+            let key = Catalog::user_key(username, host);
+            cat.users
+                .get(&key)
+                .filter(|u| u.username == *username && u.host == *host)
+                .ok_or_else(|| HpqlError::Storage(format!("user `{key}` does not exist")))?
+        } else {
+            let Some(u) = session.user(&cat)? else {
+                return Ok(QueryResult::Rows {
+                    columns: vec!["grant".to_owned()],
+                    rows: vec![Row {
+                        values: vec![Value::Str(
+                            "GRANT ALL ON `*`.`*` TO '<local>'@'localhost'".to_owned(),
+                        )],
+                    }],
+                    next_cursor: None,
+                    affected: 0,
+                    last_insert_id: None,
+                });
+            };
+            u
+        };
+        let rows: Vec<Row> = user
+            .grants
+            .iter()
+            .map(|g| {
+                let priv_name = match g.privilege {
+                    Privilege::All => "ALL",
+                    Privilege::Read => "READ",
+                    Privilege::Write => "WRITE",
+                    Privilege::Ddl => "DDL",
+                    Privilege::Admin => "ADMIN",
+                    Privilege::Metrics => "METRICS",
+                };
+                Row {
+                    values: vec![Value::Str(format!(
+                        "GRANT {priv_name} ON `{}`.`{}` TO '{}'@'{}'",
+                        g.database, g.table, user.username, user.host
+                    ))],
+                }
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            columns: vec!["grant".to_owned()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
+
     fn change_grants(
         &self,
         privileges: &[String],
@@ -1259,7 +1412,7 @@ impl Engine {
                 user.mysql_native_hash = None;
             }
         } else {
-            user.revoke_at_scope(database, table, &parsed);
+            user.revoke_at_scope(database, table, &parsed)?;
         }
         // Never publish an in-memory privilege change if persistence failed.
         next.save(self.storage.as_ref())?;
@@ -3162,7 +3315,8 @@ impl Engine {
                 continue;
             }
             let db = session.database.clone();
-            self.delete_row_with_fk(&db, &tbl, &row, session.writer()?, 0)?;
+            let caller = self.session_user_snapshot(session)?;
+            self.delete_row_with_fk(&db, &tbl, &row, session.writer()?, caller.as_ref(), 0)?;
             affected += 1;
             if !q.returning.is_empty() {
                 deleted.push(row);
@@ -3190,12 +3344,21 @@ impl Engine {
         }
     }
 
+    fn session_user_snapshot(&self, session: &Session) -> Result<Option<UserRecord>, HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        Ok(session.user(&cat)?.cloned())
+    }
+
     fn delete_row_with_fk(
         &self,
         db: &str,
         tbl: &TableDef,
         row: &RowMap,
         tx: &mut ActiveTx,
+        caller: Option<&UserRecord>,
         depth: usize,
     ) -> Result<(), HpqlError> {
         if depth >= 32 {
@@ -3265,14 +3428,21 @@ impl Engine {
                 }
                 match fk.on_delete {
                     FkAction::Restrict => {
-                        return Err(HpqlError::Storage(format!(
-                            "foreign key RESTRICT violation: `{}.{}` references `{}`",
-                            child_tbl.name, col.name, tbl.name
-                        )));
+                        let visible = caller.is_none_or(|u| u.sees_table(db, &child_tbl.name));
+                        if visible {
+                            return Err(HpqlError::Storage(format!(
+                                "foreign key RESTRICT violation: `{}.{}` references `{}`",
+                                child_tbl.name, col.name, tbl.name
+                            )));
+                        }
+                        return Err(HpqlError::Storage(
+                            "foreign key RESTRICT violation: row is referenced by another table"
+                                .to_owned(),
+                        ));
                     }
                     FkAction::Cascade => {
                         for child in &matching_children {
-                            self.delete_row_with_fk(db, child_tbl, child, tx, depth + 1)?;
+                            self.delete_row_with_fk(db, child_tbl, child, tx, caller, depth + 1)?;
                         }
                     }
                     FkAction::SetNull => {

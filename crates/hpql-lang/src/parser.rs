@@ -277,6 +277,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_alter(&mut self) -> Result<Statement, HpqlError> {
+        if self.eat_kw("USER") {
+            let (username, host) = self.parse_user_spec()?;
+            self.expect_kw("IDENTIFIED")?;
+            self.expect_kw("BY")?;
+            let password = self.expect_string()?;
+            return Ok(Statement::AlterUser {
+                username,
+                host,
+                password,
+            });
+        }
         self.expect_kw("TABLE")?;
         let table = self.expect_ident()?;
         let mut actions = Vec::new();
@@ -332,8 +343,16 @@ impl<'a> Parser<'a> {
             let if_exists = self.eat_if_exists()?;
             let name = self.expect_ident()?;
             Ok(Statement::DropTable { name, if_exists })
+        } else if self.eat_kw("USER") {
+            let if_exists = self.eat_if_exists()?;
+            let (username, host) = self.parse_user_spec()?;
+            Ok(Statement::DropUser {
+                username,
+                host,
+                if_exists,
+            })
         } else {
-            Err(self.err("expected DATABASE or TABLE after DROP"))
+            Err(self.err("expected DATABASE, TABLE, or USER after DROP"))
         }
     }
 
@@ -344,6 +363,13 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowTables)
         } else if self.eat_kw("USERS") {
             Ok(Statement::ShowUsers)
+        } else if self.eat_kw("GRANTS") {
+            let target = if self.eat_kw("FOR") {
+                Some(self.parse_user_spec()?)
+            } else {
+                None
+            };
+            Ok(Statement::ShowGrants { target })
         } else if self.eat_kw("INDEXES") {
             self.expect_kw("ON")?;
             Ok(Statement::ShowIndexes {
@@ -355,7 +381,8 @@ impl<'a> Parser<'a> {
                 table: self.expect_ident()?,
             })
         } else {
-            Err(self.err("expected DATABASES, TABLES, USERS, INDEXES, or COLUMNS after SHOW"))
+            Err(self
+                .err("expected DATABASES, TABLES, USERS, GRANTS, INDEXES, or COLUMNS after SHOW"))
         }
     }
 
@@ -420,7 +447,7 @@ impl<'a> Parser<'a> {
                 _ => self.expect_ident()?,
             }
         } else {
-            "%".to_owned()
+            "localhost".to_owned()
         };
         Ok((username, host))
     }
