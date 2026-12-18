@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqlPlan {
     TooComplex,
-    /// No-op session/config command (`SET NAMES`, `SET AUTOCOMMIT`, `LOCK TABLES`, etc.).
+    /// No-op session/metadata command (`SET NAMES`, `SET AUTOCOMMIT=1`, table charset/engine hints).
     OkNoOp,
     /// `USE <database>`.
     UseDatabase(String),
@@ -57,6 +57,8 @@ pub(crate) enum SqlPlan {
     /// Each translated statement executes as a single unit on `hpqld`.
     Hpql(String),
     UnsupportedTransaction,
+    /// Fail-closed rejection for unsupported or malformed SQL constructs.
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,32 +70,201 @@ pub(crate) enum SystemValue {
 }
 
 pub(crate) const MAX_SQL_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ALLOWED_PACKET_STR: &str = "8388608";
 
-/// Counts unquoted `?` parameter placeholders in a SQL string.
-#[must_use]
-pub(crate) fn count_placeholders(sql: &str) -> u16 {
-    u16::try_from(unquoted_positions(sql, '?').count()).unwrap_or(u16::MAX)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    Code,
+    SingleQuoted,
+    DoubleQuoted,
+    BacktickIdent,
+    Comment,
 }
 
-fn unquoted_positions(sql: &str, target: char) -> impl Iterator<Item = usize> + '_ {
-    let mut quote = None;
-    let mut escaped = false;
-    sql.char_indices().filter_map(move |(offset, ch)| {
-        if escaped {
-            escaped = false;
-        } else if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            } else if ch == '\\' && delimiter != '`' {
-                escaped = true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Segment {
+    kind: SegmentKind,
+    start: usize,
+    end: usize,
+}
+
+/// Validates an unquoted SQL identifier before interpolating it inside backticks.
+#[must_use]
+pub(crate) fn validate_ident(ident: &str) -> Option<&str> {
+    if ident.is_empty()
+        || ident.len() > 128
+        || ident.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '`' | '.' | ':' | ';' | '\\' | '\'' | '"' | '(' | ')')
+        })
+    {
+        return None;
+    }
+    Some(ident)
+}
+
+fn parse_single_ident(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let ident = s
+        .strip_prefix('`')
+        .and_then(|r| r.strip_suffix('`'))
+        .unwrap_or(s);
+    validate_ident(ident).map(str::to_owned)
+}
+
+fn scan_quoted(sql: &str, bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += sql[i..].chars().next().map_or(1, char::len_utf8);
             }
-        } else if matches!(ch, '\'' | '`' | '"') {
-            quote = Some(ch);
-        } else if ch == target {
-            return Some(offset);
+        } else if bytes[i] == quote {
+            if bytes.get(i + 1) == Some(&quote) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
         }
-        None
-    })
+    }
+    i
+}
+
+fn scan_backtick(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            if bytes.get(i + 1) == Some(&b'`') {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn scan_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    if i < bytes.len() { i + 1 } else { i }
+}
+
+/// Tokenizes `sql` into contiguous non-overlapping UTF-8 byte ranges so quotes and comments
+/// are never misinterpreted as SQL syntax.
+fn scan_sql_segments(sql: &str) -> Vec<Segment> {
+    let bytes = sql.as_bytes();
+    let mut segs = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let start = i;
+        let kind = match bytes[i] {
+            b'\'' => {
+                i = scan_quoted(sql, bytes, start);
+                SegmentKind::SingleQuoted
+            }
+            b'"' => {
+                i = scan_quoted(sql, bytes, start);
+                SegmentKind::DoubleQuoted
+            }
+            b'`' => {
+                i = scan_backtick(bytes, start);
+                SegmentKind::BacktickIdent
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                SegmentKind::Comment
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i = scan_line_comment(bytes, i + 2);
+                SegmentKind::Comment
+            }
+            b'#' => {
+                i = scan_line_comment(bytes, i + 1);
+                SegmentKind::Comment
+            }
+            _ => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if matches!(b, b'\'' | b'"' | b'`' | b'#')
+                        || (b == b'/' && bytes.get(i + 1) == Some(&b'*'))
+                        || (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                SegmentKind::Code
+            }
+        };
+        segs.push(Segment {
+            kind,
+            start,
+            end: i,
+        });
+    }
+    segs
+}
+
+/// Counts unquoted, uncommented `?` parameter placeholders in a SQL string.
+#[must_use]
+pub(crate) fn count_placeholders(sql: &str) -> u16 {
+    u16::try_from(unquoted_positions(sql, '?').len()).unwrap_or(u16::MAX)
+}
+
+fn unquoted_positions(sql: &str, target: char) -> Vec<usize> {
+    let mut positions = Vec::new();
+    for seg in scan_sql_segments(sql) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        for (rel, ch) in sql[seg.start..seg.end].char_indices() {
+            if ch == target {
+                positions.push(seg.start + rel);
+            }
+        }
+    }
+    positions
+}
+
+fn has_unquoted_dollar_param(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    for seg in scan_sql_segments(sql) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        for i in seg.start..seg.end {
+            if bytes[i] == b'$'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Replaces unquoted placeholders while preserving the original UTF-8 bytes.
@@ -101,7 +272,7 @@ fn unquoted_positions(sql: &str, target: char) -> impl Iterator<Item = usize> + 
 pub(crate) fn replace_placeholders(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 16);
     let mut start = 0;
-    for (idx, offset) in unquoted_positions(sql, '?').enumerate() {
+    for (idx, offset) in unquoted_positions(sql, '?').into_iter().enumerate() {
         out.push_str(&sql[start..offset]);
         let _ = write!(out, "$p{}", idx + 1);
         start = offset + 1;
@@ -110,7 +281,7 @@ pub(crate) fn replace_placeholders(sql: &str) -> String {
     out
 }
 
-fn plan_transaction(upper: &str) -> Option<SqlPlan> {
+fn plan_transaction(trimmed: &str, upper: &str) -> Option<SqlPlan> {
     match upper {
         "BEGIN" | "BEGIN WORK" | "START TRANSACTION" | "START TRANSACTION READ WRITE" => {
             return Some(SqlPlan::Hpql("BEGIN;".to_owned()));
@@ -119,15 +290,33 @@ fn plan_transaction(upper: &str) -> Option<SqlPlan> {
         "ROLLBACK" | "ROLLBACK WORK" => return Some(SqlPlan::Hpql("ROLLBACK;".to_owned())),
         _ => {}
     }
-    if upper.starts_with("SET ") && upper.contains("AUTOCOMMIT") {
+    if upper.starts_with("SET ") && contains_top_level_kw(trimmed, "AUTOCOMMIT") {
         let setting = upper
             .split_whitespace()
             .collect::<String>()
             .replace('`', "");
         return Some(match setting.as_str() {
-            "SETAUTOCOMMIT=1" | "SETAUTOCOMMIT=ON" => SqlPlan::OkNoOp,
+            "SETAUTOCOMMIT=1"
+            | "SETAUTOCOMMIT=ON"
+            | "SETSESSIONAUTOCOMMIT=1"
+            | "SETSESSIONAUTOCOMMIT=ON"
+            | "SET@@AUTOCOMMIT=1"
+            | "SET@@AUTOCOMMIT=ON"
+            | "SET@@SESSION.AUTOCOMMIT=1"
+            | "SET@@SESSION.AUTOCOMMIT=ON" => SqlPlan::OkNoOp,
             _ => SqlPlan::UnsupportedTransaction,
         });
+    }
+    if upper.starts_with("SET ") && contains_top_level_kw(trimmed, "TRANSACTION") {
+        return Some(SqlPlan::UnsupportedTransaction);
+    }
+    if upper.starts_with("LOCK TABLES")
+        || upper == "UNLOCK TABLES"
+        || upper.starts_with("UNLOCK TABLES ")
+    {
+        return Some(SqlPlan::Unsupported(
+            "LOCK TABLES / UNLOCK TABLES is not supported".to_owned(),
+        ));
     }
     if [
         "BEGIN ",
@@ -136,6 +325,7 @@ fn plan_transaction(upper: &str) -> Option<SqlPlan> {
         "ROLLBACK ",
         "SAVEPOINT ",
         "RELEASE SAVEPOINT ",
+        "XA ",
     ]
     .iter()
     .any(|prefix| upper.starts_with(prefix))
@@ -150,7 +340,7 @@ fn plan_transaction(upper: &str) -> Option<SqlPlan> {
 pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
     if raw_sql.len() > MAX_SQL_BYTES
         || count_placeholders(raw_sql) > 4096
-        || unquoted_positions(raw_sql, ',').nth(16_384).is_some()
+        || unquoted_positions(raw_sql, ',').len() > 16_384
     {
         return SqlPlan::TooComplex;
     }
@@ -158,95 +348,45 @@ pub(crate) fn plan_sql(raw_sql: &str) -> SqlPlan {
 }
 
 fn plan_checked_sql(raw_sql: &str) -> SqlPlan {
-    let trimmed = strip_leading_comments(raw_sql)
-        .trim()
-        .trim_end_matches(';')
-        .trim();
+    let trimmed = trim_sql_statement(raw_sql);
     if trimmed.is_empty() {
         return SqlPlan::OkNoOp;
+    }
+    if !unquoted_positions(trimmed, ';').is_empty() {
+        return SqlPlan::Unsupported("multiple statements are not supported".to_owned());
+    }
+    if has_unquoted_dollar_param(trimmed) {
+        return SqlPlan::Unsupported(
+            "unquoted `$` parameter syntax is not supported in MySQL mode".to_owned(),
+        );
     }
 
     let upper = trimmed.to_ascii_uppercase();
 
     // 1. Transaction control & session no-ops
-    if let Some(plan) = plan_transaction(&upper) {
+    if let Some(plan) = plan_transaction(trimmed, &upper) {
         return plan;
     }
-    if upper.starts_with("SET ")
-        || upper.starts_with("LOCK TABLES")
-        || upper.starts_with("UNLOCK TABLES")
-        || upper.starts_with("FLUSH ")
-    {
+    if upper.starts_with("SET ") || upper.starts_with("FLUSH ") {
         return SqlPlan::OkNoOp;
     }
     if upper.starts_with("USE ") {
-        let db = trimmed[4..].trim().trim_matches('`').to_owned();
-        return SqlPlan::UseDatabase(db);
+        return match parse_single_ident(trimmed.get(4..).unwrap_or("")) {
+            Some(db) => SqlPlan::UseDatabase(db),
+            None => SqlPlan::Unsupported("invalid database identifier in USE".to_owned()),
+        };
     }
 
     // 2. SHOW / DESCRIBE commands
-    if upper == "SHOW DATABASES" || upper.starts_with("SHOW DATABASES ") {
-        return SqlPlan::Hpql("SHOW DATABASES;".to_owned());
-    }
-    if upper.starts_with("SHOW COLLATION") {
-        return SqlPlan::ShowCollation;
-    }
-    if upper.starts_with("SHOW VARIABLES")
-        || upper.starts_with("SHOW SESSION VARIABLES")
-        || upper.starts_with("SHOW GLOBAL VARIABLES")
-    {
-        let like = extract_like_literal(trimmed);
-        return SqlPlan::ShowVariables(like);
-    }
-    if upper.starts_with("SHOW TABLES") || upper.starts_with("SHOW FULL TABLES") {
-        let full = upper.starts_with("SHOW FULL TABLES");
-        let like_pattern = extract_like_literal(trimmed);
-        return SqlPlan::ShowTables { full, like_pattern };
-    }
-    if upper.starts_with("SHOW COLUMNS") || upper.starts_with("SHOW FULL COLUMNS") {
-        let full = upper.starts_with("SHOW FULL COLUMNS");
-        if let Some(table) = extract_table_after_kw(trimmed, "FROM") {
-            return SqlPlan::ShowColumns { table, full };
-        }
-    }
-    if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
-        let rest = trimmed.split_whitespace().nth(1).unwrap_or("");
-        let table = rest.trim_matches('`').to_owned();
-        if !table.is_empty() {
-            return SqlPlan::ShowColumns { table, full: false };
-        }
-    }
-    if (upper.starts_with("SHOW INDEX") || upper.starts_with("SHOW KEYS"))
-        && let Some(table) = extract_table_after_kw(trimmed, "FROM")
-    {
-        return SqlPlan::ShowIndexes { table };
+    if let Some(plan) = plan_show_or_describe(trimmed, &upper) {
+        return plan;
     }
 
-    // 3. INFORMATION_SCHEMA metadata queries (strip backticks so `` `INFORMATION_SCHEMA`.`TABLES` `` matches)
-    let upper_no_bt = upper.replace('`', "");
-    if upper_no_bt.contains("INFORMATION_SCHEMA.SCHEMATA") {
-        return SqlPlan::InfoSchemata;
-    }
-    if upper_no_bt.contains("INFORMATION_SCHEMA.TABLES") {
-        return SqlPlan::InfoTables {
-            select_cols: extract_select_col_names(trimmed),
-            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
-        };
-    }
-    if upper_no_bt.contains("INFORMATION_SCHEMA.COLUMNS") {
-        return SqlPlan::InfoColumns {
-            select_cols: extract_select_col_names(trimmed),
-            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
-        };
-    }
-    if upper_no_bt.contains("INFORMATION_SCHEMA.STATISTICS")
-        || upper_no_bt.contains("INFORMATION_SCHEMA.KEY_COLUMN_USAGE")
+    // 3. INFORMATION_SCHEMA metadata queries (only when SELECT ... FROM INFORMATION_SCHEMA.<tbl>)
+    if upper.starts_with("SELECT ")
+        && let Some(plan) = match_info_schema(trimmed)
     {
-        return SqlPlan::InfoStatistics {
-            select_cols: extract_select_col_names(trimmed),
-            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
-            index_filter: extract_eq_literal(trimmed, "INDEX_NAME"),
-        };
+        return plan;
     }
 
     if upper.starts_with("ALTER TABLE ") {
@@ -269,11 +409,88 @@ fn plan_checked_sql(raw_sql: &str) -> SqlPlan {
     let Some(rewritten) = translate_inline_subqueries(&with_params, 0, &mut 64) else {
         return SqlPlan::TooComplex;
     };
-    SqlPlan::Hpql(translate_dml_or_ddl(&rewritten))
+    translate_dml_or_ddl(&rewritten)
+}
+
+fn plan_show_or_describe(trimmed: &str, upper: &str) -> Option<SqlPlan> {
+    if upper == "SHOW DATABASES" || upper.starts_with("SHOW DATABASES ") {
+        return Some(SqlPlan::Hpql("SHOW DATABASES;".to_owned()));
+    }
+    if upper.starts_with("SHOW COLLATION") {
+        return Some(SqlPlan::ShowCollation);
+    }
+    if upper.starts_with("SHOW VARIABLES")
+        || upper.starts_with("SHOW SESSION VARIABLES")
+        || upper.starts_with("SHOW GLOBAL VARIABLES")
+    {
+        return Some(SqlPlan::ShowVariables(extract_like_literal(trimmed)));
+    }
+    if upper.starts_with("SHOW TABLES") || upper.starts_with("SHOW FULL TABLES") {
+        let full = upper.starts_with("SHOW FULL TABLES");
+        return Some(SqlPlan::ShowTables {
+            full,
+            like_pattern: extract_like_literal(trimmed),
+        });
+    }
+    if upper.starts_with("SHOW COLUMNS") || upper.starts_with("SHOW FULL COLUMNS") {
+        let full = upper.starts_with("SHOW FULL COLUMNS");
+        return Some(match extract_table_after_kw(trimmed, "FROM") {
+            Some(table) => SqlPlan::ShowColumns { table, full },
+            None => SqlPlan::Unsupported("invalid table identifier in SHOW COLUMNS".to_owned()),
+        });
+    }
+    if upper.starts_with("DESCRIBE ") || upper.starts_with("DESC ") {
+        let rest = trimmed.split_whitespace().nth(1).unwrap_or("");
+        return Some(match parse_single_ident(rest) {
+            Some(table) => SqlPlan::ShowColumns { table, full: false },
+            None => SqlPlan::Unsupported("invalid table identifier in DESCRIBE".to_owned()),
+        });
+    }
+    if upper.starts_with("SHOW INDEX") || upper.starts_with("SHOW KEYS") {
+        return Some(match extract_table_after_kw(trimmed, "FROM") {
+            Some(table) => SqlPlan::ShowIndexes { table },
+            None => SqlPlan::Unsupported("invalid table identifier in SHOW INDEXES".to_owned()),
+        });
+    }
+    None
+}
+
+fn match_info_schema(trimmed: &str) -> Option<SqlPlan> {
+    let from_pos = find_top_level_kw(trimmed, "FROM")?;
+    let after_from = trimmed.get(from_pos + 4..)?;
+    let (schema, after_schema) = next_ident_token(after_from)?;
+    if !schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+        return None;
+    }
+    let after_dot = strip_leading_comments(after_schema).strip_prefix('.')?;
+    let (table, tail) = next_ident_token(after_dot)?;
+    if let Some(first) = tail.chars().next()
+        && (first.is_ascii_alphanumeric() || first == '_' || first == '.')
+    {
+        return None;
+    }
+
+    match table.to_ascii_uppercase().as_str() {
+        "SCHEMATA" => Some(SqlPlan::InfoSchemata),
+        "TABLES" => Some(SqlPlan::InfoTables {
+            select_cols: extract_select_col_names(trimmed),
+            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
+        }),
+        "COLUMNS" => Some(SqlPlan::InfoColumns {
+            select_cols: extract_select_col_names(trimmed),
+            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
+        }),
+        "STATISTICS" | "KEY_COLUMN_USAGE" => Some(SqlPlan::InfoStatistics {
+            select_cols: extract_select_col_names(trimmed),
+            table_filter: extract_eq_literal(trimmed, "TABLE_NAME"),
+            index_filter: extract_eq_literal(trimmed, "INDEX_NAME"),
+        }),
+        _ => None,
+    }
 }
 
 fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
-    let body = sql[6..].trim();
+    let body = sql.get(6..)?.trim();
     let items = split_top_level_csv(body);
     let mut columns = Vec::with_capacity(items.len());
     let mut values = Vec::with_capacity(items.len());
@@ -301,7 +518,7 @@ fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
             values.push(SystemValue::ConnectionId);
         } else if u.contains("@@MAX_ALLOWED_PACKET") {
             columns.push(col_name);
-            values.push(SystemValue::Literal("67108864".to_owned()));
+            values.push(SystemValue::Literal(MAX_ALLOWED_PACKET_STR.to_owned()));
         } else if u.contains("@@TX_ISOLATION") || u.contains("@@TRANSACTION_ISOLATION") {
             columns.push(col_name);
             values.push(SystemValue::Literal("REPEATABLE-READ".to_owned()));
@@ -319,33 +536,29 @@ fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
     Some(SqlPlan::SystemSelect { columns, values })
 }
 
-fn translate_dml_or_ddl(q: &str) -> String {
+fn translate_dml_or_ddl(q: &str) -> SqlPlan {
     let upper = q.to_ascii_uppercase();
 
     if upper.starts_with("SELECT ") {
         if let Some(hpql) = translate_select(q) {
-            return hpql;
+            return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("INSERT ") {
         if let Some(hpql) = translate_insert(q) {
-            return hpql;
+            return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("UPDATE ") {
         if let Some(hpql) = translate_update(q) {
-            return hpql;
+            return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("DELETE ") {
         if let Some(hpql) = translate_delete(q) {
-            return hpql;
+            return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("CREATE TABLE ") {
-        if let Some(hpql) = translate_create_table(q) {
-            return hpql;
-        }
+        return translate_create_table(q);
     } else if upper.starts_with("CREATE INDEX ") || upper.starts_with("CREATE UNIQUE INDEX ") {
-        if let Some(hpql) = translate_create_index(q) {
-            return hpql;
-        }
+        return translate_create_index(q);
     } else if upper.starts_with("CREATE DATABASE ") || upper.starts_with("CREATE SCHEMA ") {
         // Strip MySQL-only `DEFAULT CHARACTER SET ... COLLATE ...` tails.
         let mut cut = q.len();
@@ -361,31 +574,31 @@ fn translate_dml_or_ddl(q: &str) -> String {
         } else {
             cleaned.to_owned()
         };
-        return format!("{normalized};");
+        return SqlPlan::Hpql(format!("{normalized};"));
     } else if upper.starts_with("GRANT ") {
         let cut = find_top_level_kw(q, "WITH").unwrap_or(q.len());
-        return format!("{};", q[..cut].trim());
+        return SqlPlan::Hpql(format!("{};", q[..cut].trim()));
     } else if upper.starts_with("DROP TABLE ") {
-        return format!("{q};");
+        return SqlPlan::Hpql(format!("{q};"));
     }
 
-    format!("{q};")
+    SqlPlan::Hpql(format!("{q};"))
 }
 
 fn translate_select(q: &str) -> Option<String> {
-    let after_select = q[6..].trim();
+    let after_select = q.get(6..)?.trim();
     let (distinct, after_distinct) = if after_select
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("DISTINCT "))
     {
-        (true, after_select[9..].trim())
+        (true, after_select.get(9..)?.trim())
     } else {
         (false, after_select)
     };
 
     let from_pos = find_top_level_kw(after_distinct, "FROM")?;
     let raw_cols = after_distinct[..from_pos].trim();
-    let raw_rest = after_distinct[from_pos + 4..].trim();
+    let raw_rest = after_distinct.get(from_pos + 4..)?.trim();
 
     let cols = normalize_select_cols(raw_cols);
     let rest = normalize_from_rest(raw_rest);
@@ -399,15 +612,15 @@ fn translate_select(q: &str) -> Option<String> {
 }
 
 fn normalize_select_cols(cols: &str) -> String {
-    // Replace MySQL `COUNT(1)` -> `COUNT(*)` cleanly.
-    replace_case_insensitive(cols, "COUNT(1)", "COUNT(*)")
+    // Replace MySQL `COUNT(1)` -> `COUNT(*)` cleanly outside quotes/comments.
+    replace_case_insensitive_code(cols, "COUNT(1)", "COUNT(*)")
 }
 
 fn normalize_from_rest(rest: &str) -> String {
-    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`, bare `JOIN` -> `INNER JOIN`,
+    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`,
     // implicit comma-joins `tbl1, tbl2` -> `tbl1 INNER JOIN tbl2 ON true`,
     // and MySQL `LIMIT offset, count` -> `LIMIT count OFFSET offset`.
-    let mut s = replace_case_insensitive(rest, "LEFT OUTER JOIN", "LEFT JOIN");
+    let mut s = replace_case_insensitive_code(rest, "LEFT OUTER JOIN", "LEFT JOIN");
     s = rewrite_implicit_comma_join(&s);
     s = rewrite_mysql_limit_comma(&s);
     s
@@ -415,14 +628,13 @@ fn normalize_from_rest(rest: &str) -> String {
 
 /// Rewrites `FROM tbl1, tbl2 WHERE ...` into `tbl1 INNER JOIN tbl2 ON true WHERE ...`.
 fn rewrite_implicit_comma_join(rest: &str) -> String {
-    // Find first clause keyword (`WHERE`, `ORDER`, `GROUP`, `LIMIT`, `INNER`, `LEFT`, `JOIN`).
     let stop = ["WHERE", "ORDER", "GROUP", "LIMIT", "INNER", "LEFT", "JOIN"]
         .iter()
         .filter_map(|kw| find_top_level_kw(rest, kw))
         .min()
         .unwrap_or(rest.len());
     let from_part = rest[..stop].trim();
-    if !from_part.contains(',') {
+    if unquoted_positions(from_part, ',').is_empty() {
         return rest.to_owned();
     }
     let tables: Vec<&str> = split_top_level_csv(from_part)
@@ -451,8 +663,7 @@ fn rewrite_mysql_limit_comma(s: &str) -> String {
         return s.to_owned();
     };
     let before = &s[..pos];
-    let after = s[pos + 5..].trim();
-    // Check if there is a comma before any trailing clause (`FOR UPDATE`, etc.).
+    let after = s.get(pos + 5..).unwrap_or("").trim();
     let tail_split = find_top_level_kw(after, "FOR").unwrap_or(after.len());
     let limit_part = after[..tail_split].trim();
     let trailing = after[tail_split..].trim();
@@ -475,21 +686,113 @@ fn rewrite_mysql_limit_comma(s: &str) -> String {
 }
 
 /// For simple single-table SELECTs (no JOINs, no correlated subqueries), strips redundant
-/// `` `table`. `` prefixes that XORM emits.
+/// `` `table`. `` / `table.` prefixes outside string literals, comments, and longer identifiers.
 fn strip_self_table_qualifier(rest: &str, cols: &str) -> (String, String) {
-    if contains_top_level_kw(rest, "JOIN") || rest.contains("(GET ") || cols.contains(".*") {
+    if contains_top_level_kw(rest, "JOIN")
+        || has_code_substring(rest, "(GET ")
+        || has_code_substring(cols, ".*")
+    {
         return (rest.to_owned(), cols.to_owned());
     }
-    let first_tok = rest.split_whitespace().next().unwrap_or("");
-    let raw_tbl = first_tok.trim_matches('`');
+    let Some((raw_tbl, _)) = next_ident_token(rest) else {
+        return (rest.to_owned(), cols.to_owned());
+    };
     if raw_tbl.is_empty() {
         return (rest.to_owned(), cols.to_owned());
     }
-    let q1 = format!("`{raw_tbl}`.");
-    let q2 = format!("{raw_tbl}.");
-    let new_rest = rest.replace(&q1, "").replace(&q2, "");
-    let new_cols = cols.replace(&q1, "").replace(&q2, "");
+    let new_rest = strip_table_qualifier(rest, &raw_tbl, true);
+    let new_cols = strip_table_qualifier(cols, &raw_tbl, true);
     (new_rest, new_cols)
+}
+
+fn strip_table_qualifier(sql: &str, raw_tbl: &str, strip_unquoted: bool) -> String {
+    let segs = scan_sql_segments(sql);
+    let mut out = String::with_capacity(sql.len());
+    let mut skip_leading_dot = false;
+
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg.kind {
+            SegmentKind::BacktickIdent => {
+                skip_leading_dot = false;
+                let inner = sql
+                    .get(seg.start + 1..seg.end.saturating_sub(1))
+                    .unwrap_or("");
+                let followed_by_dot = segs.get(idx + 1).is_some_and(|next| {
+                    next.kind == SegmentKind::Code && sql[next.start..next.end].starts_with('.')
+                });
+                let followed_by_star = segs.get(idx + 1).is_some_and(|next| {
+                    let tail = &sql[next.start..next.end];
+                    tail.starts_with(".*")
+                });
+                if inner == raw_tbl && followed_by_dot && !followed_by_star && !out.ends_with('.') {
+                    skip_leading_dot = true;
+                } else {
+                    out.push_str(&sql[seg.start..seg.end]);
+                }
+            }
+            SegmentKind::Code => {
+                let mut slice = &sql[seg.start..seg.end];
+                if skip_leading_dot {
+                    slice = slice.strip_prefix('.').unwrap_or(slice);
+                    skip_leading_dot = false;
+                }
+                if strip_unquoted && !raw_tbl.is_empty() {
+                    let next_starts_with_star = segs
+                        .get(idx + 1)
+                        .is_some_and(|n| sql[n.start..n.end].starts_with('*'));
+                    append_code_without_unquoted_qualifier(
+                        &mut out,
+                        slice,
+                        raw_tbl,
+                        next_starts_with_star,
+                    );
+                } else {
+                    out.push_str(slice);
+                }
+            }
+            SegmentKind::SingleQuoted | SegmentKind::DoubleQuoted | SegmentKind::Comment => {
+                skip_leading_dot = false;
+                out.push_str(&sql[seg.start..seg.end]);
+            }
+        }
+    }
+    out
+}
+
+fn append_code_without_unquoted_qualifier(
+    out: &mut String,
+    slice: &str,
+    raw_tbl: &str,
+    next_starts_with_star: bool,
+) {
+    let needle = format!("{raw_tbl}.");
+    let mut cursor = 0;
+    while let Some(rel) = slice[cursor..].find(&needle) {
+        let abs = cursor + rel;
+        let prev_byte = if abs > 0 {
+            slice.as_bytes().get(abs - 1).copied()
+        } else {
+            out.as_bytes().last().copied()
+        };
+        let prev_ok = prev_byte
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'`')));
+        let after_dot = abs + needle.len();
+        let next_is_star = slice
+            .as_bytes()
+            .get(after_dot)
+            .map_or(next_starts_with_star, |&b| b == b'*');
+        if prev_ok && !next_is_star {
+            out.push_str(&slice[cursor..abs]);
+            cursor = after_dot;
+        } else {
+            let advance = abs + 1;
+            let step = slice[abs..].chars().next().map_or(1, char::len_utf8);
+            let next_pos = abs + step.max(advance - abs);
+            out.push_str(&slice[cursor..next_pos]);
+            cursor = next_pos;
+        }
+    }
+    out.push_str(&slice[cursor..]);
 }
 
 fn translate_insert(q: &str) -> Option<String> {
@@ -497,15 +800,15 @@ fn translate_insert(q: &str) -> Option<String> {
     if !q[..into_pos].trim().eq_ignore_ascii_case("INSERT") {
         return None;
     }
-    let after_into = q[into_pos + 4..].trim();
-    let open_cols = after_into.find('(')?;
+    let after_into = q.get(into_pos + 4..)?.trim();
+    let open_cols = *unquoted_positions(after_into, '(').first()?;
     let table = after_into[..open_cols].trim();
-    let (cols_body, after_cols) = extract_balanced_parens(&after_into[open_cols + 1..])?;
+    let (cols_body, after_cols) = extract_balanced_parens(after_into.get(open_cols + 1..)?)?;
     let vals_pos = find_top_level_kw(after_cols, "VALUES")?;
     if !after_cols[..vals_pos].trim().is_empty() {
         return None;
     }
-    let values_tail = after_cols[vals_pos + 6..].trim();
+    let values_tail = after_cols.get(vals_pos + 6..)?.trim();
 
     let cols: Vec<&str> = split_top_level_csv(cols_body)
         .into_iter()
@@ -570,142 +873,249 @@ fn translate_insert(q: &str) -> Option<String> {
 }
 
 fn translate_update(q: &str) -> Option<String> {
-    let after_update = q[6..].trim();
+    let after_update = q.get(6..)?.trim();
     let set_pos = find_top_level_kw(after_update, "SET")?;
     let table = after_update[..set_pos].trim();
-    let after_set = after_update[set_pos + 3..].trim();
+    let after_set = after_update.get(set_pos + 3..)?.trim();
     let raw_tbl = table.trim_matches('`');
-    let q1 = format!("`{raw_tbl}`.");
 
     if let Some(where_pos) = find_top_level_kw(after_set, "WHERE") {
-        let set_clause = after_set[..where_pos].trim().replace(&q1, "");
-        let where_clause = after_set[where_pos + 5..].trim().replace(&q1, "");
+        let set_clause = strip_table_qualifier(after_set[..where_pos].trim(), raw_tbl, false);
+        let where_clause =
+            strip_table_qualifier(after_set.get(where_pos + 5..)?.trim(), raw_tbl, false);
         Some(format!(
             "UPDATE {table} WHERE {where_clause} SET {set_clause};"
         ))
     } else {
-        let set_clause = after_set.replace(&q1, "");
-        Some(format!("UPDATE {table} SCAN SET {set_clause};"))
+        let set_clause = strip_table_qualifier(after_set, raw_tbl, false);
+        Some(format!("UPDATE {table} SCAN WHERE true SET {set_clause};"))
     }
 }
 
 fn translate_delete(q: &str) -> Option<String> {
     let from_pos = find_top_level_kw(q, "FROM")?;
-    let after_from = q[from_pos + 4..].trim();
+    let after_from = q.get(from_pos + 4..)?.trim();
     if let Some(where_pos) = find_top_level_kw(after_from, "WHERE") {
         let table = after_from[..where_pos].trim();
         let raw_tbl = table.trim_matches('`');
-        let where_clause = after_from[where_pos + 5..]
-            .trim()
-            .replace(&format!("`{raw_tbl}`."), "");
+        let where_clause =
+            strip_table_qualifier(after_from.get(where_pos + 5..)?.trim(), raw_tbl, false);
         Some(format!("DELETE {table} WHERE {where_clause};"))
     } else {
-        Some(format!("DELETE {after_from} SCAN;"))
+        Some(format!("DELETE {after_from} SCAN WHERE true;"))
     }
 }
 
 /// Recursively rewrites any parenthesized `(SELECT ... FROM ...)` subquery anywhere in `q`
-/// (covering `IN (SELECT ...)`, `!= (SELECT COUNT(*) ...)`, `EXISTS (SELECT ...)`, `NOT EXISTS (...)`)
-/// into `(GET ... SELECT ...)`.
+/// into `(GET ... SELECT ...)`, ignoring strings, backticks, and comments.
 fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> Option<String> {
     if depth > 16 || q.len() > MAX_SQL_BYTES {
         return None;
     }
     let mut current = q.to_owned();
-    let mut i = 0usize;
-    let mut in_single = false;
-    while i < current.len() {
-        let b = current.as_bytes()[i];
-        if in_single {
-            if b == b'\\' {
-                i += 2;
+    let mut scan_from = 0usize;
+    loop {
+        let mut found_open = None;
+        for seg in scan_sql_segments(&current) {
+            if seg.kind != SegmentKind::Code || seg.end <= scan_from {
                 continue;
             }
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if b == b'('
-            && current[i + 1..]
-                .trim_start()
-                .get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
-        {
-            *remaining = remaining.checked_sub(1)?;
-            if let Some((inner, after_close)) = extract_balanced_parens(&current[i + 1..]) {
-                let inner_recursed =
-                    translate_inline_subqueries(inner.trim(), depth + 1, remaining)?;
-                if let Some(sub_hpql) = translate_select(&inner_recursed) {
-                    let sub = sub_hpql.trim_end_matches(';');
-                    if i + sub.len() + 2 + after_close.len() > MAX_SQL_BYTES {
-                        return None;
-                    }
-                    current = format!("{}({sub}){after_close}", &current[..i]);
-                    i += sub.len() + 2;
-                    continue;
+            let start = seg.start.max(scan_from);
+            for (rel, ch) in current[start..seg.end].char_indices() {
+                let pos = start + rel;
+                if ch == '('
+                    && current
+                        .get(pos + 1..)
+                        .map(strip_leading_comments)
+                        .and_then(|s| s.get(..7))
+                        .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
+                {
+                    found_open = Some(pos);
+                    break;
                 }
             }
+            if found_open.is_some() {
+                break;
+            }
         }
-        i += 1;
+        let Some(open_pos) = found_open else {
+            break;
+        };
+        *remaining = remaining.checked_sub(1)?;
+        if let Some((inner, after_close)) = extract_balanced_parens(current.get(open_pos + 1..)?) {
+            let inner_recursed = translate_inline_subqueries(inner.trim(), depth + 1, remaining)?;
+            if let Some(sub_hpql) = translate_select(&inner_recursed) {
+                let sub = sub_hpql.trim_end_matches(';');
+                if open_pos + sub.len() + 2 + after_close.len() > MAX_SQL_BYTES {
+                    return None;
+                }
+                current = format!("{}({sub}){after_close}", &current[..open_pos]);
+                scan_from = open_pos + sub.len() + 2;
+                continue;
+            }
+        }
+        scan_from = open_pos + 1;
     }
     Some(current)
 }
 
-fn translate_create_table(q: &str) -> Option<String> {
-    let open = q.find('(')?;
+fn translate_create_table(q: &str) -> SqlPlan {
+    let Some(&open) = unquoted_positions(q, '(').first() else {
+        return SqlPlan::Unsupported("malformed CREATE TABLE statement".to_owned());
+    };
     let header = q[..open].trim();
     let header_upper = header.to_ascii_uppercase();
     let if_not_exists = header_upper.contains("IF NOT EXISTS");
-    let tbl = header.split_whitespace().last()?.trim_matches('`');
-    let (body, _) = extract_balanced_parens(&q[open + 1..])?;
+    let Some(tbl) = header
+        .split_whitespace()
+        .last()
+        .and_then(parse_single_ident)
+    else {
+        return SqlPlan::Unsupported("invalid table identifier in CREATE TABLE".to_owned());
+    };
+    let Some((body, _)) = q.get(open + 1..).and_then(extract_balanced_parens) else {
+        return SqlPlan::Unsupported("unterminated CREATE TABLE column list".to_owned());
+    };
 
     let mut pk_cols: Vec<String> = Vec::new();
     let mut cols = Vec::new();
     let mut indexes: Vec<(String, Vec<String>, bool)> = Vec::new();
 
     for raw in split_top_level_csv(body) {
-        let item = raw.trim();
+        let item = strip_leading_comments(raw).trim();
         if item.is_empty() {
             continue;
         }
-        let u = item.to_ascii_uppercase();
-        if u.starts_with("PRIMARY KEY") {
-            pk_cols = extract_paren_cols(item);
-        } else if u.starts_with("UNIQUE KEY") || u.starts_with("UNIQUE INDEX") {
-            let idx_name = extract_index_name(item).unwrap_or_else(|| "idx_uq".to_owned());
-            indexes.push((idx_name, extract_paren_cols(item), true));
-        } else if u.starts_with("KEY ") || u.starts_with("INDEX ") {
-            let idx_name = extract_index_name(item).unwrap_or_else(|| "idx".to_owned());
-            indexes.push((idx_name, extract_paren_cols(item), false));
-        } else if u.starts_with("CONSTRAINT")
-            || u.starts_with("FOREIGN KEY")
-            || u.starts_with("CHECK")
-            || u.starts_with("FULLTEXT")
-            || u.starts_with("SPATIAL")
-        {
-            // Ignore MySQL-specific table constraints handled separately.
-        } else {
-            let mut parts = item.split_whitespace();
-            let cname = parts.next()?.trim_matches('`').to_owned();
-            let raw_ty = parts.next()?.to_ascii_lowercase();
-            let options = hpql_lang::mysql::column_options(item).ok()?;
-            let hpql_ty = map_mysql_type(&raw_ty, options.unsigned);
-            cols.push((cname, hpql_ty, options));
+        if let Err(plan) = parse_create_table_item(item, &mut pk_cols, &mut cols, &mut indexes) {
+            return plan;
         }
     }
 
+    SqlPlan::Hpql(render_create_table_hpql(
+        &tbl,
+        if_not_exists,
+        &pk_cols,
+        &cols,
+        &indexes,
+    ))
+}
+
+fn parse_create_table_item<'a>(
+    item: &'a str,
+    pk_cols: &mut Vec<String>,
+    cols: &mut Vec<(String, String, hpql_lang::mysql::ColumnOptions<'a>)>,
+    indexes: &mut Vec<(String, Vec<String>, bool)>,
+) -> Result<(), SqlPlan> {
+    let u = item.to_ascii_uppercase();
+    if u.starts_with("CONSTRAINT ") {
+        let after_kw = item.get(11..).unwrap_or("").trim();
+        let (constraint_name, rest) = match next_ident_token(after_kw) {
+            Some((name, tail))
+                if !matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "PRIMARY" | "UNIQUE" | "CHECK" | "FOREIGN"
+                ) =>
+            {
+                (Some(name), strip_leading_comments(tail).trim())
+            }
+            _ => (None, after_kw),
+        };
+        let ru = rest.to_ascii_uppercase();
+        if ru.starts_with("PRIMARY KEY") {
+            *pk_cols = extract_validated_paren_cols(rest)?;
+            return Ok(());
+        }
+        if ru.starts_with("UNIQUE") {
+            let idx_cols = extract_validated_paren_cols(rest)?;
+            let idx_name = extract_index_name(rest)
+                .or_else(|| constraint_name.map(|n| n.replace('-', "_")))
+                .unwrap_or_else(|| format!("uq_{}", idx_cols.join("_")));
+            if validate_ident(&idx_name).is_none() {
+                return Err(SqlPlan::Unsupported(
+                    "invalid unique constraint identifier".to_owned(),
+                ));
+            }
+            indexes.push((idx_name, idx_cols, true));
+            return Ok(());
+        }
+        if ru.starts_with("CHECK") {
+            return Err(SqlPlan::Unsupported(
+                "CHECK constraints are not supported".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    if u.starts_with("PRIMARY KEY") {
+        *pk_cols = extract_validated_paren_cols(item)?;
+        return Ok(());
+    }
+    if u.starts_with("UNIQUE KEY")
+        || u.starts_with("UNIQUE INDEX")
+        || u.starts_with("UNIQUE ")
+        || u.starts_with("UNIQUE(")
+    {
+        let idx_cols = extract_validated_paren_cols(item)?;
+        let idx_name =
+            extract_index_name(item).unwrap_or_else(|| format!("uq_{}", idx_cols.join("_")));
+        if validate_ident(&idx_name).is_none() {
+            return Err(SqlPlan::Unsupported(
+                "invalid unique index identifier".to_owned(),
+            ));
+        }
+        indexes.push((idx_name, idx_cols, true));
+        return Ok(());
+    }
+    if u.starts_with("KEY ") || u.starts_with("INDEX ") {
+        let idx_cols = extract_validated_paren_cols(item)?;
+        let idx_name =
+            extract_index_name(item).unwrap_or_else(|| format!("idx_{}", idx_cols.join("_")));
+        if validate_ident(&idx_name).is_none() {
+            return Err(SqlPlan::Unsupported("invalid index identifier".to_owned()));
+        }
+        indexes.push((idx_name, idx_cols, false));
+        return Ok(());
+    }
+    if u.starts_with("CHECK ") || u.starts_with("CHECK(") {
+        return Err(SqlPlan::Unsupported(
+            "CHECK constraints are not supported".to_owned(),
+        ));
+    }
+    if u.starts_with("FOREIGN KEY") || u.starts_with("FULLTEXT") || u.starts_with("SPATIAL") {
+        return Ok(());
+    }
+    let mut parts = item.split_whitespace();
+    let Some(cname) = parts.next().and_then(parse_single_ident) else {
+        return Err(SqlPlan::Unsupported(
+            "invalid column identifier in CREATE TABLE".to_owned(),
+        ));
+    };
+    let Some(raw_ty) = parts.next().map(str::to_ascii_lowercase) else {
+        return Err(SqlPlan::Unsupported(
+            "missing column type in CREATE TABLE".to_owned(),
+        ));
+    };
+    let Ok(options) = hpql_lang::mysql::column_options(item) else {
+        return Err(SqlPlan::Unsupported(
+            "unsupported column options in CREATE TABLE".to_owned(),
+        ));
+    };
+    let hpql_ty = map_mysql_type(&raw_ty, options.unsigned);
+    cols.push((cname, hpql_ty, options));
+    Ok(())
+}
+
+fn render_create_table_hpql(
+    tbl: &str,
+    if_not_exists: bool,
+    pk_cols: &[String],
+    cols: &[(String, String, hpql_lang::mysql::ColumnOptions)],
+    indexes: &[(String, Vec<String>, bool)],
+) -> String {
     let is_composite_pk = pk_cols.len() > 1;
     let mut pk_emitted = false;
     let mut items = Vec::new();
 
-    for (name, ty, options) in &cols {
+    for (name, ty, options) in cols {
         let is_pk = options.primary_key
             || (!is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|p| p == name));
         let null_mark = if !options.not_null && !is_pk { "?" } else { "" };
@@ -717,7 +1127,7 @@ fn translate_create_table(q: &str) -> Option<String> {
         if options.auto_increment {
             line.push_str(" AUTO_INCREMENT");
         }
-        if let Some(value) = options.default {
+        if let Some(value) = &options.default {
             let _ = write!(line, " DEFAULT {value}");
         }
         if options.unique && !is_pk {
@@ -734,7 +1144,7 @@ fn translate_create_table(q: &str) -> Option<String> {
         }
     }
 
-    for (idx_name, idx_cols, is_unique) in &indexes {
+    for (idx_name, idx_cols, is_unique) in indexes {
         if idx_cols.is_empty() {
             continue;
         }
@@ -748,60 +1158,74 @@ fn translate_create_table(q: &str) -> Option<String> {
     } else {
         "TABLE"
     };
-    Some(format!("{prefix} `{tbl}` {{ {} }};", items.join(", ")))
+    format!("{prefix} `{tbl}` {{ {} }};", items.join(", "))
 }
 
-fn translate_create_index(q: &str) -> Option<String> {
+fn translate_create_index(q: &str) -> SqlPlan {
     let upper = q.to_ascii_uppercase();
     let is_unique = upper.starts_with("CREATE UNIQUE");
-    let on_pos = find_top_level_kw(q, "ON")?;
-    let idx_name = q[..on_pos]
+    let Some(on_pos) = find_top_level_kw(q, "ON") else {
+        return SqlPlan::Unsupported("malformed CREATE INDEX statement".to_owned());
+    };
+    let Some(raw_idx) = q[..on_pos]
         .split_whitespace()
-        .last()?
-        .trim_matches('`')
-        .replace('-', "_");
-    let after_on = q[on_pos + 2..].trim();
-    let open = after_on.find('(')?;
-    let tbl = after_on[..open].trim().trim_matches('`');
-    let cols = extract_paren_cols(&after_on[open..]);
-    if cols.is_empty() {
-        return None;
+        .last()
+        .and_then(parse_single_ident)
+    else {
+        return SqlPlan::Unsupported("invalid index name in CREATE INDEX".to_owned());
+    };
+    let idx_name = raw_idx.replace('-', "_");
+    if validate_ident(&idx_name).is_none() {
+        return SqlPlan::Unsupported("invalid index name in CREATE INDEX".to_owned());
     }
+    let after_on = q.get(on_pos + 2..).unwrap_or("").trim();
+    let Some(&open) = unquoted_positions(after_on, '(').first() else {
+        return SqlPlan::Unsupported("missing column list in CREATE INDEX".to_owned());
+    };
+    let Some(tbl) = parse_single_ident(&after_on[..open]) else {
+        return SqlPlan::Unsupported("invalid table name in CREATE INDEX".to_owned());
+    };
+    let cols = match extract_validated_paren_cols(&after_on[open..]) {
+        Ok(cols) if !cols.is_empty() => cols,
+        Ok(_) => return SqlPlan::Unsupported("empty column list in CREATE INDEX".to_owned()),
+        Err(plan) => return plan,
+    };
     let qcols: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
     let kw = if is_unique { "UNIQUE" } else { "INDEX" };
-    Some(format!(
+    SqlPlan::Hpql(format!(
         "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
         qcols.join(", ")
     ))
 }
 
 fn translate_drop_index(q: &str) -> SqlPlan {
-    // Format: DROP INDEX `idx` ON `tbl`
     let Some(on_pos) = find_top_level_kw(q, "ON") else {
-        return SqlPlan::OkNoOp;
+        return SqlPlan::Unsupported("malformed DROP INDEX statement".to_owned());
     };
-    let idx_name = q[10..on_pos].trim().trim_matches('`').to_owned();
-    let tbl = q[on_pos + 2..]
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('`');
-    if idx_name.is_empty() || tbl.is_empty() || idx_name == "pk_composite" {
+    let Some(idx_name) = q.get(10..on_pos).and_then(parse_single_ident) else {
+        return SqlPlan::Unsupported("invalid index name in DROP INDEX".to_owned());
+    };
+    let Some(tbl) = q
+        .get(on_pos + 2..)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(parse_single_ident)
+    else {
+        return SqlPlan::Unsupported("invalid table name in DROP INDEX".to_owned());
+    };
+    if idx_name == "pk_composite" {
         return SqlPlan::OkNoOp;
     }
     SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;"))
 }
 
 fn translate_alter_table(q: &str) -> SqlPlan {
-    // Format: ALTER TABLE `tbl` <action...>
-    let after_alter = q[12..].trim();
+    let after_alter = q.get(12..).unwrap_or("").trim();
     let mut parts = after_alter.splitn(2, char::is_whitespace);
-    let Some(raw_tbl) = parts.next() else {
-        return SqlPlan::OkNoOp;
+    let Some(tbl) = parts.next().and_then(parse_single_ident) else {
+        return SqlPlan::Unsupported("invalid table identifier in ALTER TABLE".to_owned());
     };
-    let tbl = raw_tbl.trim_matches('`');
     let Some(rest) = parts.next().map(str::trim) else {
-        return SqlPlan::OkNoOp;
+        return SqlPlan::Unsupported("missing action in ALTER TABLE".to_owned());
     };
     let u = rest.to_ascii_uppercase();
 
@@ -810,97 +1234,122 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         return SqlPlan::Hpql(format!("{q};"));
     }
 
-    // MySQL-specific column-type / collation / engine / comment alterations are no-ops on HPQL.
+    // Fail closed on unsupported structural DDL alterations.
     if u.starts_with("MODIFY ")
         || u.starts_with("CHANGE ")
-        || u.starts_with("CONVERT ")
-        || u.starts_with("DEFAULT ")
+        || u.starts_with("ADD CONSTRAINT")
+        || u.starts_with("DROP FOREIGN KEY")
+        || u.starts_with("ADD FOREIGN KEY")
+    {
+        return SqlPlan::Unsupported(
+            "unsupported ALTER TABLE structural alteration (MODIFY/CHANGE/CONSTRAINT/FOREIGN KEY)"
+                .to_owned(),
+        );
+    }
+
+    // MySQL table metadata/collation/engine/comment hints are safe no-ops on HPQL.
+    if u.starts_with("CONVERT ")
+        || u.starts_with("DEFAULT CHARACTER")
+        || u.starts_with("DEFAULT CHARSET")
+        || u.starts_with("DEFAULT COLLATE")
         || u.starts_with("CHARACTER ")
         || u.starts_with("CHARSET ")
         || u.starts_with("COLLATE ")
         || u.starts_with("ENGINE")
         || u.starts_with("COMMENT ")
         || u.starts_with("AUTO_INCREMENT")
-        || u.starts_with("DROP FOREIGN KEY")
-        || u.starts_with("ADD CONSTRAINT")
     {
         return SqlPlan::OkNoOp;
     }
 
-    if u.starts_with("ADD UNIQUE ") || u.starts_with("ADD INDEX ") || u.starts_with("ADD KEY ") {
-        let is_unique = u.starts_with("ADD UNIQUE ");
-        let cols = extract_paren_cols(rest);
-        if cols.is_empty() {
-            return SqlPlan::OkNoOp;
-        }
-        let idx_name = extract_index_name(rest).unwrap_or_else(|| "idx_added".to_owned());
-        let kw = if is_unique { "UNIQUE" } else { "INDEX" };
-        let qcols: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
-        return SqlPlan::Hpql(format!(
-            "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
-            qcols.join(", ")
-        ));
+    if u.starts_with("ADD UNIQUE ")
+        || u.starts_with("ADD UNIQUE(")
+        || u.starts_with("ADD INDEX ")
+        || u.starts_with("ADD KEY ")
+    {
+        return translate_alter_add_index(&tbl, rest, u.starts_with("ADD UNIQUE"));
     }
 
     if u.starts_with("ADD ") {
-        let mut col_spec = rest[4..].trim();
-        if col_spec
-            .get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
-        {
-            col_spec = col_spec[7..].trim();
-        }
-        let mut tokens = col_spec.split_whitespace();
-        let (Some(raw_col), Some(raw_ty)) = (tokens.next(), tokens.next()) else {
-            return SqlPlan::OkNoOp;
-        };
-        let cname = raw_col.trim_matches('`');
-        let Ok(options) = hpql_lang::mysql::column_options(col_spec) else {
-            return SqlPlan::Hpql(format!("{q};"));
-        };
-        // Additions without a default keep the historical nullable fallback.
-        let mut ty = map_mysql_type(&raw_ty.to_ascii_lowercase(), options.unsigned);
-        if !options.not_null || options.default.is_none() {
-            ty.push('?');
-        }
-        if let Some(value) = options.default {
-            let _ = write!(ty, " DEFAULT {value}");
-        }
-        return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` ADD `{cname}` {ty};"));
+        return translate_alter_add_column(&tbl, rest);
     }
 
     if u.starts_with("DROP INDEX ") || u.starts_with("DROP KEY ") {
-        let idx_name = rest
-            .split_whitespace()
-            .nth(2)
-            .unwrap_or("")
-            .trim_matches('`');
-        if idx_name.is_empty() {
-            return SqlPlan::OkNoOp;
-        }
+        let Some(idx_name) = rest.split_whitespace().nth(2).and_then(parse_single_ident) else {
+            return SqlPlan::Unsupported("invalid index name in ALTER TABLE DROP INDEX".to_owned());
+        };
         return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP INDEX `{idx_name}`;"));
     }
 
     if u.starts_with("DROP ") {
-        let mut col_rest = rest[5..].trim();
+        let mut col_rest = rest.get(5..).unwrap_or("").trim();
         if col_rest
             .get(..7)
             .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
         {
-            col_rest = col_rest[7..].trim();
+            col_rest = col_rest.get(7..).unwrap_or("").trim();
         }
-        let cname = col_rest
+        let Some(cname) = col_rest
             .split_whitespace()
             .next()
-            .unwrap_or("")
-            .trim_matches('`');
-        if cname.is_empty() {
-            return SqlPlan::OkNoOp;
-        }
+            .and_then(parse_single_ident)
+        else {
+            return SqlPlan::Unsupported(
+                "invalid column name in ALTER TABLE DROP COLUMN".to_owned(),
+            );
+        };
         return SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` DROP COLUMN `{cname}`;"));
     }
 
-    SqlPlan::OkNoOp
+    SqlPlan::Unsupported("unsupported ALTER TABLE action".to_owned())
+}
+
+fn translate_alter_add_index(tbl: &str, rest: &str, is_unique: bool) -> SqlPlan {
+    let cols = match extract_validated_paren_cols(rest) {
+        Ok(cols) if !cols.is_empty() => cols,
+        Ok(_) => return SqlPlan::Unsupported("empty index column list".to_owned()),
+        Err(plan) => return plan,
+    };
+    let idx_name = extract_index_name(rest).unwrap_or_else(|| {
+        let prefix = if is_unique { "uq" } else { "idx" };
+        format!("{prefix}_{}", cols.join("_"))
+    });
+    if validate_ident(&idx_name).is_none() {
+        return SqlPlan::Unsupported("invalid index name in ALTER TABLE".to_owned());
+    }
+    let kw = if is_unique { "UNIQUE" } else { "INDEX" };
+    let qcols: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
+    SqlPlan::Hpql(format!(
+        "ALTER TABLE `{tbl}` ADD {kw} `{idx_name}` ({});",
+        qcols.join(", ")
+    ))
+}
+
+fn translate_alter_add_column(tbl: &str, rest: &str) -> SqlPlan {
+    let mut col_spec = rest.get(4..).unwrap_or("").trim();
+    if col_spec
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
+    {
+        col_spec = col_spec.get(7..).unwrap_or("").trim();
+    }
+    let mut tokens = col_spec.split_whitespace();
+    let (Some(cname), Some(raw_ty)) = (tokens.next().and_then(parse_single_ident), tokens.next())
+    else {
+        return SqlPlan::Unsupported("invalid column definition in ALTER TABLE ADD".to_owned());
+    };
+    let Ok(options) = hpql_lang::mysql::column_options(col_spec) else {
+        return SqlPlan::Unsupported("unsupported column options in ALTER TABLE ADD".to_owned());
+    };
+    // Additions without a default keep the historical nullable fallback.
+    let mut ty = map_mysql_type(&raw_ty.to_ascii_lowercase(), options.unsigned);
+    if !options.not_null || options.default.is_none() {
+        ty.push('?');
+    }
+    if let Some(value) = options.default {
+        let _ = write!(ty, " DEFAULT {value}");
+    }
+    SqlPlan::Hpql(format!("ALTER TABLE `{tbl}` ADD `{cname}` {ty};"))
 }
 
 fn map_mysql_type(raw: &str, unsigned: bool) -> String {
@@ -935,13 +1384,21 @@ fn map_mysql_type(raw: &str, unsigned: bool) -> String {
 fn strip_leading_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("/*")
-            && let Some(end) = rest.find("*/")
-        {
-            s = &rest[end + 2..];
-            continue;
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                s = &rest[end + 2..];
+                continue;
+            }
+            return "";
         }
         if let Some(rest) = s.strip_prefix("--") {
+            if let Some(nl) = rest.find('\n') {
+                s = &rest[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        if let Some(rest) = s.strip_prefix('#') {
             if let Some(nl) = rest.find('\n') {
                 s = &rest[nl + 1..];
                 continue;
@@ -953,6 +1410,56 @@ fn strip_leading_comments(mut s: &str) -> &str {
     s
 }
 
+fn trim_sql_statement(sql: &str) -> &str {
+    let mut s = strip_leading_comments(sql).trim();
+    loop {
+        let segs = scan_sql_segments(s);
+        let Some(last) = segs.last() else {
+            return "";
+        };
+        match last.kind {
+            SegmentKind::Comment => {
+                s = s[..last.start].trim_end();
+            }
+            SegmentKind::Code => {
+                let trimmed = s.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+                if trimmed.len() == s.len() {
+                    return s;
+                }
+                s = trimmed;
+            }
+            _ => return s,
+        }
+    }
+}
+
+fn next_ident_token(sql: &str) -> Option<(String, &str)> {
+    let s = strip_leading_comments(sql);
+    if let Some(rest) = s.strip_prefix('`') {
+        let end = rest.find('`')?;
+        let ident = &rest[..end];
+        if ident.is_empty() {
+            return None;
+        }
+        return Some((ident.to_owned(), &rest[end + 1..]));
+    }
+    let len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if len == 0 {
+        return None;
+    }
+    Some((s[..len].to_owned(), &s[len..]))
+}
+
+fn has_code_substring(sql: &str, needle: &str) -> bool {
+    scan_sql_segments(sql)
+        .into_iter()
+        .filter(|seg| seg.kind == SegmentKind::Code)
+        .any(|seg| sql[seg.start..seg.end].contains(needle))
+}
+
 fn contains_top_level_kw(s: &str, kw: &str) -> bool {
     find_top_level_kw(s, kw).is_some()
 }
@@ -961,33 +1468,20 @@ fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let kw_bytes = kw.as_bytes();
     let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut i = 0;
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if in_backtick {
-            if b == b'`' {
-                in_backtick = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'`' => in_backtick = true,
+    for seg in scan_sql_segments(s) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        let mut i = seg.start;
+        while i < seg.end {
+            match bytes[i] {
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
-                _ if depth == 0 && i + kw_bytes.len() <= bytes.len() => {
-                    let prev_ok =
-                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                _ if depth == 0 && i + kw_bytes.len() <= seg.end => {
+                    let prev_ok = i == 0
+                        || !(bytes[i - 1].is_ascii_alphanumeric()
+                            || matches!(bytes[i - 1], b'_' | b'.'));
                     let next_ok = i + kw_bytes.len() == bytes.len()
                         || !(bytes[i + kw_bytes.len()].is_ascii_alphanumeric()
                             || bytes[i + kw_bytes.len()] == b'_');
@@ -1000,8 +1494,8 @@ fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
                 }
                 _ => {}
             }
+            i += 1;
         }
-        i += 1;
     }
     None
 }
@@ -1009,32 +1503,23 @@ fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
 fn extract_balanced_parens(after_open: &str) -> Option<(&str, &str)> {
     let bytes = after_open.as_bytes();
     let mut depth = 1usize;
-    let mut in_single = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
+    for seg in scan_sql_segments(after_open) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        for (idx, &b) in bytes[seg.start..seg.end].iter().enumerate() {
+            let pos = seg.start + idx;
             match b {
-                b'\'' => in_single = true,
                 b'(' => depth += 1,
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((&after_open[..i], &after_open[i + 1..]));
+                        return Some((&after_open[..pos], &after_open[pos + 1..]));
                     }
                 }
                 _ => {}
             }
         }
-        i += 1;
     }
     None
 }
@@ -1043,32 +1528,24 @@ fn split_top_level_csv(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0usize;
-    let mut in_single = false;
     let mut start = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
+
+    for seg in scan_sql_segments(s) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        for (idx, &b) in bytes[seg.start..seg.end].iter().enumerate() {
+            let pos = seg.start + idx;
             match b {
-                b'\'' => in_single = true,
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
-                    parts.push(&s[start..i]);
-                    start = i + 1;
+                    parts.push(&s[start..pos]);
+                    start = pos + 1;
                 }
                 _ => {}
             }
         }
-        i += 1;
     }
     parts.push(&s[start..]);
     parts
@@ -1076,50 +1553,66 @@ fn split_top_level_csv(s: &str) -> Vec<&str> {
 
 fn extract_index_name(line: &str) -> Option<String> {
     let before_paren = line.split('(').next()?;
-    let name = before_paren.split_whitespace().last()?.trim_matches('`');
-    if name.is_empty() {
+    let tokens: Vec<&str> = before_paren.split_whitespace().collect();
+    let mut idx = tokens.len();
+    // Skip trailing `USING BTREE` / `USING HASH` clauses before `(`.
+    if idx >= 2 && tokens[idx - 2].eq_ignore_ascii_case("USING") {
+        idx -= 2;
+    }
+    let raw = tokens.get(idx.checked_sub(1)?)?;
+    let name = raw.trim_matches('`');
+    if name.is_empty()
+        || matches!(
+            name.to_ascii_uppercase().as_str(),
+            "UNIQUE" | "INDEX" | "KEY" | "ADD" | "CONSTRAINT" | "PRIMARY"
+        )
+    {
         None
     } else {
         Some(name.replace('-', "_"))
     }
 }
 
-fn extract_paren_cols(line: &str) -> Vec<String> {
-    let Some(open) = line.find('(') else {
-        return Vec::new();
+fn extract_validated_paren_cols(line: &str) -> Result<Vec<String>, SqlPlan> {
+    let Some(&open) = unquoted_positions(line, '(').first() else {
+        return Ok(Vec::new());
     };
-    let Some((inner, _)) = extract_balanced_parens(&line[open + 1..]) else {
-        return Vec::new();
+    let Some((inner, _)) = line.get(open + 1..).and_then(extract_balanced_parens) else {
+        return Err(SqlPlan::Unsupported(
+            "unterminated column list in index or constraint".to_owned(),
+        ));
     };
-    split_top_level_csv(inner)
-        .into_iter()
-        .map(|c| {
-            c.trim()
-                .split('(')
-                .next()
-                .unwrap_or("")
-                .trim_matches('`')
-                .trim()
-                .to_owned()
-        })
-        .filter(|c| !c.is_empty())
-        .collect()
+    let mut cols = Vec::new();
+    for raw in split_top_level_csv(inner) {
+        let stripped = raw
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if stripped.is_empty() {
+            continue;
+        }
+        let Some(col) = parse_single_ident(stripped) else {
+            return Err(SqlPlan::Unsupported(
+                "invalid column identifier in index or constraint".to_owned(),
+            ));
+        };
+        cols.push(col);
+    }
+    Ok(cols)
 }
 
 fn extract_table_after_kw(sql: &str, kw: &str) -> Option<String> {
     let pos = find_top_level_kw(sql, kw)?;
-    let tok = sql[pos + kw.len()..].split_whitespace().next()?;
-    let clean = tok.trim_matches('`').trim_end_matches(';');
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_owned())
-    }
+    let tok = sql.get(pos + kw.len()..)?.split_whitespace().next()?;
+    parse_single_ident(tok.trim_end_matches(';'))
 }
 
 fn extract_like_literal(sql: &str) -> Option<String> {
     let pos = find_top_level_kw(sql, "LIKE")?;
-    let rest = sql[pos + 4..].trim();
+    let rest = sql.get(pos + 4..)?.trim();
     extract_first_quoted(rest)
 }
 
@@ -1136,7 +1629,11 @@ fn extract_select_col_names(sql: &str) -> Vec<String> {
         .map(|item| {
             let t = item.trim();
             if let Some(as_pos) = find_top_level_kw(t, "AS") {
-                t[as_pos + 2..].trim().trim_matches('`').to_owned()
+                t.get(as_pos + 2..)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('`')
+                    .to_owned()
             } else {
                 t.rsplit('.')
                     .next()
@@ -1151,31 +1648,115 @@ fn extract_select_col_names(sql: &str) -> Vec<String> {
 }
 
 fn extract_eq_literal(sql: &str, col_kw: &str) -> Option<String> {
-    let upper = sql.to_ascii_uppercase();
-    let pos = upper.find(col_kw)?;
-    let rest = &sql[pos + col_kw.len()..];
-    let eq = rest.find('=')?;
-    extract_first_quoted(rest[eq + 1..].trim())
+    let where_pos = find_top_level_kw(sql, "WHERE")?;
+    let where_sql = sql.get(where_pos + 5..)?;
+    let segs = scan_sql_segments(where_sql);
+
+    for (idx, seg) in segs.iter().enumerate() {
+        let after_col = match seg.kind {
+            SegmentKind::BacktickIdent => {
+                let inner = where_sql
+                    .get(seg.start + 1..seg.end.saturating_sub(1))
+                    .unwrap_or("");
+                if !inner.eq_ignore_ascii_case(col_kw) {
+                    continue;
+                }
+                where_sql.get(seg.end..)?
+            }
+            SegmentKind::Code => {
+                let slice = &where_sql[seg.start..seg.end];
+                let Some(rel) = find_word_case_insensitive(slice, col_kw) else {
+                    continue;
+                };
+                where_sql.get(seg.start + rel + col_kw.len()..)?
+            }
+            _ => continue,
+        };
+        let _ = idx;
+        let rest = strip_leading_comments(after_col);
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rhs = strip_leading_comments(after_eq);
+        if let Some(lit) = extract_first_quoted(rhs) {
+            return Some(lit);
+        }
+    }
+    None
+}
+
+fn find_word_case_insensitive(haystack: &str, word: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=hb.len() - wb.len() {
+        let prev_ok = i == 0 || !(hb[i - 1].is_ascii_alphanumeric() || hb[i - 1] == b'_');
+        let next_ok = i + wb.len() == hb.len()
+            || !(hb[i + wb.len()].is_ascii_alphanumeric() || hb[i + wb.len()] == b'_');
+        if prev_ok && next_ok && hb[i..i + wb.len()].eq_ignore_ascii_case(wb) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn extract_first_quoted(s: &str) -> Option<String> {
     let rest = s.strip_prefix('\'')?;
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_owned())
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+        } else if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let h_upper = haystack.to_ascii_uppercase();
+fn replace_case_insensitive_code(haystack: &str, needle: &str, replacement: &str) -> String {
     let n_upper = needle.to_ascii_uppercase();
     let mut out = String::with_capacity(haystack.len());
-    let mut cursor = 0;
-    while let Some(pos) = h_upper[cursor..].find(&n_upper) {
-        let abs = cursor + pos;
-        out.push_str(&haystack[cursor..abs]);
-        out.push_str(replacement);
-        cursor = abs + needle.len();
+    for seg in scan_sql_segments(haystack) {
+        let slice = &haystack[seg.start..seg.end];
+        if seg.kind != SegmentKind::Code {
+            out.push_str(slice);
+            continue;
+        }
+        let h_upper = slice.to_ascii_uppercase();
+        let mut cursor = 0;
+        while let Some(pos) = h_upper[cursor..].find(&n_upper) {
+            let abs = cursor + pos;
+            let prev_ok = abs == 0
+                || !(slice.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    || slice.as_bytes()[abs - 1] == b'_');
+            let end = abs + needle.len();
+            let next_ok = end == slice.len()
+                || !(slice.as_bytes()[end].is_ascii_alphanumeric()
+                    || slice.as_bytes()[end] == b'_');
+            if prev_ok && next_ok {
+                out.push_str(&slice[cursor..abs]);
+                out.push_str(replacement);
+                cursor = end;
+            } else {
+                let step = slice[abs..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&slice[cursor..abs + step]);
+                cursor = abs + step;
+            }
+        }
+        out.push_str(&slice[cursor..]);
     }
-    out.push_str(&haystack[cursor..]);
     out
 }
 
@@ -1194,13 +1775,53 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_transaction_controls_are_rejected() {
+    fn scanner_handles_comments_double_quotes_and_utf8_escapes() {
+        let sql = "/* ? */ /* don't */ SELECT \"?\", ?, -- ?\n ?, '\\€'";
+        assert_eq!(count_placeholders(sql), 2);
+        assert_eq!(
+            replace_placeholders(sql),
+            "/* ? */ /* don't */ SELECT \"?\", $p1, -- ?\n $p2, '\\€'"
+        );
+    }
+
+    #[test]
+    fn rejects_unquoted_dollar_params_and_multi_statements() {
+        assert!(matches!(
+            plan_sql("SELECT * FROM users WHERE id = $p1"),
+            SqlPlan::Unsupported(_)
+        ));
+        assert!(matches!(
+            plan_sql("SELECT * FROM users WHERE id = 1; DROP TABLE users"),
+            SqlPlan::Unsupported(_)
+        ));
+        // Dollar signs and semicolons inside string literals remain allowed.
+        assert_eq!(
+            plan_sql("SELECT * FROM users WHERE note = '$p1;ok'"),
+            SqlPlan::Hpql("GET users WHERE note = '$p1;ok' SELECT *;".to_owned())
+        );
+    }
+
+    #[test]
+    fn unsupported_transaction_and_locking_controls_are_rejected() {
         for sql in [
             "SET autocommit=0",
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION READ ONLY",
             "ROLLBACK TO SAVEPOINT x",
             "START TRANSACTION READ ONLY",
         ] {
-            assert_eq!(plan_sql(sql), SqlPlan::UnsupportedTransaction);
+            assert_eq!(plan_sql(sql), SqlPlan::UnsupportedTransaction, "{sql}");
+        }
+        for sql in [
+            "LOCK TABLES users WRITE",
+            "UNLOCK TABLES",
+            "ALTER TABLE users MODIFY COLUMN name VARCHAR(100)",
+            "ALTER TABLE users CHANGE name full_name VARCHAR(100)",
+            "ALTER TABLE users ADD CONSTRAINT uq UNIQUE (email)",
+            "ALTER TABLE users DROP FOREIGN KEY fk_org",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, age INT, CHECK (age >= 0))",
+        ] {
+            assert!(matches!(plan_sql(sql), SqlPlan::Unsupported(_)), "{sql}");
         }
     }
 
@@ -1210,6 +1831,82 @@ mod tests {
         assert_eq!(
             plan_sql(sql),
             SqlPlan::Hpql("GET `repository` WHERE `owner_id` = $p1 ORDER BY `id` DESC LIMIT 20 OFFSET 10 SELECT `id`, `name`;".to_owned())
+        );
+    }
+
+    #[test]
+    fn qualifier_stripping_preserves_string_literals_and_prefix_identifiers() {
+        let sel = "SELECT user.id, 'user.admin@x.com', super_user.tag FROM user WHERE user.email = 'user.admin@x.com' AND note = 'COUNT(1)'";
+        assert_eq!(
+            plan_sql(sel),
+            SqlPlan::Hpql(
+                "GET user WHERE email = 'user.admin@x.com' AND note = 'COUNT(1)' SELECT id, 'user.admin@x.com', super_user.tag;"
+                    .to_owned()
+            )
+        );
+        let upd = "UPDATE `user` SET `user`.`email` = '`user`.admin@x.com' WHERE `user`.`id` = ?";
+        assert_eq!(
+            plan_sql(upd),
+            SqlPlan::Hpql(
+                "UPDATE `user` WHERE `id` = $p1 SET `email` = '`user`.admin@x.com';".to_owned()
+            )
+        );
+        let bare_upd = "UPDATE `user` SET active = 0";
+        assert_eq!(
+            plan_sql(bare_upd),
+            SqlPlan::Hpql("UPDATE `user` SCAN WHERE true SET active = 0;".to_owned())
+        );
+        let bare_del = "DELETE FROM `user`";
+        assert_eq!(
+            plan_sql(bare_del),
+            SqlPlan::Hpql("DELETE `user` SCAN WHERE true;".to_owned())
+        );
+    }
+
+    #[test]
+    fn information_schema_only_triggers_on_top_level_select_from() {
+        assert_eq!(
+            plan_sql("INSERT INTO logs (msg) VALUES ('INFORMATION_SCHEMA.TABLES')"),
+            SqlPlan::Hpql("PUT logs { msg: 'INFORMATION_SCHEMA.TABLES' };".to_owned())
+        );
+        assert_eq!(
+            plan_sql("SELECT 'INFORMATION_SCHEMA.COLUMNS' FROM logs"),
+            SqlPlan::Hpql("GET logs SELECT 'INFORMATION_SCHEMA.COLUMNS';".to_owned())
+        );
+        assert_eq!(
+            plan_sql(
+                "SELECT `COLUMN_NAME` FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_NAME` = 'user'"
+            ),
+            SqlPlan::InfoColumns {
+                select_cols: vec!["COLUMN_NAME".to_owned()],
+                table_filter: Some("user".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_identifier_injection_in_use_show_and_ddl() {
+        for sql in [
+            "USE `db`; DROP DATABASE prod`",
+            "SHOW COLUMNS FROM `tbl`; DROP TABLE x`",
+            "SHOW INDEXES FROM `a.b`",
+            "ALTER TABLE `t`; DROP TABLE x` ADD COLUMN c INT",
+            "CREATE TABLE `t`; DROP TABLE x` (id BIGINT PRIMARY KEY)",
+            "DROP INDEX `idx`; DROP TABLE x` ON `t`",
+        ] {
+            assert!(matches!(plan_sql(sql), SqlPlan::Unsupported(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn translates_table_level_unique_and_constraint_primary_key() {
+        let sql = "CREATE TABLE `users` (`id` BIGINT, `email` VARCHAR(255), CONSTRAINT `pk_u` PRIMARY KEY (`id`), UNIQUE (`email`))";
+        assert_eq!(
+            plan_sql(sql),
+            SqlPlan::Hpql(
+                "TABLE `users` { `id` i64 PRIMARY KEY, `email` str?, UNIQUE `uq_email` (`email`) };"
+                    .to_owned()
+            )
         );
     }
 
@@ -1270,6 +1967,13 @@ mod tests {
         assert_eq!(
             count_placeholders("SELECT * FROM t WHERE a = ? AND b = 'why?' AND c = ?"),
             2
+        );
+        assert_eq!(
+            plan_sql("SELECT @@max_allowed_packet"),
+            SqlPlan::SystemSelect {
+                columns: vec!["@@max_allowed_packet".to_owned()],
+                values: vec![SystemValue::Literal("8388608".to_owned())],
+            }
         );
     }
 

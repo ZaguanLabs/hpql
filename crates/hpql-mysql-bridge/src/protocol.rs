@@ -21,7 +21,8 @@ const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
 
-const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+pub(crate) const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
+pub(crate) const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 const CHARSET_UTF8MB4: u16 = 45;
 const CHARSET_BINARY: u16 = 63;
 
@@ -32,6 +33,7 @@ pub(crate) const COM_QUERY: u8 = 0x03;
 pub(crate) const COM_PING: u8 = 0x0E;
 pub(crate) const COM_STMT_PREPARE: u8 = 0x16;
 pub(crate) const COM_STMT_EXECUTE: u8 = 0x17;
+pub(crate) const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 pub(crate) const COM_STMT_CLOSE: u8 = 0x19;
 pub(crate) const COM_STMT_RESET: u8 = 0x1A;
 
@@ -93,20 +95,39 @@ pub(crate) async fn read_packet_header<R: AsyncRead + Unpin>(
     Ok(Some((header[3], len)))
 }
 
+const READ_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Reads a packet body incrementally in bounded 64 KiB chunks so a malicious client
+/// declaring an 8 MiB header without sending bytes cannot force eager allocation.
 pub(crate) async fn read_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     len: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut payload).await?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut payload = Vec::with_capacity(len.min(READ_CHUNK_SIZE));
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let n = reader.read(&mut chunk[..to_read]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated MySQL packet body",
+            ));
+        }
+        payload.extend_from_slice(&chunk[..n]);
+        remaining -= n;
     }
     Ok(payload)
 }
 
-/// Writes a single `MySQL` packet with the given sequence ID and payload.
+/// Writes a single `MySQL` packet without flushing so multi-packet responses
+/// coalesce cleanly into buffered writes.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
+async fn write_packet_unflushed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     seq: u8,
     payload: &[u8],
@@ -125,7 +146,16 @@ pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
         seq,
     ];
     writer.write_all(&header).await?;
-    writer.write_all(payload).await?;
+    writer.write_all(payload).await
+}
+
+/// Writes a single `MySQL` packet with the given sequence ID and payload and flushes.
+pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_packet_unflushed(writer, seq, payload).await?;
     writer.flush().await
 }
 
@@ -214,22 +244,36 @@ pub(crate) async fn write_ok<W: AsyncWrite + Unpin>(
     seq: u8,
     affected_rows: u64,
     last_insert_id: u64,
+    status_flags: u16,
 ) -> io::Result<()> {
     let mut p = Vec::with_capacity(16);
     p.push(0x00); // OK header
     put_lenenc_int(&mut p, affected_rows);
     put_lenenc_int(&mut p, last_insert_id);
-    p.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    p.extend_from_slice(&status_flags.to_le_bytes());
     p.extend_from_slice(&0u16.to_le_bytes()); // warnings
     write_packet(writer, seq, &p).await
 }
 
-pub(crate) async fn write_eof<W: AsyncWrite + Unpin>(writer: &mut W, seq: u8) -> io::Result<()> {
+async fn write_eof_unflushed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    status_flags: u16,
+) -> io::Result<()> {
     let mut p = Vec::with_capacity(5);
     p.push(0xFE);
     p.extend_from_slice(&0u16.to_le_bytes()); // warnings
-    p.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
-    write_packet(writer, seq, &p).await
+    p.extend_from_slice(&status_flags.to_le_bytes());
+    write_packet_unflushed(writer, seq, &p).await
+}
+
+pub(crate) async fn write_eof<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    seq: u8,
+    status_flags: u16,
+) -> io::Result<()> {
+    write_eof_unflushed(writer, seq, status_flags).await?;
+    writer.flush().await
 }
 
 pub(crate) async fn write_err<W: AsyncWrite + Unpin>(
@@ -319,21 +363,22 @@ pub(crate) async fn write_text_resultset<W: AsyncWrite + Unpin>(
     schema: &str,
     columns: &[String],
     rows: &[Row],
+    status_flags: u16,
 ) -> io::Result<()> {
     let col_types = infer_column_types(columns, rows);
 
     let mut count_pkt = Vec::with_capacity(9);
     put_lenenc_int(&mut count_pkt, columns.len() as u64);
-    write_packet(writer, seq, &count_pkt).await?;
+    write_packet_unflushed(writer, seq, &count_pkt).await?;
     seq = seq.wrapping_add(1);
 
     for (name, &ty) in columns.iter().zip(&col_types) {
         let def = encode_column_def(schema, name, ty);
-        write_packet(writer, seq, &def).await?;
+        write_packet_unflushed(writer, seq, &def).await?;
         seq = seq.wrapping_add(1);
     }
 
-    write_eof(writer, seq).await?;
+    write_eof_unflushed(writer, seq, status_flags).await?;
     seq = seq.wrapping_add(1);
 
     for row in rows {
@@ -358,11 +403,11 @@ pub(crate) async fn write_text_resultset<W: AsyncWrite + Unpin>(
                 other => put_lenenc_str(&mut buf, &format!("{other:?}")),
             }
         }
-        write_packet(writer, seq, &buf).await?;
+        write_packet_unflushed(writer, seq, &buf).await?;
         seq = seq.wrapping_add(1);
     }
 
-    write_eof(writer, seq).await
+    write_eof(writer, seq, status_flags).await
 }
 
 /// Sends `COM_STMT_PREPARE_OK` plus dummy parameter definitions for each `?` placeholder.
@@ -371,6 +416,7 @@ pub(crate) async fn write_stmt_prepare_ok<W: AsyncWrite + Unpin>(
     mut seq: u8,
     stmt_id: u32,
     num_params: u16,
+    status_flags: u16,
 ) -> io::Result<()> {
     let mut p = Vec::with_capacity(12);
     p.push(0x00); // OK
@@ -379,16 +425,18 @@ pub(crate) async fn write_stmt_prepare_ok<W: AsyncWrite + Unpin>(
     p.extend_from_slice(&num_params.to_le_bytes());
     p.push(0x00); // reserved
     p.extend_from_slice(&0u16.to_le_bytes()); // warnings
-    write_packet(writer, seq, &p).await?;
+    write_packet_unflushed(writer, seq, &p).await?;
     seq = seq.wrapping_add(1);
 
     if num_params > 0 {
         for _ in 0..num_params {
             let def = encode_column_def("", "?", MYSQL_TYPE_VAR_STRING);
-            write_packet(writer, seq, &def).await?;
+            write_packet_unflushed(writer, seq, &def).await?;
             seq = seq.wrapping_add(1);
         }
-        write_eof(writer, seq).await?;
+        write_eof(writer, seq, status_flags).await?;
+    } else {
+        writer.flush().await?;
     }
     Ok(())
 }
@@ -398,6 +446,7 @@ pub(crate) fn decode_stmt_execute_params(
     payload: &[u8],
     num_params: usize,
     cached_types: &mut Vec<(u8, bool)>,
+    long_data: &std::collections::HashMap<u16, Vec<u8>>,
 ) -> io::Result<Vec<Value>> {
     // payload starts right after COM_STMT_EXECUTE byte:
     // stmt_id(4) + flags(1) + iteration_count(4) = 9 bytes
@@ -452,6 +501,22 @@ pub(crate) fn decode_stmt_execute_params(
             .get(i)
             .copied()
             .unwrap_or((MYSQL_TYPE_VAR_STRING, false));
+        if let Ok(param_id) = u16::try_from(i)
+            && let Some(data) = long_data.get(&param_id)
+        {
+            if matches!(
+                ty,
+                MYSQL_TYPE_TINY_BLOB
+                    | MYSQL_TYPE_MEDIUM_BLOB
+                    | MYSQL_TYPE_LONG_BLOB
+                    | MYSQL_TYPE_BLOB
+            ) {
+                out.push(Value::Bytes(data.clone()));
+            } else {
+                out.push(Value::Str(String::from_utf8_lossy(data).into_owned()));
+            }
+            continue;
+        }
         let val = decode_binary_value(payload, &mut pos, ty, unsigned)?;
         out.push(val);
     }
@@ -493,7 +558,18 @@ fn decode_binary_value(
         }
         MYSQL_TYPE_LONGLONG => {
             let bytes = read_exact_bytes::<8>(payload, pos)?;
-            Ok(Value::I64(i64::from_le_bytes(bytes)))
+            if unsigned {
+                let u = u64::from_le_bytes(bytes);
+                let n = i64::try_from(u).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsigned 64-bit integer exceeds signed i64 range",
+                    )
+                })?;
+                Ok(Value::I64(n))
+            } else {
+                Ok(Value::I64(i64::from_le_bytes(bytes)))
+            }
         }
         MYSQL_TYPE_FLOAT => {
             let bytes = read_exact_bytes::<4>(payload, pos)?;
@@ -517,9 +593,15 @@ fn decode_binary_value(
         }
         MYSQL_TYPE_TIME => {
             let len = usize::from(read_u8(payload, pos)?);
-            let end = pos.saturating_add(len).min(payload.len());
-            *pos = end;
-            Ok(Value::Str("00:00:00".to_owned()))
+            if len > payload.len().saturating_sub(*pos) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated binary TIME parameter",
+                ));
+            }
+            let raw = &payload[*pos..*pos + len];
+            *pos += len;
+            Ok(Value::Str(format_binary_time(raw)?))
         }
         MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
             let len = usize::try_from(read_lenenc_int(payload, pos)?).unwrap_or(0);
@@ -573,6 +655,32 @@ fn format_binary_datetime(raw: &[u8]) -> String {
     }
 }
 
+fn format_binary_time(raw: &[u8]) -> io::Result<String> {
+    if raw.is_empty() {
+        return Ok("00:00:00".to_owned());
+    }
+    if raw.len() != 8 && raw.len() != 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid binary TIME length",
+        ));
+    }
+    let sign = if raw[0] != 0 { "-" } else { "" };
+    let days = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
+    let total_hours = u64::from(days) * 24 + u64::from(raw[5]);
+    let min = raw[6];
+    let sec = raw[7];
+    if raw.len() == 12 {
+        let micros = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if micros > 0 {
+            return Ok(format!(
+                "{sign}{total_hours:02}:{min:02}:{sec:02}.{micros:06}"
+            ));
+        }
+    }
+    Ok(format!("{sign}{total_hours:02}:{min:02}:{sec:02}"))
+}
+
 /// Sends a full `COM_STMT_EXECUTE` **binary-protocol** resultset.
 pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -580,21 +688,22 @@ pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
     schema: &str,
     columns: &[String],
     rows: &[Row],
+    status_flags: u16,
 ) -> io::Result<()> {
     let col_types = infer_column_types(columns, rows);
 
     let mut count_pkt = Vec::with_capacity(9);
     put_lenenc_int(&mut count_pkt, columns.len() as u64);
-    write_packet(writer, seq, &count_pkt).await?;
+    write_packet_unflushed(writer, seq, &count_pkt).await?;
     seq = seq.wrapping_add(1);
 
     for (name, &ty) in columns.iter().zip(&col_types) {
         let def = encode_column_def(schema, name, ty);
-        write_packet(writer, seq, &def).await?;
+        write_packet_unflushed(writer, seq, &def).await?;
         seq = seq.wrapping_add(1);
     }
 
-    write_eof(writer, seq).await?;
+    write_eof_unflushed(writer, seq, status_flags).await?;
     seq = seq.wrapping_add(1);
 
     let bitmap_len = (columns.len() + 9) / 8;
@@ -614,11 +723,11 @@ pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
             encode_binary_cell(&mut buf, ty, val);
         }
 
-        write_packet(writer, seq, &buf).await?;
+        write_packet_unflushed(writer, seq, &buf).await?;
         seq = seq.wrapping_add(1);
     }
 
-    write_eof(writer, seq).await
+    write_eof(writer, seq, status_flags).await
 }
 
 fn encode_binary_cell(buf: &mut Vec<u8>, ty: u8, val: &Value) {
@@ -897,6 +1006,53 @@ mod tests {
         assert_eq!(
             format_binary_datetime(&buf[1..]),
             "2000-03-01 14:30:05.123000"
+        );
+    }
+
+    #[test]
+    fn unsigned_longlong_overflow_and_binary_time_decode_safely() {
+        let mut types = Vec::new();
+        let empty = std::collections::HashMap::new();
+
+        // Unsigned u64::MAX must fail instead of wrapping negative.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes()); // stmt_id
+        payload.push(0); // flags
+        payload.extend_from_slice(&1u32.to_le_bytes()); // iter
+        payload.push(0); // null bitmap
+        payload.push(1); // new_params_bound
+        payload.push(MYSQL_TYPE_LONGLONG);
+        payload.push(0x80); // unsigned flag
+        payload.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_stmt_execute_params(&payload, 1, &mut types, &empty).is_err());
+
+        // Unsigned i64::MAX succeeds.
+        let mut ok_payload = payload[..payload.len() - 8].to_vec();
+        ok_payload.extend_from_slice(&(i64::MAX as u64).to_le_bytes());
+        assert_eq!(
+            decode_stmt_execute_params(&ok_payload, 1, &mut types, &empty).unwrap(),
+            vec![Value::I64(i64::MAX)]
+        );
+
+        // MYSQL_TYPE_TIME decodes negative multi-day durations with micros accurately.
+        let mut time_payload = Vec::new();
+        time_payload.extend_from_slice(&1u32.to_le_bytes());
+        time_payload.push(0);
+        time_payload.extend_from_slice(&1u32.to_le_bytes());
+        time_payload.push(0);
+        time_payload.push(1);
+        time_payload.push(MYSQL_TYPE_TIME);
+        time_payload.push(0);
+        time_payload.push(12); // len
+        time_payload.push(1); // negative
+        time_payload.extend_from_slice(&2u32.to_le_bytes()); // 2 days = 48h
+        time_payload.push(3); // +3h = 51h
+        time_payload.push(4); // 4m
+        time_payload.push(5); // 5s
+        time_payload.extend_from_slice(&650_000u32.to_le_bytes());
+        assert_eq!(
+            decode_stmt_execute_params(&time_payload, 1, &mut types, &empty).unwrap(),
+            vec![Value::Str("-51:04:05.650000".into())]
         );
     }
 }
