@@ -27,7 +27,8 @@ pub(crate) fn generate_typescript(schema_ddl: &str) -> Result<(usize, String), H
     out.push_str("export interface HpqlSchema {\n");
     for tbl in &tables {
         let iface = to_pascal_case(&tbl.name);
-        let _ = writeln!(out, "  {}: {iface};", tbl.name);
+        let key = format_ts_prop_key(&tbl.name);
+        let _ = writeln!(out, "  {key}: {iface};");
     }
     out.push_str("}\n");
 
@@ -40,9 +41,46 @@ fn emit_table_interface(tbl: &TableDef, out: &mut String) {
     for col in &tbl.columns {
         let ts_ty = map_col_type(&col.col_type);
         let null_union = if col.nullable { " | null" } else { "" };
-        let _ = writeln!(out, "  {}: {ts_ty}{null_union};", col.name);
+        let key = format_ts_prop_key(&col.name);
+        let _ = writeln!(out, "  {key}: {ts_ty}{null_union};");
     }
     out.push_str("}\n\n");
+}
+
+fn format_ts_prop_key(name: &str) -> String {
+    let mut chars = name.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '$'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
+    if valid_ident {
+        name.to_owned()
+    } else {
+        quote_ts_single_string(name)
+    }
+}
+
+fn quote_ts_single_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn map_col_type(ty: &ColumnType) -> String {
@@ -64,7 +102,7 @@ fn map_col_type(ty: &ColumnType) -> String {
         ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_) => "Uint8Array".to_owned(),
         ColumnType::Enum(variants) => variants
             .iter()
-            .map(|v| format!("'{v}'"))
+            .map(|v| quote_ts_single_string(v))
             .collect::<Vec<_>>()
             .join(" | "),
         ColumnType::VecF32(_) | ColumnType::VecF16(_) => "number[]".to_owned(),
@@ -74,14 +112,8 @@ fn map_col_type(ty: &ColumnType) -> String {
 }
 
 fn to_pascal_case(name: &str) -> String {
-    if !name.contains('_') && !name.contains('-') {
-        let mut chars = name.chars();
-        return match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => String::new(),
-        };
-    }
-    name.split(['_', '-'])
+    let raw: String = name
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '$'))
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -90,7 +122,14 @@ fn to_pascal_case(name: &str) -> String {
                 None => String::new(),
             }
         })
-        .collect()
+        .collect();
+    if raw.is_empty() {
+        "_Table".to_owned()
+    } else if raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{raw}")
+    } else {
+        raw
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +154,25 @@ mod tests {
         assert!(ts.contains("role: 'member' | 'admin';"));
         assert!(ts.contains("embedding: number[];"));
         assert!(ts.contains("export interface HpqlSchema {"));
+        Ok(())
+    }
+
+    #[test]
+    fn escapes_malicious_enum_variants_and_non_ident_keys() -> Result<(), HpqlError> {
+        let ddl = r"
+            TABLE `user-items` {
+                id i64 PRIMARY KEY,
+                `my-field` enum('ok', 'a\' | any;\nexport const pwned = 1; //')
+            };
+        ";
+        let (count, ts) = generate_typescript(ddl)?;
+        assert_eq!(count, 1);
+        assert!(ts.contains("export interface UserItems {"));
+        assert!(
+            ts.contains("'my-field': 'ok' | 'a\\' | any;\\nexport const pwned = 1; //';"),
+            "{ts}"
+        );
+        assert!(ts.contains("'user-items': UserItems;"));
         Ok(())
     }
 }

@@ -168,13 +168,40 @@ fn parse_model_block(
     }
 }
 
+fn is_valid_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident.len() <= 128
+        && !ident
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '`' | '.' | ':' | ';'))
+}
+
+fn escape_hpql_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn emit_model_ddl(
     model: &ParsedModel,
     enums: &BTreeMap<String, Vec<String>>,
     model_names: &std::collections::HashSet<&str>,
     report: &mut PrismaImportReport,
 ) {
-    let _ = writeln!(report.ddl, "TABLE {} {{", model.name);
+    if !is_valid_ident(&model.name) {
+        return;
+    }
+    let _ = writeln!(report.ddl, "TABLE `{}` {{", model.name);
     let mut items = Vec::new();
     let mut has_pk = false;
 
@@ -183,10 +210,13 @@ fn emit_model_ddl(
         if field.is_list || model_names.contains(field.raw_type.as_str()) {
             continue;
         }
+        if !is_valid_ident(&field.name) {
+            continue;
+        }
 
         let hpql_type = map_prisma_type(field, enums);
         let null_suffix = if field.nullable { "?" } else { "" };
-        let mut def = format!("  {} {hpql_type}{null_suffix}", field.name);
+        let mut def = format!("  `{}` {hpql_type}{null_suffix}", field.name);
 
         let is_id = field.attrs.contains("@id");
         let is_unique = field.attrs.contains("@unique");
@@ -204,10 +234,13 @@ fn emit_model_ddl(
             def.push_str(" UNIQUE");
             report.indexes += 1;
         }
-        if let Some(rel) = model.relations.get(&field.name) {
+        if let Some(rel) = model.relations.get(&field.name)
+            && is_valid_ident(&rel.target_model)
+            && is_valid_ident(&rel.target_field)
+        {
             let _ = write!(
                 def,
-                " REFERENCES {}({}) ON DELETE {}",
+                " REFERENCES `{}`(`{}`) ON DELETE {}",
                 rel.target_model, rel.target_field, rel.on_delete
             );
             report.foreign_keys += 1;
@@ -216,27 +249,35 @@ fn emit_model_ddl(
     }
 
     if !has_pk {
-        items.insert(0, "  _hpql_id uuid7 PRIMARY KEY".to_owned());
+        items.insert(0, "  `_hpql_id` uuid7 PRIMARY KEY".to_owned());
     }
 
     if model.composite_ids.len() > 1 {
-        let cols = model.composite_ids.join(", ");
-        items.push(format!("  UNIQUE idx_pk_composite ({cols})"));
-        report.indexes += 1;
+        let cols: Vec<String> = model
+            .composite_ids
+            .iter()
+            .filter(|c| is_valid_ident(c))
+            .map(|c| format!("`{c}`"))
+            .collect();
+        if cols.len() > 1 {
+            items.push(format!("  UNIQUE `idx_pk_composite` ({})", cols.join(", ")));
+            report.indexes += 1;
+        }
     }
 
     for (idx_no, (cols, is_unique)) in model.indexes.iter().enumerate() {
         let clean_cols: Vec<String> = cols
             .iter()
             .map(|c| c.split('(').next().unwrap_or(c).trim().to_owned())
-            .filter(|c| !c.is_empty())
+            .filter(|c| is_valid_ident(c))
+            .map(|c| format!("`{c}`"))
             .collect();
         if clean_cols.is_empty() {
             continue;
         }
         let kw = if *is_unique { "UNIQUE" } else { "INDEX" };
         let idx_name = format!("idx_{}_{idx_no}", model.name.to_ascii_lowercase());
-        items.push(format!("  {kw} {idx_name} ({})", clean_cols.join(", ")));
+        items.push(format!("  {kw} `{idx_name}` ({})", clean_cols.join(", ")));
         report.indexes += 1;
     }
 
@@ -246,7 +287,10 @@ fn emit_model_ddl(
 
 fn map_prisma_type(field: &ParsedField, enums: &BTreeMap<String, Vec<String>>) -> String {
     if let Some(variants) = enums.get(&field.raw_type) {
-        let quoted: Vec<String> = variants.iter().map(|v| format!("'{v}'")).collect();
+        let quoted: Vec<String> = variants
+            .iter()
+            .map(|v| format!("'{}'", escape_hpql_str(v)))
+            .collect();
         return format!("enum({})", quoted.join(", "));
     }
     if field.attrs.contains("@db.Date") && !field.attrs.contains("@db.DateTime") {
@@ -357,6 +401,25 @@ mod tests {
 
         let stmts = hpql_lang::parse_program(&report.ddl)?;
         assert_eq!(stmts.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn prisma_import_quotes_keywords_and_skips_unsafe_identifiers()
+    -> Result<(), hpql_core::HpqlError> {
+        let prisma = r"
+            model Order {
+              id     Int    @id
+              select String
+              group  String
+            }
+            model Bad`Name {
+              id Int @id
+            }
+        ";
+        let report = translate_prisma_schema(prisma);
+        let stmts = hpql_lang::parse_program(&report.ddl)?;
+        assert_eq!(stmts.len(), 1);
         Ok(())
     }
 }

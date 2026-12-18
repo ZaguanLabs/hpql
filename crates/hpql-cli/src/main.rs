@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use hpql_client::{Client, ClientConfig, Endpoint};
 use hpql_crypto::MasterKey;
 use hpql_engine::{Engine, Params, QueryResult, Session};
-use hpql_lang::{parse_program, tokenize};
+use hpql_lang::{parse_program, split_statements, tokenize};
 use hpql_storage::RedbStorage;
 use hpql_wire::QueryResponse;
 
@@ -582,6 +582,9 @@ async fn handle_import_ndjson(
     chunk_size: usize,
     verify: bool,
 ) -> Result<()> {
+    if verify {
+        crate::dump::validate_dump_ident(table)?;
+    }
     let file =
         fs::File::open(input).with_context(|| format!("failed to open `{}`", input.display()))?;
     let reader = io::BufReader::new(file);
@@ -703,22 +706,22 @@ async fn handle_import(args: &CliArgs, source: &ImportSource) -> Result<()> {
                     started.elapsed().as_secs_f64()
                 );
             } else {
+                let stmt_slices = split_statements(&script)?;
+                if stmt_slices.len() != stmts.len() {
+                    bail!(
+                        "script statement count mismatch (parsed {}, split {})",
+                        stmts.len(),
+                        stmt_slices.len()
+                    );
+                }
                 let mut client = Client::connect(&build_client_config(args)).await?;
-                let mut count = 0usize;
-                for raw in script.split(';') {
-                    let s = raw.trim();
-                    if s.is_empty()
-                        || s.lines()
-                            .all(|l| l.trim().is_empty() || l.trim().starts_with("--"))
-                    {
-                        continue;
-                    }
-                    let _ = client.query(s, HashMap::new()).await?;
-                    count += 1;
+                for stmt_src in &stmt_slices {
+                    let _ = client.query(stmt_src, HashMap::new()).await?;
                 }
                 client.close().await?;
                 println!(
-                    "Imported {count} HPQL statements to server from `{}` in {:.3}s",
+                    "Imported {} HPQL statements to server from `{}` in {:.3}s",
+                    stmt_slices.len(),
                     input.display(),
                     started.elapsed().as_secs_f64()
                 );
@@ -1030,18 +1033,20 @@ async fn handle_migrate(args: &CliArgs, schema: &Path) -> Result<()> {
         }
         println!("Applied {} statements locally", stmts.len());
     } else {
+        let stmt_slices = split_statements(&ddl)?;
+        if stmt_slices.len() != stmts.len() {
+            bail!(
+                "migration statement count mismatch (parsed {}, split {})",
+                stmts.len(),
+                stmt_slices.len()
+            );
+        }
         let mut client = Client::connect(&build_client_config(args)).await?;
-        let mut applied = 0usize;
-        for raw_stmt in ddl.split(';') {
-            let s = raw_stmt.trim();
-            if s.is_empty() {
-                continue;
-            }
-            let _ = client.query(s, HashMap::new()).await?;
-            applied += 1;
+        for stmt_src in &stmt_slices {
+            let _ = client.query(stmt_src, HashMap::new()).await?;
         }
         client.close().await?;
-        println!("Applied {applied} statements to server");
+        println!("Applied {} statements to server", stmt_slices.len());
     }
     Ok(())
 }

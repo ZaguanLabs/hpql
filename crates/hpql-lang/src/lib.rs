@@ -292,6 +292,19 @@ fn lex_number(input: &str, bytes: &[u8], start: usize) -> (Token, usize) {
             i += 1;
         }
     }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp = i + 1;
+        if exp < bytes.len() && matches!(bytes[exp], b'+' | b'-') {
+            exp += 1;
+        }
+        if exp < bytes.len() && bytes[exp].is_ascii_digit() {
+            is_float = true;
+            i = exp + 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
     let text = input[start..i].to_owned();
     let kind = if is_float {
         TokenKind::FloatLit(text)

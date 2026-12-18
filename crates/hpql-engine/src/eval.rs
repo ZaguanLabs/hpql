@@ -389,10 +389,58 @@ fn eval_func(
                 }),
             }
         }
+        "unhex" => {
+            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: "unhex() expects 1 argument".to_owned(),
+            })?;
+            match eval_expr(arg, row, params)? {
+                Value::Null => Ok(Value::Null),
+                Value::Str(s) => decode_hex_value(&s),
+                other => Err(HpqlError::TypeMismatch {
+                    expected: "hex str".to_owned(),
+                    actual: format!("{other:?}"),
+                }),
+            }
+        }
         _ => Err(HpqlError::Syntax {
             offset: 0,
             message: format!("unknown function `{name}`"),
         }),
+    }
+}
+
+fn decode_hex_value(s: &str) -> Result<Value, HpqlError> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(HpqlError::TypeMismatch {
+            expected: "even-length hex string".to_owned(),
+            actual: format!("len {}", bytes.len()),
+        });
+    }
+    let out_len = bytes.len() / 2;
+    charge(out_len, 1)?;
+    let mut out = Vec::with_capacity(out_len);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| HpqlError::TypeMismatch {
+            expected: "hex digit".to_owned(),
+            actual: format!("{:?}", pair[0] as char),
+        })?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| HpqlError::TypeMismatch {
+            expected: "hex digit".to_owned(),
+            actual: format!("{:?}", pair[1] as char),
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(Value::Bytes(out))
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

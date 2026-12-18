@@ -19,7 +19,7 @@ pub(crate) struct MariadbImportReport {
 pub(crate) fn translate_mariadb_dump(sql: &str) -> MariadbImportReport {
     let mut report = MariadbImportReport::default();
 
-    for stmt in sql.split(';') {
+    for stmt in split_sql_statements(sql) {
         let trimmed = stmt.trim();
         let upper = trimmed.to_ascii_uppercase();
         if upper.contains("CREATE TRIGGER") {
@@ -57,16 +57,154 @@ pub(crate) fn translate_mariadb_dump(sql: &str) -> MariadbImportReport {
     report
 }
 
+fn is_valid_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident.len() <= 128
+        && !ident
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '`' | '.' | ':' | ';'))
+}
+
+fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    } else if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b';' => {
+                out.push(&sql[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < sql.len() {
+        out.push(&sql[start..]);
+    }
+    out
+}
+
+fn find_matching_paren(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            i += after_open[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    } else if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn parse_create_table(block: &str, warnings: &mut Vec<String>) -> Option<(String, usize, usize)> {
     let open = block.find('(')?;
-    let close = block.rfind(')')?;
+    let close_rel = find_matching_paren(block.get(open + 1..)?)?;
     let header = &block[..open];
     let table_name = header
         .split_whitespace()
         .last()?
         .trim_matches('`')
         .to_owned();
-    let body = &block[open + 1..close];
+    if !is_valid_ident(&table_name) {
+        warnings.push(format!(
+            "skipped table with unsafe identifier `{}`",
+            table_name.escape_debug()
+        ));
+        return None;
+    }
+    let body = &block[open + 1..open + 1 + close_rel];
 
     let mut pk_cols: Vec<String> = Vec::new();
     let mut cols = Vec::new();
@@ -167,6 +305,12 @@ fn parse_column_line<'a>(
 ) -> Option<(String, String, hpql_lang::mysql::ColumnOptions<'a>)> {
     let mut parts = line.split_whitespace();
     let name = parts.next()?.trim_matches('`').to_owned();
+    if !is_valid_ident(&name) {
+        warnings.push(format!(
+            "skipped column with unsafe identifier on `{table}`"
+        ));
+        return None;
+    }
     let raw_type = parts.next()?.to_ascii_lowercase();
 
     let hpql_ty = if raw_type.starts_with("tinyint(1)") {
@@ -212,11 +356,15 @@ fn parse_column_line<'a>(
 
 fn extract_index_name(line: &str) -> Option<String> {
     let before_paren = line.split('(').next()?;
-    let name = before_paren.split_whitespace().last()?.trim_matches('`');
-    if name.is_empty() {
-        None
+    let name = before_paren
+        .split_whitespace()
+        .last()?
+        .trim_matches('`')
+        .replace('-', "_");
+    if is_valid_ident(&name) {
+        Some(name)
     } else {
-        Some(name.replace('-', "_"))
+        None
     }
 }
 
@@ -254,7 +402,7 @@ fn extract_paren_cols(line: &str) -> Vec<String> {
                 .trim()
                 .to_owned()
         })
-        .filter(|c| !c.is_empty())
+        .filter(|c| is_valid_ident(c))
         .collect()
 }
 
@@ -269,6 +417,9 @@ fn parse_fk_line(line: &str) -> Option<(String, String, String, &'static str)> {
     let after_ref = line[ref_pos + "REFERENCES".len()..].trim();
     let ref_open = after_ref.find('(')?;
     let target_table = after_ref[..ref_open].trim().trim_matches('`').to_owned();
+    if !is_valid_ident(&target_table) {
+        return None;
+    }
     let target_col = extract_paren_cols(&after_ref[ref_open..])
         .into_iter()
         .next()?;
@@ -309,6 +460,27 @@ mod tests {
         assert_eq!(report.foreign_keys, 1);
         let stmts = hpql_lang::parse_program(&report.ddl)?;
         assert_eq!(stmts.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_parens_comments_and_unsafe_idents_never_panic_or_inject()
+    -> Result<(), hpql_core::HpqlError> {
+        let broken = "CREATE TABLE t ) ( ; CREATE TABLE `bad`id` (id INT);";
+        let report = translate_mariadb_dump(broken);
+        assert_eq!(report.tables, 0);
+
+        let with_comment = r"
+            CREATE TABLE `notes` (
+              `id` bigint NOT NULL,
+              `body` varchar(255) NOT NULL COMMENT 'a; b(c)',
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB COMMENT='trailing (paren); test';
+        ";
+        let ok = translate_mariadb_dump(with_comment);
+        assert_eq!(ok.tables, 1);
+        let stmts = hpql_lang::parse_program(&ok.ddl)?;
+        assert_eq!(stmts.len(), 1);
         Ok(())
     }
 }

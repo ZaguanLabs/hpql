@@ -22,6 +22,22 @@ pub(crate) struct DumpOptions {
     pub data_only: bool,
 }
 
+/// Validates an identifier before interpolating it into generated HPQL or SQL.
+pub(crate) fn validate_dump_ident(ident: &str) -> Result<&str> {
+    if ident.is_empty()
+        || ident.len() > 128
+        || ident
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '`' | '.' | ':'))
+    {
+        bail!(
+            "refusing to emit unsafe identifier `{}`",
+            ident.escape_debug()
+        );
+    }
+    Ok(ident)
+}
+
 /// Dumps one or all databases into a portable `.hpql` script (DDL + `PUT` statements).
 pub(crate) fn dump_to_hpql(engine: &Engine, opts: &DumpOptions) -> Result<(usize, usize, String)> {
     let catalog = engine.catalog_snapshot()?;
@@ -61,12 +77,13 @@ pub(crate) fn dump_to_hpql(engine: &Engine, opts: &DumpOptions) -> Result<(usize
             bail!("table `{db_name}.{want_tbl}` does not exist");
         }
 
+        validate_dump_ident(&db_name)?;
         let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS `{db_name}`;");
         let _ = writeln!(out, "USE `{db_name}`;\n");
 
         if !opts.data_only {
             for tbl in &selected {
-                out.push_str(&format_table_ddl(tbl));
+                out.push_str(&format_table_ddl(tbl)?);
                 out.push_str("\n\n");
             }
         }
@@ -78,7 +95,7 @@ pub(crate) fn dump_to_hpql(engine: &Engine, opts: &DumpOptions) -> Result<(usize
                 let rows = engine.export_table_rows(&db_name, &tbl.name)?;
                 total_tables += 1;
                 for row in &rows {
-                    out.push_str(&format_put_stmt(tbl, row));
+                    out.push_str(&format_put_stmt(tbl, row)?);
                     out.push('\n');
                     total_rows += 1;
                 }
@@ -148,10 +165,11 @@ pub(crate) fn dump_to_mariadb_local<W: IoWrite>(
         if col_names.is_empty() {
             continue;
         }
+        validate_dump_ident(&tbl.name)?;
         let rows = engine.export_table_rows(db, &tbl.name)?;
         writeln!(out, "DELETE FROM `{}`;", tbl.name)?;
         if !rows.is_empty() {
-            let mut batch = MariaDbInsertBatch::new(&tbl.name, &col_names);
+            let mut batch = MariaDbInsertBatch::new(&tbl.name, &col_names)?;
             for r in &rows {
                 let vals: Vec<Value> = col_names
                     .iter()
@@ -198,6 +216,7 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
     let mut total_rows = 0usize;
 
     for tbl_name in &tables {
+        validate_dump_ident(tbl_name)?;
         writeln!(out, "DELETE FROM `{tbl_name}`;")?;
         let mut offset = 0usize;
         let mut page_size = REMOTE_PAGE_SIZE;
@@ -235,7 +254,7 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
                 if col_names.is_empty() {
                     break;
                 }
-                batch = Some(MariaDbInsertBatch::new(tbl_name, &col_names));
+                batch = Some(MariaDbInsertBatch::new(tbl_name, &col_names)?);
             }
             let fetched = rows.len();
             if let Some(ref mut b) = batch {
@@ -266,8 +285,10 @@ pub(crate) async fn dump_to_mariadb_remote<W: IoWrite>(
 }
 
 fn write_mariadb_header<W: IoWrite>(out: &mut W, db: &str) -> Result<()> {
+    validate_dump_ident(db)?;
     writeln!(out, "-- HPQL -> MariaDB Sync Dump (database `{db}`)")?;
     writeln!(out, "SET NAMES utf8mb4;")?;
+    writeln!(out, "SET time_zone = '+00:00';")?;
     writeln!(out, "SET FOREIGN_KEY_CHECKS = 0;")?;
     writeln!(out, "SET UNIQUE_CHECKS = 0;")?;
     writeln!(out, "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';")?;
@@ -290,14 +311,19 @@ struct MariaDbInsertBatch {
 }
 
 impl MariaDbInsertBatch {
-    fn new(table: &str, columns: &[String]) -> Self {
-        let cols: Vec<String> = columns.iter().map(|c| format!("`{c}`")).collect();
+    fn new(table: &str, columns: &[String]) -> Result<Self> {
+        validate_dump_ident(table)?;
+        let mut cols = Vec::with_capacity(columns.len());
+        for c in columns {
+            validate_dump_ident(c)?;
+            cols.push(format!("`{c}`"));
+        }
         let prefix = format!("INSERT INTO `{table}` ({}) VALUES\n", cols.join(", "));
-        Self {
+        Ok(Self {
             prefix,
             buf: String::new(),
             rows_in_batch: 0,
-        }
+        })
     }
 
     fn push_row<W: IoWrite>(&mut self, values: &[Value], out: &mut W) -> Result<()> {
@@ -368,8 +394,9 @@ fn write_mariadb_literal(out: &mut String, val: &Value) {
             }
         }
         Value::Timestamp(us) => {
-            if *us <= 0 {
-                out.push_str("FROM_UNIXTIME(0)");
+            if *us < 0 {
+                let formatted = format_utc_timestamp(*us);
+                let _ = write!(out, "'{formatted}'");
             } else {
                 let secs = us / 1_000_000;
                 let rem = us % 1_000_000;
@@ -452,12 +479,14 @@ fn topo_sort_tables(tables: &BTreeMap<String, TableDef>) -> Vec<&TableDef> {
     ordered
 }
 
-fn format_table_ddl(tbl: &TableDef) -> String {
+fn format_table_ddl(tbl: &TableDef) -> Result<String> {
+    validate_dump_ident(&tbl.name)?;
     let mut out = String::new();
     let _ = writeln!(out, "TABLE IF NOT EXISTS `{}` {{", tbl.name);
     let mut items = Vec::new();
 
     for col in &tbl.columns {
+        validate_dump_ident(&col.name)?;
         let ty = format_col_type(&col.col_type);
         let null_mark = if col.nullable { "?" } else { "" };
         let mut line = format!("  `{}` {ty}{null_mark}", col.name);
@@ -474,6 +503,8 @@ fn format_table_ddl(tbl: &TableDef) -> String {
             line.push_str(" UNIQUE");
         }
         if let Some(fk) = &col.foreign_key {
+            validate_dump_ident(&fk.target_table)?;
+            validate_dump_ident(&fk.target_column)?;
             let _ = write!(
                 line,
                 " REFERENCES `{}`(`{}`) ON DELETE {} ON UPDATE {}",
@@ -487,19 +518,22 @@ fn format_table_ddl(tbl: &TableDef) -> String {
     }
 
     for idx in &tbl.indexes {
+        validate_dump_ident(&idx.name)?;
         let kw = if idx.unique { "UNIQUE" } else { "INDEX" };
-        let cols: Vec<String> = idx
-            .columns
-            .iter()
-            .map(|(c, ord)| match ord {
+        let mut cols = Vec::with_capacity(idx.columns.len());
+        for (c, ord) in &idx.columns {
+            validate_dump_ident(c)?;
+            cols.push(match ord {
                 SortOrder::Asc => format!("`{c}`"),
                 SortOrder::Desc => format!("`{c}` DESC"),
-            })
-            .collect();
+            });
+        }
         items.push(format!("  {kw} `{}` ({})", idx.name, cols.join(", ")));
     }
 
     for vidx in &tbl.vector_indexes {
+        validate_dump_ident(&vidx.name)?;
+        validate_dump_ident(&vidx.column)?;
         let metric = match vidx.metric {
             VectorMetric::L2 => "l2",
             VectorMetric::Dot => "dot",
@@ -512,12 +546,13 @@ fn format_table_ddl(tbl: &TableDef) -> String {
     }
 
     if let Some(ttl) = &tbl.ttl_column {
+        validate_dump_ident(ttl)?;
         items.push(format!("  TTL `{ttl}`"));
     }
 
     out.push_str(&items.join(",\n"));
     out.push_str("\n};");
-    out
+    Ok(out)
 }
 
 fn format_col_type(ty: &ColumnType) -> String {
@@ -562,14 +597,64 @@ const fn format_fk_action(action: FkAction) -> &'static str {
     }
 }
 
-fn format_put_stmt(tbl: &TableDef, row: &RowMap) -> String {
+fn format_put_stmt(tbl: &TableDef, row: &RowMap) -> Result<String> {
+    validate_dump_ident(&tbl.name)?;
     let mut fields = Vec::with_capacity(tbl.columns.len());
     for col in &tbl.columns {
+        validate_dump_ident(&col.name)?;
         if let Some(val) = row.get(&col.name) {
             fields.push(format!("`{}`: {}", col.name, format_hpql_literal(val)));
         }
     }
-    format!("PUT `{}` {{ {} }};", tbl.name, fields.join(", "))
+    Ok(format!("PUT `{}` {{ {} }};", tbl.name, fields.join(", ")))
+}
+
+fn format_decimal(mantissa: i128, scale: u8) -> String {
+    if scale == 0 {
+        return mantissa.to_string();
+    }
+    let sign = if mantissa < 0 { "-" } else { "" };
+    let digits = mantissa.unsigned_abs().to_string();
+    let s = usize::from(scale);
+    if digits.len() <= s {
+        format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
+    } else {
+        let split = digits.len() - s;
+        format!("{sign}{}.{}", &digits[..split], &digits[split..])
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
+fn format_utc_timestamp(us: i64) -> String {
+    let total_secs = us.div_euclid(1_000_000);
+    let micros = u32::try_from(us.rem_euclid(1_000_000)).unwrap_or(0);
+    let days = total_secs.div_euclid(86_400);
+    let sec_of_day = total_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)).clamp(1, 9999);
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    if micros > 0 {
+        format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}.{micros:06}")
+    } else {
+        format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+    }
 }
 
 fn format_hpql_literal(val: &Value) -> String {
@@ -578,15 +663,30 @@ fn format_hpql_literal(val: &Value) -> String {
         Value::I32(n) => n.to_string(),
         Value::I64(n) | Value::Timestamp(n) => n.to_string(),
         Value::Date(d) => d.to_string(),
-        Value::F64(f) => format!("{f:?}"),
+        Value::Decimal { mantissa, scale } => {
+            format!("'{}'", format_decimal(*mantissa, *scale))
+        }
+        Value::F64(f) => {
+            if f.is_finite() {
+                format!("{f:?}")
+            } else {
+                "null".to_owned()
+            }
+        }
         Value::Str(s) | Value::Json(s) => format!("'{}'", escape_hpql_str(s)),
         Value::Uuid(u) => format!("'{u}'"),
-        Value::Bytes(b) => {
-            let s = String::from_utf8_lossy(b);
-            format!("'{}'", escape_hpql_str(&s))
-        }
+        Value::Bytes(b) => format!("unhex('{}')", encode_hex(b)),
         Value::VecF32(v) => {
-            let elems: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+            let elems: Vec<String> = v
+                .iter()
+                .map(|x| {
+                    if x.is_finite() {
+                        format!("{x:?}")
+                    } else {
+                        "0.0".to_owned()
+                    }
+                })
+                .collect();
             format!("[{}]", elems.join(", "))
         }
         _ => "null".to_owned(),
@@ -594,7 +694,19 @@ fn format_hpql_literal(val: &Value) -> String {
 }
 
 fn escape_hpql_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn hpql_value_to_json(val: &Value) -> serde_json::Value {
@@ -605,6 +717,9 @@ fn hpql_value_to_json(val: &Value) -> serde_json::Value {
             serde_json::Value::Number(serde_json::Number::from(*n))
         }
         Value::Date(d) => serde_json::Value::Number(serde_json::Number::from(*d)),
+        Value::Decimal { mantissa, scale } => {
+            serde_json::Value::String(format_decimal(*mantissa, *scale))
+        }
         Value::F64(f) => serde_json::Number::from_f64(*f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::Str(s) => serde_json::Value::String(s.clone()),
@@ -620,7 +735,11 @@ fn hpql_value_to_json(val: &Value) -> serde_json::Value {
                 })
                 .collect(),
         ),
-        Value::Bytes(b) => serde_json::Value::String(String::from_utf8_lossy(b).into_owned()),
+        Value::Bytes(b) => {
+            let mut obj = serde_json::Map::with_capacity(1);
+            obj.insert("$hex".to_owned(), serde_json::Value::String(encode_hex(b)));
+            serde_json::Value::Object(obj)
+        }
         _ => serde_json::Value::Null,
     }
 }
@@ -748,7 +867,93 @@ mod tests {
         assert!(sql.contains("X'DEADBEEF'"));
         assert!(sql.contains("FROM_UNIXTIME(1700000000.123456)"));
         assert!(sql.contains("'line1\\nO\\'Brien'"));
+        assert!(sql.contains("SET time_zone = '+00:00';"));
         assert!(sql.contains("SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';"));
+        Ok(())
+    }
+
+    #[test]
+    fn dump_round_trips_decimal_binary_bytes_scientific_f64_and_pre_1970_utc() -> Result<()> {
+        let src_engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+        let mut s = Session::default();
+        let p = Params::new();
+
+        src_engine.execute_str(&mut s, "CREATE DATABASE ledger;", &p)?;
+        src_engine.execute_str(&mut s, "USE ledger;", &p)?;
+        src_engine.execute_str(
+            &mut s,
+            "TABLE tx { id i64 PRIMARY KEY, amount decimal(20, 4), raw bytes, tiny f64, note str, ts timestamp };",
+            &p,
+        )?;
+        let mut row = RowMap::new();
+        row.insert("id".to_owned(), Value::I64(1));
+        row.insert(
+            "amount".to_owned(),
+            Value::Decimal {
+                mantissa: -123_456_789_012_345_678,
+                scale: 4,
+            },
+        );
+        row.insert(
+            "raw".to_owned(),
+            Value::Bytes(vec![0x00, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF]),
+        );
+        row.insert("tiny".to_owned(), Value::F64(1.25e-12));
+        row.insert("note".to_owned(), Value::Str("a\nb\0c'd".to_owned()));
+        // 1969-12-31 23:59:59.500000 UTC
+        row.insert("ts".to_owned(), Value::Timestamp(-500_000));
+        src_engine.bulk_insert_rows("ledger", "tx", vec![row])?;
+
+        // 1. HPQL logical dump round-trip
+        let (_, _, script) = dump_to_hpql(
+            &src_engine,
+            &DumpOptions {
+                database: Some("ledger".to_owned()),
+                table: None,
+                schema_only: false,
+                data_only: false,
+            },
+        )?;
+        let dst_engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+        let mut dst_s = Session::default();
+        for stmt in parse_program(&script)? {
+            dst_engine.execute(&mut dst_s, &stmt, &p)?;
+        }
+        let QueryResult::Rows { rows, .. } = dst_engine.execute_str(
+            &mut dst_s,
+            "GET tx WHERE id = 1 SELECT amount, raw, tiny, note, ts;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows[0].values[0],
+            Value::Decimal {
+                mantissa: -123_456_789_012_345_678,
+                scale: 4
+            }
+        );
+        assert_eq!(
+            rows[0].values[1],
+            Value::Bytes(vec![0x00, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF])
+        );
+        assert_eq!(rows[0].values[2], Value::F64(1.25e-12));
+        assert_eq!(rows[0].values[3], Value::Str("a\nb\0c'd".to_owned()));
+        assert_eq!(rows[0].values[4], Value::Timestamp(-500_000));
+
+        // 2. MariaDB dump preserves pre-1970 UTC timestamp and blocks newline/backtick injection.
+        let mut sql_buf = Vec::new();
+        dump_to_mariadb_local(&src_engine, "ledger", None, &mut sql_buf)?;
+        let sql = String::from_utf8(sql_buf)?;
+        assert!(sql.contains("'1969-12-31 23:59:59.500000'"), "{sql}");
+        assert!(write_mariadb_header(&mut Vec::new(), "db\nDROP TABLE x").is_err());
+        assert!(validate_dump_ident("bad`name").is_err());
+
+        // 3. NDJSON dump encodes Decimal as string and Bytes as {"$hex": ...}
+        let (_, ndjson) = dump_table_ndjson(&src_engine, "ledger", "tx")?;
+        assert!(ndjson.contains("\"-12345678901234.5678\""), "{ndjson}");
+        assert!(ndjson.contains("\"$hex\":\"00FFDEADBEEF\""), "{ndjson}");
         Ok(())
     }
 }
