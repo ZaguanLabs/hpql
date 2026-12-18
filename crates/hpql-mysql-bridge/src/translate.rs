@@ -1249,17 +1249,46 @@ fn translate_alter_table(q: &str) -> SqlPlan {
         return SqlPlan::Hpql(format!("{q};"));
     }
 
-    // Fail closed on unsupported structural DDL alterations.
-    if u.starts_with("MODIFY ")
-        || u.starts_with("CHANGE ")
+    // Fail closed on unsupported structural DDL alterations (renames, constraints, FKs).
+    if u.starts_with("CHANGE ")
         || u.starts_with("ADD CONSTRAINT")
         || u.starts_with("DROP FOREIGN KEY")
         || u.starts_with("ADD FOREIGN KEY")
     {
         return SqlPlan::Unsupported(
-            "unsupported ALTER TABLE structural alteration (MODIFY/CHANGE/CONSTRAINT/FOREIGN KEY)"
+            "unsupported ALTER TABLE structural alteration (CHANGE/CONSTRAINT/FOREIGN KEY)"
                 .to_owned(),
         );
+    }
+
+    // XORM / Gitea emit `ALTER TABLE t MODIFY [COLUMN] c <type> [NULL|NOT NULL]` on startup
+    // to reconcile MySQL display types. Accept pure type/nullability hints as no-ops while
+    // failing closed if MODIFY tries to add constraints (UNIQUE / PRIMARY / FOREIGN / CHECK).
+    if u.starts_with("MODIFY ") {
+        let mut spec = rest.get(7..).unwrap_or("").trim();
+        if spec
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("COLUMN "))
+        {
+            spec = spec.get(7..).unwrap_or("").trim();
+        }
+        let mut tokens = spec.splitn(2, char::is_whitespace);
+        if tokens.next().and_then(parse_single_ident).is_none() {
+            return SqlPlan::Unsupported(
+                "invalid column identifier in ALTER TABLE MODIFY".to_owned(),
+            );
+        }
+        let tail = tokens.next().unwrap_or("");
+        if tail.trim().is_empty()
+            || contains_top_level_kw(tail, "UNIQUE")
+            || contains_top_level_kw(tail, "PRIMARY")
+            || contains_top_level_kw(tail, "FOREIGN")
+            || contains_top_level_kw(tail, "REFERENCES")
+            || contains_top_level_kw(tail, "CHECK")
+        {
+            return SqlPlan::Unsupported("unsupported constraint in ALTER TABLE MODIFY".to_owned());
+        }
+        return SqlPlan::OkNoOp;
     }
 
     // MySQL table metadata/collation/engine/comment hints are safe no-ops on HPQL.
@@ -1836,10 +1865,14 @@ mod tests {
         ] {
             assert_eq!(plan_sql(sql), SqlPlan::UnsupportedTransaction, "{sql}");
         }
+        assert_eq!(
+            plan_sql("ALTER TABLE `oauth2_application` MODIFY COLUMN `redirect_uris` TEXT NULL"),
+            SqlPlan::OkNoOp
+        );
         for sql in [
             "LOCK TABLES users WRITE",
             "UNLOCK TABLES",
-            "ALTER TABLE users MODIFY COLUMN name VARCHAR(100)",
+            "ALTER TABLE users MODIFY COLUMN email VARCHAR(100) UNIQUE",
             "ALTER TABLE users CHANGE name full_name VARCHAR(100)",
             "ALTER TABLE users ADD CONSTRAINT uq UNIQUE (email)",
             "ALTER TABLE users DROP FOREIGN KEY fk_org",
