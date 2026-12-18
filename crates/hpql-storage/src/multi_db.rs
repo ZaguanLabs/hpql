@@ -448,18 +448,18 @@ impl MultiDbStorage {
 
 struct MultiSnapshot {
     inner: Arc<MultiDbInner>,
-    system_tx: Mutex<Option<Transaction>>,
-    db_txs: Mutex<HashMap<String, Transaction>>,
+    system_tx: Mutex<Option<Arc<Transaction>>>,
+    db_txs: Mutex<HashMap<String, Arc<Transaction>>>,
 }
 
 impl MultiSnapshot {
     fn new(inner: Arc<MultiDbInner>, eager_db: Option<&str>) -> Result<Self, HpqlError> {
-        let sys = inner.system.begin_transaction()?;
+        let sys = Arc::new(inner.system.begin_transaction()?);
         let mut db_txs = HashMap::new();
         if let Some(db) = eager_db {
             // Only eagerly pin if the DB exists and is healthy; faulted DBs surface on first query.
             if let Ok(store) = inner.get_or_open_db(db, false) {
-                db_txs.insert(db.to_owned(), store.begin_transaction()?);
+                db_txs.insert(db.to_owned(), Arc::new(store.begin_transaction()?));
             }
         }
         Ok(Self {
@@ -469,38 +469,40 @@ impl MultiSnapshot {
         })
     }
 
-    fn with_view<T>(
-        &self,
-        table: &str,
-        f: impl FnOnce(&dyn ReadView) -> Result<T, HpqlError>,
-    ) -> Result<T, HpqlError> {
+    fn snapshot_for(&self, table: &str) -> Result<Arc<Transaction>, HpqlError> {
+        // Clone the `Arc<Transaction>` and drop the mutex BEFORE invoking any caller callback
+        // so re-entrant reads inside `visit` / `walk_rows` (e.g. FK verification) never deadlock.
         match storage_table_db(table) {
-            None => {
-                let guard = self
-                    .system_tx
-                    .lock()
-                    .map_err(|_| HpqlError::Storage("system snapshot lock poisoned".into()))?;
-                let tx = guard
-                    .as_ref()
-                    .ok_or_else(|| HpqlError::Storage("system snapshot already consumed".into()))?;
-                f(tx.snapshot())
-            }
+            None => self
+                .system_tx
+                .lock()
+                .map_err(|_| HpqlError::Storage("system snapshot lock poisoned".into()))?
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| HpqlError::Storage("system snapshot already consumed".into())),
             Some(db) => {
                 let mut guard = self
                     .db_txs
                     .lock()
                     .map_err(|_| HpqlError::Storage("db snapshot lock poisoned".into()))?;
-                if !guard.contains_key(db) {
-                    let store = self.inner.get_or_open_db(db, true)?;
-                    let tx = store.begin_transaction()?;
-                    guard.insert(db.to_owned(), tx);
+                if let Some(tx) = guard.get(db) {
+                    return Ok(Arc::clone(tx));
                 }
-                let tx = guard
-                    .get(db)
-                    .ok_or_else(|| HpqlError::Storage("missing db snapshot".into()))?;
-                f(tx.snapshot())
+                let store = self.inner.get_or_open_db(db, true)?;
+                let tx = Arc::new(store.begin_transaction()?);
+                guard.insert(db.to_owned(), Arc::clone(&tx));
+                Ok(tx)
             }
         }
+    }
+
+    fn with_view<T>(
+        &self,
+        table: &str,
+        f: impl FnOnce(&dyn ReadView) -> Result<T, HpqlError>,
+    ) -> Result<T, HpqlError> {
+        let tx = self.snapshot_for(table)?;
+        f(tx.snapshot())
     }
 }
 
@@ -759,7 +761,7 @@ impl StorageEngine for MultiDbStorage {
     }
 
     fn commit(&self, tx: Transaction) -> Result<(), HpqlError> {
-        let (mut sys_tx, mut db_snaps) = {
+        let (sys_tx_arc, mut db_snaps) = {
             let multi = tx
                 .snapshot
                 .as_any()
@@ -783,6 +785,8 @@ impl StorageEngine for MultiDbStorage {
             );
             (sys, snaps)
         };
+        let mut sys_tx = Arc::try_unwrap(sys_tx_arc)
+            .map_err(|_| HpqlError::Storage("system snapshot still borrowed".into()))?;
 
         let reads = tx
             .reads
@@ -841,7 +845,8 @@ impl StorageEngine for MultiDbStorage {
         for (db, changes) in db_changes {
             let store = self.inner.get_or_open_db(&db, true)?;
             let mut db_tx = match db_snaps.remove(&db) {
-                Some(pinned) => pinned,
+                Some(pinned) => Arc::try_unwrap(pinned)
+                    .map_err(|_| HpqlError::Storage("db snapshot still borrowed".into()))?,
                 None => store.begin_transaction()?,
             };
             if let Some(rset) = db_reads.remove(&db) {

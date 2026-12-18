@@ -517,7 +517,9 @@ fn migrate_single_file_to_multi_db_backup_restore_and_fault_quarantine() -> Resu
             "GRANT READ, WRITE ON app.* TO 'worker'@'localhost';",
             "USE app;",
             "TABLE items { id i64 PRIMARY KEY AUTO_INCREMENT, tag str, INDEX by_tag(tag) };",
+            "TABLE item_notes { id i64 PRIMARY KEY AUTO_INCREMENT, item_id i64 REFERENCES items(id) ON DELETE CASCADE, note str, INDEX by_item(item_id) };",
             "PUT items { tag: 'alpha' }, { tag: 'beta' };",
+            "PUT item_notes { item_id: 1, note: 'pinned' };",
             "USE analytics;",
             "TABLE events { id i64 PRIMARY KEY, kind str, INDEX by_kind(kind) };",
             "PUT events { id: 10, kind: 'click' };",
@@ -528,8 +530,8 @@ fn migrate_single_file_to_multi_db_backup_restore_and_fault_quarantine() -> Resu
 
     let summary = migrate_single_to_multi_db(&legacy, &multi_dir, &key)?;
     assert_eq!(summary.databases, 3);
-    assert_eq!(summary.tables, 2);
-    assert_eq!(summary.rows, 3);
+    assert_eq!(summary.tables, 3);
+    assert_eq!(summary.rows, 4);
     assert!(legacy.is_file());
 
     let sys_file = multi_dir.join(hpql_storage::SYSTEM_DB_FILE);
@@ -553,12 +555,12 @@ fn migrate_single_file_to_multi_db_backup_restore_and_fault_quarantine() -> Resu
         let multi = Engine::open(Arc::new(MultiDbStorage::open_existing(&multi_dir, &key)?))?;
         let bak = create_backup(&multi, &archive, Some(&key))?;
         assert_eq!(bak.databases, 3);
-        assert_eq!(bak.rows, 3);
+        assert_eq!(bak.rows, 4);
     }
     let restored_dir = dir.path().join("restored-multi");
     let res = restore_backup_multi_db(&restored_dir, &key, &archive, Some(&key), false, None)?;
     assert_eq!(res.databases, 3);
-    assert_eq!(res.rows, 3);
+    assert_eq!(res.rows, 4);
 
     // Corrupt `analytics.hpqldb` inside `restored_dir`: `app` and `system` MUST stay online!
     let corrupt_ana = restored_dir
