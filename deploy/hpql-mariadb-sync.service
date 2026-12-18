@@ -6,6 +6,19 @@ Requires=hpqld.service hpql-mysql-bridge.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/sync-gitea-db.sh hpql-to-mariadb
+TimeoutStartSec=900
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
+UMask=0077
+MemoryAccounting=yes
+MemoryMax=512M
+CPUQuota=50%
+
+# Hardening
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true

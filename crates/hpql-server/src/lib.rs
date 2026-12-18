@@ -292,9 +292,22 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
 /// Binds a Unix domain socket listener with `0600` permissions (cleaning any stale socket).
 #[cfg(unix)]
 pub fn bind_unix(socket_path: &Path) -> Result<UnixListener> {
-    let listener = hpql_wire::bind_private_socket(socket_path, 0o600)
+    bind_unix_with_mode(socket_path, 0o600)
+}
+
+/// Binds a private Unix socket with explicit owner/group permissions (`0600` or `0660`).
+#[cfg(unix)]
+pub fn bind_unix_with_mode(socket_path: &Path, mode: u32) -> Result<UnixListener> {
+    if !matches!(mode, 0o600 | 0o660) {
+        bail!("unix socket mode must be 0600 or 0660");
+    }
+    let listener = hpql_wire::bind_private_socket(socket_path, mode)
         .with_context(|| format!("failed to bind unix socket `{}`", socket_path.display()))?;
-    info!(socket = %socket_path.display(), "listening on unix socket (mode 0600)");
+    info!(
+        socket = %socket_path.display(),
+        mode = format_args!("0o{mode:o}"),
+        "listening on unix socket"
+    );
 
     Ok(listener)
 }

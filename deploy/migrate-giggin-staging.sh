@@ -13,7 +13,7 @@ set -euo pipefail
 ENV_FILE="${ENV_FILE:-/home/stig/www/giggin.es/.env}"
 TARGET_DB=""
 HPQL_SOCK="${HPQL_SOCK:-/run/hpqld/hpql.sock}"
-MYSQL_BRIDGE_SOCK="${MYSQL_BRIDGE_SOCK:-/run/hpqld/mysql.sock}"
+MYSQL_BRIDGE_SOCK="${MYSQL_BRIDGE_SOCK:-/run/hpql-mysql-bridge/mysql.sock}"
 HPQL_BIN="${HPQL_BIN:-/usr/local/bin/hpql}"
 
 while [[ $# -gt 0 ]]; do
@@ -94,7 +94,7 @@ sock = qs.get("socketPath", qs.get("host", [""]))[0]
 host = u.hostname or "127.0.0.1"
 port = u.port or 3306
 
-if not all(re.fullmatch(r"[a-zA-Z0-9_.-]+", v) for v in (db, user)) or not pw or any(c in pw + host + sock for c in "\r\n"):
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", db) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", user) or not pw or any(c in pw + host + sock for c in "\r\n"):
     raise SystemExit("Invalid database, user, password or endpoint")
 quoted_pw = pw.replace("\\", "\\\\").replace('"', '\\"')
 with open(cnf_path, "w", encoding="utf-8") as out:
@@ -119,7 +119,7 @@ source "$META_ENV"
 TARGET_DB="${TARGET_DB:-$SRC_DB}"
 
 BRIDGE_CNF="$WORK/hpql-bridge.cnf"
-if [[ ! "$TARGET_DB" =~ ^[a-zA-Z0-9_-]+$ || "$TARGET_DB" == phoenix_git_repo || "$APP_USER" == phoenix_gitea ]]; then
+if [[ ! "$TARGET_DB" =~ ^[a-zA-Z0-9_-]{1,128}$ || "$TARGET_DB" == phoenix_git_repo || "$APP_USER" == phoenix_gitea ]]; then
   echo "Invalid staging target or application account" >&2
   exit 1
 fi
@@ -127,18 +127,23 @@ sed -e '/^host=/d' -e '/^port=/d' -e '/^socket=/d' "$SRC_CNF" > "$BRIDGE_CNF"
 printf 'socket=%s\nprotocol=socket\nskip-ssl\n' "$MYSQL_BRIDGE_SOCK" >> "$BRIDGE_CNF"
 
 echo "=== 1. Creating database '${TARGET_DB}' & user '${APP_USER}'@'localhost' inside live hpqld ==="
-# Use the generated bootstrap settings only for provisioning.
+# Use admin credentials from environment or /etc/hpqld/hpqld.env only for provisioning.
 python3 - "$HPQL_BIN" "$APP_USER" "$TARGET_DB" 3<<<"$APP_PASS" <<'PYEOF'
 import os, subprocess, sys
 hpql_bin, user, db = sys.argv[1:4]
 with os.fdopen(3, encoding="utf-8") as secret:
     pw = secret.read().removesuffix("\n")
+config = {}
 with open("/etc/hpqld/hpqld.env", encoding="utf-8") as settings:
-    config = dict(line.strip().split("=", 1) for line in settings if "=" in line)
-admin = config.get("HPQL_ROOT_USER", "root")
-password = config.get("HPQL_ROOT_PASSWORD")
+    for line in settings:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            config[k.strip()] = v.strip()
+admin = os.environ.get("HPQL_ADMIN_USER") or config.get("HPQL_ROOT_USER", "root")
+password = os.environ.get("HPQL_ADMIN_PASSWORD") or config.get("HPQL_ROOT_PASSWORD")
 if not admin or not password or user == admin or pw == password:
-    raise SystemExit("Require separate application and administrator credentials.")
+    raise SystemExit("Require separate application and administrator credentials (set HPQL_ADMIN_PASSWORD if removed from hpqld.env).")
 env = dict(os.environ, HPQL_USER=admin, HPQL_PASSWORD=password)
 esc_pw = pw.replace("\\", "\\\\").replace("'", "\\'")
 for stmt in [
@@ -158,10 +163,23 @@ mysqldump --defaults-extra-file="$SRC_CNF" --single-transaction --no-data --skip
 
 echo "=== 3. Bulk-loading rows into hpqld ==="
 python3 - "$SRC_CNF" "$SRC_DB" "$TARGET_DB" "$WORK" "$HPQL_BIN" <<'PYEOF'
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, tempfile, time
 
 cnf, src_db, target_db, work, hpql_bin = sys.argv[1:6]
 NULL_SENTINEL = "__HPQL_SQL_NULL__"
+SAFE_IDENT = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+work_real = os.path.realpath(work)
+
+def check_ident(name, label):
+    if not SAFE_IDENT.fullmatch(name):
+        raise SystemExit(f"ERROR: unsafe {label} identifier: {name!r}")
+    return name
+
+def sql_lit(val):
+    return "'" + val.replace("\\", "\\\\").replace("'", "''") + "'"
+
+check_ident(src_db, "source database")
+check_ident(target_db, "target database")
 
 def mysql_query(sql):
     p = subprocess.run(
@@ -187,17 +205,19 @@ def unescape(s):
 
 tables = mysql_query(
     f"SELECT table_name FROM information_schema.tables "
-    f"WHERE table_schema = '{src_db}' AND table_type = 'BASE TABLE' ORDER BY table_rows DESC;"
+    f"WHERE table_schema = {sql_lit(src_db)} AND table_type = 'BASE TABLE' ORDER BY table_rows DESC;"
 )
 total, non_empty, t_all = 0, 0, time.monotonic()
-for tbl in tables:
+for tbl_idx, tbl in enumerate(tables):
+    check_ident(tbl, "table")
     cols_raw = mysql_query(
         f"SELECT column_name, column_type, data_type FROM information_schema.columns "
-        f"WHERE table_schema = '{src_db}' AND table_name = '{tbl}' ORDER BY ordinal_position;"
+        f"WHERE table_schema = {sql_lit(src_db)} AND table_name = {sql_lit(tbl)} ORDER BY ordinal_position;"
     )
     cols, exprs = [], []
     for line in cols_raw:
         cname, ctype, dtype = line.split("\t")
+        check_ident(cname, f"column on {tbl}")
         cl, dl = ctype.lower(), dtype.lower()
         if dl in ("datetime", "timestamp"):
             expr = f"IF(`{cname}` IS NULL, '{NULL_SENTINEL}', DATE_FORMAT(`{cname}`, '%Y-%m-%d %H:%i:%s.%f'))"
@@ -219,35 +239,39 @@ for tbl in tables:
         exprs.append(expr)
         cols.append((cname, kind))
 
-    ndjson_path = os.path.join(work, f"{tbl}.ndjson")
-    proc = subprocess.Popen(
-        ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--quick", "--skip-column-names", src_db,
-         "-e", f"SELECT {', '.join(exprs)} FROM `{tbl}`;"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    ndjson_path = os.path.join(work_real, f"table-{tbl_idx}.ndjson")
+    if os.path.commonpath([work_real, os.path.realpath(ndjson_path)]) != work_real:
+        raise SystemExit("ERROR: staged output path escaped work directory")
     rc = 0
-    with open(ndjson_path, "w", encoding="utf-8") as out:
-        for raw in proc.stdout:
-            fields = raw.rstrip(b"\r\n").decode("utf-8", errors="replace").split("\t")
-            obj = {}
-            for idx, (cname, kind) in enumerate(cols):
-                val = unescape(fields[idx]) if idx < len(fields) else None
-                if val is None:
-                    obj[cname] = None
-                elif kind == "hex":
-                    obj[cname] = {"$hex": val}
-                elif kind == "bool":
-                    obj[cname] = (val != "0" and val.lower() != "false")
-                elif kind == "int":
-                    obj[cname] = int(val)
-                elif kind == "float":
-                    obj[cname] = float(val)
-                else:
-                    obj[cname] = val
-            out.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            rc += 1
-    if proc.wait() != 0:
-        raise RuntimeError(f"export failed on {tbl}: {proc.stderr.read().decode()}")
+    with tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen(
+            ["mysql", f"--defaults-extra-file={cnf}", "--batch", "--quick", "--skip-column-names", src_db,
+             "-e", f"SELECT {', '.join(exprs)} FROM `{tbl}`;"],
+            stdout=subprocess.PIPE, stderr=err_file
+        )
+        with open(ndjson_path, "w", encoding="utf-8") as out:
+            for raw in proc.stdout:
+                fields = raw.rstrip(b"\r\n").decode("utf-8", errors="replace").split("\t")
+                obj = {}
+                for idx, (cname, kind) in enumerate(cols):
+                    val = unescape(fields[idx]) if idx < len(fields) else None
+                    if val is None:
+                        obj[cname] = None
+                    elif kind == "hex":
+                        obj[cname] = {"$hex": val}
+                    elif kind == "bool":
+                        obj[cname] = (val != "0" and val.lower() != "false")
+                    elif kind == "int":
+                        obj[cname] = int(val)
+                    elif kind == "float":
+                        obj[cname] = float(val)
+                    else:
+                        obj[cname] = val
+                out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                rc += 1
+        if proc.wait() != 0:
+            err_file.seek(0)
+            raise RuntimeError(f"export failed on {tbl}: {err_file.read().decode(errors='replace')}")
     if rc == 0:
         os.remove(ndjson_path)
         continue
@@ -268,9 +292,13 @@ PYEOF
 
 echo "=== 4. Verifying row counts and application access over ${MYSQL_BRIDGE_SOCK} ==="
 python3 - "$SRC_CNF" "$BRIDGE_CNF" "$SRC_DB" "$TARGET_DB" <<'PYEOF'
-import subprocess, sys
+import re, subprocess, sys
 
 m_cnf, h_cnf, src_db, target_db = sys.argv[1:5]
+SAFE_IDENT = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+def sql_lit(val):
+    return "'" + val.replace("\\", "\\\\").replace("'", "''") + "'"
 
 def q(cnf, db, sql):
     option = "--defaults-file" if cnf == h_cnf else "--defaults-extra-file"
@@ -280,9 +308,11 @@ def q(cnf, db, sql):
     )
     return p.stdout.decode("utf-8", errors="replace").splitlines()
 
-tables = sorted(q(m_cnf, src_db, f"SELECT table_name FROM information_schema.tables WHERE table_schema='{src_db}' AND table_type='BASE TABLE';"))
+tables = sorted(q(m_cnf, src_db, f"SELECT table_name FROM information_schema.tables WHERE table_schema={sql_lit(src_db)} AND table_type='BASE TABLE';"))
 m_total = h_total = diffs = 0
 for t in tables:
+    if not SAFE_IDENT.fullmatch(t):
+        raise SystemExit(f"ERROR: unsafe table identifier: {t!r}")
     mc = int(q(m_cnf, src_db, f"SELECT COUNT(*) FROM `{t}`;")[0])
     hc = int(q(h_cnf, target_db, f"SELECT COUNT(*) FROM `{t}`;")[0])
     m_total += mc

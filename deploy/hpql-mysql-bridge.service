@@ -5,13 +5,19 @@ Requires=hpqld.service
 
 [Service]
 Type=simple
-User=hpql
+# Run under a dedicated unprivileged bridge account so the bridge has connect-only
+# access to /run/hpqld/hpql.sock (via group hpql) and zero write access to /run/hpqld,
+# /var/lib/hpqld, or /etc/hpqld.
+User=hpql-bridge
 Group=hpql-clients
+SupplementaryGroups=hpql
 UMask=0117
+RuntimeDirectory=hpql-mysql-bridge
+RuntimeDirectoryMode=0750
 InaccessiblePaths=/etc/hpqld /var/lib/hpqld
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/hpqld/hpql.sock ] && exit 0; sleep 0.1; done; exit 1'
 ExecStart=/usr/local/bin/hpql-mysql-bridge \
-  --mysql-socket /run/hpqld/mysql.sock \
+  --mysql-socket /run/hpql-mysql-bridge/mysql.sock \
   --socket-mode 0660 \
   --hpql-socket /run/hpqld/hpql.sock
 
@@ -24,11 +30,21 @@ Restart=on-failure
 RestartSec=2s
 # Drain the bridge before its hpqld dependency stops.
 TimeoutStopSec=45s
+
+# Hardening
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/run/hpqld
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/run/hpql-mysql-bridge
 
 [Install]
 WantedBy=multi-user.target

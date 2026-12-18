@@ -11,8 +11,9 @@ use clap::Parser;
 use hpql_crypto::MasterKey;
 use hpql_engine::Engine;
 use hpql_server::{
-    ServerLimits, bind_unix, load_tls_acceptor, spawn_insecure_tcp_accept_loop_with_limits,
-    spawn_tls_accept_loop_with_limits, spawn_unix_accept_loop_with_limits,
+    ServerLimits, bind_unix_with_mode, load_tls_acceptor,
+    spawn_insecure_tcp_accept_loop_with_limits, spawn_tls_accept_loop_with_limits,
+    spawn_unix_accept_loop_with_limits,
 };
 use hpql_storage::RedbStorage;
 use mimalloc::MiMalloc;
@@ -45,6 +46,15 @@ struct ServerArgs {
     /// Unix domain socket path for local zero-TCP-overhead connections.
     #[arg(long, env = "HPQL_UNIX_SOCKET")]
     unix_socket: Option<PathBuf>,
+
+    /// Unix socket permissions (`0600` owner-only default, or `0660` for dedicated bridge group).
+    #[arg(
+        long,
+        env = "HPQL_UNIX_SOCKET_MODE",
+        default_value = "0600",
+        value_parser = parse_socket_mode
+    )]
+    unix_socket_mode: u32,
 
     /// Secure TLS 1.3 TCP listen address (e.g., 0.0.0.0:7432).
     #[arg(long, env = "HPQL_LISTEN_TLS")]
@@ -211,6 +221,13 @@ fn validate_args(args: &ServerArgs) -> Result<(usize, ServerLimits)> {
     Ok((cache_bytes, limits))
 }
 
+fn parse_socket_mode(value: &str) -> Result<u32, String> {
+    match u32::from_str_radix(value.strip_prefix("0o").unwrap_or(value), 8) {
+        Ok(mode @ (0o600 | 0o660)) => Ok(mode),
+        _ => Err("expected 0600 or 0660".to_owned()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -252,7 +269,7 @@ async fn main() -> Result<()> {
 
     #[cfg(unix)]
     if let Some(sock_path) = &args.unix_socket {
-        let listener = bind_unix(sock_path)?;
+        let listener = bind_unix_with_mode(sock_path, args.unix_socket_mode)?;
         socket = SocketCleanupGuard(Some(hpql_wire::listener::SocketPath::capture(sock_path)?));
         handles.push(spawn_unix_accept_loop_with_limits(
             Arc::clone(&engine),
