@@ -8,11 +8,12 @@ mod metrics;
 pub use limits::ServerLimits;
 use metrics::Measurement;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use hpql_core::HpqlError;
 use hpql_core::budget::QueryLimits;
 use hpql_crypto::AuthTokenHasher;
-use hpql_engine::{Engine, QueryResult, Session, UserRecord};
+use hpql_engine::{Engine, QueryResult, Session, UserRecord, statement_has_for_update};
 use hpql_lang::{Statement, parse_statement};
 use hpql_wire::{
     AuthOk, AuthRequest, BulkInsertRequest, ErrorResponse, Frame, Opcode, QueryRequest,
@@ -36,17 +37,79 @@ use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 static NEXT_TX_ID: AtomicU64 = AtomicU64::new(1);
 static AUTH_WORKER: OnceLock<mpsc::SyncSender<AuthJob>> = OnceLock::new();
 static AUTH_CACHE: OnceLock<AuthCache> = OnceLock::new();
-static PLAN_CACHE: OnceLock<RwLock<HashMap<String, Arc<Statement>>>> = OnceLock::new();
+static AUTH_RATE_LIMITER: OnceLock<AuthRateLimiter> = OnceLock::new();
+type PlanCacheMap = HashMap<String, (Arc<Statement>, u64)>;
+static PLAN_CACHE: OnceLock<RwLock<PlanCacheMap>> = OnceLock::new();
+static PLAN_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_AUTH_FRAME: usize = 64 * 1024;
 const MAX_CACHED_PLANS: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_AUTH_CACHE_ENTRIES: usize = 4096;
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+const AUTH_RATE_WINDOW: Duration = Duration::from_secs(10);
+const AUTH_RATE_MAX_PER_HOST: usize = 30;
+const AUTH_RATE_MAX_HOSTS: usize = 4096;
+const AUTH_WORKER_THREADS: usize = 2;
+
+struct AuthRateLimiter {
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl AuthRateLimiter {
+    fn global() -> &'static Self {
+        AUTH_RATE_LIMITER.get_or_init(|| Self {
+            windows: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Limits cold Argon2id authentication attempts per remote host so an
+    /// attacker cannot saturate the auth worker pool for legitimate clients.
+    fn check(&self, client_host: &str) -> Result<(), HpqlError> {
+        if client_host == "unix" {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let cutoff = now.checked_sub(AUTH_RATE_WINDOW).unwrap_or(now);
+        let mut guard = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= AUTH_RATE_MAX_HOSTS && !guard.contains_key(client_host) {
+            guard.retain(|_, q| q.back().is_some_and(|t| *t > cutoff));
+            if guard.len() >= AUTH_RATE_MAX_HOSTS {
+                return Err(HpqlError::ResourceLimit(
+                    "authentication rate limit exceeded; retry later".into(),
+                ));
+            }
+        }
+        let q = guard.entry(client_host.to_owned()).or_default();
+        while q.front().is_some_and(|t| *t <= cutoff) {
+            let _ = q.pop_front();
+        }
+        if q.len() >= AUTH_RATE_MAX_PER_HOST {
+            return Err(HpqlError::ResourceLimit(
+                "too many authentication attempts from this host; retry later".into(),
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
+
+fn canonical_peer_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| ip.to_string(), |v4| v4.to_string()),
+        IpAddr::V4(v4) => v4.to_string(),
+    }
+}
 
 /// Short-TTL verified-credential cache modeled on `MySQL`'s `caching_sha2_password`:
 /// repeat short-lived connections verify in `<50µs` via keyed `BLAKE2b-256` without
@@ -104,45 +167,58 @@ impl AuthCache {
 struct AuthJob {
     engine: Arc<Engine>,
     username: String,
-    password: String,
+    password: Zeroizing<String>,
     client_host: String,
     reply: oneshot::Sender<Result<UserRecord, HpqlError>>,
 }
 
-/// Dedicated single-thread `Argon2id` auth worker preventing per-thread glibc arena
-/// proliferation (keeps peak auth scratch memory bounded to ~20 MiB regardless of CPU count).
+/// Bounded `Argon2id` auth worker pool preventing per-thread arena proliferation
+/// while avoiding single-thread head-of-line saturation.
 fn auth_worker() -> &'static mpsc::SyncSender<AuthJob> {
     AUTH_WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<AuthJob>(128);
-        let _ = thread::Builder::new()
-            .name("hpql-auth".to_owned())
-            .spawn(move || {
-                let cache = AuthCache::global();
-                while let Ok(job) = rx.recv() {
-                    if job.reply.is_closed() {
-                        continue;
-                    }
-                    // Re-check the verified-credential cache inside the worker to coalesce
-                    // simultaneous cold reconnect storms into a single Argon2id evaluation.
-                    let res = if let Some(cached) = cache.try_fast_auth(
-                        &job.engine,
-                        &job.username,
-                        &job.password,
-                        &job.client_host,
-                    ) {
-                        Ok(cached)
-                    } else {
-                        let verified =
-                            job.engine
-                                .authenticate(&job.username, &job.password, &job.client_host);
-                        if let Ok(ref user) = verified {
-                            cache.record_verified(user, &job.password);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..AUTH_WORKER_THREADS {
+            let rx = Arc::clone(&shared_rx);
+            let _ = thread::Builder::new()
+                .name(format!("hpql-auth-{idx}"))
+                .spawn(move || {
+                    let cache = AuthCache::global();
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx.lock() else { break };
+                            match guard.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            }
+                        };
+                        if job.reply.is_closed() {
+                            continue;
                         }
-                        verified
-                    };
-                    let _ = job.reply.send(res);
-                }
-            });
+                        // Re-check the verified-credential cache inside the worker to coalesce
+                        // simultaneous cold reconnect storms into a single Argon2id evaluation.
+                        let res = if let Some(cached) = cache.try_fast_auth(
+                            &job.engine,
+                            &job.username,
+                            &job.password,
+                            &job.client_host,
+                        ) {
+                            Ok(cached)
+                        } else {
+                            let verified = job.engine.authenticate(
+                                &job.username,
+                                &job.password,
+                                &job.client_host,
+                            );
+                            if let Ok(ref user) = verified {
+                                cache.record_verified(user, &job.password);
+                            }
+                            verified
+                        };
+                        let _ = job.reply.send(res);
+                    }
+                });
+        }
         tx
     })
 }
@@ -154,7 +230,7 @@ fn parse_cached(statement: &str) -> Result<Arc<Statement>, HpqlError> {
     }
     let cache = PLAN_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache.read()
-        && let Some(stmt) = guard.get(statement)
+        && let Some((stmt, _)) = guard.get(statement)
     {
         return Ok(Arc::clone(stmt));
     }
@@ -166,11 +242,21 @@ fn parse_cached(statement: &str) -> Result<Arc<Statement>, HpqlError> {
     ) {
         return Ok(parsed);
     }
+    let tick = PLAN_CACHE_TICK.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut guard) = cache.write() {
         if guard.len() >= MAX_CACHED_PLANS {
-            guard.clear();
+            // Evict the oldest 25% of entries rather than flushing hot statements for all users.
+            let mut ages: Vec<u64> = guard.values().map(|(_, t)| *t).collect();
+            ages.sort_unstable();
+            let evict_idx = ages.len() / 4;
+            if let Some(&cutoff) = ages.get(evict_idx) {
+                guard.retain(|_, (_, t)| *t > cutoff);
+            }
+            if guard.len() >= MAX_CACHED_PLANS {
+                guard.clear();
+            }
         }
-        guard.insert(statement.to_owned(), Arc::clone(&parsed));
+        guard.insert(statement.to_owned(), (Arc::clone(&parsed), tick));
     }
     Ok(parsed)
 }
@@ -272,13 +358,14 @@ pub fn spawn_tls_accept_loop_with_limits(
         loop {
             match listener.accept().await {
                 Ok((tcp, peer)) => {
-                    let Some(permit) = limits.connection() else {
+                    let _ = tcp.set_nodelay(true);
+                    let peer_ip = canonical_peer_ip(peer.ip());
+                    let Some(permit) = limits.network_connection(&peer_ip) else {
                         continue;
                     };
                     let policy = Arc::clone(&limits);
                     let eng = Arc::clone(&engine);
                     let acc = acceptor.clone();
-                    let peer_ip = peer.ip().to_string();
                     tokio::spawn(async move {
                         let _connection = permit;
                         let handshake = tokio::select! {
@@ -331,12 +418,13 @@ pub fn spawn_insecure_tcp_accept_loop_with_limits(
         loop {
             match listener.accept().await {
                 Ok((tcp, peer)) => {
-                    let Some(permit) = limits.connection() else {
+                    let _ = tcp.set_nodelay(true);
+                    let peer_ip = canonical_peer_ip(peer.ip());
+                    let Some(permit) = limits.network_connection(&peer_ip) else {
                         continue;
                     };
                     let policy = Arc::clone(&limits);
                     let eng = Arc::clone(&engine);
-                    let peer_ip = peer.ip().to_string();
                     tokio::spawn(async move {
                         let _connection = permit;
                         if serve(eng, tcp, &peer_ip, &policy).await.is_err() {
@@ -359,7 +447,7 @@ async fn verify_login(
     req: AuthRequest,
     challenge: Option<[u8; 20]>,
 ) -> Result<Session, HpqlError> {
-    let user = match (challenge, req.mysql_native) {
+    let user = match (challenge, &req.mysql_native) {
         (Some(salt), Some(proof)) if proof.salt == salt && req.password.is_empty() => {
             engine.authenticate_mysql_native(&req.username, client_host, &salt, &proof.scramble)?
         }
@@ -369,22 +457,25 @@ async fn verify_login(
             {
                 user
             } else {
+                AuthRateLimiter::global().check(client_host)?;
                 let (reply, result) = oneshot::channel();
                 auth_worker()
                     .try_send(AuthJob {
                         engine: Arc::clone(engine),
-                        username: req.username,
-                        password: req.password,
+                        username: req.username.clone(),
+                        password: Zeroizing::new(req.password.clone()),
                         client_host: client_host.to_owned(),
                         reply,
                     })
-                    .map_err(|_| HpqlError::AuthFailed)?;
+                    .map_err(|_| {
+                        HpqlError::ResourceLimit("authentication queue busy; retry shortly".into())
+                    })?;
                 result.await.map_err(|_| HpqlError::AuthFailed)??
             }
         }
         _ => return Err(HpqlError::AuthFailed),
     };
-    engine.authenticated_session(user, challenge.is_some(), req.database)
+    engine.authenticated_session(user, challenge.is_some(), req.database.clone())
 }
 
 async fn login<S: AsyncRead + AsyncWrite + Unpin>(
@@ -469,17 +560,21 @@ async fn write_frame<W: AsyncWrite + Unpin>(
         .map_err(|_| HpqlError::Wire("response write timed out".into()))?
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
-    engine: Arc<Engine>,
-    mut stream: S,
+async fn authenticate_connection<S, F>(
+    engine: &Arc<Engine>,
+    stream: &mut S,
     client_host: &str,
     limits: &ServerLimits,
-) -> Result<(), HpqlError> {
-    let mut stop = std::pin::pin!(limits.connections.stopping());
-    let login = login(&engine, &mut stream, client_host, limits);
+    stop: &mut std::pin::Pin<&mut F>,
+) -> Result<Option<Session>, HpqlError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: std::future::Future<Output = ()>,
+{
+    let login = login(engine, stream, client_host, limits);
     let result = tokio::select! {
         biased;
-        () = &mut stop => return Ok(()),
+        () = stop.as_mut() => return Ok(None),
         result = tokio::time::timeout(AUTH_TIMEOUT, login) => result,
     };
     let Ok(result) = result else {
@@ -487,13 +582,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .counters
             .session_timeouts
             .fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    };
+    result
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    engine: Arc<Engine>,
+    mut stream: S,
+    client_host: &str,
+    limits: &ServerLimits,
+) -> Result<(), HpqlError> {
+    let mut stop = std::pin::pin!(limits.connections.stopping());
+    let Some(session) =
+        authenticate_connection(&engine, &mut stream, client_host, limits, &mut stop).await?
+    else {
         return Ok(());
     };
-    let Some(mut session) = result? else {
-        return Ok(());
-    };
+    let mut session = Some(session);
     // Most queries fit in one socket read, including the frame header.
-    // Allocate larger bodies only after the request acquires a slot.
     let mut stream = tokio::io::BufReader::with_capacity(1024, stream);
     let mut wire_tx = None;
     let mut watch: Option<limits::TransactionWatch<'_>> = None;
@@ -513,7 +620,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
             result = read_request(&mut stream, idle, in_tx, limits) => result?,
         };
-        let Some((frame, _slot)) = request else { break };
+        let Some(frame) = request else { break };
         // Include queueing and the entire body, even when both branches
         // became ready in the same scheduler turn.
         if watch
@@ -526,27 +633,42 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if frame.opcode == Opcode::Close {
             break;
         }
-        if !session.is_authenticated() {
+        if !session.as_ref().is_some_and(Session::is_authenticated) {
             return Err(HpqlError::AuthFailed);
         }
         let stream_id = frame.stream_id;
-        let mut measurement = Measurement::start(frame.opcode, limits.slow_threshold);
-        let response = dispatch_frame(
+        let response = match execute_or_ping(
             &engine,
             &mut session,
             &mut wire_tx,
             frame,
+            in_tx,
+            client_host,
             limits,
-            measurement.as_mut(),
+            &mut stop,
+            watch.as_ref(),
         )
-        .await;
-        if let Some(measurement) = measurement {
-            measurement.finish(&limits.counters, limits.slow_threshold, &response);
-        }
-        if !session.in_transaction() {
+        .await
+        {
+            ExecuteOutcome::Stop => break,
+            ExecuteOutcome::Busy => {
+                let _ = send_error(
+                    &mut stream,
+                    stream_id,
+                    503,
+                    "server busy: request queue timed out",
+                )
+                .await;
+                continue;
+            }
+            ExecuteOutcome::Response(res) => res,
+        };
+        if !session.as_ref().is_some_and(Session::in_transaction) {
             watch = None;
-        } else if watch.is_none() {
-            watch = Some(limits.track_transaction(session.id));
+        } else if watch.is_none()
+            && let Some(ref s) = session
+        {
+            watch = Some(limits.track_transaction(s.id));
         }
         let written = tokio::select! {
             biased;
@@ -554,12 +676,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 record_timeout(limits, true);
                 break;
             }
-            result = async {
-                match response {
-                    Ok(out) => write_frame(&mut stream, &out).await,
-                    Err(e) => send_error(&mut stream, stream_id, error_code(&e), &e.to_string()).await,
-                }
-            } => result,
+            result = write_response(&mut stream, stream_id, response) => result,
         };
         if let Err(e) = written {
             limits
@@ -571,6 +688,89 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // Dropping the session rolls back private writes and releases its locks.
     Ok(())
+}
+
+async fn write_response<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    stream_id: u32,
+    response: Result<Frame, HpqlError>,
+) -> Result<(), HpqlError> {
+    match response {
+        Ok(out) => write_frame(stream, &out).await,
+        Err(e) => send_error(stream, stream_id, error_code(&e), &e.to_string()).await,
+    }
+}
+
+enum ExecuteOutcome {
+    Stop,
+    Busy,
+    Response(Result<Frame, HpqlError>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_or_ping<F>(
+    engine: &Arc<Engine>,
+    session: &mut Option<Session>,
+    wire_tx: &mut Option<WireTransaction>,
+    frame: Frame,
+    in_tx: bool,
+    client_host: &str,
+    limits: &ServerLimits,
+    stop: &mut std::pin::Pin<&mut F>,
+    watch: Option<&limits::TransactionWatch<'_>>,
+) -> ExecuteOutcome
+where
+    F: std::future::Future<Output = ()>,
+{
+    let stream_id = frame.stream_id;
+    if frame.opcode == Opcode::Ping {
+        return ExecuteOutcome::Response(Ok(Frame {
+            stream_id,
+            opcode: Opcode::Pong,
+            flags: 0,
+            payload: frame.payload,
+        }));
+    }
+    let priority = (in_tx && frame.payload.len() <= 1024)
+        || (client_host == "unix" && frame.opcode == Opcode::Health);
+    let slot = tokio::select! {
+        biased;
+        () = stop.as_mut() => return ExecuteOutcome::Stop,
+        () = transaction_deadline(watch) => {
+            record_timeout(limits, true);
+            return ExecuteOutcome::Stop;
+        }
+        permit = limits.admit(priority) => permit,
+    };
+    let Some(_slot) = slot else {
+        let n = limits
+            .counters
+            .admission_timeouts
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if n.is_power_of_two() {
+            warn!(
+                admission_timeouts = n,
+                "request queue timed out, check busy slots and slow statements"
+            );
+        }
+        return ExecuteOutcome::Busy;
+    };
+    let mut measurement = Measurement::start(frame.opcode, limits.slow_threshold);
+    let response = dispatch_frame(
+        engine,
+        session,
+        wire_tx,
+        frame,
+        limits,
+        measurement.as_mut(),
+    )
+    .await;
+    if let Some(measurement) = measurement {
+        measurement.finish(&limits.counters, limits.slow_threshold, &response);
+    }
+    // `_slot` drops here BEFORE the caller writes the response over the socket.
+    ExecuteOutcome::Response(response)
 }
 
 fn record_timeout(limits: &ServerLimits, in_tx: bool) {
@@ -594,13 +794,14 @@ async fn transaction_deadline(watch: Option<&limits::TransactionWatch<'_>>) {
     }
 }
 
-// The entire input phase is cancellable. Keep the slot through response I/O.
-async fn read_request<'a, S: AsyncRead + Unpin>(
+// Read the header and body BEFORE acquiring a query execution slot so slow
+// clients sending partial headers/bodies cannot hold execution slots.
+async fn read_request<S: AsyncRead + Unpin>(
     stream: &mut tokio::io::BufReader<S>,
     idle: Duration,
     in_tx: bool,
-    limits: &'a ServerLimits,
-) -> Result<Option<(Frame, tokio::sync::SemaphorePermit<'a>)>, HpqlError> {
+    limits: &ServerLimits,
+) -> Result<Option<Frame>, HpqlError> {
     let Ok(header) =
         tokio::time::timeout(idle, read_header(stream, hpql_wire::MAX_PAYLOAD_LEN)).await
     else {
@@ -608,20 +809,6 @@ async fn read_request<'a, S: AsyncRead + Unpin>(
         return Ok(None);
     };
     let Some(header) = header? else {
-        return Ok(None);
-    };
-    let Some(slot) = limits.admit(in_tx && header.payload_len() <= 1024).await else {
-        let n = limits
-            .counters
-            .admission_timeouts
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        if n.is_power_of_two() {
-            warn!(
-                admission_timeouts = n,
-                "request queue timed out, check busy slots and slow statements"
-            );
-        }
         return Ok(None);
     };
     let frame = if header.payload_len() <= stream.buffer().len() {
@@ -633,7 +820,7 @@ async fn read_request<'a, S: AsyncRead + Unpin>(
         };
         frame?
     };
-    Ok(Some((frame, slot)))
+    Ok(Some(frame))
 }
 
 #[derive(Clone, Copy)]
@@ -644,7 +831,7 @@ struct WireTransaction {
 
 async fn dispatch_frame(
     engine: &Arc<Engine>,
-    session: &mut Session,
+    session: &mut Option<Session>,
     wire_tx: &mut Option<WireTransaction>,
     frame: Frame,
     policy: &ServerLimits,
@@ -664,7 +851,19 @@ async fn dispatch_frame(
                 return Err(HpqlError::Wire("invalid health request".into()));
             }
             let metrics = !frame.payload.is_empty();
-            let ready = engine.check_health(session, metrics)? && !policy.connections.is_stopping();
+            let owned = session.take().ok_or(HpqlError::AuthFailed)?;
+            if !owned.is_authenticated() {
+                return Err(HpqlError::AuthFailed);
+            }
+            let eng = Arc::clone(engine);
+            let (returned, health_res) = tokio::task::spawn_blocking(move || {
+                let res = eng.check_health(&owned, metrics);
+                (owned, res)
+            })
+            .await
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+            *session = Some(returned);
+            let ready = health_res? && !policy.connections.is_stopping();
             Frame::from_json(
                 stream_id,
                 Opcode::HealthStatus,
@@ -691,7 +890,14 @@ async fn dispatch_frame(
                 [1] => true,
                 _ => return Err(HpqlError::Wire("invalid transaction flags".into())),
             };
-            engine.execute_limited(session, &Statement::Begin, &HashMap::new(), limits)?;
+            run_statement(
+                engine,
+                session,
+                Arc::new(Statement::Begin),
+                HashMap::new(),
+                limits,
+            )
+            .await?;
             let tx_id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
             *wire_tx = Some(WireTransaction {
                 id: tx_id,
@@ -715,7 +921,7 @@ async fn dispatch_frame(
             };
             let result =
                 run_statement(engine, session, Arc::new(stmt), HashMap::new(), limits).await;
-            if !session.in_transaction() {
+            if !session.as_ref().is_some_and(Session::in_transaction) {
                 *wire_tx = None;
             }
             result?;
@@ -732,11 +938,11 @@ async fn dispatch_frame(
 
 async fn dispatch_bulk(
     engine: &Arc<Engine>,
-    session: &mut Session,
+    session: &mut Option<Session>,
     frame: Frame,
     limits: &QueryLimits,
 ) -> Result<Frame, HpqlError> {
-    if session.in_transaction() {
+    if session.as_ref().is_some_and(Session::in_transaction) {
         return Err(HpqlError::TransactionState(
             "bulk insert requires autocommit",
         ));
@@ -754,7 +960,10 @@ async fn dispatch_bulk(
         .map(|m| m.into_iter().collect())
         .collect();
     let engine = Arc::clone(engine);
-    let owned = std::mem::take(session);
+    let owned = session.take().ok_or(HpqlError::AuthFailed)?;
+    if !owned.is_authenticated() {
+        return Err(HpqlError::AuthFailed);
+    }
     let (returned, result) = tokio::task::spawn_blocking(move || {
         let (_, result) =
             budget.run(|| engine.bulk_insert_for_session(&owned, &req.table, row_maps));
@@ -762,7 +971,7 @@ async fn dispatch_bulk(
     })
     .await
     .map_err(|e| HpqlError::Storage(e.to_string()))?;
-    *session = returned;
+    *session = Some(returned);
     let resp = QueryResponse::Rows {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -773,43 +982,34 @@ async fn dispatch_bulk(
     Frame::from_json(frame.stream_id, Opcode::ResultSet, &resp)
 }
 
-// A blocked writer must leave the async runtime free to process the lock
-// owner's COMMIT. Single-threaded runtimes require a separate blocking task.
+// Always execute engine work on Tokio's blocking pool so storage I/O and row
+// locks can never block async workers or starve the lock owner's COMMIT.
 async fn run_statement(
     engine: &Arc<Engine>,
-    session: &mut Session,
+    session: &mut Option<Session>,
     stmt: Arc<Statement>,
     params: hpql_engine::Params,
     limits: &QueryLimits,
 ) -> Result<QueryResult, HpqlError> {
-    if matches!(stmt.as_ref(), Statement::Get(q) if session.strict_indexes && !q.for_update
-        && !q.allow_scan && q.joins.is_empty() && q.near.is_none() && q.order_by.is_empty())
-    {
-        return engine.execute_limited(session, &stmt, &params, limits);
-    }
-    if tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        return tokio::task::block_in_place(|| {
-            engine.execute_limited(session, &stmt, &params, limits)
-        });
-    }
     let engine = Arc::clone(engine);
     let limits = limits.clone();
-    let mut owned = std::mem::take(session);
+    let mut owned = session.take().ok_or(HpqlError::AuthFailed)?;
+    if !owned.is_authenticated() {
+        return Err(HpqlError::AuthFailed);
+    }
     let (returned, result) = tokio::task::spawn_blocking(move || {
         let result = engine.execute_limited(&mut owned, &stmt, &params, &limits);
         (owned, result)
     })
     .await
     .map_err(|e| HpqlError::Storage(e.to_string()))?;
-    *session = returned;
+    *session = Some(returned);
     result
 }
 
 async fn execute_authorized(
     engine: &Arc<Engine>,
-    session: &mut Session,
+    session: &mut Option<Session>,
     wire_tx: Option<WireTransaction>,
     req: QueryRequest,
     limits: &QueryLimits,
@@ -832,7 +1032,7 @@ async fn execute_authorized(
                     "use transaction frames to end this transaction",
                 ));
             }
-            Statement::Get(q) if !q.for_update => (),
+            Statement::Get(_) if !statement_has_for_update(&stmt) => (),
             Statement::Explain(_)
             | Statement::ShowDatabases
             | Statement::ShowTables

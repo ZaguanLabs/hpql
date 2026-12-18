@@ -239,14 +239,21 @@ impl Engine {
         username: &str,
         client_host: &str,
     ) -> Result<UserRecord, HpqlError> {
+        let canonical = canonicalize_host(client_host);
         let cat = self
             .catalog
             .read()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
         cat.users
             .values()
-            .filter(|u| u.username == username && host_matches(&u.host, client_host))
-            .max_by_key(|u| (u.host == client_host, u.host == "localhost", u.host.len()))
+            .filter(|u| u.username == username && host_matches(&u.host, canonical.as_ref()))
+            .max_by_key(|u| {
+                (
+                    u.host == canonical.as_ref(),
+                    u.host == "localhost",
+                    u.host.len(),
+                )
+            })
             .cloned()
             .ok_or(HpqlError::AuthFailed)
     }
@@ -257,8 +264,19 @@ impl Engine {
         password: &str,
         client_host: &str,
     ) -> Result<UserRecord, HpqlError> {
-        let user = self.matching_user(username, client_host)?;
-        if !password.is_empty() && verify_password(password, &user.password_hash).unwrap_or(false) {
+        static DUMMY_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let dummy = DUMMY_HASH
+            .get_or_init(|| hash_password("hpql-constant-time-dummy-secret").unwrap_or_default());
+        let Ok(user) = self.matching_user(username, client_host) else {
+            // Equalize Argon2id latency when the username/host does not exist.
+            let _ = verify_password(password, dummy);
+            return Err(HpqlError::AuthFailed);
+        };
+        if password.is_empty() {
+            let _ = verify_password(password, dummy);
+            return Err(HpqlError::AuthFailed);
+        }
+        if verify_password(password, &user.password_hash).unwrap_or(false) {
             Ok(user)
         } else {
             Err(HpqlError::AuthFailed)
@@ -319,7 +337,14 @@ impl Engine {
                 .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
             let user = session.user(&cat)?.ok_or(HpqlError::AuthFailed)?;
             if metrics {
-                Self::authorize_table_privilege(user, "*", "*", Privilege::Admin)?;
+                let allowed = Self::authorize_table_privilege(user, "*", "*", Privilege::Admin)
+                    .is_ok()
+                    || Self::authorize_table_privilege(user, "*", "*", Privilege::Metrics).is_ok();
+                if !allowed {
+                    return Err(HpqlError::PermissionDenied(
+                        "metrics require global ADMIN or METRICS".into(),
+                    ));
+                }
             }
         }
         Ok(self.storage.writer_healthy()
@@ -486,7 +511,7 @@ impl Engine {
             return Ok(QueryResult::Message("TX COMMIT".into()));
         }
 
-        let locking = matches!(stmt, Get(q) if q.for_update);
+        let locking = statement_has_for_update(stmt);
         let write = matches!(stmt, Put(_) | Update(_) | Delete(_));
         if let Some(tx) = &session.tx {
             if tx.failed {
@@ -1228,6 +1253,10 @@ impl Engine {
                 if !user.grants.contains(&rec) {
                     user.grants.push(rec);
                 }
+            }
+            if !user.allows_native_login() {
+                // Global ALL/ADMIN accounts never use MySQL native auth; drop weak double-SHA1 hash.
+                user.mysql_native_hash = None;
             }
         } else {
             user.revoke_at_scope(database, table, &parsed);
@@ -3530,17 +3559,137 @@ fn page_range(
     (start..end, cursor)
 }
 
+fn canonicalize_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if let Ok(std::net::IpAddr::V6(v6)) = host.parse::<std::net::IpAddr>()
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return std::borrow::Cow::Owned(v4.to_string());
+    }
+    std::borrow::Cow::Borrowed(host)
+}
+
+fn cidr_matches(pattern: &str, client: &str) -> bool {
+    let Some((net_str, bits_str)) = pattern.split_once('/') else {
+        return false;
+    };
+    let (Ok(net_ip), Ok(client_ip), Ok(prefix_len)) = (
+        net_str.parse::<std::net::IpAddr>(),
+        client.parse::<std::net::IpAddr>(),
+        bits_str.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    match (net_ip, client_ip) {
+        (std::net::IpAddr::V4(n), std::net::IpAddr::V4(c)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix_len)
+            };
+            (u32::from(n) & mask) == (u32::from(c) & mask)
+        }
+        (std::net::IpAddr::V6(n), std::net::IpAddr::V6(c)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix_len)
+            };
+            (u128::from(n) & mask) == (u128::from(c) & mask)
+        }
+        _ => false,
+    }
+}
+
 fn host_matches(pattern: &str, client_host: &str) -> bool {
-    if pattern == "%" || pattern == client_host {
+    let client = canonicalize_host(client_host);
+    let client_ref = client.as_ref();
+    if pattern == "%" || pattern == client_ref {
         return true;
     }
-    if pattern == "localhost" && matches!(client_host, "127.0.0.1" | "::1" | "unix") {
+    if pattern == "localhost" && matches!(client_ref, "127.0.0.1" | "::1" | "unix") {
         return true;
+    }
+    if pattern.contains('/') {
+        return cidr_matches(pattern, client_ref);
     }
     if let Some(prefix) = pattern.strip_suffix('%') {
-        return client_host.starts_with(prefix);
+        if prefix.ends_with('.') || prefix.ends_with(':') {
+            return client_ref.starts_with(prefix);
+        }
+        // Reject ambiguous partial-octet IP prefixes (e.g. `10.0.0.1%` matching `10.0.0.100`).
+        if client_ref.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        return client_ref.starts_with(prefix);
     }
     false
+}
+
+/// Returns true if a statement (including any nested subquery) uses `FOR UPDATE`.
+pub fn statement_has_for_update(stmt: &Statement) -> bool {
+    fn query_has_for_update(q: &GetQuery) -> bool {
+        if q.for_update {
+            return true;
+        }
+        if q.joins.iter().any(|j| {
+            j.subquery.as_deref().is_some_and(query_has_for_update) || expr_has_for_update(&j.on)
+        }) {
+            return true;
+        }
+        if q.filter.as_ref().is_some_and(expr_has_for_update)
+            || q.having.as_ref().is_some_and(expr_has_for_update)
+        {
+            return true;
+        }
+        q.select.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => expr_has_for_update(expr),
+            SelectItem::Nested(n) => n.filter.as_ref().is_some_and(expr_has_for_update),
+            _ => false,
+        })
+    }
+    fn expr_has_for_update(expr: &Expr) -> bool {
+        match expr {
+            Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+                query_has_for_update(sub)
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                expr_has_for_update(expr) || query_has_for_update(subquery)
+            }
+            Expr::Binary { left, right, .. } => {
+                expr_has_for_update(left) || expr_has_for_update(right)
+            }
+            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_has_for_update(inner),
+            Expr::InList { expr, list, .. } => {
+                expr_has_for_update(expr) || list.iter().any(expr_has_for_update)
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .any(|(c, r)| expr_has_for_update(c) || expr_has_for_update(r))
+                    || else_expr.as_deref().is_some_and(expr_has_for_update)
+            }
+            Expr::FuncCall { args, .. } => args.iter().any(expr_has_for_update),
+            Expr::Exists { filter, .. } => filter.as_deref().is_some_and(expr_has_for_update),
+            _ => false,
+        }
+    }
+    match stmt {
+        Statement::Get(q) => query_has_for_update(q),
+        Statement::Update(q) => {
+            expr_has_for_update(&q.filter)
+                || q.assignments.iter().any(|(_, e)| expr_has_for_update(e))
+        }
+        Statement::Delete(q) => expr_has_for_update(&q.filter),
+        Statement::Put(q) => q
+            .rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .any(|(_, e)| expr_has_for_update(e)),
+        _ => false,
+    }
 }
 
 fn qualifier_matches_table(qual: Option<&str>, table_name: &str, alias: Option<&str>) -> bool {

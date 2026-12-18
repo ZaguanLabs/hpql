@@ -338,3 +338,58 @@ async fn incomplete_transaction_body_cannot_extend_the_absolute_deadline() {
     db.execute_str(&mut Session::default(), INSERT, &HashMap::new())
         .unwrap();
 }
+
+#[tokio::test]
+async fn slow_header_only_clients_do_not_exhaust_execution_slots() {
+    use tokio::io::AsyncWriteExt;
+    let db = database();
+    let mut stalled = Vec::new();
+    let mut fake_hdr = [0u8; hpql_wire::FRAME_HEADER_LEN];
+    fake_hdr[0..4].copy_from_slice(
+        &u32::try_from(hpql_wire::MAX_PAYLOAD_LEN)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    fake_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fake_hdr[8] = Opcode::Query as u8;
+    for _ in 0..20 {
+        let (mut c, t) = connect(db.clone()).await;
+        c.write_all(&fake_hdr).await.unwrap();
+        stalled.push((c, t));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let (mut healthy, healthy_task) = connect(db.clone()).await;
+    exchange(&mut healthy, query(0, GET), Opcode::ResultSet).await;
+    drop(healthy);
+    healthy_task.await.unwrap();
+    for (c, t) in stalled {
+        drop(c);
+        let _ = t.await;
+    }
+}
+
+#[tokio::test]
+async fn read_only_wire_tx_blocks_subquery_for_update() {
+    let db = database();
+    db.execute_str(&mut Session::default(), INSERT, &HashMap::new())
+        .unwrap();
+    let (mut client, task) = connect(db).await;
+    let id = begin(&mut client, 1).await;
+    exchange(
+        &mut client,
+        query(
+            id,
+            "GET tests WHERE id = 1 AND EXISTS (GET tests WHERE id = 1 FOR UPDATE SELECT id) SELECT n;",
+        ),
+        Opcode::Error,
+    )
+    .await;
+    exchange(
+        &mut client,
+        control(Opcode::TxRollback, &id.to_le_bytes()),
+        Opcode::TxOk,
+    )
+    .await;
+    drop(client);
+    task.await.unwrap();
+}

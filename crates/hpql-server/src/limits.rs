@@ -17,6 +17,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 #[derive(Debug)]
 pub struct ServerLimits {
     pub(crate) connections: Connections,
+    network_connections: Option<Arc<Semaphore>>,
+    per_ip: Arc<Mutex<HashMap<String, usize>>>,
+    max_per_ip: usize,
     pub(crate) counters: Counters,
     pub(crate) slow_threshold: Duration,
     started: Instant,
@@ -29,6 +32,30 @@ pub struct ServerLimits {
     transactions: Mutex<HashMap<u64, Clock>>,
     disk: Option<Arc<DiskReserve>>,
     pub(crate) queries: QueryLimits,
+}
+
+#[derive(Debug)]
+pub(crate) struct NetworkConnectionPermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _network: Option<tokio::sync::OwnedSemaphorePermit>,
+    per_ip: Arc<Mutex<HashMap<String, usize>>>,
+    peer_ip: String,
+}
+
+impl Drop for NetworkConnectionPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .per_ip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.peer_ip) {
+            if *n <= 1 {
+                counts.remove(&self.peer_ip);
+            } else {
+                *n -= 1;
+            }
+        }
+    }
 }
 
 pub(crate) struct TransactionWatch<'a> {
@@ -49,8 +76,19 @@ impl Drop for TransactionWatch<'_> {
 
 impl ServerLimits {
     pub fn new(connections: u16, requests: u16, idle: Duration, queries: QueryLimits) -> Self {
+        let total = usize::from(connections);
+        // When configured with >= 8 connections, reserve a dedicated slice for
+        // local Unix-socket administration so remote TCP floods cannot lock out root.
+        let network_connections = (total >= 8).then(|| {
+            let unix_reserve = (total / 8).clamp(2, 16);
+            Arc::new(Semaphore::new(total.saturating_sub(unix_reserve).max(1)))
+        });
+        let max_per_ip = (total / 4).max(16);
         Self {
             connections: Connections::new(connections),
+            network_connections,
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip,
             counters: Counters::default(),
             started: Instant::now(),
             max_requests: requests.into(),
@@ -111,6 +149,50 @@ impl ServerLimits {
                 }
             })
             .ok()
+    }
+
+    /// Admits a remote TCP/TLS connection while preserving reserved Unix-socket
+    /// capacity and enforcing a per-IP connection ceiling.
+    pub(crate) fn network_connection(&self, peer_ip: &str) -> Option<NetworkConnectionPermit> {
+        let network = if let Some(ref sem) = self.network_connections {
+            match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => return None,
+            }
+        } else {
+            None
+        };
+        {
+            let mut counts = self
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = counts.get(peer_ip).copied().unwrap_or(0);
+            if current >= self.max_per_ip {
+                return None;
+            }
+            counts.insert(peer_ip.to_owned(), current + 1);
+        }
+        let Some(global) = self.connection() else {
+            let mut counts = self
+                .per_ip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(n) = counts.get_mut(peer_ip) {
+                if *n <= 1 {
+                    counts.remove(peer_ip);
+                } else {
+                    *n -= 1;
+                }
+            }
+            return None;
+        };
+        Some(NetworkConnectionPermit {
+            _global: global,
+            _network: network,
+            per_ip: Arc::clone(&self.per_ip),
+            peer_ip: peer_ip.to_owned(),
+        })
     }
 
     pub async fn drain(&self) {

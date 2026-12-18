@@ -10,6 +10,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hpql_core::{HpqlError, Row, Value};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroize;
 
 /// Bind a private Unix listener in a service-owned directory. A leftover
 /// socket is removable only when no server is listening at that path.
@@ -18,9 +19,12 @@ pub fn bind_private_socket(
     path: &std::path::Path,
     mode: u32,
 ) -> std::io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{fs, io};
+
+    static BIND_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if !matches!(mode, 0o600 | 0o660) {
         return Err(io::Error::new(
@@ -28,10 +32,16 @@ pub fn bind_private_socket(
             "expected 0600 or 0660",
         ));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let dir_mode = if mode == 0o600 { 0o700 } else { 0o750 };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(dir_mode)
+            .create(parent)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_socket()
@@ -45,9 +55,44 @@ pub fn bind_private_socket(
             ));
         }
     }
-    let listener = tokio::net::UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(listener)
+    // Bind a hidden sibling first, apply restrictive permissions BEFORE making
+    // the socket visible at `path`, and publish via `hard_link` (fails with
+    // EEXIST if anything raced to create `path`).
+    let seq = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".hpql-bind-{}-{seq}.sock", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let listener = tokio::net::UnixListener::bind(&tmp)?;
+    if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+        drop(listener);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(listener)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            drop(listener);
+            let _ = fs::remove_file(&tmp);
+            Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "refusing to replace existing socket path",
+            ))
+        }
+        Err(_) => {
+            // Fallback for filesystems disallowing hard links on sockets.
+            drop(listener);
+            let _ = fs::remove_file(&tmp);
+            let listener = tokio::net::UnixListener::bind(path)?;
+            if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+                drop(listener);
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+            Ok(listener)
+        }
+    }
 }
 
 /// 4-byte protocol magic sent at the start of every connection.
@@ -180,6 +225,13 @@ impl std::fmt::Debug for MysqlNativeAuth {
     }
 }
 
+impl Drop for MysqlNativeAuth {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+        self.scramble.zeroize();
+    }
+}
+
 /// Client authentication payload (`Opcode::AuthRequest`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRequest {
@@ -189,6 +241,12 @@ pub struct AuthRequest {
     pub database: Option<String>,
     #[serde(default)]
     pub mysql_native: Option<MysqlNativeAuth>,
+}
+
+impl Drop for AuthRequest {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 impl std::fmt::Debug for AuthRequest {
@@ -464,19 +522,41 @@ impl FrameHeader {
         self.payload_len
     }
 
+    pub fn opcode(&self) -> Opcode {
+        self.opcode
+    }
+
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Incrementally reads the frame payload in bounded 64 KiB chunks so an
+    /// attacker sending a 10-byte header claiming 16 MiB cannot force an
+    /// immediate 16 MiB allocation before any body bytes arrive.
     pub async fn read_body<R: AsyncRead + Unpin>(self, reader: &mut R) -> Result<Frame, HpqlError> {
+        const CHUNK_SIZE: usize = 64 * 1024;
         let Self {
             payload_len,
             stream_id,
             opcode,
             flags,
         } = self;
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            reader
-                .read_exact(&mut payload)
+        let mut payload = Vec::with_capacity(payload_len.min(CHUNK_SIZE));
+        let mut remaining = payload_len;
+        let mut scratch = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            let n = reader
+                .read(&mut scratch[..want])
                 .await
                 .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
+            if n == 0 {
+                return Err(HpqlError::Wire(
+                    "frame payload read failed: unexpected eof".to_owned(),
+                ));
+            }
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
         }
 
         Ok(Frame {

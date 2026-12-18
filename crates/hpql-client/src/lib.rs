@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use hpql_core::{HpqlError, Value};
@@ -21,6 +22,17 @@ use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroize;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+const SYSTEM_CA_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
 
 /// Connection target for an `hpql` client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +59,13 @@ pub struct ClientConfig {
     pub database: Option<String>,
 }
 
+impl ClientConfig {
+    /// Overwrites the in-memory password bytes with zeros.
+    pub fn zeroize_password(&mut self) {
+        self.password.zeroize();
+    }
+}
+
 impl std::fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConfig")
@@ -67,6 +86,10 @@ pub struct Client {
     server_version: String,
     session_id: u64,
     database: String,
+    io_timeout: Duration,
+    /// True whenever a request is in flight or was cancelled/timed out before a
+    /// matched response arrived. Prevents cross-query response swaps on reuse.
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -75,6 +98,7 @@ impl std::fmt::Debug for Client {
             .field("server_version", &self.server_version)
             .field("session_id", &self.session_id)
             .field("database", &self.database)
+            .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -115,6 +139,25 @@ impl MysqlHandshake {
     }
 }
 
+fn decode_server_error(err: ErrorResponse) -> HpqlError {
+    match err.code {
+        400 if err.message.starts_with("syntax error") => HpqlError::Syntax {
+            offset: 0,
+            message: err.message,
+        },
+        401 => HpqlError::AuthFailed,
+        403 => HpqlError::PermissionDenied(err.message),
+        409 if err.message.contains("conflict") => HpqlError::TransactionConflict,
+        413 | 429 | 503 => HpqlError::ResourceLimit(err.message),
+        422 => HpqlError::UnindexedQuery {
+            table: String::new(),
+            hint: err.message,
+        },
+        500 => HpqlError::Storage(err.message),
+        _ => HpqlError::Wire(err.message),
+    }
+}
+
 impl Client {
     /// Connects to `hpqld`, completes the `HPQL/1` handshake, and authenticates.
     pub async fn connect(config: &ClientConfig) -> Result<Self, HpqlError> {
@@ -126,6 +169,19 @@ impl Client {
         };
         let stream = Self::open_transport(&config.endpoint).await?;
         Self::authenticate(stream, &auth).await
+    }
+
+    /// Overrides the per-request I/O timeout (default 60 seconds).
+    #[must_use]
+    pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Returns whether this connection was poisoned by a cancelled or desynced I/O operation.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Requests a server-issued challenge for a local `MySQL` bridge connection.
@@ -140,11 +196,17 @@ impl Client {
             flags: 0,
             payload: Bytes::new(),
         };
-        write_frame(&mut stream, &request).await?;
-        let reply = hpql_wire::read_frame_limited(&mut stream, 1024)
-            .await?
-            .ok_or(HpqlError::AuthFailed)?;
-        if reply.opcode != Opcode::MysqlChallenge || reply.stream_id != 0 {
+        tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, write_frame(&mut stream, &request))
+            .await
+            .map_err(|_| HpqlError::Wire("mysql challenge write timed out".into()))??;
+        let reply = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            hpql_wire::read_frame_limited(&mut stream, 1024),
+        )
+        .await
+        .map_err(|_| HpqlError::Wire("mysql challenge read timed out".into()))??
+        .ok_or(HpqlError::AuthFailed)?;
+        if reply.opcode != Opcode::MysqlChallenge || reply.stream_id != 0 || reply.flags != 0 {
             return Err(HpqlError::AuthFailed);
         }
         let challenge = reply
@@ -156,50 +218,55 @@ impl Client {
     }
 
     async fn open_transport(endpoint: &Endpoint) -> Result<Box<dyn Transport>, HpqlError> {
-        let mut stream: Box<dyn Transport> = match endpoint {
-            #[cfg(unix)]
-            Endpoint::UnixSocket(path) => {
-                let s = UnixStream::connect(path).await.map_err(|e| {
-                    HpqlError::Wire(format!("unix connect `{}` failed: {e}", path.display()))
-                })?;
-                Box::new(s)
-            }
-            #[cfg(not(unix))]
-            Endpoint::UnixSocket(_) => {
-                return Err(HpqlError::Wire(
-                    "unix sockets are not supported on this platform".to_owned(),
-                ));
-            }
-            Endpoint::InsecureTcp { host, port } => {
-                let s = TcpStream::connect((host.as_str(), *port))
-                    .await
-                    .map_err(|e| HpqlError::Wire(format!("tcp connect failed: {e}")))?;
-                let _ = s.set_nodelay(true);
-                Box::new(s)
-            }
-            Endpoint::Tls {
-                host,
-                port,
-                ca_cert_pem,
-            } => {
-                let tcp = TcpStream::connect((host.as_str(), *port))
-                    .await
-                    .map_err(|e| HpqlError::Wire(format!("tls tcp connect failed: {e}")))?;
-                let _ = tcp.set_nodelay(true);
-                let tls_cfg = build_tls_client_config(ca_cert_pem.as_deref())?;
-                let connector = TlsConnector::from(Arc::new(tls_cfg));
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|e| HpqlError::Wire(format!("invalid TLS server name: {e}")))?;
-                let tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|e| HpqlError::Wire(format!("tls handshake failed: {e}")))?;
-                Box::new(tls)
-            }
-        };
+        let connect_fut = async {
+            let mut stream: Box<dyn Transport> = match endpoint {
+                #[cfg(unix)]
+                Endpoint::UnixSocket(path) => {
+                    let s = UnixStream::connect(path).await.map_err(|e| {
+                        HpqlError::Wire(format!("unix connect `{}` failed: {e}", path.display()))
+                    })?;
+                    Box::new(s)
+                }
+                #[cfg(not(unix))]
+                Endpoint::UnixSocket(_) => {
+                    return Err(HpqlError::Wire(
+                        "unix sockets are not supported on this platform".to_owned(),
+                    ));
+                }
+                Endpoint::InsecureTcp { host, port } => {
+                    let s = TcpStream::connect((host.as_str(), *port))
+                        .await
+                        .map_err(|e| HpqlError::Wire(format!("tcp connect failed: {e}")))?;
+                    let _ = s.set_nodelay(true);
+                    Box::new(s)
+                }
+                Endpoint::Tls {
+                    host,
+                    port,
+                    ca_cert_pem,
+                } => {
+                    let tcp = TcpStream::connect((host.as_str(), *port))
+                        .await
+                        .map_err(|e| HpqlError::Wire(format!("tls tcp connect failed: {e}")))?;
+                    let _ = tcp.set_nodelay(true);
+                    let tls_cfg = build_tls_client_config(ca_cert_pem.as_deref())?;
+                    let connector = TlsConnector::from(Arc::new(tls_cfg));
+                    let server_name = ServerName::try_from(host.clone())
+                        .map_err(|e| HpqlError::Wire(format!("invalid TLS server name: {e}")))?;
+                    let tls = connector
+                        .connect(server_name, tcp)
+                        .await
+                        .map_err(|e| HpqlError::Wire(format!("tls handshake failed: {e}")))?;
+                    Box::new(tls)
+                }
+            };
 
-        write_handshake(&mut stream).await?;
-        Ok(stream)
+            write_handshake(&mut stream).await?;
+            Ok(stream)
+        };
+        tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| HpqlError::Wire("connection timed out".into()))?
     }
 
     async fn authenticate(
@@ -207,37 +274,81 @@ impl Client {
         auth: &AuthRequest,
     ) -> Result<Self, HpqlError> {
         let auth_frame = Frame::from_json(0, Opcode::AuthRequest, auth)?;
-        write_frame(&mut stream, &auth_frame).await?;
+        tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            write_frame(&mut stream, &auth_frame),
+        )
+        .await
+        .map_err(|_| HpqlError::Wire("auth write timed out".into()))??;
 
-        let reply = read_frame(&mut stream)
-            .await?
+        let reply = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, read_frame(&mut stream))
+            .await
+            .map_err(|_| HpqlError::Wire("auth read timed out".into()))??
             .ok_or_else(|| HpqlError::Wire("server closed connection during auth".to_owned()))?;
 
+        if reply.stream_id != 0 || reply.flags != 0 {
+            return Err(HpqlError::Wire(
+                "protocol desync: unexpected auth stream_id or flags".to_owned(),
+            ));
+        }
         match reply.opcode {
             Opcode::AuthOk => {
                 let ok: AuthOk = reply.decode_json()?;
                 Ok(Self {
-                    // Fetch the header and typical result together.
                     stream: tokio::io::BufReader::with_capacity(1024, stream),
                     next_stream_id: 1,
                     server_version: ok.server_version,
                     session_id: ok.session_id,
                     database: ok.database,
+                    io_timeout: DEFAULT_IO_TIMEOUT,
+                    poisoned: false,
                 })
             }
             Opcode::Error => {
                 let err: ErrorResponse = reply.decode_json()?;
-                match err.code {
-                    401 => Err(HpqlError::AuthFailed),
-                    403 => Err(HpqlError::PermissionDenied(err.message)),
-                    413 => Err(HpqlError::ResourceLimit(err.message)),
-                    _ => Err(HpqlError::Wire(err.message)),
-                }
+                Err(decode_server_error(err))
             }
             other => Err(HpqlError::Wire(format!(
                 "unexpected auth response opcode `{other:?}`"
             ))),
         }
+    }
+
+    async fn exchange(
+        &mut self,
+        frame: &Frame,
+        max_reply_len: Option<usize>,
+    ) -> Result<Frame, HpqlError> {
+        if self.poisoned {
+            return Err(HpqlError::Wire(
+                "client connection poisoned after interrupted request; reconnect required".into(),
+            ));
+        }
+        // Mark poisoned before writing so any future cancellation leaves the
+        // client unusable rather than returning a stale response to the next caller.
+        self.poisoned = true;
+        tokio::time::timeout(self.io_timeout, write_frame(&mut self.stream, frame))
+            .await
+            .map_err(|_| HpqlError::Wire("request write timed out".into()))??;
+        let read_fut = async {
+            if let Some(limit) = max_reply_len {
+                hpql_wire::read_frame_limited(&mut self.stream, limit).await
+            } else {
+                read_frame(&mut self.stream).await
+            }
+        };
+        let reply = tokio::time::timeout(self.io_timeout, read_fut)
+            .await
+            .map_err(|_| HpqlError::Wire("response read timed out".into()))??
+            .ok_or_else(|| HpqlError::Wire("connection closed waiting for response".to_owned()))?;
+        if reply.stream_id != frame.stream_id || reply.flags != 0 {
+            return Err(HpqlError::Wire(format!(
+                "protocol desync: expected stream_id {} with flags 0, got {} with flags {}",
+                frame.stream_id, reply.stream_id, reply.flags
+            )));
+        }
+        self.poisoned = false;
+        Ok(reply)
     }
 
     /// Returns the authenticated session ID assigned by `hpqld`.
@@ -261,21 +372,15 @@ impl Client {
             flags: 0,
             payload: Bytes::copy_from_slice(&nonce),
         };
-        write_frame(&mut self.stream, &frame).await?;
-        let reply = read_frame(&mut self.stream)
-            .await?
-            .ok_or_else(|| HpqlError::Wire("connection closed waiting for pong".to_owned()))?;
-        if reply.opcode != Opcode::Pong
-            || reply.stream_id != 0
-            || reply.flags != 0
-            || reply.payload.as_ref() != nonce
-        {
+        let reply = self.exchange(&frame, Some(1024)).await?;
+        if reply.opcode != Opcode::Pong || reply.payload.as_ref() != nonce {
+            self.poisoned = true;
             return Err(HpqlError::Wire("invalid pong response".to_owned()));
         }
         Ok(())
     }
 
-    /// Check readiness. Requesting server-wide metrics requires global ADMIN.
+    /// Check readiness. Requesting server-wide metrics requires global ADMIN or METRICS.
     pub async fn health(&mut self, metrics: bool) -> Result<HealthStatus, HpqlError> {
         let frame = Frame {
             stream_id: 0,
@@ -287,29 +392,25 @@ impl Client {
                 Bytes::new()
             },
         };
-        write_frame(&mut self.stream, &frame).await?;
-        let reply = hpql_wire::read_frame_limited(&mut self.stream, 16 * 1024)
-            .await?
-            .ok_or_else(|| HpqlError::Wire("connection closed waiting for health status".into()))?;
-        if reply.stream_id == frame.stream_id && reply.flags == 0 {
-            match reply.opcode {
-                Opcode::HealthStatus => {
-                    let status: HealthStatus = reply.decode_json()?;
-                    if status.metrics.is_some() == metrics {
-                        return Ok(status);
-                    }
+        let reply = self.exchange(&frame, Some(16 * 1024)).await?;
+        match reply.opcode {
+            Opcode::HealthStatus => {
+                let status: HealthStatus = reply.decode_json()?;
+                if status.metrics.is_some() == metrics {
+                    return Ok(status);
                 }
-                Opcode::Error => {
-                    let err: ErrorResponse = reply.decode_json()?;
-                    return Err(match err.code {
-                        401 => HpqlError::AuthFailed,
-                        403 => HpqlError::PermissionDenied("metrics require global ADMIN".into()),
-                        _ => HpqlError::Wire(format!("health check failed (code {})", err.code)),
-                    });
-                }
-                _ => {}
             }
+            Opcode::Error => {
+                let err: ErrorResponse = reply.decode_json()?;
+                return Err(match err.code {
+                    401 => HpqlError::AuthFailed,
+                    403 => HpqlError::PermissionDenied(err.message),
+                    _ => HpqlError::Wire(format!("health check failed (code {})", err.code)),
+                });
+            }
+            _ => {}
         }
+        self.poisoned = true;
         Err(HpqlError::Wire("invalid health response".into()))
     }
 
@@ -331,26 +432,20 @@ impl Client {
                 params,
             },
         )?;
-        write_frame(&mut self.stream, &frame).await?;
-
-        let reply = read_frame(&mut self.stream).await?.ok_or_else(|| {
-            HpqlError::Wire("connection closed waiting for query result".to_owned())
-        })?;
+        let reply = self.exchange(&frame, None).await?;
 
         match reply.opcode {
             Opcode::ResultSet => reply.decode_json(),
             Opcode::Error => {
                 let err: ErrorResponse = reply.decode_json()?;
-                match err.code {
-                    401 => Err(HpqlError::AuthFailed),
-                    403 => Err(HpqlError::PermissionDenied(err.message)),
-                    413 => Err(HpqlError::ResourceLimit(err.message)),
-                    _ => Err(HpqlError::Wire(err.message)),
-                }
+                Err(decode_server_error(err))
             }
-            other => Err(HpqlError::Wire(format!(
-                "unexpected response opcode `{other:?}`"
-            ))),
+            other => {
+                self.poisoned = true;
+                Err(HpqlError::Wire(format!(
+                    "unexpected response opcode `{other:?}`"
+                )))
+            }
         }
     }
 
@@ -372,11 +467,7 @@ impl Client {
                 rows,
             },
         )?;
-        write_frame(&mut self.stream, &frame).await?;
-
-        let reply = read_frame(&mut self.stream).await?.ok_or_else(|| {
-            HpqlError::Wire("connection closed waiting for bulk insert result".to_owned())
-        })?;
+        let reply = self.exchange(&frame, None).await?;
 
         match reply.opcode {
             Opcode::ResultSet => match reply.decode_json::<QueryResponse>()? {
@@ -385,52 +476,82 @@ impl Client {
             },
             Opcode::Error => {
                 let err: ErrorResponse = reply.decode_json()?;
-                match err.code {
-                    401 => Err(HpqlError::AuthFailed),
-                    403 => Err(HpqlError::PermissionDenied(err.message)),
-                    413 => Err(HpqlError::ResourceLimit(err.message)),
-                    _ => Err(HpqlError::Wire(err.message)),
-                }
+                Err(decode_server_error(err))
             }
-            other => Err(HpqlError::Wire(format!(
-                "unexpected bulk insert response opcode `{other:?}`"
-            ))),
+            other => {
+                self.poisoned = true;
+                Err(HpqlError::Wire(format!(
+                    "unexpected bulk insert response opcode `{other:?}`"
+                )))
+            }
         }
     }
 
     /// Sends a graceful `Close` frame.
     pub async fn close(mut self) -> Result<(), HpqlError> {
+        if self.poisoned {
+            return Ok(());
+        }
         let frame = Frame {
             stream_id: 0,
             opcode: Opcode::Close,
             flags: 0,
             payload: Bytes::new(),
         };
-        let _ = write_frame(&mut self.stream, &frame).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_frame(&mut self.stream, &frame),
+        )
+        .await;
         Ok(())
     }
+}
+
+fn load_pem_roots(path: &Path, roots: &mut RootCertStore) -> Result<usize, HpqlError> {
+    let file = File::open(path).map_err(|e| {
+        HpqlError::Wire(format!("failed to open CA cert `{}`: {e}", path.display()))
+    })?;
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(file)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| HpqlError::Wire(format!("failed to parse CA PEM: {e}")))?;
+    let mut added = 0usize;
+    for cert in certs {
+        if roots.add(cert).is_ok() {
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 fn build_tls_client_config(ca_cert_pem: Option<&Path>) -> Result<RustlsClientConfig, HpqlError> {
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_cert_pem {
-        let file = File::open(path).map_err(|e| {
-            HpqlError::Wire(format!("failed to open CA cert `{}`: {e}", path.display()))
-        })?;
-        let certs: Vec<_> = CertificateDer::pem_reader_iter(file)
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| HpqlError::Wire(format!("failed to parse CA PEM: {e}")))?;
-        if certs.is_empty() {
-            return Err(HpqlError::Wire("CA file contains no certificates".into()));
+        let added = load_pem_roots(path, &mut roots)?;
+        if added == 0 {
+            return Err(HpqlError::Wire(
+                "CA file contains no valid certificates".into(),
+            ));
         }
-        for cert in certs {
-            roots
-                .add(cert)
-                .map_err(|e| HpqlError::Wire(format!("invalid CA cert: {e}")))?;
+    } else {
+        let mut loaded = 0usize;
+        for candidate in SYSTEM_CA_PATHS {
+            let path = Path::new(candidate);
+            if path.is_file()
+                && let Ok(n) = load_pem_roots(path, &mut roots)
+            {
+                loaded += n;
+                if loaded > 0 {
+                    break;
+                }
+            }
+        }
+        if loaded == 0 {
+            return Err(HpqlError::Wire(
+                "no system CA bundle found; pass ca_cert_pem explicitly".into(),
+            ));
         }
     }
     #[allow(deprecated)]
-    // `ring` avoids CMake/C++ build deps; upgrade to `aws-lc-rs` for PQ TLS when desired.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     RustlsClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

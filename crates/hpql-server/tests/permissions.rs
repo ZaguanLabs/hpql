@@ -384,3 +384,45 @@ async fn scalar_update_requires_access_to_source_table() {
     run(&mut app, update).await;
     assert_eq!(names(&mut app, read).await, [Value::Str("reader".into())]);
 }
+
+#[tokio::test]
+async fn metrics_privilege_and_structured_errors_and_cidr_hosts() {
+    let f = Fixture::new();
+    let mut admin = f.admin().await;
+    let mut app = f.app().await;
+
+    run(&mut admin, "GRANT METRICS ON *.* TO 'app'@'localhost';").await;
+    assert!(app.health(true).await.unwrap().metrics.is_some());
+    denied(&mut app, "SHOW USERS;").await;
+    denied(
+        &mut app,
+        "CREATE USER 'escalated'@'localhost' IDENTIFIED BY 'pw';",
+    )
+    .await;
+
+    let dup = admin
+        .query(
+            "PUT posts { id: 2, author_id: 1, title: 'dup' };",
+            HashMap::new(),
+        )
+        .await;
+    assert!(matches!(dup, Err(HpqlError::Storage(_))), "{dup:?}");
+    let syn = admin.query("NOT VALID SQL;", HashMap::new()).await;
+    assert!(matches!(syn, Err(HpqlError::Syntax { .. })), "{syn:?}");
+
+    let eng = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    eng.ensure_bootstrap_admin("root", "pw").unwrap();
+    let mut s = Session::default();
+    for stmt in [
+        "CREATE USER 'local'@'localhost' IDENTIFIED BY 'pw';",
+        "CREATE USER 'cidr'@'10.0.0.0/24' IDENTIFIED BY 'pw';",
+        "CREATE USER 'partial'@'10.0.0.1%' IDENTIFIED BY 'pw';",
+    ] {
+        eng.execute_str(&mut s, stmt, &HashMap::new()).unwrap();
+    }
+    assert!(eng.matching_user("local", "::ffff:127.0.0.1").is_ok());
+    assert!(eng.matching_user("cidr", "10.0.0.42").is_ok());
+    assert!(eng.matching_user("cidr", "::ffff:10.0.0.42").is_ok());
+    assert!(eng.matching_user("cidr", "10.0.1.42").is_err());
+    assert!(eng.matching_user("partial", "10.0.0.100").is_err());
+}

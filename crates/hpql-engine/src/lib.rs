@@ -11,7 +11,7 @@ mod transaction;
 
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
 pub use eval::{Params, RowMap};
-pub use exec::{Engine, QueryResult, Session};
+pub use exec::{Engine, QueryResult, Session, statement_has_for_update};
 
 #[cfg(test)]
 mod tests {

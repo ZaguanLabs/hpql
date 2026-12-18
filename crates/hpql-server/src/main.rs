@@ -23,7 +23,7 @@ use tracing::{info, warn};
 static GLOBAL: MiMalloc = MiMalloc;
 
 /// `hpqld` — lean, secure, Rust-native relational + vector database server.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "hpqld", version, about)]
 struct ServerArgs {
     /// Directory where encrypted database files are stored.
@@ -116,9 +116,64 @@ struct ServerArgs {
 }
 
 fn load_key(path: &PathBuf) -> Result<MasterKey> {
-    fs::File::open(path)
-        .and_then(MasterKey::read_from)
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open master key `{}`", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "master key `{}` has overly permissive mode {mode:04o} (expected 0600); run `chmod 600`",
+                path.display()
+            );
+        }
+    }
+    MasterKey::read_from(file)
         .with_context(|| format!("failed to read 32-byte master key `{}`", path.display()))
+}
+
+#[cfg(unix)]
+fn check_tls_key_permissions(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .with_context(|| format!("failed to stat TLS private key `{}`", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o007 != 0 {
+        bail!(
+            "TLS private key `{}` is world-accessible (mode {mode:04o}); restrict to 0600 or 0640",
+            path.display()
+        );
+    }
+    if mode & 0o070 != 0 {
+        warn!(
+            path = %path.display(),
+            mode = format_args!("{mode:04o}"),
+            "TLS private key is group-accessible; 0600 is recommended"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct SocketCleanupGuard<'a>(Option<hpql_wire::listener::SocketPath<'a>>);
+
+#[cfg(unix)]
+impl<'a> SocketCleanupGuard<'a> {
+    fn disarm(&mut self) -> Option<hpql_wire::listener::SocketPath<'a>> {
+        self.0.take()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = path.remove();
+        }
+    }
 }
 
 fn validate_args(args: &ServerArgs) -> Result<(usize, ServerLimits)> {
@@ -193,12 +248,12 @@ async fn main() -> Result<()> {
 
     let mut handles = Vec::new();
     #[cfg(unix)]
-    let mut socket = None;
+    let mut socket = SocketCleanupGuard(None);
 
     #[cfg(unix)]
     if let Some(sock_path) = &args.unix_socket {
         let listener = bind_unix(sock_path)?;
-        socket = Some(hpql_wire::listener::SocketPath::capture(sock_path)?);
+        socket = SocketCleanupGuard(Some(hpql_wire::listener::SocketPath::capture(sock_path)?));
         handles.push(spawn_unix_accept_loop_with_limits(
             Arc::clone(&engine),
             listener,
@@ -209,6 +264,8 @@ async fn main() -> Result<()> {
     if let Some(addr) = &args.listen_tls {
         let cert = args.tls_cert.as_ref().expect("validated above");
         let key = args.tls_key.as_ref().expect("validated above");
+        #[cfg(unix)]
+        check_tls_key_permissions(key)?;
         let acceptor = load_tls_acceptor(cert, key)?;
         let listener = TcpListener::bind(addr)
             .await
@@ -254,7 +311,7 @@ async fn main() -> Result<()> {
     );
     hpql_wire::listener::stop_listeners(handles).await;
     #[cfg(unix)]
-    if let Some(path) = socket
+    if let Some(path) = socket.disarm()
         && let Err(e) = path.remove()
     {
         warn!(error = %e, "could not remove listener socket");

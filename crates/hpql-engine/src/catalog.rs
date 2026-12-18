@@ -20,6 +20,7 @@ pub enum Privilege {
     Write,
     Ddl,
     Admin,
+    Metrics,
 }
 
 impl Privilege {
@@ -31,6 +32,7 @@ impl Privilege {
             "WRITE" | "INSERT" | "UPDATE" | "DELETE" => Ok(Self::Write),
             "DDL" | "CREATE" | "ALTER" | "DROP" | "INDEX" | "REFERENCES" => Ok(Self::Ddl),
             "ADMIN" => Ok(Self::Admin),
+            "METRICS" | "MONITOR" => Ok(Self::Metrics),
             _ => Err(HpqlError::PermissionDenied(format!(
                 "unknown privilege `{s}`"
             ))),

@@ -1016,6 +1016,7 @@ async fn send_hpql_err<W: AsyncWrite + Unpin>(
     let (code, state) = match err {
         HpqlError::AuthFailed | HpqlError::PermissionDenied(_) => (1045, "28000"),
         HpqlError::Syntax { .. } => (1064, "42000"),
+        HpqlError::TransactionConflict => (1213, "40001"),
         HpqlError::ResourceLimit(_) => (1226, "42000"),
         HpqlError::Storage(s) if s.contains("conflict") => (1062, "23000"),
         HpqlError::Storage(s) if s.contains("does not exist") => (1146, "42S02"),

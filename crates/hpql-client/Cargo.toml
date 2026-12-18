@@ -14,5 +14,6 @@ hpql-core.workspace = true
 hpql-wire.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-rustls.workspace = true
+zeroize.workspace = true

@@ -27,7 +27,16 @@ impl Drop for Server {
 async fn start(dir: &tempfile::TempDir, key: &MasterKey) -> anyhow::Result<(Server, ClientConfig)> {
     let socket = dir.path().join("test.sock");
     let key_path = dir.path().join("key");
-    key.write_to(std::fs::File::create(&key_path)?)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        key.write_to(&mut f)?;
+    }
     let mut child = Server(
         Command::new(env!("CARGO_BIN_EXE_hpqld"))
             .env_clear()
