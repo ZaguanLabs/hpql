@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -44,7 +45,11 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 func parseDSN(dsn string) (hpql.Config, bool, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return hpql.Config{}, true, err
+		// Never return *url.Error directly: it embeds the raw DSN including plaintext passwords.
+		return hpql.Config{}, true, errors.New("hpqlsql: invalid DSN syntax")
+	}
+	if u.Scheme != "unix" && u.Scheme != "hpql" {
+		return hpql.Config{}, true, fmt.Errorf("hpqlsql: unsupported DSN scheme %q", u.Scheme)
 	}
 	q := u.Query()
 	cfg := hpql.Config{
@@ -68,8 +73,8 @@ func parseDSN(dsn string) (hpql.Config, bool, error) {
 		cfg.Host = u.Hostname()
 		if p := u.Port(); p != "" {
 			port, perr := strconv.Atoi(p)
-			if perr != nil {
-				return cfg, true, perr
+			if perr != nil || port < 1 || port > 65535 {
+				return hpql.Config{}, true, errors.New("hpqlsql: invalid DSN port")
 			}
 			cfg.Port = port
 		}
@@ -81,12 +86,31 @@ func parseDSN(dsn string) (hpql.Config, bool, error) {
 	return cfg, strict, nil
 }
 
-// Conn implements `driver.Conn`, `driver.ExecerContext`, `driver.QueryerContext`, and `driver.ConnBeginTx`.
+// Conn implements `driver.Conn`, `driver.ExecerContext`, `driver.QueryerContext`,
+// `driver.ConnBeginTx`, `driver.Pinger`, `driver.SessionResetter`, and `driver.Validator`.
 type Conn struct {
 	client *hpql.Client
+	inTx   bool
+}
+
+func (c *Conn) mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var herr *hpql.Error
+	if errors.As(err, &herr) {
+		return err
+	}
+	if c.client.IsBroken() {
+		return driver.ErrBadConn
+	}
+	return err
 }
 
 func (c *Conn) Prepare(query string) (driver.Stmt, error) {
+	if c.client.IsBroken() {
+		return nil, driver.ErrBadConn
+	}
 	return &Stmt{conn: c, query: query}, nil
 }
 
@@ -94,19 +118,37 @@ func (c *Conn) Close() error {
 	return c.client.Close()
 }
 
+func (c *Conn) IsValid() bool {
+	return !c.client.IsBroken() && !c.inTx
+}
+
+func (c *Conn) ResetSession(_ context.Context) error {
+	if c.client.IsBroken() || c.inTx {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
 func (c *Conn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
-func (c *Conn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
-	if _, err := c.client.Query(ctx, "BEGIN;", nil); err != nil {
-		return nil, err
+func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if opts.ReadOnly {
+		return nil, errors.New("hpqlsql: read-only transactions are not supported")
 	}
+	if opts.Isolation != driver.IsolationLevel(sql.LevelDefault) {
+		return nil, errors.New("hpqlsql: custom transaction isolation levels are not supported")
+	}
+	if _, err := c.client.Query(ctx, "BEGIN;", nil); err != nil {
+		return nil, c.mapErr(err)
+	}
+	c.inTx = true
 	return &Tx{conn: c}, nil
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
-	return c.client.Ping(ctx)
+	return c.mapErr(c.client.Ping(ctx))
 }
 
 func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -114,7 +156,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	params := namedArgsToParams(args)
 	res, err := c.client.Query(ctx, stmt, params)
 	if err != nil {
-		return nil, err
+		return nil, c.mapErr(err)
 	}
 	return &execResult{affected: res.Affected, lastInsertID: res.LastInsertID}, nil
 }
@@ -124,7 +166,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	params := namedArgsToParams(args)
 	res, err := c.client.Query(ctx, stmt, params)
 	if err != nil {
-		return nil, err
+		return nil, c.mapErr(err)
 	}
 	return &Rows{columns: res.Columns, rows: res.Rows}, nil
 }
@@ -173,12 +215,16 @@ type Tx struct {
 
 func (t *Tx) Commit() error {
 	_, err := t.conn.client.Query(context.Background(), "COMMIT;", nil)
-	return err
+	if err == nil {
+		t.conn.inTx = false
+	}
+	return t.conn.mapErr(err)
 }
 
 func (t *Tx) Rollback() error {
 	_, err := t.conn.client.Query(context.Background(), "ROLLBACK;", nil)
-	return err
+	t.conn.inTx = false
+	return t.conn.mapErr(err)
 }
 
 type execResult struct {

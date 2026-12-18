@@ -3,15 +3,21 @@ import tls from "node:tls";
 import fs from "node:fs";
 
 import {
+  FRAME_HEADER_LEN,
   HANDSHAKE_PREAMBLE,
+  MAX_PAYLOAD_LEN,
   Opcode,
   type WireFrame,
   decodeValue,
   encodeFrame,
   encodeJsonFrame,
   encodeParam,
+  parseJsonPreserveBigInt,
   tryDecodeFrame,
 } from "./protocol.js";
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
+const DEFAULT_IO_TIMEOUT_MS = 30_000;
 
 export interface HpqlConfig {
   /** Unix domain socket path (preferred for co-located Next.js / Node / Bun servers). */
@@ -30,6 +36,8 @@ export interface HpqlConfig {
   password: string;
   /** Default logical database to use. */
   database?: string;
+  /** Connect and request I/O timeout in milliseconds (default: 30000). */
+  timeoutMs?: number;
 }
 
 export interface HpqlRowsResult<T = Record<string, unknown>> {
@@ -38,7 +46,7 @@ export interface HpqlRowsResult<T = Record<string, unknown>> {
   rows: T[];
   nextCursor: string | null;
   affected: number;
-  lastInsertId: number | null;
+  lastInsertId: number | bigint | null;
 }
 
 export interface HpqlMessageResult {
@@ -68,7 +76,10 @@ export class HpqlClient {
     reject: (e: Error) => void;
   }> = [];
   private closedError: Error | null = null;
+  private poisoned = false;
   private nextStreamId = 1;
+  private readonly ioTimeoutMs: number;
+  private opChain: Promise<unknown> = Promise.resolve();
   readonly serverVersion: string;
   readonly sessionId: number;
   readonly database: string;
@@ -78,167 +89,283 @@ export class HpqlClient {
     serverVersion: string,
     sessionId: number,
     database: string,
+    ioTimeoutMs: number,
   ) {
     this.socket = socket;
     this.serverVersion = serverVersion;
     this.sessionId = sessionId;
     this.database = database;
+    this.ioTimeoutMs = ioTimeoutMs;
   }
 
   static async connect(config: HpqlConfig): Promise<HpqlClient> {
-    const socket = await openSocket(config);
-    const client = new HpqlClient(socket, "", 0, config.database ?? "default");
+    const connectTimeoutMs = Math.max(100, config.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
+    const ioTimeoutMs = Math.max(100, config.timeoutMs ?? DEFAULT_IO_TIMEOUT_MS);
+    const socket = await openSocket(config, connectTimeoutMs);
+    const client = new HpqlClient(
+      socket,
+      "",
+      0,
+      config.database ?? "default",
+      ioTimeoutMs,
+    );
     client.attachListeners();
 
-    await client.writeRaw(HANDSHAKE_PREAMBLE);
-    const authFrame = encodeJsonFrame(0, Opcode.AuthRequest, {
-      username: config.username,
-      password: config.password,
-      database: config.database ?? null,
-    });
-    await client.writeRaw(authFrame);
+    try {
+      await client.writeRaw(HANDSHAKE_PREAMBLE);
+      const authFrame = encodeJsonFrame(0, Opcode.AuthRequest, {
+        username: config.username,
+        password: config.password,
+        database: config.database ?? null,
+      });
+      await client.writeRaw(authFrame);
 
-    const reply = await client.nextFrame();
-    if (reply.opcode === Opcode.Error) {
-      const err = JSON.parse(reply.payload.toString("utf8")) as {
-        code: number;
-        message: string;
+      const reply = await client.nextFrame(connectTimeoutMs);
+      if (reply.opcode === Opcode.Error) {
+        const err = JSON.parse(reply.payload.toString("utf8")) as {
+          code: number;
+          message: string;
+        };
+        socket.destroy();
+        throw new HpqlError(err.code, err.message);
+      }
+      if (reply.opcode !== Opcode.AuthOk) {
+        socket.destroy();
+        throw new HpqlError(500, `Unexpected auth opcode: ${reply.opcode}`);
+      }
+      const ok = JSON.parse(reply.payload.toString("utf8")) as {
+        server_version: string;
+        session_id: number;
+        database: string;
       };
+      return Object.assign(client, {
+        serverVersion: ok.server_version,
+        sessionId: ok.session_id,
+        database: ok.database,
+      });
+    } catch (err) {
       socket.destroy();
-      throw new HpqlError(err.code, err.message);
+      throw err;
     }
-    if (reply.opcode !== Opcode.AuthOk) {
-      socket.destroy();
-      throw new HpqlError(500, `Unexpected auth opcode: ${reply.opcode}`);
+  }
+
+  isBroken(): boolean {
+    return (
+      this.poisoned ||
+      this.closedError !== null ||
+      this.socket.destroyed ||
+      !this.socket.writable
+    );
+  }
+
+  private poison(err: Error): void {
+    this.poisoned = true;
+    this.failAll(err);
+    this.socket.destroy();
+  }
+
+  private failAll(err: Error): void {
+    if (!this.closedError) {
+      this.closedError = err;
     }
-    const ok = JSON.parse(reply.payload.toString("utf8")) as {
-      server_version: string;
-      session_id: number;
-      database: string;
-    };
-    return Object.assign(client, {
-      serverVersion: ok.server_version,
-      sessionId: ok.session_id,
-      database: ok.database,
-    });
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.reject(this.closedError);
+    }
   }
 
   private attachListeners(): void {
     this.socket.on("data", (chunk: Buffer) => {
-      this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
-      while (true) {
-        const decoded = tryDecodeFrame(this.rxBuf);
-        if (!decoded) break;
-        this.rxBuf = decoded.remaining;
-        const waiter = this.waiters.shift();
-        if (waiter) {
-          waiter.resolve(decoded.frame);
-        } else {
-          this.pendingFrames.push(decoded.frame);
+      if (this.closedError) return;
+      if (this.rxBuf.length + chunk.length > FRAME_HEADER_LEN + MAX_PAYLOAD_LEN) {
+        this.poison(new Error("HPQL incoming frame buffer exceeded 16 MiB limit"));
+        return;
+      }
+      this.rxBuf =
+        this.rxBuf.length === 0 ? chunk : Buffer.concat([this.rxBuf, chunk]);
+      try {
+        while (true) {
+          const decoded = tryDecodeFrame(this.rxBuf);
+          if (!decoded) break;
+          this.rxBuf = decoded.remaining;
+          const waiter = this.waiters.shift();
+          if (waiter) {
+            waiter.resolve(decoded.frame);
+          } else {
+            this.pendingFrames.push(decoded.frame);
+          }
         }
+      } catch (err) {
+        this.poison(err instanceof Error ? err : new Error(String(err)));
       }
     });
 
     const onClose = (err?: Error) => {
-      this.closedError = err ?? new Error("Connection closed");
-      while (this.waiters.length > 0) {
-        this.waiters.shift()?.reject(this.closedError);
-      }
+      this.failAll(err ?? new Error("Connection closed"));
     };
     this.socket.on("error", onClose);
     this.socket.on("close", () => onClose());
   }
 
   private writeRaw(buf: Buffer): Promise<void> {
+    if (this.closedError) return Promise.reject(this.closedError);
     return new Promise((resolve, reject) => {
       this.socket.write(buf, (err) => (err ? reject(err) : resolve()));
     });
   }
 
-  private nextFrame(): Promise<WireFrame> {
+  private nextFrame(timeoutMs: number): Promise<WireFrame> {
     const queued = this.pendingFrames.shift();
     if (queued) return Promise.resolve(queued);
     if (this.closedError) return Promise.reject(this.closedError);
     return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
+      const entry = {
+        resolve: (frame: WireFrame) => {
+          clearTimeout(timer);
+          resolve(frame);
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(entry);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        const err = new Error(`HPQL request timed out after ${timeoutMs}ms`);
+        this.poison(err);
+        reject(err);
+      }, timeoutMs);
+      this.waiters.push(entry);
     });
   }
 
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opChain.then(fn, fn);
+    this.opChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async ping(): Promise<void> {
-    const nonce = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
-    await this.writeRaw(encodeFrame(0, Opcode.Ping, nonce));
-    const reply = await this.nextFrame();
-    if (reply.opcode !== Opcode.Pong || !reply.payload.equals(nonce)) {
-      throw new HpqlError(500, "Invalid Pong response");
-    }
+    return this.runSerialized(async () => {
+      if (this.isBroken()) {
+        throw new Error("HPQL connection is closed or poisoned");
+      }
+      const nonce = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+      this.poisoned = true;
+      try {
+        await this.writeRaw(encodeFrame(0, Opcode.Ping, nonce));
+        const reply = await this.nextFrame(this.ioTimeoutMs);
+        if (
+          reply.streamId !== 0 ||
+          reply.opcode !== Opcode.Pong ||
+          !reply.payload.equals(nonce)
+        ) {
+          const err = new Error("Invalid Pong response");
+          this.poison(err);
+          throw err;
+        }
+        this.poisoned = false;
+      } catch (err) {
+        if (this.poisoned) {
+          this.poison(err instanceof Error ? err : new Error(String(err)));
+        }
+        throw err;
+      }
+    });
   }
 
   async query<T = Record<string, unknown>>(
     statement: string,
     params: Record<string, unknown> = {},
   ): Promise<HpqlResult<T>> {
-    const streamId = this.nextStreamId++;
-    const encodedParams: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(params)) {
-      encodedParams[k] = encodeParam(v);
-    }
+    return this.runSerialized(async () => {
+      if (this.isBroken()) {
+        throw new Error("HPQL connection is closed or poisoned");
+      }
+      const streamId = this.nextStreamId;
+      this.nextStreamId = (this.nextStreamId + 1) >>> 0 || 1;
+      const encodedParams: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(params)) {
+        encodedParams[k] = encodeParam(v);
+      }
 
-    const frame = encodeJsonFrame(streamId, Opcode.Query, {
-      tx_id: 0,
-      statement,
-      params: encodedParams,
-    });
-    await this.writeRaw(frame);
-
-    const reply = await this.nextFrame();
-    if (reply.opcode === Opcode.Error) {
-      const err = JSON.parse(reply.payload.toString("utf8")) as {
-        code: number;
-        message: string;
-      };
-      throw new HpqlError(err.code, err.message);
-    }
-    if (reply.opcode !== Opcode.ResultSet) {
-      throw new HpqlError(500, `Unexpected response opcode: ${reply.opcode}`);
-    }
-
-    const body = JSON.parse(reply.payload.toString("utf8")) as Record<
-      string,
-      unknown
-    >;
-    if ("Message" in body && typeof body.Message === "string") {
-      return { kind: "message", text: body.Message };
-    }
-    if ("Explain" in body && typeof body.Explain === "string") {
-      return { kind: "explain", text: body.Explain };
-    }
-    if ("Rows" in body && typeof body.Rows === "object" && body.Rows !== null) {
-      const r = body.Rows as {
-        columns: string[];
-        rows: Array<{ values: unknown[] }>;
-        next_cursor: string | null;
-        affected: number;
-        last_insert_id?: number | null;
-      };
-      const hydrated = r.rows.map((row) => {
-        const obj: Record<string, unknown> = {};
-        for (let i = 0; i < r.columns.length; i++) {
-          const col = r.columns[i] ?? `col_${i}`;
-          obj[col] = decodeValue(row.values[i]);
-        }
-        return obj as T;
+      const frame = encodeJsonFrame(streamId, Opcode.Query, {
+        tx_id: 0,
+        statement,
+        params: encodedParams,
       });
-      return {
-        kind: "rows",
-        columns: r.columns,
-        rows: hydrated,
-        nextCursor: r.next_cursor,
-        affected: r.affected,
-        lastInsertId: r.last_insert_id ?? null,
-      };
-    }
+      this.poisoned = true;
+      let reply: WireFrame;
+      try {
+        await this.writeRaw(frame);
+        reply = await this.nextFrame(this.ioTimeoutMs);
+      } catch (err) {
+        this.poison(err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      }
 
-    throw new HpqlError(500, "Malformed ResultSet payload");
+      if (reply.streamId !== streamId) {
+        const err = new Error(
+          `Stream ID mismatch: expected ${streamId}, got ${reply.streamId}`,
+        );
+        this.poison(err);
+        throw err;
+      }
+      if (reply.opcode === Opcode.Error) {
+        this.poisoned = false;
+        const err = JSON.parse(reply.payload.toString("utf8")) as {
+          code: number;
+          message: string;
+        };
+        throw new HpqlError(err.code, err.message);
+      }
+      if (reply.opcode !== Opcode.ResultSet) {
+        const err = new Error(`Unexpected response opcode: ${reply.opcode}`);
+        this.poison(err);
+        throw err;
+      }
+      this.poisoned = false;
+
+      const body = parseJsonPreserveBigInt(
+        reply.payload.toString("utf8"),
+      ) as Record<string, unknown>;
+      if ("Message" in body && typeof body.Message === "string") {
+        return { kind: "message", text: body.Message };
+      }
+      if ("Explain" in body && typeof body.Explain === "string") {
+        return { kind: "explain", text: body.Explain };
+      }
+      if ("Rows" in body && typeof body.Rows === "object" && body.Rows !== null) {
+        const r = body.Rows as {
+          columns: string[];
+          rows: Array<{ values: unknown[] }>;
+          next_cursor: string | null;
+          affected: number;
+          last_insert_id?: number | bigint | null;
+        };
+        const hydrated = r.rows.map((row) => {
+          const obj: Record<string, unknown> = {};
+          for (let i = 0; i < r.columns.length; i++) {
+            const col = r.columns[i] ?? `col_${i}`;
+            obj[col] = decodeValue(row.values[i]);
+          }
+          return obj as T;
+        });
+        return {
+          kind: "rows",
+          columns: r.columns,
+          rows: hydrated,
+          nextCursor: r.next_cursor,
+          affected: r.affected,
+          lastInsertId: r.last_insert_id ?? null,
+        };
+      }
+
+      throw new HpqlError(500, "Malformed ResultSet payload");
+    });
   }
 
   async queryRows<T = Record<string, unknown>>(
@@ -261,12 +388,16 @@ export class HpqlClient {
   }
 
   async close(): Promise<void> {
-    try {
-      await this.writeRaw(encodeFrame(0, Opcode.Close, Buffer.alloc(0)));
-    } catch {
-      // Ignore write errors on already-closed sockets.
+    if (!this.isBroken()) {
+      try {
+        await this.writeRaw(encodeFrame(0, Opcode.Close, Buffer.alloc(0)));
+      } catch {
+        // Ignore write errors on already-closed sockets.
+      }
     }
+    this.failAll(new Error("Connection closed"));
     this.socket.end();
+    this.socket.destroy();
   }
 }
 
@@ -283,41 +414,88 @@ export class HpqlPool {
   private readonly maxConnections: number;
   private idle: HpqlClient[] = [];
   private activeCount = 0;
-  private waiters: Array<(c: HpqlClient) => void> = [];
+  private closed = false;
+  private waiters: Array<{
+    resolve: (c: HpqlClient) => void;
+    reject: (e: Error) => void;
+  }> = [];
 
   constructor(config: HpqlPoolConfig) {
     this.config = config;
     this.maxConnections = Math.max(1, config.maxConnections ?? 10);
   }
 
+  private spawnForWaiter(): void {
+    if (this.closed) return;
+    while (this.waiters.length > 0 && this.activeCount < this.maxConnections) {
+      const waiter = this.waiters.shift();
+      if (!waiter) break;
+      this.activeCount++;
+      void HpqlClient.connect(this.config).then(
+        (client) => {
+          if (this.closed) {
+            this.activeCount = Math.max(0, this.activeCount - 1);
+            void client.close();
+            waiter.reject(new HpqlError(503, "HPQL pool closed"));
+            return;
+          }
+          waiter.resolve(client);
+        },
+        (err: unknown) => {
+          this.activeCount = Math.max(0, this.activeCount - 1);
+          waiter.reject(err instanceof Error ? err : new Error(String(err)));
+          this.spawnForWaiter();
+        },
+      );
+    }
+  }
+
   private async acquire(): Promise<HpqlClient> {
-    const existing = this.idle.pop();
-    if (existing) return existing;
+    if (this.closed) {
+      throw new HpqlError(503, "HPQL pool is closed");
+    }
+    while (this.idle.length > 0) {
+      const existing = this.idle.pop()!;
+      if (existing.isBroken()) {
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        void existing.close();
+        continue;
+      }
+      return existing;
+    }
 
     if (this.activeCount < this.maxConnections) {
       this.activeCount++;
       try {
-        return await HpqlClient.connect(this.config);
+        const client = await HpqlClient.connect(this.config);
+        if (this.closed) {
+          this.activeCount = Math.max(0, this.activeCount - 1);
+          void client.close();
+          throw new HpqlError(503, "HPQL pool closed");
+        }
+        return client;
       } catch (err) {
-        this.activeCount--;
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        this.spawnForWaiter();
         throw err;
       }
     }
 
-    return new Promise((resolve) => {
-      this.waiters.push(resolve);
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
     });
   }
 
   private release(client: HpqlClient, broken = false): void {
-    if (broken) {
-      this.activeCount--;
+    if (this.closed || broken || client.isBroken()) {
+      this.activeCount = Math.max(0, this.activeCount - 1);
       void client.close();
+      this.spawnForWaiter();
       return;
     }
     const next = this.waiters.shift();
     if (next) {
-      next(client);
+      next.resolve(client);
     } else {
       this.idle.push(client);
     }
@@ -333,7 +511,7 @@ export class HpqlPool {
       this.release(client, false);
       return res;
     } catch (err) {
-      const isProtocolErr = !(err instanceof HpqlError);
+      const isProtocolErr = !(err instanceof HpqlError) || client.isBroken();
       this.release(client, isProtocolErr);
       throw err;
     }
@@ -351,19 +529,47 @@ export class HpqlPool {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    const err = new HpqlError(503, "HPQL pool closed");
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.reject(err);
+    }
     const toClose = this.idle.splice(0, this.idle.length);
     await Promise.all(toClose.map((c) => c.close()));
     this.activeCount = 0;
   }
 }
 
-function openSocket(config: HpqlConfig): Promise<net.Socket | tls.TLSSocket> {
+function openSocket(
+  config: HpqlConfig,
+  timeoutMs: number,
+): Promise<net.Socket | tls.TLSSocket> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let sock: net.Socket | tls.TLSSocket;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      reject(new Error(`HPQL connect timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        sock.destroy();
+        reject(err);
+      } else {
+        resolve(sock);
+      }
+    };
+
     if (config.socketPath) {
-      const sock = net.createConnection({ path: config.socketPath }, () =>
-        resolve(sock),
-      );
-      sock.once("error", reject);
+      sock = net.createConnection({ path: config.socketPath }, () => done());
+      sock.once("error", done);
       return;
     }
 
@@ -371,11 +577,11 @@ function openSocket(config: HpqlConfig): Promise<net.Socket | tls.TLSSocket> {
     const port = config.port ?? 7432;
 
     if (config.insecure) {
-      const sock = net.createConnection({ host, port }, () => {
+      sock = net.createConnection({ host, port }, () => {
         sock.setNoDelay(true);
-        resolve(sock);
+        done();
       });
-      sock.once("error", reject);
+      sock.once("error", done);
       return;
     }
 
@@ -388,10 +594,10 @@ function openSocket(config: HpqlConfig): Promise<net.Socket | tls.TLSSocket> {
     if (config.caCertPath) {
       tlsOpts.ca = fs.readFileSync(config.caCertPath);
     }
-    const sock = tls.connect(tlsOpts, () => {
+    sock = tls.connect(tlsOpts, () => {
       sock.setNoDelay(true);
-      resolve(sock);
+      done();
     });
-    sock.once("error", reject);
+    sock.once("error", done);
   });
 }

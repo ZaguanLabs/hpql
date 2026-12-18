@@ -4,26 +4,191 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
-	reInsert      = regexp.MustCompile(`(?is)^\s*INSERT\s+INTO\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)\s*;?\s*$`)
-	reUpdate      = regexp.MustCompile(`(?is)^\s*UPDATE\s+([` + "`" + `a-zA-Z0-9_]+)\s+SET\s+(.+?)\s+WHERE\s+(.+?)\s*;?\s*$`)
-	reDelete      = regexp.MustCompile(`(?is)^\s*DELETE\s+FROM\s+([` + "`" + `a-zA-Z0-9_]+)\s+WHERE\s+(.+?)\s*;?\s*$`)
 	reCreateTable = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([` + "`" + `a-zA-Z0-9_]+)\s*\(`)
 	reCreateIndex = regexp.MustCompile(`(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([` + "`" + `a-zA-Z0-9_]+)\s+ON\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*;?\s*$`)
 	reDropIndex   = regexp.MustCompile(`(?is)^\s*DROP\s+INDEX\s+([` + "`" + `a-zA-Z0-9_]+)\s+ON\s+([` + "`" + `a-zA-Z0-9_]+)\s*;?\s*$`)
 	reInlineKey   = regexp.MustCompile(`(?is)^(?:UNIQUE\s+)?(?:KEY|INDEX)\s+([` + "`" + `a-zA-Z0-9_]+)\s*\(([^)]+)\)`)
 )
 
+type segKind uint8
+
+const (
+	segCode segKind = iota
+	segSingleQuoted
+	segDoubleQuoted
+	segBacktick
+	segComment
+)
+
+type sqlSegment struct {
+	kind  segKind
+	start int
+	end   int
+}
+
+// asciiUpper converts ASCII 'a'-'z' to 'A'-'Z' while preserving exact UTF-8 byte lengths.
+func asciiUpper(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+func scanSQLSegments(sql string) []sqlSegment {
+	var segs []sqlSegment
+	n := len(sql)
+	for i := 0; i < n; {
+		start := i
+		switch sql[i] {
+		case '\'', '"':
+			q := sql[i]
+			i++
+			for i < n {
+				if sql[i] == '\\' {
+					i++
+					if i < n {
+						_, size := utf8.DecodeRuneInString(sql[i:])
+						i += size
+					}
+				} else if sql[i] == q {
+					if i+1 < n && sql[i+1] == q {
+						i += 2
+					} else {
+						i++
+						break
+					}
+				} else {
+					i++
+				}
+			}
+			kind := segSingleQuoted
+			if q == '"' {
+				kind = segDoubleQuoted
+			}
+			segs = append(segs, sqlSegment{kind: kind, start: start, end: i})
+		case '`':
+			i++
+			for i < n {
+				if sql[i] == '`' {
+					if i+1 < n && sql[i+1] == '`' {
+						i += 2
+					} else {
+						i++
+						break
+					}
+				} else {
+					i++
+				}
+			}
+			segs = append(segs, sqlSegment{kind: segBacktick, start: start, end: i})
+		case '/':
+			if i+1 < n && sql[i+1] == '*' {
+				i += 2
+				for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
+					i++
+				}
+				if i+1 < n {
+					i += 2
+				} else {
+					i = n
+				}
+				segs = append(segs, sqlSegment{kind: segComment, start: start, end: i})
+				continue
+			}
+			i++
+			for i < n && !startsSpecialSegment(sql, i) {
+				i++
+			}
+			segs = append(segs, sqlSegment{kind: segCode, start: start, end: i})
+		case '-':
+			if i+1 < n && sql[i+1] == '-' {
+				i += 2
+				for i < n && sql[i] != '\n' {
+					i++
+				}
+				if i < n {
+					i++
+				}
+				segs = append(segs, sqlSegment{kind: segComment, start: start, end: i})
+				continue
+			}
+			i++
+			for i < n && !startsSpecialSegment(sql, i) {
+				i++
+			}
+			segs = append(segs, sqlSegment{kind: segCode, start: start, end: i})
+		default:
+			i++
+			for i < n && !startsSpecialSegment(sql, i) {
+				i++
+			}
+			segs = append(segs, sqlSegment{kind: segCode, start: start, end: i})
+		}
+	}
+	return segs
+}
+
+func startsSpecialSegment(sql string, i int) bool {
+	c := sql[i]
+	if c == '\'' || c == '"' || c == '`' {
+		return true
+	}
+	if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+		return true
+	}
+	if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+		return true
+	}
+	return false
+}
+
+func stripLeadingComments(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "/*") {
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			s = s[2+end+2:]
+			continue
+		}
+		if strings.HasPrefix(s, "--") {
+			nl := strings.IndexByte(s[2:], '\n')
+			if nl < 0 {
+				return ""
+			}
+			s = s[2+nl+1:]
+			continue
+		}
+		return s
+	}
+}
+
 // TranslateSQL converts Go `database/sql` and XORM SQL statements into native HPQL
 // and rewrites `?` placeholders into `$p1, $p2, ...`.
 // Native HPQL statements (`GET`, `PUT`, `TABLE`, `ALTER`, `CREATE DATABASE`, `SET`, etc.) pass through unchanged.
 func TranslateSQL(query string) string {
-	trimmed := strings.TrimSpace(query)
+	trimmed := stripLeadingComments(query)
+	upperTrimmed := asciiUpper(trimmed)
+
+	// Native HPQL DDL uses `?` as nullable type suffix (`str?`, `vec<f32, 3>?`), never as a SQL placeholder.
+	if strings.HasPrefix(upperTrimmed, "TABLE ") || strings.HasPrefix(upperTrimmed, "ALTER TABLE ") {
+		return trimmed
+	}
+
 	q := replacePlaceholders(trimmed)
 	q = translateInlineSubqueries(q)
-	upper := strings.ToUpper(q)
+	upper := asciiUpper(q)
 
 	if strings.HasPrefix(upper, "SELECT ") {
 		if hpql, ok := translateSelect(q); ok {
@@ -32,29 +197,20 @@ func TranslateSQL(query string) string {
 	}
 
 	if strings.HasPrefix(upper, "INSERT ") {
-		if m := reInsert.FindStringSubmatch(q); m != nil {
-			tbl := m[1]
-			cols := splitTopLevelCSV(m[2])
-			vals := splitTopLevelCSV(m[3])
-			if len(cols) == len(vals) {
-				pairs := make([]string, len(cols))
-				for i := range cols {
-					pairs[i] = fmt.Sprintf("%s: %s", strings.TrimSpace(cols[i]), strings.TrimSpace(vals[i]))
-				}
-				return fmt.Sprintf("PUT %s { %s }", tbl, strings.Join(pairs, ", "))
-			}
+		if hpql, ok := translateInsert(q); ok {
+			return hpql
 		}
 	}
 
 	if strings.HasPrefix(upper, "UPDATE ") {
-		if m := reUpdate.FindStringSubmatch(q); m != nil {
-			return fmt.Sprintf("UPDATE %s WHERE %s SET %s", m[1], strings.TrimSpace(m[3]), strings.TrimSpace(m[2]))
+		if hpql, ok := translateUpdate(q); ok {
+			return hpql
 		}
 	}
 
-	if strings.HasPrefix(upper, "DELETE FROM ") {
-		if m := reDelete.FindStringSubmatch(q); m != nil {
-			return fmt.Sprintf("DELETE %s WHERE %s", m[1], strings.TrimSpace(m[2]))
+	if strings.HasPrefix(upper, "DELETE ") {
+		if hpql, ok := translateDelete(q); ok {
+			return hpql
 		}
 	}
 
@@ -83,6 +239,83 @@ func TranslateSQL(query string) string {
 	return q
 }
 
+func translateInsert(q string) (string, bool) {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(q), ";"))
+	intoPos := findTopLevelKW(body, "INTO")
+	if intoPos < 0 || !strings.EqualFold(strings.TrimSpace(body[:intoPos]), "INSERT") {
+		return "", false
+	}
+	afterInto := strings.TrimSpace(body[intoPos+4:])
+	openCols := firstCodeByte(afterInto, '(')
+	if openCols < 0 {
+		return "", false
+	}
+	tbl := strings.TrimSpace(afterInto[:openCols])
+	colsBody, afterCols, ok := extractBalancedParens(afterInto[openCols+1:])
+	if !ok {
+		return "", false
+	}
+	valsPos := findTopLevelKW(afterCols, "VALUES")
+	if valsPos < 0 || strings.TrimSpace(afterCols[:valsPos]) != "" {
+		return "", false
+	}
+	valsTail := strings.TrimSpace(afterCols[valsPos+6:])
+	if !strings.HasPrefix(valsTail, "(") {
+		return "", false
+	}
+	tupleBody, rem, ok := extractBalancedParens(valsTail[1:])
+	if !ok || strings.TrimSpace(rem) != "" {
+		return "", false
+	}
+	cols := splitTopLevelCSV(colsBody)
+	vals := splitTopLevelCSV(tupleBody)
+	if len(cols) != len(vals) {
+		return "", false
+	}
+	pairs := make([]string, len(cols))
+	for i := range cols {
+		pairs[i] = fmt.Sprintf("%s: %s", strings.TrimSpace(cols[i]), strings.TrimSpace(vals[i]))
+	}
+	return fmt.Sprintf("PUT %s { %s }", tbl, strings.Join(pairs, ", ")), true
+}
+
+func translateUpdate(q string) (string, bool) {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(q), ";"))
+	if len(body) < 7 || !strings.EqualFold(body[:7], "UPDATE ") {
+		return "", false
+	}
+	afterUpdate := strings.TrimSpace(body[6:])
+	setPos := findTopLevelKW(afterUpdate, "SET")
+	if setPos < 0 {
+		return "", false
+	}
+	tbl := strings.TrimSpace(afterUpdate[:setPos])
+	afterSet := strings.TrimSpace(afterUpdate[setPos+3:])
+	wherePos := findTopLevelKW(afterSet, "WHERE")
+	if wherePos < 0 {
+		return fmt.Sprintf("UPDATE %s SCAN WHERE true SET %s", tbl, afterSet), true
+	}
+	setClause := strings.TrimSpace(afterSet[:wherePos])
+	whereClause := strings.TrimSpace(afterSet[wherePos+5:])
+	return fmt.Sprintf("UPDATE %s WHERE %s SET %s", tbl, whereClause, setClause), true
+}
+
+func translateDelete(q string) (string, bool) {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(q), ";"))
+	fromPos := findTopLevelKW(body, "FROM")
+	if fromPos < 0 || !strings.EqualFold(strings.TrimSpace(body[:fromPos]), "DELETE") {
+		return "", false
+	}
+	afterFrom := strings.TrimSpace(body[fromPos+4:])
+	wherePos := findTopLevelKW(afterFrom, "WHERE")
+	if wherePos < 0 {
+		return fmt.Sprintf("DELETE %s SCAN WHERE true", afterFrom), true
+	}
+	tbl := strings.TrimSpace(afterFrom[:wherePos])
+	whereClause := strings.TrimSpace(afterFrom[wherePos+5:])
+	return fmt.Sprintf("DELETE %s WHERE %s", tbl, whereClause), true
+}
+
 func translateSelect(q string) (string, bool) {
 	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(q), ";"))
 	if len(body) < 7 || !strings.EqualFold(body[:7], "SELECT ") {
@@ -107,11 +340,11 @@ func translateSelect(q string) (string, bool) {
 }
 
 func normalizeSelectCols(cols string) string {
-	return replaceCaseInsensitive(cols, "COUNT(1)", "COUNT(*)")
+	return replaceCaseInsensitiveCode(cols, "COUNT(1)", "COUNT(*)")
 }
 
 func normalizeFromRest(rest string) string {
-	s := replaceCaseInsensitive(rest, "LEFT OUTER JOIN", "LEFT JOIN")
+	s := replaceCaseInsensitiveCode(rest, "LEFT OUTER JOIN", "LEFT JOIN")
 	s = rewriteImplicitCommaJoin(s)
 	s = rewriteMySQLLimitComma(s)
 	return s
@@ -125,7 +358,7 @@ func rewriteImplicitCommaJoin(rest string) string {
 		}
 	}
 	fromPart := strings.TrimSpace(rest[:stop])
-	if !strings.Contains(fromPart, ",") {
+	if firstCodeByte(fromPart, ',') < 0 {
 		return rest
 	}
 	rawTables := splitTopLevelCSV(fromPart)
@@ -179,68 +412,83 @@ func rewriteMySQLLimitComma(s string) string {
 }
 
 // Recursively rewrites parenthesized `(SELECT ... FROM ...)` subqueries anywhere in `q`
-// (`IN (SELECT ...)`, `!= (SELECT COUNT(*) ...)`, `EXISTS (SELECT ...)`, `JOIN (SELECT ...)`)
-// into `(GET ... SELECT ...)`.
+// into `(GET ... SELECT ...)`, ignoring strings, backticks, and comments.
 func translateInlineSubqueries(q string) string {
 	current := q
-	inSingle := false
-	for i := 0; i < len(current); i++ {
-		ch := current[i]
-		if inSingle {
-			if ch == '\\' {
-				i++
+	scanFrom := 0
+	for {
+		openPos := -1
+		for _, seg := range scanSQLSegments(current) {
+			if seg.kind != segCode || seg.end <= scanFrom {
 				continue
 			}
-			if ch == '\'' {
-				inSingle = false
+			start := seg.start
+			if start < scanFrom {
+				start = scanFrom
 			}
-			continue
-		}
-		if ch == '\'' {
-			inSingle = true
-			continue
-		}
-		if ch == '(' {
-			if inner, afterClose, ok := extractBalancedParens(current[i+1:]); ok {
-				innerTrim := strings.TrimSpace(inner)
-				if len(innerTrim) >= 7 && strings.EqualFold(innerTrim[:7], "SELECT ") {
-					recursed := translateInlineSubqueries(innerTrim)
-					if subHPQL, ok := translateSelect(recursed); ok {
-						prefix := current[:i]
-						current = prefix + "(" + subHPQL + ")" + afterClose
-						i = len(prefix) + 1 + len(subHPQL)
+			for i := start; i < seg.end; i++ {
+				if current[i] == '(' {
+					inner, _, ok := extractBalancedParens(current[i+1:])
+					if ok {
+						innerTrim := strings.TrimSpace(inner)
+						if len(innerTrim) >= 7 && strings.EqualFold(innerTrim[:7], "SELECT ") {
+							openPos = i
+							break
+						}
 					}
 				}
 			}
+			if openPos >= 0 {
+				break
+			}
+		}
+		if openPos < 0 {
+			return current
+		}
+		inner, afterClose, ok := extractBalancedParens(current[openPos+1:])
+		if !ok {
+			return current
+		}
+		recursed := translateInlineSubqueries(strings.TrimSpace(inner))
+		if subHPQL, ok := translateSelect(recursed); ok {
+			prefix := current[:openPos]
+			current = prefix + "(" + subHPQL + ")" + afterClose
+			scanFrom = len(prefix) + 1 + len(subHPQL) + 1
+		} else {
+			scanFrom = openPos + 1
 		}
 	}
-	return current
+}
+
+func firstCodeByte(s string, target byte) int {
+	for _, seg := range scanSQLSegments(s) {
+		if seg.kind != segCode {
+			continue
+		}
+		for i := seg.start; i < seg.end; i++ {
+			if s[i] == target {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func extractBalancedParens(s string) (string, string, bool) {
 	depth := 1
-	inSingle := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inSingle {
-			if ch == '\\' {
-				i++
-				continue
-			}
-			if ch == '\'' {
-				inSingle = false
-			}
+	for _, seg := range scanSQLSegments(s) {
+		if seg.kind != segCode {
 			continue
 		}
-		switch ch {
-		case '\'':
-			inSingle = true
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return s[:i], s[i+1:], true
+		for i := seg.start; i < seg.end; i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					return s[:i], s[i+1:], true
+				}
 			}
 		}
 	}
@@ -248,47 +496,29 @@ func extractBalancedParens(s string) (string, string, bool) {
 }
 
 func findTopLevelKW(s, kw string) int {
-	upper := strings.ToUpper(s)
-	kwUpper := strings.ToUpper(kw)
+	upper := asciiUpper(s)
+	kwUpper := asciiUpper(kw)
 	kwLen := len(kwUpper)
 	depth := 0
-	inSingle := false
-	inBacktick := false
-	for i := 0; i+kwLen <= len(upper); i++ {
-		ch := s[i]
-		if inSingle {
-			if ch == '\\' {
-				i++
-				continue
-			}
-			if ch == '\'' {
-				inSingle = false
-			}
+	for _, seg := range scanSQLSegments(s) {
+		if seg.kind != segCode {
 			continue
 		}
-		if inBacktick {
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		switch ch {
-		case '\'':
-			inSingle = true
-		case '`':
-			inBacktick = true
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if depth == 0 && upper[i:i+kwLen] == kwUpper {
-				beforeOK := i == 0 || !isIdentByte(s[i-1])
-				afterOK := i+kwLen == len(s) || !isIdentByte(s[i+kwLen])
-				if beforeOK && afterOK {
-					return i
+		for i := seg.start; i < seg.end; i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			default:
+				if depth == 0 && i+kwLen <= seg.end && upper[i:i+kwLen] == kwUpper {
+					beforeOK := i == 0 || (!isIdentByte(s[i-1]) && s[i-1] != '.')
+					afterOK := i+kwLen == len(s) || !isIdentByte(s[i+kwLen])
+					if beforeOK && afterOK {
+						return i
+					}
 				}
 			}
 		}
@@ -300,23 +530,39 @@ func isIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func replaceCaseInsensitive(haystack, needle, replacement string) string {
-	hUpper := strings.ToUpper(haystack)
-	nUpper := strings.ToUpper(needle)
+func replaceCaseInsensitiveCode(haystack, needle, replacement string) string {
+	nUpper := asciiUpper(needle)
 	var b strings.Builder
 	b.Grow(len(haystack))
-	cursor := 0
-	for {
-		idx := strings.Index(hUpper[cursor:], nUpper)
-		if idx < 0 {
-			b.WriteString(haystack[cursor:])
-			return b.String()
+	for _, seg := range scanSQLSegments(haystack) {
+		slice := haystack[seg.start:seg.end]
+		if seg.kind != segCode {
+			b.WriteString(slice)
+			continue
 		}
-		abs := cursor + idx
-		b.WriteString(haystack[cursor:abs])
-		b.WriteString(replacement)
-		cursor = abs + len(needle)
+		hUpper := asciiUpper(slice)
+		cursor := 0
+		for {
+			idx := strings.Index(hUpper[cursor:], nUpper)
+			if idx < 0 {
+				b.WriteString(slice[cursor:])
+				break
+			}
+			abs := cursor + idx
+			beforeOK := abs == 0 || !isIdentByte(slice[abs-1])
+			end := abs + len(needle)
+			afterOK := end == len(slice) || !isIdentByte(slice[end])
+			if beforeOK && afterOK {
+				b.WriteString(slice[cursor:abs])
+				b.WriteString(replacement)
+				cursor = end
+			} else {
+				b.WriteString(slice[cursor : abs+1])
+				cursor = abs + 1
+			}
+		}
 	}
+	return b.String()
 }
 
 func translateCreateTable(q string) (string, bool) {
@@ -352,7 +598,7 @@ func translateCreateTable(q string) (string, bool) {
 		if item == "" {
 			continue
 		}
-		u := strings.ToUpper(item)
+		u := asciiUpper(item)
 		if strings.HasPrefix(u, "PRIMARY KEY") {
 			if start := strings.IndexByte(item, '('); start >= 0 {
 				if end := strings.IndexByte(item[start+1:], ')'); end >= 0 {
@@ -445,46 +691,20 @@ func mapSQLType(raw string) string {
 func replacePlaceholders(q string) string {
 	var b strings.Builder
 	b.Grow(len(q) + 16)
-	inSingle := false
-	inBacktick := false
 	idx := 1
-	for i := 0; i < len(q); i++ {
-		ch := q[i]
-		if inSingle {
-			b.WriteByte(ch)
-			if ch == '\\' && i+1 < len(q) {
-				i++
+	for _, seg := range scanSQLSegments(q) {
+		if seg.kind != segCode {
+			b.WriteString(q[seg.start:seg.end])
+			continue
+		}
+		for i := seg.start; i < seg.end; i++ {
+			if q[i] == '?' && (i == 0 || !isIdentByte(q[i-1])) {
+				fmt.Fprintf(&b, "$p%d", idx)
+				idx++
+			} else {
 				b.WriteByte(q[i])
-				continue
 			}
-			if ch == '\'' {
-				inSingle = false
-			}
-			continue
 		}
-		if inBacktick {
-			b.WriteByte(ch)
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		if ch == '\'' {
-			inSingle = true
-			b.WriteByte(ch)
-			continue
-		}
-		if ch == '`' {
-			inBacktick = true
-			b.WriteByte(ch)
-			continue
-		}
-		if ch == '?' {
-			fmt.Fprintf(&b, "$p%d", idx)
-			idx++
-			continue
-		}
-		b.WriteByte(ch)
 	}
 	return b.String()
 }
@@ -492,24 +712,24 @@ func replacePlaceholders(q string) string {
 func splitTopLevelCSV(s string) []string {
 	var parts []string
 	depth := 0
-	inSingle := false
 	start := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\'':
-			inSingle = !inSingle
-		case '(':
-			if !inSingle {
+	for _, seg := range scanSQLSegments(s) {
+		if seg.kind != segCode {
+			continue
+		}
+		for i := seg.start; i < seg.end; i++ {
+			switch s[i] {
+			case '(':
 				depth++
-			}
-		case ')':
-			if !inSingle && depth > 0 {
-				depth--
-			}
-		case ',':
-			if !inSingle && depth == 0 {
-				parts = append(parts, s[start:i])
-				start = i + 1
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			case ',':
+				if depth == 0 {
+					parts = append(parts, s[start:i])
+					start = i + 1
+				}
 			}
 		}
 	}

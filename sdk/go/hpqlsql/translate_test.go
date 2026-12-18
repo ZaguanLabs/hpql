@@ -1,6 +1,9 @@
 package hpqlsql
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTranslateSQL(t *testing.T) {
 	cases := []struct {
@@ -82,6 +85,26 @@ func TestTranslateSQL(t *testing.T) {
 			in:   "DROP INDEX `idx_old` ON `repository`",
 			want: "ALTER TABLE `repository` DROP INDEX `idx_old`",
 		},
+		{
+			name: "utf8 uppercase expansion does not panic or shift offsets",
+			in:   "SELECT 'ɐɐɐ', COUNT(1) FROM `notes` WHERE body = ? AND label = 'COUNT(1)'",
+			want: "GET `notes` WHERE body = $p1 AND label = 'COUNT(1)' SELECT 'ɐɐɐ', COUNT(*)",
+		},
+		{
+			name: "update ignores WHERE inside string literal",
+			in:   "UPDATE `notes` SET body = 'x WHERE y' WHERE id = ?",
+			want: "UPDATE `notes` WHERE id = $p1 SET body = 'x WHERE y'",
+		},
+		{
+			name: "native hpql table preserves nullable question marks",
+			in:   "TABLE users { id i64 PRIMARY KEY, bio str?, emb vec<f32, 3>? };",
+			want: "TABLE users { id i64 PRIMARY KEY, bio str?, emb vec<f32, 3>? };",
+		},
+		{
+			name: "comments do not break placeholder counting",
+			in:   "/* ? */ /* don't */ SELECT id FROM `notes` WHERE id = ? -- ?\n",
+			want: "GET `notes` WHERE id = $p1 -- ? SELECT id",
+		},
 	}
 
 	for _, tc := range cases {
@@ -91,5 +114,15 @@ func TestTranslateSQL(t *testing.T) {
 				t.Fatalf("TranslateSQL mismatch:\n in:  %s\n got: %s\n want:%s", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseDSNRedactsCredentialsOnError(t *testing.T) {
+	_, _, err := parseDSN("hpql://root:supersecretpassword@127.0.0.1:badport/db")
+	if err == nil {
+		t.Fatal("expected error for invalid DSN")
+	}
+	if strings.Contains(err.Error(), "supersecretpassword") {
+		t.Fatalf("DSN parse error leaked password: %v", err)
 	}
 }

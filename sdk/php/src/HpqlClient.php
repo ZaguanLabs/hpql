@@ -9,9 +9,12 @@ namespace Hpql;
  */
 final class HpqlClient
 {
-    /** @var resource */
+    private const READ_CHUNK_SIZE = 65536;
+
+    /** @var resource|null */
     private $stream;
     private int $nextStreamId = 1;
+    private bool $poisoned = false;
     public readonly string $serverVersion;
     public readonly int $sessionId;
     public readonly string $database;
@@ -30,6 +33,9 @@ final class HpqlClient
     /**
      * Connects to `hpqld` via Unix domain socket (preferred), TLS 1.3, or opt-in plaintext TCP.
      *
+     * Note: Persistent streams (`STREAM_CLIENT_PERSISTENT`) are intentionally disabled to prevent
+     * handshake protocol desynchronization and cross-tenant session bleed across PHP workers.
+     *
      * @param array{
      *   socketPath?: string,
      *   host?: string,
@@ -45,11 +51,9 @@ final class HpqlClient
      */
     public static function connect(array $config): self
     {
-        $timeout = $config['timeoutSeconds'] ?? 5.0;
+        $timeout = max(0.1, (float) ($config['timeoutSeconds'] ?? 5.0));
+        // Always open a dedicated non-persistent socket to avoid URI-only pool bleed and re-handshake desync.
         $flags = STREAM_CLIENT_CONNECT;
-        if (!empty($config['persistent'])) {
-            $flags |= STREAM_CLIENT_PERSISTENT;
-        }
 
         $contextOptions = [];
         if (!empty($config['socketPath'])) {
@@ -82,26 +86,36 @@ final class HpqlClient
             throw new HpqlException(503, "Failed to connect to {$uri}: {$errstr} ({$errno})");
         }
         stream_set_blocking($stream, true);
+        $sec = (int) floor($timeout);
+        $usec = (int) round(($timeout - $sec) * 1_000_000);
+        stream_set_timeout($stream, $sec, $usec);
 
-        self::writeAll($stream, Protocol::HANDSHAKE_PREAMBLE);
-        self::writeAll($stream, Protocol::encodeJsonFrame(0, Protocol::OP_AUTH_REQUEST, [
-            'username' => $config['username'],
-            'password' => $config['password'],
-            'database' => $config['database'] ?? null,
-        ]));
+        try {
+            self::writeAll($stream, Protocol::HANDSHAKE_PREAMBLE);
+            self::writeAll($stream, Protocol::encodeJsonFrame(0, Protocol::OP_AUTH_REQUEST, [
+                'username' => $config['username'],
+                'password' => $config['password'],
+                'database' => $config['database'] ?? null,
+            ]));
 
-        [$opcode, $payload] = self::readFrame($stream);
-        if ($opcode === Protocol::OP_ERROR) {
-            $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
-            fclose($stream);
-            throw new HpqlException((int) ($err['code'] ?? 500), (string) ($err['message'] ?? 'auth failed'));
+            [$streamId, $opcode, $payload] = self::readFrame($stream);
+            if ($streamId !== 0) {
+                throw new HpqlException(500, "Unexpected auth stream id: {$streamId}");
+            }
+            if ($opcode === Protocol::OP_ERROR) {
+                $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+                throw new HpqlException((int) ($err['code'] ?? 500), (string) ($err['message'] ?? 'auth failed'));
+            }
+            if ($opcode !== Protocol::OP_AUTH_OK) {
+                throw new HpqlException(500, "Unexpected auth opcode: {$opcode}");
+            }
+
+            $ok = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\Throwable $e) {
+            @fclose($stream);
+            throw $e;
         }
-        if ($opcode !== Protocol::OP_AUTH_OK) {
-            fclose($stream);
-            throw new HpqlException(500, "Unexpected auth opcode: {$opcode}");
-        }
 
-        $ok = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
         return new self(
             $stream,
             (string) ($ok['server_version'] ?? ''),
@@ -110,13 +124,32 @@ final class HpqlClient
         );
     }
 
+    private function poison(): void
+    {
+        $this->poisoned = true;
+        if (is_resource($this->stream)) {
+            @fclose($this->stream);
+        }
+        $this->stream = null;
+    }
+
     public function ping(): void
     {
+        if ($this->poisoned || !is_resource($this->stream)) {
+            throw new HpqlException(503, 'HPQL connection is closed or poisoned');
+        }
         $nonce = "\x01\x02\x03\x04\x05\x06\x07\x08";
-        self::writeAll($this->stream, Protocol::encodeFrame(0, Protocol::OP_PING, $nonce));
-        [$opcode, $payload] = self::readFrame($this->stream);
-        if ($opcode !== Protocol::OP_PONG || $payload !== $nonce) {
-            throw new HpqlException(500, 'Invalid Pong response');
+        $this->poisoned = true;
+        try {
+            self::writeAll($this->stream, Protocol::encodeFrame(0, Protocol::OP_PING, $nonce));
+            [$streamId, $opcode, $payload] = self::readFrame($this->stream);
+            if ($streamId !== 0 || $opcode !== Protocol::OP_PONG || $payload !== $nonce) {
+                throw new HpqlException(500, 'Invalid Pong response');
+            }
+            $this->poisoned = false;
+        } catch (\Throwable $e) {
+            $this->poison();
+            throw $e;
         }
     }
 
@@ -128,28 +161,51 @@ final class HpqlClient
      */
     public function query(string $statement, array $params = []): array
     {
-        $streamId = $this->nextStreamId++;
+        if ($this->poisoned || !is_resource($this->stream)) {
+            throw new HpqlException(503, 'HPQL connection is closed or poisoned');
+        }
+        $streamId = $this->nextStreamId;
+        $this->nextStreamId = ($this->nextStreamId + 1) & 0xFFFFFFFF;
+        if ($this->nextStreamId === 0) {
+            $this->nextStreamId = 1;
+        }
+
         $encodedParams = [];
         foreach ($params as $key => $val) {
             $encodedParams[$key] = Protocol::encodeParam($val);
         }
 
-        self::writeAll($this->stream, Protocol::encodeJsonFrame($streamId, Protocol::OP_QUERY, [
+        $frame = Protocol::encodeJsonFrame($streamId, Protocol::OP_QUERY, [
             'tx_id' => 0,
             'statement' => $statement,
             'params' => (object) $encodedParams,
-        ]));
+        ]);
 
-        [$opcode, $payload] = self::readFrame($this->stream);
+        $this->poisoned = true;
+        try {
+            self::writeAll($this->stream, $frame);
+            [$respStreamId, $opcode, $payload] = self::readFrame($this->stream);
+        } catch (\Throwable $e) {
+            $this->poison();
+            throw $e;
+        }
+
+        if ($respStreamId !== $streamId) {
+            $this->poison();
+            throw new HpqlException(500, "Stream ID mismatch: expected {$streamId}, got {$respStreamId}");
+        }
         if ($opcode === Protocol::OP_ERROR) {
+            $this->poisoned = false;
             $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
             throw new HpqlException((int) ($err['code'] ?? 500), (string) ($err['message'] ?? 'query failed'));
         }
         if ($opcode !== Protocol::OP_RESULT_SET) {
+            $this->poison();
             throw new HpqlException(500, "Unexpected response opcode: {$opcode}");
         }
+        $this->poisoned = false;
 
-        $body = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+        $body = json_decode($payload, true, 512, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
         if (isset($body['Message'])) {
             return ['kind' => 'message', 'text' => (string) $body['Message']];
         }
@@ -199,9 +255,13 @@ final class HpqlClient
     public function close(): void
     {
         if (is_resource($this->stream)) {
-            @fwrite($this->stream, Protocol::encodeFrame(0, Protocol::OP_CLOSE, ''));
+            if (!$this->poisoned) {
+                @fwrite($this->stream, Protocol::encodeFrame(0, Protocol::OP_CLOSE, ''));
+            }
             @fclose($this->stream);
         }
+        $this->stream = null;
+        $this->poisoned = true;
     }
 
     /**
@@ -212,8 +272,12 @@ final class HpqlClient
         $total = strlen($data);
         $written = 0;
         while ($written < $total) {
-            $n = fwrite($stream, substr($data, $written));
+            $n = @fwrite($stream, substr($data, $written));
             if ($n === false || $n === 0) {
+                $meta = stream_get_meta_data($stream);
+                if (!empty($meta['timed_out'])) {
+                    throw new HpqlException(504, 'Socket write timed out');
+                }
                 throw new HpqlException(500, 'Socket write failed');
             }
             $written += $n;
@@ -222,15 +286,24 @@ final class HpqlClient
 
     /**
      * @param resource $stream
-     * @return array{0: int, 1: string}
+     * @return array{0: int, 1: int, 2: string}
      */
     private static function readFrame($stream): array
     {
         $header = self::readExact($stream, Protocol::FRAME_HEADER_LEN);
-        /** @var array{len: int, stream_id: int, opcode: int, flags: int} $unpacked */
+        /** @var array{len: int, stream_id: int, opcode: int, flags: int}|false $unpacked */
         $unpacked = unpack('Vlen/Vstream_id/Copcode/Cflags', $header);
+        if ($unpacked === false) {
+            throw new HpqlException(500, 'Malformed HPQL frame header');
+        }
+        if ($unpacked['len'] > Protocol::MAX_PAYLOAD_LEN) {
+            throw new HpqlException(
+                413,
+                "HPQL frame payload {$unpacked['len']} exceeds limit " . Protocol::MAX_PAYLOAD_LEN,
+            );
+        }
         $payload = $unpacked['len'] > 0 ? self::readExact($stream, $unpacked['len']) : '';
-        return [$unpacked['opcode'], $payload];
+        return [$unpacked['stream_id'], $unpacked['opcode'], $payload];
     }
 
     /**
@@ -239,12 +312,18 @@ final class HpqlClient
     private static function readExact($stream, int $len): string
     {
         $buf = '';
-        while (strlen($buf) < $len) {
-            $chunk = fread($stream, $len - strlen($buf));
+        $remaining = $len;
+        while ($remaining > 0) {
+            $chunk = @fread($stream, min($remaining, self::READ_CHUNK_SIZE));
             if ($chunk === false || $chunk === '') {
+                $meta = stream_get_meta_data($stream);
+                if (!empty($meta['timed_out'])) {
+                    throw new HpqlException(504, 'Socket read timed out');
+                }
                 throw new HpqlException(500, 'Unexpected EOF from hpqld');
             }
             $buf .= $chunk;
+            $remaining -= strlen($chunk);
         }
         return $buf;
     }

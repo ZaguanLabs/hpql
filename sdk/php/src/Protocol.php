@@ -11,6 +11,7 @@ final class Protocol
 {
     public const HANDSHAKE_PREAMBLE = "HPQL\x00\x01\x00\x00";
     public const FRAME_HEADER_LEN = 10;
+    public const MAX_PAYLOAD_LEN = 16 * 1024 * 1024;
 
     public const OP_AUTH_REQUEST = 0x01;
     public const OP_AUTH_OK      = 0x02;
@@ -28,7 +29,11 @@ final class Protocol
 
     public static function encodeFrame(int $streamId, int $opcode, string $payload, int $flags = 0): string
     {
-        return pack('VVCC', strlen($payload), $streamId, $opcode, $flags) . $payload;
+        $len = strlen($payload);
+        if ($len > self::MAX_PAYLOAD_LEN) {
+            throw new HpqlException(413, "HPQL frame payload {$len} exceeds limit " . self::MAX_PAYLOAD_LEN);
+        }
+        return pack('VVCC', $len, $streamId & 0xFFFFFFFF, $opcode, $flags) . $payload;
     }
 
     /**
@@ -55,6 +60,9 @@ final class Protocol
             return ['I64' => $value];
         }
         if (is_float($value)) {
+            if (!is_finite($value)) {
+                throw new HpqlException(400, 'Non-finite float parameter is not supported');
+            }
             return ['F64' => $value];
         }
         if (is_string($value)) {
@@ -63,7 +71,7 @@ final class Protocol
         if (is_array($value) && array_is_list($value)) {
             $allNumeric = true;
             foreach ($value as $item) {
-                if (!is_int($item) && !is_float($item)) {
+                if ((!is_int($item) && !is_float($item)) || (is_float($item) && !is_finite($item))) {
                     $allNumeric = false;
                     break;
                 }
@@ -74,6 +82,23 @@ final class Protocol
         }
 
         return ['Json' => json_encode($value, JSON_THROW_ON_ERROR)];
+    }
+
+    private static function formatDecimal(string $mantissa, int $scale): string
+    {
+        $trimmed = trim($mantissa);
+        if ($scale <= 0) {
+            return $trimmed;
+        }
+        $neg = str_starts_with($trimmed, '-');
+        $digits = ltrim($trimmed, '-+');
+        $sign = $neg ? '-' : '';
+        $len = strlen($digits);
+        if ($len <= $scale) {
+            return $sign . '0.' . str_repeat('0', $scale - $len) . $digits;
+        }
+        $split = $len - $scale;
+        return $sign . substr($digits, 0, $split) . '.' . substr($digits, $split);
     }
 
     /**
@@ -91,6 +116,14 @@ final class Protocol
             if (array_key_exists($tag, $raw)) {
                 return $raw[$tag];
             }
+        }
+        if (
+            array_key_exists('Decimal', $raw)
+            && is_array($raw['Decimal'])
+            && array_key_exists('mantissa', $raw['Decimal'])
+            && array_key_exists('scale', $raw['Decimal'])
+        ) {
+            return self::formatDecimal((string) $raw['Decimal']['mantissa'], (int) $raw['Decimal']['scale']);
         }
         if (array_key_exists('Bytes', $raw) && is_array($raw['Bytes'])) {
             return pack('C*', ...$raw['Bytes']);

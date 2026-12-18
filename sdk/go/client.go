@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -45,9 +46,35 @@ type Client struct {
 	mu            sync.Mutex
 	conn          net.Conn
 	nextStreamID  uint32
+	ioTimeout     time.Duration
+	poisoned      bool
+	closed        bool
 	ServerVersion string
 	SessionID     uint64
 	Database      string
+}
+
+func applyContextDeadline(ctx context.Context, conn net.Conn, fallback time.Duration) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline && fallback > 0 {
+		deadline = time.Now().Add(fallback)
+		hasDeadline = true
+	}
+	if hasDeadline {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	return func() {
+		stop()
+		_ = conn.SetDeadline(time.Time{})
+	}, nil
 }
 
 // Connect dials `hpqld` over Unix socket, TLS 1.3, or opt-in TCP and authenticates.
@@ -100,6 +127,13 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	cleanup, err := applyContextDeadline(ctx, conn, timeout)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	defer cleanup()
+
 	if _, err := conn.Write(handshakePreamble[:]); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -123,6 +157,9 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	reply, err := readFrame(conn)
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if reply.opcode == opError {
@@ -146,38 +183,87 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	ioTimeout := cfg.Timeout
+	if ioTimeout <= 0 {
+		ioTimeout = 30 * time.Second
+	}
 	return &Client{
 		conn:          conn,
 		nextStreamID:  1,
+		ioTimeout:     ioTimeout,
 		ServerVersion: ok.ServerVersion,
 		SessionID:     ok.SessionID,
 		Database:      ok.Database,
 	}, nil
 }
 
-// Ping sends a Ping frame and verifies the matching Pong.
-func (c *Client) Ping(_ context.Context) error {
+// IsBroken reports whether the client socket has been closed or poisoned by a transport/protocol error.
+func (c *Client) IsBroken() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.closed || c.poisoned
+}
 
+func (c *Client) poisonLocked() {
+	c.poisoned = true
+	if !c.closed && c.conn != nil {
+		c.closed = true
+		_ = c.conn.Close()
+	}
+}
+
+// Ping sends a Ping frame and verifies the matching Pong.
+func (c *Client) Ping(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.poisoned {
+		return errors.New("hpql connection is closed or poisoned")
+	}
+
+	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	c.poisoned = true
 	nonce := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	if err := writeFrame(c.conn, 0, opPing, nonce); err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 	reply, err := readFrame(c.conn)
 	if err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
-	if reply.opcode != opPong || string(reply.payload) != string(nonce) {
+	if reply.streamID != 0 || reply.opcode != opPong || string(reply.payload) != string(nonce) {
+		c.poisonLocked()
 		return fmt.Errorf("invalid pong response")
 	}
+	c.poisoned = false
 	return nil
 }
 
 // Query executes a single HPQL statement with optional named `$param` bindings.
-func (c *Client) Query(_ context.Context, statement string, params map[string]any) (*Result, error) {
+func (c *Client) Query(ctx context.Context, statement string, params map[string]any) (*Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.poisoned {
+		return nil, errors.New("hpql connection is closed or poisoned")
+	}
+
+	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 
 	streamID := c.nextStreamID
 	c.nextStreamID++
@@ -195,24 +281,41 @@ func (c *Client) Query(_ context.Context, statement string, params map[string]an
 		"statement": statement,
 		"params":    encoded,
 	}
+
+	c.poisoned = true
 	if err := writeJSONFrame(c.conn, streamID, opQuery, req); err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	reply, err := readFrame(c.conn)
 	if err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
+	if reply.streamID != streamID {
+		c.poisonLocked()
+		return nil, fmt.Errorf("stream id mismatch: expected %d, got %d", streamID, reply.streamID)
+	}
 	if reply.opcode == opError {
+		c.poisoned = false
 		var herr Error
 		_ = json.Unmarshal(reply.payload, &herr)
 		return nil, &herr
 	}
 	if reply.opcode != opResultSet {
+		c.poisonLocked()
 		return nil, fmt.Errorf("unexpected response opcode 0x%02x", reply.opcode)
 	}
+	c.poisoned = false
 
 	var body map[string]any
-	if err := json.Unmarshal(reply.payload, &body); err != nil {
+	if err := decodeJSONWithNumbers(reply.payload, &body); err != nil {
 		return nil, err
 	}
 	if msg, ok := body["Message"].(string); ok {
@@ -248,11 +351,11 @@ func (c *Client) Query(_ context.Context, statement string, params map[string]an
 		if cur, ok := rowsObj["next_cursor"].(string); ok {
 			res.NextCursor = cur
 		}
-		if aff, ok := rowsObj["affected"].(float64); ok {
-			res.Affected = int64(aff)
+		if aff, ok := asInt64(rowsObj["affected"]); ok {
+			res.Affected = aff
 		}
-		if lid, ok := rowsObj["last_insert_id"].(float64); ok {
-			res.LastInsertID = int64(lid)
+		if lid, ok := asInt64(rowsObj["last_insert_id"]); ok {
+			res.LastInsertID = lid
 		}
 		return res, nil
 	}
@@ -286,6 +389,13 @@ func (c *Client) QueryRows(ctx context.Context, statement string, params map[str
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = writeFrame(c.conn, 0, opClose, nil)
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if !c.poisoned {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = writeFrame(c.conn, 0, opClose, nil)
+	}
 	return c.conn.Close()
 }

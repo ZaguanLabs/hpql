@@ -1,16 +1,25 @@
 package hpql
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
+	"strings"
 )
 
 var handshakePreamble = [8]byte{'H', 'P', 'Q', 'L', 0, 1, 0, 0}
 
 const (
 	frameHeaderLen = 10
+
+	// MaxPayloadLen caps incoming and outgoing HPQL/1 wire frames to match hpqld (16 MiB).
+	MaxPayloadLen = 16 * 1024 * 1024
+
+	readChunkSize = 64 * 1024
 
 	opAuthRequest byte = 0x01
 	opAuthOK      byte = 0x02
@@ -45,6 +54,9 @@ type wireFrame struct {
 }
 
 func writeFrame(w io.Writer, streamID uint32, opcode byte, payload []byte) error {
+	if len(payload) > MaxPayloadLen {
+		return fmt.Errorf("hpql frame payload %d exceeds limit %d", len(payload), MaxPayloadLen)
+	}
 	var hdr [frameHeaderLen]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(hdr[4:8], streamID)
@@ -75,14 +87,38 @@ func readFrame(r io.Reader) (wireFrame, error) {
 		return wireFrame{}, err
 	}
 	payloadLen := binary.LittleEndian.Uint32(hdr[0:4])
+	if payloadLen > MaxPayloadLen {
+		return wireFrame{}, fmt.Errorf("hpql frame payload %d exceeds limit %d", payloadLen, MaxPayloadLen)
+	}
 	streamID := binary.LittleEndian.Uint32(hdr[4:8])
 	opcode := hdr[8]
 	flags := hdr[9]
 
-	payload := make([]byte, payloadLen)
+	var payload []byte
 	if payloadLen > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return wireFrame{}, err
+		initCap := int(payloadLen)
+		if initCap > readChunkSize {
+			initCap = readChunkSize
+		}
+		payload = make([]byte, 0, initCap)
+		remaining := int(payloadLen)
+		var chunk [8192]byte
+		for remaining > 0 {
+			toRead := remaining
+			if toRead > len(chunk) {
+				toRead = len(chunk)
+			}
+			n, err := r.Read(chunk[:toRead])
+			if n > 0 {
+				payload = append(payload, chunk[:n]...)
+				remaining -= n
+			}
+			if err != nil {
+				if err == io.EOF && remaining == 0 {
+					break
+				}
+				return wireFrame{}, err
+			}
 		}
 	}
 	return wireFrame{
@@ -91,6 +127,12 @@ func readFrame(r io.Reader) (wireFrame, error) {
 		flags:    flags,
 		payload:  payload,
 	}, nil
+}
+
+func decodeJSONWithNumbers(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
 }
 
 // EncodeParam converts a Go value into HPQL's tagged wire Value representation.
@@ -108,7 +150,10 @@ func EncodeParam(val any) any {
 	case int64:
 		return map[string]any{"I64": v}
 	case uint64:
-		return map[string]any{"I64": int64(v)}
+		if v <= math.MaxInt64 {
+			return map[string]any{"I64": int64(v)}
+		}
+		return map[string]any{"Str": strconv.FormatUint(v, 10)}
 	case float32:
 		return map[string]any{"F64": float64(v)}
 	case float64:
@@ -135,6 +180,58 @@ func EncodeParam(val any) any {
 	}
 }
 
+func asInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int64(f), true
+		}
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	}
+	return 0, false
+}
+
+func asFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
+	case float64:
+		return n, true
+	case int64:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+func formatDecimalDigits(mantissa string, scale int) string {
+	mantissa = strings.TrimSpace(mantissa)
+	if scale <= 0 {
+		return mantissa
+	}
+	neg := strings.HasPrefix(mantissa, "-")
+	digits := strings.TrimPrefix(mantissa, "-")
+	digits = strings.TrimPrefix(digits, "+")
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	if len(digits) <= scale {
+		return sign + "0." + strings.Repeat("0", scale-len(digits)) + digits
+	}
+	split := len(digits) - scale
+	return sign + digits[:split] + "." + digits[split:]
+}
+
 // DecodeValue unwraps HPQL's tagged wire Value into native Go types.
 func DecodeValue(raw any) any {
 	if raw == nil || raw == "Null" {
@@ -148,30 +245,51 @@ func DecodeValue(raw any) any {
 		return v
 	}
 	if v, exists := m["I32"]; exists {
-		if f, ok := v.(float64); ok {
-			return int32(f)
+		if i, ok := asInt64(v); ok {
+			return int32(i)
 		}
 		return v
 	}
 	if v, exists := m["I64"]; exists {
-		if f, ok := v.(float64); ok {
-			return int64(f)
+		if i, ok := asInt64(v); ok {
+			return i
 		}
 		return v
 	}
 	if v, exists := m["Timestamp"]; exists {
-		if f, ok := v.(float64); ok {
-			return int64(f)
+		if i, ok := asInt64(v); ok {
+			return i
 		}
 		return v
 	}
 	if v, exists := m["Date"]; exists {
-		if f, ok := v.(float64); ok {
-			return int32(f)
+		if i, ok := asInt64(v); ok {
+			return int32(i)
+		}
+		return v
+	}
+	if v, exists := m["Decimal"]; exists {
+		if dm, ok := v.(map[string]any); ok {
+			scale, _ := asInt64(dm["scale"])
+			var mantissa string
+			switch mv := dm["mantissa"].(type) {
+			case json.Number:
+				mantissa = mv.String()
+			case string:
+				mantissa = mv
+			case float64:
+				mantissa = strconv.FormatInt(int64(mv), 10)
+			}
+			if mantissa != "" {
+				return formatDecimalDigits(mantissa, int(scale))
+			}
 		}
 		return v
 	}
 	if v, exists := m["F64"]; exists {
+		if f, ok := asFloat64(v); ok {
+			return f
+		}
 		return v
 	}
 	if v, exists := m["Str"]; exists {
@@ -181,14 +299,23 @@ func DecodeValue(raw any) any {
 		return v
 	}
 	if v, exists := m["VecF32"]; exists {
+		if arr, ok := v.([]any); ok {
+			out := make([]float64, len(arr))
+			for i, el := range arr {
+				if f, ok := asFloat64(el); ok {
+					out[i] = f
+				}
+			}
+			return out
+		}
 		return v
 	}
 	if v, exists := m["Bytes"]; exists {
 		if arr, ok := v.([]any); ok {
 			out := make([]byte, len(arr))
 			for i, el := range arr {
-				if f, ok := el.(float64); ok {
-					out[i] = byte(f)
+				if iVal, ok := asInt64(el); ok {
+					out[i] = byte(iVal)
 				}
 			}
 			return out

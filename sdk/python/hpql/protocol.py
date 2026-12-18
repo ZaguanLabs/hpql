@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
+import math
 import struct
 from typing import Any
 
 HANDSHAKE_PREAMBLE = b"HPQL\x00\x01\x00\x00"
 FRAME_HEADER_FMT = "<IIBB"
 FRAME_HEADER_LEN = 10
+MAX_PAYLOAD_LEN = 16 * 1024 * 1024
+READ_CHUNK_SIZE = 64 * 1024
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
 
 OP_AUTH_REQUEST = 0x01
 OP_AUTH_OK = 0x02
@@ -29,7 +36,9 @@ class HpqlError(RuntimeError):
 
 
 def encode_frame(stream_id: int, opcode: int, payload: bytes, flags: int = 0) -> bytes:
-    return struct.pack(FRAME_HEADER_FMT, len(payload), stream_id, opcode, flags) + payload
+    if len(payload) > MAX_PAYLOAD_LEN:
+        raise HpqlError(413, f"HPQL frame payload {len(payload)} exceeds limit {MAX_PAYLOAD_LEN}")
+    return struct.pack(FRAME_HEADER_FMT, len(payload), stream_id & 0xFFFFFFFF, opcode, flags) + payload
 
 
 def encode_json_frame(stream_id: int, opcode: int, data: Any) -> bytes:
@@ -37,7 +46,14 @@ def encode_json_frame(stream_id: int, opcode: int, data: Any) -> bytes:
 
 
 def decode_header(header: bytes) -> tuple[int, int, int, int]:
-    return struct.unpack(FRAME_HEADER_FMT, header)
+    payload_len, stream_id, opcode, flags = struct.unpack(FRAME_HEADER_FMT, header)
+    if payload_len > MAX_PAYLOAD_LEN:
+        raise HpqlError(413, f"HPQL frame payload {payload_len} exceeds limit {MAX_PAYLOAD_LEN}")
+    return payload_len, stream_id, opcode, flags
+
+
+def _format_decimal(mantissa: int, scale: int) -> Decimal:
+    return Decimal(mantissa).scaleb(-scale) if scale > 0 else Decimal(mantissa)
 
 
 def encode_param(val: Any) -> Any:
@@ -46,14 +62,31 @@ def encode_param(val: Any) -> Any:
     if isinstance(val, bool):
         return {"Bool": val}
     if isinstance(val, int):
+        if val < _I64_MIN or val > _I64_MAX:
+            return {"Str": str(val)}
         return {"I64": val}
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise HpqlError(400, f"Non-finite Decimal parameter is not supported: {val}")
+        return {"Str": format(val, "f")}
     if isinstance(val, float):
+        if not math.isfinite(val):
+            raise HpqlError(400, f"Non-finite float parameter is not supported: {val}")
         return {"F64": val}
     if isinstance(val, str):
         return {"Str": val}
     if isinstance(val, (bytes, bytearray)):
         return {"Bytes": list(val)}
-    if isinstance(val, list) and val and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val):
+    if (
+        isinstance(val, list)
+        and val
+        and all(
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(float(x))
+            for x in val
+        )
+    ):
         return {"VecF32": [float(x) for x in val]}
     return {"Json": json.dumps(val)}
 
@@ -66,6 +99,10 @@ def decode_value(raw: Any) -> Any:
     for tag in ("Bool", "I32", "I64", "F64", "Str", "Uuid", "Timestamp", "Date", "VecF32"):
         if tag in raw:
             return raw[tag]
+    if "Decimal" in raw and isinstance(raw["Decimal"], dict):
+        dec = raw["Decimal"]
+        if "mantissa" in dec and "scale" in dec:
+            return _format_decimal(int(dec["mantissa"]), int(dec["scale"]))
     if "Bytes" in raw and isinstance(raw["Bytes"], list):
         return bytes(raw["Bytes"])
     if "Json" in raw and isinstance(raw["Json"], str):

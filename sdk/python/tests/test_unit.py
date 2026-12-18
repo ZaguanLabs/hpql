@@ -1,0 +1,166 @@
+"""Offline unit tests for Python SDK framing, codecs, concurrency, and cancellation hardening."""
+
+from __future__ import annotations
+
+import asyncio
+from decimal import Decimal
+import json
+import socket
+import struct
+import sys
+from pathlib import Path
+import threading
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hpql.async_client import AsyncHpqlClient
+from hpql.client import HpqlClient
+from hpql.protocol import (
+    FRAME_HEADER_FMT,
+    HANDSHAKE_PREAMBLE,
+    MAX_PAYLOAD_LEN,
+    OP_AUTH_OK,
+    OP_AUTH_REQUEST,
+    OP_QUERY,
+    OP_RESULT_SET,
+    HpqlError,
+    decode_header,
+    decode_value,
+    encode_frame,
+    encode_json_frame,
+    encode_param,
+)
+
+
+def test_oversized_frame_rejected_before_allocation() -> None:
+    hdr = struct.pack(FRAME_HEADER_FMT, 0xFFFFFFFF, 1, OP_RESULT_SET, 0)
+    with pytest.raises(HpqlError, match="exceeds limit"):
+        decode_header(hdr)
+    with pytest.raises(HpqlError, match="exceeds limit"):
+        encode_frame(1, OP_QUERY, b"x" * (MAX_PAYLOAD_LEN + 1))
+
+
+def test_decimal_and_int_codecs_preserve_precision() -> None:
+    assert encode_param(Decimal("-123456789012345678.901234")) == {
+        "Str": "-123456789012345678.901234"
+    }
+    assert decode_value(
+        {"Decimal": {"mantissa": -123456789012345678901234, "scale": 6}}
+    ) == Decimal("-123456789012345678.901234")
+    # Empty list must encode as JSON, not VecF32.
+    assert encode_param([]) == {"Json": "[]"}
+
+
+def test_sync_client_poisons_on_timeout_and_stream_mismatch() -> None:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def handle() -> None:
+        conn, _ = srv.accept()
+        try:
+            assert conn.recv(8) == HANDSHAKE_PREAMBLE
+            hdr = conn.recv(10)
+            plen, _, opcode, _ = decode_header(hdr)
+            assert opcode == OP_AUTH_REQUEST
+            conn.recv(plen)
+            conn.sendall(
+                encode_json_frame(
+                    0,
+                    OP_AUTH_OK,
+                    {"server_version": "test", "session_id": 1, "database": "default"},
+                )
+            )
+            hdr = conn.recv(10)
+            plen, stream_id, _, _ = decode_header(hdr)
+            conn.recv(plen)
+            # Send wrong stream_id to verify client poisons itself.
+            conn.sendall(
+                encode_json_frame(stream_id + 99, OP_RESULT_SET, {"Message": "WRONG"})
+            )
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=handle, daemon=True)
+    t.start()
+
+    client = HpqlClient.connect(
+        host="127.0.0.1", port=port, insecure=True, username="u", password="p", timeout=2.0
+    )
+    with pytest.raises(HpqlError, match="Stream ID mismatch"):
+        client.query("SELECT 1;")
+    with pytest.raises(HpqlError, match="poisoned"):
+        client.query("SELECT 2;")
+    client.close()
+    t.join(timeout=2.0)
+
+
+def test_async_client_cancellation_poisons_and_concurrent_queries_serialize() -> None:
+    async def scenario() -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                assert await reader.readexactly(8) == HANDSHAKE_PREAMBLE
+                hdr = await reader.readexactly(10)
+                plen, _, _, _ = decode_header(hdr)
+                await reader.readexactly(plen)
+                writer.write(
+                    encode_json_frame(
+                        0,
+                        OP_AUTH_OK,
+                        {"server_version": "test", "session_id": 1, "database": "default"},
+                    )
+                )
+                await writer.drain()
+                while True:
+                    hdr = await reader.readexactly(10)
+                    plen, stream_id, opcode, _ = decode_header(hdr)
+                    payload = await reader.readexactly(plen) if plen else b""
+                    if opcode != OP_QUERY:
+                        break
+                    stmt = json.loads(payload.decode("utf-8"))["statement"]
+                    if stmt == "SLOW":
+                        await asyncio.sleep(5.0)
+                    writer.write(
+                        encode_json_frame(stream_id, OP_RESULT_SET, {"Message": stmt})
+                    )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        # 1. Concurrent queries serialize cleanly without swapping responses.
+        client = await AsyncHpqlClient.connect(
+            host="127.0.0.1", port=port, insecure=True, username="u", password="p"
+        )
+        r1, r2 = await asyncio.gather(client.query("Q1"), client.query("Q2"))
+        assert r1 == {"kind": "message", "text": "Q1"}
+        assert r2 == {"kind": "message", "text": "Q2"}
+        await client.close()
+
+        # 2. Cancelling a slow query poisons/closes the connection.
+        client2 = await AsyncHpqlClient.connect(
+            host="127.0.0.1",
+            port=port,
+            insecure=True,
+            username="u",
+            password="p",
+            io_timeout=0.1,
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await client2.query("SLOW")
+        with pytest.raises(HpqlError, match="poisoned"):
+            await client2.query("AFTER")
+        await client2.close()
+
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())
