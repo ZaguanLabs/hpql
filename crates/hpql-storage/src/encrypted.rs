@@ -2,12 +2,23 @@
 
 //! Authenticated encryption-at-rest `redb::StorageBackend` using `XChaCha20-Poly1305`.
 //!
-//! Every 4 KiB logical block is encrypted and bound to its block index via AAD,
-//! preventing offline inspection, silent bit-rot, and block-swap tampering.
+//! Format `HPQLENC2` (default for all newly created and restored/compacted databases):
+//! - Sector 0 (`0..4096`): static header (`HPQLENC2` magic + 128-bit random `db_id`).
+//! - Sectors 1–2 (`4096..12288`) & Sectors 3–4 (`12288..20480`): **A/B ping-pong
+//!   AEAD-authenticated superblock slots** holding `(generation, logical_len, block_0)`.
+//!   Because `redb` stores both of its commit slots inside logical block `0`, alternating
+//!   4 KiB-aligned A/B slots guarantees that a torn write or power loss during commit
+//!   never corrupts the previous committed state.
+//! - Data region (`20480..`): 4 KiB logical blocks `1..` encrypted with domain-separated
+//!   subkeys and AAD binding `(version=2, db_id, block_id)`. Sparse extensions write
+//!   authenticated encrypted zero blocks so there is no unauthenticated all-zero bypass.
+//! - Crash recovery: uncommitted trailing physical blocks beyond `committed_logical_len`
+//!   are truncated cleanly on open, while real truncation/tampering is rejected fail-closed.
+//! - Concurrency: a 64-stripe `RwLock` array lets readers decrypt distinct blocks in
+//!   parallel across all cores while preventing torn AEAD reads against concurrent writes.
 //!
-//! On Unix, reads are **completely wait-free** against concurrent writes: `logical_len`
-//! and `phys_len` are tracked via `AtomicU64`, and reads use positional `pread`
-//! (`FileExt::read_exact_at`) with lock-free parallel AEAD decryption across all CPU cores.
+//! Legacy `HPQLENC1` databases remain transparently readable and writable (with striped
+//! concurrency locking) and upgrade to `HPQLENC2` on `hpql compact` or `hpql restore`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,18 +27,45 @@ use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
-use hpql_crypto::{MasterKey, NONCE_LEN, PageCipher};
+use hpql_crypto::{MasterKey, NONCE_LEN, PageCipher, random_db_id};
 use redb::StorageBackend;
 
-const HEADER_MAGIC: &[u8; 8] = b"HPQLENC1";
-const HEADER_LEN: u64 = 64;
+const HEADER_MAGIC_V1: &[u8; 8] = b"HPQLENC1";
+const HEADER_MAGIC_V2: &[u8; 8] = b"HPQLENC2";
+const HEADER_LEN_V1: u64 = 64;
 const LOGICAL_BLOCK_LEN: usize = 4096;
 const TAG_LEN: usize = 16;
 const PHYSICAL_BLOCK_LEN: u64 = (NONCE_LEN + LOGICAL_BLOCK_LEN + TAG_LEN) as u64;
 const PHYSICAL_BLOCK_USIZE: usize = NONCE_LEN + LOGICAL_BLOCK_LEN + TAG_LEN;
+
+const V2_HEADER_LEN: u64 = 4096;
+const V2_SLOT_A_OFFSET: u64 = 4096;
+const V2_SLOT_B_OFFSET: u64 = 12_288;
+const V2_DATA_OFFSET: u64 = 20_480;
+const V2_SB_PLAIN_LEN: usize = 16 + LOGICAL_BLOCK_LEN;
+const V2_SB_SEALED_LEN: usize = NONCE_LEN + V2_SB_PLAIN_LEN + TAG_LEN;
+
+const STRIPE_COUNT: usize = 64;
+const V2_PAGE_DOMAIN: &[u8] = b"hpql-storage-v2-pages";
+const V2_SUPERBLOCK_DOMAIN: &[u8] = b"hpql-storage-v2-superblock";
+
+struct SuperblockMeta {
+    db_id: [u8; 16],
+    sb_cipher: PageCipher,
+    active_slot: u8,
+    generation: u64,
+}
+
+enum FormatState {
+    V1,
+    V2 {
+        meta: Mutex<SuperblockMeta>,
+        block_0: Box<RwLock<[u8; LOGICAL_BLOCK_LEN]>>,
+    },
+}
 
 /// Encrypted file storage backend for `redb` implementing [`StorageBackend`].
 pub struct EncryptedFileBackend {
@@ -35,8 +73,13 @@ pub struct EncryptedFileBackend {
     file: File,
     logical_len: AtomicU64,
     phys_len: AtomicU64,
-    /// Serializes concurrent writers/truncates only — never acquired by `read()` or `len()`.
+    /// Serializes concurrent writers/truncates; acquired BEFORE `block_locks`.
     write_mu: Mutex<()>,
+    /// Striped locks protecting individual physical blocks against torn concurrent AEAD reads.
+    block_locks: Box<[RwLock<()>]>,
+    #[cfg(not(unix))]
+    file_io_mu: Mutex<()>,
+    format: FormatState,
 }
 
 impl std::fmt::Debug for EncryptedFileBackend {
@@ -51,12 +94,91 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn physical_length(logical: u64) -> io::Result<u64> {
+fn make_stripes() -> Box<[RwLock<()>]> {
+    (0..STRIPE_COUNT)
+        .map(|_| RwLock::new(()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+fn stripe_index(block_id: u64) -> usize {
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = (block_id as usize) & (STRIPE_COUNT - 1);
+    idx
+}
+
+fn physical_length_v1(logical: u64) -> io::Result<u64> {
     logical
         .div_ceil(LOGICAL_BLOCK_LEN as u64)
         .checked_mul(PHYSICAL_BLOCK_LEN)
-        .and_then(|bytes| bytes.checked_add(HEADER_LEN))
+        .and_then(|bytes| bytes.checked_add(HEADER_LEN_V1))
         .ok_or_else(|| invalid("encrypted database size overflow"))
+}
+
+fn data_blocks_v2(logical: u64) -> u64 {
+    logical.div_ceil(LOGICAL_BLOCK_LEN as u64).saturating_sub(1)
+}
+
+fn physical_length_v2(logical: u64) -> io::Result<u64> {
+    data_blocks_v2(logical)
+        .checked_mul(PHYSICAL_BLOCK_LEN)
+        .and_then(|bytes| bytes.checked_add(V2_DATA_OFFSET))
+        .ok_or_else(|| invalid("encrypted database size overflow"))
+}
+
+fn superblock_aad(db_id: &[u8; 16], slot: u8) -> [u8; 28] {
+    let mut aad = [0u8; 28];
+    aad[..11].copy_from_slice(b"HPQLENC2-SB");
+    aad[11..27].copy_from_slice(db_id);
+    aad[27] = slot;
+    aad
+}
+
+fn slot_offset(slot: u8) -> u64 {
+    if slot == 0 {
+        V2_SLOT_A_OFFSET
+    } else {
+        V2_SLOT_B_OFFSET
+    }
+}
+
+fn decode_superblock(
+    sb_cipher: &PageCipher,
+    db_id: &[u8; 16],
+    slot: u8,
+    sealed: &[u8; V2_SB_SEALED_LEN],
+) -> Option<(u64, u64, [u8; LOGICAL_BLOCK_LEN])> {
+    let aad = superblock_aad(db_id, slot);
+    let plain = sb_cipher.decrypt_authenticated(&aad, sealed).ok()?;
+    if plain.len() != V2_SB_PLAIN_LEN {
+        return None;
+    }
+    let generation = u64::from_le_bytes(plain[0..8].try_into().ok()?);
+    if generation == 0 {
+        return None;
+    }
+    let logical_len = u64::from_le_bytes(plain[8..16].try_into().ok()?);
+    let mut block_0 = [0u8; LOGICAL_BLOCK_LEN];
+    block_0.copy_from_slice(&plain[16..]);
+    Some((generation, logical_len, block_0))
+}
+
+fn encode_superblock(
+    sb_cipher: &PageCipher,
+    db_id: &[u8; 16],
+    slot: u8,
+    generation: u64,
+    logical_len: u64,
+    block_0: &[u8; LOGICAL_BLOCK_LEN],
+) -> io::Result<Vec<u8>> {
+    let mut plain = vec![0u8; V2_SB_PLAIN_LEN];
+    plain[0..8].copy_from_slice(&generation.to_le_bytes());
+    plain[8..16].copy_from_slice(&logical_len.to_le_bytes());
+    plain[16..].copy_from_slice(block_0);
+    let aad = superblock_aad(db_id, slot);
+    sb_cipher
+        .encrypt_authenticated(&aad, &plain)
+        .map_err(|e| io::Error::other(e.to_string()))
 }
 
 fn lock(file: &File) -> io::Result<()> {
@@ -132,7 +254,7 @@ impl ReplacementGuard {
         let (mut file, _) = open_locked(path, false)?;
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
-        if &magic != HEADER_MAGIC {
+        if &magic != HEADER_MAGIC_V1 && &magic != HEADER_MAGIC_V2 {
             return Err(invalid("refusing to replace a non-HPQL file"));
         }
         let guard = Self {
@@ -192,37 +314,165 @@ impl EncryptedFileBackend {
     }
 
     fn from_locked(mut file: File, master_key: &MasterKey, created: bool) -> io::Result<Self> {
-        let mut phys_len = file.metadata()?.len();
-        let logical_len = if created {
+        let phys_len = file.metadata()?.len();
+        if created {
             if phys_len != 0 {
                 return Err(invalid("expected an empty staging file"));
             }
-            let mut header = [0u8; 64];
-            header[..8].copy_from_slice(HEADER_MAGIC);
-            file.write_all(&header)?;
-            file.sync_all()?;
-            phys_len = HEADER_LEN;
-            0
-        } else {
-            let mut header = [0u8; 64];
-            file.read_exact(&mut header)?;
-            if &header[..8] != HEADER_MAGIC || header[16..].iter().any(|&b| b != 0) {
-                return Err(invalid("invalid encrypted database header"));
+            return Self::create_v2(file, master_key);
+        }
+        if phys_len < 8 {
+            return Err(invalid("truncated encrypted database header"));
+        }
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        match &magic {
+            HEADER_MAGIC_V2 => Self::open_v2(file, master_key, phys_len),
+            HEADER_MAGIC_V1 => Self::open_v1(file, master_key, phys_len),
+            _ => Err(invalid("invalid encrypted database header")),
+        }
+    }
+
+    fn create_v2(mut file: File, master_key: &MasterKey) -> io::Result<Self> {
+        let db_id = random_db_id().map_err(|e| io::Error::other(e.to_string()))?;
+        let cipher = PageCipher::new_v2(master_key, V2_PAGE_DOMAIN, db_id);
+        let sb_cipher = PageCipher::new_v2(master_key, V2_SUPERBLOCK_DOMAIN, db_id);
+        let block_0 = [0u8; LOGICAL_BLOCK_LEN];
+
+        let mut prefix = vec![0u8; usize::try_from(V2_DATA_OFFSET).unwrap_or(20_480)];
+        prefix[0..8].copy_from_slice(HEADER_MAGIC_V2);
+        prefix[8..24].copy_from_slice(&db_id);
+        let sealed_slot_a = encode_superblock(&sb_cipher, &db_id, 0, 1, 0, &block_0)?;
+        let slot_a_start = usize::try_from(V2_SLOT_A_OFFSET).unwrap_or(4096);
+        prefix[slot_a_start..slot_a_start + V2_SB_SEALED_LEN].copy_from_slice(&sealed_slot_a);
+        file.write_all(&prefix)?;
+        file.sync_all()?;
+
+        Ok(Self {
+            cipher,
+            file,
+            logical_len: AtomicU64::new(0),
+            phys_len: AtomicU64::new(V2_DATA_OFFSET),
+            write_mu: Mutex::new(()),
+            block_locks: make_stripes(),
+            #[cfg(not(unix))]
+            file_io_mu: Mutex::new(()),
+            format: FormatState::V2 {
+                meta: Mutex::new(SuperblockMeta {
+                    db_id,
+                    sb_cipher,
+                    active_slot: 0,
+                    generation: 1,
+                }),
+                block_0: Box::new(RwLock::new(block_0)),
+            },
+        })
+    }
+
+    fn open_v2(mut file: File, master_key: &MasterKey, mut phys_len: u64) -> io::Result<Self> {
+        if phys_len < V2_DATA_OFFSET {
+            return Err(invalid("truncated encrypted database superblock"));
+        }
+        let mut header_rest = vec![0u8; usize::try_from(V2_HEADER_LEN - 8).unwrap_or(4088)];
+        file.read_exact(&mut header_rest)?;
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&header_rest[0..16]);
+        if header_rest[16..].iter().any(|&b| b != 0) {
+            return Err(invalid("invalid encrypted database v2 header"));
+        }
+
+        let cipher = PageCipher::new_v2(master_key, V2_PAGE_DOMAIN, db_id);
+        let sb_cipher = PageCipher::new_v2(master_key, V2_SUPERBLOCK_DOMAIN, db_id);
+
+        let mut primary_buf = [0u8; V2_SB_SEALED_LEN];
+        let mut backup_buf = [0u8; V2_SB_SEALED_LEN];
+        read_exact_pos_raw(&file, V2_SLOT_A_OFFSET, &mut primary_buf)?;
+        read_exact_pos_raw(&file, V2_SLOT_B_OFFSET, &mut backup_buf)?;
+
+        let primary_slot = decode_superblock(&sb_cipher, &db_id, 0, &primary_buf);
+        let backup_slot = decode_superblock(&sb_cipher, &db_id, 1, &backup_buf);
+
+        let (active_slot, generation, logical_len, block_0) = match (primary_slot, backup_slot) {
+            (Some((ga, la, ba)), Some((gb, lb, bb))) => {
+                if gb > ga {
+                    (1u8, gb, lb, bb)
+                } else {
+                    (0u8, ga, la, ba)
+                }
             }
-            let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            if len == 0 || physical_length(len)? != phys_len {
+            (Some((ga, la, ba)), None) => (0u8, ga, la, ba),
+            (None, Some((gb, lb, bb))) => (1u8, gb, lb, bb),
+            (None, None) => {
                 return Err(invalid(
-                    "encrypted database size mismatch or incomplete initialization",
+                    "encrypted database superblock authentication failed (wrong key or corruption)",
                 ));
             }
-            len
         };
+
+        if logical_len == 0 {
+            return Err(invalid(
+                "encrypted database size mismatch or incomplete initialization",
+            ));
+        }
+        let expected_phys = physical_length_v2(logical_len)?;
+        if phys_len < expected_phys {
+            return Err(invalid(
+                "encrypted database truncated below committed logical length",
+            ));
+        }
+        if phys_len > expected_phys {
+            // Safely reclaim uncommitted trailing physical blocks after a crash/ENOSPC.
+            file.set_len(expected_phys)?;
+            file.sync_data()?;
+            phys_len = expected_phys;
+        }
+
         Ok(Self {
-            cipher: PageCipher::new(master_key),
+            cipher,
             file,
             logical_len: AtomicU64::new(logical_len),
             phys_len: AtomicU64::new(phys_len),
             write_mu: Mutex::new(()),
+            block_locks: make_stripes(),
+            #[cfg(not(unix))]
+            file_io_mu: Mutex::new(()),
+            format: FormatState::V2 {
+                meta: Mutex::new(SuperblockMeta {
+                    db_id,
+                    sb_cipher,
+                    active_slot,
+                    generation,
+                }),
+                block_0: Box::new(RwLock::new(block_0)),
+            },
+        })
+    }
+
+    fn open_v1(mut file: File, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
+        if phys_len < HEADER_LEN_V1 {
+            return Err(invalid("invalid encrypted database header"));
+        }
+        let mut header_rest = [0u8; 56];
+        file.read_exact(&mut header_rest)?;
+        if header_rest[8..].iter().any(|&b| b != 0) {
+            return Err(invalid("invalid encrypted database header"));
+        }
+        let len = u64::from_le_bytes(header_rest[0..8].try_into().unwrap());
+        if len == 0 || physical_length_v1(len)? != phys_len {
+            return Err(invalid(
+                "encrypted database size mismatch or incomplete initialization",
+            ));
+        }
+        Ok(Self {
+            cipher: PageCipher::new(master_key),
+            file,
+            logical_len: AtomicU64::new(len),
+            phys_len: AtomicU64::new(phys_len),
+            write_mu: Mutex::new(()),
+            block_locks: make_stripes(),
+            #[cfg(not(unix))]
+            file_io_mu: Mutex::new(()),
+            format: FormatState::V1,
         })
     }
 
@@ -233,6 +483,10 @@ impl EncryptedFileBackend {
 
     #[cfg(not(unix))]
     fn read_sealed_at(&self, phys_offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let _io = self
+            .file_io_mu
+            .lock()
+            .map_err(|_| io::Error::other("file io lock poisoned"))?;
         let mut f = self.file.try_clone()?;
         f.seek(SeekFrom::Start(phys_offset))?;
         f.read_exact(buf)
@@ -245,32 +499,55 @@ impl EncryptedFileBackend {
 
     #[cfg(not(unix))]
     fn write_all_pos(&self, phys_offset: u64, buf: &[u8]) -> io::Result<()> {
+        let _io = self
+            .file_io_mu
+            .lock()
+            .map_err(|_| io::Error::other("file io lock poisoned"))?;
         let mut f = self.file.try_clone()?;
         f.seek(SeekFrom::Start(phys_offset))?;
         f.write_all(buf)
     }
 
-    fn write_logical_len(&self, logical_len: u64) -> io::Result<()> {
+    fn write_logical_len_v1(&self, logical_len: u64) -> io::Result<()> {
         self.write_all_pos(8, &logical_len.to_le_bytes())
     }
 
-    /// Reads and decrypts a single 4 KiB block using `phys_len` snapshot.
-    /// Completely wait-free and safe to run concurrently across all CPU cores.
-    fn read_block_with_phys_len(
+    fn data_offset(&self, block_id: u64) -> u64 {
+        match &self.format {
+            FormatState::V1 => HEADER_LEN_V1 + block_id * PHYSICAL_BLOCK_LEN,
+            FormatState::V2 { .. } => {
+                debug_assert!(block_id >= 1);
+                V2_DATA_OFFSET + (block_id - 1) * PHYSICAL_BLOCK_LEN
+            }
+        }
+    }
+
+    fn read_block_unlocked(
         &self,
         phys_len: u64,
         block_id: u64,
     ) -> io::Result<[u8; LOGICAL_BLOCK_LEN]> {
-        let phys_offset = HEADER_LEN + block_id * PHYSICAL_BLOCK_LEN;
+        if let FormatState::V2 { block_0, .. } = &self.format
+            && block_id == 0
+        {
+            let guard = block_0
+                .read()
+                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+            return Ok(*guard);
+        }
+
+        let phys_offset = self.data_offset(block_id);
         if phys_offset + PHYSICAL_BLOCK_LEN > phys_len {
-            return Ok([0u8; LOGICAL_BLOCK_LEN]);
+            return match &self.format {
+                FormatState::V1 => Ok([0u8; LOGICAL_BLOCK_LEN]),
+                FormatState::V2 { .. } => Err(invalid("missing encrypted data block")),
+            };
         }
 
         let mut sealed = [0u8; PHYSICAL_BLOCK_USIZE];
         self.read_sealed_at(phys_offset, &mut sealed)?;
 
-        // Sparse/unwritten zeroed physical blocks are treated as zeroed logical blocks.
-        if sealed.iter().all(|&b| b == 0) {
+        if matches!(self.format, FormatState::V1) && sealed.iter().all(|&b| b == 0) {
             return Ok([0u8; LOGICAL_BLOCK_LEN]);
         }
 
@@ -289,17 +566,183 @@ impl EncryptedFileBackend {
         Ok(block)
     }
 
-    fn write_block(&self, block_id: u64, plain: &[u8; LOGICAL_BLOCK_LEN]) -> io::Result<()> {
+    fn write_data_block_locked(
+        &self,
+        block_id: u64,
+        plain: &[u8; LOGICAL_BLOCK_LEN],
+    ) -> io::Result<()> {
         let sealed = self
             .cipher
             .encrypt_page(block_id, plain)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let phys_offset = HEADER_LEN + block_id * PHYSICAL_BLOCK_LEN;
+        let phys_offset = self.data_offset(block_id);
+        let _stripe = self.block_locks[stripe_index(block_id)]
+            .write()
+            .map_err(|_| io::Error::other("block stripe lock poisoned"))?;
         self.write_all_pos(phys_offset, &sealed)?;
         let phys_end = phys_offset + PHYSICAL_BLOCK_LEN;
         self.phys_len.fetch_max(phys_end, Ordering::Release);
         Ok(())
     }
+
+    fn commit_superblock_v2(
+        &self,
+        new_logical_len: u64,
+        new_block_0: &[u8; LOGICAL_BLOCK_LEN],
+    ) -> io::Result<()> {
+        let FormatState::V2 { meta, block_0 } = &self.format else {
+            return Ok(());
+        };
+        let mut meta = meta
+            .lock()
+            .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
+        let next_slot = meta.active_slot ^ 1;
+        let next_gen = meta
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("superblock generation overflow"))?;
+        let sealed = encode_superblock(
+            &meta.sb_cipher,
+            &meta.db_id,
+            next_slot,
+            next_gen,
+            new_logical_len,
+            new_block_0,
+        )?;
+        self.write_all_pos(slot_offset(next_slot), &sealed)?;
+        meta.active_slot = next_slot;
+        meta.generation = next_gen;
+        let _stripe0 = self.block_locks[0]
+            .write()
+            .map_err(|_| io::Error::other("block stripe lock poisoned"))?;
+        let mut cache = block_0
+            .write()
+            .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+        *cache = *new_block_0;
+        self.logical_len.store(new_logical_len, Ordering::Release);
+        Ok(())
+    }
+
+    fn fill_sparse_v2(&self, up_to_block_exclusive: u64) -> io::Result<()> {
+        let phys = self.phys_len.load(Ordering::Acquire);
+        let allocated_data_blocks = phys.saturating_sub(V2_DATA_OFFSET) / PHYSICAL_BLOCK_LEN;
+        let zero_block = [0u8; LOGICAL_BLOCK_LEN];
+        for block_id in (allocated_data_blocks + 1)..up_to_block_exclusive {
+            self.write_data_block_locked(block_id, &zero_block)?;
+        }
+        Ok(())
+    }
+
+    fn set_len_v2(&self, len: u64) -> io::Result<()> {
+        let new_phys_len = physical_length_v2(len)?;
+        let old_len = self.logical_len.load(Ordering::Acquire);
+        let mut b0 = match &self.format {
+            FormatState::V2 { block_0, .. } => *block_0
+                .read()
+                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?,
+            FormatState::V1 => unreachable!(),
+        };
+
+        if len < old_len {
+            if !len.is_multiple_of(LOGICAL_BLOCK_LEN as u64) {
+                let id = len / LOGICAL_BLOCK_LEN as u64;
+                let tail = usize::try_from(len % LOGICAL_BLOCK_LEN as u64).unwrap_or(0);
+                if id == 0 {
+                    b0[tail..].fill(0);
+                } else {
+                    let mut block =
+                        self.read_block_unlocked(self.phys_len.load(Ordering::Acquire), id)?;
+                    block[tail..].fill(0);
+                    self.write_data_block_locked(id, &block)?;
+                }
+            }
+            // Commit the smaller logical length durably BEFORE shrinking the OS file so
+            // a crash between superblock commit and ftruncate recovers cleanly.
+            self.commit_superblock_v2(len, &b0)?;
+            self.file.sync_data()?;
+            let mut guards = Vec::with_capacity(STRIPE_COUNT);
+            for stripe in &self.block_locks {
+                guards.push(
+                    stripe
+                        .write()
+                        .map_err(|_| io::Error::other("block stripe lock poisoned"))?,
+                );
+            }
+            self.file.set_len(new_phys_len)?;
+            self.phys_len.store(new_phys_len, Ordering::Release);
+            drop(guards);
+        } else if len > old_len {
+            let new_blocks = data_blocks_v2(len);
+            self.fill_sparse_v2(new_blocks + 1)?;
+            self.commit_superblock_v2(len, &b0)?;
+        }
+        Ok(())
+    }
+
+    fn write_v2(&self, offset: u64, data: &[u8], end: u64) -> io::Result<()> {
+        physical_length_v2(end)?;
+        let first_block = offset / (LOGICAL_BLOCK_LEN as u64);
+        if first_block >= 1 {
+            self.fill_sparse_v2(first_block)?;
+        }
+
+        let mut b0 = match &self.format {
+            FormatState::V2 { block_0, .. } => *block_0
+                .read()
+                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?,
+            FormatState::V1 => unreachable!(),
+        };
+        let mut b0_dirty = false;
+        let mut data_pos = 0;
+        let mut cursor = offset;
+
+        while data_pos < data.len() {
+            let block_id = cursor / (LOGICAL_BLOCK_LEN as u64);
+            let in_block = usize::try_from(cursor % (LOGICAL_BLOCK_LEN as u64)).unwrap_or(0);
+            let to_write = (data.len() - data_pos).min(LOGICAL_BLOCK_LEN - in_block);
+
+            if block_id == 0 {
+                b0[in_block..in_block + to_write]
+                    .copy_from_slice(&data[data_pos..data_pos + to_write]);
+                b0_dirty = true;
+            } else {
+                let phys_len = self.phys_len.load(Ordering::Acquire);
+                let phys_offset = self.data_offset(block_id);
+                let mut block = if (in_block == 0 && to_write == LOGICAL_BLOCK_LEN)
+                    || phys_offset + PHYSICAL_BLOCK_LEN > phys_len
+                {
+                    [0u8; LOGICAL_BLOCK_LEN]
+                } else {
+                    self.read_block_unlocked(phys_len, block_id)?
+                };
+                block[in_block..in_block + to_write]
+                    .copy_from_slice(&data[data_pos..data_pos + to_write]);
+                self.write_data_block_locked(block_id, &block)?;
+            }
+
+            cursor += to_write as u64;
+            data_pos += to_write;
+        }
+
+        let old_len = self.logical_len.load(Ordering::Acquire);
+        let new_len = old_len.max(end);
+        if b0_dirty || new_len > old_len {
+            self.commit_superblock_v2(new_len, &b0)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_pos_raw(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_pos_raw(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
 }
 
 impl StorageBackend for EncryptedFileBackend {
@@ -320,7 +763,6 @@ impl StorageBackend for EncryptedFileBackend {
                 "read exceeds database length",
             ));
         }
-        let phys_len = self.phys_len.load(Ordering::Acquire);
 
         let mut out = Vec::with_capacity(len);
         let mut remaining = len;
@@ -331,7 +773,11 @@ impl StorageBackend for EncryptedFileBackend {
             let in_block = usize::try_from(cursor % (LOGICAL_BLOCK_LEN as u64)).unwrap_or(0);
             let to_copy = remaining.min(LOGICAL_BLOCK_LEN - in_block);
 
-            let block = self.read_block_with_phys_len(phys_len, block_id)?;
+            let _stripe = self.block_locks[stripe_index(block_id)]
+                .read()
+                .map_err(|_| io::Error::other("block stripe lock poisoned"))?;
+            let phys_len = self.phys_len.load(Ordering::Acquire);
+            let block = self.read_block_unlocked(phys_len, block_id)?;
             out.extend_from_slice(&block[in_block..in_block + to_copy]);
 
             cursor += to_copy as u64;
@@ -347,21 +793,31 @@ impl StorageBackend for EncryptedFileBackend {
             .lock()
             .map_err(|_| io::Error::other("storage lock poisoned"))?;
 
-        let phys_len = physical_length(len)?;
+        if matches!(self.format, FormatState::V2 { .. }) {
+            return self.set_len_v2(len);
+        }
+
+        let phys_len = physical_length_v1(len)?;
         let old_len = self.logical_len.load(Ordering::Acquire);
-        // Truncate the unused tail of a retained block too. Re-extending the
-        // file must not expose bytes from before the truncation.
         if len < old_len && !len.is_multiple_of(LOGICAL_BLOCK_LEN as u64) {
             let id = len / LOGICAL_BLOCK_LEN as u64;
-            let mut block =
-                self.read_block_with_phys_len(self.phys_len.load(Ordering::Acquire), id)?;
+            let mut block = self.read_block_unlocked(self.phys_len.load(Ordering::Acquire), id)?;
             block[usize::try_from(len % LOGICAL_BLOCK_LEN as u64).unwrap()..].fill(0);
-            self.write_block(id, &block)?;
+            self.write_data_block_locked(id, &block)?;
+        }
+        let mut guards = Vec::with_capacity(STRIPE_COUNT);
+        for stripe in &self.block_locks {
+            guards.push(
+                stripe
+                    .write()
+                    .map_err(|_| io::Error::other("block stripe lock poisoned"))?,
+            );
         }
         self.file.set_len(phys_len)?;
-        self.write_logical_len(len)?;
+        self.write_logical_len_v1(len)?;
         self.phys_len.store(phys_len, Ordering::Release);
         self.logical_len.store(len, Ordering::Release);
+        drop(guards);
         Ok(())
     }
 
@@ -381,7 +837,12 @@ impl StorageBackend for EncryptedFileBackend {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("write offset overflow"))?;
-        physical_length(end)?;
+
+        if matches!(self.format, FormatState::V2 { .. }) {
+            return self.write_v2(offset, data, end);
+        }
+
+        physical_length_v1(end)?;
         let mut data_pos = 0;
         let mut cursor = offset;
 
@@ -394,19 +855,19 @@ impl StorageBackend for EncryptedFileBackend {
                 [0u8; LOGICAL_BLOCK_LEN]
             } else {
                 let phys_len = self.phys_len.load(Ordering::Acquire);
-                self.read_block_with_phys_len(phys_len, block_id)?
+                self.read_block_unlocked(phys_len, block_id)?
             };
 
             block[in_block..in_block + to_write]
                 .copy_from_slice(&data[data_pos..data_pos + to_write]);
-            self.write_block(block_id, &block)?;
+            self.write_data_block_locked(block_id, &block)?;
 
             cursor += to_write as u64;
             data_pos += to_write;
         }
 
         if end > self.logical_len.load(Ordering::Acquire) {
-            self.write_logical_len(end)?;
+            self.write_logical_len_v1(end)?;
             self.logical_len.store(end, Ordering::Release);
         }
 

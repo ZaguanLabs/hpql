@@ -2,7 +2,8 @@
 
 //! Pure-Rust native vector similarity index (`Cosine`, `L2`, `Dot`).
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::RwLock;
 
 use hpql_core::{HpqlError, VectorMetric};
@@ -17,6 +18,55 @@ pub struct FlatVectorIndex {
     vectors: RwLock<HashMap<Vec<u8>, Vec<f32>>>,
 }
 
+struct HeapEntry<'a> {
+    dist: f64,
+    key: &'a [u8],
+}
+
+impl PartialEq for HeapEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist.to_bits() == other.dist.to_bits() && self.key == other.key
+    }
+}
+
+impl Eq for HeapEntry<'_> {}
+
+impl PartialOrd for HeapEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapEntry<'_> {
+    // Max-heap by (distance, key) so peek() holds the worst item in the top-K set.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.key.cmp(other.key))
+    }
+}
+
+fn validate_finite(vector: &[f32], dim: usize) -> Result<(), HpqlError> {
+    if dim == 0 {
+        return Err(HpqlError::Storage(
+            "vector dimension must be > 0".to_owned(),
+        ));
+    }
+    if vector.len() != dim {
+        return Err(HpqlError::TypeMismatch {
+            expected: format!("vec<f32, {dim}>"),
+            actual: format!("vec<f32, {}>", vector.len()),
+        });
+    }
+    if vector.iter().any(|x| !x.is_finite()) {
+        return Err(HpqlError::TypeMismatch {
+            expected: format!("finite vec<f32, {dim}>"),
+            actual: "vector contains NaN or Infinity".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl FlatVectorIndex {
     /// Creates a new vector index with fixed dimension `dim` and distance `metric`.
     #[must_use]
@@ -28,19 +78,21 @@ impl FlatVectorIndex {
         }
     }
 
-    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+    fn distance(&self, a: &[f32], b: &[f32]) -> f64 {
         match self.metric {
             VectorMetric::Cosine => {
-                let mut dot = 0.0_f32;
-                let mut na = 0.0_f32;
-                let mut nb = 0.0_f32;
+                let mut dot = 0.0_f64;
+                let mut na = 0.0_f64;
+                let mut nb = 0.0_f64;
                 for (&x, &y) in a.iter().zip(b.iter()) {
-                    dot += x * y;
-                    na += x * x;
-                    nb += y * y;
+                    let xf = f64::from(x);
+                    let yf = f64::from(y);
+                    dot += xf * yf;
+                    na += xf * xf;
+                    nb += yf * yf;
                 }
                 let denom = na.sqrt() * nb.sqrt();
-                if denom == 0.0 {
+                if denom == 0.0 || !denom.is_finite() {
                     1.0
                 } else {
                     1.0 - (dot / denom)
@@ -50,25 +102,24 @@ impl FlatVectorIndex {
                 .iter()
                 .zip(b.iter())
                 .map(|(&x, &y)| {
-                    let d = x - y;
+                    let d = f64::from(x) - f64::from(y);
                     d * d
                 })
-                .sum::<f32>()
+                .sum::<f64>()
                 .sqrt(),
-            VectorMetric::Dot => -a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum::<f32>(),
-            _ => f32::INFINITY,
+            VectorMetric::Dot => -a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                .sum::<f64>(),
+            _ => f64::INFINITY,
         }
     }
 }
 
 impl VectorIndex for FlatVectorIndex {
     fn upsert(&self, key: &[u8], vector: &[f32]) -> Result<(), HpqlError> {
-        if vector.len() != self.dim {
-            return Err(HpqlError::TypeMismatch {
-                expected: format!("vec<f32, {}>", self.dim),
-                actual: format!("vec<f32, {}>", vector.len()),
-            });
-        }
+        validate_finite(vector, self.dim)?;
         let mut guard = self
             .vectors
             .write()
@@ -87,28 +138,49 @@ impl VectorIndex for FlatVectorIndex {
     }
 
     fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(Vec<u8>, f32)>, HpqlError> {
-        if query.len() != self.dim {
-            return Err(HpqlError::TypeMismatch {
-                expected: format!("vec<f32, {}>", self.dim),
-                actual: format!("vec<f32, {}>", query.len()),
-            });
+        validate_finite(query, self.dim)?;
+        if limit == 0 {
+            return Ok(Vec::new());
         }
         let guard = self
             .vectors
             .read()
             .map_err(|_| HpqlError::Storage("vector index lock poisoned".to_owned()))?;
 
+        let cap = limit.min(guard.len());
         hpql_core::budget::charge(
-            guard.len().saturating_mul(32),
+            cap.saturating_mul(32),
             guard.len().saturating_mul(self.dim.max(1)),
         )?;
-        let mut scored = Vec::with_capacity(guard.len());
+        let mut heap: BinaryHeap<HeapEntry<'_>> = BinaryHeap::with_capacity(cap);
         for (k, v) in &*guard {
-            hpql_core::budget::charge(k.len(), 1)?;
-            scored.push((k.clone(), self.distance(query, v)));
+            if v.iter().any(|x| !x.is_finite()) {
+                continue;
+            }
+            let dist = self.distance(query, v);
+            if !dist.is_finite() {
+                continue;
+            }
+            let entry = HeapEntry {
+                dist,
+                key: k.as_slice(),
+            };
+            if heap.len() < limit {
+                heap.push(entry);
+            } else if let Some(worst) = heap.peek()
+                && entry < *worst
+            {
+                let _ = heap.pop();
+                heap.push(entry);
+            }
         }
-        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
-        scored.truncate(limit);
-        Ok(scored)
+        let mut out: Vec<(Vec<u8>, f64)> = Vec::with_capacity(heap.len());
+        for entry in heap {
+            hpql_core::budget::charge(entry.key.len(), 1)?;
+            out.push((entry.key.to_vec(), entry.dist));
+        }
+        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(out.into_iter().map(|(k, d)| (k, d as f32)).collect())
     }
 }

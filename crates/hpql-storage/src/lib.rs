@@ -303,6 +303,41 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, b"p1");
         assert_eq!(hits[1].0, b"p3");
+
+        // Reject NaN/Inf on ingest and query, and handle huge f32 norms without overflow.
+        assert!(idx.upsert(b"nan", &[f32::NAN, 0.0, 0.0]).is_err());
+        assert!(idx.upsert(b"inf", &[f32::INFINITY, 0.0, 0.0]).is_err());
+        assert!(idx.search(&[f32::NAN, 0.0, 0.0], 2).is_err());
+        idx.upsert(b"huge", &[1e25, 0.0, 0.0])?;
+        let huge_hits = idx.search(&[1e25, 0.0, 0.0], 1)?;
+        assert_eq!(huge_hits.len(), 1);
+        assert!(huge_hits[0].1.is_finite());
+        assert!(idx.search(&[1.0, 0.0, 0.0], 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_stage_is_atomic_on_budget_failure() -> Result<(), HpqlError> {
+        use hpql_core::budget::QueryLimits;
+        let store = RedbStorage::in_memory()?;
+        let limits = QueryLimits::new(1024 * 1024, 512, 100_000);
+        let mut tx = store.begin_transaction()?;
+        let (_budget, res) = limits.start().run(|| {
+            tx.stage(vec![
+                BatchOp::Put {
+                    table: "t".into(),
+                    key: b"k1".to_vec(),
+                    value: vec![1u8; 64],
+                },
+                BatchOp::Put {
+                    table: "t".into(),
+                    key: b"k2".to_vec(),
+                    value: vec![2u8; 4096],
+                },
+            ])
+        });
+        assert!(matches!(res, Err(HpqlError::ResourceLimit(_))));
+        assert!(!tx.has_writes(), "partial write leaked on failed stage()");
         Ok(())
     }
 }

@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::output::Output;
 
-const MAGIC: &[u8; 8] = b"HPQLBAK3";
+const MAGIC: &[u8; 8] = b"HPQLBAK4";
+const V3_MAGIC: &[u8; 8] = b"HPQLBAK3";
 const V2_MAGIC: &[u8; 8] = b"HPQLBAK2";
 const LEGACY_MAGIC: &[u8; 8] = b"HPQLBAK1";
 const BACKUP_AAD_ID: u64 = 0x4241_434B_5550_0001;
@@ -130,7 +131,7 @@ fn write_stream(
     out: &mut impl Write,
     key: &MasterKey,
 ) -> Result<(usize, usize)> {
-    let (nonce, mut stream) = key.archive_encryptor()?;
+    let (nonce, mut stream) = key.archive_encryptor_v4()?;
     out.write_all(MAGIC)?;
     out.write_all(&nonce)?;
     let mut counts = (0usize, 0usize);
@@ -184,7 +185,11 @@ fn restore_stream(
 ) -> Result<RestoreSummary> {
     let mut nonce = [0; 19];
     reader.read_exact(&mut nonce)?;
-    let mut stream = key.archive_decryptor(&nonce);
+    let mut stream = if &magic == MAGIC {
+        key.archive_decryptor_v4(&nonce)
+    } else {
+        key.archive_decryptor(&nonce)
+    };
     let mut next = || -> Result<Vec<u8>> {
         let mut frame = read_frame(reader)?;
         stream
@@ -363,7 +368,7 @@ pub(crate) fn restore_backup(
         let storage = RedbStorage::initialize_encrypted(staged.file.reopen()?, target_db_key)?;
         let engine = Engine::open(Arc::new(storage))?;
         let summary = match &magic {
-            MAGIC | V2_MAGIC => restore_stream(
+            MAGIC | V3_MAGIC | V2_MAGIC => restore_stream(
                 &engine,
                 &mut reader,
                 backup_key.context("missing backup key")?,

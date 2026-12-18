@@ -27,6 +27,7 @@ use crate::{
 };
 
 const MAX_GROUP_COMMIT_BATCH: usize = 64;
+const MAX_VALIDATE_STEPS: usize = 5_000_000;
 
 enum Batch {
     Direct(Vec<BatchOp>),
@@ -36,6 +37,7 @@ enum Batch {
 struct CommitRequest {
     batch: Batch,
     conflict: bool,
+    limit_exceeded: Option<&'static str>,
     reply: mpsc::SyncSender<Result<(), HpqlError>>,
 }
 
@@ -242,6 +244,14 @@ fn group_commit_loop(
             }
         }
 
+        if failed.load(Ordering::Acquire) {
+            for req in group.drain(..) {
+                let _ = req.reply.send(Err(HpqlError::Storage(
+                    "storage writer halted after previous I/O failure; reopen required".into(),
+                )));
+            }
+            continue;
+        }
         if let Some(disk) = disk
             && let Err(reason) = disk.check_group(group.len())
         {
@@ -254,7 +264,7 @@ fn group_commit_loop(
         }
         let res = apply_group_tx(db, &mut group, revision);
         // A failed publish may have an uncertain durable outcome. Conflicts
-        // are individual request results and never set this sticky flag.
+        // and per-request limits are individual outcomes and never set this flag.
         if res.is_err() && !failed.swap(true, Ordering::AcqRel) {
             tracing::error!(
                 "storage commit failed, readiness disabled until reopen. Check space and storage I/O before restarting"
@@ -265,6 +275,9 @@ fn group_commit_loop(
         revision.fetch_add(1, Ordering::Release);
         for req in group.drain(..) {
             let outcome = match &res {
+                Ok(()) if let Some(msg) = req.limit_exceeded => {
+                    Err(HpqlError::ResourceLimit(msg.into()))
+                }
                 Ok(()) if req.conflict => Err(HpqlError::TransactionConflict),
                 Ok(()) => Ok(()),
                 Err(msg) => Err(HpqlError::Storage(msg.clone())),
@@ -280,29 +293,95 @@ type WriteTable<'t> = redb::Table<'t, &'static [u8], &'static [u8]>;
 
 struct GroupTables<'t> {
     writer: &'t redb::WriteTransaction,
+    existing: std::collections::BTreeSet<String>,
     open: BTreeMap<String, WriteTable<'t>>,
 }
 
 impl<'t> GroupTables<'t> {
+    fn new(writer: &'t redb::WriteTransaction) -> Result<Self, String> {
+        use redb::TableHandle as _;
+        let mut existing = std::collections::BTreeSet::new();
+        for handle in writer.list_tables().map_err(|e| e.to_string())? {
+            existing.insert(handle.name().to_owned());
+        }
+        Ok(Self {
+            writer,
+            existing,
+            open: BTreeMap::new(),
+        })
+    }
+
+    fn open_existing(&mut self, name: &str) -> Result<Option<&mut WriteTable<'t>>, String> {
+        if !self.open.contains_key(name) {
+            if !self.existing.contains(name) {
+                return Ok(None);
+            }
+            let def = TableDefinition::new(name);
+            let table = self.writer.open_table(def).map_err(|e| e.to_string())?;
+            self.open.insert(name.to_owned(), table);
+        }
+        Ok(self.open.get_mut(name))
+    }
+
     fn table(&mut self, name: &str) -> Result<&mut WriteTable<'t>, String> {
         if !self.open.contains_key(name) {
             let def = TableDefinition::new(name);
             let table = self.writer.open_table(def).map_err(|e| e.to_string())?;
+            self.existing.insert(name.to_owned());
             self.open.insert(name.to_owned(), table);
         }
         Ok(self.open.get_mut(name).expect("opened table"))
     }
 }
 
+enum ValidationOutcome {
+    Valid,
+    Conflict,
+    LimitExceeded,
+}
+
 // The write transaction includes prior accepted requests in this group. Check
 // every dependency before modifying any table on behalf of this request.
-fn validate(tables: &mut GroupTables<'_>, tx: &mut Transaction) -> Result<bool, String> {
+fn validate(
+    tables: &mut GroupTables<'_>,
+    tx: &mut Transaction,
+) -> Result<ValidationOutcome, String> {
     let reads = tx.reads.get_mut().map_err(|e| e.to_string())?;
+    let mut steps = 0usize;
     for read in reads.iter() {
+        steps = steps.saturating_add(1);
+        if steps > MAX_VALIDATE_STEPS {
+            return Ok(ValidationOutcome::LimitExceeded);
+        }
         let name = match read {
             Read::Key(name, _) | Read::Prefix(name, _) => name,
         };
-        let table = tables.table(name)?;
+        let Some(table) = tables.open_existing(name)? else {
+            match read {
+                Read::Key(_, key) => {
+                    if !tx
+                        .snapshot
+                        .matches_value(name, key, None)
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(ValidationOutcome::Conflict);
+                    }
+                }
+                Read::Prefix(_, prefix) => {
+                    let check = tx.snapshot.visit_prefix(name, prefix, &mut |_, _| {
+                        Err(HpqlError::TransactionConflict)
+                    });
+                    match check {
+                        Err(HpqlError::TransactionConflict) => {
+                            return Ok(ValidationOutcome::Conflict);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                        Ok(()) => {}
+                    }
+                }
+            }
+            continue;
+        };
         match read {
             Read::Key(_, key) => {
                 let current = table.get(key.as_slice()).map_err(|e| e.to_string())?;
@@ -312,7 +391,7 @@ fn validate(tables: &mut GroupTables<'_>, tx: &mut Transaction) -> Result<bool, 
                     .matches_value(name, key, value)
                     .map_err(|e| e.to_string())?
                 {
-                    return Ok(false);
+                    return Ok(ValidationOutcome::Conflict);
                 }
             }
             Read::Prefix(_, prefix) => {
@@ -320,6 +399,12 @@ fn validate(tables: &mut GroupTables<'_>, tx: &mut Transaction) -> Result<bool, 
                     .range(prefix.as_slice()..)
                     .map_err(|e| e.to_string())?;
                 let comparison = tx.snapshot.visit_prefix(name, prefix, &mut |key, value| {
+                    steps = steps.saturating_add(1);
+                    if steps > MAX_VALIDATE_STEPS {
+                        return Err(HpqlError::ResourceLimit(
+                            "commit validation step limit exceeded".into(),
+                        ));
+                    }
                     let Some(entry) = live.next() else {
                         return Err(HpqlError::TransactionConflict);
                     };
@@ -330,19 +415,24 @@ fn validate(tables: &mut GroupTables<'_>, tx: &mut Transaction) -> Result<bool, 
                     Ok(())
                 });
                 match comparison {
-                    Err(HpqlError::TransactionConflict) => return Ok(false),
+                    Err(HpqlError::TransactionConflict) => {
+                        return Ok(ValidationOutcome::Conflict);
+                    }
+                    Err(HpqlError::ResourceLimit(_)) => {
+                        return Ok(ValidationOutcome::LimitExceeded);
+                    }
                     Err(e) => return Err(e.to_string()),
                     Ok(()) => {}
                 }
                 if let Some((key, _)) = live.next().transpose().map_err(|e| e.to_string())?
                     && key.value().starts_with(prefix)
                 {
-                    return Ok(false);
+                    return Ok(ValidationOutcome::Conflict);
                 }
             }
         }
     }
-    Ok(true)
+    Ok(ValidationOutcome::Valid)
 }
 
 fn apply_group_tx(
@@ -351,19 +441,21 @@ fn apply_group_tx(
     revision: &Arc<AtomicU64>,
 ) -> Result<(), String> {
     let write_tx = db.begin_write().map_err(|e| e.to_string())?;
-    let mut tables = GroupTables {
-        writer: &write_tx,
-        open: BTreeMap::new(),
-    };
+    let mut tables = GroupTables::new(&write_tx)?;
     for (position, req) in group.iter_mut().enumerate() {
         match std::mem::replace(&mut req.batch, Batch::Direct(Vec::new())) {
             Batch::Direct(ops) => {
                 for op in ops {
-                    let (table, key, value) = match op {
-                        BatchOp::Put { table, key, value } => (table, key, Some(value)),
-                        BatchOp::Delete { table, key } => (table, key, None),
-                    };
-                    apply_changes(tables.table(&table)?, [(key, value)])?;
+                    match op {
+                        BatchOp::Put { table, key, value } => {
+                            apply_changes(tables.table(&table)?, [(key, Some(value))])?;
+                        }
+                        BatchOp::Delete { table, key } => {
+                            if let Some(t) = tables.open_existing(&table)? {
+                                apply_changes(t, [(key, None)])?;
+                            }
+                        }
+                    }
                 }
             }
             Batch::Checked(mut tx) => {
@@ -374,21 +466,38 @@ fn apply_group_tx(
                     && tx.revision.as_ref().is_some_and(|(source, pinned)| {
                         Arc::ptr_eq(source, revision) && *pinned == revision.load(Ordering::Acquire)
                     });
-                if !current && !validate(&mut tables, &mut tx)? {
-                    req.conflict = true;
-                    continue;
+                if !current {
+                    match validate(&mut tables, &mut tx)? {
+                        ValidationOutcome::Valid => {}
+                        ValidationOutcome::Conflict => {
+                            req.conflict = true;
+                            continue;
+                        }
+                        ValidationOutcome::LimitExceeded => {
+                            req.limit_exceeded = Some("commit validation work limit exceeded");
+                            continue;
+                        }
+                    }
                 }
                 for (table, changes) in tx.changes {
-                    apply_changes(
-                        tables.table(&table)?,
-                        changes.into_iter().map(|(key, slot)| (key, slot.value)),
-                    )?;
+                    let has_puts = changes.values().any(|slot| slot.value.is_some());
+                    if has_puts {
+                        apply_changes(
+                            tables.table(&table)?,
+                            changes.into_iter().map(|(key, slot)| (key, slot.value)),
+                        )?;
+                    } else if let Some(t) = tables.open_existing(&table)? {
+                        apply_changes(t, changes.into_iter().map(|(key, slot)| (key, slot.value)))?;
+                    }
                 }
             }
         }
     }
     drop(tables);
-    if group.iter().all(|request| request.conflict) {
+    if group
+        .iter()
+        .all(|request| request.conflict || request.limit_exceeded.is_some())
+    {
         return write_tx.abort().map_err(|e| e.to_string());
     }
     write_tx.commit().map_err(|e| e.to_string())
@@ -823,6 +932,11 @@ impl RedbStorage {
     }
 
     fn submit(&self, batch: Batch) -> Result<(), HpqlError> {
+        if self.writer_failed.load(Ordering::Acquire) {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".to_owned(),
+            ));
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let tx = self
             .writer_tx
@@ -831,6 +945,7 @@ impl RedbStorage {
         tx.send(CommitRequest {
             batch,
             conflict: false,
+            limit_exceeded: None,
             reply: reply_tx,
         })
         .map_err(|_| HpqlError::Storage("group-commit writer thread stopped".to_owned()))?;
@@ -970,6 +1085,7 @@ mod tests {
             CommitRequest {
                 batch: Batch::Checked(tx),
                 conflict: false,
+                limit_exceeded: None,
                 reply: mpsc::sync_channel(1).0,
             }
         };
@@ -986,5 +1102,20 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, b"other");
         assert_eq!(rows[1].0, b"prefix1");
+    }
+
+    #[test]
+    fn writer_halts_subsequent_writes_after_durable_sync_failure() {
+        let (db, state) = probed();
+        db.put("items", b"k1", b"v1").unwrap();
+        state.store(u64::MAX, Ordering::Release);
+        assert!(db.put("items", b"k2", b"v2").is_err());
+        assert!(!db.writer_healthy());
+        // Even if the underlying I/O device recovers, the writer stays halted until reopen.
+        state.store(0, Ordering::Release);
+        assert!(matches!(
+            db.put("items", b"k3", b"v3"),
+            Err(HpqlError::Storage(_))
+        ));
     }
 }

@@ -45,9 +45,23 @@ impl MasterKey {
     /// Generates a fresh cryptographically random 256-bit master key.
     #[must_use]
     pub fn generate() -> Self {
-        let key = XChaCha20Poly1305::generate_key(&mut OsRng);
         let mut raw = [0u8; MASTER_KEY_LEN];
-        raw.copy_from_slice(key.as_slice());
+        OsRng.fill_bytes(&mut raw);
+        Self(raw)
+    }
+
+    /// Derives a domain-separated 256-bit subkey via keyed `BLAKE2b-256`.
+    #[must_use]
+    pub fn derive_subkey(&self, domain: &[u8]) -> Self {
+        let mut mac = Blake2bMac::<U32>::new_with_salt_and_personal(&self.0, &[], &[])
+            .unwrap_or_else(|_| unreachable!("32-byte key is always valid for BLAKE2b-256"));
+        let len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+        mac.update(&len.to_le_bytes());
+        mac.update(domain);
+        let mut tag = mac.finalize().into_bytes();
+        let mut raw = [0u8; MASTER_KEY_LEN];
+        raw.copy_from_slice(&tag);
+        tag.zeroize();
         Self(raw)
     }
 
@@ -68,7 +82,7 @@ impl MasterKey {
         writer.write_all(&self.0)
     }
 
-    /// Start a new `RustCrypto` STREAM with a random 19-byte nonce prefix.
+    /// Start a new `RustCrypto` STREAM with a random 19-byte nonce prefix (legacy `HPQLBAK2`/`3` key).
     pub fn archive_encryptor(
         &self,
     ) -> Result<([u8; 19], EncryptorBE32<XChaCha20Poly1305>), HpqlError> {
@@ -79,8 +93,23 @@ impl MasterKey {
         Ok((nonce, EncryptorBE32::new(self.as_key(), (&nonce).into())))
     }
 
+    /// Start a domain-separated `HPQLBAK4` STREAM encrypted with a KDF-derived subkey.
+    pub fn archive_encryptor_v4(
+        &self,
+    ) -> Result<([u8; 19], EncryptorBE32<XChaCha20Poly1305>), HpqlError> {
+        let subkey = self.derive_subkey(b"hpql-backup-v4");
+        subkey.archive_encryptor()
+    }
+
+    /// Legacy `HPQLBAK2`/`3` archive decryptor using the raw master key.
     pub fn archive_decryptor(&self, nonce: &[u8; 19]) -> DecryptorBE32<XChaCha20Poly1305> {
         DecryptorBE32::new(self.as_key(), nonce.into())
+    }
+
+    /// Domain-separated `HPQLBAK4` archive decryptor using the KDF-derived subkey.
+    pub fn archive_decryptor_v4(&self, nonce: &[u8; 19]) -> DecryptorBE32<XChaCha20Poly1305> {
+        let subkey = self.derive_subkey(b"hpql-backup-v4");
+        subkey.archive_decryptor(nonce)
     }
 
     fn as_key(&self) -> &Key {
@@ -94,6 +123,7 @@ impl MasterKey {
 /// preventing silent corruption, tampering, or page-swap attacks on disk.
 pub struct PageCipher {
     cipher: XChaCha20Poly1305,
+    aad_prefix: Option<[u8; 18]>,
 }
 
 impl std::fmt::Debug for PageCipher {
@@ -103,25 +133,43 @@ impl std::fmt::Debug for PageCipher {
 }
 
 impl PageCipher {
-    /// Creates a new [`PageCipher`] from a [`MasterKey`].
+    /// Creates a legacy v1 [`PageCipher`] from a [`MasterKey`] (for `HPQLENC1` / `HPQLBAK1`).
     #[must_use]
     pub fn new(master_key: &MasterKey) -> Self {
         Self {
             cipher: XChaCha20Poly1305::new(master_key.as_key()),
+            aad_prefix: None,
         }
     }
 
-    /// Encrypts `plaintext` bound to `page_id`, returning `nonce || ciphertext || tag`.
-    pub fn encrypt_page(&self, page_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, HpqlError> {
+    /// Creates a domain-separated v2 [`PageCipher`] bound to a per-database `db_id`.
+    #[must_use]
+    pub fn new_v2(master_key: &MasterKey, domain: &[u8], db_id: [u8; 16]) -> Self {
+        let subkey = master_key.derive_subkey(domain);
+        let mut prefix = [0u8; 18];
+        prefix[0] = b'V';
+        prefix[1] = 2;
+        prefix[2..].copy_from_slice(&db_id);
+        Self {
+            cipher: XChaCha20Poly1305::new(subkey.as_key()),
+            aad_prefix: Some(prefix),
+        }
+    }
+
+    /// Encrypts `plaintext` with arbitrary caller-supplied `aad`, returning `nonce || ciphertext || tag`.
+    pub fn encrypt_authenticated(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, HpqlError> {
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let aad = page_id.to_le_bytes();
         let ciphertext = self
             .cipher
             .encrypt(
                 &nonce,
                 Payload {
                     msg: plaintext,
-                    aad: &aad,
+                    aad,
                 },
             )
             .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
@@ -132,24 +180,46 @@ impl PageCipher {
         Ok(out)
     }
 
-    /// Decrypts and authenticates a page previously produced by [`Self::encrypt_page`].
-    pub fn decrypt_page(&self, page_id: u64, sealed: &[u8]) -> Result<Vec<u8>, HpqlError> {
+    /// Decrypts and authenticates ciphertext produced by [`Self::encrypt_authenticated`].
+    pub fn decrypt_authenticated(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, HpqlError> {
         if sealed.len() < NONCE_LEN {
             return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
         }
         let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
         let nonce = XNonce::from_slice(nonce_bytes);
-        let aad = page_id.to_le_bytes();
-
         self.cipher
             .decrypt(
                 nonce,
                 Payload {
                     msg: ciphertext,
-                    aad: &aad,
+                    aad,
                 },
             )
             .map_err(|_| HpqlError::Crypto("page authentication failed".to_owned()))
+    }
+
+    fn page_aad(&self, page_id: u64) -> ([u8; 26], usize) {
+        let mut buf = [0u8; 26];
+        if let Some(prefix) = self.aad_prefix {
+            buf[..18].copy_from_slice(&prefix);
+            buf[18..26].copy_from_slice(&page_id.to_le_bytes());
+            (buf, 26)
+        } else {
+            buf[..8].copy_from_slice(&page_id.to_le_bytes());
+            (buf, 8)
+        }
+    }
+
+    /// Encrypts `plaintext` bound to `page_id` (and `db_id` in v2), returning `nonce || ciphertext || tag`.
+    pub fn encrypt_page(&self, page_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, HpqlError> {
+        let (aad, len) = self.page_aad(page_id);
+        self.encrypt_authenticated(&aad[..len], plaintext)
+    }
+
+    /// Decrypts and authenticates a page previously produced by [`Self::encrypt_page`].
+    pub fn decrypt_page(&self, page_id: u64, sealed: &[u8]) -> Result<Vec<u8>, HpqlError> {
+        let (aad, len) = self.page_aad(page_id);
+        self.decrypt_authenticated(&aad[..len], sealed)
     }
 }
 
@@ -172,6 +242,15 @@ pub fn verify_password(password: &str, stored_hash: &str) -> Result<bool, HpqlEr
         .is_ok())
 }
 
+/// Generates a cryptographically random 128-bit database identifier for domain-bound AAD.
+pub fn random_db_id() -> Result<[u8; 16], HpqlError> {
+    let mut id = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut id)
+        .map_err(|e| HpqlError::Crypto(format!("db_id generation failed: {e}")))?;
+    Ok(id)
+}
+
 /// A fresh, non-NUL challenge for one local `MySQL` handshake.
 pub fn mysql_challenge() -> Result<[u8; 20], HpqlError> {
     let mut challenge = [0; 20];
@@ -192,8 +271,9 @@ pub fn mysql_challenge() -> Result<[u8; 20], HpqlError> {
 /// storing plaintext passwords or maintaining separate bridge credential files.
 #[must_use]
 pub fn mysql_native_hash(password: &str) -> [u8; 20] {
-    let stage1 = Sha1::digest(password.as_bytes());
+    let mut stage1 = Sha1::digest(password.as_bytes());
     let stage2 = Sha1::digest(stage1);
+    stage1.zeroize();
     let mut out = [0u8; 20];
     out.copy_from_slice(&stage2);
     out
@@ -315,5 +395,23 @@ mod tests {
         );
         // Ephemeral process keys produce distinct tokens.
         assert_ne!(t1, h2.derive_token("root", "%", "phc1", "secret"));
+    }
+
+    #[test]
+    fn kdf_subkeys_and_v2_page_cipher_domain_separate() -> Result<(), HpqlError> {
+        let key = MasterKey::generate();
+        let db_a = random_db_id()?;
+        let db_b = random_db_id()?;
+        assert_ne!(db_a, db_b);
+        let c_a = PageCipher::new_v2(&key, b"domain-a", db_a);
+        let c_b = PageCipher::new_v2(&key, b"domain-a", db_b);
+        let c_d = PageCipher::new_v2(&key, b"domain-b", db_a);
+
+        let sealed = c_a.encrypt_page(7, b"secret-block")?;
+        assert_eq!(c_a.decrypt_page(7, &sealed)?, b"secret-block");
+        assert!(c_b.decrypt_page(7, &sealed).is_err());
+        assert!(c_d.decrypt_page(7, &sealed).is_err());
+        assert!(c_a.decrypt_page(8, &sealed).is_err());
+        Ok(())
     }
 }

@@ -69,6 +69,49 @@ impl Transaction {
     }
 
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        // Compute all budget reservations up front so any limit failure leaves
+        // `self.changes` and `self.reads` completely untouched.
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
+        let mut pending_reserved: BTreeMap<(&str, &[u8]), usize> = BTreeMap::new();
+        let mut new_reads: BTreeSet<(&str, &[u8])> = BTreeSet::new();
+        let mut total_retain = 0usize;
+
+        for op in &ops {
+            let (table, key, bytes) = match op {
+                BatchOp::Put { table, key, value } => {
+                    (table.as_str(), key.as_slice(), value.capacity())
+                }
+                BatchOp::Delete { table, key } => (table.as_str(), key.as_slice(), 0),
+            };
+            if let Some(prev) = pending_reserved.get_mut(&(table, key)) {
+                total_retain = total_retain.saturating_add(bytes.saturating_sub(*prev));
+                *prev = (*prev).max(bytes);
+                continue;
+            }
+            if let Some(slot) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+                total_retain = total_retain.saturating_add(bytes.saturating_sub(slot.reserved));
+                pending_reserved.insert((table, key), slot.reserved.max(bytes));
+            } else {
+                total_retain = total_retain
+                    .saturating_add(128)
+                    .saturating_add(table.len())
+                    .saturating_add(key.len())
+                    .saturating_add(bytes);
+                pending_reserved.insert((table, key), bytes);
+                let read_key = Read::Key(table.to_owned(), key.to_vec());
+                if !reads.contains(&read_key) && new_reads.insert((table, key)) {
+                    total_retain = total_retain
+                        .saturating_add(96)
+                        .saturating_add(table.len())
+                        .saturating_add(key.len());
+                }
+            }
+        }
+        retain(total_retain)?;
+
         for op in ops {
             let (table, key, value) = match op {
                 BatchOp::Put { table, key, value } => (table, key, Some(value)),
@@ -80,13 +123,11 @@ impl Transaction {
                 .get_mut(&table)
                 .and_then(|rows| rows.get_mut(&key))
             {
-                retain(bytes.saturating_sub(slot.reserved))?;
                 slot.reserved = slot.reserved.max(bytes);
                 slot.value = value;
                 continue;
             }
-            retain(128 + table.len() + key.len() + bytes)?;
-            self.track(Read::Key(table.clone(), key.clone()))?;
+            reads.insert(Read::Key(table.clone(), key.clone()));
             self.changes.entry(table).or_default().insert(
                 key,
                 Change {
