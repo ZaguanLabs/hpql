@@ -553,3 +553,126 @@ fn replacing_a_column_never_reuses_dropped_values() {
         [Value::I32(3), Value::I32(4)]
     );
 }
+
+#[test]
+fn three_way_ddl_and_row_lock_never_deadlock_and_noop_ddl_preserves_tx() {
+    let db = Arc::new(engine());
+    let mut a = Session::default();
+    let mut c = Session::default();
+    run(&db, &mut a, CREATE);
+    run(&db, &mut a, INSERT);
+
+    // Failing or IF NOT EXISTS no-op DDL must NOT abort active transactions.
+    run(&db, &mut a, "BEGIN;");
+    run(&db, &mut a, "PUT items { id: 2, n: 20 };");
+    run(
+        &db,
+        &mut c,
+        "TABLE IF NOT EXISTS items { id i64 PRIMARY KEY };",
+    );
+    assert!(db.execute_str(&mut c, CREATE, &Params::new()).is_err());
+    run(&db, &mut a, "COMMIT;");
+    assert_eq!(
+        values(&db, &mut c, "GET items WHERE id = 2 SELECT n;"),
+        [Value::I64(20)]
+    );
+
+    // Reproduce the classic 3-way deadlock: A holds row lock 1, B blocks on row lock 1,
+    // C executes DDL, then A commits. Must finish well under the 5s row-lock timeout.
+    run(&db, &mut a, "BEGIN;");
+    run(&db, &mut a, "GET items WHERE id = 1 FOR UPDATE SELECT n;");
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let db_b = Arc::clone(&db);
+        let b_handle = scope.spawn(move || {
+            let mut b = Session::default();
+            run(&db_b, &mut b, "UPDATE items WHERE id = 1 SET n = n + 1;");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        run(&db, &mut c, "TABLE extra { id i64 PRIMARY KEY };");
+        assert!(matches!(
+            db.execute_str(&mut a, "COMMIT;", &Params::new()),
+            Err(hpql_core::HpqlError::TransactionConflict)
+        ));
+        b_handle.join().unwrap();
+    });
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "3-way DDL/row-lock scenario stalled: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(values(&db, &mut c, GET), [Value::I64(11)]);
+}
+
+#[test]
+fn for_update_limit_only_locks_selected_page_rows() {
+    let db = Arc::new(engine());
+    let mut a = Session::default();
+    run(&db, &mut a, CREATE);
+    run(&db, &mut a, "PUT items { id: 1, n: 10 }, { id: 2, n: 20 };");
+    run(&db, &mut a, "BEGIN;");
+    // Session metadata statements must not break transaction first-statement state.
+    run(&db, &mut a, "SET strict_indexes = true;");
+    assert_eq!(
+        values(
+            &db,
+            &mut a,
+            "GET items SCAN ORDER BY id LIMIT 1 FOR UPDATE SELECT id;"
+        ),
+        [Value::I64(1)]
+    );
+    let started = std::time::Instant::now();
+    let mut b = Session::default();
+    run(&db, &mut b, "UPDATE items WHERE id = 2 SET n = 99;");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    run(&db, &mut a, "COMMIT;");
+    assert_eq!(
+        values(&db, &mut b, "GET items WHERE id = 2 SELECT n;"),
+        [Value::I64(99)]
+    );
+}
+
+#[test]
+fn ddl_validation_blocks_corruption_and_dangling_metadata() {
+    let db = engine();
+    let mut s = Session::default();
+    run(&db, &mut s, CREATE);
+    run(&db, &mut s, INSERT);
+    run(
+        &db,
+        &mut s,
+        "TABLE docs { id i64 PRIMARY KEY, v vec<f32, 2>, expires_at timestamp, VECTOR INDEX idx_v (v) USING HNSW METRIC cosine, TTL expires_at };",
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE child { id i64 PRIMARY KEY, item_id i64 REFERENCES items(id) };",
+    );
+    for bad in [
+        "ALTER TABLE docs DROP COLUMN v;",
+        "ALTER TABLE docs DROP COLUMN expires_at;",
+        "ALTER TABLE items ADD INDEX __uq_n (id);",
+        "ALTER TABLE items ADD required str;",
+        "ALTER TABLE items DROP COLUMN id;",
+        "DROP TABLE items;",
+        "TABLE bad { id i64? PRIMARY KEY };",
+        "TABLE bad { id i64 PRIMARY KEY, x i64, x i64 };",
+        "TABLE bad { id i64 PRIMARY KEY, d decimal(0, 0) };",
+        "TABLE bad { id i64 PRIMARY KEY, d decimal(39, 0) };",
+        "TABLE bad { id i64 PRIMARY KEY, d decimal(4, 5) };",
+        "TABLE bad { id i64 PRIMARY KEY, v vec<f32, 0> };",
+        "TABLE bad { id i64 PRIMARY KEY, v vec<f16, 4> };",
+        "TABLE bad { id i64 PRIMARY KEY, pid i64 REFERENCES items(id) ON DELETE SET NULL };",
+        "TABLE bad { id i64 PRIMARY KEY, pid i64 REFERENCES missing(id) };",
+    ] {
+        assert!(
+            db.execute_str(&mut s, bad, &Params::new()).is_err(),
+            "expected error for `{bad}`"
+        );
+    }
+    // Non-null ADD COLUMN without DEFAULT is allowed on an empty table.
+    run(&db, &mut s, "TABLE empty_tbl { id i64 PRIMARY KEY };");
+    run(&db, &mut s, "ALTER TABLE empty_tbl ADD required str;");
+    // Snapshot validation remains clean after all rejected DDL attempts.
+    db.snapshot().unwrap();
+}

@@ -68,6 +68,26 @@ impl Transaction {
         !self.changes.is_empty()
     }
 
+    /// Record an OCC dependency on a single key without reading or budgeting it.
+    pub fn watch_key(&self, table: &str, key: &[u8]) -> Result<(), HpqlError> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
+        reads.insert(Read::Key(table.to_owned(), key.to_vec()));
+        Ok(())
+    }
+
+    /// Record an OCC dependency on a prefix range without materializing rows.
+    pub fn watch_prefix(&self, table: &str, prefix: &[u8]) -> Result<(), HpqlError> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
+        reads.insert(Read::Prefix(table.to_owned(), prefix.to_vec()));
+        Ok(())
+    }
+
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
         // Compute all budget reservations up front so any limit failure leaves
         // `self.changes` and `self.reads` completely untouched.

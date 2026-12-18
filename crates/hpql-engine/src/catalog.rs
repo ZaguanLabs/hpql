@@ -9,7 +9,8 @@ use hpql_storage::{BatchOp, StorageEngine};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const META_TABLE: &str = "__hpql_meta";
-const CATALOG_KEY: &[u8] = b"catalog_v1";
+pub(crate) const CATALOG_KEY: &[u8] = b"catalog_v1";
+pub(crate) const SCHEMA_GEN_KEY: &[u8] = b"schema_gen_v1";
 
 /// Scoped privileges modeled after `MariaDB`'s `GRANT` / `REVOKE` system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,6 +115,21 @@ impl Catalog {
         }
     }
 
+    /// Loads the persisted schema generation counter, defaulting to `0` for legacy databases.
+    pub(crate) fn load_schema_generation(
+        storage: &dyn hpql_storage::ReadView,
+    ) -> Result<u64, HpqlError> {
+        match storage.get(META_TABLE, SCHEMA_GEN_KEY)? {
+            Some(bytes) => {
+                let raw: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                    HpqlError::Storage("corrupt schema generation metadata".to_owned())
+                })?;
+                Ok(u64::from_le_bytes(raw))
+            }
+            None => Ok(0),
+        }
+    }
+
     /// Persists the catalog atomically into `storage`.
     pub fn save(&self, storage: &dyn StorageEngine) -> Result<(), HpqlError> {
         let bytes = serde_json::to_vec(self)
@@ -121,20 +137,50 @@ impl Catalog {
         storage.put(META_TABLE, CATALOG_KEY, &bytes)
     }
 
-    /// Publish metadata and the associated data/index changes together.
-    pub(crate) fn save_with(
+    /// Persists the catalog and schema generation counter atomically in one batch.
+    pub(crate) fn save_with_generation(
         &self,
         storage: &dyn StorageEngine,
-        mut ops: Vec<BatchOp>,
+        generation: u64,
     ) -> Result<(), HpqlError> {
         let value = serde_json::to_vec(self)
             .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
+        storage.apply_batch(&[
+            BatchOp::Put {
+                table: META_TABLE.into(),
+                key: CATALOG_KEY.into(),
+                value,
+            },
+            BatchOp::Put {
+                table: META_TABLE.into(),
+                key: SCHEMA_GEN_KEY.into(),
+                value: generation.to_le_bytes().to_vec(),
+            },
+        ])
+    }
+
+    /// Stages the catalog (and optional schema generation update) into an OCC transaction.
+    pub(crate) fn stage_in_tx(
+        &self,
+        tx: &mut hpql_storage::Transaction,
+        generation: Option<u64>,
+    ) -> Result<(), HpqlError> {
+        let value = serde_json::to_vec(self)
+            .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
+        let mut ops = Vec::with_capacity(2);
         ops.push(BatchOp::Put {
             table: META_TABLE.into(),
             key: CATALOG_KEY.into(),
             value,
         });
-        storage.apply_batch(&ops)
+        if let Some(generation) = generation {
+            ops.push(BatchOp::Put {
+                table: META_TABLE.into(),
+                key: SCHEMA_GEN_KEY.into(),
+                value: generation.to_le_bytes().to_vec(),
+            });
+        }
+        tx.stage(ops)
     }
 
     /// Returns a canonical user key (`user@host`).

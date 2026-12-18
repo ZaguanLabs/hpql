@@ -313,3 +313,35 @@ fn precise_binary_limits_and_unsigned_indexes() {
     };
     assert_eq!(rows[0].values, [Value::I32(32767)]);
 }
+
+#[test]
+fn failed_or_rolled_back_explicit_pk_never_exhausts_auto_increment_and_drop_resets() {
+    let db = engine();
+    let mut s = Session::default();
+    run(&db, &mut s, CREATE);
+    // Non-null violation on `n` must fail before advancing sequence.
+    assert!(
+        db.execute_str(
+            &mut s,
+            &format!("PUT actions {{id:{}, n:null}};", i64::MAX),
+            &Params::new()
+        )
+        .is_err()
+    );
+    assert_eq!(generated(&db, &mut s), 1);
+
+    // Explicit i64::MAX inside a rolled-back transaction must NOT exhaust AUTO_INCREMENT.
+    run(&db, &mut s, "BEGIN;");
+    run(
+        &db,
+        &mut s,
+        &format!("PUT actions {{id:{}, n:1}};", i64::MAX),
+    );
+    run(&db, &mut s, "ROLLBACK;");
+    assert_eq!(generated(&db, &mut s), 2);
+
+    // Dropping and recreating the table resets the persisted sequence cleanly.
+    run(&db, &mut s, "DROP TABLE actions;");
+    run(&db, &mut s, CREATE);
+    assert_eq!(generated(&db, &mut s), 1);
+}

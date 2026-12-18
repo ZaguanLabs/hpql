@@ -11,7 +11,7 @@ pub use snapshot::Snapshot;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hpql_core::budget::{QueryLimits, charge};
 use hpql_core::{
@@ -157,7 +157,33 @@ enum AccessPlan {
 }
 
 type VectorIndexMap = HashMap<(String, String, String), Arc<FlatVectorIndex>>;
-type TableCacheMap = HashMap<String, HashMap<String, Arc<TableDef>>>;
+type TableCacheMap = HashMap<String, HashMap<String, (u64, Arc<TableDef>)>>;
+
+struct CommitSeqGuard<'a>(&'a AtomicU64);
+
+#[derive(Default)]
+struct AlterPlan {
+    changed_indexes: BTreeSet<String>,
+    rebuild_vectors: bool,
+    // Preserve the defaults at ADD time. A later SET DEFAULT in the
+    // same statement affects future inserts, not the existing rows.
+    backfill: BTreeMap<String, Option<ColumnDef>>,
+    non_null_no_default: Option<String>,
+    dropped_cols: BTreeSet<String>,
+}
+
+impl<'a> CommitSeqGuard<'a> {
+    fn enter(seq: &'a AtomicU64) -> Self {
+        seq.fetch_add(1, Ordering::AcqRel);
+        Self(seq)
+    }
+}
+
+impl Drop for CommitSeqGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 /// Core `hpql` execution engine.
 pub struct Engine {
@@ -166,7 +192,9 @@ pub struct Engine {
     table_cache: RwLock<TableCacheMap>,
     vectors: RwLock<VectorIndexMap>,
     locks: Arc<RowLockManager>,
-    schema_generation: RwLock<u64>,
+    ddl_mu: Mutex<()>,
+    schema_generation: AtomicU64,
+    schema_commit_seq: AtomicU64,
     sequences: sequence::Sequences,
 }
 
@@ -180,13 +208,16 @@ impl Engine {
     /// Opens an [`Engine`] backed by `storage`, loading catalog metadata and rebuilding vector indexes.
     pub fn open(storage: Arc<dyn StorageEngine>) -> Result<Self, HpqlError> {
         let catalog = Catalog::load(storage.as_ref())?;
+        let generation = Catalog::load_schema_generation(storage.as_ref())?;
         let engine = Self {
             storage,
             catalog: RwLock::new(catalog),
             table_cache: RwLock::new(HashMap::new()),
             vectors: RwLock::new(HashMap::new()),
             locks: Arc::default(),
-            schema_generation: RwLock::new(0),
+            ddl_mu: Mutex::new(()),
+            schema_generation: AtomicU64::new(generation),
+            schema_commit_seq: AtomicU64::new(0),
             sequences: sequence::Sequences::default(),
         };
         engine.rebuild_vector_indexes()?;
@@ -226,8 +257,7 @@ impl Engine {
                 }],
             },
         );
-        next.save(self.storage.as_ref())?;
-        *cat = next;
+        self.commit_catalog_locked(&mut cat, next)?;
         Ok(true)
     }
 
@@ -389,8 +419,9 @@ impl Engine {
         }
     }
 
-    // The caller holds schema_generation until execution finishes. GRANT,
-    // REVOKE, schema changes and catalog replacement all take its write lock.
+    // Authorization checks live catalog grants; transactions also validate
+    // `schema_generation` and `SCHEMA_GEN_KEY` on commit so revocations and DDL
+    // invalidate concurrent sessions without blocking on row locks.
     fn authorize(&self, session: &Session, stmt: &Statement) -> Result<(), HpqlError> {
         if let Some(identity) = &session.identity {
             let cat = self
@@ -467,75 +498,31 @@ impl Engine {
             ))?;
             return Ok(QueryResult::Message("TX ROLLBACK".into()));
         }
-        if matches!(
-            stmt,
-            Statement::CreateTable { .. }
-                | Statement::DropTable { .. }
-                | Statement::AlterTable { .. }
-                | Statement::CreateDatabase { .. }
-                | Statement::DropDatabase { .. }
-                | Statement::CreateUser { .. }
-                | Statement::AlterUser { .. }
-                | Statement::DropUser { .. }
-                | Statement::Grant { .. }
-                | Statement::Revoke { .. }
-        ) {
-            if session.in_transaction() {
-                return Err(HpqlError::TransactionState(
-                    "DDL and administration require autocommit",
-                ));
-            }
-            let mut generation = self
-                .schema_generation
-                .write()
-                .map_err(|_| HpqlError::Storage("schema lock poisoned".into()))?;
-            self.authorize(session, stmt)?;
-            *generation += 1;
-            return self.execute_inner(session, stmt, params);
+        if is_ddl_or_admin(stmt) {
+            return self.execute_ddl(session, stmt, params);
         }
-        let generation = self
-            .schema_generation
-            .read()
-            .map_err(|_| HpqlError::Storage("schema lock poisoned".into()))?;
-        self.authorize(session, stmt)?;
         if matches!(stmt, Begin) {
+            self.authorize(session, stmt)?;
             if session.in_transaction() {
                 return Err(HpqlError::TransactionState("transaction already active"));
             }
-            session.tx = Some(self.start_tx(*generation)?);
+            let generation = self.quiescent_generation()?;
+            session.tx = Some(self.start_tx(generation)?);
             return Ok(QueryResult::Message("TX BEGIN".into()));
         }
         if matches!(stmt, Commit) {
+            self.authorize(session, stmt)?;
             let tx = session.tx.take().ok_or(HpqlError::TransactionState(
                 "no active transaction to commit",
             ))?;
-            self.commit(tx, *generation)?;
+            self.commit(tx)?;
             return Ok(QueryResult::Message("TX COMMIT".into()));
         }
 
         let locking = statement_has_for_update(stmt);
         let write = matches!(stmt, Put(_) | Update(_) | Delete(_));
-        if let Some(tx) = &session.tx {
-            if tx.failed {
-                return Err(HpqlError::TransactionState(
-                    "transaction failed, rollback required",
-                ));
-            }
-            if tx.generation != *generation {
-                return Err(HpqlError::TransactionConflict);
-            }
-            let first_lock = tx.first_statement && locking;
-            let mut result = self.execute_inner(session, stmt, params);
-            // A locking read may have waited for a prior writer. Pin its
-            // post-wait snapshot only if we have not returned any reads yet.
-            if first_lock && matches!(result, Err(HpqlError::TransactionConflict)) {
-                session.writer()?.data = self.storage.begin_transaction()?;
-                result = self.execute_inner(session, stmt, params);
-            }
-            let tx = session.writer()?;
-            tx.first_statement = false;
-            tx.failed = result.is_err() && (write || locking);
-            return result;
+        if session.tx.is_some() {
+            return self.execute_in_tx(session, stmt, params, write, locking);
         }
 
         // A simple read already runs inside one redb read transaction.
@@ -543,9 +530,117 @@ impl Engine {
             || q.filter.as_ref().is_some_and(expr_has_subquery)
             || q.select.iter().any(|item| matches!(item, SelectItem::Nested(_))));
         if !write && !locking && !complex {
-            return self.execute_inner(session, stmt, params);
+            return self.execute_simple_read(session, stmt, params);
         }
-        self.autocommit(session, stmt, params, *generation)
+        self.autocommit(session, stmt, params)
+    }
+
+    fn execute_ddl(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        if session.in_transaction() {
+            return Err(HpqlError::TransactionState(
+                "DDL and administration require autocommit",
+            ));
+        }
+        // Perform CPU-heavy Argon2id hashing outside `ddl_mu` so user creation
+        // or password rotation never stalls concurrent DDL/admin statements.
+        match stmt {
+            Statement::CreateUser {
+                username,
+                host,
+                password,
+                if_not_exists,
+            } => {
+                self.authorize(session, stmt)?;
+                return self.exec_create_user(
+                    session,
+                    stmt,
+                    username,
+                    host,
+                    password,
+                    *if_not_exists,
+                );
+            }
+            Statement::AlterUser {
+                username,
+                host,
+                password,
+            } => {
+                self.authorize(session, stmt)?;
+                return self.exec_alter_user(session, stmt, username, host, password);
+            }
+            _ => {}
+        }
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+        self.authorize(session, stmt)?;
+        self.execute_inner(session, stmt, params)
+    }
+
+    fn execute_in_tx(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &Params,
+        write: bool,
+        locking: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        self.authorize(session, stmt)?;
+        let current_gen = self.schema_generation.load(Ordering::Acquire);
+        {
+            let tx = session.writer()?;
+            if tx.failed {
+                return Err(HpqlError::TransactionState(
+                    "transaction failed, rollback required",
+                ));
+            }
+            if tx.generation != current_gen {
+                // Immediately release held row locks so waiting sessions do not stall
+                // until the conflicted client eventually rolls back.
+                tx.failed = true;
+                tx.locks = Locks::new(Arc::clone(&self.locks));
+                return Err(HpqlError::TransactionConflict);
+            }
+        }
+        let first_lock = session.writer()?.first_statement && locking;
+        let mut result = self.execute_inner(session, stmt, params);
+        // A locking read may have waited for a prior writer. Pin its post-wait
+        // snapshot only if we have not returned any reads yet.
+        if first_lock && matches!(result, Err(HpqlError::TransactionConflict)) {
+            let tx = session.writer()?;
+            tx.locks = Locks::new(Arc::clone(&self.locks));
+            tx.data = self.begin_watched_tx()?;
+            result = self.execute_inner(session, stmt, params);
+        }
+        let tx = session.writer()?;
+        if !is_session_meta_stmt(stmt) {
+            tx.first_statement = false;
+        }
+        tx.failed = result.is_err() && (write || locking);
+        result
+    }
+
+    fn execute_simple_read(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        for _ in 0..8 {
+            let seq_before = self.quiescent_seq()?;
+            self.authorize(session, stmt)?;
+            let res = self.execute_inner(session, stmt, params);
+            if self.schema_commit_seq.load(Ordering::Acquire) == seq_before {
+                return res;
+            }
+        }
+        Err(HpqlError::TransactionConflict)
     }
 
     fn autocommit(
@@ -553,38 +648,45 @@ impl Engine {
         session: &mut Session,
         stmt: &Statement,
         params: &Params,
-        generation: u64,
     ) -> Result<QueryResult, HpqlError> {
-        let locks = Locks::new(Arc::clone(&self.locks));
-        // For a known primary key, wait before pinning the snapshot. Otherwise
-        // every contending increment first computes a stale value and has to
-        // make an extra round trip to the group-commit writer.
-        let target = match stmt {
-            Statement::Update(q) => Some((&q.table, &q.filter)),
-            Statement::Delete(q) => Some((&q.table, &q.filter)),
-            _ => None,
-        };
-        if let Some((table, filter)) = target {
-            let tbl = self.get_table(&session.database, table)?;
-            let pk = Self::pk_col(&tbl)?;
-            if let Some((_, value)) = collect_eq_predicates(filter, table, None, None, params)
-                .into_iter()
-                .find(|(col, _)| *col == pk.name)
-            {
-                let key = coerce_value(value, &pk.col_type, false, &pk.name)?;
-                locks.lock(&session.database, table, &encode_key_value(&key))?;
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                // All locks from the previous attempt were released when `tx` dropped.
+                // Brief deterministic jitter lets contending transactions break cycles.
+                let jitter_ms = 1 + ((session.id.wrapping_mul(31) ^ attempt.wrapping_mul(17)) % 5);
+                std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
             }
-        }
-        // Keep ownership across retries for rows discovered by scans.
-        for _ in 0..8 {
-            session.tx = Some(ActiveTx::new(
-                self.storage.begin_transaction()?,
-                Arc::clone(&locks),
-                generation,
-            ));
+            let locks = Locks::new(Arc::clone(&self.locks));
+            let generation = self.quiescent_generation()?;
+            self.authorize(session, stmt)?;
+            // For a known single-row primary key, wait before pinning the snapshot so
+            // contending increments don't compute stale values and retry needlessly.
+            let target = match stmt {
+                Statement::Update(q) => Some((&q.table, &q.filter)),
+                Statement::Delete(q) => Some((&q.table, &q.filter)),
+                _ => None,
+            };
+            if let Some((table, filter)) = target {
+                let tbl = self.get_table(&session.database, table)?;
+                let pk = Self::pk_col(&tbl)?;
+                if let Some((_, value)) = collect_eq_predicates(filter, table, None, None, params)
+                    .into_iter()
+                    .find(|(col, _)| *col == pk.name)
+                    && !matches!(value, Value::Null)
+                {
+                    let key = coerce_value(value, &pk.col_type, false, &pk.name)?;
+                    locks.lock(&session.database, table, &encode_key_value(&key))?;
+                }
+            }
+            let tx = match self.start_tx_with_locks(locks, generation) {
+                Ok(tx) => tx,
+                Err(HpqlError::TransactionConflict) => continue,
+                Err(e) => return Err(e),
+            };
+            session.tx = Some(tx);
             let result = self.execute_inner(session, stmt, params);
             let tx = session.tx.take().expect("implicit transaction");
-            let result = result.and_then(|out| self.commit(tx, generation).map(|()| out));
+            let result = result.and_then(|out| self.commit(tx).map(|()| out));
             if !matches!(result, Err(HpqlError::TransactionConflict)) {
                 return result;
             }
@@ -592,32 +694,65 @@ impl Engine {
         Err(HpqlError::TransactionConflict)
     }
 
-    fn start_tx(&self, generation: u64) -> Result<ActiveTx, HpqlError> {
-        Ok(ActiveTx::new(
-            self.storage.begin_transaction()?,
-            Locks::new(Arc::clone(&self.locks)),
-            generation,
-        ))
+    fn quiescent_seq(&self) -> Result<u64, HpqlError> {
+        loop {
+            let seq = self.schema_commit_seq.load(Ordering::Acquire);
+            if seq & 1 == 0 {
+                return Ok(seq);
+            }
+            drop(
+                self.catalog
+                    .read()
+                    .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?,
+            );
+        }
     }
 
-    fn commit(&self, tx: ActiveTx, generation: u64) -> Result<(), HpqlError> {
+    fn quiescent_generation(&self) -> Result<u64, HpqlError> {
+        let _ = self.quiescent_seq()?;
+        Ok(self.schema_generation.load(Ordering::Acquire))
+    }
+
+    fn begin_watched_tx(&self) -> Result<hpql_storage::Transaction, HpqlError> {
+        let data = self.storage.begin_transaction()?;
+        data.watch_key(crate::catalog::META_TABLE, crate::catalog::SCHEMA_GEN_KEY)?;
+        Ok(data)
+    }
+
+    fn start_tx(&self, expected_gen: u64) -> Result<ActiveTx, HpqlError> {
+        self.start_tx_with_locks(Locks::new(Arc::clone(&self.locks)), expected_gen)
+    }
+
+    fn start_tx_with_locks(
+        &self,
+        locks: Arc<Locks>,
+        expected_gen: u64,
+    ) -> Result<ActiveTx, HpqlError> {
+        let data = self.begin_watched_tx()?;
+        if self.schema_generation.load(Ordering::Acquire) != expected_gen {
+            return Err(HpqlError::TransactionConflict);
+        }
+        Ok(ActiveTx::new(data, locks, expected_gen))
+    }
+
+    fn commit(&self, tx: ActiveTx) -> Result<(), HpqlError> {
         charge(0, 0)?;
         if tx.failed {
             return Err(HpqlError::TransactionState(
                 "failed transaction rolled back",
             ));
         }
-        if tx.generation != generation {
+        if tx.generation != self.schema_generation.load(Ordering::Acquire) {
             return Err(HpqlError::TransactionConflict);
         }
         if tx.vectors.is_empty() {
-            return self.storage.commit(tx.data);
+            return self.commit_and_advance_sequences(tx.data, &tx.sequence_advances);
         }
+        self.commit_and_advance_sequences(tx.data, &tx.sequence_advances)?;
         let vectors = self
             .vectors
             .write()
             .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
-        self.storage.commit(tx.data)?;
         for ((db, table, col, pk), vector) in tx.vectors {
             if let Some(index) = vectors.get(&(db, table, col)) {
                 if let Some(v) = vector {
@@ -628,6 +763,15 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn commit_catalog_locked(&self, cat: &mut Catalog, next: Catalog) -> Result<u64, HpqlError> {
+        let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
+        let _seq = CommitSeqGuard::enter(&self.schema_commit_seq);
+        next.save_with_generation(self.storage.as_ref(), next_gen)?;
+        *cat = next;
+        self.schema_generation.store(next_gen, Ordering::Release);
+        Ok(next_gen)
     }
 
     fn execute_inner(
@@ -649,17 +793,6 @@ impl Engine {
             Statement::ShowGrants { target } => self.exec_show_grants(session, target.as_ref()),
             Statement::ShowIndexes { table } => self.exec_show_indexes(session, table),
             Statement::ShowColumns { table } => self.exec_show_columns(session, table),
-            Statement::CreateUser {
-                username,
-                host,
-                password,
-                if_not_exists,
-            } => self.exec_create_user(username, host, password, *if_not_exists),
-            Statement::AlterUser {
-                username,
-                host,
-                password,
-            } => self.exec_alter_user(username, host, password),
             Statement::DropUser {
                 username,
                 host,
@@ -728,50 +861,258 @@ impl Engine {
     /// Validates that a table definition is well-formed.
     pub fn validate_table(table: &TableDef) -> Result<(), HpqlError> {
         Self::validate_storage_name(&table.name)?;
-        for col in &table.columns {
-            if matches!(col.col_type, ColumnType::Char(0) | ColumnType::VarBinary(0)) {
-                return Err(HpqlError::Storage("zero column width".into()));
-            }
-            if col.default_value.is_some() {
-                if col.auto_increment {
-                    return Err(HpqlError::Storage(
-                        "AUTO_INCREMENT cannot have a DEFAULT".into(),
-                    ));
-                }
-                input_value(col, None)?;
-            }
+        if table.columns.is_empty() {
+            return Err(HpqlError::Storage(format!(
+                "table `{}` must define at least one column",
+                table.name
+            )));
         }
-        let columns: BTreeSet<_> = table.columns.iter().map(|col| col.name.as_str()).collect();
-        let mut names = BTreeSet::new();
-        for index in &table.indexes {
-            Self::validate_storage_name(&index.name)?;
-            if !names.insert(&index.name) {
+        let mut columns: HashMap<&str, &ColumnDef> = HashMap::with_capacity(table.columns.len());
+        let mut pk_count = 0usize;
+        for col in &table.columns {
+            Self::validate_column(table, col)?;
+            if columns.insert(col.name.as_str(), col).is_some() {
                 return Err(HpqlError::Storage(format!(
-                    "duplicate index `{}` on `{}`",
-                    index.name, table.name
+                    "duplicate column `{}` on `{}`",
+                    col.name, table.name
                 )));
             }
-            for (name, _) in &index.columns {
-                if !columns.contains(name.as_str()) {
-                    return Err(HpqlError::Storage(format!(
-                        "unknown column `{name}` in index `{}`",
-                        index.name
-                    )));
-                }
+            if col.primary_key {
+                pk_count += 1;
             }
         }
-        if !table.columns.iter().any(|c| c.primary_key) {
+        if pk_count == 0 {
             return Err(HpqlError::Storage(format!(
                 "table `{}` must define a PRIMARY KEY column",
                 table.name
             )));
         }
+        if pk_count > 1 {
+            return Err(HpqlError::Storage(format!(
+                "table `{}` cannot define multiple PRIMARY KEY columns",
+                table.name
+            )));
+        }
+        Self::validate_table_indexes(table, &columns)?;
+        if let Some(ttl_col) = &table.ttl_column {
+            let Some(col) = columns.get(ttl_col.as_str()) else {
+                return Err(HpqlError::Storage(format!(
+                    "TTL column `{ttl_col}` does not exist on `{}`",
+                    table.name
+                )));
+            };
+            if col.col_type != ColumnType::Timestamp {
+                return Err(HpqlError::Storage(format!(
+                    "TTL column `{ttl_col}` on `{}` must have type timestamp",
+                    table.name
+                )));
+            }
+        }
         Ok(())
     }
 
-    // Physical names use a colon separator. '*' is reserved for grant scopes.
+    fn validate_column(table: &TableDef, col: &ColumnDef) -> Result<(), HpqlError> {
+        Self::validate_storage_name(&col.name)?;
+        match &col.col_type {
+            ColumnType::Char(0)
+            | ColumnType::VarBinary(0)
+            | ColumnType::Str { max_len: Some(0) } => {
+                return Err(HpqlError::Storage("zero column width".into()));
+            }
+            ColumnType::Decimal { precision, scale }
+                if *precision == 0 || *precision > 38 || *scale > *precision =>
+            {
+                return Err(HpqlError::Storage(format!(
+                    "invalid decimal({precision}, {scale}) on `{}.{}` (require 1 <= precision <= 38 and scale <= precision)",
+                    table.name, col.name
+                )));
+            }
+            ColumnType::VecF32(0) => {
+                return Err(HpqlError::Storage(format!(
+                    "vector column `{}.{}` must have dimension > 0",
+                    table.name, col.name
+                )));
+            }
+            ColumnType::VecF16(_) => {
+                return Err(HpqlError::Storage(format!(
+                    "vec<f16> column `{}.{}` is not supported; use vec<f32, N>",
+                    table.name, col.name
+                )));
+            }
+            ColumnType::Enum(variants) => {
+                if variants.is_empty() {
+                    return Err(HpqlError::Storage(format!(
+                        "enum column `{}.{}` must declare at least one variant",
+                        table.name, col.name
+                    )));
+                }
+                let unique: BTreeSet<&str> = variants.iter().map(String::as_str).collect();
+                if unique.len() != variants.len() {
+                    return Err(HpqlError::Storage(format!(
+                        "enum column `{}.{}` has duplicate variants",
+                        table.name, col.name
+                    )));
+                }
+            }
+            _ => {}
+        }
+        if col.primary_key && col.nullable {
+            return Err(HpqlError::Storage(format!(
+                "PRIMARY KEY column `{}.{}` cannot be nullable",
+                table.name, col.name
+            )));
+        }
+        if col.auto_increment {
+            if !col.primary_key {
+                return Err(HpqlError::Storage(format!(
+                    "AUTO_INCREMENT column `{}.{}` must be the PRIMARY KEY",
+                    table.name, col.name
+                )));
+            }
+            if !matches!(
+                col.col_type,
+                ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64
+            ) {
+                return Err(HpqlError::Storage(
+                    "AUTO_INCREMENT requires an integer".into(),
+                ));
+            }
+        }
+        if let Some(fk) = &col.foreign_key {
+            if fk.on_delete == FkAction::SetNull && !col.nullable {
+                return Err(HpqlError::Storage(format!(
+                    "ON DELETE SET NULL on `{}.{}` requires a nullable column",
+                    table.name, col.name
+                )));
+            }
+            if fk.on_update == FkAction::SetNull && !col.nullable {
+                return Err(HpqlError::Storage(format!(
+                    "ON UPDATE SET NULL on `{}.{}` requires a nullable column",
+                    table.name, col.name
+                )));
+            }
+        }
+        if col.default_value.is_some() {
+            if col.auto_increment {
+                return Err(HpqlError::Storage(
+                    "AUTO_INCREMENT cannot have a DEFAULT".into(),
+                ));
+            }
+            input_value(col, None)?;
+        }
+        Ok(())
+    }
+
+    fn validate_table_indexes(
+        table: &TableDef,
+        columns: &HashMap<&str, &ColumnDef>,
+    ) -> Result<(), HpqlError> {
+        let mut names = BTreeSet::new();
+        for index in &table.indexes {
+            Self::validate_storage_name(&index.name)?;
+            if index.name.starts_with("__uq_") {
+                return Err(HpqlError::Storage(format!(
+                    "index name `{}` uses reserved `__uq_` prefix",
+                    index.name
+                )));
+            }
+            if !names.insert(index.name.as_str()) {
+                return Err(HpqlError::Storage(format!(
+                    "duplicate index `{}` on `{}`",
+                    index.name, table.name
+                )));
+            }
+            if index.columns.is_empty() {
+                return Err(HpqlError::Storage(format!(
+                    "index `{}` on `{}` must list at least one column",
+                    index.name, table.name
+                )));
+            }
+            let mut idx_cols = BTreeSet::new();
+            for (name, _) in &index.columns {
+                if !columns.contains_key(name.as_str()) {
+                    return Err(HpqlError::Storage(format!(
+                        "unknown column `{name}` in index `{}`",
+                        index.name
+                    )));
+                }
+                if !idx_cols.insert(name.as_str()) {
+                    return Err(HpqlError::Storage(format!(
+                        "duplicate column `{name}` in index `{}`",
+                        index.name
+                    )));
+                }
+            }
+        }
+        let mut vec_cols = BTreeSet::new();
+        for vidx in &table.vector_indexes {
+            Self::validate_storage_name(&vidx.name)?;
+            if vidx.name.starts_with("__uq_") {
+                return Err(HpqlError::Storage(format!(
+                    "vector index name `{}` uses reserved `__uq_` prefix",
+                    vidx.name
+                )));
+            }
+            if !names.insert(vidx.name.as_str()) {
+                return Err(HpqlError::Storage(format!(
+                    "duplicate index `{}` on `{}`",
+                    vidx.name, table.name
+                )));
+            }
+            let Some(col) = columns.get(vidx.column.as_str()) else {
+                return Err(HpqlError::Storage(format!(
+                    "unknown column `{}` in vector index `{}`",
+                    vidx.column, vidx.name
+                )));
+            };
+            if !matches!(col.col_type, ColumnType::VecF32(d) if d > 0) {
+                return Err(HpqlError::Storage(format!(
+                    "vector index column `{}` must have type vec<f32, N>",
+                    vidx.column
+                )));
+            }
+            if !vec_cols.insert(vidx.column.as_str()) {
+                return Err(HpqlError::Storage(format!(
+                    "duplicate vector index on column `{}` of `{}`",
+                    vidx.column, table.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_table_fks(db: &DatabaseMeta, table: &TableDef) -> Result<(), HpqlError> {
+        for col in &table.columns {
+            let Some(fk) = &col.foreign_key else {
+                continue;
+            };
+            let target_has_col = if fk.target_table == table.name {
+                table.columns.iter().any(|c| c.name == fk.target_column)
+            } else {
+                db.tables
+                    .get(&fk.target_table)
+                    .is_some_and(|t| t.columns.iter().any(|c| c.name == fk.target_column))
+            };
+            if !target_has_col {
+                return Err(HpqlError::Storage(format!(
+                    "foreign key on `{}.{}` references unknown target `{}.{}`",
+                    table.name, col.name, fk.target_table, fk.target_column
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // Physical names use colon/dot separators and backtick quoting; '*' is reserved for grant scopes.
     fn validate_storage_name(name: &str) -> Result<(), HpqlError> {
-        if name.is_empty() || name.contains(':') || name == "*" {
+        if name.is_empty()
+            || name.len() > 128
+            || name == "*"
+            || name.contains(':')
+            || name.contains('.')
+            || name.contains('`')
+            || name.chars().any(char::is_control)
+        {
             return Err(HpqlError::InvalidIdentifier(name.to_owned()));
         }
         Ok(())
@@ -811,12 +1152,14 @@ impl Engine {
     }
 
     fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
+        let seq_before = self.quiescent_seq()?;
         if let Ok(cache) = self.table_cache.read()
-            && let Some(def) = cache.get(db).and_then(|tables| tables.get(table))
+            && let Some((cached_seq, def)) = cache.get(db).and_then(|tables| tables.get(table))
+            && *cached_seq == seq_before
         {
             return Ok(Arc::clone(def));
         }
-        let def = {
+        let (seq, def) = {
             let cat = self
                 .catalog
                 .read()
@@ -828,13 +1171,18 @@ impl Engine {
             let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
                 HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
             })?;
-            Arc::new(tbl)
+            let seq = self.schema_commit_seq.load(Ordering::Acquire);
+            (seq, Arc::new(tbl))
         };
-        if let Ok(mut cache) = self.table_cache.write() {
+        if seq & 1 == 0
+            && self.schema_commit_seq.load(Ordering::Acquire) == seq
+            && let Ok(mut cache) = self.table_cache.write()
+            && self.schema_commit_seq.load(Ordering::Acquire) == seq
+        {
             cache
                 .entry(db.into())
                 .or_default()
-                .insert(table.into(), Arc::clone(&def));
+                .insert(table.into(), (seq, Arc::clone(&def)));
         }
         Ok(def)
     }
@@ -851,6 +1199,12 @@ impl Engine {
                     cache.remove(db);
                 }
             }
+        }
+    }
+
+    fn invalidate_all_table_cache(&self) {
+        if let Ok(mut cache) = self.table_cache.write() {
+            cache.clear();
         }
     }
 
@@ -941,7 +1295,8 @@ impl Engine {
                 "database `{name}` already exists"
             )));
         }
-        cat.databases.insert(
+        let mut next = cat.clone();
+        next.databases.insert(
             name.to_owned(),
             DatabaseMeta {
                 name: name.to_owned(),
@@ -949,20 +1304,22 @@ impl Engine {
                 sequences: BTreeMap::new(),
             },
         );
-        cat.save(self.storage.as_ref())?;
+        self.commit_catalog_locked(&mut cat, next)?;
         Ok(QueryResult::Message(format!("CREATED DATABASE `{name}`")))
     }
 
-    // The exclusive schema guard prevents concurrent DML while staging DDL.
-    // A limit failure must leave both the old catalog and its rows intact.
-    fn stage_purge(
-        &self,
+    // Track prefix reads in `tx` so any concurrent DML on the purged table
+    // conflicts cleanly and triggers a DDL retry rather than losing writes.
+    fn stage_purge_in_tx(
+        tx: &hpql_storage::Transaction,
         db: &str,
         tbl: &TableDef,
         ops: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
-        let tx = self.storage.begin_transaction()?;
-        let mut purge = |table: String| Self::stage_clear(tx.snapshot(), &table, ops);
+        let mut purge = |table: String| -> Result<(), HpqlError> {
+            tx.watch_prefix(&table, &[])?;
+            Self::stage_clear(tx.snapshot(), &table, ops)
+        };
         purge(Self::data_table_name(db, &tbl.name))?;
         for idx in Self::all_indexes(tbl) {
             purge(Self::idx_table_name(db, &tbl.name, &idx.name))?;
@@ -976,7 +1333,7 @@ impl Engine {
         ops: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
         view.visit(table, &mut |key, _| {
-            charge(2 * (96 + key.len() + table.len()), 1)?;
+            charge(96 + key.len() + table.len(), 1)?;
             ops.push(BatchOp::Delete {
                 table: table.to_owned(),
                 key: key.to_vec(),
@@ -985,40 +1342,62 @@ impl Engine {
         })
     }
 
-    fn publish_schema(&self, next: Catalog, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
-        let mut catalog = self
-            .catalog
-            .write()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
-        next.save_with(self.storage.as_ref(), ops)?;
-        *catalog = next;
-        Ok(())
-    }
-
     fn exec_drop_db(&self, name: &str, if_exists: bool) -> Result<QueryResult, HpqlError> {
-        let mut next = self.catalog_snapshot()?;
-        let Some(db) = next.databases.remove(name) else {
-            if if_exists {
-                return Ok(QueryResult::Message(format!(
-                    "DATABASE `{name}` did not exist"
+        let tables: Vec<TableDef> = {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let Some(db) = cat.databases.get(name) else {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "DATABASE `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!(
+                    "database `{name}` does not exist"
                 )));
-            }
-            return Err(HpqlError::Storage(format!(
-                "database `{name}` does not exist"
-            )));
+            };
+            db.tables.values().cloned().collect()
         };
-        let mut ops = Vec::new();
-        for tbl in db.tables.values() {
-            self.stage_purge(name, tbl, &mut ops)?;
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            let mut ops = Vec::new();
+            for tbl in &tables {
+                Self::stage_purge_in_tx(&tx, name, tbl, &mut ops)?;
+            }
+            tx.stage(ops)?;
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let mut next = cat.clone();
+            next.databases.remove(name);
+            let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
+            next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
+            match self.storage.commit(tx) {
+                Ok(()) => {
+                    *cat = next;
+                    self.schema_generation.store(next_gen, Ordering::Release);
+                    self.invalidate_table_cache(name, None);
+                    self.vectors
+                        .write()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
+                        .retain(|(db, _, _), _| db != name);
+                    drop(seq_guard);
+                    drop(cat);
+                    self.sequences.invalidate(name, None);
+                    return Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")));
+                }
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
+            }
         }
-        self.publish_schema(next, ops)?;
-        self.sequences.invalidate(name, None);
-        self.invalidate_table_cache(name, None);
-        self.vectors
-            .write()
-            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
-            .retain(|(db, _, _), _| db != name);
-        Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")))
+        Err(HpqlError::TransactionConflict)
     }
 
     fn exec_use_db(&self, session: &mut Session, name: &str) -> Result<QueryResult, HpqlError> {
@@ -1192,6 +1571,8 @@ impl Engine {
 
     fn exec_create_user(
         &self,
+        session: &Session,
+        stmt: &Statement,
         username: &str,
         host: &str,
         password: &str,
@@ -1204,8 +1585,26 @@ impl Engine {
         if username.is_empty() || password.is_empty() {
             return Err(HpqlError::AuthFailed);
         }
+        // Fast-path existence check before burning Argon2id CPU.
+        {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            if cat.users.contains_key(&key) {
+                if if_not_exists {
+                    return Ok(QueryResult::Message(format!("USER `{key}` already exists")));
+                }
+                return Err(HpqlError::Storage(format!("user `{key}` already exists")));
+            }
+        }
         let password_hash = hash_password(password)?;
         let native_hash = mysql_native_hash(password);
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+        self.authorize(session, stmt)?;
         let mut cat = self
             .catalog
             .write()
@@ -1227,13 +1626,14 @@ impl Engine {
                 grants: Vec::new(),
             },
         );
-        next.save(self.storage.as_ref())?;
-        *cat = next;
+        self.commit_catalog_locked(&mut cat, next)?;
         Ok(QueryResult::Message(format!("CREATED USER `{key}`")))
     }
 
     fn exec_alter_user(
         &self,
+        session: &Session,
+        stmt: &Statement,
         username: &str,
         host: &str,
         password: &str,
@@ -1242,8 +1642,26 @@ impl Engine {
             return Err(HpqlError::AuthFailed);
         }
         let key = Catalog::user_key(username, host);
+        {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            if !cat
+                .users
+                .get(&key)
+                .is_some_and(|u| u.username == username && u.host == host)
+            {
+                return Err(HpqlError::Storage(format!("user `{key}` does not exist")));
+            }
+        }
         let password_hash = hash_password(password)?;
         let candidate_native = mysql_native_hash(password);
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+        self.authorize(session, stmt)?;
         let mut cat = self
             .catalog
             .write()
@@ -1264,8 +1682,7 @@ impl Engine {
         } else {
             Some(candidate_native)
         };
-        next.save(self.storage.as_ref())?;
-        *cat = next;
+        self.commit_catalog_locked(&mut cat, next)?;
         Ok(QueryResult::Message(format!("ALTERED USER `{key}`")))
     }
 
@@ -1307,8 +1724,7 @@ impl Engine {
         }
         let mut next = cat.clone();
         next.users.remove(&key);
-        next.save(self.storage.as_ref())?;
-        *cat = next;
+        self.commit_catalog_locked(&mut cat, next)?;
         Ok(QueryResult::Message(format!("DROPPED USER `{key}`")))
     }
 
@@ -1415,8 +1831,7 @@ impl Engine {
             user.revoke_at_scope(database, table, &parsed)?;
         }
         // Never publish an in-memory privilege change if persistence failed.
-        next.save(self.storage.as_ref())?;
-        *cat = next;
+        self.commit_catalog_locked(&mut cat, next)?;
         let (action, preposition) = if grant {
             ("GRANTED", "TO")
         } else {
@@ -1434,11 +1849,18 @@ impl Engine {
         if_not_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
         Self::validate_table(table)?;
+        // Build vector index objects before touching live catalog or vector map.
+        let mut new_vectors = Vec::with_capacity(table.vector_indexes.len());
+        for vidx in &table.vector_indexes {
+            let index = Self::build_vector_index(table, &vidx.column, vidx.metric, &[])?;
+            new_vectors.push((vidx.column.clone(), index));
+        }
+
         let mut cat = self
             .catalog
             .write()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
-        let db = cat.databases.get_mut(&session.database).ok_or_else(|| {
+        let db = cat.databases.get(&session.database).ok_or_else(|| {
             HpqlError::Storage(format!("database `{}` does not exist", session.database))
         })?;
         if db.tables.contains_key(&table.name) {
@@ -1453,40 +1875,28 @@ impl Engine {
                 table.name
             )));
         }
+        Self::validate_table_fks(db, table)?;
 
-        // Register any native vector indexes in memory.
-        for vidx in &table.vector_indexes {
-            let dim = table
-                .columns
-                .iter()
-                .find(|c| c.name == vidx.column)
-                .and_then(|c| match c.col_type {
-                    ColumnType::VecF32(d) | ColumnType::VecF16(d) => Some(d as usize),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    HpqlError::Storage(format!(
-                        "vector index column `{}` must have type vec<f32, N>",
-                        vidx.column
-                    ))
-                })?;
+        let mut next = cat.clone();
+        next.databases
+            .get_mut(&session.database)
+            .expect("database checked above")
+            .tables
+            .insert(table.name.clone(), table.clone());
+        self.commit_catalog_locked(&mut cat, next)?;
+        self.invalidate_table_cache(&session.database, Some(&table.name));
+        if !new_vectors.is_empty() {
             let mut vecs = self
                 .vectors
                 .write()
                 .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
-            vecs.insert(
-                (
-                    session.database.clone(),
-                    table.name.clone(),
-                    vidx.column.clone(),
-                ),
-                Arc::new(FlatVectorIndex::new(dim, vidx.metric)),
-            );
+            for (column, index) in new_vectors {
+                vecs.insert(
+                    (session.database.clone(), table.name.clone(), column),
+                    index,
+                );
+            }
         }
-
-        db.tables.insert(table.name.clone(), table.clone());
-        cat.save(self.storage.as_ref())?;
-        self.invalidate_table_cache(&session.database, Some(&table.name));
         Ok(QueryResult::Message(format!(
             "CREATED TABLE `{}`",
             table.name
@@ -1501,215 +1911,323 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let old_tbl = (*self.get_table(&session.database, table_name)?).clone();
         let mut tbl = old_tbl.clone();
-        let mut changed_indexes = BTreeSet::new();
-        let mut rebuild_vectors = false;
-        // Preserve the defaults at ADD time. A later SET DEFAULT in the
-        // same statement affects future inserts, not the existing rows.
-        let mut backfill = BTreeMap::new();
+        let mut plan = AlterPlan::default();
 
         for action in actions {
-            match action {
-                AlterAction::AddColumn(col) => {
-                    if tbl.columns.iter().any(|c| c.name == col.name) {
-                        return Err(HpqlError::Storage(format!(
-                            "column `{}` already exists on `{table_name}`",
-                            col.name
-                        )));
-                    }
-                    if col.unique && !col.primary_key {
-                        changed_indexes.insert(format!("__uq_{}", col.name));
-                    }
-                    if col.default_value.is_some() || backfill.contains_key(&col.name) {
-                        backfill.insert(col.name.clone(), Some(col.clone()));
-                    }
-                    tbl.columns.push(col.clone());
-                }
-                AlterAction::AlterDefault(column, default) => {
-                    let col = tbl
-                        .columns
-                        .iter_mut()
-                        .find(|c| &c.name == column)
-                        .ok_or_else(|| HpqlError::Storage(format!("unknown column `{column}`")))?;
-                    col.default_value.clone_from(default);
-                }
-                AlterAction::AddIndex(idx) => {
-                    Self::validate_storage_name(&idx.name)?;
-                    if tbl.indexes.iter().any(|i| i.name == idx.name) {
-                        return Err(HpqlError::Storage(format!(
-                            "index `{}` already exists on `{table_name}`",
-                            idx.name
-                        )));
-                    }
-                    tbl.indexes.push(idx.clone());
-                    changed_indexes.insert(idx.name.clone());
-                }
-                AlterAction::AddVectorIndex(vidx) => {
-                    tbl.vector_indexes.push(vidx.clone());
-                    rebuild_vectors = true;
-                }
-                AlterAction::DropColumn(col_name) => {
-                    let before = tbl.columns.len();
-                    tbl.columns.retain(|col| {
-                        if &col.name != col_name {
-                            return true;
-                        }
-                        if col.unique && !col.primary_key {
-                            changed_indexes.insert(format!("__uq_{}", col.name));
-                        }
-                        false
-                    });
-                    if tbl.columns.len() == before {
-                        return Err(HpqlError::Storage(format!(
-                            "column `{col_name}` does not exist on `{table_name}`"
-                        )));
-                    }
-                    backfill.insert(col_name.clone(), None);
-                }
-                AlterAction::DropIndex(idx_name) => {
-                    changed_indexes.insert(idx_name.clone());
-                    let before = tbl.indexes.len();
-                    tbl.indexes.retain(|i| &i.name != idx_name);
-                    if tbl.indexes.len() == before {
-                        return Err(HpqlError::Storage(format!(
-                            "index `{idx_name}` does not exist on `{table_name}`"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(HpqlError::Syntax {
-                        offset: 0,
-                        message: "unsupported ALTER TABLE action".to_owned(),
-                    });
-                }
-            }
+            Self::apply_alter_action(table_name, &mut tbl, action, &mut plan)?;
         }
 
         Self::validate_table(&tbl)?;
+        self.verify_alter_fks(&session.database, table_name, &tbl, &plan.dropped_cols)?;
 
         self.publish_alter(
             &session.database,
             &old_tbl,
-            tbl,
-            changed_indexes,
-            &backfill,
-            rebuild_vectors,
+            &tbl,
+            &plan.changed_indexes,
+            &plan.backfill,
+            plan.non_null_no_default.as_deref(),
+            plan.rebuild_vectors,
         )?;
         Ok(QueryResult::Message(format!(
             "ALTERED TABLE `{table_name}`"
         )))
     }
 
+    fn apply_alter_action(
+        table_name: &str,
+        tbl: &mut TableDef,
+        action: &AlterAction,
+        plan: &mut AlterPlan,
+    ) -> Result<(), HpqlError> {
+        match action {
+            AlterAction::AddColumn(col) => {
+                if tbl.columns.iter().any(|c| c.name == col.name) {
+                    return Err(HpqlError::Storage(format!(
+                        "column `{}` already exists on `{table_name}`",
+                        col.name
+                    )));
+                }
+                if col.unique && !col.primary_key {
+                    plan.changed_indexes.insert(format!("__uq_{}", col.name));
+                }
+                if !col.nullable && col.default_value.is_none() {
+                    plan.non_null_no_default = Some(col.name.clone());
+                }
+                if col.default_value.is_some() || plan.backfill.contains_key(&col.name) {
+                    plan.backfill.insert(col.name.clone(), Some(col.clone()));
+                }
+                tbl.columns.push(col.clone());
+            }
+            AlterAction::AlterDefault(column, default) => {
+                let col = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| &c.name == column)
+                    .ok_or_else(|| HpqlError::Storage(format!("unknown column `{column}`")))?;
+                col.default_value.clone_from(default);
+            }
+            AlterAction::AddIndex(idx) => {
+                Self::validate_storage_name(&idx.name)?;
+                if tbl.indexes.iter().any(|i| i.name == idx.name) {
+                    return Err(HpqlError::Storage(format!(
+                        "index `{}` already exists on `{table_name}`",
+                        idx.name
+                    )));
+                }
+                tbl.indexes.push(idx.clone());
+                plan.changed_indexes.insert(idx.name.clone());
+            }
+            AlterAction::AddVectorIndex(vidx) => {
+                tbl.vector_indexes.push(vidx.clone());
+                plan.rebuild_vectors = true;
+            }
+            AlterAction::DropColumn(col_name) => {
+                let before = tbl.columns.len();
+                tbl.columns.retain(|col| {
+                    if &col.name != col_name {
+                        return true;
+                    }
+                    if col.unique && !col.primary_key {
+                        plan.changed_indexes.insert(format!("__uq_{}", col.name));
+                    }
+                    false
+                });
+                if tbl.columns.len() == before {
+                    return Err(HpqlError::Storage(format!(
+                        "column `{col_name}` does not exist on `{table_name}`"
+                    )));
+                }
+                if plan.non_null_no_default.as_deref() == Some(col_name.as_str()) {
+                    plan.non_null_no_default = None;
+                }
+                plan.dropped_cols.insert(col_name.clone());
+                plan.backfill.insert(col_name.clone(), None);
+            }
+            AlterAction::DropIndex(idx_name) => {
+                plan.changed_indexes.insert(idx_name.clone());
+                let before = tbl.indexes.len();
+                tbl.indexes.retain(|i| &i.name != idx_name);
+                if tbl.indexes.len() == before {
+                    return Err(HpqlError::Storage(format!(
+                        "index `{idx_name}` does not exist on `{table_name}`"
+                    )));
+                }
+            }
+            _ => {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "unsupported ALTER TABLE action".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_alter_fks(
+        &self,
+        db: &str,
+        table_name: &str,
+        tbl: &TableDef,
+        dropped_cols: &BTreeSet<String>,
+    ) -> Result<(), HpqlError> {
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let db_meta = cat
+            .databases
+            .get(db)
+            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+        Self::validate_table_fks(db_meta, tbl)?;
+        for dropped in dropped_cols {
+            for (other_name, other_tbl) in &db_meta.tables {
+                if other_name == table_name {
+                    continue;
+                }
+                if let Some(ref_col) = other_tbl.columns.iter().find(|c| {
+                    c.foreign_key.as_ref().is_some_and(|fk| {
+                        fk.target_table == table_name && fk.target_column == *dropped
+                    })
+                }) {
+                    return Err(HpqlError::Storage(format!(
+                        "cannot drop column `{table_name}.{dropped}`: referenced by foreign key `{}.{}`",
+                        other_tbl.name, ref_col.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_alter_rows(
+        &self,
+        tx: &hpql_storage::Transaction,
+        db: &str,
+        old: &TableDef,
+        tbl: &TableDef,
+        new_indexes: &[IndexDef],
+        backfill: &BTreeMap<String, Option<ColumnDef>>,
+        additions: &[(String, Arc<FlatVectorIndex>)],
+        ops: &mut Vec<BatchOp>,
+    ) -> Result<(), HpqlError> {
+        let data = Self::data_table_name(db, &tbl.name);
+        let mut seen_unique = BTreeSet::new();
+        let has_fk_backfill = backfill.values().flatten().any(|c| c.foreign_key.is_some());
+        tx.snapshot().visit(&data, &mut |key, raw| {
+            let mut row = decode_row_for_table(old, raw)?;
+            if !backfill.is_empty() {
+                for (field, col) in backfill {
+                    if let Some(col) = col {
+                        row.insert(field.clone(), input_value(col, None)?);
+                    } else {
+                        row.remove(field);
+                    }
+                }
+                if has_fk_backfill {
+                    self.verify_foreign_keys(tx, db, tbl, &row)?;
+                }
+                let value = encode_row_for_table(tbl, &row)?;
+                charge(96 + key.len() + value.len(), 1)?;
+                ops.push(BatchOp::Put {
+                    table: data.clone(),
+                    key: key.to_vec(),
+                    value,
+                });
+            }
+            if !Self::is_expired(old, &row, now_micros()) {
+                for idx in new_indexes {
+                    if idx.unique
+                        && idx
+                            .columns
+                            .iter()
+                            .all(|(c, _)| !matches!(row.get(c), None | Some(Value::Null)))
+                    {
+                        let tuple = Self::encode_index_key(idx, &row, &[])?;
+                        charge(96 + tuple.len(), 1)?;
+                        if !seen_unique.insert((&idx.name, tuple)) {
+                            return Err(HpqlError::Storage(format!(
+                                "duplicate values in unique index `{}`",
+                                idx.name
+                            )));
+                        }
+                    }
+                    let index_key = Self::encode_index_key(idx, &row, key)?;
+                    let table = Self::idx_table_name(db, &tbl.name, &idx.name);
+                    charge(96 + table.len() + index_key.len() + key.len(), 1)?;
+                    ops.push(BatchOp::Put {
+                        table,
+                        key: index_key,
+                        value: key.to_vec(),
+                    });
+                }
+                for (column, index) in additions {
+                    if let Some(Value::VecF32(v)) = row.get(column) {
+                        charge(64 + key.len() + v.len() * 4, 1)?;
+                        index.upsert(key, v)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_alter(
         &self,
         db: &str,
         old: &TableDef,
-        tbl: TableDef,
-        changed_indexes: BTreeSet<String>,
+        tbl: &TableDef,
+        changed_indexes: &BTreeSet<String>,
         backfill: &BTreeMap<String, Option<ColumnDef>>,
+        non_null_no_default: Option<&str>,
         rebuild_vectors: bool,
     ) -> Result<(), HpqlError> {
-        let mut next = self.catalog_snapshot()?;
-        let mut ops = Vec::new();
         let name = tbl.name.clone();
-        let mut additions = Vec::new();
-        if rebuild_vectors {
-            for index in &tbl.vector_indexes {
-                additions.push((
-                    index.column.clone(),
-                    Self::build_vector_index(&tbl, &index.column, index.metric, &[])?,
-                ));
-            }
-        }
+        let data = Self::data_table_name(db, &name);
         // A DROP/ADD in one ALTER only needs the final definition.
-        let mut new_indexes = Self::all_indexes(&tbl);
+        let mut new_indexes = Self::all_indexes(tbl);
         new_indexes.retain(|idx| changed_indexes.contains(&idx.name));
-        let tx = self.storage.begin_transaction()?;
-        // A dropped name may already contain keys from an earlier version of
-        // HPQL. Clear it before backfill, atomically with the new catalog.
-        for index in changed_indexes {
-            Self::stage_clear(
-                tx.snapshot(),
-                &Self::idx_table_name(db, &name, &index),
-                &mut ops,
-            )?;
-        }
-        if !backfill.is_empty() || !new_indexes.is_empty() || rebuild_vectors {
-            let data = Self::data_table_name(db, &name);
-            let mut seen_unique = BTreeSet::new();
-            tx.snapshot().visit(&data, &mut |key, raw| {
-                let mut row = decode_row_for_table(old, raw)?;
-                if !backfill.is_empty() {
-                    for (field, col) in backfill {
-                        if let Some(col) = col {
-                            row.insert(field.clone(), input_value(col, None)?);
-                        } else {
-                            row.remove(field);
-                        }
-                    }
-                    if backfill.values().flatten().any(|c| c.foreign_key.is_some()) {
-                        self.verify_foreign_keys(tx.snapshot(), db, &tbl, &row)?;
-                    }
-                    let value = encode_row_for_table(&tbl, &row)?;
-                    charge(2 * (96 + key.len() + value.len()), 1)?;
-                    ops.push(BatchOp::Put {
-                        table: data.clone(),
-                        key: key.to_vec(),
-                        value,
-                    });
+        let needs_row_scan = !backfill.is_empty() || !new_indexes.is_empty() || rebuild_vectors;
+
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut ops = Vec::new();
+            let mut additions = Vec::new();
+            if rebuild_vectors {
+                for index in &tbl.vector_indexes {
+                    additions.push((
+                        index.column.clone(),
+                        Self::build_vector_index(tbl, &index.column, index.metric, &[])?,
+                    ));
                 }
-                if !Self::is_expired(old, &row, now_micros()) {
-                    for idx in &new_indexes {
-                        if idx.unique
-                            && idx
-                                .columns
-                                .iter()
-                                .all(|(c, _)| !matches!(row.get(c), None | Some(Value::Null)))
-                        {
-                            let tuple = Self::encode_index_key(idx, &row, &[])?;
-                            charge(96 + tuple.len(), 1)?;
-                            if !seen_unique.insert((&idx.name, tuple)) {
-                                return Err(HpqlError::Storage(format!(
-                                    "duplicate values in unique index `{}`",
-                                    idx.name
-                                )));
-                            }
-                        }
-                        let index_key = Self::encode_index_key(idx, &row, key)?;
-                        let table = Self::idx_table_name(db, &name, &idx.name);
-                        charge(2 * (96 + table.len() + index_key.len() + key.len()), 1)?;
-                        ops.push(BatchOp::Put {
-                            table,
-                            key: index_key,
-                            value: key.to_vec(),
-                        });
-                    }
-                    for (column, index) in &additions {
-                        if let Some(Value::VecF32(v)) = row.get(column) {
-                            charge(64 + key.len() + v.len() * 4, 1)?;
-                            index.upsert(key, v)?;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        next.databases
-            .get_mut(db)
-            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
-            .tables
-            .insert(name.clone(), tbl);
-        self.publish_schema(next, ops)?;
-        self.invalidate_table_cache(db, Some(&name));
-        if rebuild_vectors {
-            let mut vectors = self
-                .vectors
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            if non_null_no_default.is_some() || needs_row_scan {
+                tx.watch_prefix(&data, &[])?;
+            }
+            if let Some(col_name) = non_null_no_default
+                && tx.snapshot().row_count(&data)? > 0
+            {
+                return Err(HpqlError::Storage(format!(
+                    "cannot add non-nullable column `{col_name}` without DEFAULT to non-empty table `{name}`"
+                )));
+            }
+            for index in changed_indexes {
+                let idx_tbl = Self::idx_table_name(db, &name, index);
+                tx.watch_prefix(&idx_tbl, &[])?;
+                Self::stage_clear(tx.snapshot(), &idx_tbl, &mut ops)?;
+            }
+            if needs_row_scan {
+                self.stage_alter_rows(
+                    &tx,
+                    db,
+                    old,
+                    tbl,
+                    &new_indexes,
+                    backfill,
+                    &additions,
+                    &mut ops,
+                )?;
+            }
+            tx.stage(ops)?;
+            let mut cat = self
+                .catalog
                 .write()
-                .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
-            for (column, index) in additions {
-                vectors.insert((db.into(), name.clone(), column), index);
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let mut next = cat.clone();
+            next.databases
+                .get_mut(db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
+                .tables
+                .insert(name.clone(), tbl.clone());
+            let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
+            next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let _seq = CommitSeqGuard::enter(&self.schema_commit_seq);
+            match self.storage.commit(tx) {
+                Ok(()) => {
+                    *cat = next;
+                    self.schema_generation.store(next_gen, Ordering::Release);
+                    self.invalidate_table_cache(db, Some(&name));
+                    if rebuild_vectors {
+                        let mut vectors = self
+                            .vectors
+                            .write()
+                            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                        for (column, index) in additions {
+                            vectors.insert((db.into(), name.clone(), column), index);
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Err(HpqlError::TransactionConflict)
     }
 
     fn exec_drop_table(
@@ -1718,28 +2236,80 @@ impl Engine {
         name: &str,
         if_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
-        let mut next = self.catalog_snapshot()?;
-        let db = next.databases.get_mut(&session.database).ok_or_else(|| {
-            HpqlError::Storage(format!("database `{}` does not exist", session.database))
-        })?;
-        let Some(tbl) = db.tables.remove(name) else {
-            if if_exists {
-                return Ok(QueryResult::Message(format!(
-                    "TABLE `{name}` did not exist"
-                )));
+        let tbl = {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let db = cat.databases.get(&session.database).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{}` does not exist", session.database))
+            })?;
+            let Some(tbl) = db.tables.get(name) else {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TABLE `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
+            };
+            for (other_name, other_tbl) in &db.tables {
+                if other_name == name {
+                    continue;
+                }
+                if let Some(ref_col) = other_tbl.columns.iter().find(|c| {
+                    c.foreign_key
+                        .as_ref()
+                        .is_some_and(|fk| fk.target_table == name)
+                }) {
+                    return Err(HpqlError::Storage(format!(
+                        "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
+                        other_tbl.name, ref_col.name
+                    )));
+                }
             }
-            return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
+            tbl.clone()
         };
-        let mut ops = Vec::new();
-        self.stage_purge(&session.database, &tbl, &mut ops)?;
-        self.publish_schema(next, ops)?;
-        self.sequences.invalidate(&session.database, Some(name));
-        self.invalidate_table_cache(&session.database, Some(name));
-        self.vectors
-            .write()
-            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
-            .retain(|(db, table, _), _| db != &session.database || table != name);
-        Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")))
+
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            let mut ops = Vec::new();
+            Self::stage_purge_in_tx(&tx, &session.database, &tbl, &mut ops)?;
+            tx.stage(ops)?;
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let mut next = cat.clone();
+            let db_meta = next.databases.get_mut(&session.database).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{}` does not exist", session.database))
+            })?;
+            db_meta.tables.remove(name);
+            db_meta.sequences.remove(name);
+            let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
+            next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
+            match self.storage.commit(tx) {
+                Ok(()) => {
+                    *cat = next;
+                    self.schema_generation.store(next_gen, Ordering::Release);
+                    self.invalidate_table_cache(&session.database, Some(name));
+                    self.vectors
+                        .write()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
+                        .retain(|(db, table, _), _| db != &session.database || table != name);
+                    drop(seq_guard);
+                    drop(cat);
+                    self.sequences.invalidate(&session.database, Some(name));
+                    return Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")));
+                }
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(HpqlError::TransactionConflict)
     }
 
     // --- Deterministic Planner ---
@@ -1925,8 +2495,15 @@ impl Engine {
 
     /// Exports all live (non-expired) rows of `db.table`.
     pub fn export_table_rows(&self, db: &str, table: &str) -> Result<Vec<RowMap>, HpqlError> {
-        let tbl = self.get_table(db, table)?;
-        Self::scan_table_rows(self.storage.as_ref(), db, &tbl)
+        for _ in 0..8 {
+            let seq_before = self.quiescent_seq()?;
+            let tbl = self.get_table(db, table)?;
+            let rows = Self::scan_table_rows(self.storage.as_ref(), db, &tbl)?;
+            if self.schema_commit_seq.load(Ordering::Acquire) == seq_before {
+                return Ok(rows);
+            }
+        }
+        Err(HpqlError::TransactionConflict)
     }
 
     /// High-speed bulk insert committing a chunk of rows + secondary indexes in one atomic batch.
@@ -1936,14 +2513,11 @@ impl Engine {
         table_name: &str,
         raw_rows: Vec<RowMap>,
     ) -> Result<usize, HpqlError> {
-        let generation = self
-            .schema_generation
-            .read()
-            .map_err(|_| HpqlError::Storage("schema lock poisoned".into()))?;
-        self.insert_chunk(db, table_name, raw_rows, *generation, true)
+        let generation = self.quiescent_generation()?;
+        self.insert_chunk(db, table_name, raw_rows, generation, true)
     }
 
-    /// Authenticated bulk path. The permission check and write share one schema guard.
+    /// Authenticated bulk path. The permission check and write share one schema generation.
     pub fn bulk_insert_for_session(
         &self,
         session: &Session,
@@ -1955,10 +2529,7 @@ impl Engine {
                 "bulk insert requires autocommit",
             ));
         }
-        let generation = self
-            .schema_generation
-            .read()
-            .map_err(|_| HpqlError::Storage("schema lock poisoned".into()))?;
+        let generation = self.quiescent_generation()?;
         {
             let cat = self
                 .catalog
@@ -1967,7 +2538,7 @@ impl Engine {
             let user = session.user(&cat)?.ok_or(HpqlError::AuthFailed)?;
             Self::authorize_table_privilege(user, &session.database, table, Privilege::Write)?;
         }
-        self.insert_chunk(&session.database, table, rows, *generation, true)
+        self.insert_chunk(&session.database, table, rows, generation, true)
     }
 
     fn insert_chunk(
@@ -2023,9 +2594,10 @@ impl Engine {
         }
 
         if let Some(max_id) = max_auto_pk {
-            let _ = self.next_sequence_val(db, &tbl, Some(max_id))?;
+            tx.sequence_advances
+                .insert((db.to_owned(), tbl.name.clone()), max_id);
         }
-        self.commit(tx, generation)?;
+        self.commit(tx)?;
         Ok(count)
     }
 
@@ -2187,14 +2759,24 @@ impl Engine {
             incoming.insert(col_name.clone(), val);
         }
 
-        self.populate_auto_pk(&session.database, tbl, pk_col, &mut incoming)?;
-
-        // Validate and coerce all columns.
+        // Validate and coerce non-PK columns first so malformed rows never consume
+        // or advance AUTO_INCREMENT sequences.
         let mut row = RowMap::new();
         for col in &tbl.columns {
+            if col.primary_key {
+                continue;
+            }
             let coerced = input_value(col, incoming.remove(&col.name))?;
             row.insert(col.name.clone(), coerced);
         }
+
+        let explicit_auto_id = self.populate_pk(
+            &session.database,
+            tbl,
+            pk_col,
+            incoming.remove(&pk_col.name),
+            &mut row,
+        )?;
 
         let pk_val = row
             .get(&pk_col.name)
@@ -2213,7 +2795,7 @@ impl Engine {
                     .data
                     .is_current(self.storage.as_ref(), &table, &pk_bytes)?
                 {
-                    tx.data = self.storage.begin_transaction()?;
+                    tx.data = self.begin_watched_tx()?;
                 }
             }
         }
@@ -2264,6 +2846,14 @@ impl Engine {
             old_row.as_ref(),
             session.writer()?,
         )?;
+        if let Some(id) = explicit_auto_id {
+            let entry = session
+                .writer()?
+                .sequence_advances
+                .entry((db, tbl.name.clone()))
+                .or_insert(id);
+            *entry = (*entry).max(id);
+        }
 
         Ok(Some(final_row))
     }
@@ -2292,36 +2882,46 @@ impl Engine {
         Ok(merged)
     }
 
-    fn populate_auto_pk(
+    fn populate_pk(
         &self,
         db: &str,
         tbl: &TableDef,
         pk_col: &ColumnDef,
-        incoming: &mut RowMap,
-    ) -> Result<(), HpqlError> {
-        if !incoming.contains_key(&pk_col.name) {
-            if pk_col.col_type == ColumnType::Uuid7 {
-                incoming.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
-            } else if pk_col.auto_increment {
-                let next_id = self.next_sequence_val(db, tbl, None)?;
-                incoming.insert(pk_col.name.clone(), Value::I64(next_id));
+        pk_input: Option<Value>,
+        row: &mut RowMap,
+    ) -> Result<Option<i64>, HpqlError> {
+        let (coerced, explicit_auto_id) = match pk_input {
+            None => {
+                let generated = if pk_col.col_type == ColumnType::Uuid7 {
+                    Some(Value::Uuid(Uuid::now_v7()))
+                } else if pk_col.auto_increment {
+                    let next_id = self.next_sequence_val(db, tbl, None)?;
+                    Some(Value::I64(next_id))
+                } else {
+                    None
+                };
+                (input_value(pk_col, generated)?, None)
             }
-        } else if pk_col.auto_increment
-            && let Some(value) = incoming.get(&pk_col.name)
-        {
-            // Validate before advancing. An invalid i32 must not exhaust the sequence.
-            let id = match coerce_value(value.clone(), &pk_col.col_type, false, &pk_col.name)? {
-                Value::I64(n) => n,
-                Value::I32(n) => i64::from(n),
-                _ => {
-                    return Err(HpqlError::Storage(
-                        "AUTO_INCREMENT requires an integer".into(),
-                    ));
-                }
-            };
-            self.next_sequence_val(db, tbl, Some(id))?;
-        }
-        Ok(())
+            Some(value) => {
+                let coerced = input_value(pk_col, Some(value))?;
+                let explicit_id = if pk_col.auto_increment {
+                    match &coerced {
+                        Value::I64(n) => Some(*n),
+                        Value::I32(n) => Some(i64::from(*n)),
+                        _ => {
+                            return Err(HpqlError::Storage(
+                                "AUTO_INCREMENT requires an integer".into(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                (coerced, explicit_id)
+            }
+        };
+        row.insert(pk_col.name.clone(), coerced);
+        Ok(explicit_auto_id)
     }
 
     fn verify_foreign_keys(
@@ -2557,14 +3157,13 @@ impl Engine {
             rows.truncate(kept);
         }
 
-        // Lock the matching base rows before grouping discards their keys.
-        let pk_name = &Self::pk_col(&tbl)?.name;
-        if q.for_update {
-            self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
-        }
-
         // Handle GROUP BY / aggregate-only SELECT.
+        let pk_name = &Self::pk_col(&tbl)?.name;
         if !q.group_by.is_empty() || has_aggregates(&q.select) {
+            // Lock matching base rows before grouping discards their keys.
+            if q.for_update {
+                self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
+            }
             return Self::exec_grouped(&rows, q, params);
         }
 
@@ -2589,11 +3188,17 @@ impl Engine {
             let (columns, mut projected) = project(&rows)?;
             group::deduplicate(&mut projected, Some(&mut rows))?;
             let (range, cursor) = page_range(&rows, pk_name, q, params, false);
+            if q.for_update {
+                self.acquire_for_update_locks(session, &tbl, pk_name, &rows[range.clone()])?;
+            }
             projected.truncate(range.end);
             projected.drain(..range.start);
             (columns, projected, cursor)
         } else {
             let (range, cursor) = page_range(&rows, pk_name, q, params, page.is_some());
+            if q.for_update {
+                self.acquire_for_update_locks(session, &tbl, pk_name, &rows[range.clone()])?;
+            }
             let (columns, projected) = project(&rows[range])?;
             (columns, projected, cursor)
         };
@@ -3793,6 +4398,36 @@ fn host_matches(pattern: &str, client_host: &str) -> bool {
         return client_ref.starts_with(prefix);
     }
     false
+}
+
+fn is_ddl_or_admin(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::CreateTable { .. }
+            | Statement::DropTable { .. }
+            | Statement::AlterTable { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropDatabase { .. }
+            | Statement::CreateUser { .. }
+            | Statement::AlterUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+    )
+}
+
+fn is_session_meta_stmt(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::SetOption { .. }
+            | Statement::UseDatabase { .. }
+            | Statement::ShowDatabases
+            | Statement::ShowTables
+            | Statement::ShowUsers
+            | Statement::ShowGrants { .. }
+            | Statement::ShowIndexes { .. }
+            | Statement::ShowColumns { .. }
+    )
 }
 
 /// Returns true if a statement (including any nested subquery) uses `FOR UPDATE`.

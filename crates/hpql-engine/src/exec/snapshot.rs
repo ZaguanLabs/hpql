@@ -1,6 +1,6 @@
 //! Offline logical snapshots. Pin the catalog, row data and expiry cutoff together.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use hpql_core::HpqlError;
 use hpql_storage::Transaction;
@@ -29,31 +29,7 @@ fn validate_catalog(catalog: &Catalog) -> Result<(), HpqlError> {
             if *table_name != table.name {
                 return Err(invalid("table name mismatch"));
             }
-            let columns: BTreeSet<_> = table.columns.iter().map(|c| &c.name).collect();
-            let mut indexes = BTreeSet::new();
-            if columns.len() != table.columns.len()
-                || table.indexes.iter().any(|i| {
-                    !indexes.insert(&i.name)
-                        || i.columns.is_empty()
-                        || i.columns.iter().any(|(c, _)| !columns.contains(c))
-                })
-                || table
-                    .ttl_column
-                    .as_ref()
-                    .is_some_and(|c| !columns.contains(c))
-            {
-                return Err(invalid("inconsistent table schema"));
-            }
-            for column in &table.columns {
-                if let Some(fk) = &column.foreign_key
-                    && !db
-                        .tables
-                        .get(&fk.target_table)
-                        .is_some_and(|t| t.columns.iter().any(|c| c.name == fk.target_column))
-                {
-                    return Err(invalid("unknown foreign key target"));
-                }
-            }
+            Engine::validate_table_fks(db, table)?;
         }
     }
     for (key, user) in &catalog.users {
@@ -103,10 +79,10 @@ impl Snapshot {
 
 impl Engine {
     pub fn snapshot(&self) -> Result<Snapshot, HpqlError> {
-        let _schema = self
-            .schema_generation
-            .read()
-            .map_err(|_| invalid("schema lock poisoned"))?;
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| invalid("ddl lock poisoned"))?;
         let (tx, catalog) = self.sequences.snapshot(self.storage.as_ref())?;
         let cutoff = now_micros();
         validate_catalog(&catalog)?;
@@ -156,11 +132,11 @@ impl Engine {
         mut read: impl FnMut(&str, &str) -> Result<Option<Vec<RowMap>>, E>,
     ) -> Result<(usize, usize), E> {
         validate_catalog(&catalog)?;
-        let mut generation = self
-            .schema_generation
-            .write()
-            .map_err(|_| invalid("schema lock poisoned"))?;
-        let catalog = {
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| invalid("ddl lock poisoned"))?;
+        let (catalog, generation) = {
             let mut current = self
                 .catalog
                 .write()
@@ -168,11 +144,10 @@ impl Engine {
             if *current != Catalog::default() {
                 return Err(invalid("restore requires a fresh staging database").into());
             }
-            catalog.save(self.storage.as_ref())?;
-            *current = catalog;
-            current.clone()
+            let generation = self.commit_catalog_locked(&mut current, catalog)?;
+            (current.clone(), generation)
         };
-        *generation += 1;
+        self.invalidate_all_table_cache();
         let mut counts = (0, 0);
         for (db, meta) in &catalog.databases {
             for (name, table) in &meta.tables {
@@ -185,7 +160,7 @@ impl Engine {
                         return Err(invalid("row does not match schema").into());
                     }
                     // A table can precede its parents, including in cyclic schemas.
-                    counts.1 += self.insert_chunk(db, name, rows, *generation, false)?;
+                    counts.1 += self.insert_chunk(db, name, rows, generation, false)?;
                 }
             }
         }

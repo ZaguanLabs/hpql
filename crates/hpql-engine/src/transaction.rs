@@ -50,6 +50,8 @@ pub(crate) struct ActiveTx {
     pub locks: Arc<Locks>,
     pub generation: u64,
     pub vectors: VectorChanges,
+    /// Deferred explicit-PK `AUTO_INCREMENT` high-water marks, applied only after commit succeeds.
+    pub sequence_advances: BTreeMap<(String, String), i64>,
     pub budget: Option<hpql_core::budget::Budget>,
     pub failed: bool,
     pub first_statement: bool,
@@ -62,6 +64,7 @@ impl ActiveTx {
             locks,
             generation,
             vectors: VectorChanges::new(),
+            sequence_advances: BTreeMap::new(),
             budget: None,
             failed: false,
             first_statement: true,

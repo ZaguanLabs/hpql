@@ -1,7 +1,7 @@
 //! Durable `AUTO_INCREMENT` reservations. The catalog always contains the upper
 //! bound, so a snapshot or a restart cannot reissue an acknowledged ID.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use hpql_core::{ColumnType, HpqlError, TableDef};
@@ -149,6 +149,77 @@ impl Engine {
         *catalog = next;
         ranges.0.insert(key, Range { issued, ceiling });
         Ok(issued)
+    }
+
+    pub(super) fn commit_and_advance_sequences(
+        &self,
+        data: Transaction,
+        advances: &BTreeMap<(String, String), i64>,
+    ) -> Result<(), HpqlError> {
+        if advances.is_empty() {
+            return self.storage.commit(data);
+        }
+        let mut ranges = self
+            .sequences
+            .0
+            .lock()
+            .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
+        self.storage.commit(data)?;
+        let mut pending_catalog: Vec<(&str, &str, i64)> = Vec::new();
+        for ((db, table), &id) in advances {
+            let key = (db.clone(), table.clone());
+            if let Some(range) = ranges.0.get_mut(&key)
+                && id <= range.ceiling
+            {
+                range.issued = range.issued.max(id);
+                continue;
+            }
+            pending_catalog.push((db.as_str(), table.as_str(), id));
+        }
+        if pending_catalog.is_empty() {
+            return Ok(());
+        }
+        let mut catalog = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let mut next = catalog.clone();
+        let mut changed = false;
+        for &(db, table, id) in &pending_catalog {
+            let Some(database) = next.databases.get_mut(db) else {
+                continue;
+            };
+            if !database.tables.contains_key(table) {
+                continue;
+            }
+            let prev = database.sequences.get(table).copied().unwrap_or(0);
+            if id > prev {
+                database.sequences.insert(table.to_owned(), id);
+                changed = true;
+            }
+        }
+        if changed {
+            next.save(self.storage.as_ref())?;
+            *catalog = next;
+        }
+        for (db, table, id) in pending_catalog {
+            let ceiling = catalog
+                .databases
+                .get(db)
+                .and_then(|d| d.sequences.get(table))
+                .copied()
+                .unwrap_or(id);
+            let entry = ranges
+                .0
+                .entry((db.to_owned(), table.to_owned()))
+                .or_insert(Range {
+                    issued: id,
+                    ceiling,
+                });
+            entry.issued = entry.issued.max(id);
+            entry.ceiling = entry.ceiling.max(ceiling);
+        }
+        Ok(())
     }
 }
 

@@ -52,6 +52,18 @@ impl State {
         }
     }
 
+    fn release_key(&mut self, owner: u64, key: &Arc<LockKey>) {
+        if let Some(held) = self.held.get_mut(&owner)
+            && let Some(pos) = held.iter().position(|k| k == key)
+        {
+            let removed = held.swap_remove(pos);
+            if held.is_empty() {
+                self.held.remove(&owner);
+            }
+            self.release(removed);
+        }
+    }
+
     fn cancel(&mut self, owner: u64) {
         if let Some((key, _)) = self.waiting.remove(&owner)
             && let Some(queue) = self.queues.get_mut(&key)
@@ -95,19 +107,22 @@ impl RowLockManager {
         pk_bytes: &[u8],
     ) -> Result<(), HpqlError> {
         let key = (db.to_owned(), table.to_owned(), pk_bytes.to_vec());
+        let retain_cost = 192 + db.len() + table.len() + pk_bytes.len();
         let mut state = self.state.lock().map_err(|_| poisoned())?;
         let owner = state.owners.get(&key).copied();
         if owner == Some(session_id) {
             return Ok(());
         }
-        hpql_core::budget::retain(192 + db.len() + table.len() + pk_bytes.len())?;
         let Some(blocker) = owner else {
+            hpql_core::budget::retain(retain_cost)?;
             state.assign(Arc::new(key), session_id);
             return Ok(());
         };
         if state.waiting.contains_key(&session_id) || state.would_deadlock(session_id, blocker) {
             return Err(HpqlError::TransactionConflict);
         }
+        // Fail fast before waiting if the statement budget is already exhausted.
+        hpql_core::budget::charge(0, 0)?;
 
         let ready = Arc::new(Condvar::new());
         let key = Arc::new(key);
@@ -116,7 +131,9 @@ impl RowLockManager {
             .entry(Arc::clone(&key))
             .or_default()
             .push_back(session_id);
-        state.waiting.insert(session_id, (key, Arc::clone(&ready)));
+        state
+            .waiting
+            .insert(session_id, (Arc::clone(&key), Arc::clone(&ready)));
         let start = Instant::now();
         while state.waiting.contains_key(&session_id) {
             let remaining = self.timeout.saturating_sub(start.elapsed());
@@ -129,6 +146,10 @@ impl RowLockManager {
             (state, _) = ready
                 .wait_timeout(state, remaining)
                 .map_err(|_| poisoned())?;
+        }
+        if let Err(err) = hpql_core::budget::retain(retain_cost) {
+            state.release_key(session_id, &key);
+            return Err(err);
         }
         Ok(())
     }
@@ -237,5 +258,21 @@ mod tests {
         manager.release_all(3);
         let state = manager.state.lock().unwrap();
         assert!(state.waiting.is_empty() && state.queues.is_empty() && state.owners.is_empty());
+    }
+
+    #[test]
+    fn failed_lock_wait_does_not_leak_retained_budget() {
+        let manager = RowLockManager::new(Duration::from_millis(5));
+        manager.lock_row(1, "db", "t", b"k").unwrap();
+        let cost = 192 + 2 + 1 + 1;
+        // Budget allows exactly one retained lock.
+        let limits = hpql_core::budget::QueryLimits::new(cost, cost, 100);
+        let (budget, res) = limits.start().run(|| manager.lock_row(2, "db", "t", b"k"));
+        assert!(matches!(res, Err(HpqlError::Storage(_))));
+        // Because timeout did not retain budget, acquiring an uncontended lock still succeeds.
+        let (_, res) = budget.run(|| manager.lock_row(2, "db", "t", b"x"));
+        res.unwrap();
+        manager.release_all(1);
+        manager.release_all(2);
     }
 }
