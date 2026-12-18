@@ -889,4 +889,193 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn hardening_utf8_dates_and_decimal_bounds() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut s,
+            "TABLE t { id i64 PRIMARY KEY, d date?, ts timestamp?, amt decimal(10, 2)?, f f64? };",
+            &p,
+        )?;
+        for bad_ddl in [
+            "TABLE bad_dec1 { id i64 PRIMARY KEY, x decimal(39, 0) };",
+            "TABLE bad_dec2 { id i64 PRIMARY KEY, x decimal(5, 6) };",
+        ] {
+            assert!(engine.execute_str(&mut s, bad_ddl, &p).is_err());
+        }
+        for bad_date in ["2024-01-€", "2024-02-31", "2023-02-29", "2024-01-15junk"] {
+            assert!(
+                engine
+                    .execute_str(&mut s, &format!("PUT t {{ id: 99, d: '{bad_date}' }};"), &p)
+                    .is_err(),
+                "{bad_date}"
+            );
+        }
+        for bad_ts in [
+            "2024-01-01 12:00:€",
+            "2024-01-01 12:00:00+25:00",
+            "2024-01-01 12:00:00xyz",
+        ] {
+            assert!(
+                engine
+                    .execute_str(&mut s, &format!("PUT t {{ id: 99, ts: '{bad_ts}' }};"), &p)
+                    .is_err(),
+                "{bad_ts}"
+            );
+        }
+        for bad_amt in [
+            "'--5'",
+            "'--170141183460469231731687303715884105728'",
+            "'1.23xyz'",
+            "'999999999.99'",
+            "2000000000000000000",
+        ] {
+            assert!(
+                engine
+                    .execute_str(&mut s, &format!("PUT t {{ id: 99, amt: {bad_amt} }};"), &p)
+                    .is_err(),
+                "{bad_amt}"
+            );
+        }
+        assert!(
+            engine
+                .execute_str(&mut s, "PUT t { id: 99, f: 1.0 / 0.0 };", &p)
+                .is_err()
+        );
+
+        engine.execute_str(
+            &mut s,
+            "PUT t { id: -9223372036854775808, d: '2024-02-29', ts: '2024-01-01T12:00:00+02:00', amt: '10.00' };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT t { id: 2, ts: '2024-01-01T10:00:00Z', amt: '25.50' };",
+            &p,
+        )?;
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET t WHERE ts = '2024-01-01T10:00:00Z' ORDER BY id SELECT id;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn hardening_3vl_ordering_decimal_aggregates_and_null_fk() -> Result<(), HpqlError> {
+        let storage = Arc::new(RedbStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        s.strict_indexes = false;
+        let p = Params::new();
+
+        engine.execute_str(
+            &mut s,
+            "TABLE t { id i64 PRIMARY KEY, amt decimal(10, 2)?, n i64?, f f64?, label str? };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "PUT t { id: 1, amt: '10.00', n: -1000, f: -2.0, label: 'alpha' }, { id: 2, amt: '25.50', n: 500, f: 1.5, label: 'beta' }, { id: 3, amt: NULL, n: NULL, f: NULL, label: NULL };",
+            &p,
+        )?;
+
+        for q in [
+            "GET t WHERE n < 100 SELECT id;",
+            "GET t WHERE n <= 100 SELECT id;",
+            "GET t WHERE n != 500 SELECT id;",
+            "GET t WHERE n = NULL SELECT id;",
+            "GET t WHERE NOT (n = 500) SELECT id;",
+        ] {
+            let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, q, &p)? else {
+                panic!("expected rows");
+            };
+            assert!(
+                !rows.iter().any(|r| r.values[0] == Value::I64(3)),
+                "NULL row leaked in {q}"
+            );
+        }
+
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET t WHERE n > 100.5 SELECT id;", &p)?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(2));
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET t WHERE amt >= '10.00' AND amt < '10.005' SELECT id;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(1));
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET t ORDER BY CASE WHEN id = 1 THEN -1 WHEN id = 2 THEN false ELSE -2.0 END SELECT id;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
+            vec![Value::I64(3), Value::I64(1), Value::I64(2)]
+        );
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET t GROUP BY label HAVING MAX(label) LIKE 'a%' AND NOT (COUNT(*) < 1) SELECT SUM(amt), AVG(amt), COUNT(*) + 1;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows[0].values,
+            vec![
+                Value::Decimal {
+                    mantissa: 1000,
+                    scale: 2
+                },
+                Value::F64(10.0),
+                Value::I64(2),
+            ]
+        );
+
+        engine.execute_str(
+            &mut s,
+            "TABLE parents { id i64 PRIMARY KEY, code str? };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE children { id i64 PRIMARY KEY, pcode str? REFERENCES parents(code) ON DELETE CASCADE };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "PUT parents { id: 1, code: NULL };", &p)?;
+        engine.execute_str(&mut s, "PUT children { id: 10, pcode: NULL };", &p)?;
+        engine.execute_str(&mut s, "DELETE parents WHERE id = 1;", &p)?;
+        let QueryResult::Rows { rows, .. } =
+            engine.execute_str(&mut s, "GET children SELECT id;", &p)?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::I64(10));
+        Ok(())
+    }
 }

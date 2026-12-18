@@ -9,8 +9,84 @@ use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
 
 use super::{
     Engine, Params, QueryResult, RowMap, compare_keys, eval_aggregate_expr, eval_having_expr,
-    heap_bytes, resolve_col,
+    heap_bytes, resolve_col, values_equal,
 };
+
+/// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
+/// unifies numeric equivalence classes (`I32`, `I64`, `Bool`, `F64`, `Decimal`)
+/// while preserving `Hash`/`Eq` consistency.
+pub(super) struct DistinctValue(Value);
+
+impl DistinctValue {
+    pub(super) fn new(value: Value) -> Option<Self> {
+        if matches!(value, Value::Null) || !value.eq(&value) {
+            return None;
+        }
+        Some(Self(value))
+    }
+}
+
+impl PartialEq for DistinctValue {
+    fn eq(&self, other: &Self) -> bool {
+        let num = |v: &Value| {
+            matches!(
+                v,
+                Value::Bool(_)
+                    | Value::I32(_)
+                    | Value::I64(_)
+                    | Value::F64(_)
+                    | Value::Decimal { .. }
+            )
+        };
+        if num(&self.0) && num(&other.0) {
+            values_equal(&self.0, &other.0)
+        } else {
+            self.0 == other.0
+        }
+    }
+}
+
+impl Eq for DistinctValue {}
+
+fn canonical_numeric_hash_bits(v: &Value) -> Option<u64> {
+    let f = match v {
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        Value::I32(n) => f64::from(*n),
+        #[allow(clippy::cast_precision_loss)]
+        Value::I64(n) => *n as f64,
+        Value::F64(f) => *f,
+        Value::Decimal { mantissa, scale } => {
+            if *mantissa == 0 {
+                0.0
+            } else if *scale == 0 {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    *mantissa as f64
+                }
+            } else {
+                format!("{mantissa}e-{scale}").parse::<f64>().unwrap_or(0.0)
+            }
+        }
+        _ => return None,
+    };
+    Some(if f == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        f.to_bits()
+    })
+}
+
+impl Hash for DistinctValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(bits) = canonical_numeric_hash_bits(&self.0) {
+            1_u8.hash(state);
+            bits.hash(state);
+        } else {
+            2_u8.hash(state);
+            hash_values(std::slice::from_ref(&self.0), state);
+        }
+    }
+}
 
 /// Use the same typed equality as Row and Vec<Value>. The storage key codec
 /// merges some types and concatenates fields, so it cannot represent this key.
@@ -152,6 +228,16 @@ impl Engine {
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
         let groups = buckets(rows, &q.group_by)?;
+        for item in &q.select {
+            if !matches!(item, SelectItem::Expr { .. }) {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message:
+                        "SELECT * or nested relations are not supported with GROUP BY or aggregates"
+                            .to_owned(),
+                });
+            }
+        }
         let columns = q
             .select
             .iter()

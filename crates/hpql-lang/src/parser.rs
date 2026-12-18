@@ -595,6 +595,11 @@ impl<'a> Parser<'a> {
                 let scale = u8::try_from(self.expect_usize()?)
                     .map_err(|_| self.err("decimal scale overflow"))?;
                 self.expect_kind(&TokenKind::RParen)?;
+                if !(1..=38).contains(&precision) || scale > precision {
+                    return Err(self.err(format!(
+                        "invalid decimal({precision}, {scale}): precision must be 1..=38 and scale <= precision"
+                    )));
+                }
                 Ok(ColumnType::Decimal { precision, scale })
             }
             "enum" => {
@@ -1367,15 +1372,7 @@ impl<'a> Parser<'a> {
             return self.parse_vec_literal();
         }
         if self.eat_kind(&TokenKind::Minus) {
-            return match self.nested(Self::parse_primary)? {
-                Expr::Int(v) => Ok(Expr::Int(-v)),
-                Expr::Float(v) => Ok(Expr::Float(-v)),
-                other => Ok(Expr::Binary {
-                    left: Box::new(Expr::Int(0)),
-                    op: BinOp::Sub,
-                    right: Box::new(other),
-                }),
-            };
+            return self.parse_unary_minus();
         }
         if self.eat_kw("TRUE") {
             return Ok(Expr::Bool(true));
@@ -1421,10 +1418,15 @@ impl<'a> Parser<'a> {
             Some(Token {
                 kind: TokenKind::FloatLit(s),
                 ..
-            }) => s
-                .parse::<f64>()
-                .map(Expr::Float)
-                .map_err(|_| self.err(format!("invalid float `{s}`"))),
+            }) => {
+                let v = s
+                    .parse::<f64>()
+                    .map_err(|_| self.err(format!("invalid float `{s}`")))?;
+                if !v.is_finite() {
+                    return Err(self.err(format!("non-finite float literal `{s}`")));
+                }
+                Ok(Expr::Float(v))
+            }
             Some(Token {
                 kind: TokenKind::StringLit(s),
                 ..
@@ -1497,6 +1499,33 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_unary_minus(&mut self) -> Result<Expr, HpqlError> {
+        if let Some(Token {
+            kind: TokenKind::IntLit(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            self.bump();
+            let signed = format!("-{s}");
+            return signed
+                .parse::<i64>()
+                .map(Expr::Int)
+                .map_err(|_| self.err(format!("invalid integer `-{s}`")));
+        }
+        match self.nested(Self::parse_primary)? {
+            Expr::Int(v) => v
+                .checked_neg()
+                .map(Expr::Int)
+                .ok_or_else(|| self.err("integer negation overflow")),
+            Expr::Float(v) => Ok(Expr::Float(-v)),
+            other => Ok(Expr::Binary {
+                left: Box::new(Expr::Int(0)),
+                op: BinOp::Sub,
+                right: Box::new(other),
+            }),
+        }
+    }
+
     fn parse_vec_literal(&mut self) -> Result<Expr, HpqlError> {
         let mut vals = Vec::new();
         if !self.eat_kind(&TokenKind::RBracket) {
@@ -1506,9 +1535,15 @@ impl<'a> Parser<'a> {
                     Some(Token {
                         kind: TokenKind::IntLit(s) | TokenKind::FloatLit(s),
                         ..
-                    }) => s
-                        .parse::<f32>()
-                        .map_err(|_| self.err(format!("invalid vector element `{s}`")))?,
+                    }) => {
+                        let parsed = s
+                            .parse::<f32>()
+                            .map_err(|_| self.err(format!("invalid vector element `{s}`")))?;
+                        if !parsed.is_finite() {
+                            return Err(self.err(format!("non-finite vector element `{s}`")));
+                        }
+                        parsed
+                    }
                     _ => return Err(self.err("expected number in vector literal")),
                 };
                 vals.push(if neg { -val } else { val });

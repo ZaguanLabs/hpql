@@ -31,8 +31,9 @@ use uuid::Uuid;
 use crate::access::{Access, Identity};
 use crate::catalog::{Catalog, DatabaseMeta, GrantRecord, Privilege, UserRecord};
 use crate::eval::{
-    Params, RowMap, coerce_value, compare_values, encode_key_value, eval_expr, first_non_null,
-    heap_bytes, is_truthy, now_micros, resolve_col, values_equal,
+    Params, RowMap, as_tribool, coerce_value, compare_values, encode_key_value, eval_binary_values,
+    eval_binary_with, eval_expr, eval_in_list_with, first_non_null, heap_bytes, is_truthy,
+    now_micros, rescale_decimal_checked, resolve_col, values_equal,
 };
 use crate::locks::RowLockManager;
 use crate::transaction::{ActiveTx, Locks};
@@ -2685,21 +2686,56 @@ impl Engine {
         row: &RowMap,
         params: &Params,
     ) -> Result<bool, HpqlError> {
+        Ok(self
+            .eval_filter_3vl(session, tbl, expr, row, params)?
+            .unwrap_or(false))
+    }
+
+    fn eval_filter_3vl(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        expr: &Expr,
+        row: &RowMap,
+        params: &Params,
+    ) -> Result<Option<bool>, HpqlError> {
         let db = &session.database;
         match expr {
             Expr::Binary {
                 left,
                 op: BinOp::And,
                 right,
-            } => Ok(self.eval_filter(session, tbl, left, row, params)?
-                && self.eval_filter(session, tbl, right, row, params)?),
+            } => {
+                let l = self.eval_filter_3vl(session, tbl, left, row, params)?;
+                if l == Some(false) {
+                    return Ok(Some(false));
+                }
+                let r = self.eval_filter_3vl(session, tbl, right, row, params)?;
+                Ok(match (l, r) {
+                    (Some(true), Some(true)) => Some(true),
+                    (_, Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
             Expr::Binary {
                 left,
                 op: BinOp::Or,
                 right,
-            } => Ok(self.eval_filter(session, tbl, left, row, params)?
-                || self.eval_filter(session, tbl, right, row, params)?),
-            Expr::Not(inner) => Ok(!self.eval_filter(session, tbl, inner, row, params)?),
+            } => {
+                let l = self.eval_filter_3vl(session, tbl, left, row, params)?;
+                if l == Some(true) {
+                    return Ok(Some(true));
+                }
+                let r = self.eval_filter_3vl(session, tbl, right, row, params)?;
+                Ok(match (l, r) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            Expr::Not(inner) => Ok(self
+                .eval_filter_3vl(session, tbl, inner, row, params)?
+                .map(|b| !b)),
             Expr::Exists { relation, filter } => {
                 let (_, child_rows) =
                     self.resolve_fk_children(session.view(self), db, tbl, row, relation)?;
@@ -2709,52 +2745,70 @@ impl Engine {
                         None => true,
                     };
                     if ok {
-                        return Ok(true);
+                        return Ok(Some(true));
                     }
                 }
-                Ok(false)
+                Ok(Some(false))
             }
             Expr::InSubquery {
                 expr: lhs_expr,
                 subquery,
                 negated,
-            } => {
-                let lhs = self.eval_expr_with_subquery(session, lhs_expr, row, params)?;
-                let QueryResult::Rows { rows: sub_rows, .. } =
-                    self.exec_get_with_outer(session, subquery, Some(row), params)?
-                else {
-                    return Ok(*negated);
-                };
-                let matched = sub_rows
-                    .iter()
-                    .any(|r| r.values.first().is_some_and(|v| values_equal(&lhs, v)));
-                Ok(if *negated { !matched } else { matched })
-            }
+            } => self.eval_in_subquery_3vl(session, lhs_expr, subquery, *negated, row, params),
             Expr::ExistsSubquery { subquery, negated } => {
                 let QueryResult::Rows { rows: sub_rows, .. } =
                     self.exec_get_with_outer(session, subquery, Some(row), params)?
                 else {
-                    return Ok(*negated);
+                    return Ok(Some(*negated));
                 };
                 let exists = !sub_rows.is_empty();
-                Ok(if *negated { !exists } else { exists })
+                Ok(Some(if *negated { !exists } else { exists }))
             }
             Expr::Binary { left, op, right }
                 if expr_has_subquery(left) || expr_has_subquery(right) =>
             {
                 let l = self.eval_expr_with_subquery(session, left, row, params)?;
                 let r = self.eval_expr_with_subquery(session, right, row, params)?;
-                Ok(match op {
-                    BinOp::Eq => values_equal(&l, &r),
-                    BinOp::NotEq => !values_equal(&l, &r),
-                    BinOp::Lt => compare_values(&l, &r) == std::cmp::Ordering::Less,
-                    BinOp::LtEq => compare_values(&l, &r) != std::cmp::Ordering::Greater,
-                    BinOp::Gt => compare_values(&l, &r) == std::cmp::Ordering::Greater,
-                    BinOp::GtEq => compare_values(&l, &r) != std::cmp::Ordering::Less,
-                    _ => false,
-                })
+                let val = eval_binary_values(&l, *op, &r)?;
+                Ok(as_tribool(&val))
             }
-            _ => Ok(is_truthy(&eval_expr(expr, Some(row), params)?)),
+            _ => Ok(as_tribool(&eval_expr(expr, Some(row), params)?)),
+        }
+    }
+
+    fn eval_in_subquery_3vl(
+        &self,
+        session: &Session,
+        lhs_expr: &Expr,
+        subquery: &GetQuery,
+        negated: bool,
+        row: &RowMap,
+        params: &Params,
+    ) -> Result<Option<bool>, HpqlError> {
+        let lhs = self.eval_expr_with_subquery(session, lhs_expr, row, params)?;
+        let QueryResult::Rows { rows: sub_rows, .. } =
+            self.exec_get_with_outer(session, subquery, Some(row), params)?
+        else {
+            return Ok(Some(negated));
+        };
+        if sub_rows.is_empty() {
+            return Ok(Some(negated));
+        }
+        if matches!(lhs, Value::Null) {
+            return Ok(None);
+        }
+        let mut saw_null = false;
+        for r in &sub_rows {
+            match r.values.first() {
+                Some(Value::Null) | None => saw_null = true,
+                Some(v) if values_equal(&lhs, v) => return Ok(Some(!negated)),
+                _ => {}
+            }
+        }
+        if saw_null {
+            Ok(None)
+        } else {
+            Ok(Some(negated))
         }
     }
 
@@ -3170,17 +3224,13 @@ impl Engine {
                 if fk.target_table != tbl.name {
                     continue;
                 }
-                let Some(parent_val) = row.get(&fk.target_column) else {
-                    continue;
-                };
-                let matching_children: Vec<RowMap> =
-                    Self::scan_table_rows(&tx.data, db, child_tbl)?
-                        .into_iter()
-                        .filter(|r| {
-                            r.get(&col.name)
-                                .is_some_and(|v| values_equal(v, parent_val))
-                        })
-                        .collect();
+                let matching_children = Self::matching_fk_children(
+                    &tx.data,
+                    db,
+                    child_tbl,
+                    &col.name,
+                    row.get(&fk.target_column),
+                )?;
                 if matching_children.is_empty() {
                     continue;
                 }
@@ -3219,6 +3269,25 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    fn matching_fk_children(
+        view: &dyn ReadView,
+        db: &str,
+        child_tbl: &TableDef,
+        child_col: &str,
+        parent_val: Option<&Value>,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        let Some(parent_val) = parent_val.filter(|v| !matches!(v, Value::Null)) else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::scan_table_rows(view, db, child_tbl)?
+            .into_iter()
+            .filter(|r| {
+                r.get(child_col)
+                    .is_some_and(|v| !matches!(v, Value::Null) && values_equal(v, parent_val))
+            })
+            .collect())
     }
 }
 
@@ -3392,30 +3461,9 @@ fn sort_rows(
 }
 
 // Aggregate results and fallback values can have different numeric types.
-// Compare the integral parts first, without rounding a large integer to f64.
-// Truncating a float to i128 saturates beyond its range, outside all i64s.
-fn mixed_number_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    #[allow(clippy::cast_possible_truncation)]
-    fn integer_float(n: i64, f: f64) -> std::cmp::Ordering {
-        if !f.is_finite() {
-            return 0.0_f64.total_cmp(&f);
-        }
-        i128::from(n)
-            .cmp(&(f as i128))
-            .then_with(|| f.trunc().total_cmp(&f))
-    }
-    match (a, b) {
-        (Value::I64(n), Value::F64(f)) => Some(integer_float(*n, *f)),
-        (Value::I32(n), Value::F64(f)) => Some(integer_float(i64::from(*n), *f)),
-        (Value::F64(f), Value::I64(n)) => Some(integer_float(*n, *f).reverse()),
-        (Value::F64(f), Value::I32(n)) => Some(integer_float(i64::from(*n), *f).reverse()),
-        _ => None,
-    }
-}
-
 fn compare_keys(a: &[Value], b: &[Value], order: &[OrderItem]) -> std::cmp::Ordering {
     for ((left, right), item) in a.iter().zip(b).zip(order) {
-        let ord = mixed_number_order(left, right).unwrap_or_else(|| compare_values(left, right));
+        let ord = compare_values(left, right);
         if !ord.is_eq() {
             return if item.order == SortOrder::Desc {
                 ord.reverse()
@@ -3652,14 +3700,23 @@ fn select_column_names(
 
 fn has_aggregates(select: &[SelectItem]) -> bool {
     // LIMIT must apply to the aggregate result, never to its input rows.
-    // Only descend into supported wrappers, keeping subqueries in their own scope.
+    // Descend through scalar wrappers while keeping subqueries in their own scope.
     fn aggregate(expr: &Expr) -> bool {
-        let Expr::FuncCall { name, args, .. } = expr else {
-            return false;
-        };
-        match name.to_ascii_uppercase().as_str() {
-            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => true,
-            "COALESCE" | "IFNULL" => args.iter().any(aggregate),
+        match expr {
+            Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
+                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => true,
+                _ => args.iter().any(aggregate),
+            },
+            Expr::Binary { left, right, .. } => aggregate(left) || aggregate(right),
+            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => aggregate(inner),
+            Expr::InList { expr, list, .. } => aggregate(expr) || list.iter().any(aggregate),
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches.iter().any(|(c, r)| aggregate(c) || aggregate(r))
+                    || else_expr.as_deref().is_some_and(aggregate)
+            }
             _ => false,
         }
     }
@@ -3669,37 +3726,7 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
 }
 
 fn eval_having_expr(expr: &Expr, bucket: &[&RowMap], params: &Params) -> Result<bool, HpqlError> {
-    match expr {
-        Expr::Binary { left, op, right } => {
-            if *op == BinOp::And {
-                return Ok(eval_having_expr(left, bucket, params)?
-                    && eval_having_expr(right, bucket, params)?);
-            }
-            if *op == BinOp::Or {
-                return Ok(eval_having_expr(left, bucket, params)?
-                    || eval_having_expr(right, bucket, params)?);
-            }
-            let l = eval_aggregate_expr(left, bucket, params)?;
-            let r = eval_aggregate_expr(right, bucket, params)?;
-            // A comparison with NULL cannot pass a HAVING filter.
-            if matches!(l, Value::Null) || matches!(r, Value::Null) {
-                return Ok(false);
-            }
-            let mixed = mixed_number_order(&l, &r);
-            let equal = || mixed.map_or_else(|| values_equal(&l, &r), std::cmp::Ordering::is_eq);
-            let order = || mixed.unwrap_or_else(|| compare_values(&l, &r));
-            Ok(match op {
-                BinOp::Eq => equal(),
-                BinOp::NotEq => !equal(),
-                BinOp::Lt => order().is_lt(),
-                BinOp::LtEq => order().is_le(),
-                BinOp::Gt => order().is_gt(),
-                BinOp::GtEq => order().is_ge(),
-                _ => false,
-            })
-        }
-        _ => Ok(is_truthy(&eval_aggregate_expr(expr, bucket, params)?)),
-    }
+    Ok(is_truthy(&eval_aggregate_expr(expr, bucket, params)?))
 }
 
 fn eval_aggregate_expr(
@@ -3707,52 +3734,122 @@ fn eval_aggregate_expr(
     bucket: &[&RowMap],
     params: &Params,
 ) -> Result<Value, HpqlError> {
+    charge(0, 1)?;
     match expr {
         Expr::Col(c) => Ok(bucket
             .first()
             .map_or(Value::Null, |r| resolve_col(c, Some(r)))),
+        Expr::Binary { left, op, right } => eval_binary_with(left, *op, right, &mut |e| {
+            eval_aggregate_expr(e, bucket, params)
+        }),
+        Expr::Not(inner) => match eval_aggregate_expr(inner, bucket, params)? {
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            Value::Null => Ok(Value::Null),
+            other => Err(HpqlError::TypeMismatch {
+                expected: "bool".to_owned(),
+                actual: format!("{other:?}"),
+            }),
+        },
+        Expr::IsNull { expr, negated } => {
+            let is_null = matches!(eval_aggregate_expr(expr, bucket, params)?, Value::Null);
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lhs = eval_aggregate_expr(expr, bucket, params)?;
+            eval_in_list_with(&lhs, list, *negated, &mut |item| {
+                eval_aggregate_expr(item, bucket, params)
+            })
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (cond, result) in branches {
+                if is_truthy(&eval_aggregate_expr(cond, bucket, params)?) {
+                    return eval_aggregate_expr(result, bucket, params);
+                }
+            }
+            match else_expr {
+                Some(fallback) => eval_aggregate_expr(fallback, bucket, params),
+                None => Ok(Value::Null),
+            }
+        }
         Expr::FuncCall {
             name,
             distinct,
             args,
-        } => match name.to_ascii_uppercase().as_str() {
-            "COALESCE" | "IFNULL" => {
-                charge(0, 1)?;
-                first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, params))
-            }
-            "COUNT" => eval_count_aggregate(*distinct, args, bucket, params),
-            "SUM" | "AVG" => eval_sum_avg_aggregate(name, *distinct, args, bucket, params),
-            "MIN" | "MAX" => {
-                let arg = args.first().ok_or_else(|| HpqlError::Syntax {
-                    offset: 0,
-                    message: format!("{name}() expects 1 argument"),
-                })?;
-                let mut best: Option<Value> = None;
-                for r in bucket {
-                    let v = eval_expr(arg, Some(r), params)?;
-                    if matches!(v, Value::Null) {
-                        continue;
-                    }
-                    best = Some(match best {
-                        None => v,
-                        Some(curr) => {
-                            let ord = compare_values(&v, &curr);
-                            let take_new = if name.eq_ignore_ascii_case("MIN") {
-                                ord == std::cmp::Ordering::Less
-                            } else {
-                                ord == std::cmp::Ordering::Greater
-                            };
-                            if take_new { v } else { curr }
-                        }
-                    });
+        } => eval_aggregate_func(expr, name, *distinct, args, bucket, params),
+        _ => {
+            let first = bucket.first().copied();
+            eval_expr(expr, first, params)
+        }
+    }
+}
+
+fn eval_aggregate_func(
+    expr: &Expr,
+    name: &str,
+    distinct: bool,
+    args: &[Expr],
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    match name.to_ascii_uppercase().as_str() {
+        "COALESCE" | "IFNULL" => {
+            first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, params))
+        }
+        "COUNT" => eval_count_aggregate(distinct, args, bucket, params),
+        "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, params),
+        "MIN" | "MAX" => {
+            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: format!("{name}() expects 1 argument"),
+            })?;
+            let mut best: Option<Value> = None;
+            for r in bucket {
+                let v = eval_expr(arg, Some(r), params)?;
+                if matches!(v, Value::Null) {
+                    continue;
                 }
-                Ok(best.unwrap_or(Value::Null))
+                best = Some(match best {
+                    None => v,
+                    Some(curr) => {
+                        let ord = compare_values(&v, &curr);
+                        let take_new = if name.eq_ignore_ascii_case("MIN") {
+                            ord == std::cmp::Ordering::Less
+                        } else {
+                            ord == std::cmp::Ordering::Greater
+                        };
+                        if take_new { v } else { curr }
+                    }
+                });
             }
-            _ => {
-                let first = bucket.first().copied();
-                eval_expr(expr, first, params)
+            Ok(best.unwrap_or(Value::Null))
+        }
+        "LOWER" | "UPPER" => {
+            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: format!("{name}() expects 1 argument"),
+            })?;
+            match eval_aggregate_expr(arg, bucket, params)? {
+                Value::Str(s) => {
+                    charge(s.len().saturating_mul(3), 1)?;
+                    if name.eq_ignore_ascii_case("LOWER") {
+                        Ok(Value::Str(s.to_lowercase()))
+                    } else {
+                        Ok(Value::Str(s.to_uppercase()))
+                    }
+                }
+                other => Err(HpqlError::TypeMismatch {
+                    expected: "str".to_owned(),
+                    actual: format!("{other:?}"),
+                }),
             }
-        },
+        }
         _ => {
             let first = bucket.first().copied();
             eval_expr(expr, first, params)
@@ -3773,14 +3870,24 @@ fn eval_count_aggregate(
         return Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0)));
     }
     if distinct {
-        let mut seen = std::collections::HashSet::with_capacity(bucket.len());
+        let mut seen = std::collections::HashSet::with_capacity(bucket.len().min(1024));
+        let mut count = 0_i64;
         for r in bucket {
             let v = eval_expr(arg, Some(r), params)?;
-            if !matches!(v, Value::Null) {
-                seen.insert(encode_key_value(&v));
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            charge(64 + heap_bytes(&v), 1)?;
+            match group::DistinctValue::new(v) {
+                Some(key) => {
+                    if seen.insert(key) {
+                        count += 1;
+                    }
+                }
+                None => count += 1,
             }
         }
-        return Ok(Value::I64(i64::try_from(seen.len()).unwrap_or(0)));
+        return Ok(Value::I64(count));
     }
     let mut count = 0_i64;
     for r in bucket {
@@ -3803,19 +3910,24 @@ fn eval_sum_avg_aggregate(
         message: format!("{name}() expects 1 argument"),
     })?;
     let mut seen = distinct.then(std::collections::HashSet::new);
-    // At most usize::MAX i64 values fit in a bucket. Preserve exact integer
-    // totals, including cancellation, until we know the required result type.
+    // Preserve exact integer or Decimal totals until the required result type is known.
     let mut integral = 0_i128;
+    let mut decimal: Option<(i128, u8)> = None;
     let mut floating = None;
     let mut count = 0_u64;
     for r in bucket {
         let val = eval_expr(arg, Some(r), params)?;
-        if !matches!(val, Value::I32(_) | Value::I64(_) | Value::F64(_)) {
+        if !matches!(
+            val,
+            Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
+        ) {
             continue;
         }
         if let Some(ref mut set) = seen {
             charge(64, 1)?;
-            if !set.insert(encode_key_value(&val)) {
+            if let Some(key) = group::DistinctValue::new(val.clone())
+                && !set.insert(key)
+            {
                 continue;
             }
         }
@@ -3823,6 +3935,20 @@ fn eval_sum_avg_aggregate(
             Value::I32(v) => integral += i128::from(v),
             Value::I64(v) => integral += i128::from(v),
             Value::F64(v) => *floating.get_or_insert(0.0) += v,
+            Value::Decimal { mantissa, scale } => match decimal {
+                None => decimal = Some((mantissa, scale)),
+                Some((acc, acc_scale)) => {
+                    let target_scale = acc_scale.max(scale);
+                    let lhs = rescale_decimal_checked(acc, acc_scale, target_scale)
+                        .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
+                    let rhs = rescale_decimal_checked(mantissa, scale, target_scale)
+                        .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
+                    let sum = lhs
+                        .checked_add(rhs)
+                        .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
+                    decimal = Some((sum, target_scale));
+                }
+            },
             _ => continue,
         }
         count += 1;
@@ -3832,12 +3958,32 @@ fn eval_sum_avg_aggregate(
     }
     let average = name.eq_ignore_ascii_case("AVG");
     if !average && floating.is_none() {
+        if let Some((dec_m, dec_s)) = decimal {
+            let int_scaled = rescale_decimal_checked(integral, 0, dec_s)
+                .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
+            let total = dec_m
+                .checked_add(int_scaled)
+                .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
+            return Ok(Value::Decimal {
+                mantissa: total,
+                scale: dec_s,
+            });
+        }
         return i64::try_from(integral)
             .map(Value::I64)
             .map_err(|_| HpqlError::Storage("integer SUM overflow".into()));
     }
+    let dec_f64 = match decimal {
+        Some((m, s)) => format!("{m}e-{s}").parse::<f64>().unwrap_or(0.0),
+        None => 0.0,
+    };
     #[allow(clippy::cast_precision_loss)]
-    let sum = integral as f64 + floating.unwrap_or(0.0);
+    let sum = integral as f64 + dec_f64 + floating.unwrap_or(0.0);
+    if !sum.is_finite() {
+        return Err(HpqlError::Storage(
+            "aggregate floating-point overflow".into(),
+        ));
+    }
     if average {
         #[allow(clippy::cast_precision_loss)]
         let avg = sum / (count as f64);

@@ -356,7 +356,8 @@ fn translate_dml_or_ddl(q: &str) -> String {
         }
         let cleaned = q[..cut].trim();
         let normalized = if upper.starts_with("CREATE SCHEMA ") {
-            format!("CREATE DATABASE {}", cleaned[14..].trim())
+            let tail = cleaned.get(14..).unwrap_or("").trim();
+            format!("CREATE DATABASE {tail}")
         } else {
             cleaned.to_owned()
         };
@@ -1311,5 +1312,17 @@ mod limit_tests {
             plan_sql(&format!("SELECT '{}' FROM t", "?, ".repeat(17000))),
             SqlPlan::TooComplex
         );
+    }
+
+    #[test]
+    fn create_schema_with_missing_name_does_not_panic() {
+        for sql in [
+            "CREATE SCHEMA DEFAULT",
+            "CREATE SCHEMA CHARACTER SET utf8mb4",
+            "CREATE SCHEMA CHARSET utf8mb4",
+            "CREATE SCHEMA COLLATE utf8mb4_bin",
+        ] {
+            let _ = plan_sql(sql);
+        }
     }
 }

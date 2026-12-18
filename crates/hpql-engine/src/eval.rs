@@ -91,15 +91,9 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             negated,
         } => {
             let lhs = eval_expr(expr, row, params)?;
-            let mut matched = false;
-            for item in list {
-                let rhs = eval_expr(item, row, params)?;
-                if values_equal(&lhs, &rhs) {
-                    matched = true;
-                    break;
-                }
-            }
-            Ok(Value::Bool(if *negated { !matched } else { matched }))
+            eval_in_list_with(&lhs, list, *negated, &mut |item| {
+                eval_expr(item, row, params)
+            })
         }
         Expr::Case {
             branches,
@@ -153,52 +147,129 @@ fn eval_binary(
     row: Option<&RowMap>,
     params: &Params,
 ) -> Result<Value, HpqlError> {
+    eval_binary_with(left, op, right, &mut |e| eval_expr(e, row, params))
+}
+
+pub(crate) fn as_tribool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Null => None,
+        other => Some(is_truthy(other)),
+    }
+}
+
+pub(crate) fn eval_in_list_with<F>(
+    lhs: &Value,
+    list: &[Expr],
+    negated: bool,
+    eval: &mut F,
+) -> Result<Value, HpqlError>
+where
+    F: FnMut(&Expr) -> Result<Value, HpqlError>,
+{
+    if list.is_empty() {
+        return Ok(Value::Bool(negated));
+    }
+    if matches!(lhs, Value::Null) {
+        for item in list {
+            let _ = eval(item)?;
+        }
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    for item in list {
+        let rhs = eval(item)?;
+        if matches!(rhs, Value::Null) {
+            saw_null = true;
+        } else if values_equal(lhs, &rhs) {
+            return Ok(Value::Bool(!negated));
+        }
+    }
+    if saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bool(negated))
+    }
+}
+
+pub(crate) fn eval_binary_with<F>(
+    left: &Expr,
+    op: BinOp,
+    right: &Expr,
+    eval: &mut F,
+) -> Result<Value, HpqlError>
+where
+    F: FnMut(&Expr) -> Result<Value, HpqlError>,
+{
     if op == BinOp::And {
-        let l = eval_expr(left, row, params)?;
-        if matches!(l, Value::Bool(false)) {
+        let l = eval(left)?;
+        if as_tribool(&l) == Some(false) {
             return Ok(Value::Bool(false));
         }
-        let r = eval_expr(right, row, params)?;
-        return Ok(Value::Bool(is_truthy(&l) && is_truthy(&r)));
+        let r = eval(right)?;
+        return Ok(match (as_tribool(&l), as_tribool(&r)) {
+            (Some(true), Some(true)) => Value::Bool(true),
+            (_, Some(false)) => Value::Bool(false),
+            _ => Value::Null,
+        });
     }
     if op == BinOp::Or {
-        let l = eval_expr(left, row, params)?;
-        if matches!(l, Value::Bool(true)) {
+        let l = eval(left)?;
+        if as_tribool(&l) == Some(true) {
             return Ok(Value::Bool(true));
         }
-        let r = eval_expr(right, row, params)?;
-        return Ok(Value::Bool(is_truthy(&l) || is_truthy(&r)));
+        let r = eval(right)?;
+        return Ok(match (as_tribool(&l), as_tribool(&r)) {
+            (_, Some(true)) => Value::Bool(true),
+            (Some(false), Some(false)) => Value::Bool(false),
+            _ => Value::Null,
+        });
     }
 
-    let l = eval_expr(left, row, params)?;
-    let r = eval_expr(right, row, params)?;
+    let l = eval(left)?;
+    let r = eval(right)?;
+    eval_binary_values(&l, op, &r)
+}
 
+pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
+    if matches!(l, Value::Null) || matches!(r, Value::Null) {
+        return Ok(Value::Null);
+    }
     match op {
-        BinOp::Eq => Ok(Value::Bool(values_equal(&l, &r))),
-        BinOp::NotEq => Ok(Value::Bool(!values_equal(&l, &r))),
-        BinOp::Lt => Ok(Value::Bool(compare_values(&l, &r) == Ordering::Less)),
-        BinOp::LtEq => Ok(Value::Bool(compare_values(&l, &r) != Ordering::Greater)),
-        BinOp::Gt => Ok(Value::Bool(compare_values(&l, &r) == Ordering::Greater)),
-        BinOp::GtEq => Ok(Value::Bool(compare_values(&l, &r) != Ordering::Less)),
-        BinOp::Contains => match (&l, &r) {
+        BinOp::Eq => Ok(Value::Bool(values_equal(l, r))),
+        BinOp::NotEq => Ok(Value::Bool(!values_equal(l, r))),
+        BinOp::Lt => Ok(Value::Bool(
+            sql_compare_values(l, r) == Some(Ordering::Less),
+        )),
+        BinOp::LtEq => Ok(Value::Bool(matches!(
+            sql_compare_values(l, r),
+            Some(Ordering::Less | Ordering::Equal)
+        ))),
+        BinOp::Gt => Ok(Value::Bool(
+            sql_compare_values(l, r) == Some(Ordering::Greater),
+        )),
+        BinOp::GtEq => Ok(Value::Bool(matches!(
+            sql_compare_values(l, r),
+            Some(Ordering::Greater | Ordering::Equal)
+        ))),
+        BinOp::Contains => match (l, r) {
             (Value::Str(hay), Value::Str(needle)) => Ok(Value::Bool(hay.contains(needle.as_str()))),
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::StartsWith => match (&l, &r) {
+        BinOp::StartsWith => match (l, r) {
             (Value::Str(hay), Value::Str(prefix)) => {
                 Ok(Value::Bool(hay.starts_with(prefix.as_str())))
             }
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::Like => match (&l, &r) {
+        BinOp::Like => match (l, r) {
             (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, false)?)),
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::ILike => match (&l, &r) {
+        BinOp::ILike => match (l, r) {
             (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(&l, op, &r),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(l, op, r),
         BinOp::And | BinOp::Or => unreachable!(),
     }
 }
@@ -235,13 +306,21 @@ fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
             })?;
             Ok(Value::I32(res))
         }
-        (Value::F64(a), Value::F64(b)) => Ok(Value::F64(match op {
-            BinOp::Add => a + b,
-            BinOp::Sub => a - b,
-            BinOp::Mul => a * b,
-            BinOp::Div => a / b,
-            _ => 0.0,
-        })),
+        (Value::F64(a), Value::F64(b)) => {
+            let res = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => a / b,
+                _ => 0.0,
+            };
+            if !res.is_finite() {
+                return Err(HpqlError::Storage(
+                    "floating-point overflow or division by zero".to_owned(),
+                ));
+            }
+            Ok(Value::F64(res))
+        }
         _ => Err(HpqlError::TypeMismatch {
             expected: "numeric".to_owned(),
             actual: format!("{l:?} and {r:?}"),
@@ -279,7 +358,10 @@ fn eval_func(
                 message: "lower() expects 1 argument".to_owned(),
             })?;
             match eval_expr(arg, row, params)? {
-                Value::Str(s) => Ok(Value::Str(s.to_lowercase())),
+                Value::Str(s) => {
+                    charge(s.len().saturating_mul(3), 1)?;
+                    Ok(Value::Str(s.to_lowercase()))
+                }
                 other => Err(HpqlError::TypeMismatch {
                     expected: "str".to_owned(),
                     actual: format!("{other:?}"),
@@ -292,7 +374,10 @@ fn eval_func(
                 message: "upper() expects 1 argument".to_owned(),
             })?;
             match eval_expr(arg, row, params)? {
-                Value::Str(s) => Ok(Value::Str(s.to_uppercase())),
+                Value::Str(s) => {
+                    charge(s.len().saturating_mul(3), 1)?;
+                    Ok(Value::Str(s.to_uppercase()))
+                }
                 other => Err(HpqlError::TypeMismatch {
                     expected: "str".to_owned(),
                     actual: format!("{other:?}"),
@@ -366,85 +451,380 @@ pub const fn is_truthy(v: &Value) -> bool {
     }
 }
 
-/// Checks semantic equality between two [`Value`]s (handling `I32`/`I64`, `Bool`/`0|1`, and `Uuid`/`Str`).
+const fn value_type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) | Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. } => 1,
+        Value::Date(_) => 2,
+        Value::Timestamp(_) => 3,
+        Value::Str(_) => 4,
+        Value::Uuid(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::Json(_) => 7,
+        Value::VecF32(_) => 8,
+        Value::NestedRows(_) => 9,
+        _ => 10,
+    }
+}
+
+const fn is_numeric_value(v: &Value) -> bool {
+    value_type_rank(v) == 1
+}
+
+/// Checks semantic equality between two [`Value`]s (handling numeric cross-types,
+/// `Bool`/`0|1`, `Uuid`/`Str`, `Date`/`Str`, `Timestamp`/`I64|Str`, and `Decimal`/`Str`).
 #[must_use]
 pub fn values_equal(a: &Value, b: &Value) -> bool {
+    if is_numeric_value(a) && is_numeric_value(b) {
+        if matches!(a, Value::F64(f) if f.is_nan()) || matches!(b, Value::F64(f) if f.is_nan()) {
+            return false;
+        }
+        return compare_numeric_values(a, b) == Ordering::Equal;
+    }
     match (a, b) {
-        (Value::I32(x), Value::I64(y)) => i64::from(*x) == *y,
-        (Value::I64(x), Value::I32(y)) => *x == i64::from(*y),
-        (Value::Bool(b), Value::I64(n)) | (Value::I64(n), Value::Bool(b)) => *b == (*n != 0),
-        (Value::Bool(b), Value::I32(n)) | (Value::I32(n), Value::Bool(b)) => *b == (*n != 0),
         (Value::Uuid(u), Value::Str(s)) | (Value::Str(s), Value::Uuid(u)) => {
             Uuid::parse_str(s).is_ok_and(|parsed| parsed == *u)
         }
         (Value::Timestamp(t), Value::I64(n)) | (Value::I64(n), Value::Timestamp(t)) => *t == *n,
+        (Value::Timestamp(t), Value::I32(n)) | (Value::I32(n), Value::Timestamp(t)) => {
+            *t == i64::from(*n)
+        }
         (Value::Timestamp(t), Value::Str(s)) | (Value::Str(s), Value::Timestamp(t)) => {
             parse_iso_timestamp_micros(s).is_some_and(|parsed| parsed == *t)
         }
         (Value::Date(d), Value::Str(s)) | (Value::Str(s), Value::Date(d)) => {
             parse_iso_date_days(s).is_some_and(|parsed| parsed == *d)
         }
-        (
-            Value::Decimal {
-                mantissa: m1,
-                scale: s1,
-            },
-            Value::Decimal {
-                mantissa: m2,
-                scale: s2,
-            },
-        ) => decimal_cmp(*m1, *s1, *m2, *s2) == Ordering::Equal,
         (Value::Decimal { mantissa, scale }, Value::Str(s))
-        | (Value::Str(s), Value::Decimal { mantissa, scale }) => {
-            parse_decimal_mantissa(s, *scale).is_some_and(|m2| m2 == *mantissa)
-        }
+        | (Value::Str(s), Value::Decimal { mantissa, scale }) => parse_decimal_exact(s)
+            .is_some_and(|(m2, s2)| decimal_cmp(*mantissa, *scale, m2, s2) == Ordering::Equal),
         _ => a == b,
     }
 }
 
-/// Total ordering between two [`Value`]s for `ORDER BY` and range comparisons.
+/// SQL comparison for `WHERE`, `ON`, and `HAVING` predicates.
+///
+/// Returns `None` when either operand is `Null`, `NaN`, or belongs to incompatible types.
+#[must_use]
+pub fn sql_compare_values(a: &Value, b: &Value) -> Option<Ordering> {
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        return None;
+    }
+    if matches!(a, Value::F64(f) if f.is_nan()) || matches!(b, Value::F64(f) if f.is_nan()) {
+        return None;
+    }
+    match (a, b) {
+        (Value::Date(x), Value::Str(s)) => parse_iso_date_days(s).map(|y| x.cmp(&y)),
+        (Value::Str(s), Value::Date(y)) => parse_iso_date_days(s).map(|x| x.cmp(y)),
+        (Value::Timestamp(x), Value::I64(y)) | (Value::I64(x), Value::Timestamp(y)) => {
+            Some(x.cmp(y))
+        }
+        (Value::Timestamp(x), Value::I32(y)) => Some(x.cmp(&i64::from(*y))),
+        (Value::I32(x), Value::Timestamp(y)) => Some(i64::from(*x).cmp(y)),
+        (Value::Timestamp(x), Value::Str(s)) => parse_iso_timestamp_micros(s).map(|y| x.cmp(&y)),
+        (Value::Str(s), Value::Timestamp(y)) => parse_iso_timestamp_micros(s).map(|x| x.cmp(y)),
+        (Value::Decimal { mantissa, scale }, Value::Str(s)) => {
+            parse_decimal_exact(s).map(|(m2, s2)| decimal_cmp(*mantissa, *scale, m2, s2))
+        }
+        (Value::Str(s), Value::Decimal { mantissa, scale }) => {
+            parse_decimal_exact(s).map(|(m1, s1)| decimal_cmp(m1, s1, *mantissa, *scale))
+        }
+        (Value::Uuid(u), Value::Str(s)) => Uuid::parse_str(s)
+            .ok()
+            .map(|p| u.as_bytes().cmp(p.as_bytes())),
+        (Value::Str(s), Value::Uuid(u)) => Uuid::parse_str(s)
+            .ok()
+            .map(|p| p.as_bytes().cmp(u.as_bytes())),
+        _ if value_type_rank(a) == value_type_rank(b) => Some(compare_values(a, b)),
+        _ => None,
+    }
+}
+
+/// Strictly transitive total ordering between any two [`Value`]s for `ORDER BY`, `MIN`, and `MAX`.
 #[must_use]
 pub fn compare_values(a: &Value, b: &Value) -> Ordering {
+    let rank_ord = value_type_rank(a).cmp(&value_type_rank(b));
+    if !rank_ord.is_eq() {
+        return rank_ord;
+    }
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Bool(x), Value::I64(y)) => i64::from(*x).cmp(y),
-        (Value::I64(x), Value::Bool(y)) => x.cmp(&i64::from(*y)),
-        (Value::Bool(x), Value::I32(y)) => i32::from(*x).cmp(y),
-        (Value::I32(x), Value::Bool(y)) => x.cmp(&i32::from(*y)),
-        (Value::I32(x), Value::I32(y)) | (Value::Date(x), Value::Date(y)) => x.cmp(y),
-        (Value::Date(x), Value::Str(s)) => {
-            parse_iso_date_days(s).map_or(Ordering::Less, |y| x.cmp(&y))
-        }
-        (Value::Str(s), Value::Date(y)) => {
-            parse_iso_date_days(s).map_or(Ordering::Greater, |x| x.cmp(y))
-        }
-        (Value::I64(x) | Value::Timestamp(x), Value::I64(y) | Value::Timestamp(y)) => x.cmp(y),
-        (Value::Timestamp(x), Value::Str(s)) => {
-            parse_iso_timestamp_micros(s).map_or(Ordering::Less, |y| x.cmp(&y))
-        }
-        (Value::Str(s), Value::Timestamp(y)) => {
-            parse_iso_timestamp_micros(s).map_or(Ordering::Greater, |x| x.cmp(y))
-        }
-        (Value::I32(x), Value::I64(y)) => i64::from(*x).cmp(y),
-        (Value::I64(x), Value::I32(y)) => x.cmp(&i64::from(*y)),
-        (Value::F64(x), Value::F64(y)) => x.total_cmp(y),
-        (
-            Value::Decimal {
-                mantissa: m1,
-                scale: s1,
-            },
-            Value::Decimal {
-                mantissa: m2,
-                scale: s2,
-            },
-        ) => decimal_cmp(*m1, *s1, *m2, *s2),
-        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (x, y) if is_numeric_value(x) && is_numeric_value(y) => compare_numeric_values(x, y),
+        (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
+        (Value::Str(x), Value::Str(y)) | (Value::Json(x), Value::Json(y)) => x.cmp(y),
         (Value::Uuid(x), Value::Uuid(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
-        _ => format!("{a:?}").cmp(&format!("{b:?}")),
+        (Value::VecF32(x), Value::VecF32(y)) => {
+            for (lx, ly) in x.iter().zip(y.iter()) {
+                let ord = lx.total_cmp(ly);
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Value::NestedRows(x), Value::NestedRows(y)) => {
+            for (rx, ry) in x.iter().zip(y.iter()) {
+                for (vx, vy) in rx.values.iter().zip(ry.values.iter()) {
+                    let ord = compare_values(vx, vy);
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+                let len_ord = rx.values.len().cmp(&ry.values.len());
+                if !len_ord.is_eq() {
+                    return len_ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => Ordering::Equal,
+    }
+}
+
+fn as_decimal_parts(v: &Value) -> Option<(i128, u8)> {
+    match v {
+        Value::Bool(b) => Some((i128::from(*b), 0)),
+        Value::I32(n) => Some((i128::from(*n), 0)),
+        Value::I64(n) => Some((i128::from(*n), 0)),
+        Value::Decimal { mantissa, scale } => Some((*mantissa, *scale)),
+        _ => None,
+    }
+}
+
+fn compare_numeric_values(lhs: &Value, rhs: &Value) -> Ordering {
+    match (lhs, rhs) {
+        (Value::F64(x), Value::F64(y)) => compare_f64_canonical(*x, *y),
+        (Value::F64(f), other) => {
+            let (mantissa, scale) = as_decimal_parts(other).unwrap_or((0, 0));
+            compare_decimal_f64(mantissa, scale, *f).reverse()
+        }
+        (other, Value::F64(f)) => {
+            let (mantissa, scale) = as_decimal_parts(other).unwrap_or((0, 0));
+            compare_decimal_f64(mantissa, scale, *f)
+        }
+        _ => {
+            let (m1, s1) = as_decimal_parts(lhs).unwrap_or((0, 0));
+            let (m2, s2) = as_decimal_parts(rhs).unwrap_or((0, 0));
+            decimal_cmp(m1, s1, m2, s2)
+        }
+    }
+}
+
+/// Strict weak ordering on `f64` where `-NaN < -Inf < reals < +Inf < +NaN` and `-0.0 == +0.0`.
+fn compare_f64_canonical(x: f64, y: f64) -> Ordering {
+    fn class(v: f64) -> i8 {
+        if v.is_nan() {
+            if v.is_sign_negative() { -2 } else { 2 }
+        } else if v.is_infinite() {
+            if v.is_sign_negative() { -1 } else { 1 }
+        } else {
+            0
+        }
+    }
+    let cx = class(x);
+    let cy = class(y);
+    if cx != cy {
+        return cx.cmp(&cy);
+    }
+    if cx != 0 {
+        return Ordering::Equal;
+    }
+    if x == 0.0 && y == 0.0 {
+        return Ordering::Equal;
+    }
+    x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+}
+
+fn compare_decimal_f64(m: i128, s: u8, f: f64) -> Ordering {
+    if f.is_nan() || f.is_infinite() {
+        return if f.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if f == 0.0 {
+        return m.cmp(&0);
+    }
+    if m == 0 {
+        return if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let m_neg = m < 0;
+    let f_neg = f < 0.0;
+    if m_neg != f_neg {
+        return if m_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let mag = compare_pos_decimal_pos_f64(m.unsigned_abs(), s, f.abs());
+    if m_neg { mag.reverse() } else { mag }
+}
+
+fn u256_mul_u128_u64(a: u128, b: u64) -> [u64; 4] {
+    #[allow(clippy::cast_possible_truncation)]
+    let a_lo = a as u64;
+    let a_hi = (a >> 64) as u64;
+    let p0 = u128::from(a_lo) * u128::from(b);
+    let p1 = u128::from(a_hi) * u128::from(b) + (p0 >> 64);
+    #[allow(clippy::cast_possible_truncation)]
+    [p0 as u64, p1 as u64, (p1 >> 64) as u64, 0]
+}
+
+fn u256_msb(v: [u64; 4]) -> i32 {
+    for i in (0..4).rev() {
+        if v[i] != 0 {
+            let bit = 63 - i32::try_from(v[i].leading_zeros()).unwrap_or(63);
+            return i32::try_from(i).unwrap_or(0) * 64 + bit;
+        }
+    }
+    -1
+}
+
+fn u256_shl(v: [u64; 4], shift: u32) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let word = (shift / 64) as usize;
+    let bits = shift % 64;
+    for (i, &limb) in v.iter().enumerate() {
+        let dst = i + word;
+        if dst < 4 {
+            out[dst] |= limb << bits;
+        }
+        if bits != 0 && dst + 1 < 4 {
+            out[dst + 1] |= limb >> (64 - bits);
+        }
+    }
+    out
+}
+
+fn u256_cmp(a: [u64; 4], b: [u64; 4]) -> Ordering {
+    for i in (0..4).rev() {
+        let ord = a[i].cmp(&b[i]);
+        if !ord.is_eq() {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn biguint_mul_u64(limbs: &mut Vec<u64>, factor: u64) {
+    let mut carry = 0_u128;
+    for limb in limbs.iter_mut() {
+        let prod = u128::from(*limb) * u128::from(factor) + carry;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *limb = prod as u64;
+        }
+        carry = prod >> 64;
+    }
+    if carry != 0 {
+        #[allow(clippy::cast_possible_truncation)]
+        limbs.push(carry as u64);
+    }
+}
+
+fn biguint_msb(limbs: &[u64]) -> i32 {
+    for (i, &w) in limbs.iter().enumerate().rev() {
+        if w != 0 {
+            let bit = 63 - i32::try_from(w.leading_zeros()).unwrap_or(63);
+            return i32::try_from(i).unwrap_or(0) * 64 + bit;
+        }
+    }
+    -1
+}
+
+fn biguint_shl(limbs: &[u64], shift: u32) -> Vec<u64> {
+    let word = (shift / 64) as usize;
+    let bits = shift % 64;
+    let mut out = vec![0u64; limbs.len() + word + usize::from(bits != 0)];
+    for (i, &w) in limbs.iter().enumerate() {
+        out[i + word] |= w << bits;
+        if bits != 0 {
+            out[i + word + 1] |= w >> (64 - bits);
+        }
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+fn biguint_cmp(a: &[u64], b: &[u64]) -> Ordering {
+    let a_len = a.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
+    let b_len = b.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
+    a_len.cmp(&b_len).then_with(|| {
+        for i in (0..a_len).rev() {
+            let ord = a[i].cmp(&b[i]);
+            if !ord.is_eq() {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    })
+}
+
+fn compare_pos_decimal_pos_f64(abs_m: u128, s: u8, abs_f: f64) -> Ordering {
+    let bits = abs_f.to_bits();
+    let raw_exp = i32::try_from((bits >> 52) & 0x7FF).unwrap_or(0);
+    let raw_frac = bits & ((1_u64 << 52) - 1);
+    let (sig, exp) = if raw_exp == 0 {
+        (raw_frac, -1074_i32)
+    } else {
+        ((1_u64 << 52) | raw_frac, raw_exp - 1023 - 52)
+    };
+    let m_msb = 127 - i32::try_from(abs_m.leading_zeros()).unwrap_or(127);
+
+    if s <= 38 {
+        let ten_s = 10_u128.pow(u32::from(s));
+        let rhs_base = u256_mul_u128_u64(ten_s, sig);
+        let r_msb = u256_msb(rhs_base);
+        let rhs_msb = r_msb + exp;
+        if m_msb != rhs_msb {
+            return m_msb.cmp(&rhs_msb);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let lhs_base = [abs_m as u64, (abs_m >> 64) as u64, 0, 0];
+        return if exp >= 0 {
+            let shift = u32::try_from(exp).unwrap_or(0);
+            u256_cmp(lhs_base, u256_shl(rhs_base, shift))
+        } else {
+            let shift = u32::try_from(-exp).unwrap_or(0);
+            u256_cmp(u256_shl(lhs_base, shift), rhs_base)
+        };
+    }
+
+    // Synthetic scale > 38 fallback using exact arbitrary-precision limbs.
+    let mut rhs_base = vec![sig];
+    let mut remaining = usize::from(s);
+    while remaining >= 19 {
+        biguint_mul_u64(&mut rhs_base, 10_000_000_000_000_000_000);
+        remaining -= 19;
+    }
+    if remaining > 0 {
+        biguint_mul_u64(
+            &mut rhs_base,
+            10_u64.pow(u32::try_from(remaining).unwrap_or(0)),
+        );
+    }
+    let rhs_msb = biguint_msb(&rhs_base) + exp;
+    if m_msb != rhs_msb {
+        return m_msb.cmp(&rhs_msb);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let lhs_base = [abs_m as u64, (abs_m >> 64) as u64];
+    if exp >= 0 {
+        let shift = u32::try_from(exp).unwrap_or(0);
+        biguint_cmp(&lhs_base, &biguint_shl(&rhs_base, shift))
+    } else {
+        let shift = u32::try_from(-exp).unwrap_or(0);
+        biguint_cmp(&biguint_shl(&lhs_base, shift), &rhs_base)
     }
 }
 
@@ -519,6 +899,22 @@ fn coerce_integer(col_type: &ColumnType, v: i64, col_name: &str) -> Result<Value
     }
 }
 
+fn coerce_vec_f32(v: Vec<f32>, dim: u32, col_name: &str) -> Result<Value, HpqlError> {
+    if v.len() != dim as usize {
+        return Err(HpqlError::TypeMismatch {
+            expected: format!("vec<f32, {dim}>"),
+            actual: format!("vec<f32, {}>", v.len()),
+        });
+    }
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(HpqlError::TypeMismatch {
+            expected: format!("finite vec<f32, {dim}> for `{col_name}`"),
+            actual: "vector contains NaN or Infinity".to_owned(),
+        });
+    }
+    Ok(Value::VecF32(v))
+}
+
 /// Validates and coerces a value into the target [`ColumnType`].
 pub fn coerce_value(
     val: Value,
@@ -546,11 +942,21 @@ pub fn coerce_value(
         (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::I64(v)) => {
             coerce_integer(col_type, v, col_name)
         }
-        (ColumnType::F64, Value::F64(v)) => Ok(Value::F64(v)),
+        (ColumnType::F64, Value::F64(v)) => {
+            if !v.is_finite() {
+                return Err(HpqlError::TypeMismatch {
+                    expected: format!("finite f64 for `{col_name}`"),
+                    actual: format!("{v}"),
+                });
+            }
+            Ok(Value::F64(v))
+        }
         #[allow(clippy::cast_precision_loss)]
         (ColumnType::F64, Value::I64(v)) => Ok(Value::F64(v as f64)),
         (ColumnType::F64, Value::I32(v)) => Ok(Value::F64(f64::from(v))),
-        (ColumnType::Decimal { scale, .. }, v) => coerce_decimal(v, *scale, col_name),
+        (ColumnType::Decimal { precision, scale }, v) => {
+            coerce_decimal(v, *precision, *scale, col_name)
+        }
         (ColumnType::Timestamp, Value::Timestamp(v) | Value::I64(v)) => Ok(Value::Timestamp(v)),
         (ColumnType::Timestamp, Value::Str(s)) => parse_iso_timestamp_micros(&s)
             .map(Value::Timestamp)
@@ -604,15 +1010,7 @@ pub fn coerce_value(
             })?;
             Ok(Value::Json(j))
         }
-        (ColumnType::VecF32(dim), Value::VecF32(v)) => {
-            if v.len() != *dim as usize {
-                return Err(HpqlError::TypeMismatch {
-                    expected: format!("vec<f32, {dim}>"),
-                    actual: format!("vec<f32, {}>", v.len()),
-                });
-            }
-            Ok(Value::VecF32(v))
-        }
+        (ColumnType::VecF32(dim), Value::VecF32(v)) => coerce_vec_f32(v, *dim, col_name),
         (expected, actual) => Err(HpqlError::TypeMismatch {
             expected: format!("{expected:?} for `{col_name}`"),
             actual: format!("{actual:?}"),
@@ -662,64 +1060,185 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
     }
 }
 
-fn coerce_decimal(val: Value, scale: u8, col_name: &str) -> Result<Value, HpqlError> {
-    match val {
-        Value::Decimal { mantissa, scale: s } => Ok(rescale_decimal(mantissa, s, scale)),
-        Value::I64(v) => Ok(Value::Decimal {
-            mantissa: i128::from(v) * pow10_i128(scale),
-            scale,
-        }),
-        Value::I32(v) => Ok(Value::Decimal {
-            mantissa: i128::from(v) * pow10_i128(scale),
-            scale,
-        }),
+fn checked_pow10_i128(exp: u8) -> Option<i128> {
+    if exp > 38 {
+        return None;
+    }
+    10_i128.checked_pow(u32::from(exp))
+}
+
+fn fits_decimal_precision(mantissa: i128, precision: u8) -> bool {
+    if !(1..=38).contains(&precision) {
+        return false;
+    }
+    mantissa.unsigned_abs() < 10_u128.pow(u32::from(precision))
+}
+
+fn decimal_overflow_err(precision: u8, scale: u8, col_name: &str, actual: String) -> HpqlError {
+    HpqlError::TypeMismatch {
+        expected: format!("decimal({precision},{scale}) for `{col_name}`"),
+        actual,
+    }
+}
+
+fn coerce_decimal(
+    val: Value,
+    precision: u8,
+    scale: u8,
+    col_name: &str,
+) -> Result<Value, HpqlError> {
+    if !(1..=38).contains(&precision) || scale > precision {
+        return Err(HpqlError::Storage(format!(
+            "invalid decimal({precision},{scale}) definition on `{col_name}`"
+        )));
+    }
+    let scale_factor = checked_pow10_i128(scale).ok_or_else(|| {
+        decimal_overflow_err(precision, scale, col_name, "scale out of range".into())
+    })?;
+    let mantissa = match val {
+        Value::Decimal { mantissa, scale: s } => rescale_decimal_checked(mantissa, s, scale)
+            .ok_or_else(|| {
+                decimal_overflow_err(
+                    precision,
+                    scale,
+                    col_name,
+                    format!("decimal({mantissa}, scale={s}) out of range"),
+                )
+            })?,
+        Value::I64(v) => i128::from(v)
+            .checked_mul(scale_factor)
+            .ok_or_else(|| decimal_overflow_err(precision, scale, col_name, v.to_string()))?,
+        Value::I32(v) => i128::from(v)
+            .checked_mul(scale_factor)
+            .ok_or_else(|| decimal_overflow_err(precision, scale, col_name, v.to_string()))?,
         Value::F64(v) => {
+            if !v.is_finite() {
+                return Err(decimal_overflow_err(
+                    precision,
+                    scale,
+                    col_name,
+                    format!("{v}"),
+                ));
+            }
             let formatted = format!("{v:.prec$}", prec = usize::from(scale));
             parse_decimal_mantissa(&formatted, scale)
-                .map(|mantissa| Value::Decimal { mantissa, scale })
-                .ok_or_else(|| HpqlError::TypeMismatch {
-                    expected: format!("decimal(scale={scale}) for `{col_name}`"),
-                    actual: format!("{v}"),
-                })
+                .ok_or_else(|| decimal_overflow_err(precision, scale, col_name, format!("{v}")))?
         }
         Value::Str(s) => parse_decimal_mantissa(&s, scale)
-            .map(|mantissa| Value::Decimal { mantissa, scale })
-            .ok_or_else(|| HpqlError::TypeMismatch {
-                expected: format!("decimal(scale={scale}) for `{col_name}`"),
-                actual: format!("`{s}`"),
-            }),
-        actual => Err(HpqlError::TypeMismatch {
-            expected: format!("decimal(scale={scale}) for `{col_name}`"),
-            actual: format!("{actual:?}"),
-        }),
+            .ok_or_else(|| decimal_overflow_err(precision, scale, col_name, format!("`{s}`")))?,
+        actual => {
+            return Err(decimal_overflow_err(
+                precision,
+                scale,
+                col_name,
+                format!("{actual:?}"),
+            ));
+        }
+    };
+    if !fits_decimal_precision(mantissa, precision) {
+        return Err(decimal_overflow_err(
+            precision,
+            scale,
+            col_name,
+            "value exceeds decimal precision".into(),
+        ));
     }
+    Ok(Value::Decimal { mantissa, scale })
 }
 
-fn pow10_i128(exp: u8) -> i128 {
-    10_i128.saturating_pow(u32::from(exp))
-}
-
-fn decimal_cmp(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
+pub(crate) fn decimal_cmp(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
     match s1.cmp(&s2) {
         Ordering::Equal => m1.cmp(&m2),
-        Ordering::Less => m1.saturating_mul(pow10_i128(s2 - s1)).cmp(&m2),
-        Ordering::Greater => m1.cmp(&m2.saturating_mul(pow10_i128(s1 - s2))),
+        Ordering::Less => {
+            if m1 == 0 {
+                return 0_i128.cmp(&m2);
+            }
+            let diff = s2 - s1;
+            checked_pow10_i128(diff)
+                .and_then(|factor| m1.checked_mul(factor))
+                .map_or_else(
+                    || {
+                        if m1 > 0 {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    },
+                    |scaled| scaled.cmp(&m2),
+                )
+        }
+        Ordering::Greater => {
+            if m2 == 0 {
+                return m1.cmp(&0);
+            }
+            let diff = s1 - s2;
+            checked_pow10_i128(diff)
+                .and_then(|factor| m2.checked_mul(factor))
+                .map_or_else(
+                    || {
+                        if m2 > 0 {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    },
+                    |scaled| m1.cmp(&scaled),
+                )
+        }
     }
 }
 
-fn rescale_decimal(mantissa: i128, from_scale: u8, to_scale: u8) -> Value {
-    let adjusted = match from_scale.cmp(&to_scale) {
-        Ordering::Equal => mantissa,
-        Ordering::Less => mantissa.saturating_mul(pow10_i128(to_scale - from_scale)),
-        Ordering::Greater => mantissa / pow10_i128(from_scale - to_scale),
-    };
-    Value::Decimal {
-        mantissa: adjusted,
-        scale: to_scale,
+pub(crate) fn rescale_decimal_checked(
+    mantissa: i128,
+    from_scale: u8,
+    to_scale: u8,
+) -> Option<i128> {
+    match from_scale.cmp(&to_scale) {
+        Ordering::Equal => Some(mantissa),
+        Ordering::Less => {
+            if mantissa == 0 {
+                return Some(0);
+            }
+            let factor = checked_pow10_i128(to_scale - from_scale)?;
+            mantissa.checked_mul(factor)
+        }
+        Ordering::Greater => {
+            let diff = from_scale - to_scale;
+            match checked_pow10_i128(diff) {
+                Some(factor) => Some(mantissa / factor),
+                None => Some(0),
+            }
+        }
     }
 }
 
-fn parse_decimal_mantissa(raw: &str, scale: u8) -> Option<i128> {
+fn parse_unsigned_digits_u128(s: &str) -> Option<u128> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc = 0_u128;
+    for b in s.bytes() {
+        acc = acc.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn apply_sign_u128(mag: u128, neg: bool) -> Option<i128> {
+    if neg {
+        let min_mag = i128::MIN.unsigned_abs();
+        if mag > min_mag {
+            return None;
+        }
+        if mag == min_mag {
+            return Some(i128::MIN);
+        }
+        i128::try_from(mag).ok()?.checked_neg()
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
+fn split_decimal_parts(raw: &str) -> Option<(bool, &str, &str)> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -738,93 +1257,197 @@ fn parse_decimal_mantissa(raw: &str, scale: u8) -> Option<i128> {
     if int_part.is_empty() && frac_part.is_empty() {
         return None;
     }
-    let int_val: i128 = if int_part.is_empty() {
-        0
-    } else {
-        int_part.parse().ok()?
-    };
-    let sc = usize::from(scale);
-    let mut frac_buf = String::with_capacity(sc);
-    for ch in frac_part.chars().take(sc) {
-        if !ch.is_ascii_digit() {
-            return None;
-        }
-        frac_buf.push(ch);
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
     }
-    while frac_buf.len() < sc {
-        frac_buf.push('0');
-    }
-    let frac_val: i128 = if frac_buf.is_empty() {
-        0
-    } else {
-        frac_buf.parse().ok()?
-    };
-    let combined = int_val
-        .checked_mul(pow10_i128(scale))?
-        .checked_add(frac_val)?;
-    Some(if neg { -combined } else { combined })
+    Some((neg, int_part, frac_part))
 }
 
-/// Parses `YYYY-MM-DD` (or an ISO-8601 prefix) into days since `1970-01-01`.
-fn parse_iso_date_days(raw: &str) -> Option<i32> {
-    let s = raw.trim();
-    if s.len() < 10 {
+fn parse_decimal_exact(raw: &str) -> Option<(i128, u8)> {
+    let (neg, int_part, frac_part) = split_decimal_parts(raw)?;
+    let trimmed_frac = frac_part.trim_end_matches('0');
+    let scale = u8::try_from(trimmed_frac.len()).ok()?;
+    let scale_factor = 10_u128.checked_pow(u32::from(scale))?;
+    let int_val = if int_part.is_empty() {
+        0_u128
+    } else {
+        parse_unsigned_digits_u128(int_part)?
+    };
+    let frac_val = if trimmed_frac.is_empty() {
+        0_u128
+    } else {
+        parse_unsigned_digits_u128(trimmed_frac)?
+    };
+    let combined = int_val.checked_mul(scale_factor)?.checked_add(frac_val)?;
+    Some((apply_sign_u128(combined, neg)?, scale))
+}
+
+fn parse_decimal_mantissa(raw: &str, scale: u8) -> Option<i128> {
+    let (neg, int_part, frac_part) = split_decimal_parts(raw)?;
+    let scale_factor = 10_u128.checked_pow(u32::from(scale))?;
+    let int_val = if int_part.is_empty() {
+        0_u128
+    } else {
+        parse_unsigned_digits_u128(int_part)?
+    };
+    let sc = usize::from(scale);
+    let mut frac_val = 0_u128;
+    for (idx, b) in frac_part.bytes().enumerate() {
+        if idx < sc {
+            frac_val = frac_val
+                .checked_mul(10)?
+                .checked_add(u128::from(b - b'0'))?;
+        }
+    }
+    if frac_part.len() < sc {
+        let pad = u32::try_from(sc - frac_part.len()).ok()?;
+        frac_val = frac_val.checked_mul(10_u128.checked_pow(pad)?)?;
+    }
+    let combined = int_val.checked_mul(scale_factor)?.checked_add(frac_val)?;
+    apply_sign_u128(combined, neg)
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
         return None;
     }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
+    let mut acc = 0_i64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_iso_date_prefix(bytes: &[u8]) -> Option<i32> {
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year = parse_ascii_digits(&bytes[0..4])?;
+    let month = u32::try_from(parse_ascii_digits(&bytes[5..7])?).ok()?;
+    let day = u32::try_from(parse_ascii_digits(&bytes[8..10])?).ok()?;
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || !(1..=max_day).contains(&day) {
         return None;
     }
     i32::try_from(days_from_civil(year, month, day)).ok()
 }
 
-/// Parses `YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z]` into UTC microseconds since Unix epoch.
+/// Parses `YYYY-MM-DD` (or a valid ISO-8601 datetime) into days since `1970-01-01`.
+fn parse_iso_date_days(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let days = parse_iso_date_prefix(bytes)?;
+    if bytes.len() == 10 {
+        return Some(days);
+    }
+    if matches!(bytes[10], b' ' | b'T' | b't') && parse_iso_timestamp_micros(s).is_some() {
+        return Some(days);
+    }
+    None
+}
+
+fn parse_tz_offset_secs(rest: &[u8]) -> Option<i64> {
+    if rest.is_empty() || matches!(rest, b"Z" | b"z") {
+        return Some(0);
+    }
+    let sign = match *rest.first()? {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return None,
+    };
+    let tail = &rest[1..];
+    let (h, m) = match tail.len() {
+        2 => (parse_ascii_digits(tail)?, 0),
+        4 => (
+            parse_ascii_digits(&tail[0..2])?,
+            parse_ascii_digits(&tail[2..4])?,
+        ),
+        5 if tail[2] == b':' => (
+            parse_ascii_digits(&tail[0..2])?,
+            parse_ascii_digits(&tail[3..5])?,
+        ),
+        _ => return None,
+    };
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(sign * (h * 3_600 + m * 60))
+}
+
+/// Parses `YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z|±HH[:MM]]` into UTC microseconds since Unix epoch.
 fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
-    let s = raw.trim().trim_end_matches('Z').trim_end_matches('z');
+    let s = raw.trim();
     if let Ok(n) = s.parse::<i64>() {
         return Some(n);
     }
-    let days = i64::from(parse_iso_date_days(s)?);
-    if s.len() <= 10 {
-        return Some(days * 86_400_000_000);
+    let bytes = s.as_bytes();
+    let days = i64::from(parse_iso_date_prefix(bytes)?);
+    if bytes.len() == 10 || (bytes.len() == 11 && matches!(bytes[10], b'Z' | b'z')) {
+        return days.checked_mul(86_400_000_000);
     }
-    let sep = s.as_bytes()[10];
-    if sep != b' ' && sep != b'T' && sep != b't' {
+    if !matches!(bytes[10], b' ' | b'T' | b't') {
         return None;
     }
-    let time_part = &s[11..];
-    if time_part.len() < 8 || time_part.as_bytes()[2] != b':' || time_part.as_bytes()[5] != b':' {
+    let tb = &bytes[11..];
+    if tb.len() < 8 || tb[2] != b':' || tb[5] != b':' {
         return None;
     }
-    let hour: i64 = time_part[0..2].parse().ok()?;
-    let min: i64 = time_part[3..5].parse().ok()?;
-    let sec: i64 = time_part[6..8].parse().ok()?;
+    let hour = parse_ascii_digits(&tb[0..2])?;
+    let min = parse_ascii_digits(&tb[3..5])?;
+    let sec = parse_ascii_digits(&tb[6..8])?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
         return None;
     }
-    let mut micros: i64 = 0;
-    if let Some(frac) = time_part.get(8..).and_then(|r| r.strip_prefix('.')) {
-        let digits: String = frac
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .take(6)
-            .collect();
-        if !digits.is_empty() {
-            let mut padded = digits;
-            while padded.len() < 6 {
-                padded.push('0');
+    let mut pos = 8;
+    let mut micros = 0_i64;
+    if tb.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut taken = 0_u32;
+        while pos < tb.len() && tb[pos].is_ascii_digit() {
+            if taken < 6 {
+                micros = micros * 10 + i64::from(tb[pos] - b'0');
+                taken += 1;
             }
-            micros = padded.parse().ok()?;
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+        for _ in taken..6 {
+            micros *= 10;
         }
     }
-    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
-    Some(total_secs * 1_000_000 + micros)
+    let tz_offset_secs = parse_tz_offset_secs(&tb[pos..])?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1_000_000)?.checked_add(micros)
 }
 
 const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
