@@ -309,6 +309,7 @@ async fn main() -> Result<()> {
     }
 
     info!(
+        version = env!("CARGO_PKG_VERSION"),
         db = %db_path.display(),
         max_memory_mb = args.max_memory_mb.get(),
         min_free_disk_mb = args.min_free_disk_mb,

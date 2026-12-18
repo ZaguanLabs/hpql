@@ -882,6 +882,7 @@ async fn dispatch_frame(
                 Opcode::HealthStatus,
                 &hpql_wire::HealthStatus {
                     ready,
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                     metrics: metrics.then(|| policy.metrics()),
                 },
             )

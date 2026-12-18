@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
         let listener = hpql_wire::bind_private_socket(sock_path, mode)
             .with_context(|| format!("failed to bind MySQL socket `{}`", sock_path.display()))?;
         socket = Some(hpql_wire::listener::SocketPath::capture(sock_path)?);
-        info!(socket = %sock_path.display(), mode = format_args!("0o{mode:o}"), hpql = %args.hpql_socket.display(), "hpql-mysql-bridge listening on Unix socket");
+        info!(version = env!("CARGO_PKG_VERSION"), socket = %sock_path.display(), mode = format_args!("0o{mode:o}"), hpql = %args.hpql_socket.display(), "hpql-mysql-bridge listening on Unix socket");
 
         let cfg_clone = Arc::clone(&cfg);
         handles.push(tokio::spawn(async move {
@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
 
     if let Some(listener) = tcp {
         let addr = listener.local_addr()?;
-        info!(listen = %addr, hpql = %args.hpql_socket.display(), "hpql-mysql-bridge listening on TCP");
+        info!(version = env!("CARGO_PKG_VERSION"), listen = %addr, hpql = %args.hpql_socket.display(), "hpql-mysql-bridge listening on TCP");
 
         let cfg_clone = Arc::clone(&cfg);
         handles.push(tokio::spawn(async move {

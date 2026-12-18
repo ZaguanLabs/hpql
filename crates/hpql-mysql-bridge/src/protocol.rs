@@ -8,7 +8,8 @@ use std::io;
 use hpql_core::{Row, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(crate) const SERVER_VERSION: &str = "10.11.18-MariaDB-hpql";
+pub(crate) const SERVER_VERSION: &str =
+    concat!("10.11.18-MariaDB-hpql-", env!("CARGO_PKG_VERSION"));
 
 // Capability flags
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
