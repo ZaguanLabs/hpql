@@ -78,6 +78,89 @@ impl FlatVectorIndex {
         }
     }
 
+    /// Returns the number of vectors currently indexed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.vectors.read().map_or(0, |guard| guard.len())
+    }
+
+    /// Returns `true` if no vectors are indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Computes exact metric distance between two vectors after finite validation.
+    pub fn score_pair(&self, a: &[f32], b: &[f32]) -> Result<f32, HpqlError> {
+        validate_finite(a, self.dim)?;
+        validate_finite(b, self.dim)?;
+        let d = self.distance(a, b);
+        if !d.is_finite() {
+            return Err(HpqlError::Storage("non-finite vector distance".to_owned()));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(d as f32)
+    }
+
+    /// Searches the committed index with an in-transaction delta overlay (`None` = deleted,
+    /// `Some(vec)` = inserted/updated) without scanning the table or rebuilding the index.
+    pub fn search_with_deltas(
+        &self,
+        query: &[f32],
+        limit: usize,
+        deltas: &HashMap<&[u8], Option<&[f32]>>,
+    ) -> Result<Vec<(Vec<u8>, f32)>, HpqlError> {
+        validate_finite(query, self.dim)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .vectors
+            .read()
+            .map_err(|_| HpqlError::Storage("vector index lock poisoned".to_owned()))?;
+
+        let total = guard.len().saturating_add(deltas.len());
+        let cap = limit.min(total);
+        hpql_core::budget::charge(
+            cap.saturating_mul(32),
+            total.saturating_mul(self.dim.max(1)),
+        )?;
+
+        let mut heap: BinaryHeap<HeapEntry<'_>> = BinaryHeap::with_capacity(cap);
+        for (k, v) in &*guard {
+            if deltas.contains_key(k.as_slice()) || v.iter().any(|x| !x.is_finite()) {
+                continue;
+            }
+            let dist = self.distance(query, v);
+            if !dist.is_finite() {
+                continue;
+            }
+            push_top_k(&mut heap, limit, HeapEntry { dist, key: k });
+        }
+        for (&k, opt_v) in deltas {
+            let Some(v) = opt_v else {
+                continue;
+            };
+            if v.len() != self.dim || v.iter().any(|x| !x.is_finite()) {
+                continue;
+            }
+            let dist = self.distance(query, v);
+            if !dist.is_finite() {
+                continue;
+            }
+            push_top_k(&mut heap, limit, HeapEntry { dist, key: k });
+        }
+
+        let mut out: Vec<(Vec<u8>, f64)> = Vec::with_capacity(heap.len());
+        for entry in heap {
+            hpql_core::budget::charge(entry.key.len(), 1)?;
+            out.push((entry.key.to_vec(), entry.dist));
+        }
+        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(out.into_iter().map(|(k, d)| (k, d as f32)).collect())
+    }
+
     fn distance(&self, a: &[f32], b: &[f32]) -> f64 {
         match self.metric {
             VectorMetric::Cosine => {
@@ -117,6 +200,17 @@ impl FlatVectorIndex {
     }
 }
 
+fn push_top_k<'a>(heap: &mut BinaryHeap<HeapEntry<'a>>, limit: usize, entry: HeapEntry<'a>) {
+    if heap.len() < limit {
+        heap.push(entry);
+    } else if let Some(worst) = heap.peek()
+        && entry < *worst
+    {
+        let _ = heap.pop();
+        heap.push(entry);
+    }
+}
+
 impl VectorIndex for FlatVectorIndex {
     fn upsert(&self, key: &[u8], vector: &[f32]) -> Result<(), HpqlError> {
         validate_finite(vector, self.dim)?;
@@ -138,49 +232,6 @@ impl VectorIndex for FlatVectorIndex {
     }
 
     fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(Vec<u8>, f32)>, HpqlError> {
-        validate_finite(query, self.dim)?;
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let guard = self
-            .vectors
-            .read()
-            .map_err(|_| HpqlError::Storage("vector index lock poisoned".to_owned()))?;
-
-        let cap = limit.min(guard.len());
-        hpql_core::budget::charge(
-            cap.saturating_mul(32),
-            guard.len().saturating_mul(self.dim.max(1)),
-        )?;
-        let mut heap: BinaryHeap<HeapEntry<'_>> = BinaryHeap::with_capacity(cap);
-        for (k, v) in &*guard {
-            if v.iter().any(|x| !x.is_finite()) {
-                continue;
-            }
-            let dist = self.distance(query, v);
-            if !dist.is_finite() {
-                continue;
-            }
-            let entry = HeapEntry {
-                dist,
-                key: k.as_slice(),
-            };
-            if heap.len() < limit {
-                heap.push(entry);
-            } else if let Some(worst) = heap.peek()
-                && entry < *worst
-            {
-                let _ = heap.pop();
-                heap.push(entry);
-            }
-        }
-        let mut out: Vec<(Vec<u8>, f64)> = Vec::with_capacity(heap.len());
-        for entry in heap {
-            hpql_core::budget::charge(entry.key.len(), 1)?;
-            out.push((entry.key.to_vec(), entry.dist));
-        }
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        #[allow(clippy::cast_possible_truncation)]
-        Ok(out.into_iter().map(|(k, d)| (k, d as f32)).collect())
+        self.search_with_deltas(query, limit, &HashMap::new())
     }
 }

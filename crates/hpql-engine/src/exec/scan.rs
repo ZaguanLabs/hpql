@@ -213,6 +213,7 @@ impl Engine {
         };
         let now = now_micros();
         let mut rows = Vec::with_capacity(take.min(32));
+        let mut sub_cache = super::subquery::SubqueryCache::default();
         view.walk_rows(
             RowScan {
                 data: &data,
@@ -237,7 +238,15 @@ impl Engine {
                     )?;
                 }
                 if let Some(filter) = &q.filter
-                    && !self.eval_filter(session, tbl, filter, &row, params, q.allow_scan)?
+                    && !self.eval_filter(
+                        session,
+                        tbl,
+                        filter,
+                        &row,
+                        params,
+                        q.allow_scan,
+                        Some(&mut sub_cache),
+                    )?
                 {
                     return Ok(true);
                 }

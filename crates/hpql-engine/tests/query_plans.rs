@@ -745,3 +745,211 @@ fn on_conflict_target_joins_on_update_cursors_and_strict_checks() {
         .is_err()
     );
 }
+
+#[test]
+fn vector_near_progressive_expansion_and_tx_delta_overlay() {
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut a = Session::default();
+    let mut b = Session::default();
+    run(
+        &db,
+        &mut a,
+        "TABLE docs { id i64 PRIMARY KEY, active bool, emb vec<f32, 2>, VECTOR INDEX vidx (emb) USING HNSW METRIC cosine };",
+    );
+    // 55 inactive vectors closely aligned with [1.0, 0.0], plus 5 active vectors farther away.
+    for i in 1_u16..=55 {
+        let y = f32::from(i) * 0.001;
+        run(
+            &db,
+            &mut a,
+            &format!("PUT docs {{ id: {i}, active: false, emb: [1.0, {y}] }};"),
+        );
+    }
+    for (idx, id) in [101_i64, 102, 103, 104, 105].into_iter().enumerate() {
+        let y = 0.2 + f32::from(u8::try_from(idx).unwrap()) * 0.1;
+        run(
+            &db,
+            &mut a,
+            &format!("PUT docs {{ id: {id}, active: true, emb: [1.0, {y}] }};"),
+        );
+    }
+    let query = "GET docs WHERE active = true NEAR(emb, [1.0, 0.0], LIMIT 5) SELECT id;";
+    assert_eq!(numbers(run(&db, &mut a, query)), [101, 102, 103, 104, 105]);
+
+    // Inside an explicit transaction, staged insert/update/delete deltas must be overlaid live
+    // without leaking to other sessions or requiring a full rebuild.
+    run(&db, &mut a, "BEGIN;");
+    run(
+        &db,
+        &mut a,
+        "PUT docs { id: 200, active: true, emb: [1.0, 0.0] };",
+    );
+    run(
+        &db,
+        &mut a,
+        "UPDATE docs WHERE id = 101 SET emb = [0.0, 1.0];",
+    );
+    run(&db, &mut a, "DELETE docs WHERE id = 102;");
+    assert_eq!(numbers(run(&db, &mut a, query)), [200, 103, 104, 105, 101]);
+    assert_eq!(numbers(run(&db, &mut b, query)), [101, 102, 103, 104, 105]);
+    run(&db, &mut a, "COMMIT;");
+    assert_eq!(numbers(run(&db, &mut b, query)), [200, 103, 104, 105, 101]);
+}
+
+#[test]
+fn uncorrelated_subquery_hoisting_exists_limit_and_3vl_safety() {
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE outer_t { id i64 PRIMARY KEY, tag i64 };",
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE inner_t { id i64 PRIMARY KEY, tag i64? };",
+    );
+    for i in 1..=120 {
+        run(
+            &db,
+            &mut s,
+            &format!("PUT outer_t {{ id: {i}, tag: {} }};", i % 10),
+        );
+    }
+    for i in 1..=80 {
+        run(
+            &db,
+            &mut s,
+            &format!("PUT inner_t {{ id: {i}, tag: {} }};", i % 3),
+        );
+    }
+    // Tight work budget would blow up if the 80-row subquery re-ran 120 times (~10k+ row decodes).
+    let limits = QueryLimits::new(8 * 1024 * 1024, 1024 * 1024, 4_000);
+    let in_stmt = parse_statement(
+        "GET outer_t SCAN WHERE tag IN (GET inner_t SCAN SELECT tag) ORDER BY id LIMIT 5 SELECT id;",
+    )
+    .unwrap();
+    let in_res = db
+        .execute_limited(&mut s, &in_stmt, &Params::new(), &limits)
+        .unwrap();
+    assert_eq!(numbers(in_res), [1, 2, 10, 11, 12]);
+
+    let exists_stmt = parse_statement(
+        "GET outer_t SCAN WHERE EXISTS (GET inner_t SCAN WHERE tag = 2 ORDER BY id SELECT id) ORDER BY id LIMIT 3 SELECT id;",
+    )
+    .unwrap();
+    let exists_res = db
+        .execute_limited(&mut s, &exists_stmt, &Params::new(), &limits)
+        .unwrap();
+    assert_eq!(numbers(exists_res), [1, 2, 3]);
+
+    let scalar_stmt = parse_statement(
+        "GET outer_t SCAN WHERE tag = (GET inner_t SCAN ORDER BY tag DESC LIMIT 1 SELECT tag) ORDER BY id LIMIT 3 SELECT id;",
+    )
+    .unwrap();
+    let scalar_res = db
+        .execute_limited(&mut s, &scalar_stmt, &Params::new(), &limits)
+        .unwrap();
+    assert_eq!(numbers(scalar_res), [2, 12, 22]);
+
+    // Correlated subquery sharing table alias with outer must NOT be hoisted.
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET outer_t a SCAN WHERE a.id <= 4 AND EXISTS (GET inner_t b SCAN WHERE b.id = a.id AND b.tag = 1 SELECT b.id) ORDER BY a.id SELECT a.id;",
+        )),
+        [1, 4]
+    );
+
+    // 3VL NULL safety on hoisted NOT IN: any NULL in subquery makes NOT IN UNKNOWN -> 0 rows.
+    run(&db, &mut s, "PUT inner_t { id: 999, tag: NULL };");
+    assert!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET outer_t SCAN WHERE tag NOT IN (GET inner_t SCAN SELECT tag) SELECT id;",
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn indexed_fk_cascade_and_batched_nested_and_snapshot_reads() {
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE authors { id i64 PRIMARY KEY, code str UNIQUE };",
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE books { id i64 PRIMARY KEY, author_id i64 REFERENCES authors(id) ON DELETE CASCADE, author_code str REFERENCES authors(code) ON UPDATE CASCADE, rating i64, published bool, INDEX by_author_rating (author_id, rating), INDEX by_code (author_code) };",
+    );
+    for a in 1..=15 {
+        run(
+            &db,
+            &mut s,
+            &format!("PUT authors {{ id: {a}, code: 'a{a}' }};"),
+        );
+        for k in 0..4 {
+            let bid = a * 10 + k;
+            let published = k != 0;
+            run(
+                &db,
+                &mut s,
+                &format!(
+                    "PUT books {{ id: {bid}, author_id: {a}, author_code: 'a{a}', rating: {}, published: {published} }};",
+                    k * 10
+                ),
+            );
+        }
+    }
+
+    // Batched nested projection across 15 authors + lightweight autocommit snapshot read.
+    let snap_limits = QueryLimits::new(512 * 1024, 512 * 1024, 50_000);
+    let nested_stmt = parse_statement(
+        "GET authors SCAN ORDER BY id SELECT id, books(WHERE published = true ORDER BY rating DESC LIMIT 2) { id };",
+    )
+    .unwrap();
+    let (rows, _) = page(
+        db.execute_limited(&mut s, &nested_stmt, &Params::new(), &snap_limits)
+            .unwrap(),
+    );
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows[0][0], Value::I64(1));
+    let Value::NestedRows(ref first_books) = rows[0][1] else {
+        panic!("expected nested rows");
+    };
+    assert_eq!(
+        first_books
+            .iter()
+            .map(|r| r.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::I64(13), Value::I64(12)]
+    );
+
+    // Indexed ON UPDATE CASCADE + ON DELETE CASCADE using precomputed incoming FKs.
+    run(
+        &db,
+        &mut s,
+        "UPDATE authors WHERE id = 1 SET code = 'a1_new';",
+    );
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET books WHERE author_code = 'a1_new' ORDER BY id SELECT id;",
+        )),
+        [10, 11, 12, 13]
+    );
+    run(&db, &mut s, "DELETE authors WHERE id = 1;");
+    assert!(numbers(run(&db, &mut s, "GET books WHERE author_id = 1 SELECT id;",)).is_empty());
+    assert_eq!(
+        numbers(run(&db, &mut s, "GET books SCAN SELECT COUNT(*);")),
+        [56]
+    );
+}

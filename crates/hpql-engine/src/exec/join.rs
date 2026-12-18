@@ -33,6 +33,18 @@ fn lookup<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType
         .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
 }
 
+fn lookup_any<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType)> {
+    if let Some(found) = lookup(tbl, column) {
+        return Some(found);
+    }
+    let col = tbl.columns.iter().find(|c| c.name == column)?;
+    // Any index whose leading column matches supports exact prefix probes when PK order is not required.
+    Engine::all_indexes(tbl)
+        .into_iter()
+        .find(|idx| idx.columns.first().is_some_and(|(c, _)| c == column))
+        .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
+}
+
 pub(super) fn has_index(tbl: &TableDef, column: &str) -> bool {
     lookup(tbl, column).is_some()
 }
@@ -171,7 +183,30 @@ pub(super) fn children(
     column: &str,
     value: &Value,
 ) -> Result<Vec<RowMap>, HpqlError> {
-    let Some((access, target)) = lookup(table, column) else {
+    children_with_lookup(view, db, table, column, value, lookup(table, column))
+}
+
+/// Fetches child rows matching `column = value`, utilizing PK, single-column,
+/// or leading-column composite indexes (order-independent, for FK enforcement).
+pub(super) fn children_any_index(
+    view: &dyn ReadView,
+    db: &str,
+    table: &TableDef,
+    column: &str,
+    value: &Value,
+) -> Result<Vec<RowMap>, HpqlError> {
+    children_with_lookup(view, db, table, column, value, lookup_any(table, column))
+}
+
+fn children_with_lookup(
+    view: &dyn ReadView,
+    db: &str,
+    table: &TableDef,
+    _column: &str,
+    value: &Value,
+    resolved: Option<(Lookup, &ColumnType)>,
+) -> Result<Vec<RowMap>, HpqlError> {
+    let Some((access, target)) = resolved else {
         return Engine::scan_table_rows(view, db, table);
     };
     // A foreign key can use semantic equality across representations (e.g.
@@ -186,6 +221,39 @@ pub(super) fn children(
         &access,
         &[probe_key(value, target, &access)],
     )
+}
+
+/// Fetches candidate child rows for a batch of parent keys in one multi-lookup
+/// (eliminating N+1 storage reads in nested relation projections).
+pub(super) fn children_batch(
+    view: &dyn ReadView,
+    db: &str,
+    table: &TableDef,
+    column: &str,
+    values: &[&Value],
+) -> Result<Vec<RowMap>, HpqlError> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some((access, target)) = lookup(table, column) else {
+        return Engine::scan_table_rows(view, db, table);
+    };
+    let mut keys = HashSet::with_capacity(values.len());
+    for &value in values {
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        if !compatible_for_probe(target, value) {
+            return Engine::scan_table_rows(view, db, table);
+        }
+        charge(48 + heap_bytes(value), 1)?;
+        keys.insert(probe_key(value, target, &access));
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_vec: Vec<Vec<u8>> = keys.into_iter().collect();
+    fetch(view, db, table, &access, &key_vec)
 }
 
 fn comma_join(q: &GetQuery) -> Option<&JoinClause> {
