@@ -159,10 +159,14 @@ def exercise(binaries, tmp):
         if status["ready"] or status["metrics"]["disk_rejected_writes"] < 1 or "durable" not in value:
             raise RuntimeError("disk reserve or readiness failed")
 
+    if not (tmp / "system.hpqldb").is_file() or not (tmp / "databases" / "site.hpqldb").is_file():
+        raise RuntimeError("expected isolated system.hpqldb and per-database site.hpqldb files")
     archive = tmp / "snapshot.hpqlbak"
-    run(hpql, "--local", tmp / "hpql.hpqldb", "--key-file", key, "backup", archive, env=env)
-    restored = tmp / "restored.hpqldb"
-    run(hpql, "--local", restored, "--key-file", key, "restore", archive, env=env)
+    run(hpql, "--local", tmp, "--key-file", key, "backup", archive, env=env)
+    restored = tmp / "restored-dir"
+    run(hpql, "--local", restored, "--key-file", key, "restore", "--multi-db", archive, env=env)
+    if not (restored / "system.hpqldb").is_file() or not (restored / "databases" / "site.hpqldb").is_file():
+        raise RuntimeError("multi-db restore did not produce isolated per-database files")
     value = run(hpql, "--local", restored, "--key-file", key, "-d", "site",
                 "query", "GET notes WHERE id=1 SELECT title;", env=env)
     if "durable" not in value or "discard" in value:
@@ -175,7 +179,7 @@ def exercise(binaries, tmp):
     value = run(*local, "GET typed WHERE id=1 SELECT n,mode,tag;", env=env)
     if not all(item in value for item in ("4294967295", "-32768", "ok")):
         raise RuntimeError("restore lost typed values")
-    print("Release smoke tests passed, including offline backup and restore.")
+    print("Release smoke tests passed, including multi-DB offline backup and restore.")
 
 
 def smoke(binaries):

@@ -171,6 +171,8 @@ pub struct HealthStatus {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_databases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<ServerMetrics>,
 }

@@ -842,6 +842,45 @@ struct WireTransaction {
     read_only: bool,
 }
 
+async fn handle_health_frame(
+    engine: &Arc<Engine>,
+    session: &mut Option<Session>,
+    frame: Frame,
+    policy: &ServerLimits,
+) -> Result<Frame, HpqlError> {
+    if frame.stream_id != 0 || frame.flags != 0 || !matches!(frame.payload.as_ref(), [] | [1]) {
+        return Err(HpqlError::Wire("invalid health request".into()));
+    }
+    let metrics = !frame.payload.is_empty();
+    let owned = session.take().ok_or(HpqlError::AuthFailed)?;
+    if !owned.is_authenticated() {
+        return Err(HpqlError::AuthFailed);
+    }
+    let eng = Arc::clone(engine);
+    let (returned, health_res) = tokio::task::spawn_blocking(move || {
+        let res = eng.check_health(&owned, metrics);
+        (owned, res)
+    })
+    .await
+    .map_err(|e| HpqlError::Storage(e.to_string()))?;
+    *session = Some(returned);
+    let ready = health_res? && !policy.connections.is_stopping();
+    Frame::from_json(
+        frame.stream_id,
+        Opcode::HealthStatus,
+        &hpql_wire::HealthStatus {
+            ready,
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            degraded_databases: engine
+                .degraded_databases()
+                .into_iter()
+                .map(|(db, _)| db)
+                .collect(),
+            metrics: metrics.then(|| policy.metrics()),
+        },
+    )
+}
+
 async fn dispatch_frame(
     engine: &Arc<Engine>,
     session: &mut Option<Session>,
@@ -859,34 +898,7 @@ async fn dispatch_frame(
             flags: 0,
             payload: frame.payload,
         }),
-        Opcode::Health => {
-            if stream_id != 0 || frame.flags != 0 || !matches!(frame.payload.as_ref(), [] | [1]) {
-                return Err(HpqlError::Wire("invalid health request".into()));
-            }
-            let metrics = !frame.payload.is_empty();
-            let owned = session.take().ok_or(HpqlError::AuthFailed)?;
-            if !owned.is_authenticated() {
-                return Err(HpqlError::AuthFailed);
-            }
-            let eng = Arc::clone(engine);
-            let (returned, health_res) = tokio::task::spawn_blocking(move || {
-                let res = eng.check_health(&owned, metrics);
-                (owned, res)
-            })
-            .await
-            .map_err(|e| HpqlError::Storage(e.to_string()))?;
-            *session = Some(returned);
-            let ready = health_res? && !policy.connections.is_stopping();
-            Frame::from_json(
-                stream_id,
-                Opcode::HealthStatus,
-                &hpql_wire::HealthStatus {
-                    ready,
-                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                    metrics: metrics.then(|| policy.metrics()),
-                },
-            )
-        }
+        Opcode::Health => handle_health_frame(engine, session, frame, policy).await,
         Opcode::Query => {
             limits::check_json(&frame.payload)?;
             let req = frame.decode_json()?;

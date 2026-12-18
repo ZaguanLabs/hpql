@@ -42,6 +42,12 @@ impl MasterKey {
         Self(bytes)
     }
 
+    /// Explicitly creates an independent zeroizing copy of this key.
+    #[must_use]
+    pub const fn duplicate(&self) -> Self {
+        Self(self.0)
+    }
+
     /// Generates a fresh cryptographically random 256-bit master key.
     #[must_use]
     pub fn generate() -> Self {

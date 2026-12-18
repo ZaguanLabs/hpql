@@ -22,10 +22,12 @@ use hpql_client::{Client, ClientConfig, Endpoint};
 use hpql_crypto::MasterKey;
 use hpql_engine::{Engine, Params, QueryResult, Session};
 use hpql_lang::{parse_program, split_statements, tokenize};
-use hpql_storage::RedbStorage;
+use hpql_storage::{MultiDbStorage, RedbStorage, StorageEngine};
 use hpql_wire::QueryResponse;
 
-use crate::backup::{create_backup, restore_backup};
+use crate::backup::{
+    create_backup, migrate_single_to_multi_db, restore_backup, restore_backup_multi_db,
+};
 use crate::codegen_ts::generate_typescript;
 use crate::dump::{
     DumpOptions, dump_table_ndjson, dump_to_hpql, dump_to_mariadb_local, dump_to_mariadb_remote,
@@ -161,9 +163,18 @@ enum Command {
         #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
         backup_key_file: Option<PathBuf>,
     },
-    /// Restore a verified HPQLBAK3, HPQLBAK2 or legacy HPQLBAK1 archive to an offline database.
+    /// Restore a verified HPQLBAK4, HPQLBAK3, HPQLBAK2 or legacy HPQLBAK1 archive to an offline database.
     Restore(RestoreArgs),
-    /// Compact an offline `--local` encrypted database file in place to reclaim `CoW` slack pages.
+    /// Split a legacy single-file `.hpqldb` into an isolated multi-database data directory.
+    MigrateLayout {
+        /// Path to the legacy single-file `.hpqldb` source database (never modified).
+        #[arg(long)]
+        from: PathBuf,
+        /// Path to the new multi-database data directory (must not exist yet).
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Compact an offline `--local` encrypted database (or multi-DB directory) in place.
     Compact,
     /// Generate typed client bindings (`ts`).
     Codegen {
@@ -247,19 +258,43 @@ fn load_key(key_file: Option<&Path>) -> Result<MasterKey> {
         .with_context(|| format!("failed to read 32-byte master key `{}`", path.display()))
 }
 
+fn open_local_storage(
+    db_path: &Path,
+    key: &MasterKey,
+    existing_only: bool,
+) -> Result<Arc<dyn StorageEngine>> {
+    if MultiDbStorage::is_multi_db_dir(db_path) {
+        return Ok(Arc::new(MultiDbStorage::open_existing(db_path, key)?));
+    }
+    if db_path.is_dir() {
+        if existing_only {
+            bail!(
+                "directory `{}` does not contain a `system.hpqldb` database",
+                db_path.display()
+            );
+        }
+        return Ok(Arc::new(MultiDbStorage::open_encrypted(
+            db_path,
+            key,
+            64 << 20,
+        )?));
+    }
+    let store = if existing_only {
+        RedbStorage::open_existing(db_path, key)?
+    } else {
+        RedbStorage::open_encrypted(db_path, key)?
+    };
+    Ok(Arc::new(store))
+}
+
 fn open_local_engine(args: &CliArgs) -> Result<(Engine, Session)> {
     let db_path = args
         .local
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--local path not provided"))?;
     let key = load_key(args.key_file.as_deref())?;
-    let storage = Arc::new(
-        if matches!(args.command, Command::Dump { .. } | Command::Backup { .. }) {
-            RedbStorage::open_existing(db_path, &key)?
-        } else {
-            RedbStorage::open_encrypted(db_path, &key)?
-        },
-    );
+    let existing_only = matches!(args.command, Command::Dump { .. } | Command::Backup { .. });
+    let storage = open_local_storage(db_path, &key, existing_only)?;
     let engine = Engine::open(storage)?;
     let mut session = Session::default();
     if let Some(db) = &args.database {
@@ -929,6 +964,9 @@ struct RestoreArgs {
     /// Replace an existing offline HPQL database after verification.
     #[arg(long, default_value_t = false)]
     force: bool,
+    /// Restore into a fresh multi-database data directory (`system.hpqldb` + `databases/*.hpqldb`).
+    #[arg(long, default_value_t = false, conflicts_with = "force")]
+    multi_db: bool,
 }
 
 fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
@@ -937,7 +975,7 @@ fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
     let schema_from = restore.schema_from.as_deref();
     let schema_key_file = restore.schema_key_file.as_deref();
     let target_db = args.local.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("specify `--local <target.hpqldb> --key-file <key>` to restore a backup")
+        anyhow::anyhow!("specify `--local <target> --key-file <key>` to restore a backup")
     })?;
     let target_key = load_key(args.key_file.as_deref())?;
     let bak_key = backup_key_file.map(|p| load_key(Some(p))).transpose()?;
@@ -947,7 +985,7 @@ fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
             .as_deref()
             .context("schema migration requires --database")?;
         let key = load_key(schema_key_file.or(args.key_file.as_deref()))?;
-        let source = Engine::open(Arc::new(RedbStorage::open_existing(path, &key)?))?;
+        let source = Engine::open(open_local_storage(path, &key, true)?)?;
         Some(
             source
                 .snapshot()?
@@ -960,15 +998,26 @@ fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
     } else {
         None
     };
-    let summary = restore_backup(
-        target_db,
-        &target_key,
-        backup_path,
-        Some(bak_key.as_ref().unwrap_or(&target_key)),
-        restore.force,
-        restore.allow_plaintext,
-        reference.as_ref(),
-    )?;
+    let summary = if restore.multi_db {
+        restore_backup_multi_db(
+            target_db,
+            &target_key,
+            backup_path,
+            Some(bak_key.as_ref().unwrap_or(&target_key)),
+            restore.allow_plaintext,
+            reference.as_ref(),
+        )?
+    } else {
+        restore_backup(
+            target_db,
+            &target_key,
+            backup_path,
+            Some(bak_key.as_ref().unwrap_or(&target_key)),
+            restore.force,
+            restore.allow_plaintext,
+            reference.as_ref(),
+        )?
+    };
     if let Some(changes) = summary.changes {
         println!(
             "Updated {} defaults, {} types and {} nullability declarations",
@@ -1157,6 +1206,7 @@ async fn main() -> Result<()> {
             backup_key_file,
         } => handle_backup(&args, output, *no_encrypt, backup_key_file.as_deref())?,
         Command::Restore(restore) => handle_restore(&args, restore)?,
+        Command::MigrateLayout { from, to } => handle_migrate_layout(&args, from, to)?,
         Command::Compact => handle_compact(&args)?,
         Command::Codegen {
             target,
@@ -1185,16 +1235,45 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn handle_migrate_layout(args: &CliArgs, from: &Path, to: &Path) -> Result<()> {
+    let key = load_key(args.key_file.as_deref())?;
+    let started = Instant::now();
+    let summary = migrate_single_to_multi_db(from, to, &key)?;
+    println!(
+        "Migrated `{}` -> multi-DB directory `{}` in {:.2}s ({} databases, {} tables, {} rows)",
+        from.display(),
+        to.display(),
+        started.elapsed().as_secs_f64(),
+        summary.databases,
+        summary.tables,
+        summary.rows
+    );
+    Ok(())
+}
+
 fn handle_compact(args: &CliArgs) -> Result<()> {
     let db_path = args
         .local
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("`hpql compact` requires `--local <db-file>`"))?;
+        .ok_or_else(|| anyhow::anyhow!("`hpql compact` requires `--local <db-file-or-dir>`"))?;
     let key = load_key(args.key_file.as_deref())?;
+    let started = Instant::now();
+    if MultiDbStorage::is_multi_db_dir(db_path) {
+        let results = MultiDbStorage::compact_dir(db_path, &key, args.database.as_deref())?;
+        for (name, changed) in &results {
+            println!("  compacted `{name}` (changed={changed})");
+        }
+        println!(
+            "Compacted {} database file(s) in `{}` in {:.3}s",
+            results.len(),
+            db_path.display(),
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
     let before = fs::metadata(db_path)
         .with_context(|| format!("failed to stat `{}`", db_path.display()))?
         .len();
-    let started = Instant::now();
     let compacted = RedbStorage::compact_encrypted(db_path, &key)?;
     let after = fs::metadata(db_path)?.len();
     #[allow(clippy::cast_precision_loss)]

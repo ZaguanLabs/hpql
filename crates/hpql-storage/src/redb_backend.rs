@@ -126,8 +126,30 @@ impl RedbStorage {
         minimum_free_bytes: u64,
     ) -> Result<Self, HpqlError> {
         let disk = Arc::new(DiskReserve::new(path, minimum_free_bytes)?);
+        Self::open_encrypted_with_disk(path, master_key, cache_bytes, Some(disk))
+    }
+
+    pub(crate) fn open_encrypted_with_disk(
+        path: &Path,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        disk: Option<Arc<DiskReserve>>,
+    ) -> Result<Self, HpqlError> {
         let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
-        Self::start_writer(db, Some(disk))
+        Self::start_writer(db, disk)
+    }
+
+    pub(crate) fn open_existing_with_disk(
+        path: &Path,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        disk: Option<Arc<DiskReserve>>,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::existing(path, master_key),
+            cache_bytes,
+        )?;
+        Self::start_writer(db, disk)
     }
 
     pub fn disk_reserve(&self) -> Option<Arc<DiskReserve>> {

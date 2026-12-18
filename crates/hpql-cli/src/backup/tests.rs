@@ -498,3 +498,107 @@ fn incompatible_reference_or_rows_never_publish() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn migrate_single_file_to_multi_db_backup_restore_and_fault_quarantine() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let legacy = dir.path().join("legacy.hpqldb");
+    let multi_dir = dir.path().join("multi-data");
+
+    {
+        let engine = Engine::open(Arc::new(RedbStorage::open_encrypted(&legacy, &key)?))?;
+        let mut s = Session::default();
+        let p = Params::new();
+        for sql in [
+            "CREATE DATABASE app;",
+            "CREATE DATABASE analytics;",
+            "CREATE USER 'worker'@'localhost' IDENTIFIED BY 'secret-pw-123';",
+            "GRANT READ, WRITE ON app.* TO 'worker'@'localhost';",
+            "USE app;",
+            "TABLE items { id i64 PRIMARY KEY AUTO_INCREMENT, tag str, INDEX by_tag(tag) };",
+            "PUT items { tag: 'alpha' }, { tag: 'beta' };",
+            "USE analytics;",
+            "TABLE events { id i64 PRIMARY KEY, kind str, INDEX by_kind(kind) };",
+            "PUT events { id: 10, kind: 'click' };",
+        ] {
+            engine.execute_str(&mut s, sql, &p)?;
+        }
+    }
+
+    let summary = migrate_single_to_multi_db(&legacy, &multi_dir, &key)?;
+    assert_eq!(summary.databases, 3);
+    assert_eq!(summary.tables, 2);
+    assert_eq!(summary.rows, 3);
+    assert!(legacy.is_file());
+
+    let sys_file = multi_dir.join(hpql_storage::SYSTEM_DB_FILE);
+    let app_file = multi_dir
+        .join(hpql_storage::DATABASES_DIR)
+        .join("app.hpqldb");
+    let ana_file = multi_dir
+        .join(hpql_storage::DATABASES_DIR)
+        .join("analytics.hpqldb");
+    assert_eq!(&std::fs::read(&sys_file)?[..8], b"HPQLENC2");
+    assert_eq!(&std::fs::read(&app_file)?[..8], b"HPQLENC2");
+    assert_eq!(&std::fs::read(&ana_file)?[..8], b"HPQLENC2");
+    assert_ne!(
+        &std::fs::read(&app_file)?[8..24],
+        &std::fs::read(&ana_file)?[8..24]
+    );
+
+    // Backup from multi-DB directory and restore into a fresh multi-DB directory.
+    let archive = dir.path().join("multi.hpqlbak");
+    {
+        let multi = Engine::open(Arc::new(MultiDbStorage::open_existing(&multi_dir, &key)?))?;
+        let bak = create_backup(&multi, &archive, Some(&key))?;
+        assert_eq!(bak.databases, 3);
+        assert_eq!(bak.rows, 3);
+    }
+    let restored_dir = dir.path().join("restored-multi");
+    let res = restore_backup_multi_db(&restored_dir, &key, &archive, Some(&key), false, None)?;
+    assert_eq!(res.databases, 3);
+    assert_eq!(res.rows, 3);
+
+    // Corrupt `analytics.hpqldb` inside `restored_dir`: `app` and `system` MUST stay online!
+    let corrupt_ana = restored_dir
+        .join(hpql_storage::DATABASES_DIR)
+        .join("analytics.hpqldb");
+    let mut raw = std::fs::read(&corrupt_ana)?;
+    for b in &mut raw[..64] {
+        *b ^= 0xFF;
+    }
+    std::fs::write(&corrupt_ana, &raw)?;
+
+    let reopened = Engine::open(Arc::new(MultiDbStorage::open_existing(
+        &restored_dir,
+        &key,
+    )?))?;
+    assert_eq!(reopened.degraded_databases().len(), 1);
+    assert_eq!(reopened.degraded_databases()[0].0, "analytics");
+
+    let mut s = Session::default();
+    let p = Params::new();
+    reopened.execute_str(&mut s, "USE app;", &p)?;
+    reopened.execute_str(&mut s, "PUT items { tag: 'gamma' };", &p)?;
+    let QueryResult::Rows { rows, .. } =
+        reopened.execute_str(&mut s, "GET items WHERE tag = 'gamma' SELECT id;", &p)?
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values, vec![Value::I64(3)]);
+
+    // Queries against the quarantined DB fail cleanly, and DROP DATABASE cleans it up.
+    reopened.execute_str(&mut s, "USE analytics;", &p)?;
+    assert!(
+        reopened
+            .execute_str(&mut s, "GET events WHERE kind = 'click' SELECT id;", &p)
+            .is_err()
+    );
+    reopened.execute_str(&mut s, "USE default;", &p)?;
+    reopened.execute_str(&mut s, "DROP DATABASE analytics;", &p)?;
+    assert!(!corrupt_ana.exists());
+    assert!(reopened.degraded_databases().is_empty());
+    Ok(())
+}

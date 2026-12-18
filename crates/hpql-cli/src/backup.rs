@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hpql_core::HpqlError;
 use hpql_crypto::{MasterKey, PageCipher};
 use hpql_engine::{Catalog, Engine, RowMap, exec::Snapshot};
-use hpql_storage::RedbStorage;
+use hpql_storage::{MultiDbStorage, RedbStorage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::output::Output;
@@ -386,6 +386,137 @@ pub(crate) fn restore_backup(
     RedbStorage::verify_staged(staged.file.path(), target_db_key)?;
     staged.publish()?;
     Ok(summary)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MigrateSummary {
+    pub databases: usize,
+    pub tables: usize,
+    pub rows: usize,
+}
+
+fn prepare_staging_dir(target_dir: &Path) -> Result<tempfile::TempDir> {
+    ensure!(
+        !target_dir.try_exists()?,
+        "target directory `{}` already exists",
+        target_dir.display()
+    );
+    let parent = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create parent directory `{}`", parent.display()))?;
+    let staged = tempfile::Builder::new()
+        .prefix(".hpql-stage-")
+        .tempdir_in(parent)
+        .context("failed to create staging directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(staged)
+}
+
+fn publish_staging_dir(staged: tempfile::TempDir, target_dir: &Path) -> Result<()> {
+    let staged_path = staged.keep();
+    if let Err(err) = std::fs::rename(&staged_path, target_dir) {
+        let _ = std::fs::remove_dir_all(&staged_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to publish `{}` -> `{}`",
+                staged_path.display(),
+                target_dir.display()
+            )
+        });
+    }
+    if let Some(parent) = target_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Restores a backup archive into a fresh multi-database directory (`system.hpqldb` + `databases/*.hpqldb`).
+pub(crate) fn restore_backup_multi_db(
+    target_dir: &Path,
+    target_db_key: &MasterKey,
+    backup_path: &Path,
+    backup_key: Option<&MasterKey>,
+    allow_plaintext: bool,
+    reference: Option<&DatabaseMeta>,
+) -> Result<RestoreSummary> {
+    ensure!(
+        reference.is_none() || !allow_plaintext,
+        "schema migration requires an encrypted archive"
+    );
+    let source = File::open(backup_path)
+        .with_context(|| format!("failed to open backup `{}`", backup_path.display()))?;
+    ensure!(
+        source.metadata()?.is_file(),
+        "expected a regular backup file"
+    );
+    let mut reader = BufReader::new(source);
+    let mut magic = [0; 8];
+    reader
+        .read_exact(&mut magic)
+        .context("truncated backup header")?;
+    let staged = prepare_staging_dir(target_dir)?;
+    let summary = {
+        let storage = MultiDbStorage::open_encrypted(staged.path(), target_db_key, 128 << 20)?;
+        let engine = Engine::open(Arc::new(storage))?;
+        let summary = match &magic {
+            MAGIC | V3_MAGIC | V2_MAGIC => restore_stream(
+                &engine,
+                &mut reader,
+                backup_key.context("missing backup key")?,
+                magic,
+                reference,
+            )?,
+            LEGACY_MAGIC => {
+                restore_legacy(&engine, &mut reader, backup_key, allow_plaintext, reference)?
+            }
+            _ => bail!("invalid backup header"),
+        };
+        ensure!(reader.read(&mut [0])? == 0, "trailing bytes after backup");
+        summary
+    };
+    MultiDbStorage::verify_staged_dir(staged.path(), target_db_key)?;
+    publish_staging_dir(staged, target_dir)?;
+    Ok(summary)
+}
+
+/// Streams a legacy single-file `.hpqldb` database into a verified multi-DB directory
+/// (`system.hpqldb` + `databases/<db>.hpqldb`), leaving the source file untouched.
+pub(crate) fn migrate_single_to_multi_db(
+    from_file: &Path,
+    to_dir: &Path,
+    key: &MasterKey,
+) -> Result<MigrateSummary> {
+    ensure!(
+        from_file.is_file(),
+        "source `{}` must be an existing legacy .hpqldb file",
+        from_file.display()
+    );
+    let staged = prepare_staging_dir(to_dir)?;
+    let (databases, tables, rows) = {
+        let src_engine = Engine::open(Arc::new(RedbStorage::open_existing(from_file, key)?))?;
+        let snapshot = src_engine.snapshot()?;
+        let db_count = snapshot.catalog().databases.len();
+        let dst_storage = MultiDbStorage::open_encrypted(staged.path(), key, 128 << 20)?;
+        let dst_engine = Engine::open(Arc::new(dst_storage))?;
+        let (tables, rows) = dst_engine.migrate_from_snapshot(&snapshot)?;
+        (db_count, tables, rows)
+    };
+    MultiDbStorage::verify_staged_dir(staged.path(), key)?;
+    publish_staging_dir(staged, to_dir)?;
+    Ok(MigrateSummary {
+        databases,
+        tables,
+        rows,
+    })
 }
 
 /// Deterministic 64-bit FNV-1a checksum for fast archive corruption detection.

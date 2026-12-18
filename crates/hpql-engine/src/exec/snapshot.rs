@@ -149,6 +149,9 @@ impl Engine {
             (current.clone(), generation)
         };
         self.invalidate_all_table_cache();
+        for db in catalog.databases.keys() {
+            self.storage.create_database(db)?;
+        }
         let mut counts = (0, 0);
         for (db, meta) in &catalog.databases {
             for (name, table) in &meta.tables {
@@ -162,6 +165,65 @@ impl Engine {
                     }
                     // A table can precede its parents, including in cyclic schemas.
                     counts.1 += self.insert_chunk(db, name, rows, generation, false)?;
+                }
+            }
+        }
+        let tx = self.storage.begin_transaction()?;
+        let view = tx.snapshot();
+        for (db, meta) in &catalog.databases {
+            for (name, table) in &meta.tables {
+                if table.columns.iter().any(|c| c.foreign_key.is_some()) {
+                    view.visit(&Self::data_table_name(db, name), &mut |_, raw| {
+                        let row = decode_row_for_table(table, raw)?;
+                        self.verify_foreign_keys(view, db, table, &row)
+                    })?;
+                }
+            }
+        }
+        self.rebuild_vector_indexes()?;
+        Ok(counts)
+    }
+
+    /// Streams a verified logical [`Snapshot`] into a fresh staging engine in bounded chunks.
+    pub fn migrate_from_snapshot(&self, snapshot: &Snapshot) -> Result<(usize, usize), HpqlError> {
+        const CHUNK_ROWS: usize = 1024;
+        let mut catalog = snapshot.catalog().clone();
+        validate_catalog(&catalog)?;
+        catalog.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| invalid("ddl lock poisoned"))?;
+        let (catalog, generation) = {
+            let mut current = self
+                .catalog
+                .write()
+                .map_err(|_| invalid("catalog lock poisoned"))?;
+            if *current != Catalog::default() {
+                return Err(invalid("migration requires a fresh staging database"));
+            }
+            let generation = self.commit_catalog_locked(&mut current, catalog)?;
+            (current.clone(), generation)
+        };
+        self.invalidate_all_table_cache();
+        for db in catalog.databases.keys() {
+            self.storage.create_database(db)?;
+        }
+        let mut counts = (0usize, 0usize);
+        for (db, meta) in &catalog.databases {
+            for name in meta.tables.keys() {
+                counts.0 += 1;
+                let mut batch = Vec::with_capacity(CHUNK_ROWS);
+                snapshot.visit_rows(db, name, |row| {
+                    batch.push(row);
+                    if batch.len() >= CHUNK_ROWS {
+                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(CHUNK_ROWS));
+                        counts.1 += self.insert_chunk(db, name, chunk, generation, false)?;
+                    }
+                    Ok(())
+                })?;
+                if !batch.is_empty() {
+                    counts.1 += self.insert_chunk(db, name, batch, generation, false)?;
                 }
             }
         }

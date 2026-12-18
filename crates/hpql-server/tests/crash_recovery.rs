@@ -12,7 +12,7 @@ use hpql_client::{Client, ClientConfig, Endpoint};
 use hpql_core::Value;
 use hpql_crypto::MasterKey;
 use hpql_engine::{Engine, QueryResult, Session};
-use hpql_storage::{RedbStorage, ReplacementGuard};
+use hpql_storage::{MultiDbStorage, RedbStorage, ReplacementGuard, SYSTEM_DB_FILE};
 use tokio::io::AsyncReadExt;
 
 struct Server(Child);
@@ -72,12 +72,12 @@ async fn start(dir: &tempfile::TempDir, key: &MasterKey) -> anyhow::Result<(Serv
 #[tokio::test]
 async fn kill_preserves_acknowledged_commit_but_discards_open_transaction() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let db = dir.path().join("hpql.hpqldb");
+    let sys_db = dir.path().join(SYSTEM_DB_FILE);
     let key = MasterKey::generate();
     let (mut child, config) = start(&dir, &key).await?;
     let mut client = Client::connect(&config).await?;
-    assert!(RedbStorage::open_existing(&db, &key).is_err());
-    assert!(ReplacementGuard::acquire(&db).is_err());
+    assert!(RedbStorage::open_existing(&sys_db, &key).is_err());
+    assert!(ReplacementGuard::acquire(&sys_db).is_err());
     for sql in [
         "TABLE notes { id i64 PRIMARY KEY, title str UNIQUE };",
         "BEGIN;",
@@ -92,7 +92,7 @@ async fn kill_preserves_acknowledged_commit_but_discards_open_transaction() -> a
     }
     child.0.kill()?;
     child.0.wait()?;
-    let engine = Engine::open(Arc::new(RedbStorage::open_existing(&db, &key)?))?;
+    let engine = Engine::open(Arc::new(MultiDbStorage::open_existing(dir.path(), &key)?))?;
     let mut session = Session::default();
     for (title, id) in [("saved", 1), ("also-saved", 2)] {
         let QueryResult::Rows { rows, .. } = engine.execute_str(
@@ -193,8 +193,7 @@ async fn kill_during_group_commits_keeps_rows_counters_and_indexes_in_sync() -> 
     for job in jobs {
         acknowledgements.push(job.await??);
     }
-    let db = dir.path().join("hpql.hpqldb");
-    let engine = Engine::open(Arc::new(RedbStorage::open_existing(&db, &key)?))?;
+    let engine = Engine::open(Arc::new(MultiDbStorage::open_existing(dir.path(), &key)?))?;
     verify_recovery(&engine, acknowledgements)
 }
 
@@ -319,8 +318,7 @@ async fn terminate_releases_idle_locks_and_replies_to_the_waiting_writer() -> an
     ] {
         assert!(!log.contains(token));
     }
-    let db = dir.path().join("hpql.hpqldb");
-    let engine = Engine::open(Arc::new(RedbStorage::open_existing(&db, &key)?))?;
+    let engine = Engine::open(Arc::new(MultiDbStorage::open_existing(dir.path(), &key)?))?;
     let rows = engine.export_table_rows("default", "notes")?;
     assert_eq!(rows.len(), 1);
     assert_eq!(

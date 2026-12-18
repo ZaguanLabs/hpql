@@ -9,6 +9,7 @@
 mod disk;
 pub use disk::DiskReserve;
 pub mod encrypted;
+pub mod multi_db;
 pub mod redb_backend;
 mod transaction;
 pub mod vector;
@@ -18,6 +19,9 @@ pub use transaction::Transaction;
 use hpql_core::HpqlError;
 
 pub use encrypted::{EncryptedFileBackend, ReplacementGuard};
+pub use multi_db::{
+    DATABASES_DIR, LEGACY_DB_FILE, MultiDbStorage, SYSTEM_DB_FILE, storage_table_db,
+};
 pub use redb_backend::RedbStorage;
 pub use vector::FlatVectorIndex;
 
@@ -200,6 +204,11 @@ pub trait ReadView: Send + Sync {
         let all = self.scan_all(table)?;
         Ok(all.into_iter().skip(offset).take(limit).collect())
     }
+
+    #[doc(hidden)]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Key-value storage engine supporting ordered reads and atomic writes.
@@ -209,8 +218,36 @@ pub trait StorageEngine: ReadView {
         true
     }
 
+    /// Returns `true` when logical databases live in separate isolated storage files.
+    fn is_multi_db(&self) -> bool {
+        false
+    }
+
+    /// Returns `(database_name, reason)` for any database currently quarantined/degraded.
+    fn degraded_databases(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Ensures physical storage exists for logical database `db`.
+    fn create_database(&self, db: &str) -> Result<(), HpqlError> {
+        let _ = db;
+        Ok(())
+    }
+
+    /// Closes and removes physical storage for logical database `db`.
+    fn drop_database(&self, db: &str) -> Result<(), HpqlError> {
+        let _ = db;
+        Ok(())
+    }
+
     /// Pins the committed state used for the lifetime of a transaction.
     fn begin_transaction(&self) -> Result<Transaction, HpqlError>;
+
+    /// Pins the committed state for a transaction scoped to logical database `db`.
+    fn begin_db_transaction(&self, db: &str) -> Result<Transaction, HpqlError> {
+        let _ = db;
+        self.begin_transaction()
+    }
 
     /// Validates the read set and publishes all changes in the same writer transaction.
     fn commit(&self, tx: Transaction) -> Result<(), HpqlError>;

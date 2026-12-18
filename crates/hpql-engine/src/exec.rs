@@ -274,11 +274,37 @@ impl Engine {
             schema_commit_seq: AtomicU64::new(0),
             sequences: sequence::Sequences::default(),
         };
+        if engine.storage.is_multi_db() {
+            let degraded: BTreeSet<String> = engine
+                .storage
+                .degraded_databases()
+                .into_iter()
+                .map(|(db, _)| db)
+                .collect();
+            let dbs: Vec<String> = engine
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?
+                .databases
+                .keys()
+                .cloned()
+                .collect();
+            for db in dbs {
+                if !degraded.contains(&db) {
+                    let _ = engine.storage.create_database(&db);
+                }
+            }
+        }
         if needs_index_migration {
             engine.migrate_index_encoding()?;
         }
         engine.rebuild_vector_indexes()?;
         Ok(engine)
+    }
+
+    /// Returns `(database_name, reason)` for any quarantined/degraded databases.
+    pub fn degraded_databases(&self) -> Vec<(String, String)> {
+        self.storage.degraded_databases()
     }
 
     /// One-time automatic migration for legacy v0 catalogs: rebuilds all secondary indexes
@@ -720,7 +746,7 @@ impl Engine {
                 return Err(HpqlError::TransactionState("transaction already active"));
             }
             let generation = self.quiescent_generation()?;
-            session.tx = Some(self.start_tx(generation)?);
+            session.tx = Some(self.start_tx(&session.database, generation)?);
             return Ok(QueryResult::Message("TX BEGIN".into()));
         }
         if matches!(stmt, Commit) {
@@ -831,9 +857,10 @@ impl Engine {
         // A locking read may have waited for a prior writer. Pin its post-wait
         // snapshot only if we have not returned any reads yet.
         if first_lock && matches!(result, Err(HpqlError::TransactionConflict)) {
+            let db = session.database.clone();
             let tx = session.writer()?;
             tx.locks = Locks::new(Arc::clone(&self.locks));
-            tx.data = self.begin_watched_tx()?;
+            tx.data = self.begin_watched_tx(&db)?;
             result = self.execute_inner(session, stmt, params);
         }
         let tx = session.writer()?;
@@ -872,7 +899,7 @@ impl Engine {
         for _ in 0..8 {
             let seq_before = self.quiescent_seq()?;
             self.authorize(session, stmt)?;
-            let snap = self.storage.begin_transaction()?;
+            let snap = self.storage.begin_db_transaction(&session.database)?;
             if self.schema_commit_seq.load(Ordering::Acquire) != seq_before {
                 continue;
             }
@@ -921,7 +948,7 @@ impl Engine {
                     locks.lock(&session.database, table, &encode_key_value(&key))?;
                 }
             }
-            let tx = match self.start_tx_with_locks(locks, generation) {
+            let tx = match self.start_tx_with_locks(&session.database, locks, generation) {
                 Ok(tx) => tx,
                 Err(HpqlError::TransactionConflict) => continue,
                 Err(e) => return Err(e),
@@ -956,22 +983,23 @@ impl Engine {
         Ok(self.schema_generation.load(Ordering::Acquire))
     }
 
-    fn begin_watched_tx(&self) -> Result<hpql_storage::Transaction, HpqlError> {
-        let data = self.storage.begin_transaction()?;
+    fn begin_watched_tx(&self, db: &str) -> Result<hpql_storage::Transaction, HpqlError> {
+        let data = self.storage.begin_db_transaction(db)?;
         data.watch_key(crate::catalog::META_TABLE, crate::catalog::SCHEMA_GEN_KEY)?;
         Ok(data)
     }
 
-    fn start_tx(&self, expected_gen: u64) -> Result<ActiveTx, HpqlError> {
-        self.start_tx_with_locks(Locks::new(Arc::clone(&self.locks)), expected_gen)
+    fn start_tx(&self, db: &str, expected_gen: u64) -> Result<ActiveTx, HpqlError> {
+        self.start_tx_with_locks(db, Locks::new(Arc::clone(&self.locks)), expected_gen)
     }
 
     fn start_tx_with_locks(
         &self,
+        db: &str,
         locks: Arc<Locks>,
         expected_gen: u64,
     ) -> Result<ActiveTx, HpqlError> {
-        let data = self.begin_watched_tx()?;
+        let data = self.begin_watched_tx(db)?;
         if self.schema_generation.load(Ordering::Acquire) != expected_gen {
             return Err(HpqlError::TransactionConflict);
         }
@@ -1495,9 +1523,9 @@ impl Engine {
                     let index = Self::build_vector_index(tbl_def, &vidx.column, vidx.metric, &[])?;
                     indexes.push((vidx.column.clone(), index));
                 }
-                let tx = self.storage.begin_transaction()?;
+                let tx = self.storage.begin_db_transaction(db_name)?;
                 let data = Self::data_table_name(db_name, tbl_name);
-                tx.snapshot().visit(&data, &mut |key, value| {
+                let visit_res = tx.snapshot().visit(&data, &mut |key, value| {
                     let row = decode_row_for_table(tbl_def, value)?;
                     if !Self::is_expired(tbl_def, &row, now) {
                         for (column, index) in &indexes {
@@ -1507,7 +1535,13 @@ impl Engine {
                         }
                     }
                     Ok(())
-                })?;
+                });
+                if let Err(err) = visit_res {
+                    if self.storage.is_multi_db() {
+                        continue;
+                    }
+                    return Err(err);
+                }
                 for (column, index) in indexes {
                     rebuilt.insert((db_name.clone(), tbl_name.clone(), column), index);
                 }
@@ -1538,6 +1572,7 @@ impl Engine {
                 "database `{name}` already exists"
             )));
         }
+        self.storage.create_database(name)?;
         let mut next = cat.clone();
         next.databases.insert(
             name.to_owned(),
@@ -1603,6 +1638,24 @@ impl Engine {
             };
             db.tables.values().cloned().collect()
         };
+        if self.storage.is_multi_db() {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let mut next = cat.clone();
+            next.databases.remove(name);
+            self.commit_catalog_locked(&mut cat, next)?;
+            self.invalidate_table_cache(name, None);
+            self.vectors
+                .write()
+                .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
+                .retain(|(db, _, _), _| db != name);
+            drop(cat);
+            self.sequences.invalidate(name, None);
+            self.storage.drop_database(name)?;
+            return Ok(QueryResult::Message(format!("DROPPED DATABASE `{name}`")));
+        }
         for attempt in 0..8u64 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
@@ -1644,6 +1697,11 @@ impl Engine {
     }
 
     fn exec_use_db(&self, session: &mut Session, name: &str) -> Result<QueryResult, HpqlError> {
+        if session.in_transaction() && session.database != name {
+            return Err(HpqlError::TransactionState(
+                "cannot switch databases inside an active transaction",
+            ));
+        }
         let cat = self
             .catalog
             .read()
@@ -2800,7 +2858,7 @@ impl Engine {
         }
         let tbl = self.get_table(db, table_name)?;
         let pk_col = Self::pk_col(&tbl)?;
-        let mut tx = self.start_tx(generation)?;
+        let mut tx = self.start_tx(db, generation)?;
         let count = raw_rows.len();
         let mut max_auto_pk: Option<i64> = None;
 
@@ -3094,7 +3152,7 @@ impl Engine {
                     .data
                     .is_current(self.storage.as_ref(), &table, &pk_bytes)?
                 {
-                    tx.data = self.begin_watched_tx()?;
+                    tx.data = self.begin_watched_tx(&db)?;
                 }
             }
         }

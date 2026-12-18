@@ -15,7 +15,7 @@ use hpql_server::{
     spawn_insecure_tcp_accept_loop_with_limits, spawn_tls_accept_loop_with_limits,
     spawn_unix_accept_loop_with_limits,
 };
-use hpql_storage::RedbStorage;
+use hpql_storage::MultiDbStorage;
 use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -246,16 +246,16 @@ async fn main() -> Result<()> {
     })?;
     let master_key = load_key(key_path)?;
 
-    fs::create_dir_all(&args.data_dir)?;
-    let db_path = args.data_dir.join("hpql.hpqldb");
-    let storage = Arc::new(RedbStorage::open_encrypted_guarded(
-        &db_path,
+    let storage = Arc::new(MultiDbStorage::open_encrypted_guarded(
+        &args.data_dir,
         &master_key,
         cache_bytes,
         u64::from(args.min_free_disk_mb) << 20,
     )?);
     let limits = Arc::new(limits.with_disk_reserve(storage.disk_reserve()));
-    let engine = Arc::new(Engine::open(storage)?);
+    let engine = Arc::new(Engine::open(
+        Arc::clone(&storage) as Arc<dyn hpql_storage::StorageEngine>
+    )?);
 
     if let Some(pw) = &args.root_password
         && engine.ensure_bootstrap_admin(&args.root_user, pw)?
@@ -310,7 +310,10 @@ async fn main() -> Result<()> {
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
-        db = %db_path.display(),
+        layout = "multi-db",
+        data_dir = %args.data_dir.display(),
+        databases = storage.open_database_count(),
+        degraded_databases = engine.degraded_databases().len(),
         max_memory_mb = args.max_memory_mb.get(),
         min_free_disk_mb = args.min_free_disk_mb,
         max_transaction_secs = args.max_transaction_secs,
