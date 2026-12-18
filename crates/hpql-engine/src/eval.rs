@@ -136,6 +136,11 @@ pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
         if let Some(v) = map.get(&qualified) {
             return v.clone();
         }
+        // Never silently resolve a wrong qualifier against another table's unqualified
+        // column once rows have been qualified (e.g. aliases, JOINs, or subqueries).
+        if map.keys().any(|k| k.contains('.')) {
+            return Value::Null;
+        }
     }
     map.get(&col.name).cloned().unwrap_or(Value::Null)
 }
@@ -1004,6 +1009,7 @@ pub fn coerce_value(
             actual: format!("`{s}`"),
         }),
         (ColumnType::Json, Value::Json(j) | Value::Str(j)) => {
+            charge(j.len().saturating_mul(4), (j.len() / 64).max(1))?;
             serde_json::from_str::<serde_json::Value>(&j).map_err(|_| HpqlError::TypeMismatch {
                 expected: "valid json".to_owned(),
                 actual: j.clone(),
@@ -1038,16 +1044,37 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
             out.extend_from_slice(&bits.to_be_bytes());
             out
         }
+        Value::F64(f) => {
+            let mut out = Vec::with_capacity(9);
+            out.push(0x04);
+            // Canonicalize -0.0 to +0.0 and NaN to a single quiet NaN so UNIQUE and ORDER match.
+            let canon = if *f == 0.0 {
+                0.0_f64
+            } else if f.is_nan() {
+                f64::NAN
+            } else {
+                *f
+            };
+            let bits = canon.to_bits();
+            let ordered = if bits & (1_u64 << 63) != 0 {
+                !bits
+            } else {
+                bits ^ (1_u64 << 63)
+            };
+            out.extend_from_slice(&ordered.to_be_bytes());
+            out
+        }
+        Value::Date(days) => {
+            let mut out = Vec::with_capacity(5);
+            out.push(0x05);
+            let bits = u32::from_be_bytes(days.to_be_bytes()) ^ 0x8000_0000;
+            out.extend_from_slice(&bits.to_be_bytes());
+            out
+        }
         Value::Str(s) => {
             let mut out = Vec::with_capacity(1 + s.len());
             out.push(0x06);
             out.extend_from_slice(s.as_bytes());
-            out
-        }
-        Value::Uuid(u) => {
-            let mut out = Vec::with_capacity(17);
-            out.push(0x08);
-            out.extend_from_slice(u.as_bytes());
             out
         }
         Value::Bytes(b) => {
@@ -1056,7 +1083,70 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
             out.extend_from_slice(b);
             out
         }
+        Value::Uuid(u) => {
+            let mut out = Vec::with_capacity(17);
+            out.push(0x08);
+            out.extend_from_slice(u.as_bytes());
+            out
+        }
+        Value::Decimal { mantissa, scale } => encode_decimal_key(*mantissa, *scale),
         other => format!("{other:?}").into_bytes(),
+    }
+}
+
+/// Encodes a decimal `(mantissa, scale)` into a canonical, scale-normalized,
+/// strictly order-preserving byte sequence.
+fn encode_decimal_key(mantissa: i128, scale: u8) -> Vec<u8> {
+    if mantissa == 0 {
+        return vec![0x09, 0x01];
+    }
+    let neg = mantissa < 0;
+    let digits = mantissa.unsigned_abs().to_string();
+    let sig = digits.trim_end_matches('0').as_bytes();
+    let exp = i16::try_from(digits.len()).unwrap_or(0) - 1 - i16::from(scale);
+    let biased_exp = u16::from_be_bytes(exp.to_be_bytes()) ^ 0x8000;
+
+    let mut out = Vec::with_capacity(5 + sig.len());
+    out.push(0x09);
+    if neg {
+        out.push(0x00);
+        for b in biased_exp.to_be_bytes() {
+            out.push(!b);
+        }
+        for &b in sig {
+            out.push(!b);
+        }
+        out.push(0xFF);
+    } else {
+        out.push(0x02);
+        out.extend_from_slice(&biased_exp.to_be_bytes());
+        out.extend_from_slice(sig);
+        out.push(0x00);
+    }
+    out
+}
+
+/// Encodes one secondary-index column value with `0x00 -> 0x00 0xFF` byte-stuffing
+/// and `0x00 0x00` terminator (inverted for `DESC`), making composite keys prefix-free,
+/// collision-free, and strictly order-preserving.
+pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, out: &mut Vec<u8>) {
+    let raw = encode_key_value(val);
+    let start = out.len();
+    out.reserve(raw.len() + 4);
+    for byte in raw {
+        if byte == 0x00 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
+    if order == hpql_core::SortOrder::Desc {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
     }
 }
 

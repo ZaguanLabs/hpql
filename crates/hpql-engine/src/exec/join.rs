@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use hpql_core::budget::charge;
-use hpql_core::{ColumnType, HpqlError, TableDef, Value};
+use hpql_core::{ColumnType, HpqlError, SortOrder, TableDef, Value};
 use hpql_lang::ast::{BinOp, ColRef, Expr, GetQuery, JoinClause, JoinKind};
 use hpql_storage::ReadView;
 
 use super::{
-    Engine, RowMap, Session, decode_live_rows, encode_key_value, extract_equijoin_cols, heap_bytes,
-    resolve_col, values_equal,
+    Engine, RowMap, Session, decode_live_rows, encode_index_component, encode_key_value,
+    extract_equijoin_cols, heap_bytes, resolve_col, values_equal,
 };
 
 const MAX_PROBES: usize = 128;
@@ -18,7 +18,7 @@ const MAX_PROBES: usize = 128;
 #[derive(Debug)]
 enum Lookup {
     Primary,
-    Secondary(String),
+    Secondary(String, SortOrder),
 }
 
 fn lookup<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType)> {
@@ -30,25 +30,85 @@ fn lookup<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType
     Engine::all_indexes(tbl)
         .into_iter()
         .find(|idx| idx.columns.len() == 1 && idx.columns[0].0 == column)
-        .map(|idx| (Lookup::Secondary(idx.name), &col.col_type))
+        .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
 }
 
-fn probe_key(value: &Value, target: &ColumnType) -> Vec<u8> {
+pub(super) fn has_index(tbl: &TableDef, column: &str) -> bool {
+    lookup(tbl, column).is_some()
+}
+
+fn compatible_for_probe(target: &ColumnType, value: &Value) -> bool {
+    matches!(
+        (target, value),
+        (
+            ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
+            Value::I32(_) | Value::I64(_)
+        ) | (ColumnType::F64, Value::F64(_))
+            | (ColumnType::Decimal { .. }, Value::Decimal { .. })
+            | (ColumnType::Uuid | ColumnType::Uuid7, Value::Uuid(_))
+            | (
+                ColumnType::Str { .. }
+                    | ColumnType::Char(_)
+                    | ColumnType::MediumText
+                    | ColumnType::LongText
+                    | ColumnType::Enum(_),
+                Value::Str(_)
+            )
+            | (
+                ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_),
+                Value::Bytes(_)
+            )
+            | (ColumnType::Bool, Value::Bool(_))
+            | (ColumnType::Timestamp, Value::Timestamp(_))
+            | (ColumnType::Date, Value::Date(_))
+    )
+}
+
+fn coerce_probe_val(value: &Value, target: &ColumnType) -> Value {
     match (target, value) {
-        (ColumnType::U32 | ColumnType::I64, Value::I32(n)) => {
-            encode_key_value(&Value::I64(i64::from(*n)))
+        (ColumnType::U32 | ColumnType::I64, Value::I32(n)) => Value::I64(i64::from(*n)),
+        (ColumnType::I16 | ColumnType::I32, Value::I64(n)) => {
+            i32::try_from(*n).map_or_else(|_| value.clone(), Value::I32)
         }
-        (ColumnType::I16 | ColumnType::I32, Value::I64(n)) => i32::try_from(*n).map_or_else(
-            |_| encode_key_value(value),
-            |v| encode_key_value(&Value::I32(v)),
-        ),
-        _ => encode_key_value(value),
+        _ => value.clone(),
+    }
+}
+
+fn probe_key(value: &Value, target: &ColumnType, access: &Lookup) -> Vec<u8> {
+    let coerced = coerce_probe_val(value, target);
+    match access {
+        Lookup::Primary => encode_key_value(&coerced),
+        Lookup::Secondary(_, order) => {
+            let mut out = Vec::new();
+            encode_index_component(&coerced, *order, &mut out);
+            out
+        }
     }
 }
 
 // Hash joins need one representation for equal integers of different widths.
 pub(super) fn hash_key(value: &Value) -> Vec<u8> {
-    probe_key(value, &ColumnType::I64)
+    match value {
+        Value::I32(n) => encode_key_value(&Value::I64(i64::from(*n))),
+        _ => encode_key_value(value),
+    }
+}
+
+/// Type family used to guard hash joins against cross-type `values_equal` mismatches
+/// (e.g. `I64` vs `F64`, `Decimal` vs `I64`, `Uuid` vs `Str`, `Bool` vs `I64`).
+pub(super) fn hash_family(value: &Value) -> u8 {
+    match value {
+        Value::I32(_) | Value::I64(_) => 1,
+        Value::F64(_) => 2,
+        Value::Decimal { .. } => 3,
+        Value::Str(_) => 4,
+        Value::Bytes(_) => 5,
+        Value::Bool(_) => 6,
+        Value::Uuid(_) => 7,
+        Value::Timestamp(_) => 8,
+        Value::Date(_) => 9,
+        _ => 10,
+    }
 }
 
 fn fetch(
@@ -56,20 +116,17 @@ fn fetch(
     db: &str,
     table: &TableDef,
     access: &Lookup,
-    mut keys: Vec<Vec<u8>>,
+    keys: &[Vec<u8>],
 ) -> Result<Vec<RowMap>, HpqlError> {
     let data = Engine::data_table_name(db, &table.name);
     let raw = match access {
-        Lookup::Primary => view.get_many(&data, &keys)?,
-        Lookup::Secondary(index) => {
-            for key in &mut keys {
-                key.push(0);
-            }
+        Lookup::Primary => view.get_many(&data, keys)?,
+        Lookup::Secondary(index, _) => {
             let name = Engine::idx_table_name(db, &table.name, index);
-            if let [prefix] = &keys[..] {
+            if let [prefix] = keys {
                 view.scan_index_lookup(&name, &data, prefix, None)?
             } else {
-                view.scan_index_multi_lookup(&name, &data, &keys)?
+                view.scan_index_multi_lookup(&name, &data, keys)?
             }
         }
     };
@@ -93,14 +150,18 @@ pub(super) fn candidates(
     for row in left_rows {
         let v = resolve_col(left, Some(row));
         if !matches!(v, Value::Null) {
+            if !compatible_for_probe(target, &v) {
+                return Ok(None);
+            }
             charge(48 + heap_bytes(&v), 1)?;
-            keys.insert(probe_key(&v, target));
+            keys.insert(probe_key(&v, target, &access));
             if keys.len() > MAX_PROBES {
                 return Ok(None);
             }
         }
     }
-    fetch(view, db, table, &access, keys.into_iter().collect()).map(Some)
+    let key_vec: Vec<Vec<u8>> = keys.into_iter().collect();
+    fetch(view, db, table, &access, &key_vec).map(Some)
 }
 
 pub(super) fn children(
@@ -115,31 +176,16 @@ pub(super) fn children(
     };
     // A foreign key can use semantic equality across representations (e.g.
     // UUID and string). Fall back if a raw probe could miss an equal value.
-    if !matches!(
-        (target, value),
-        (
-            ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
-            Value::I32(_) | Value::I64(_)
-        ) | (ColumnType::Uuid | ColumnType::Uuid7, Value::Uuid(_))
-            | (
-                ColumnType::Str { .. }
-                    | ColumnType::Char(_)
-                    | ColumnType::MediumText
-                    | ColumnType::LongText
-                    | ColumnType::Enum(_),
-                Value::Str(_)
-            )
-            | (
-                ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_),
-                Value::Bytes(_)
-            )
-            | (ColumnType::Bool, Value::Bool(_))
-            | (ColumnType::Timestamp, Value::Timestamp(_))
-            | (ColumnType::Date, Value::Date(_))
-    ) {
+    if !compatible_for_probe(target, value) {
         return Engine::scan_table_rows(view, db, table);
     }
-    fetch(view, db, table, &access, vec![probe_key(value, target)])
+    fetch(
+        view,
+        db,
+        table,
+        &access,
+        &[probe_key(value, target, &access)],
+    )
 }
 
 fn comma_join(q: &GetQuery) -> Option<&JoinClause> {
@@ -213,13 +259,18 @@ impl Engine {
         join: &JoinClause,
     ) -> Result<Option<(ColRef, ColRef)>, HpqlError> {
         let prefix = join.alias.as_deref().unwrap_or(&join.table);
+        let right_table_match = if join.alias.is_some() {
+            ""
+        } else {
+            &join.table
+        };
         if comma_join(q).is_none() {
-            return Ok(extract_equijoin_cols(&join.on, prefix, &join.table));
+            return Ok(extract_equijoin_cols(&join.on, prefix, right_table_match));
         }
         let Some((l, r)) = q
             .filter
             .as_ref()
-            .and_then(|f| extract_equijoin_cols(f, prefix, &join.table))
+            .and_then(|f| extract_equijoin_cols(f, prefix, right_table_match))
         else {
             return Ok(None);
         };
@@ -265,7 +316,7 @@ impl Engine {
             if let Some((access, _)) = lookup(&table, &right.name) {
                 let key = match access {
                     Lookup::Primary => "PRIMARY".into(),
-                    Lookup::Secondary(name) => name,
+                    Lookup::Secondary(name, _) => name,
                 };
                 let _ = write!(
                     line,

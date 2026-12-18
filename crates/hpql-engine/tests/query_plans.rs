@@ -553,3 +553,195 @@ fn integer_sums_preserve_precision_and_reject_overflow() {
         matches!(db.execute_str(&mut s,sql,&Params::new()),Err(HpqlError::Storage(message)) if message.contains("SUM overflow"))
     );
 }
+
+#[test]
+fn composite_nul_keys_sortable_types_desc_index_and_ttl_ghost_cleanup() {
+    let (db, mut s) = database();
+    run(
+        &db,
+        &mut s,
+        "TABLE kv { id i64 PRIMARY KEY, a str, b str, UNIQUE idx_ab (a, b) };",
+    );
+    let p1 = Params::from([
+        ("a".into(), Value::Str("a\0\x06b".into())),
+        ("b".into(), Value::Str("c".into())),
+    ]);
+    let p2 = Params::from([
+        ("a".into(), Value::Str("a".into())),
+        ("b".into(), Value::Str("b\0\x06c".into())),
+    ]);
+    db.execute_str(&mut s, "PUT kv { id: 1, a: $a, b: $b };", &p1)
+        .unwrap();
+    db.execute_str(&mut s, "PUT kv { id: 2, a: $a, b: $b };", &p2)
+        .unwrap();
+    assert_eq!(
+        numbers(
+            db.execute_str(&mut s, "GET kv WHERE a = $a AND b = $b SELECT id;", &p1)
+                .unwrap()
+        ),
+        [1]
+    );
+
+    // -0.0 and +0.0 collide on UNIQUE f64 index; Decimal/Date/DESC index ordering works.
+    run(
+        &db,
+        &mut s,
+        "TABLE metrics { id i64 PRIMARY KEY, f f64 UNIQUE, price decimal(10, 2), d date, INDEX by_p (price DESC), INDEX by_d (d) };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT metrics { id: 1, f: 0.0, price: '-1.50', d: '2024-01-01' }, { id: 2, f: 1.5, price: '2.50', d: '1969-12-31' }, { id: 3, f: -2.0, price: '0.00', d: '2024-01-02' };",
+    );
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT metrics { id: 4, f: -0.0, price: '0.00', d: '2024-01-01' };",
+            &Params::new()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET metrics SCAN ORDER BY price DESC, id ASC LIMIT 3 SELECT id;"
+        )),
+        [2, 3, 1]
+    );
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET metrics SCAN ORDER BY d ASC, id ASC LIMIT 3 SELECT id;"
+        )),
+        [2, 1, 3]
+    );
+
+    // Overwriting an expired TTL row must purge its old secondary index entry.
+    run(
+        &db,
+        &mut s,
+        "TABLE cache { id i64 PRIMARY KEY, tag str, expires timestamp, INDEX by_tag (tag), TTL expires };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT cache { id: 1, tag: 'stale', expires: 1 };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT cache { id: 1, tag: 'fresh', expires: 4102444800000000 };",
+    );
+    assert!(numbers(run(&db, &mut s, "GET cache WHERE tag = 'stale' SELECT id;")).is_empty());
+    assert_eq!(
+        numbers(run(&db, &mut s, "GET cache WHERE tag = 'fresh' SELECT id;")),
+        [1]
+    );
+}
+
+#[test]
+fn on_conflict_target_joins_on_update_cursors_and_strict_checks() {
+    let (db, mut s) = database();
+    run(
+        &db,
+        &mut s,
+        "TABLE users { id i64 PRIMARY KEY, email str UNIQUE, code str UNIQUE };",
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE child { id i64 PRIMARY KEY, pcode str? REFERENCES users(code) ON UPDATE CASCADE, INDEX by_pc (pcode) };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT users { id: 1, email: 'a@x', code: 'c1' }, { id: 2, email: 'b@x', code: 'c2' };",
+    );
+    run(&db, &mut s, "PUT child { id: 10, pcode: 'c1' };");
+
+    // ON CONFLICT (id) must NOT overwrite row 1 when only `email` conflicts.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT users { id: 3, email: 'a@x', code: 'c3' } ON CONFLICT (id) UPDATE { code: 'bad' };",
+            &Params::new()
+        )
+        .is_err()
+    );
+    // ON UPDATE CASCADE propagates parent code update to child.
+    run(
+        &db,
+        &mut s,
+        "UPDATE users WHERE id = 1 SET code = 'c1_new';",
+    );
+    assert_eq!(
+        page(run(&db, &mut s, "GET child WHERE id = 10 SELECT pcode;")).0,
+        [vec![Value::Str("c1_new".into())]]
+    );
+
+    // Unknown/duplicate PUT columns rejected; WHERE pk = NULL returns empty.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT users { id: 4, email: 'd@x', code: 'c4', bogus: 1 };",
+            &Params::new()
+        )
+        .is_err()
+    );
+    assert!(numbers(run(&db, &mut s, "GET users WHERE id = NULL SELECT id;")).is_empty());
+
+    // Derived subquery SELECT * and unknown TableStar rejection.
+    let QueryResult::Rows { columns, rows, .. } = run(
+        &db,
+        &mut s,
+        "GET users u SCAN INNER JOIN (GET child SCAN SELECT id AS cid, pcode) sub ON u.code = sub.pcode SELECT sub.*;",
+    ) else {
+        panic!("expected rows");
+    };
+    assert_eq!(columns, ["cid", "pcode"]);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        db.execute_str(
+            &mut s,
+            "GET users SCAN SELECT unknown_alias.*;",
+            &Params::new()
+        )
+        .is_err()
+    );
+
+    // Deleted AFTER cursor advances past the deleted key instead of restarting at row 0.
+    run(
+        &db,
+        &mut s,
+        "PUT users { id: 3, email: 'c@x', code: 'c3' };",
+    );
+    run(&db, &mut s, "DELETE users WHERE id = 2;");
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET users SCAN ORDER BY id AFTER '2' LIMIT 2 SELECT id;"
+        )),
+        [3]
+    );
+
+    // Strict mode blocks unindexed subquery/join without SCAN, and nested filter propagates errors.
+    assert!(matches!(
+        db.execute_str(
+            &mut s,
+            "GET users WHERE id = 1 AND EXISTS (GET events WHERE kind = 2 SELECT id);",
+            &Params::new()
+        ),
+        Err(HpqlError::UnindexedQuery { .. })
+    ));
+    assert!(
+        db.execute_str(
+            &mut s,
+            "GET users WHERE id = 1 SELECT child(WHERE 1 / 0 = 1) { id };",
+            &Params::new()
+        )
+        .is_err()
+    );
+}

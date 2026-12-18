@@ -128,10 +128,11 @@ impl Engine {
     /// The callback returns consecutive batches in catalog order, then None per table.
     pub fn restore_batches<E: From<HpqlError>>(
         &self,
-        catalog: Catalog,
+        mut catalog: Catalog,
         mut read: impl FnMut(&str, &str) -> Result<Option<Vec<RowMap>>, E>,
     ) -> Result<(usize, usize), E> {
         validate_catalog(&catalog)?;
+        catalog.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
         let _ddl = self
             .ddl_mu
             .lock()

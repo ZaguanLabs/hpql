@@ -261,7 +261,44 @@ impl Access<'_> {
         for (_, expr) in &q.assignments {
             self.expr(&q.table, expr)?;
         }
-        self.projection(&q.table, &q.returning)
+        self.projection(&q.table, &q.returning)?;
+        self.update_cascade_targets(&q.table, &q.assignments)
+    }
+
+    fn update_cascade_targets(
+        &self,
+        table: &str,
+        assignments: &[(String, Expr)],
+    ) -> Result<(), HpqlError> {
+        if self.require("*", Privilege::Write).is_ok() {
+            return Ok(());
+        }
+        let Some(db) = self.catalog.databases.get(self.db) else {
+            return Ok(());
+        };
+        let mut pending: Vec<(&str, &str)> = assignments
+            .iter()
+            .map(|(c, _)| (table, c.as_str()))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((parent, parent_col)) = pending.pop() {
+            if !seen.insert((parent, parent_col)) {
+                continue;
+            }
+            for child in db.tables.values() {
+                for col in &child.columns {
+                    if let Some(fk) = &col.foreign_key
+                        && fk.target_table == parent
+                        && fk.target_column == parent_col
+                        && matches!(fk.on_update, FkAction::Cascade | FkAction::SetNull)
+                    {
+                        self.require(&child.name, Privilege::Write)?;
+                        pending.push((&child.name, &col.name));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn delete(&self, q: &hpql_lang::ast::DeleteQuery) -> Result<(), HpqlError> {

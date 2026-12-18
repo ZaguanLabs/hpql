@@ -157,6 +157,13 @@ pub enum SelectItem {
     Nested(NestedSelect),
 }
 
+/// Cursor target for `GET ... AFTER` pagination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorSpec {
+    Param(String),
+    Literal(String),
+}
+
 /// `GET` query statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetQuery {
@@ -170,7 +177,7 @@ pub struct GetQuery {
     pub group_by: Vec<ColRef>,
     pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
-    pub after: Option<String>,
+    pub after: Option<CursorSpec>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub for_update: bool,

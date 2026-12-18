@@ -8,10 +8,11 @@ use hpql_core::{
 };
 
 use crate::ast::{
-    AlterAction, BinOp, ColRef, ConflictAction, DeleteQuery, Expr, GetQuery, JoinClause, JoinKind,
-    NearClause, NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery,
+    JoinClause, JoinKind, NearClause, NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem,
+    Statement, UpdateQuery,
 };
-use crate::{Token, TokenKind, tokenize};
+use crate::{Token, TokenKind};
 
 /// Parses a single HPQL statement from source text.
 pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
@@ -30,12 +31,30 @@ pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
 
 /// Parses one or more semicolon-separated HPQL statements.
 pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
-    let tokens = tokenize(input)?;
+    if input.len() > crate::MAX_PROGRAM_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "program exceeds 64 MiB limit".into(),
+        ));
+    }
+    let tokens = crate::tokenize_limited(input, crate::MAX_PROGRAM_TOKENS)?;
     let mut parser = Parser::new(&tokens);
     let mut stmts = Vec::new();
     while !parser.is_eof() {
+        while parser.eat_kind(&TokenKind::Semicolon) {}
+        if parser.is_eof() {
+            break;
+        }
+        if stmts.len() >= 100_000 {
+            return Err(HpqlError::ResourceLimit(
+                "program statement limit exceeded".into(),
+            ));
+        }
+        // Reset per-statement operator counter so large dumps do not accumulate across statements.
+        parser.operators = 0;
         stmts.push(parser.parse_stmt()?);
-        parser.eat_kind(&TokenKind::Semicolon);
+        if !parser.is_eof() {
+            parser.expect_kind(&TokenKind::Semicolon)?;
+        }
     }
     Ok(stmts)
 }
@@ -545,9 +564,7 @@ impl<'a> Parser<'a> {
                 }
                 default_value = Some(self.parse_default()?);
             } else if self.eat_kw("CHECK") {
-                self.expect_kind(&TokenKind::LParen)?;
-                let _check_expr = self.parse_expr()?;
-                self.expect_kind(&TokenKind::RParen)?;
+                return Err(self.err("CHECK constraints are not supported"));
             } else if self.eat_kw("REFERENCES") {
                 foreign_key = Some(self.parse_fk_def()?);
             } else {
@@ -811,15 +828,19 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_after(&mut self) -> Result<Option<String>, HpqlError> {
+    fn parse_after(&mut self) -> Result<Option<CursorSpec>, HpqlError> {
         if !self.eat_kw("AFTER") {
             return Ok(None);
         }
         match self.bump() {
             Some(Token {
-                kind: TokenKind::Param(p) | TokenKind::StringLit(p),
+                kind: TokenKind::Param(p),
                 ..
-            }) => Ok(Some(p.clone())),
+            }) => Ok(Some(CursorSpec::Param(p.clone()))),
+            Some(Token {
+                kind: TokenKind::StringLit(s),
+                ..
+            }) => Ok(Some(CursorSpec::Literal(s.clone()))),
             _ => Err(self.err("expected cursor parameter or string after AFTER")),
         }
     }

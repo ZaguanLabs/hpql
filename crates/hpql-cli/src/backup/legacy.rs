@@ -84,6 +84,7 @@ impl From<OldCatalog> for Catalog {
         Self {
             databases,
             users: old.users,
+            index_encoding_version: 0,
         }
     }
 }

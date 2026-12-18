@@ -10,6 +10,13 @@ use super::{
     expr_has_subquery, has_aggregates, now_micros, qualifier_matches_table, qualify_base_rows,
 };
 
+fn flip_order(order: SortOrder) -> SortOrder {
+    match order {
+        SortOrder::Asc => SortOrder::Desc,
+        SortOrder::Desc => SortOrder::Asc,
+    }
+}
+
 /// An index key consists of an equality prefix, the remaining encoded columns
 /// and finally the primary key. Only trust byte order for compatible encodings.
 /// For reverse traversals require an explicit PK tie breaker so equal sort keys
@@ -19,57 +26,73 @@ pub(super) fn traversal(
     suffix: &[(String, SortOrder)],
     q: &GetQuery,
 ) -> Option<SortOrder> {
-    let Some(first) = q.order_by.first() else {
+    if q.order_by.is_empty() {
         return Some(SortOrder::Asc);
-    };
-    if first.order == SortOrder::Desc && q.order_by.len() != suffix.len() + 1 {
-        return None;
     }
     let pk = Engine::pk_col(table).ok()?;
-    for (i, item) in q.order_by.iter().enumerate() {
-        let Expr::Col(col) = &item.expr else {
-            return None;
-        };
-        if item.order != first.order
-            || !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref())
-        {
-            return None;
+    for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
+        if reverse && q.order_by.len() != suffix.len() + 1 {
+            continue;
         }
-        let definition = if let Some((name, _)) = suffix.get(i) {
-            table.columns.iter().find(|c| &c.name == name)?
-        } else if i == suffix.len() {
-            pk
-        } else {
-            return None;
-        };
-        // Variable-width secondary keys have a delimiter. Their byte ordering
-        // is ambiguous when data contains that same delimiter.
-        let ordered = matches!(
-            definition.col_type,
-            ColumnType::I16
-                | ColumnType::U32
-                | ColumnType::I32
-                | ColumnType::I64
-                | ColumnType::Timestamp
-                | ColumnType::Bool
-                | ColumnType::Uuid
-                | ColumnType::Uuid7
-        ) || (i == suffix.len()
-            && matches!(
+        let mut matched = true;
+        for (i, item) in q.order_by.iter().enumerate() {
+            let Expr::Col(col) = &item.expr else {
+                matched = false;
+                break;
+            };
+            if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref()) {
+                matched = false;
+                break;
+            }
+            let (definition, col_order) = if let Some((name, idx_order)) = suffix.get(i) {
+                let Some(def) = table.columns.iter().find(|c| &c.name == name) else {
+                    matched = false;
+                    break;
+                };
+                (def, *idx_order)
+            } else if i == suffix.len() {
+                (pk, SortOrder::Asc)
+            } else {
+                matched = false;
+                break;
+            };
+            let effective = if reverse {
+                flip_order(col_order)
+            } else {
+                col_order
+            };
+            let ordered = matches!(
                 definition.col_type,
-                ColumnType::Str { .. }
+                ColumnType::I16
+                    | ColumnType::U32
+                    | ColumnType::I32
+                    | ColumnType::I64
+                    | ColumnType::F64
+                    | ColumnType::Decimal { .. }
+                    | ColumnType::Date
+                    | ColumnType::Timestamp
+                    | ColumnType::Bool
+                    | ColumnType::Uuid
+                    | ColumnType::Uuid7
+                    | ColumnType::Str { .. }
                     | ColumnType::Char(_)
                     | ColumnType::MediumText
                     | ColumnType::LongText
+                    | ColumnType::Enum(_)
                     | ColumnType::Bytes
                     | ColumnType::Blob
                     | ColumnType::VarBinary(_)
-            ));
-        if !ordered || col.name != definition.name {
-            return None;
+            );
+            if !ordered || col.name != definition.name || item.order != effective {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(direction);
         }
     }
-    Some(first.order)
+    None
 }
 
 pub(super) fn can_stream(q: &GetQuery) -> bool {
@@ -182,7 +205,8 @@ impl Engine {
         } = plan
         {
             index_name = Self::idx_table_name(db, &tbl.name, name);
-            prefix = Self::encode_index_prefix_vals(prefix_vals);
+            let idx_orders = Self::index_column_orders(tbl, name);
+            prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
             Some((index_name.as_str(), prefix.as_slice()))
         } else {
             None
@@ -213,7 +237,7 @@ impl Engine {
                     )?;
                 }
                 if let Some(filter) = &q.filter
-                    && !self.eval_filter(session, tbl, filter, &row, params)?
+                    && !self.eval_filter(session, tbl, filter, &row, params, q.allow_scan)?
                 {
                     return Ok(true);
                 }

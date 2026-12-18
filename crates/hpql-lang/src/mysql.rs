@@ -19,11 +19,24 @@ fn word(token: Option<&Token>, expected: &str) -> bool {
 }
 
 /// Parse one column specification, including its name and type. Never
-/// interpret a quoted comment, default or identifier as a constraint.
+/// interpret a quoted comment, default, parenthesized expression, or identifier as a constraint.
 pub fn column_options(spec: &str) -> Result<ColumnOptions<'_>, HpqlError> {
     let tokens = tokenize_limited(spec, 32_768)?;
     let mut options = ColumnOptions::default();
+    let mut paren_depth = 0usize;
     for (i, token) in tokens.iter().enumerate().skip(2) {
+        match &token.kind {
+            TokenKind::LParen => {
+                paren_depth += 1;
+                continue;
+            }
+            TokenKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            _ if paren_depth > 0 => continue,
+            _ => {}
+        }
         let TokenKind::Ident(name) = &token.kind else {
             continue;
         };
@@ -41,15 +54,17 @@ pub fn column_options(spec: &str) -> Result<ColumnOptions<'_>, HpqlError> {
                 };
                 let first = next.ok_or_else(unsupported)?;
                 let end = match &first.kind {
-                    TokenKind::Minus
+                    TokenKind::Minus | TokenKind::Plus
                         if matches!(
                             tokens.get(i + 2).map(|t| &t.kind),
-                            Some(TokenKind::IntLit(_))
+                            Some(TokenKind::IntLit(_) | TokenKind::FloatLit(_))
                         ) =>
                     {
                         i + 2
                     }
-                    TokenKind::StringLit(_) | TokenKind::IntLit(_) => i + 1,
+                    TokenKind::StringLit(_) | TokenKind::IntLit(_) | TokenKind::FloatLit(_) => {
+                        i + 1
+                    }
                     _ if ["null", "true", "false"].iter().any(|kw| word(next, kw)) => i + 1,
                     _ => return Err(unsupported()),
                 };
@@ -71,19 +86,27 @@ pub fn column_options(spec: &str) -> Result<ColumnOptions<'_>, HpqlError> {
 /// Narrow types shared by the dump importer and live bridge. Never splice a
 /// user-supplied type token into a translated statement.
 pub fn precise_type(raw: &str, unsigned: bool) -> Option<String> {
-    let base = raw.split('(').next()?;
+    let raw_lower = raw.to_ascii_lowercase();
+    let base = raw_lower.split('(').next()?;
     match base {
         "int" | "integer" if unsigned => Some("u32".into()),
         "smallint" if !unsigned => Some("i16".into()),
-        "mediumtext" | "longtext" | "blob" if raw == base => Some(base.into()),
-        "char" | "varbinary" => {
-            let n = raw
-                .strip_prefix(base)?
-                .strip_prefix('(')?
+        "mediumtext" | "longtext" | "blob" if raw_lower == base => Some(base.into()),
+        "char" => {
+            let n = raw_lower
+                .strip_prefix("char(")?
                 .strip_suffix(')')?
-                .parse::<u32>()
+                .parse::<u8>()
                 .ok()?;
-            Some(format!("{base}({n})"))
+            (n > 0).then(|| format!("char({n})"))
+        }
+        "varbinary" => {
+            let n = raw_lower
+                .strip_prefix("varbinary(")?
+                .strip_suffix(')')?
+                .parse::<u16>()
+                .ok()?;
+            (n > 0).then(|| format!("varbinary({n})"))
         }
         _ => None,
     }
@@ -107,6 +130,12 @@ mod tests {
             column_options("n int DEFAULT -1 NOT NULL").unwrap().default,
             Some("-1")
         );
+        let checked = column_options("n int CHECK (n IS NOT NULL AND n > 0)").unwrap();
+        assert!(!checked.not_null);
+        assert_eq!(
+            column_options("r double DEFAULT +1.25").unwrap().default,
+            Some("+1.25")
+        );
     }
 }
 
@@ -122,7 +151,10 @@ mod type_tests {
             ("n smallint(6)", Some("i16")),
             ("n smallint unsigned", None),
             ("n varbinary(1024)", Some("varbinary(1024)")),
-            ("n char(16)", Some("char(16)")),
+            ("n CHAR(16)", Some("char(16)")),
+            ("n char(0)", None),
+            ("n char(256)", None),
+            ("n varbinary(65536)", None),
             ("n char(16);DROP", None),
         ] {
             let options = column_options(spec).unwrap();

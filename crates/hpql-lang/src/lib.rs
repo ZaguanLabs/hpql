@@ -8,8 +8,48 @@ pub mod parser;
 
 use hpql_core::HpqlError;
 
-pub use ast::Statement;
+pub use ast::{CursorSpec, Statement};
 pub use parser::{parse_program, parse_statement};
+
+const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROGRAM_TOKENS: usize = 2_000_000;
+
+/// Splits an HPQL script into individual statement slices using lexer token spans.
+/// Comments and semicolons inside string literals or quoted identifiers never split statements.
+pub fn split_statements(input: &str) -> Result<Vec<&str>, HpqlError> {
+    if input.len() > MAX_PROGRAM_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "program exceeds 64 MiB limit".into(),
+        ));
+    }
+    let tokens = tokenize_limited(input, MAX_PROGRAM_TOKENS)?;
+    let mut out = Vec::new();
+    let mut stmt_start: Option<usize> = None;
+    let mut stmt_end: usize = 0;
+
+    for tok in &tokens {
+        if tok.kind == TokenKind::Semicolon {
+            if let Some(start) = stmt_start.take() {
+                let slice = input[start..stmt_end].trim();
+                if !slice.is_empty() {
+                    out.push(slice);
+                }
+            }
+        } else {
+            if stmt_start.is_none() {
+                stmt_start = Some(tok.span.start);
+            }
+            stmt_end = tok.span.end;
+        }
+    }
+    if let Some(start) = stmt_start {
+        let slice = input[start..stmt_end].trim();
+        if !slice.is_empty() {
+            out.push(slice);
+        }
+    }
+    Ok(out)
+}
 
 /// Byte span in the source query text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +163,7 @@ fn lex_next(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), H
         b'`' => lex_backtick_ident(input, bytes, start),
         b if b.is_ascii_alphabetic() || b == b'_' => Ok(lex_ident(input, bytes, start)),
         b if b.is_ascii_digit() => Ok(lex_number(input, bytes, start)),
-        _ => lex_operator(bytes, start),
+        _ => lex_operator(input, bytes, start),
     }
 }
 
@@ -143,10 +183,18 @@ fn lex_backtick_ident(
             message: "unterminated or empty backtick identifier".to_owned(),
         });
     }
+    let ident = &input[name_start..i];
+    if ident.len() > 256 || ident.chars().any(char::is_control) {
+        return Err(HpqlError::Syntax {
+            offset: start,
+            message: "invalid backtick identifier (too long or contains control characters)"
+                .to_owned(),
+        });
+    }
     let end = i + 1;
     Ok((
         Token {
-            kind: TokenKind::QuotedIdent(input[name_start..i].to_owned()),
+            kind: TokenKind::QuotedIdent(ident.to_owned()),
             span: Span { start, end },
         },
         end,
@@ -181,7 +229,14 @@ fn lex_string(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize),
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
             let ch = input[i..].chars().next().expect("escaped character");
-            value.push(ch);
+            let decoded = match ch {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '0' => '\0',
+                other => other,
+            };
+            value.push(decoded);
             i += ch.len_utf8();
         } else if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
             value.push('\'');
@@ -252,7 +307,7 @@ fn lex_number(input: &str, bytes: &[u8], start: usize) -> (Token, usize) {
     )
 }
 
-fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
+fn lex_operator(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
     if start + 1 < bytes.len() {
         let two = match (bytes[start], bytes[start + 1]) {
             (b'!', b'=') | (b'<', b'>') => Some(TokenKind::NotEq),
@@ -292,10 +347,11 @@ fn lex_operator(bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError>
         b'<' => TokenKind::Lt,
         b'>' => TokenKind::Gt,
         b'@' => TokenKind::At,
-        other => {
+        _ => {
+            let ch = input[start..].chars().next().unwrap_or('\u{FFFD}');
             return Err(HpqlError::Syntax {
                 offset: start,
-                message: format!("unexpected character `{}`", other as char),
+                message: format!("unexpected character `{ch}`"),
             });
         }
     };
@@ -386,5 +442,28 @@ mod tests {
         let stmt = parse_statement(join)?;
         assert!(matches!(stmt, Statement::Get(_)));
         Ok(())
+    }
+
+    #[test]
+    fn lexer_splitter_escapes_and_fail_closed_check() {
+        let script = "-- safe; DROP DATABASE prod;\n/* also; ignored */ PUT t { s: 'a;b\\nc\\0' }; GET t SCAN;";
+        let parts = split_statements(script).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].starts_with("PUT t"));
+        assert_eq!(parts[1], "GET t SCAN");
+
+        let tokens = tokenize("'line1\\n\\r\\t\\0end'").unwrap();
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::StringLit("line1\n\r\t\0end".to_owned())
+        );
+
+        assert!(tokenize("`bad\nid`").is_err());
+        assert!(tokenize("`bad\0id`").is_err());
+        let err = tokenize("€").unwrap_err().to_string();
+        assert!(err.contains('€'), "{err}");
+
+        assert!(parse_statement("TABLE t { id i64 PRIMARY KEY, x i64 CHECK (x > 0) };").is_err());
+        assert!(parse_program("BEGIN COMMIT").is_err());
     }
 }

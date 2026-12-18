@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const META_TABLE: &str = "__hpql_meta";
 pub(crate) const CATALOG_KEY: &[u8] = b"catalog_v1";
 pub(crate) const SCHEMA_GEN_KEY: &[u8] = b"schema_gen_v1";
+pub(crate) const CURRENT_INDEX_ENCODING_VERSION: u8 = 1;
 
 /// Scoped privileges modeled after `MariaDB`'s `GRANT` / `REVOKE` system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,6 +86,9 @@ pub struct DatabaseMeta {
 pub struct Catalog {
     pub databases: BTreeMap<String, DatabaseMeta>,
     pub users: BTreeMap<String, UserRecord>,
+    /// Index key encoding version (`0` = legacy `0x00`-delimited, `1` = byte-stuffed + binary sortable).
+    #[serde(default)]
+    pub index_encoding_version: u8,
 }
 
 impl Default for Catalog {
@@ -101,6 +105,7 @@ impl Default for Catalog {
         Self {
             databases,
             users: BTreeMap::new(),
+            index_encoding_version: CURRENT_INDEX_ENCODING_VERSION,
         }
     }
 }
