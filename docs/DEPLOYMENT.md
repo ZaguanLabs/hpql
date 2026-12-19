@@ -209,18 +209,30 @@ For the Gitea deployment, pause the sync timer and application writes before sto
 Run as the database owner with access to private key and backup directories. Use a unique file for each backup. Key generation, archive creation, dumps and generated files refuse to overwrite existing output paths. The CLI writes to a private staging file in the same directory and publishes it after successful completion.
 
 ```bash
-db=/var/lib/hpqld/hpql.hpqldb
+db=/var/lib/hpqld
 key=/etc/hpqld/master.key
-archive="/backups/hpql-$(date -u +%Y%m%dT%H%M%SZ).hpqlbak"
-hpql --local "$db" --key-file "$key" backup "$archive"
+master="/backups/hpql-$(date -u +%Y%m%d)-master.hpqlbak"
+index="/backups/hpql-$(date -u +%Y%m%d)-master.hpqlidx"
+hpql --local "$db" --key-file "$key" backup "$master" --write-index "$index"
+
+# Subsequent differential backup against the master archive (or its compact `.hpqlidx` when the master is offsite):
+diff="/backups/hpql-$(date -u +%Y%m%dT%H%M%SZ).hpqldiff"
+hpql --local "$db" --key-file "$key" backup "$diff" --base "$index"
+
+# Consolidate master + diff(s) into a fresh standalone master without opening a database:
+hpql backup-merge "$master" --apply "$diff" -o "/backups/hpql-consolidated.hpqlbak" --backup-key-file "$key"
 ```
 
-By default, the archive uses the database key. To use a separate existing backup key, add `--backup-key-file /secure/backup.key` to the backup command and use that key for the archive when restoring. A backup includes the entire catalog, credentials, grants, sequences and live rows across every database, even if a default database is configured. Expired rows are omitted.
+By default, the archive uses the database key. To use a separate existing backup key, add `--backup-key-file /secure/backup.key` to the backup command and use that key for the backup set when taking diffs, merging or restoring. Use `--no-compress` to disable LZ4 frame compression inside `HPQLBAK5`/`HPQLDIF1`/`HPQLIDX1` (positional row encoding still applies). A backup includes the entire catalog, credentials, grants, sequences and live rows across every database, even if a default database is configured. Expired rows are omitted.
 
 | Format | Handling |
 | --- | --- |
-| `HPQLBAK3` | Default encrypted output. The catalog uses named JSON fields inside the encrypted stream, including column defaults. Uses XChaCha20-Poly1305 with RustCrypto STREAM, authenticated ordered frames and a final record. The catalog and each row must fit within 64 MiB apiece. Older CLIs cannot read this format. |
-| `HPQLBAK2` | Read support for the preceding encrypted stream and its positional catalog. Earlier schemas have no recorded column defaults. |
+| `HPQLBAK5` | Default encrypted master archive. Uses domain-separated KDF subkeys (`hpql-backup-v5`), header-bound AAD (`archive_id`), positional row encoding, LZ4 frame compression (opt-out via `--no-compress`), XChaCha20-Poly1305 STREAM, and an end-to-end `BLAKE2b-256` `state_hash` footer. Supports `--write-index` for compact offsite-master diffs. |
+| `HPQLDIF1` | Encrypted differential or incremental archive created with `backup --base <master\|index>` (plus optional `--base-apply` for incremental chains without an index). Binds `archive_id` and `base_archive_id` in STREAM AAD and authenticates both `base_state_hash` and `target_state_hash` fail-closed. Restored in a single streaming pass with `restore <master> --apply <diff>...` or folded offline via `backup-merge`. |
+| `HPQLIDX1` | Compact encrypted snapshot index (`--write-index`) storing `(pk, blake2b-256)` digests per table so subsequent diffs can be created after moving the large master archive offsite. |
+| `HPQLBAK4` | Read and diff-base support for the preceding KDF-separated encrypted stream (`RowMap` frames). |
+| `HPQLBAK3` | Read and diff-base support for the raw-key encrypted stream with named JSON catalog. |
+| `HPQLBAK2` | Read and diff-base support for the preceding encrypted stream and its positional catalog. Earlier schemas have no recorded column defaults. |
 | Encrypted `HPQLBAK1` | Accepted by restore with the original archive key. Legacy decoding holds the archive and snapshot in memory. |
 | Plaintext `HPQLBAK1` | Created only with `backup --no-encrypt`. New files use snapshot payload version 2. Restore accepts versions 1 and 2. The checksum only detects accidental changes. It exposes data and password verifiers. Restore requires `--allow-plaintext` and a trusted source. |
 
@@ -228,14 +240,14 @@ Keep a verified pre-upgrade backup and matching CLI for rollback. Older binaries
 
 ### Rehearse a restore
 
-Use a fresh destination and an independent destination key. The following example restores the default encrypted archive using the original database key as its backup key.
+Use a fresh destination and an independent destination key. The following example restores a master archive plus one or more diff archives using the original database key as the backup key.
 
 ```bash
 trial=$(mktemp -d)
 hpql keygen "$trial/new.key"
-hpql --local "$trial/restored.hpqldb" --key-file "$trial/new.key" \
-  restore "$archive" --backup-key-file "$key"
-hpql --local "$trial/restored.hpqldb" --key-file "$trial/new.key" query 'SHOW DATABASES;'
+hpql --local "$trial/restored-multi" --key-file "$trial/new.key" \
+  restore "$master" --apply "$diff" --backup-key-file "$key" --multi-db
+hpql --local "$trial/restored-multi" --key-file "$trial/new.key" query 'SHOW DATABASES;'
 ```
 
 Compare application records, counts, permissions and representative indexed queries with the expected snapshot. Protect the trial copy and key. Restart services with the matching database and key only after verification.

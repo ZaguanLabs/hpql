@@ -1,34 +1,38 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated streaming archives and compatibility with HPQLBAK1/2.
+//! Authenticated streaming archives (`HPQLBAK5`, `HPQLDIF1`, `HPQLIDX1`) and
+//! backward compatibility with `HPQLBAK4`/`3`/`2`/`1`.
 
+mod diff;
+mod format;
 mod legacy;
 mod schema;
-use hpql_engine::catalog::DatabaseMeta;
+mod stream;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use hpql_core::HpqlError;
-use hpql_crypto::{MasterKey, PageCipher};
+use hpql_crypto::{MasterKey, PageCipher, random_archive_id};
+use hpql_engine::catalog::DatabaseMeta;
 use hpql_engine::{Catalog, Engine, RowMap, exec::Snapshot};
 use hpql_storage::{MultiDbStorage, RedbStorage};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::output::Output;
 
-const MAGIC: &[u8; 8] = b"HPQLBAK4";
-const V3_MAGIC: &[u8; 8] = b"HPQLBAK3";
-const V2_MAGIC: &[u8; 8] = b"HPQLBAK2";
-const LEGACY_MAGIC: &[u8; 8] = b"HPQLBAK1";
-const BACKUP_AAD_ID: u64 = 0x4241_434B_5550_0001;
-const TAG_BYTES: usize = 16;
-const MAX_FRAME: usize = 64 * 1024 * 1024;
-const BATCH_BYTES: usize = 1024 * 1024;
-const BATCH_ROWS: usize = 1024;
+pub(crate) use diff::{create_diff_backup, merge_backups};
+
+use diff::restore_from_cursor;
+use format::{
+    BACKUP_AAD_ID, BATCH_BYTES, BATCH_ROWS, DIFF_MAGIC, INDEX_MAGIC, LEGACY_MAGIC, MAGIC,
+    MasterFooter, StateHasher, V2_MAGIC, V3_MAGIC, V4_MAGIC, V5_DOMAIN, decode,
+    encode_canonical_row, row_digest, v5_aad,
+};
+use stream::{ArchiveCursor, DiffReader, IndexWriter, MasterReader, StreamWriter};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TableSnapshot {
@@ -51,6 +55,31 @@ pub(crate) struct BackupSummary {
     pub tables: usize,
     pub rows: usize,
     pub bytes: u64,
+    pub index_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiffBackupSummary {
+    pub databases: usize,
+    pub tables: usize,
+    pub unchanged_tables: usize,
+    pub patched_tables: usize,
+    pub replaced_tables: usize,
+    pub upserts: usize,
+    pub deletes: usize,
+    pub total_rows: usize,
+    pub bytes: u64,
+    pub index_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergeSummary {
+    pub databases: usize,
+    pub tables: usize,
+    pub rows: usize,
+    pub bytes: u64,
+    pub index_bytes: Option<u64>,
+    pub diffs_applied: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,182 +91,167 @@ pub(crate) struct RestoreSummary {
     pub rows: usize,
 }
 
+fn storage_error(error: impl std::fmt::Display) -> HpqlError {
+    HpqlError::Storage(error.to_string())
+}
+
+#[cfg(test)]
 pub(crate) fn create_backup(
     engine: &Engine,
     output: &Path,
     encrypt_key: Option<&MasterKey>,
 ) -> Result<BackupSummary> {
+    create_backup_with_options(engine, output, encrypt_key, None, true)
+}
+
+pub(crate) fn create_backup_with_options(
+    engine: &Engine,
+    output: &Path,
+    encrypt_key: Option<&MasterKey>,
+    write_index: Option<&Path>,
+    compress: bool,
+) -> Result<BackupSummary> {
+    ensure!(
+        encrypt_key.is_some() || write_index.is_none(),
+        "`--write-index` requires an encrypted backup"
+    );
+    if let Some(idx) = write_index {
+        ensure!(
+            idx != output,
+            "output path and `--write-index` path must be distinct"
+        );
+    }
+
     let mut staged = Output::new(output)?;
+    let mut staged_index = write_index.map(Output::new).transpose()?;
     let snapshot = engine.snapshot()?;
     let mut out = BufWriter::new(staged.file.as_file_mut());
-    let (tables, rows) = if let Some(key) = encrypt_key {
-        write_stream(&snapshot, &mut out, key)?
+
+    let (tables, rows, index_bytes) = if let Some(key) = encrypt_key {
+        if let Some(idx_stage) = staged_index.as_mut() {
+            let mut idx_out = BufWriter::new(idx_stage.file.as_file_mut());
+            let (tables, rows) =
+                write_stream(&snapshot, &mut out, key, Some(&mut idx_out), compress)?;
+            idx_out.flush()?;
+            drop(idx_out);
+            let idx_len = idx_stage.file.as_file().metadata()?.len();
+            (tables, rows, Some(idx_len))
+        } else {
+            let (tables, rows) = write_stream::<_, File>(&snapshot, &mut out, key, None, compress)?;
+            (tables, rows, None)
+        }
     } else {
-        write_plain(&snapshot, &mut out)?
+        let (tables, rows) = write_plain(&snapshot, &mut out)?;
+        (tables, rows, None)
     };
+
     out.flush()?;
     drop(out);
     let bytes = staged.file.as_file().metadata()?.len();
     staged.publish()?;
+    if let Some(idx_stage) = staged_index {
+        idx_stage.publish()?;
+    }
+
     Ok(BackupSummary {
         encrypted: encrypt_key.is_some(),
         databases: snapshot.catalog().databases.len(),
         tables,
         rows,
         bytes,
+        index_bytes,
     })
 }
 
-fn write_frame(out: &mut impl Write, sealed: &[u8]) -> Result<()> {
-    ensure!(
-        sealed.len() <= MAX_FRAME + TAG_BYTES,
-        "backup record exceeds 64 MiB"
-    );
-    out.write_all(&u32::try_from(sealed.len())?.to_le_bytes())?;
-    out.write_all(sealed)?;
-    Ok(())
-}
-
-fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
-    let mut len = [0; 4];
-    reader
-        .read_exact(&mut len)
-        .context("missing or truncated backup frame")?;
-    let len = u32::from_le_bytes(len) as usize;
-    ensure!(
-        (TAG_BYTES..=MAX_FRAME + TAG_BYTES).contains(&len),
-        "invalid backup frame length"
-    );
-    let mut sealed = Vec::new();
-    reader.take(len as u64).read_to_end(&mut sealed)?;
-    ensure!(sealed.len() == len, "truncated backup record");
-    Ok(sealed)
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let (value, rest) = postcard::take_from_bytes(bytes).context("invalid backup record")?;
-    ensure!(rest.is_empty(), "trailing bytes in backup record");
-    Ok(value)
-}
-
-fn storage_error(error: impl std::fmt::Display) -> HpqlError {
-    HpqlError::Storage(error.to_string())
-}
-
-// RustCrypto STREAM binds order and the final flag to each authentication tag.
-// The catalog determines table order. An empty frame terminates each table.
-fn write_stream(
+// RustCrypto STREAM binds order, header AAD (`HPQLBAK5 || archive_id`), and the final flag
+// to each authentication tag. Catalog determines table order; rows are positional & sorted by PK.
+fn write_stream<W: Write, I: Write>(
     snapshot: &Snapshot,
-    out: &mut impl Write,
+    out: &mut W,
     key: &MasterKey,
+    index_out: Option<&mut I>,
+    compress: bool,
 ) -> Result<(usize, usize)> {
-    let (nonce, mut stream) = key.archive_encryptor_v4()?;
+    let archive_id = random_archive_id()?;
+    let (nonce, stream) = key.archive_encryptor_with_domain(V5_DOMAIN)?;
     out.write_all(MAGIC)?;
+    out.write_all(&archive_id)?;
     out.write_all(&nonce)?;
+
+    let mut writer = StreamWriter::new(out, stream, v5_aad(&archive_id).to_vec(), compress);
+    let catalog_json = serde_json::to_vec(snapshot.catalog())?;
+    writer.write_next(&catalog_json)?;
+
+    let mut index_writer = index_out
+        .map(|io| IndexWriter::create(io, key, archive_id, &catalog_json, compress))
+        .transpose()?;
+    let mut hasher = StateHasher::new(&catalog_json);
     let mut counts = (0usize, 0usize);
-    {
-        let mut emit = |frame: &mut Vec<u8>| -> Result<()> {
-            stream
-                .encrypt_next_in_place(MAGIC, frame)
-                .map_err(|_| anyhow::anyhow!("backup encryption failed"))?;
-            write_frame(out, frame)?;
-            frame.clear();
-            Ok(())
-        };
-        emit(&mut serde_json::to_vec(snapshot.catalog())?)?;
-        let mut batch = Vec::with_capacity(BATCH_BYTES + TAG_BYTES);
-        for (db, meta) in &snapshot.catalog().databases {
-            for table in meta.tables.keys() {
-                let mut n = 0;
-                snapshot.visit_rows(db, table, |row| {
-                    let bytes = postcard::to_allocvec(&row).map_err(storage_error)?;
-                    if n > 0 && (n == BATCH_ROWS || batch.len() + bytes.len() > BATCH_BYTES) {
-                        emit(&mut batch).map_err(storage_error)?;
+    let mut batch = Vec::with_capacity(BATCH_BYTES.min(64 * 1024));
+
+    for (db, meta) in &snapshot.catalog().databases {
+        for (table_name, table_def) in &meta.tables {
+            hasher.begin_table(db, table_name)?;
+            if let Some(idx) = &mut index_writer {
+                idx.begin_table();
+            }
+            batch.clear();
+            let mut n = 0usize;
+            let mut visitor_err: Option<anyhow::Error> = None;
+
+            let visit_res = snapshot.visit_rows_with_keys(db, table_name, |pk, row| {
+                let step = (|| -> Result<()> {
+                    let canonical = encode_canonical_row(table_def, &row)?;
+                    let digest = row_digest(&canonical);
+                    hasher.feed_row(pk, &digest)?;
+                    if let Some(idx) = &mut index_writer {
+                        idx.push(pk, digest)?;
+                    }
+                    if n > 0 && (n == BATCH_ROWS || batch.len() + canonical.len() > BATCH_BYTES) {
+                        writer.write_next(&batch)?;
+                        batch.clear();
                         n = 0;
                     }
-                    batch.extend_from_slice(&bytes);
+                    batch.extend_from_slice(&canonical);
                     n += 1;
                     counts.1 += 1;
                     Ok(())
-                })?;
-                if !batch.is_empty() {
-                    emit(&mut batch)?;
+                })();
+                if let Err(err) = step {
+                    visitor_err = Some(err);
+                    return Err(storage_error("backup stream aborted"));
                 }
-                emit(&mut batch)?;
-                counts.0 += 1;
+                Ok(())
+            });
+            if let Some(err) = visitor_err {
+                return Err(err);
             }
+            visit_res?;
+
+            if !batch.is_empty() {
+                writer.write_next(&batch)?;
+                batch.clear();
+            }
+            writer.write_next(&[])?;
+            hasher.end_table()?;
+            if let Some(idx) = &mut index_writer {
+                idx.end_table()?;
+            }
+            counts.0 += 1;
         }
     }
-    let mut footer = postcard::to_allocvec(&counts)?;
-    stream
-        .encrypt_last_in_place(MAGIC, &mut footer)
-        .map_err(|_| anyhow::anyhow!("backup finalization failed"))?;
-    write_frame(out, &footer)?;
-    Ok(counts)
-}
 
-fn restore_stream(
-    engine: &Engine,
-    reader: &mut impl Read,
-    key: &MasterKey,
-    magic: [u8; 8],
-    reference: Option<&DatabaseMeta>,
-) -> Result<RestoreSummary> {
-    let mut nonce = [0; 19];
-    reader.read_exact(&mut nonce)?;
-    let mut stream = if &magic == MAGIC {
-        key.archive_decryptor_v4(&nonce)
-    } else {
-        key.archive_decryptor(&nonce)
-    };
-    let mut next = || -> Result<Vec<u8>> {
-        let mut frame = read_frame(reader)?;
-        stream
-            .decrypt_next_in_place(&magic, &mut frame)
-            .map_err(|_| {
-                anyhow::anyhow!("backup authentication failed (incorrect key or damaged archive)")
-            })?;
-        Ok(frame)
-    };
-    let mut catalog: Catalog = if &magic == V2_MAGIC {
-        decode::<legacy::OldCatalog>(&next()?)?.into()
-    } else {
-        serde_json::from_slice(&next()?).context("invalid backup catalog")?
-    };
-    let changes = reference
-        .map(|db| schema::reconcile(&mut catalog, db))
-        .transpose()?;
-    let databases = catalog.databases.len();
-    let (tables, rows) = engine.restore_batches(catalog, |_, _| -> Result<_> {
-        let frame = next()?;
-        if frame.is_empty() {
-            return Ok(None);
-        }
-        let mut rest = frame.as_slice();
-        let mut batch = Vec::new();
-        while !rest.is_empty() {
-            ensure!(batch.len() < BATCH_ROWS, "too many rows in backup frame");
-            let (row, tail) = postcard::take_from_bytes(rest)?;
-            batch.push(row);
-            rest = tail;
-        }
-        Ok(Some(batch))
+    let state_hash = hasher.finish()?;
+    let footer = postcard::to_allocvec(&MasterFooter {
+        tables: counts.0,
+        rows: counts.1,
+        state_hash,
     })?;
-    let mut footer = read_frame(reader)?;
-    stream
-        .decrypt_last_in_place(&magic, &mut footer)
-        .map_err(|_| anyhow::anyhow!("invalid backup footer"))?;
-    ensure!(
-        decode::<(usize, usize)>(&footer)? == (tables, rows),
-        "backup counts do not match"
-    );
-    Ok(RestoreSummary {
-        changes,
-        was_encrypted: true,
-        databases,
-        tables,
-        rows,
-    })
+    let _ = writer.finish(&footer)?;
+    if let Some(idx) = index_writer {
+        let _ = idx.finish(state_hash)?;
+    }
+    Ok(counts)
 }
 
 // Keep the original portable checksummed format for explicit plaintext exports.
@@ -330,6 +344,7 @@ fn restore_legacy(
         .map(|t| (t.database, t.table, t.rows))
         .collect();
     let (tables, rows) = engine.restore_snapshot(catalog, data)?;
+    ensure!(reader.read(&mut [0])? == 0, "trailing bytes after backup");
     Ok(RestoreSummary {
         changes,
         was_encrypted,
@@ -339,6 +354,47 @@ fn restore_legacy(
     })
 }
 
+fn restore_into_engine(
+    engine: &Engine,
+    mut reader: BufReader<File>,
+    magic: [u8; 8],
+    apply: &[PathBuf],
+    backup_key: Option<&MasterKey>,
+    allow_plaintext: bool,
+    reference: Option<&DatabaseMeta>,
+) -> Result<RestoreSummary> {
+    match &magic {
+        MAGIC | V4_MAGIC | V3_MAGIC | V2_MAGIC => {
+            let key = backup_key.context("missing backup key")?;
+            let mut cursor = ArchiveCursor::Master(Box::new(MasterReader::from_reader(
+                Box::new(reader),
+                magic,
+                key,
+            )?));
+            for diff_path in apply {
+                let diff = DiffReader::open_path(diff_path, key)?;
+                cursor = cursor.apply_diff(diff)?;
+            }
+            restore_from_cursor(engine, cursor, reference)
+        }
+        LEGACY_MAGIC => {
+            ensure!(
+                apply.is_empty(),
+                "`--apply` is not supported with legacy `HPQLBAK1` archives"
+            );
+            restore_legacy(engine, &mut reader, backup_key, allow_plaintext, reference)
+        }
+        DIFF_MAGIC => bail!(
+            "cannot restore a diff archive (`HPQLDIF1`) directly; pass the master backup and `--apply <diff>`"
+        ),
+        INDEX_MAGIC => bail!(
+            "cannot restore from a snapshot index (`HPQLIDX1`); pass the master backup archive"
+        ),
+        _ => bail!("invalid backup header"),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn restore_backup(
     target_db: &Path,
     target_db_key: &MasterKey,
@@ -348,9 +404,36 @@ pub(crate) fn restore_backup(
     allow_plaintext: bool,
     reference: Option<&DatabaseMeta>,
 ) -> Result<RestoreSummary> {
+    restore_backup_chain(
+        target_db,
+        target_db_key,
+        backup_path,
+        &[],
+        backup_key,
+        force,
+        allow_plaintext,
+        reference,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_backup_chain(
+    target_db: &Path,
+    target_db_key: &MasterKey,
+    backup_path: &Path,
+    apply: &[PathBuf],
+    backup_key: Option<&MasterKey>,
+    force: bool,
+    allow_plaintext: bool,
+    reference: Option<&DatabaseMeta>,
+) -> Result<RestoreSummary> {
     ensure!(
         reference.is_none() || (!force && !allow_plaintext),
         "schema migration requires an encrypted archive and a new target"
+    );
+    ensure!(
+        apply.is_empty() || !allow_plaintext,
+        "`--apply` requires encrypted archives"
     );
     let source = File::open(backup_path)
         .with_context(|| format!("failed to open backup `{}`", backup_path.display()))?;
@@ -367,21 +450,15 @@ pub(crate) fn restore_backup(
     let summary = {
         let storage = RedbStorage::initialize_encrypted(staged.file.reopen()?, target_db_key)?;
         let engine = Engine::open(Arc::new(storage))?;
-        let summary = match &magic {
-            MAGIC | V3_MAGIC | V2_MAGIC => restore_stream(
-                &engine,
-                &mut reader,
-                backup_key.context("missing backup key")?,
-                magic,
-                reference,
-            )?,
-            LEGACY_MAGIC => {
-                restore_legacy(&engine, &mut reader, backup_key, allow_plaintext, reference)?
-            }
-            _ => bail!("invalid backup header"),
-        };
-        ensure!(reader.read(&mut [0])? == 0, "trailing bytes after backup");
-        summary
+        restore_into_engine(
+            &engine,
+            reader,
+            magic,
+            apply,
+            backup_key,
+            allow_plaintext,
+            reference,
+        )?
     };
     RedbStorage::verify_staged(staged.file.path(), target_db_key)?;
     staged.publish()?;
@@ -440,6 +517,7 @@ fn publish_staging_dir(staged: tempfile::TempDir, target_dir: &Path) -> Result<(
 }
 
 /// Restores a backup archive into a fresh multi-database directory (`system.hpqldb` + `databases/*.hpqldb`).
+#[cfg(test)]
 pub(crate) fn restore_backup_multi_db(
     target_dir: &Path,
     target_db_key: &MasterKey,
@@ -448,9 +526,36 @@ pub(crate) fn restore_backup_multi_db(
     allow_plaintext: bool,
     reference: Option<&DatabaseMeta>,
 ) -> Result<RestoreSummary> {
+    restore_backup_multi_db_chain(
+        target_dir,
+        target_db_key,
+        backup_path,
+        &[],
+        backup_key,
+        allow_plaintext,
+        reference,
+    )
+}
+
+/// Restores a master backup archive plus optional `HPQLDIF1` diff chain into a fresh
+/// multi-database directory (`system.hpqldb` + `databases/*.hpqldb`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_backup_multi_db_chain(
+    target_dir: &Path,
+    target_db_key: &MasterKey,
+    backup_path: &Path,
+    apply: &[PathBuf],
+    backup_key: Option<&MasterKey>,
+    allow_plaintext: bool,
+    reference: Option<&DatabaseMeta>,
+) -> Result<RestoreSummary> {
     ensure!(
         reference.is_none() || !allow_plaintext,
         "schema migration requires an encrypted archive"
+    );
+    ensure!(
+        apply.is_empty() || !allow_plaintext,
+        "`--apply` requires encrypted archives"
     );
     let source = File::open(backup_path)
         .with_context(|| format!("failed to open backup `{}`", backup_path.display()))?;
@@ -467,21 +572,15 @@ pub(crate) fn restore_backup_multi_db(
     let summary = {
         let storage = MultiDbStorage::open_encrypted(staged.path(), target_db_key, 128 << 20)?;
         let engine = Engine::open(Arc::new(storage))?;
-        let summary = match &magic {
-            MAGIC | V3_MAGIC | V2_MAGIC => restore_stream(
-                &engine,
-                &mut reader,
-                backup_key.context("missing backup key")?,
-                magic,
-                reference,
-            )?,
-            LEGACY_MAGIC => {
-                restore_legacy(&engine, &mut reader, backup_key, allow_plaintext, reference)?
-            }
-            _ => bail!("invalid backup header"),
-        };
-        ensure!(reader.read(&mut [0])? == 0, "trailing bytes after backup");
-        summary
+        restore_into_engine(
+            &engine,
+            reader,
+            magic,
+            apply,
+            backup_key,
+            allow_plaintext,
+            reference,
+        )?
     };
     MultiDbStorage::verify_staged_dir(staged.path(), target_db_key)?;
     publish_staging_dir(staged, target_dir)?;

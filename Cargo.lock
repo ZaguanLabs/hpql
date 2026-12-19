@@ -388,9 +388,10 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hpql-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "clap",
  "hpql-client",
  "hpql-core",
@@ -399,6 +400,7 @@ dependencies = [
  "hpql-lang",
  "hpql-storage",
  "hpql-wire",
+ "lz4_flex",
  "postcard",
  "serde",
  "serde_json",
@@ -408,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "hpql-core",
@@ -422,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -431,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-crypto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -445,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-engine"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "hpql-core",
  "hpql-crypto",
@@ -462,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-lang"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "hpql-core",
  "thiserror",
@@ -470,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-mysql-bridge"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -487,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-server"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -513,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-storage"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "hpql-core",
@@ -527,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-wire"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "hpql-core",

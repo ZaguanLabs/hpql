@@ -26,7 +26,8 @@ use hpql_storage::{MultiDbStorage, RedbStorage, StorageEngine};
 use hpql_wire::QueryResponse;
 
 use crate::backup::{
-    create_backup, migrate_single_to_multi_db, restore_backup, restore_backup_multi_db,
+    create_backup_with_options, create_diff_backup, merge_backups, migrate_single_to_multi_db,
+    restore_backup_chain, restore_backup_multi_db_chain,
 };
 use crate::codegen_ts::generate_typescript;
 use crate::dump::{
@@ -152,18 +153,11 @@ enum Command {
         /// Path to the `.hpql` schema file.
         schema: PathBuf,
     },
-    /// Create an offline streaming encrypted backup, or an explicit plaintext archive.
-    Backup {
-        /// Destination path for the `.hpqlbak` archive.
-        output: PathBuf,
-        /// Write an unencrypted (checksummed) backup archive instead of `XChaCha20-Poly1305`.
-        #[arg(long, default_value_t = false)]
-        no_encrypt: bool,
-        /// Optional separate 256-bit key file used to encrypt the backup (defaults to `--key-file`).
-        #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
-        backup_key_file: Option<PathBuf>,
-    },
-    /// Restore a verified HPQLBAK4, HPQLBAK3, HPQLBAK2 or legacy HPQLBAK1 archive to an offline database.
+    /// Create an offline streaming encrypted backup (full master or diff against `--base`), or an explicit plaintext archive.
+    Backup(BackupArgs),
+    /// Consolidate a master backup plus diff archive(s) into a standalone `HPQLBAK5` master without opening a database.
+    BackupMerge(BackupMergeArgs),
+    /// Restore a verified HPQLBAK5, HPQLBAK4, HPQLBAK3, HPQLBAK2 or legacy HPQLBAK1 archive (with optional `--apply` diffs) to an offline database.
     Restore(RestoreArgs),
     /// Split a legacy single-file `.hpqldb` into an isolated multi-database data directory.
     MigrateLayout {
@@ -915,28 +909,154 @@ async fn handle_dump_mariadb(
     Ok(())
 }
 
-fn handle_backup(
-    args: &CliArgs,
-    output: &Path,
+#[derive(Debug, clap::Args)]
+struct BackupArgs {
+    /// Destination path for the `.hpqlbak` (master) or `.hpqldiff` (diff) archive.
+    output: PathBuf,
+    /// Write an unencrypted (checksummed) backup archive instead of `XChaCha20-Poly1305`.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["base", "write_index"])]
     no_encrypt: bool,
-    backup_key_file: Option<&Path>,
-) -> Result<()> {
+    /// Optional separate 256-bit key file used to encrypt the backup (defaults to `--key-file`).
+    #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
+    backup_key_file: Option<PathBuf>,
+    /// Base archive (`.hpqlbak` master or `.hpqlidx` index) to diff against, creating an `HPQLDIF1` diff archive.
+    #[arg(long)]
+    base: Option<PathBuf>,
+    /// Prior `HPQLDIF1` diff archive(s) applied on top of `--base` when creating an incremental diff without an index.
+    #[arg(long = "base-apply", requires = "base")]
+    base_apply: Vec<PathBuf>,
+    /// Write a compact encrypted snapshot index (`.hpqlidx`) for future offsite-master diffs.
+    #[arg(long)]
+    write_index: Option<PathBuf>,
+    /// Disable LZ4 frame compression inside the encrypted archive (still uses positional row encoding).
+    #[arg(long, default_value_t = false)]
+    no_compress: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct BackupMergeArgs {
+    /// Path to the master backup archive (`HPQLBAK5`, `HPQLBAK4`, `HPQLBAK3`, or `HPQLBAK2`).
+    master: PathBuf,
+    /// `HPQLDIF1` diff archive(s) to apply in chronological order.
+    #[arg(long = "apply", required = true)]
+    apply: Vec<PathBuf>,
+    /// Destination path for the consolidated standalone `HPQLBAK5` master archive.
+    #[arg(short = 'o', long)]
+    output: PathBuf,
+    /// Key file used to decrypt input archives (defaults to `--key-file`).
+    #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
+    backup_key_file: Option<PathBuf>,
+    /// Optional separate key file used to encrypt the output master archive (defaults to the input backup key).
+    #[arg(long)]
+    output_key_file: Option<PathBuf>,
+    /// Optionally write a compact encrypted snapshot index (`.hpqlidx`) for the consolidated master.
+    #[arg(long)]
+    write_index: Option<PathBuf>,
+    /// Disable LZ4 frame compression on the output master archive.
+    #[arg(long, default_value_t = false)]
+    no_compress: bool,
+}
+
+fn handle_backup(args: &CliArgs, backup: &BackupArgs) -> Result<()> {
     let (engine, _) = open_local_engine(args)?;
-    let enc_key = if no_encrypt {
+    let compress = !backup.no_compress;
+
+    if let Some(base_path) = backup.base.as_deref() {
+        let enc_key_path = backup
+            .backup_key_file
+            .as_deref()
+            .or(args.key_file.as_deref());
+        let enc_key = load_key(enc_key_path)?;
+        let summary = create_diff_backup(
+            &engine,
+            &backup.output,
+            base_path,
+            &backup.base_apply,
+            &enc_key,
+            backup.write_index.as_deref(),
+            compress,
+        )?;
+        let idx_note = summary
+            .index_bytes
+            .map_or_else(String::new, |b| format!(", index {b} bytes"));
+        println!(
+            "Created encrypted diff backup `{}` ({} bytes{idx_note}: {} databases, {} tables [{} unchanged, {} patched, {} replaced], {} upserts, {} deletes, {} live rows)",
+            backup.output.display(),
+            summary.bytes,
+            summary.databases,
+            summary.tables,
+            summary.unchanged_tables,
+            summary.patched_tables,
+            summary.replaced_tables,
+            summary.upserts,
+            summary.deletes,
+            summary.total_rows
+        );
+        return Ok(());
+    }
+
+    let enc_key = if backup.no_encrypt {
         None
     } else {
-        let path = backup_key_file.or(args.key_file.as_deref());
+        let path = backup
+            .backup_key_file
+            .as_deref()
+            .or(args.key_file.as_deref());
         Some(load_key(path)?)
     };
-    let summary = create_backup(&engine, output, enc_key.as_ref())?;
+    let summary = create_backup_with_options(
+        &engine,
+        &backup.output,
+        enc_key.as_ref(),
+        backup.write_index.as_deref(),
+        compress,
+    )?;
     let mode = if summary.encrypted {
         "encrypted (XChaCha20-Poly1305)"
     } else {
         "unencrypted (checksummed)"
     };
+    let idx_note = summary
+        .index_bytes
+        .map_or_else(String::new, |b| format!(", index {b} bytes"));
     println!(
-        "Created {mode} backup `{}` ({} bytes: {} databases, {} tables, {} rows)",
-        output.display(),
+        "Created {mode} backup `{}` ({} bytes{idx_note}: {} databases, {} tables, {} rows)",
+        backup.output.display(),
+        summary.bytes,
+        summary.databases,
+        summary.tables,
+        summary.rows
+    );
+    Ok(())
+}
+
+fn handle_backup_merge(args: &CliArgs, merge: &BackupMergeArgs) -> Result<()> {
+    let input_key_path = merge
+        .backup_key_file
+        .as_deref()
+        .or(args.key_file.as_deref());
+    let input_key = load_key(input_key_path)?;
+    let output_key = if let Some(path) = merge.output_key_file.as_deref() {
+        load_key(Some(path))?
+    } else {
+        input_key.duplicate()
+    };
+    let summary = merge_backups(
+        &merge.master,
+        &merge.apply,
+        &merge.output,
+        &input_key,
+        &output_key,
+        merge.write_index.as_deref(),
+        !merge.no_compress,
+    )?;
+    let idx_note = summary
+        .index_bytes
+        .map_or_else(String::new, |b| format!(", index {b} bytes"));
+    println!(
+        "Merged {} diff(s) into standalone backup `{}` ({} bytes{idx_note}: {} databases, {} tables, {} rows)",
+        summary.diffs_applied,
+        merge.output.display(),
         summary.bytes,
         summary.databases,
         summary.tables,
@@ -947,9 +1067,12 @@ fn handle_backup(
 
 #[derive(Debug, clap::Args)]
 struct RestoreArgs {
-    /// Path to the `.hpqlbak` backup archive.
+    /// Path to the `.hpqlbak` master backup archive.
     backup: PathBuf,
-    /// Optional key file used to decrypt an encrypted backup (defaults to `--key-file`).
+    /// `HPQLDIF1` diff archive(s) to apply in chronological order on top of the master backup.
+    #[arg(long = "apply", conflicts_with = "allow_plaintext")]
+    apply: Vec<PathBuf>,
+    /// Optional key file used to decrypt encrypted backup/diff archives (defaults to `--key-file`).
     #[arg(long, env = "HPQL_BACKUP_KEY_FILE")]
     backup_key_file: Option<PathBuf>,
     /// Accept a trusted plaintext HPQLBAK1 archive without cryptographic authentication.
@@ -999,19 +1122,21 @@ fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
         None
     };
     let summary = if restore.multi_db {
-        restore_backup_multi_db(
+        restore_backup_multi_db_chain(
             target_db,
             &target_key,
             backup_path,
+            &restore.apply,
             Some(bak_key.as_ref().unwrap_or(&target_key)),
             restore.allow_plaintext,
             reference.as_ref(),
         )?
     } else {
-        restore_backup(
+        restore_backup_chain(
             target_db,
             &target_key,
             backup_path,
+            &restore.apply,
             Some(bak_key.as_ref().unwrap_or(&target_key)),
             restore.force,
             restore.allow_plaintext,
@@ -1029,8 +1154,13 @@ fn handle_restore(args: &CliArgs, restore: &RestoreArgs) -> Result<()> {
     } else {
         "unencrypted"
     };
+    let diff_note = if restore.apply.is_empty() {
+        String::new()
+    } else {
+        format!(" + {} diff(s)", restore.apply.len())
+    };
     println!(
-        "Restored {src_mode} backup `{}` -> `{}` ({} databases, {} tables, {} rows)",
+        "Restored {src_mode} backup `{}`{diff_note} -> `{}` ({} databases, {} tables, {} rows)",
         backup_path.display(),
         target_db.display(),
         summary.databases,
@@ -1200,11 +1330,8 @@ async fn main() -> Result<()> {
                 run_remote_repl(&build_client_config(&args)).await?;
             }
         }
-        Command::Backup {
-            output,
-            no_encrypt,
-            backup_key_file,
-        } => handle_backup(&args, output, *no_encrypt, backup_key_file.as_deref())?,
+        Command::Backup(backup) => handle_backup(&args, backup)?,
+        Command::BackupMerge(merge) => handle_backup_merge(&args, merge)?,
         Command::Restore(restore) => handle_restore(&args, restore)?,
         Command::MigrateLayout { from, to } => handle_migrate_layout(&args, from, to)?,
         Command::Compact => handle_compact(&args)?,

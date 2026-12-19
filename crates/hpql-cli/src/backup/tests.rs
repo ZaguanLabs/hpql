@@ -165,14 +165,17 @@ fn failed_force_preserves_database_and_success_can_rotate_key() -> Result<()> {
     assert!(fs::read(&target)? == unchanged);
     let mut damaged = original.clone();
     *damaged.last_mut().unwrap() ^= 1;
+    let mut header_tampered = original.clone();
+    header_tampered[8] ^= 1;
     let mut oversized = original.clone();
-    oversized[27..31].copy_from_slice(&u32::MAX.to_le_bytes());
+    oversized[43..47].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut trailing = original.clone();
     trailing.push(0);
     for bytes in [
         &original[..6],
         &original[..original.len() - 1],
         &damaged,
+        &header_tampered,
         &oversized,
         &trailing,
     ] {
@@ -220,15 +223,23 @@ fn encrypted_stream_pins_a_snapshot_and_rejects_reordered_batches() -> Result<()
     )?;
     let key = MasterKey::generate();
     let mut bytes = Vec::new();
-    assert_eq!(write_stream(&snapshot, &mut bytes, &key)?, (1, 2050));
+    assert_eq!(
+        write_stream::<_, File>(&snapshot, &mut bytes, &key, None, true)?,
+        (1, 2050)
+    );
     let restore = |archive: &[u8]| -> Result<_> {
         let fresh = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
-        restore_stream(&fresh, &mut &archive[8..], &key, *MAGIC, None)
+        let cursor = ArchiveCursor::Master(Box::new(MasterReader::from_reader(
+            Box::new(std::io::Cursor::new(archive[8..].to_vec())),
+            *MAGIC,
+            &key,
+        )?));
+        restore_from_cursor(&fresh, cursor, None)
     };
     assert_eq!(restore(&bytes)?.rows, 2050);
     let next =
         |pos: usize| pos + 4 + u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-    let a = next(27);
+    let a = next(43);
     let b = next(a);
     let end = next(b);
     bytes[a..end].rotate_left(b - a);
@@ -602,5 +613,890 @@ fn migrate_single_file_to_multi_db_backup_restore_and_fault_quarantine() -> Resu
     reopened.execute_str(&mut s, "DROP DATABASE analytics;", &p)?;
     assert!(!corrupt_ana.exists());
     assert!(reopened.degraded_databases().is_empty());
+    Ok(())
+}
+
+fn assert_engines_logically_equal(expected: &Engine, actual: &Engine) -> Result<()> {
+    let a = expected.snapshot()?;
+    let b = actual.snapshot()?;
+    assert_eq!(a.catalog(), b.catalog(), "catalogs differ");
+    for (db, meta) in &a.catalog().databases {
+        for table in meta.tables.keys() {
+            let mut rows_a = Vec::new();
+            let mut rows_b = Vec::new();
+            a.visit_rows_with_keys(db, table, |pk, row| {
+                rows_a.push((pk.to_vec(), row));
+                Ok(())
+            })?;
+            b.visit_rows_with_keys(db, table, |pk, row| {
+                rows_b.push((pk.to_vec(), row));
+                Ok(())
+            })?;
+            assert_eq!(rows_a, rows_b, "rows differ on `{db}.{table}`");
+        }
+    }
+    Ok(())
+}
+
+/// Synthesizes a legacy `HPQLBAK4` encrypted archive to guarantee backward compatibility
+/// for both direct restores and diffing against legacy masters.
+fn write_legacy_v4_backup(engine: &Engine, output: &Path, key: &MasterKey) -> Result<()> {
+    let snapshot = engine.snapshot()?;
+    let (nonce, mut stream) = key.archive_encryptor_v4()?;
+    let mut out = Vec::new();
+    out.extend_from_slice(V4_MAGIC);
+    out.extend_from_slice(&nonce);
+    let mut counts = (0usize, 0usize);
+    {
+        let mut emit = |frame: &mut Vec<u8>| -> Result<()> {
+            stream
+                .encrypt_next_in_place(V4_MAGIC, frame)
+                .map_err(|_| anyhow::anyhow!("v4 encrypt failed"))?;
+            out.extend_from_slice(&u32::try_from(frame.len())?.to_le_bytes());
+            out.extend_from_slice(frame);
+            frame.clear();
+            Ok(())
+        };
+        emit(&mut serde_json::to_vec(snapshot.catalog())?)?;
+        let mut batch = Vec::new();
+        for (db, meta) in &snapshot.catalog().databases {
+            for table in meta.tables.keys() {
+                let mut n = 0usize;
+                snapshot.visit_rows(db, table, |row| {
+                    let bytes = postcard::to_allocvec(&row).map_err(storage_error)?;
+                    if n > 0 && (n == BATCH_ROWS || batch.len() + bytes.len() > BATCH_BYTES) {
+                        emit(&mut batch).map_err(storage_error)?;
+                        n = 0;
+                    }
+                    batch.extend_from_slice(&bytes);
+                    n += 1;
+                    counts.1 += 1;
+                    Ok(())
+                })?;
+                if !batch.is_empty() {
+                    emit(&mut batch)?;
+                }
+                emit(&mut batch)?;
+                counts.0 += 1;
+            }
+        }
+    }
+    let mut footer = postcard::to_allocvec(&counts)?;
+    stream
+        .encrypt_last_in_place(V4_MAGIC, &mut footer)
+        .map_err(|_| anyhow::anyhow!("v4 finalize failed"))?;
+    out.extend_from_slice(&u32::try_from(footer.len())?.to_le_bytes());
+    out.extend_from_slice(&footer);
+    fs::write(output, out)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn differential_backup_saves_space_swaps_uniques_and_restores_single_and_multi_db() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_key = MasterKey::generate();
+    let backup_key = MasterKey::generate();
+    let restore_key = MasterKey::generate();
+    let db_path = dir.path().join("live.hpqldb");
+
+    let engine = Engine::open(Arc::new(RedbStorage::open_encrypted(&db_path, &db_key)?))?;
+    let mut s = Session::default();
+    let p = Params::new();
+    for sql in [
+        "CREATE DATABASE app;",
+        "USE app;",
+        "CREATE USER 'reader'@'localhost' IDENTIFIED BY 'read-pw';",
+        "GRANT READ ON app.* TO 'reader'@'localhost';",
+        "TABLE users { id i64 PRIMARY KEY AUTO_INCREMENT, email str UNIQUE, name str, INDEX by_name(name) };",
+        "TABLE docs { id i64 PRIMARY KEY, owner_id i64 REFERENCES users(id) ON DELETE CASCADE, body str, embedding vec<f32, 3>, VECTOR INDEX idx_emb (embedding) USING HNSW METRIC cosine };",
+        "TABLE static_ref { id i64 PRIMARY KEY, payload str };",
+        "PUT users { email: 'alice@example.com', name: 'Alice' };",
+        "PUT users { email: 'bob@example.com', name: 'Bob' };",
+        "PUT docs { id: 10, owner_id: 1, body: 'hello world', embedding: [1.0, 0.0, 0.0] };",
+        "PUT docs { id: 11, owner_id: 2, body: 'second doc', embedding: [0.0, 1.0, 0.0] };",
+    ] {
+        engine.execute_str(&mut s, sql, &p)?;
+    }
+
+    // Populate 2,200 static rows (spanning >2 batches) with distinct payloads so diff savings are large.
+    let static_rows: Vec<RowMap> = (1..=2200_i64)
+        .map(|id| {
+            RowMap::from([
+                ("id".into(), Value::I64(id)),
+                (
+                    "payload".into(),
+                    Value::Str(format!("reference-record-{id:06}-{}", id * 7919 % 999_983)),
+                ),
+            ])
+        })
+        .collect();
+    engine.bulk_insert_rows("app", "static_ref", static_rows)?;
+
+    // Level-0 Master (`HPQLBAK5`, compressed & uncompressed comparison).
+    let master_bak = dir.path().join("master.hpqlbak");
+    let master_uncomp = dir.path().join("master-raw.hpqlbak");
+    let master_sum =
+        create_backup_with_options(&engine, &master_bak, Some(&backup_key), None, true)?;
+    let raw_sum =
+        create_backup_with_options(&engine, &master_uncomp, Some(&backup_key), None, false)?;
+    assert_eq!(master_sum.rows, 2204);
+    assert!(
+        master_sum.bytes < raw_sum.bytes,
+        "LZ4 frame compression should shrink master archive ({} vs {})",
+        master_sum.bytes,
+        raw_sum.bytes
+    );
+
+    // Compacting the database between master and diff MUST produce a 0-change diff.
+    drop(engine);
+    let _ = RedbStorage::compact_encrypted(&db_path, &db_key)?;
+    let engine = Engine::open(Arc::new(RedbStorage::open_existing(&db_path, &db_key)?))?;
+    let zero_diff = dir.path().join("zero.hpqldiff");
+    let zero_sum = create_diff_backup(
+        &engine,
+        &zero_diff,
+        &master_bak,
+        &[],
+        &backup_key,
+        None,
+        true,
+    )?;
+    assert_eq!(zero_sum.upserts, 0);
+    assert_eq!(zero_sum.deletes, 0);
+    assert_eq!(zero_sum.unchanged_tables, 3);
+    assert_eq!(zero_sum.patched_tables, 0);
+    assert_eq!(zero_sum.replaced_tables, 0);
+
+    // Mutate: swap UNIQUE emails between rows 1 & 2, insert user 3, update doc 10, delete doc 11, add user.
+    s.database = "app".to_owned();
+    for sql in [
+        "UPDATE users WHERE id = 1 SET email = 'temp@example.com';",
+        "UPDATE users WHERE id = 2 SET email = 'alice@example.com';",
+        "UPDATE users WHERE id = 1 SET email = 'bob@example.com';",
+        "PUT users { email: 'carol@example.com', name: 'Carol' };",
+        "UPDATE docs WHERE id = 10 SET body = 'confidential-diff-secret-body', embedding = [0.5, 0.5, 0.0];",
+        "DELETE docs WHERE id = 11;",
+        "CREATE USER 'writer'@'localhost' IDENTIFIED BY 'write-pw';",
+        "GRANT READ, WRITE ON app.* TO 'writer'@'localhost';",
+    ] {
+        engine.execute_str(&mut s, sql, &p)?;
+    }
+
+    let diff_bak = dir.path().join("day1.hpqldiff");
+    let diff_sum = create_diff_backup(
+        &engine,
+        &diff_bak,
+        &master_bak,
+        &[],
+        &backup_key,
+        None,
+        true,
+    )?;
+    assert_eq!(&fs::read(&diff_bak)?[..8], DIFF_MAGIC);
+    assert_eq!(diff_sum.unchanged_tables, 1); // static_ref untouched!
+    assert_eq!(diff_sum.patched_tables, 2); // users + docs
+    assert_eq!(diff_sum.replaced_tables, 0);
+    assert_eq!(diff_sum.upserts, 4); // users 1,2,3 + docs 10
+    assert_eq!(diff_sum.deletes, 1); // docs 11
+    assert_eq!(diff_sum.total_rows, 2204);
+    assert!(
+        diff_sum.bytes < master_sum.bytes / 5,
+        "diff ({} B) should be much smaller than master ({} B)",
+        diff_sum.bytes,
+        master_sum.bytes
+    );
+
+    // Secret plaintext MUST NOT appear in raw diff file.
+    let diff_raw = fs::read(&diff_bak)?;
+    let secret = b"confidential-diff-secret-body";
+    assert!(!diff_raw.windows(secret.len()).any(|w| w == secret));
+
+    // Restore master + diff into a fresh single-file DB with a rotated DB key.
+    let restored_single = dir.path().join("restored-single.hpqldb");
+    let rsum = restore_backup_chain(
+        &restored_single,
+        &restore_key,
+        &master_bak,
+        std::slice::from_ref(&diff_bak),
+        Some(&backup_key),
+        false,
+        false,
+        None,
+    )?;
+    assert_eq!(rsum.rows, 2204);
+    let restored_engine = Engine::open(Arc::new(RedbStorage::open_existing(
+        &restored_single,
+        &restore_key,
+    )?))?;
+    assert_engines_logically_equal(&engine, &restored_engine)?;
+
+    // Verify rebuilt secondary index, vector index, auth, and AUTO_INCREMENT sequence on restored DB.
+    restored_engine.authenticate("writer", "write-pw", "unix")?;
+    let mut rs = Session::default();
+    rs.database = "app".to_owned();
+    let QueryResult::Rows { rows, .. } = restored_engine.execute_str(
+        &mut rs,
+        "GET docs NEAR(embedding, [0.5, 0.5, 0.0], LIMIT 1) SELECT id, body;",
+        &p,
+    )?
+    else {
+        panic!("expected vector result");
+    };
+    assert_eq!(
+        rows[0].values,
+        [
+            Value::I64(10),
+            Value::Str("confidential-diff-secret-body".into())
+        ]
+    );
+    restored_engine.execute_str(
+        &mut rs,
+        "PUT users { email: 'dave@example.com', name: 'Dave' };",
+        &p,
+    )?;
+    let QueryResult::Rows { rows, .. } = restored_engine.execute_str(
+        &mut rs,
+        "GET users WHERE email = 'dave@example.com' SELECT id;",
+        &p,
+    )?
+    else {
+        panic!("expected user row");
+    };
+    assert_eq!(rows[0].values, [Value::I64(4)]);
+
+    // Also restore master + diff directly into a fresh --multi-db directory!
+    let restored_multi = dir.path().join("restored-multi");
+    let msum = restore_backup_multi_db_chain(
+        &restored_multi,
+        &restore_key,
+        &master_bak,
+        std::slice::from_ref(&diff_bak),
+        Some(&backup_key),
+        false,
+        None,
+    )?;
+    assert_eq!(msum.rows, 2204);
+    let multi_engine = Engine::open(Arc::new(MultiDbStorage::open_existing(
+        &restored_multi,
+        &restore_key,
+    )?))?;
+    assert_engines_logically_equal(&engine, &multi_engine)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn incremental_chain_offsite_index_and_synthetic_merge_round_trip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_key = MasterKey::generate();
+    let key1 = MasterKey::generate();
+    let key2 = MasterKey::generate();
+
+    let engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+    let mut s = Session::default();
+    let p = Params::new();
+    engine.execute_str(
+        &mut s,
+        "TABLE ledger { id str PRIMARY KEY, amount i64, note str };",
+        &p,
+    )?;
+    for i in 1..=20 {
+        engine.execute_str(
+            &mut s,
+            &format!("PUT ledger {{ id: 'acct-{i:03}', amount: {}, note: 'secret-index-pk-marker-{i}' }};", i * 100),
+            &p,
+        )?;
+    }
+
+    // Master + compact encrypted .hpqlidx
+    let master = dir.path().join("m0.hpqlbak");
+    let idx0 = dir.path().join("m0.hpqlidx");
+    let msum = create_backup_with_options(&engine, &master, Some(&key1), Some(&idx0), true)?;
+    assert!(msum.index_bytes.is_some());
+    let raw_idx = fs::read(&idx0)?;
+    assert_eq!(&raw_idx[..8], INDEX_MAGIC);
+    assert!(
+        !raw_idx.windows(b"acct-001".len()).any(|w| w == b"acct-001"),
+        "PKs must never leak in plaintext inside .hpqlidx"
+    );
+
+    // Move master away temporarily to prove diff creation via .hpqlidx never touches master!
+    let master_offsite = dir.path().join("offsite-m0.hpqlbak");
+    fs::rename(&master, &master_offsite)?;
+
+    // Day 1 mutations -> inc1 created solely against idx0, writing idx1.
+    engine.execute_str(
+        &mut s,
+        "UPDATE ledger WHERE id = 'acct-002' SET amount = 999;",
+        &p,
+    )?;
+    engine.execute_str(&mut s, "DELETE ledger WHERE id = 'acct-005';", &p)?;
+    engine.execute_str(
+        &mut s,
+        "PUT ledger { id: 'acct-021', amount: 2100, note: 'day1' };",
+        &p,
+    )?;
+    let inc1 = dir.path().join("inc1.hpqldiff");
+    let idx1 = dir.path().join("inc1.hpqlidx");
+    let d1 = create_diff_backup(&engine, &inc1, &idx0, &[], &key1, Some(&idx1), true)?;
+    assert_eq!((d1.upserts, d1.deletes, d1.total_rows), (2, 1, 20));
+
+    // Day 2 mutations (delete row added in inc1, re-update acct-002, delete acct-001) -> inc2 via idx1.
+    engine.execute_str(&mut s, "DELETE ledger WHERE id = 'acct-021';", &p)?;
+    engine.execute_str(
+        &mut s,
+        "UPDATE ledger WHERE id = 'acct-002' SET amount = 1234;",
+        &p,
+    )?;
+    engine.execute_str(&mut s, "DELETE ledger WHERE id = 'acct-001';", &p)?;
+    engine.execute_str(
+        &mut s,
+        "PUT ledger { id: 'acct-022', amount: 2200, note: 'day2' };",
+        &p,
+    )?;
+    let inc2 = dir.path().join("inc2.hpqldiff");
+    let d2 = create_diff_backup(&engine, &inc2, &idx1, &[], &key1, None, true)?;
+    assert_eq!((d2.upserts, d2.deletes, d2.total_rows), (2, 2, 19));
+
+    // Bring master back for Day 3 incremental via `--base master --base-apply inc1 --base-apply inc2`.
+    fs::rename(&master_offsite, &master)?;
+    engine.execute_str(
+        &mut s,
+        "PUT ledger { id: 'acct-001', amount: 777, note: 'recreated' };",
+        &p,
+    )?;
+    let inc3 = dir.path().join("inc3.hpqldiff");
+    let d3 = create_diff_backup(
+        &engine,
+        &inc3,
+        &master,
+        &[inc1.clone(), inc2.clone()],
+        &key1,
+        None,
+        true,
+    )?;
+    assert_eq!((d3.upserts, d3.deletes, d3.total_rows), (1, 0, 20));
+
+    // Restore full 4-file chain (master + inc1 + inc2 + inc3).
+    let restored_chain = dir.path().join("restored-chain.hpqldb");
+    let rsum = restore_backup_chain(
+        &restored_chain,
+        &db_key,
+        &master,
+        &[inc1.clone(), inc2.clone(), inc3.clone()],
+        Some(&key1),
+        false,
+        false,
+        None,
+    )?;
+    assert_eq!(rsum.rows, 20);
+    let restored_engine = Engine::open(Arc::new(RedbStorage::open_existing(
+        &restored_chain,
+        &db_key,
+    )?))?;
+    assert_engines_logically_equal(&engine, &restored_engine)?;
+
+    // Consolidate master + inc1 + inc2 + inc3 into a fresh standalone HPQLBAK5 master with a NEW key + index!
+    let merged = dir.path().join("merged.hpqlbak");
+    let merged_idx = dir.path().join("merged.hpqlidx");
+    let merge_sum = merge_backups(
+        &master,
+        &[inc1, inc2, inc3],
+        &merged,
+        &key1,
+        &key2,
+        Some(&merged_idx),
+        true,
+    )?;
+    assert_eq!(merge_sum.diffs_applied, 3);
+    assert_eq!(merge_sum.rows, 20);
+    assert!(merge_sum.index_bytes.is_some());
+
+    // Old key must fail to restore the re-keyed consolidated master.
+    let bad_restore = dir.path().join("bad-merged.hpqldb");
+    assert!(
+        restore_backup(
+            &bad_restore,
+            &db_key,
+            &merged,
+            Some(&key1),
+            false,
+            false,
+            None
+        )
+        .is_err()
+    );
+    assert!(!bad_restore.exists());
+
+    // New key restores identically, and future diffs chain cleanly off `merged_idx`!
+    engine.execute_str(
+        &mut s,
+        "PUT ledger { id: 'acct-099', amount: 9900, note: 'after-merge' };",
+        &p,
+    )?;
+    let post_diff = dir.path().join("post-merge.hpqldiff");
+    let pd = create_diff_backup(&engine, &post_diff, &merged_idx, &[], &key2, None, true)?;
+    assert_eq!((pd.upserts, pd.deletes, pd.total_rows), (1, 0, 21));
+
+    let restored_post = dir.path().join("restored-post.hpqldb");
+    restore_backup_chain(
+        &restored_post,
+        &db_key,
+        &merged,
+        &[post_diff],
+        Some(&key2),
+        false,
+        false,
+        None,
+    )?;
+    let post_engine = Engine::open(Arc::new(RedbStorage::open_existing(
+        &restored_post,
+        &db_key,
+    )?))?;
+    assert_engines_logically_equal(&engine, &post_engine)?;
+    Ok(())
+}
+
+#[test]
+fn diff_handles_schema_evolution_interleaved_tables_dropped_dbs_empty_tables_and_ttl() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+    let mut s = Session::default();
+    let p = Params::new();
+
+    for sql in [
+        "CREATE DATABASE alpha;",
+        "CREATE DATABASE beta;",
+        "USE alpha;",
+        "TABLE a_keep { id i64 PRIMARY KEY, val str };",
+        "TABLE b_drop { id i64 PRIMARY KEY, v str };",
+        "TABLE d_alter { id i64 PRIMARY KEY, title str };",
+        "TABLE e_emptied { id i64 PRIMARY KEY, label str };",
+        "TABLE f_empty { id i64 PRIMARY KEY };",
+        "TABLE g_sessions { token str PRIMARY KEY, expires_at timestamp, TTL expires_at };",
+        "PUT a_keep { id: 1, val: 'one' }, { id: 2, val: 'two' };",
+        "PUT b_drop { id: 1, v: 'gone' };",
+        "PUT d_alter { id: 10, title: 'before' };",
+        "PUT e_emptied { id: 1, label: 'clear-me' }, { id: 2, label: 'clear-me-2' };",
+        "PUT g_sessions { token: 'alive', expires_at: 9000000000000000 };",
+        "PUT g_sessions { token: 'will-expire', expires_at: 9000000000000000 };",
+        "USE beta;",
+        "TABLE doomed { id i64 PRIMARY KEY, x i64 };",
+        "PUT doomed { id: 1, x: 42 };",
+    ] {
+        engine.execute_str(&mut s, sql, &p)?;
+    }
+
+    let master = dir.path().join("master.hpqlbak");
+    create_backup(&engine, &master, Some(&key))?;
+
+    // Apply DDL + data + TTL changes.
+    for sql in [
+        "DROP DATABASE beta;",
+        "CREATE DATABASE gamma;",
+        "USE gamma;",
+        "TABLE new_tbl { id i64 PRIMARY KEY, name str };",
+        "PUT new_tbl { id: 7, name: 'fresh-db' };",
+        "USE alpha;",
+        // Adding an index does NOT alter row layout -> remains Patch (0 row upserts).
+        "ALTER TABLE a_keep ADD INDEX idx_val (val);",
+        // Drop `b_drop` and create `c_new` alphabetically between `b_drop` and `d_alter`.
+        "DROP TABLE b_drop;",
+        "TABLE c_new { id i64 PRIMARY KEY, info str };",
+        "PUT c_new { id: 1, info: 'interleaved' };",
+        // Alter column list + later change default -> must Replace table cleanly!
+        "ALTER TABLE d_alter ADD tag str DEFAULT 'initial';",
+        "ALTER TABLE d_alter ALTER COLUMN tag SET DEFAULT 'later-default';",
+        "PUT d_alter { id: 11, title: 'after' };",
+        // Delete every row in `e_emptied`.
+        "DELETE e_emptied WHERE id = 1;",
+        "DELETE e_emptied WHERE id = 2;",
+        // Expire one session row via TTL timestamp in the past.
+        "UPDATE g_sessions WHERE token = 'will-expire' SET expires_at = 1;",
+    ] {
+        engine.execute_str(&mut s, sql, &p)?;
+    }
+
+    let diff = dir.path().join("ddl.hpqldiff");
+    let dsum = create_diff_backup(&engine, &diff, &master, &[], &key, None, true)?;
+    assert_eq!(dsum.replaced_tables, 3); // alpha.c_new, alpha.d_alter, gamma.new_tbl
+    assert_eq!(dsum.unchanged_tables, 2); // alpha.a_keep (index-only DDL!), alpha.f_empty
+    assert_eq!(dsum.patched_tables, 2); // alpha.e_emptied, alpha.g_sessions
+    assert_eq!(dsum.deletes, 3); // 2 in e_emptied + 1 TTL-expired in g_sessions
+
+    let restored = dir.path().join("restored-ddl.hpqldb");
+    restore_backup_chain(
+        &restored,
+        &key,
+        &master,
+        &[diff],
+        Some(&key),
+        false,
+        false,
+        None,
+    )?;
+    let restored_engine = Engine::open(Arc::new(RedbStorage::open_existing(&restored, &key)?))?;
+    assert_engines_logically_equal(&engine, &restored_engine)?;
+
+    // Confirm `d_alter` preserved row 10's backfilled 'initial' and row 11's 'later-default',
+    // and `a_keep`'s newly added index works in strict mode.
+    let mut rs = Session::default();
+    rs.database = "alpha".to_owned();
+    let QueryResult::Rows { rows, .. } =
+        restored_engine.execute_str(&mut rs, "GET a_keep WHERE val = 'two' SELECT id;", &p)?
+    else {
+        panic!("expected index lookup");
+    };
+    assert_eq!(rows[0].values, [Value::I64(2)]);
+
+    let QueryResult::Rows { rows, .. } = restored_engine.execute_str(
+        &mut rs,
+        "GET d_alter SCAN ORDER BY id ASC SELECT id, tag;",
+        &p,
+    )?
+    else {
+        panic!("expected d_alter rows");
+    };
+    assert_eq!(
+        rows[0].values,
+        [Value::I64(10), Value::Str("initial".into())]
+    );
+    assert_eq!(
+        rows[1].values,
+        [Value::I64(11), Value::Str("later-default".into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_v4_master_supports_direct_restore_diffs_and_merge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+    let mut s = Session::default();
+    let p = Params::new();
+    engine.execute_str(&mut s, "TABLE items { id i64 PRIMARY KEY, name str };", &p)?;
+    engine.execute_str(
+        &mut s,
+        "PUT items { id: 1, name: 'old' }, { id: 2, name: 'keep' };",
+        &p,
+    )?;
+
+    let v4_master = dir.path().join("legacy-v4.hpqlbak");
+    write_legacy_v4_backup(&engine, &v4_master, &key)?;
+
+    // Direct restore of legacy HPQLBAK4 still works.
+    let direct_target = dir.path().join("direct-v4.hpqldb");
+    assert_eq!(
+        restore_backup(
+            &direct_target,
+            &key,
+            &v4_master,
+            Some(&key),
+            false,
+            false,
+            None
+        )?
+        .rows,
+        2
+    );
+
+    // Build a different v4 archive (to confirm wrong legacy master is caught by base_state_hash).
+    let other_v4 = dir.path().join("other-v4.hpqlbak");
+    engine.execute_str(
+        &mut s,
+        "UPDATE items WHERE id = 1 SET name = 'diverged';",
+        &p,
+    )?;
+    write_legacy_v4_backup(&engine, &other_v4, &key)?;
+
+    // Apply real changes and diff against `v4_master`.
+    engine.execute_str(
+        &mut s,
+        "UPDATE items WHERE id = 1 SET name = 'updated';",
+        &p,
+    )?;
+    engine.execute_str(&mut s, "PUT items { id: 3, name: 'added' };", &p)?;
+    let diff = dir.path().join("from-v4.hpqldiff");
+    let dsum = create_diff_backup(&engine, &diff, &v4_master, &[], &key, None, true)?;
+    assert_eq!((dsum.upserts, dsum.deletes, dsum.total_rows), (2, 0, 3));
+
+    // Restoring `v4_master + diff` succeeds.
+    let restored = dir.path().join("restored-from-v4.hpqldb");
+    restore_backup_chain(
+        &restored,
+        &key,
+        &v4_master,
+        std::slice::from_ref(&diff),
+        Some(&key),
+        false,
+        false,
+        None,
+    )?;
+    let restored_engine = Engine::open(Arc::new(RedbStorage::open_existing(&restored, &key)?))?;
+    assert_engines_logically_equal(&engine, &restored_engine)?;
+
+    // Restoring `other_v4 + diff` MUST fail closed via base_state_hash mismatch and never publish.
+    let wrong_target = dir.path().join("wrong-v4.hpqldb");
+    assert!(
+        restore_backup_chain(
+            &wrong_target,
+            &key,
+            &other_v4,
+            std::slice::from_ref(&diff),
+            Some(&key),
+            false,
+            false,
+            None,
+        )
+        .is_err()
+    );
+    assert!(!wrong_target.exists());
+
+    // Merging `v4_master + diff` upgrades cleanly to a standalone `HPQLBAK5`.
+    let merged = dir.path().join("upgraded-v5.hpqlbak");
+    let msum = merge_backups(&v4_master, &[diff], &merged, &key, &key, None, true)?;
+    assert_eq!(&fs::read(&merged)?[..8], MAGIC);
+    assert_eq!(msum.rows, 3);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn diff_and_index_fail_closed_on_tampering_wrong_lineage_and_misuse() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let wrong_key = MasterKey::generate();
+    let engine = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+    let mut s = Session::default();
+    let p = Params::new();
+    engine.execute_str(&mut s, "TABLE t { id i64 PRIMARY KEY, v str };", &p)?;
+    engine.execute_str(&mut s, "PUT t { id: 1, v: 'a' };", &p)?;
+
+    let m1 = dir.path().join("m1.hpqlbak");
+    let idx1 = dir.path().join("m1.hpqlidx");
+    create_backup_with_options(&engine, &m1, Some(&key), Some(&idx1), true)?;
+
+    // Second independent master (same data, different random archive_id).
+    let m2 = dir.path().join("m2.hpqlbak");
+    create_backup(&engine, &m2, Some(&key))?;
+
+    engine.execute_str(&mut s, "PUT t { id: 2, v: 'b' };", &p)?;
+    let d1 = dir.path().join("d1.hpqldiff");
+    let d1_idx = dir.path().join("d1.hpqlidx");
+    create_diff_backup(&engine, &d1, &m1, &[], &key, Some(&d1_idx), true)?;
+
+    engine.execute_str(&mut s, "PUT t { id: 3, v: 'c' };", &p)?;
+    let d2 = dir.path().join("d2.hpqldiff");
+    create_diff_backup(&engine, &d2, &d1_idx, &[], &key, None, true)?;
+
+    let out = dir.path().join("should-not-exist.hpqldb");
+
+    // 1. Passing diff or index directly as restore master must fail.
+    assert!(restore_backup(&out, &key, &d1, Some(&key), false, false, None).is_err());
+    assert!(restore_backup(&out, &key, &idx1, Some(&key), false, false, None).is_err());
+
+    // 2. Wrong master (`m2` instead of `m1`) must fail immediately on archive_id mismatch.
+    assert!(
+        restore_backup_chain(
+            &out,
+            &key,
+            &m2,
+            std::slice::from_ref(&d1),
+            Some(&key),
+            false,
+            false,
+            None
+        )
+        .is_err()
+    );
+
+    // 3. Missing middle link (`[d2]`) or swapped order (`[d2, d1]`) must fail.
+    assert!(
+        restore_backup_chain(
+            &out,
+            &key,
+            &m1,
+            std::slice::from_ref(&d2),
+            Some(&key),
+            false,
+            false,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        restore_backup_chain(
+            &out,
+            &key,
+            &m1,
+            &[d2.clone(), d1.clone()],
+            Some(&key),
+            false,
+            false,
+            None
+        )
+        .is_err()
+    );
+
+    // 4. Wrong key must fail on diff and index.
+    assert!(
+        restore_backup_chain(
+            &out,
+            &key,
+            &m1,
+            std::slice::from_ref(&d1),
+            Some(&wrong_key),
+            false,
+            false,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        create_diff_backup(
+            &engine,
+            &dir.path().join("bad-key.hpqldiff"),
+            &idx1,
+            &[],
+            &wrong_key,
+            None,
+            true,
+        )
+        .is_err()
+    );
+
+    // 5. Tampering header (archive_id / base_archive_id), body, or trailing bytes on diff must fail.
+    let orig_diff = fs::read(&d1)?;
+    let mut diff_hdr_flip = orig_diff.clone();
+    diff_hdr_flip[8] ^= 0x01; // archive_id in AAD
+    let mut diff_base_flip = orig_diff.clone();
+    diff_base_flip[24] ^= 0x01; // base_archive_id in AAD
+    let mut diff_body_flip = orig_diff.clone();
+    *diff_body_flip.last_mut().unwrap() ^= 0x01;
+    let mut diff_trailing = orig_diff.clone();
+    diff_trailing.push(0);
+    let bad_diff = dir.path().join("bad.hpqldiff");
+    for mutant in [
+        &diff_hdr_flip,
+        &diff_base_flip,
+        &diff_body_flip,
+        &diff_trailing,
+    ] {
+        fs::write(&bad_diff, mutant)?;
+        assert!(
+            restore_backup_chain(
+                &out,
+                &key,
+                &m1,
+                std::slice::from_ref(&bad_diff),
+                Some(&key),
+                false,
+                false,
+                None,
+            )
+            .is_err()
+        );
+        assert!(!out.exists());
+    }
+
+    // 6. Tampering header, body, or trailing bytes on .hpqlidx must fail.
+    let orig_idx = fs::read(&idx1)?;
+    let mut idx_hdr_flip = orig_idx.clone();
+    idx_hdr_flip[8] ^= 0x01;
+    let mut idx_body_flip = orig_idx.clone();
+    *idx_body_flip.last_mut().unwrap() ^= 0x01;
+    let mut idx_trailing = orig_idx.clone();
+    idx_trailing.push(0);
+    let bad_idx = dir.path().join("bad.hpqlidx");
+    for mutant in [&idx_hdr_flip, &idx_body_flip, &idx_trailing] {
+        fs::write(&bad_idx, mutant)?;
+        let dst = dir.path().join("from-bad-idx.hpqldiff");
+        assert!(create_diff_backup(&engine, &dst, &bad_idx, &[], &key, None, true).is_err());
+        assert!(!dst.exists());
+    }
+
+    // 7. Distinct output and --write-index paths enforced.
+    assert!(
+        create_backup_with_options(
+            &engine,
+            &dir.path().join("same"),
+            Some(&key),
+            Some(&dir.path().join("same")),
+            true,
+        )
+        .is_err()
+    );
+
+    // 8. Force restore onto an existing DB preserves original on tampered diff, then replaces on valid diff.
+    let existing = dir.path().join("existing.hpqldb");
+    restore_backup(&existing, &key, &m1, Some(&key), false, false, None)?;
+    let before = fs::read(&existing)?;
+    fs::write(&bad_diff, &diff_body_flip)?;
+    assert!(
+        restore_backup_chain(
+            &existing,
+            &key,
+            &m1,
+            std::slice::from_ref(&bad_diff),
+            Some(&key),
+            true,
+            false,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&existing)?, before);
+    let replaced = restore_backup_chain(
+        &existing,
+        &key,
+        &m1,
+        &[d1, d2],
+        Some(&key),
+        true,
+        false,
+        None,
+    )?;
+    assert_eq!(replaced.rows, 3);
+
+    // 9. `--schema-from` reconciliation works cleanly across a master + diff chain.
+    let schema_src = Engine::open(Arc::new(RedbStorage::in_memory()?))?;
+    let mut ss = Session::default();
+    schema_src.execute_str(
+        &mut ss,
+        "TABLE sample { id i64 PRIMARY KEY, kind i32, note str? };",
+        &p,
+    )?;
+    schema_src.execute_str(&mut ss, "PUT sample { id: 1, kind: 10, note: 'm' };", &p)?;
+    let sm = dir.path().join("schema-master.hpqlbak");
+    create_backup(&schema_src, &sm, Some(&key))?;
+    schema_src.execute_str(&mut ss, "PUT sample { id: 2, kind: 20, note: 'd' };", &p)?;
+    let sd = dir.path().join("schema-diff.hpqldiff");
+    create_diff_backup(&schema_src, &sd, &sm, &[], &key, None, true)?;
+    let reference =
+        reference_table("TABLE sample { id i64 PRIMARY KEY, kind u32 DEFAULT 7, note char(4) };")?;
+    let schema_out = dir.path().join("schema-reconciled.hpqldb");
+    let rec = restore_backup_chain(
+        &schema_out,
+        &key,
+        &sm,
+        &[sd],
+        Some(&key),
+        false,
+        false,
+        Some(&reference),
+    )?;
+    assert_eq!(rec.rows, 2);
+    assert_eq!(
+        rec.changes,
+        Some(schema::Changes {
+            defaults: 1,
+            types: 2,
+            nullability: 1,
+        })
+    );
     Ok(())
 }

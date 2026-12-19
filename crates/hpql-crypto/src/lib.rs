@@ -25,6 +25,11 @@ pub const MASTER_KEY_LEN: usize = 32;
 /// Size of an `XChaCha20-Poly1305` nonce in bytes.
 pub const NONCE_LEN: usize = 24;
 
+/// Streaming AEAD encryptor used for authenticated backup archives.
+pub type ArchiveEncryptor = EncryptorBE32<XChaCha20Poly1305>;
+/// Streaming AEAD decryptor used for authenticated backup archives.
+pub type ArchiveDecryptor = DecryptorBE32<XChaCha20Poly1305>;
+
 /// A 256-bit encryption key that is automatically zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey([u8; MASTER_KEY_LEN]);
@@ -99,12 +104,20 @@ impl MasterKey {
         Ok((nonce, EncryptorBE32::new(self.as_key(), (&nonce).into())))
     }
 
+    /// Start a domain-separated `RustCrypto` STREAM encrypted with a KDF-derived subkey.
+    pub fn archive_encryptor_with_domain(
+        &self,
+        domain: &[u8],
+    ) -> Result<([u8; 19], EncryptorBE32<XChaCha20Poly1305>), HpqlError> {
+        let subkey = self.derive_subkey(domain);
+        subkey.archive_encryptor()
+    }
+
     /// Start a domain-separated `HPQLBAK4` STREAM encrypted with a KDF-derived subkey.
     pub fn archive_encryptor_v4(
         &self,
     ) -> Result<([u8; 19], EncryptorBE32<XChaCha20Poly1305>), HpqlError> {
-        let subkey = self.derive_subkey(b"hpql-backup-v4");
-        subkey.archive_encryptor()
+        self.archive_encryptor_with_domain(b"hpql-backup-v4")
     }
 
     /// Legacy `HPQLBAK2`/`3` archive decryptor using the raw master key.
@@ -112,10 +125,19 @@ impl MasterKey {
         DecryptorBE32::new(self.as_key(), nonce.into())
     }
 
+    /// Domain-separated `RustCrypto` STREAM decryptor using a KDF-derived subkey.
+    pub fn archive_decryptor_with_domain(
+        &self,
+        domain: &[u8],
+        nonce: &[u8; 19],
+    ) -> DecryptorBE32<XChaCha20Poly1305> {
+        let subkey = self.derive_subkey(domain);
+        subkey.archive_decryptor(nonce)
+    }
+
     /// Domain-separated `HPQLBAK4` archive decryptor using the KDF-derived subkey.
     pub fn archive_decryptor_v4(&self, nonce: &[u8; 19]) -> DecryptorBE32<XChaCha20Poly1305> {
-        let subkey = self.derive_subkey(b"hpql-backup-v4");
-        subkey.archive_decryptor(nonce)
+        self.archive_decryptor_with_domain(b"hpql-backup-v4", nonce)
     }
 
     fn as_key(&self) -> &Key {
@@ -255,6 +277,22 @@ pub fn random_db_id() -> Result<[u8; 16], HpqlError> {
         .try_fill_bytes(&mut id)
         .map_err(|e| HpqlError::Crypto(format!("db_id generation failed: {e}")))?;
     Ok(id)
+}
+
+/// Generates a cryptographically random non-zero 128-bit archive identifier for backup lineage.
+///
+/// The all-zero identifier is reserved as a sentinel for legacy `HPQLBAK1`–`HPQLBAK4` archives
+/// that did not carry an embedded archive identifier.
+pub fn random_archive_id() -> Result<[u8; 16], HpqlError> {
+    let mut id = [0u8; 16];
+    loop {
+        OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|e| HpqlError::Crypto(format!("archive_id generation failed: {e}")))?;
+        if id != [0u8; 16] {
+            return Ok(id);
+        }
+    }
 }
 
 /// A fresh, non-NUL challenge for one local `MySQL` handshake.

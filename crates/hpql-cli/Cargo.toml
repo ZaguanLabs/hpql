@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake2.workspace = true
 clap.workspace = true
 hpql-client.workspace = true
 hpql-core.workspace = true
@@ -22,6 +23,7 @@ hpql-engine.workspace = true
 hpql-lang.workspace = true
 hpql-storage.workspace = true
 hpql-wire.workspace = true
+lz4_flex.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true

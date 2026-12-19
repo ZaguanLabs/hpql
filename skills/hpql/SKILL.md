@@ -221,11 +221,14 @@ hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key -d myap
 # Online zero-downtime sync straight from live hpqld -> MariaDB:
 hpql -S /run/hpqld/hpql.sock -d myapp dump --format mariadb | mysql myapp
 
-# 7. Stop the server before any --local operation on its file. Use fresh output names.
-# Encrypted HPQLBAK3 is the default. Restore also accepts HPQLBAK2 and HPQLBAK1.
-hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key backup /backups/hpql.hpqlbak
-hpql --local /var/lib/hpqld/restored.hpqldb --key-file /etc/hpqld/new-master.key restore /backups/hpql.hpqlbak --backup-key-file /etc/hpqld/master.key
-hpql --local /var/lib/hpqld/hpql.hpqldb --key-file /etc/hpqld/master.key compact
+# 7. Stop the server before any --local operation on its data dir/file. Use fresh output names.
+# Encrypted HPQLBAK5 (master) + HPQLDIF1 (diff) + HPQLIDX1 (compact offsite index) are the defaults.
+# Restore also accepts HPQLBAK4, HPQLBAK3, HPQLBAK2 and HPQLBAK1.
+hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key backup /backups/master.hpqlbak --write-index /backups/master.hpqlidx
+hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key backup /backups/day1.hpqldiff --base /backups/master.hpqlidx
+hpql --local /var/lib/hpqld-restored --key-file /etc/hpqld/new-master.key restore /backups/master.hpqlbak --apply /backups/day1.hpqldiff --backup-key-file /etc/hpqld/master.key --multi-db
+hpql backup-merge /backups/master.hpqlbak --apply /backups/day1.hpqldiff -o /backups/consolidated.hpqlbak --backup-key-file /etc/hpqld/master.key
+hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key compact
 
 # 8. Gitea standby sync and planned cutover (`deploy/sync-gitea-db.sh`)
 sync-gitea-db.sh status             # Compare row counts across all tables

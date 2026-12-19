@@ -162,7 +162,8 @@ def exercise(binaries, tmp):
     if not (tmp / "system.hpqldb").is_file() or not (tmp / "databases" / "site.hpqldb").is_file():
         raise RuntimeError("expected isolated system.hpqldb and per-database site.hpqldb files")
     archive = tmp / "snapshot.hpqlbak"
-    run(hpql, "--local", tmp, "--key-file", key, "backup", archive, env=env)
+    index = tmp / "snapshot.hpqlidx"
+    run(hpql, "--local", tmp, "--key-file", key, "backup", archive, "--write-index", index, env=env)
     restored = tmp / "restored-dir"
     run(hpql, "--local", restored, "--key-file", key, "restore", "--multi-db", archive, env=env)
     if not (restored / "system.hpqldb").is_file() or not (restored / "databases" / "site.hpqldb").is_file():
@@ -179,7 +180,17 @@ def exercise(binaries, tmp):
     value = run(*local, "GET typed WHERE id=1 SELECT n,mode,tag;", env=env)
     if not all(item in value for item in ("4294967295", "-32768", "ok")):
         raise RuntimeError("restore lost typed values")
-    print("Release smoke tests passed, including multi-DB offline backup and restore.")
+    diff = tmp / "delta.hpqldiff"
+    run(hpql, "--local", restored, "--key-file", key, "backup", diff, "--base", index, env=env)
+    merged = tmp / "merged.hpqlbak"
+    run(hpql, "backup-merge", archive, "--apply", diff, "-o", merged, "--backup-key-file", key, env=env)
+    restored_diff = tmp / "restored-diff-dir"
+    run(hpql, "--local", restored_diff, "--key-file", key, "restore", "--multi-db", archive, "--apply", diff, env=env)
+    value = run(hpql, "--local", restored_diff, "--key-file", key, "-d", "site",
+                "query", "GET jobs WHERE id=3 SELECT note,retry_count;", env=env)
+    if "queued" not in value or "2" not in value:
+        raise RuntimeError("diff restore lost post-master row")
+    print("Release smoke tests passed, including multi-DB master/diff/merge backup and restore.")
 
 
 def smoke(binaries):

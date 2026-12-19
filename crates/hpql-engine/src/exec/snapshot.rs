@@ -55,6 +55,17 @@ impl Snapshot {
         table: &str,
         mut visitor: impl FnMut(RowMap) -> Result<(), HpqlError>,
     ) -> Result<(), HpqlError> {
+        self.visit_rows_with_keys(db, table, |_, row| visitor(row))
+    }
+
+    /// Visits live (non-expired) rows in canonical ascending primary-key byte order,
+    /// passing both the verified encoded primary key bytes and decoded [`RowMap`].
+    pub fn visit_rows_with_keys(
+        &self,
+        db: &str,
+        table: &str,
+        mut visitor: impl FnMut(&[u8], RowMap) -> Result<(), HpqlError>,
+    ) -> Result<(), HpqlError> {
         let schema = self
             .catalog
             .databases
@@ -70,7 +81,7 @@ impl Snapshot {
                     return Err(invalid("row primary key mismatch"));
                 }
                 if !Engine::is_expired(schema, &row, self.cutoff) {
-                    visitor(row)?;
+                    visitor(key, row)?;
                 }
                 Ok(())
             })
