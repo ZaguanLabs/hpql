@@ -1,3 +1,4 @@
+import { chunks, encodeSearch, tableIdentifier, type ChangePage, type SearchEstimate, type SearchRequest, type SearchResult, type SearchOptions } from "./search.js";
 import net from "node:net";
 import tls from "node:tls";
 import fs from "node:fs";
@@ -58,9 +59,22 @@ export type HpqlResult<T = Record<string, unknown>> =
   | HpqlRowsResult<T>
   | HpqlMessageResult;
 
+export type LimitKind = "work" | "memory" | "frame" | "deadline" | "other";
+
 export class HpqlError extends Error {
   readonly code: number;
-  constructor(code: number, message: string) {
+
+  get limitKind(): LimitKind | undefined {
+    if (this.code !== 413) return undefined;
+    if (this.category !== undefined) return this.category;
+    // Compatibility with servers predating limit_kind.
+    if (this.message.includes("work limit")) return "work";
+    if (this.message.includes("memory limit")) return "memory";
+    if (this.message.includes("frame limit")) return "frame";
+    if (this.message.includes("deadline")) return "deadline";
+    return "other";
+  }
+  constructor(code: number, message: string, private readonly category?: LimitKind) {
     super(message);
     this.name = "HpqlError";
     this.code = code;
@@ -125,9 +139,10 @@ export class HpqlClient {
         const err = JSON.parse(reply.payload.toString("utf8")) as {
           code: number;
           message: string;
+          limit_kind?: LimitKind;
         };
         socket.destroy();
-        throw new HpqlError(err.code, err.message);
+        throw new HpqlError(err.code, err.message, err.limit_kind);
       }
       if (reply.opcode !== Opcode.AuthOk) {
         socket.destroy();
@@ -280,8 +295,19 @@ export class HpqlClient {
   async query<T = Record<string, unknown>>(
     statement: string,
     params: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<HpqlResult<T>> {
+    return this.sendQuery<T>(statement, params, signal);
+  }
+
+  private sendQuery<T>(
+    statement: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    timings?: { queued: number; started: number; sent: number; request: number; response: number },
   ): Promise<HpqlResult<T>> {
     return this.runSerialized(async () => {
+      if (timings) timings.started = performance.now();
       if (this.isBroken()) {
         throw new Error("HPQL connection is closed or poisoned");
       }
@@ -297,6 +323,13 @@ export class HpqlClient {
         statement,
         params: encodedParams,
       });
+      if (timings) {
+        timings.sent = performance.now();
+        timings.request = frame.byteLength;
+      }
+      signal?.throwIfAborted();
+      const cancel = () => this.poison(new Error("Query cancelled"));
+      signal?.addEventListener("abort", cancel, { once: true });
       this.poisoned = true;
       let reply: WireFrame;
       try {
@@ -305,8 +338,11 @@ export class HpqlClient {
       } catch (err) {
         this.poison(err instanceof Error ? err : new Error(String(err)));
         throw err;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
       }
 
+      if (timings) timings.response = reply.payload.byteLength + FRAME_HEADER_LEN;
       if (reply.streamId !== streamId) {
         const err = new Error(
           `Stream ID mismatch: expected ${streamId}, got ${reply.streamId}`,
@@ -319,8 +355,9 @@ export class HpqlClient {
         const err = JSON.parse(reply.payload.toString("utf8")) as {
           code: number;
           message: string;
+          limit_kind?: LimitKind;
         };
-        throw new HpqlError(err.code, err.message);
+        throw new HpqlError(err.code, err.message, err.limit_kind);
       }
       if (reply.opcode !== Opcode.ResultSet) {
         const err = new Error(`Unexpected response opcode: ${reply.opcode}`);
@@ -377,6 +414,52 @@ export class HpqlClient {
       throw new HpqlError(500, `Expected rows result, got ${res.kind}`);
     }
     return res.rows;
+  }
+
+  private packedSearch = false;
+
+  get supportsPackedSearch(): boolean {
+    return this.packedSearch;
+  }
+
+  async search(table: string, request: SearchRequest, options: SearchOptions = {}): Promise<SearchResult> {
+    options.signal?.throwIfAborted();
+    const start = options.onMetrics ? performance.now() : 0;
+    const r = encodeSearch(request, this.packedSearch && options.packed !== false);
+    const timings = options.onMetrics
+      ? { queued: performance.now(), started: 0, sent: 0, request: 0, response: 0 }
+      : undefined;
+    const res = await this.sendQuery<{result: SearchResult}>(
+      "SEARCH " + tableIdentifier(table) + " $r;", { r }, options.signal, timings,
+    );
+    if (res.kind !== "rows" || !res.rows[0]?.result) throw new HpqlError(500, "Invalid search response");
+    const result = res.rows[0].result;
+    this.packedSearch = result.packed_supported;
+    if (timings) options.onMetrics?.({
+      packed: r.packed_f32_le !== undefined,
+      requestBytes: timings.request,
+      responseBytes: timings.response,
+      encodeMs: timings.queued - start + (timings.sent - timings.started),
+      queueMs: timings.started - timings.queued,
+      engineMs: result.engine_us / 1000,
+      elapsedMs: performance.now() - start,
+    });
+    return result;
+  }
+
+  /** Estimate on this connection using one representative input and no scoring. */
+  async estimateSearch(table: string, request: SearchRequest, options: SearchOptions = {}):
+      Promise<SearchEstimate & {boundary: string}> {
+    const part = { ...request, inputs: request.inputs.slice(0, 1), estimate_only: true };
+    const result = await this.search(table, part, {signal: options.signal, packed: options.packed});
+    if (!result.estimate) throw new HpqlError(400, "SEARCH estimate unavailable");
+    return { ...result.estimate, boundary: result.boundary };
+  }
+
+  async changes(table: string, request: { since?: string; through?: string; limit?: number } = {}): Promise<ChangePage> {
+    const rows = await this.queryRows<{result: ChangePage}>("CHANGES " + tableIdentifier(table) + " $r;", {r: request});
+    if (!rows[0]?.result) throw new HpqlError(500, "Invalid changes response");
+    return rows[0].result;
   }
 
   async explain(statement: string): Promise<string> {
@@ -450,7 +533,8 @@ export class HpqlPool {
     }
   }
 
-  private async acquire(): Promise<HpqlClient> {
+  private async acquire(signal?: AbortSignal): Promise<HpqlClient> {
+    signal?.throwIfAborted();
     if (this.closed) {
       throw new HpqlError(503, "HPQL pool is closed");
     }
@@ -482,7 +566,18 @@ export class HpqlPool {
     }
 
     return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
+      const cancel = () => {
+        const pos = this.waiters.indexOf(waiter);
+        if (pos >= 0) this.waiters.splice(pos, 1);
+        if (pos >= 0) reject(signal?.reason);
+      };
+      const cleanup = () => signal?.removeEventListener("abort", cancel);
+      const waiter = {
+        resolve: (client: HpqlClient) => { cleanup(); resolve(client); },
+        reject: (err: Error) => { cleanup(); reject(err); },
+      };
+      this.waiters.push(waiter);
+      signal?.addEventListener("abort", cancel, { once: true });
     });
   }
 
@@ -526,6 +621,84 @@ export class HpqlPool {
       throw new HpqlError(500, `Expected rows result, got ${res.kind}`);
     }
     return res.rows;
+  }
+
+  async search(table: string, request: SearchRequest, options: SearchOptions = {}): Promise<SearchResult> {
+    const start = options.onMetrics ? performance.now() : 0;
+    const client = await this.acquire(options.signal);
+    try {
+      if (!options.onMetrics) return await client.search(table, request, options);
+      const wait = performance.now() - start;
+      return await client.search(table, request, { ...options, onMetrics: m => {
+        options.onMetrics?.({ ...m, queueMs: m.queueMs + wait, elapsedMs: m.elapsedMs + wait });
+      }});
+    } finally {
+      this.release(client);
+    }
+  }
+
+  async estimateSearch(table: string, request: SearchRequest, options: SearchOptions = {}):
+      Promise<SearchEstimate & {boundary: string}> {
+    const client = await this.acquire(options.signal);
+    try {
+      return await client.estimateSearch(table, request, options);
+    } finally {
+      this.release(client);
+    }
+  }
+
+  /** Reserve one connection and always discard a failed transaction. */
+  async transaction<T>(fn: (client: HpqlClient) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const client = await this.acquire(signal);
+    let broken = false;
+    try {
+      await client.query("BEGIN;", {}, signal);
+      const value = await fn(client);
+      signal?.throwIfAborted();
+      await client.query("COMMIT;");
+      return value;
+    } catch (err) {
+      try { await client.query("ROLLBACK;"); } catch { broken = true; }
+      throw err;
+    } finally {
+      this.release(client, broken);
+    }
+  }
+
+  /** A shared snapshot across size-limited requests. One outstanding page at a time. */
+  async searchBatches(table: string, request: SearchRequest, options: SearchOptions = {}): Promise<SearchResult[]> {
+    return this.transaction(async client => {
+      const results: SearchResult[] = [];
+      let pageSize = 128;
+      let boundary: string | undefined;
+      if (request.inputs.length > 1) {
+        try {
+          const estimate = await client.estimateSearch(table, request, options);
+          pageSize = Math.max(1, estimate.suggested_inputs);
+          boundary = estimate.boundary;
+        } catch (error) {
+          // Older SEARCH servers reject the new field. Estimates are advisory.
+          if (!(error instanceof HpqlError) || error.code !== 400) throw error;
+        }
+      }
+      const page = async (part: SearchRequest): Promise<void> => {
+        try {
+          const result = await client.search(table, part, options);
+          boundary ??= result.boundary;
+          if (boundary !== result.boundary) throw new Error("Search snapshot changed");
+          results.push(result);
+        } catch (error) {
+          if (!(error instanceof HpqlError) || !["work", "memory", "frame"].includes(error.limitKind ?? "") ||
+              part.inputs.length < 2) throw error;
+          const mid = Math.floor(part.inputs.length / 2);
+          await page({ ...part, inputs: part.inputs.slice(0, mid) });
+          await page({ ...part, inputs: part.inputs.slice(mid) });
+        }
+      };
+      const packed = () => client.supportsPackedSearch && options.packed !== false;
+      for (const part of chunks(request, packed, pageSize)) await page(part);
+      return results;
+    }, options.signal);
   }
 
   async close(): Promise<void> {

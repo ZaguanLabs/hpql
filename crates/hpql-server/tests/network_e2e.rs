@@ -300,3 +300,75 @@ async fn cleanup_preserves_a_replacement_socket() -> std::io::Result<()> {
     replacement.accept().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn typed_search_negotiates_packed_f32_and_rechecks_grants()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hpql_client::search::{Input, Scalar, Search};
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("search.sock");
+    let engine = Arc::new(Engine::open(Arc::new(RedbStorage::in_memory()?))?);
+    engine.ensure_bootstrap_admin("root", "root-test")?;
+    let server = spawn_unix_accept_loop(engine, bind_unix(&socket)?);
+    let mut config = ClientConfig {
+        endpoint: Endpoint::UnixSocket(socket),
+        username: "root".into(),
+        password: "root-test".into(),
+        database: None,
+    };
+    let mut admin = Client::connect(&config).await?;
+    for sql in [
+        "CREATE DATABASE app;",
+        "USE app;",
+        "TABLE products { id i64 PRIMARY KEY, name str, embedding vec<f32,3>, VECTOR INDEX idx (embedding) USING HNSW METRIC cosine };",
+        "PUT products {id:1,name:'Acoustic Guitar',embedding:[1.0,0.0,0.0]}, {id:2,name:'Drum Kit',embedding:[0.0,1.0,0.0]};",
+        "CREATE USER 'reader'@'localhost' IDENTIFIED BY 'read-only-pw';",
+        "GRANT READ ON app.products TO 'reader'@'localhost';",
+    ] {
+        admin.query(sql, HashMap::new()).await?;
+    }
+    config.username = "reader".into();
+    config.password = "read-only-pw".into();
+    config.database = Some("app".into());
+    let mut reader = Client::connect(&config).await?;
+    let req = Search {
+        column: "embedding".into(),
+        limit: 2,
+        group_by: Some("name".into()),
+        inputs: vec![
+            Input {
+                id: "left".into(),
+                vector: vec![1., 0., 0.],
+                ..Input::default()
+            },
+            Input {
+                id: "right".into(),
+                vector: vec![0., 1., 0.],
+                ..Input::default()
+            },
+        ],
+        ..Search::default()
+    };
+    for _ in 0..2 {
+        let reply = reader.search("products", &req).await?;
+        assert!(reply.packed_supported);
+        assert_eq!(reply.results[0].hits[0].id, Scalar::Integer(1));
+        assert_eq!(reply.results[1].hits[0].id, Scalar::Integer(2));
+    }
+    assert!(matches!(
+        reader.query("TRACK products $r;", HashMap::new()).await,
+        Err(HpqlError::PermissionDenied(_))
+    ));
+    admin
+        .query(
+            "REVOKE READ ON app.products FROM 'reader'@'localhost';",
+            HashMap::new(),
+        )
+        .await?;
+    assert!(matches!(
+        reader.search("products", &req).await,
+        Err(HpqlError::PermissionDenied(_))
+    ));
+    server.abort();
+    Ok(())
+}

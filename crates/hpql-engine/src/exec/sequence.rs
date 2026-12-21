@@ -155,16 +155,17 @@ impl Engine {
         &self,
         data: Transaction,
         advances: &BTreeMap<(String, String), i64>,
+        vector_ops: crate::transaction::VectorChanges,
     ) -> Result<(), HpqlError> {
         if advances.is_empty() {
-            return self.storage.commit(data);
+            return self.publish(data, vector_ops);
         }
         let mut ranges = self
             .sequences
             .0
             .lock()
             .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
-        self.storage.commit(data)?;
+        self.publish(data, vector_ops)?;
         let mut pending_catalog: Vec<(&str, &str, i64)> = Vec::new();
         for ((db, table), &id) in advances {
             let key = (db.clone(), table.clone());

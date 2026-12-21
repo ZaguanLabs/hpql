@@ -64,6 +64,7 @@ statement       = admin_stmt
                 | ddl_stmt
                 | dml_stmt
                 | tx_stmt
+                | retrieval_stmt
                 | explain_stmt ;
 
 (* --- Admin / MariaDB-Style Databases & Users --- *)
@@ -190,7 +191,8 @@ return_clause   = "RETURN" select_item { "," select_item } ;
 (* --- Transactions & Diagnostics --- *)
 
 tx_stmt         = "BEGIN" | "COMMIT" | "ROLLBACK" ;
-explain_stmt    = "EXPLAIN" dml_stmt ;
+explain_stmt    = "EXPLAIN" ( dml_stmt | "ANALYZE" get_stmt ) ;
+retrieval_stmt  = ( "SEARCH" | "CHANGES" | "TRACK" | "HISTORY" | "TRAVERSE" ) ident param ;
 
 (* --- Expressions --- *)
 
@@ -249,3 +251,5 @@ SHOW COLUMNS FROM jobs;
 Omitting a column in a regular or bulk insert applies its declared default. Explicit `NULL` follows the column's nullability. An added column with a default backfills existing rows atomically. This can be costly on large tables and can exceed query budgets. Changing or dropping the default changes future inserts only. Native `SHOW COLUMNS` appends the typed literal in `default` and its spelling in `default_sql`. The latter distinguishes an explicit `NULL` from no declaration.
 
 Defaults must be constant null, Boolean, integer or string literals compatible with the column. An auto-increment column cannot also have a default. Supply timestamps from the application when an expression such as `now()` would otherwise be needed. Earlier HPQL releases discarded default clauses. Reapply the intended values from reviewed schema definitions after upgrading.
+
+See [retrieval and change processing](RETRIEVAL.md) for request schemas and result semantics.

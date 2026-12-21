@@ -507,6 +507,15 @@ impl MultiSnapshot {
 }
 
 impl ReadView for MultiSnapshot {
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        self.with_view(table, |v| v.estimate_prefix(table, prefix, cap))
+    }
+
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         self.with_view(table, |v| v.get(table, key))
     }
@@ -586,6 +595,17 @@ impl ReadView for MultiSnapshot {
 }
 
 impl ReadView for MultiDbStorage {
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        self.inner
+            .store_for_table(table, true)?
+            .estimate_prefix(table, prefix, cap)
+    }
+
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         self.inner.store_for_table(table, true)?.get(table, key)
     }

@@ -10,6 +10,8 @@
 ## Documentation & Agent Skill
 
 - [Product Plan](docs/PRODUCT_PLAN.md)
+- [Exact and hybrid retrieval, grouped batch search, changes and history](docs/RETRIEVAL.md)
+- [Retrieval benchmarks and run commands](docs/RETRIEVAL_BENCHMARKS.md)
 - [Query plans and local Gitea-style benchmarks](docs/QUERY_PLANS.md)
 - [Gitea migration, concurrent API traffic and crash recovery](docs/GITEA_TESTS.md)
 - [Gitea 28.4.0 upgrade and rollback rehearsal](docs/GITEA_UPGRADE.md)

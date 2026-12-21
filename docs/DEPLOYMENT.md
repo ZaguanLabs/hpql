@@ -60,11 +60,12 @@ These are starting values. Test them with an isolated copy of the database and r
 | `--max-transaction-secs` | `HPQL_MAX_TRANSACTION_SECS` | 900 | Absolute lifetime of an explicit transaction, including keepalives and incomplete requests |
 | `--min-free-disk-mb` | `HPQL_MIN_FREE_DISK_MB` | 256 | Minimum available MiB for database creation and before each daemon commit group |
 | `--max-memory-mb` | `HPQL_MAX_MEMORY_MB` | 256 | redb cache in MiB |
+| `--search-cache-mb` | `HPQL_SEARCH_CACHE_MB` | 64 | Shared [SEARCH scopes and lexical postings](RETRIEVAL.md#scoped-exact-search) in MiB. Zero disables reuse |
 | `--query-pool-mb` | `HPQL_QUERY_POOL_MB` | 256 | Shared engine allocation estimates in MiB |
 | `--max-query-memory-mb` | `HPQL_MAX_QUERY_MEMORY_MB` | 64 | Estimated statement allocations plus retained transaction state in MiB |
 | `--max-query-work` | `HPQL_MAX_QUERY_WORK` | 10000000 | Work units per statement, including visited entries, expressions and comparisons |
 
-All options require positive integers. The bridge takes the same connection, concurrency and idle options. Its defaults are 128 connections, 16 commands and 900 seconds, with environment variables `HPQL_MYSQL_MAX_CONNECTIONS`, `HPQL_MYSQL_MAX_CONCURRENT_QUERIES` and `HPQL_MYSQL_IDLE_TIMEOUT_SECS`. Use a service override for bridge settings. Keep the daemon environment file private to the daemon.
+Use positive integers for the limits above unless the option explicitly accepts zero. The bridge takes the same connection, concurrency and idle options. Its defaults are 128 connections, 16 commands and 900 seconds, with environment variables `HPQL_MYSQL_MAX_CONNECTIONS`, `HPQL_MYSQL_MAX_CONCURRENT_QUERIES` and `HPQL_MYSQL_IDLE_TIMEOUT_SECS`. Use a service override for bridge settings. Keep the daemon environment file private to the daemon.
 
 Connections above the limit close immediately. A request can wait up to five seconds for capacity. The daemon has one extra slot for frames of at most 1 KiB in active transactions so a lock owner can make progress. HPQL body reads and response writes each have a 30-second deadline. The bridge allows 30 seconds for a command body and 120 seconds for command processing including the reply. A timeout closes the connection. After a lost write response, check the operation's outcome before retrying.
 

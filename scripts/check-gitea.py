@@ -59,15 +59,48 @@ def process(args, path, env, root, *, crash=False):
             f"unexpected exit from {args[0]} ({proc.returncode})")
 
 
-def api_client(web, token):
+def unix_http(web):
     class UnixConnection(http.client.HTTPConnection):
         def connect(self):
-            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock=socket.socket(socket.AF_UNIX)
             self.sock.settimeout(30)
             self.sock.connect(str(web))
+    return UnixConnection("localhost")
 
+
+def check_history(api, web, root, env):
+    # This server is reachable only over a private disposable Unix socket.
+    # A full page of CI statuses makes Gitea issue a wide OR-of-AND lookup.
+    api("/user/repos", {"name": "history", "private": False, "auto_init": True,
+                        "default_branch": "main"})
+    repo = next(root.rglob("history.git"))
+    git = ["git", "--git-dir", str(repo)]
+    author = dict(env, GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL="user@example.invalid",
+                  GIT_COMMITTER_NAME="Tester", GIT_COMMITTER_EMAIL="user@example.invalid")
+    tip = run(*git, "rev-parse", "refs/heads/main", env=author)
+    tree = run(*git, "rev-parse", tip + "^{tree}", env=author)
+    for i in range(50):
+        tip = run(*git, "commit-tree", tree, "-p", tip, "-m", f"Fixture commit {i}", env=author)
+    run(*git, "update-ref", "refs/heads/main", tip, env=author)
+    for sha in run(*git, "rev-list", "--max-count=50", "main", env=author).splitlines():
+        for context in ("build", "test"):
+            api("/repos/tester/history/statuses/" + sha,
+                {"state": "success", "context": context, "description": "fixture"})
+    verify_history(web)
+
+
+def verify_history(web):
+    with closing(unix_http(web)) as conn:
+        conn.request("GET", "/tester/history/commits/branch/main")
+        response = conn.getresponse()
+        require(response.status == 200 and b"Fixture commit 49" in response.read(),
+                f"commit history returned {response.status} or missed latest commit")
+    print("Gitea commit history with 100 CI statuses passed", flush=True)
+
+
+def api_client(web, token):
     def api(path, body=None, method=None):
-        with closing(UnixConnection("localhost")) as conn:
+        with closing(unix_http(web)) as conn:
             verb = method or ("GET" if body is None else "POST")
             conn.request(verb, "/api/v1" + path, json.dumps(body) if body else None,
                          {"Content-Type": "application/json", "Authorization": "token " + token})
@@ -267,6 +300,7 @@ ENABLED = false
             api = api_client(web, tokens[0])
             with process([*gitea, "web"], web, env, root) as app:
                 with ThreadPoolExecutor(args.workers) as pool:
+                    check_history(api, web, root, env)
                     expected = seed(api, pool, args.workers)
                     verify(api, expected)
                     if args.seconds:
@@ -291,6 +325,7 @@ ENABLED = false
                     "unexpected probe contents after crash")
             verify_defaults(client)
         with process(bridge, mysql, env, root), process([*gitea, "web"], web, env, root):
+            verify_history(web)
             verify(api, expected)
             next_issue = api(ISSUES, {"title": "after recovery"})
             require(next_issue["number"] == len(expected) + 2, "wrong next issue number")

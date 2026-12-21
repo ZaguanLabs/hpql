@@ -51,7 +51,7 @@ Logical snapshots record the highest issued ID at the snapshot boundary. On a cl
 
 The server retains a memory reservation for transaction read dependencies, locks and pending changes across statements. A failed write or locking read requires rollback. A plain read that exceeds its allowance can be retried on the same snapshot with a smaller page. The remote dump command reduces its page size on a resource error. For large exports that might exceed the transaction lifetime, use an offline snapshot.
 
-Keep transactions short. Pinned snapshots delay page reclamation. Repeated changes to one stored key reserve space for its largest staged value. Updates to different index keys still consume separate reservations. A vector query inside a transaction builds an index from the visible rows. TTL expiration still follows the clock. Primary key changes through updates are rejected.
+Keep transactions short. Pinned snapshots delay page reclamation. Repeated changes to one stored key reserve space for its largest staged value. Updates to different index keys still consume separate reservations. The transaction pins [vector blocks](RETRIEVAL.md) with its row view. It sees its own vector changes. Long-running readers can retain earlier blocks and graphs. TTL expiration still follows the clock. Primary key changes through updates are rejected.
 
 Monitor free disk space during long reads and exports on busy databases. A read-only transaction can keep old pages live while other sessions write. Releasing it allows page reuse, but the filesystem can retain allocated blocks. The redb cache setting and query budgets do not bound database file growth. See the [one-minute snapshot measurements](GITEA_TESTS.md#snapshot-storage-cost).
 

@@ -1,0 +1,1235 @@
+{
+  "date": "2026-12-21",
+  "cpu": "AMD Ryzen 9 5950X 16-Core Processor",
+  "os": "Linux x86_64",
+  "fixture": "Synthetic ten-year journal. No private database or journal text.",
+  "base_commit": "9b5c66c",
+  "binary_version": "0.4.0",
+  "previous_hpqld_sha256": "f20054f83aa20866dd700225910b98bbc3999e433e00ed77dc2d6accdeb1bc15",
+  "current_hpqld_sha256": "2241342170fc9fe66919aa1971734ca8797835e7761696bba50f19a9ab95c32e",
+  "node_24_independent_runner": {
+    "before": {
+      "default": {
+        "near": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "full": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "batch": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "split": {
+          "pages": 16,
+          "elapsed_ms": 1909.2434030000004,
+          "one_boundary": true,
+          "first": {
+            "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7823611,
+            "rows_fetched": 10000
+          }
+        }
+      },
+      "raised": {
+        "near": {
+          "n": 40,
+          "p50_ms": 9.3146,
+          "p95_ms": 10.2594
+        },
+        "owner_only": {
+          "n": 12,
+          "p50_ms": 590.5032,
+          "p95_ms": 709.2417,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 43581041,
+          "rows_fetched": 109500
+        },
+        "owner_group": {
+          "n": 20,
+          "p50_ms": 586.8212,
+          "p95_ms": 649.0637,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 43581042,
+          "rows_fetched": 109500
+        },
+        "verified": {
+          "n": 15,
+          "p50_ms": 769.1215,
+          "p95_ms": 844.1404,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 44128550,
+          "rows_fetched": 109500
+        },
+        "hybrid": {
+          "n": 10,
+          "p50_ms": 771.9017,
+          "p95_ms": 889.8462,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT + BM25 + RRF",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 44994390,
+          "rows_fetched": 109500
+        },
+        "narrow": {
+          "n": 40,
+          "p50_ms": 81.2143,
+          "p95_ms": 82.1048,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 3980043,
+          "rows_fetched": 10000
+        },
+        "narrow_verified": {
+          "n": 25,
+          "p50_ms": 93.4351,
+          "p95_ms": 98.0213,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 4030045,
+          "rows_fetched": 10000
+        },
+        "narrow_hybrid": {
+          "n": 20,
+          "p50_ms": 96.9069,
+          "p95_ms": 99.6241,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT + BM25 + RRF",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 4109122,
+          "rows_fetched": 10000
+        },
+        "batch": {
+          "n": 10,
+          "p50_ms": 104.9524,
+          "p95_ms": 114.132,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 320000,
+          "whole_index_passes": 0,
+          "work_charged": 123021232,
+          "rows_fetched": 10000
+        },
+        "batch_verified": {
+          "n": 10,
+          "p50_ms": 121.0041,
+          "p95_ms": 122.8734,
+          "plan": "INDEX_SCAN USING scope + SCORE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 320000,
+          "whole_index_passes": 0,
+          "work_charged": 123071234,
+          "rows_fetched": 10000
+        },
+        "oracle": "all successful pure vector calls match exhaustive scoring",
+        "query_mib": 256
+      },
+      "sdk_matches_oracle": true
+    },
+    "after": {
+      "default": {
+        "near": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "full": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "batch": {
+          "code": 413,
+          "message": "query work limit exceeded"
+        },
+        "split": {
+          "pages": 16,
+          "elapsed_ms": 57.85140400000091,
+          "one_boundary": true,
+          "first": {
+            "plan": "PACKED_SCOPE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7680340,
+            "rows_fetched": 10
+          }
+        }
+      },
+      "raised": {
+        "near": {
+          "n": 40,
+          "p50_ms": 9.5484,
+          "p95_ms": 10.3349
+        },
+        "owner_only": {
+          "n": 12,
+          "p50_ms": 9.9266,
+          "p95_ms": 11.6445,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 42048230,
+          "rows_fetched": 5
+        },
+        "owner_group": {
+          "n": 20,
+          "p50_ms": 10.1397,
+          "p95_ms": 10.4341,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 42048231,
+          "rows_fetched": 5
+        },
+        "verified": {
+          "n": 15,
+          "p50_ms": 10.0329,
+          "p95_ms": 11.6832,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 42048544,
+          "rows_fetched": 5
+        },
+        "hybrid": {
+          "n": 10,
+          "p50_ms": 9.9352,
+          "p95_ms": 10.698,
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 109500,
+          "vectors_scored": 109500,
+          "whole_index_passes": 0,
+          "work_charged": 42049529,
+          "rows_fetched": 5
+        },
+        "narrow": {
+          "n": 40,
+          "p50_ms": 1.8942,
+          "p95_ms": 2.5841,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 3840232,
+          "rows_fetched": 5
+        },
+        "narrow_verified": {
+          "n": 25,
+          "p50_ms": 2.0224,
+          "p95_ms": 3.1041,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 3840449,
+          "rows_fetched": 5
+        },
+        "narrow_hybrid": {
+          "n": 20,
+          "p50_ms": 1.7081,
+          "p95_ms": 2.0667,
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 10000,
+          "vectors_scored": 10000,
+          "whole_index_passes": 0,
+          "work_charged": 3840505,
+          "rows_fetched": 5
+        },
+        "batch": {
+          "n": 10,
+          "p50_ms": 9.1059,
+          "p95_ms": 11.6621,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 320000,
+          "whole_index_passes": 0,
+          "work_charged": 122883281,
+          "rows_fetched": 160
+        },
+        "batch_verified": {
+          "n": 10,
+          "p50_ms": 9.3691,
+          "p95_ms": 9.8603,
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "vectors_scored": 320000,
+          "whole_index_passes": 0,
+          "work_charged": 122887078,
+          "rows_fetched": 160
+        },
+        "oracle": "all successful pure vector calls match exhaustive scoring",
+        "query_mib": 256
+      },
+      "sdk_matches_oracle": true
+    }
+  },
+  "bun_release_workload": {
+    "rows": 109500,
+    "families": 36500,
+    "conditions": 10000,
+    "dimensions": 384,
+    "cache_mib": 64,
+    "query_mib": 64,
+    "work_limit": 200000000,
+    "default": {
+      "full": {
+        "rows": 109500,
+        "work_per_input": 42048000,
+        "fixed_work": 223096,
+        "memory_per_input": 46656,
+        "work_limit": 10000000,
+        "memory_limit": 67108864,
+        "suggested_inputs": 0,
+        "exact_scope": true
+      },
+      "conditions": {
+        "rows": 10000,
+        "work_per_input": 3840000,
+        "fixed_work": 223096,
+        "memory_per_input": 46656,
+        "work_limit": 10000000,
+        "memory_limit": 67108864,
+        "suggested_inputs": 2,
+        "exact_scope": true
+      },
+      "rejected_by_work_limit": [
+        "near",
+        "owner_group",
+        "batch"
+      ],
+      "split": {
+        "pages": 16,
+        "elapsed_ms": 51.53210599999875,
+        "one_boundary": true,
+        "positions_checked": 160,
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600139,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 20000,
+          "rows_fetched": 10,
+          "work_charged": 7680340,
+          "engine_us": 3766,
+          "timings": {
+            "selection_us": 22,
+            "dependencies_us": 0,
+            "scoring_us": 3376,
+            "collection_us": 100,
+            "lexical_us": 0,
+            "fetch_us": 255
+          }
+        }
+      }
+    },
+    "raised": {
+      "near": {
+        "n": 40,
+        "p50_ms": 10.3401,
+        "p95_ms": 11.37,
+        "p99_ms": 18.4946
+      },
+      "owner_only": {
+        "n": 40,
+        "p50_ms": 10.9434,
+        "p95_ms": 12.5202,
+        "p99_ms": 13.5527,
+        "estimate": {
+          "rows": 109500,
+          "work_per_input": 42048000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 4,
+          "exact_scope": true
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": false,
+          "scope_bytes": 17520116,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42267230,
+          "engine_us": 19776,
+          "timings": {
+            "selection_us": 7154,
+            "dependencies_us": 0,
+            "scoring_us": 11794,
+            "collection_us": 712,
+            "lexical_us": 0,
+            "fetch_us": 46
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": true,
+          "scope_bytes": 17520116,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42048230,
+          "engine_us": 10402,
+          "timings": {
+            "selection_us": 33,
+            "dependencies_us": 0,
+            "scoring_us": 9688,
+            "collection_us": 583,
+            "lexical_us": 0,
+            "fetch_us": 40
+          }
+        }
+      },
+      "owner_group": {
+        "n": 40,
+        "p50_ms": 10.8463,
+        "p95_ms": 13.4056,
+        "p99_ms": 19.2962,
+        "estimate": {
+          "rows": 109500,
+          "work_per_input": 42048000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 4,
+          "exact_scope": true
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": false,
+          "scope_bytes": 17520120,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42267231,
+          "engine_us": 28655,
+          "timings": {
+            "selection_us": 17537,
+            "dependencies_us": 0,
+            "scoring_us": 10455,
+            "collection_us": 559,
+            "lexical_us": 0,
+            "fetch_us": 42
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": true,
+          "scope_bytes": 17520120,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42048231,
+          "engine_us": 10611,
+          "timings": {
+            "selection_us": 37,
+            "dependencies_us": 0,
+            "scoring_us": 9920,
+            "collection_us": 566,
+            "lexical_us": 0,
+            "fetch_us": 30
+          }
+        }
+      },
+      "verified": {
+        "n": 40,
+        "p50_ms": 11.4924,
+        "p95_ms": 12.886,
+        "p99_ms": 14.7005,
+        "estimate": {
+          "rows": 109500,
+          "work_per_input": 42048000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 4,
+          "exact_scope": false
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": false,
+          "scope_bytes": 17520256,
+          "dependency_checks": 61,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42267544,
+          "engine_us": 22104,
+          "timings": {
+            "selection_us": 11155,
+            "dependencies_us": 371,
+            "scoring_us": 9789,
+            "collection_us": 691,
+            "lexical_us": 0,
+            "fetch_us": 32
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 109500,
+          "scope_cached": true,
+          "scope_bytes": 17520256,
+          "dependency_checks": 61,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42048544,
+          "engine_us": 12461,
+          "timings": {
+            "selection_us": 66,
+            "dependencies_us": 143,
+            "scoring_us": 11366,
+            "collection_us": 775,
+            "lexical_us": 0,
+            "fetch_us": 45
+          }
+        }
+      },
+      "hybrid": {
+        "n": 40,
+        "p50_ms": 10.2561,
+        "p95_ms": 12.5903,
+        "p99_ms": 13.602,
+        "estimate": {
+          "rows": 109500,
+          "work_per_input": 42048000,
+          "fixed_work": 223096,
+          "memory_per_input": 70656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 4,
+          "exact_scope": false
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 109500,
+          "scope_cached": false,
+          "scope_bytes": 38937105,
+          "dependency_checks": 109500,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 43680739,
+          "engine_us": 160385,
+          "timings": {
+            "selection_us": 9509,
+            "dependencies_us": 121486,
+            "scoring_us": 9604,
+            "collection_us": 666,
+            "lexical_us": 17661,
+            "fetch_us": 84
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 109500,
+          "scope_cached": true,
+          "scope_bytes": 38937105,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 109500,
+          "rows_fetched": 5,
+          "work_charged": 42049529,
+          "engine_us": 12922,
+          "timings": {
+            "selection_us": 85,
+            "dependencies_us": 0,
+            "scoring_us": 11968,
+            "collection_us": 658,
+            "lexical_us": 106,
+            "fetch_us": 39
+          }
+        }
+      },
+      "narrow": {
+        "n": 40,
+        "p50_ms": 1.8281,
+        "p95_ms": 2.8107,
+        "p99_ms": 3.0456,
+        "estimate": {
+          "rows": 10000,
+          "work_per_input": 3840000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 52,
+          "exact_scope": true
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": false,
+          "scope_bytes": 1600139,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 3959732,
+          "engine_us": 14871,
+          "timings": {
+            "selection_us": 11574,
+            "dependencies_us": 0,
+            "scoring_us": 3068,
+            "collection_us": 78,
+            "lexical_us": 0,
+            "fetch_us": 122
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600139,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 3840232,
+          "engine_us": 2306,
+          "timings": {
+            "selection_us": 41,
+            "dependencies_us": 0,
+            "scoring_us": 2143,
+            "collection_us": 71,
+            "lexical_us": 0,
+            "fetch_us": 34
+          }
+        }
+      },
+      "narrow_verified": {
+        "n": 40,
+        "p50_ms": 2.3483,
+        "p95_ms": 2.9049,
+        "p99_ms": 3.4137,
+        "estimate": {
+          "rows": 10000,
+          "work_per_input": 3840000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 52,
+          "exact_scope": false
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": false,
+          "scope_bytes": 1600275,
+          "dependency_checks": 43,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 3959949,
+          "engine_us": 3382,
+          "timings": {
+            "selection_us": 1200,
+            "dependencies_us": 86,
+            "scoring_us": 1994,
+            "collection_us": 66,
+            "lexical_us": 0,
+            "fetch_us": 20
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600275,
+          "dependency_checks": 43,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 3840449,
+          "engine_us": 2042,
+          "timings": {
+            "selection_us": 38,
+            "dependencies_us": 67,
+            "scoring_us": 1843,
+            "collection_us": 65,
+            "lexical_us": 0,
+            "fetch_us": 17
+          }
+        }
+      },
+      "narrow_hybrid": {
+        "n": 40,
+        "p50_ms": 2.4789,
+        "p95_ms": 2.9577,
+        "p99_ms": 3.914,
+        "estimate": {
+          "rows": 10000,
+          "work_per_input": 3840000,
+          "fixed_work": 223096,
+          "memory_per_input": 70656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 52,
+          "exact_scope": false
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 10000,
+          "scope_cached": false,
+          "scope_bytes": 3556148,
+          "dependency_checks": 10000,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 4088971,
+          "engine_us": 18357,
+          "timings": {
+            "selection_us": 1834,
+            "dependencies_us": 10969,
+            "scoring_us": 2315,
+            "collection_us": 135,
+            "lexical_us": 3029,
+            "fetch_us": 58
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 3556148,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 10000,
+          "rows_fetched": 5,
+          "work_charged": 3840505,
+          "engine_us": 2073,
+          "timings": {
+            "selection_us": 65,
+            "dependencies_us": 0,
+            "scoring_us": 1817,
+            "collection_us": 137,
+            "lexical_us": 12,
+            "fetch_us": 24
+          }
+        }
+      },
+      "batch": {
+        "n": 40,
+        "p50_ms": 9.1003,
+        "p95_ms": 10.9606,
+        "p99_ms": 13.7695,
+        "estimate": {
+          "rows": 10000,
+          "work_per_input": 3840000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 52,
+          "exact_scope": true
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600139,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 320000,
+          "rows_fetched": 160,
+          "work_charged": 122883281,
+          "engine_us": 11423,
+          "timings": {
+            "selection_us": 57,
+            "dependencies_us": 0,
+            "scoring_us": 6825,
+            "collection_us": 2039,
+            "lexical_us": 0,
+            "fetch_us": 2053
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600139,
+          "dependency_checks": 0,
+          "dependency_rejections": 0,
+          "vectors_scored": 320000,
+          "rows_fetched": 160,
+          "work_charged": 122883281,
+          "engine_us": 8917,
+          "timings": {
+            "selection_us": 63,
+            "dependencies_us": 0,
+            "scoring_us": 5754,
+            "collection_us": 2095,
+            "lexical_us": 0,
+            "fetch_us": 841
+          }
+        }
+      },
+      "batch_verified": {
+        "n": 40,
+        "p50_ms": 9.4445,
+        "p95_ms": 11.3191,
+        "p99_ms": 11.9324,
+        "estimate": {
+          "rows": 10000,
+          "work_per_input": 3840000,
+          "fixed_work": 223096,
+          "memory_per_input": 46656,
+          "work_limit": 200000000,
+          "memory_limit": 67108864,
+          "suggested_inputs": 52,
+          "exact_scope": false
+        },
+        "first": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600275,
+          "dependency_checks": 759,
+          "dependency_rejections": 0,
+          "vectors_scored": 320000,
+          "rows_fetched": 160,
+          "work_charged": 122887078,
+          "engine_us": 8251,
+          "timings": {
+            "selection_us": 41,
+            "dependencies_us": 1011,
+            "scoring_us": 5047,
+            "collection_us": 1485,
+            "lexical_us": 0,
+            "fetch_us": 516
+          }
+        },
+        "last": {
+          "plan": "PACKED_SCOPE EXACT",
+          "eligible_keys": 10000,
+          "scope_cached": true,
+          "scope_bytes": 1600275,
+          "dependency_checks": 759,
+          "dependency_rejections": 0,
+          "vectors_scored": 320000,
+          "rows_fetched": 160,
+          "work_charged": 122887078,
+          "engine_us": 8128,
+          "timings": {
+            "selection_us": 32,
+            "dependencies_us": 921,
+            "scoring_us": 5160,
+            "collection_us": 1467,
+            "lexical_us": 0,
+            "fetch_us": 426
+          }
+        }
+      }
+    },
+    "peak_rss_kib": 290228,
+    "storage_bytes": 280151360
+  },
+  "selective_and_capture": {
+    "rows": 12000,
+    "dimensions": 384,
+    "work_limit": 200000000,
+    "cache_mib": 64,
+    "degree": 8,
+    "effort": 128,
+    "cpu": "AMD Ryzen 9 5950X 16-Core Processor",
+    "load_seconds": 1.596,
+    "clustered": true,
+    "buckets": {
+      "0": {
+        "bytes_returned": 91,
+        "plan": "ACCESS passages: VECTOR_SEARCH idx(v, Cosine, limit=5) EXACT INDEX_SCAN USING by_bucket + SCORE",
+        "vector": {
+          "eligible_keys": 0,
+          "generation": 12000,
+          "rows_fetched": 0,
+          "vectors_scored": 0,
+          "vectors_visited": 0,
+          "whole_index_passes": 0
+        },
+        "work_charged": 8
+      },
+      "1": {
+        "bytes_returned": 219,
+        "plan": "ACCESS passages: VECTOR_SEARCH idx(v, Cosine, limit=5) EXACT INDEX_SCAN USING by_bucket + SCORE",
+        "vector": {
+          "eligible_keys": 12,
+          "generation": 12000,
+          "rows_fetched": 6,
+          "vectors_scored": 12,
+          "vectors_visited": 12,
+          "whole_index_passes": 0
+        },
+        "work_charged": 4734
+      },
+      "10": {
+        "bytes_returned": 217,
+        "plan": "ACCESS passages: VECTOR_SEARCH idx(v, Cosine, limit=5) EXACT INDEX_SCAN USING by_bucket + SCORE",
+        "vector": {
+          "eligible_keys": 120,
+          "generation": 12000,
+          "rows_fetched": 6,
+          "vectors_scored": 120,
+          "vectors_visited": 120,
+          "whole_index_passes": 0
+        },
+        "work_charged": 47250
+      },
+      "100": {
+        "bytes_returned": 222,
+        "plan": "ACCESS passages: VECTOR_SEARCH idx(v, Cosine, limit=5) EXACT INDEX_SCAN USING by_bucket + SCORE",
+        "vector": {
+          "eligible_keys": 1200,
+          "generation": 12000,
+          "rows_fetched": 6,
+          "vectors_scored": 1200,
+          "vectors_visited": 1200,
+          "whole_index_passes": 0
+        },
+        "work_charged": 526025
+      },
+      "1000": {
+        "bytes_returned": 222,
+        "plan": "ACCESS passages: VECTOR_SEARCH idx(v, Cosine, limit=5) EXACT PACKED_FLAT",
+        "vector": {
+          "eligible_keys": 12000,
+          "generation": 12000,
+          "rows_fetched": 6,
+          "vectors_scored": 12000,
+          "vectors_visited": 12000,
+          "whole_index_passes": 1
+        },
+        "work_charged": 4608060
+      }
+    },
+    "selective_trials": [
+      {
+        "clients": 1,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2209,
+        "p95_ms": 0.2495,
+        "p99_ms": 0.3147,
+        "cpu_ms_per_query_with_warmup": 0.1077,
+        "qps": 4456.8
+      },
+      {
+        "clients": 1,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2242,
+        "p95_ms": 0.267,
+        "p99_ms": 0.3237,
+        "cpu_ms_per_query_with_warmup": 0.1097,
+        "qps": 4358.0
+      },
+      {
+        "clients": 1,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2226,
+        "p95_ms": 0.2453,
+        "p99_ms": 0.2868,
+        "cpu_ms_per_query_with_warmup": 0.1077,
+        "qps": 4427.4
+      },
+      {
+        "clients": 4,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2543,
+        "p95_ms": 0.3158,
+        "p99_ms": 0.3504,
+        "cpu_ms_per_query_with_warmup": 0.1307,
+        "qps": 15168.3
+      },
+      {
+        "clients": 4,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2562,
+        "p95_ms": 0.3284,
+        "p99_ms": 0.3723,
+        "cpu_ms_per_query_with_warmup": 0.1307,
+        "qps": 15066.9
+      },
+      {
+        "clients": 4,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.2557,
+        "p95_ms": 0.3241,
+        "p99_ms": 0.3612,
+        "cpu_ms_per_query_with_warmup": 0.1307,
+        "qps": 15091.0
+      },
+      {
+        "clients": 16,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.3862,
+        "p95_ms": 0.5608,
+        "p99_ms": 0.6959,
+        "cpu_ms_per_query_with_warmup": 0.2019,
+        "qps": 39237.1
+      },
+      {
+        "clients": 16,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.397,
+        "p95_ms": 0.5862,
+        "p99_ms": 0.7182,
+        "cpu_ms_per_query_with_warmup": 0.2077,
+        "qps": 37479.7
+      },
+      {
+        "clients": 16,
+        "processes": true,
+        "n": 10000,
+        "p50_ms": 0.3882,
+        "p95_ms": 0.5244,
+        "p99_ms": 0.6616,
+        "cpu_ms_per_query_with_warmup": 0.2029,
+        "qps": 39627.6
+      }
+    ],
+    "grouped": {
+      "packed_supported": true,
+      "timings": {
+        "selection_us": 12432,
+        "dependencies_us": 0,
+        "scoring_us": 7098,
+        "collection_us": 1431,
+        "lexical_us": 0,
+        "fetch_us": 1421
+      },
+      "estimate": null,
+      "scope_cached": false,
+      "scope_bytes": 1600107,
+      "dependency_checks": 0,
+      "dependency_rejections": 0,
+      "eligibility_deferred": false,
+      "plan": "PACKED_SCOPE EXACT",
+      "generation": 12000,
+      "eligible_keys": 10000,
+      "vectors_visited": 10000,
+      "vectors_scored": 320000,
+      "rows_fetched": 160,
+      "work_charged": 122904430,
+      "whole_index_passes": 0,
+      "index_bytes": 18720000,
+      "graph_bytes": 0,
+      "building_rows": null,
+      "indexed_vectors": 12000,
+      "build_comparisons": 0,
+      "engine_us": 22528,
+      "speedup": 3.592
+    },
+    "search": {},
+    "write_rate": 100,
+    "idle": {
+      "n": 3000,
+      "p50_ms": 0.2153,
+      "p95_ms": 0.2987,
+      "p99_ms": 0.3952,
+      "jobs": 0,
+      "server_write_bytes_per_capture": 31031.32
+    },
+    "mixed": {
+      "n": 3000,
+      "p50_ms": 0.2083,
+      "p95_ms": 0.275,
+      "p99_ms": 0.3633,
+      "jobs": 582,
+      "server_write_bytes_per_capture": 35108.04266666667
+    },
+    "peak_rss_kib": 131220,
+    "storage_bytes": 37814848
+  },
+  "threaded_comparison": [
+    {
+      "clients": 1,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.2238,
+      "p95_ms": 0.2604,
+      "p99_ms": 0.3181,
+      "cpu_ms_per_query_with_warmup": 0.1087,
+      "qps": 4360.4
+    },
+    {
+      "clients": 1,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.2217,
+      "p95_ms": 0.2418,
+      "p99_ms": 0.2794,
+      "cpu_ms_per_query_with_warmup": 0.1067,
+      "qps": 4457.6
+    },
+    {
+      "clients": 1,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.2263,
+      "p95_ms": 0.2479,
+      "p99_ms": 0.2807,
+      "cpu_ms_per_query_with_warmup": 0.1097,
+      "qps": 4394.8
+    },
+    {
+      "clients": 4,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.5033,
+      "p95_ms": 1.0015,
+      "p99_ms": 1.3345,
+      "cpu_ms_per_query_with_warmup": 0.1149,
+      "qps": 7280.9
+    },
+    {
+      "clients": 4,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.4896,
+      "p95_ms": 0.9799,
+      "p99_ms": 1.3053,
+      "cpu_ms_per_query_with_warmup": 0.1099,
+      "qps": 7436.3
+    },
+    {
+      "clients": 4,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 0.4903,
+      "p95_ms": 0.9786,
+      "p99_ms": 1.33,
+      "cpu_ms_per_query_with_warmup": 0.1119,
+      "qps": 7490.4
+    },
+    {
+      "clients": 16,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 2.1059,
+      "p95_ms": 6.3775,
+      "p99_ms": 8.7403,
+      "cpu_ms_per_query_with_warmup": 0.1231,
+      "qps": 6015.9
+    },
+    {
+      "clients": 16,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 2.0067,
+      "p95_ms": 5.9297,
+      "p99_ms": 8.191,
+      "cpu_ms_per_query_with_warmup": 0.125,
+      "qps": 6327.6
+    },
+    {
+      "clients": 16,
+      "processes": false,
+      "n": 10000,
+      "p50_ms": 2.0786,
+      "p95_ms": 6.3183,
+      "p99_ms": 8.7529,
+      "cpu_ms_per_query_with_warmup": 0.1298,
+      "qps": 6059.7
+    }
+  ],
+  "million": {
+    "rows": 1000000,
+    "dimensions": 384,
+    "work_limit": 500000000,
+    "cache_mib": 64,
+    "degree": 8,
+    "effort": 128,
+    "cpu": "AMD Ryzen 9 5950X 16-Core Processor",
+    "load_seconds": 120.241,
+    "clustered": false,
+    "query_mib": 2048,
+    "broad": {
+      "n": 1,
+      "elapsed_ms": 540.2816708665341,
+      "eligible": 1000000,
+      "work": 401907491,
+      "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+      "engine_us": 495268
+    },
+    "scoped": {
+      "n": 1000,
+      "p50_ms": 0.3696,
+      "p95_ms": 0.4428,
+      "p99_ms": 0.482,
+      "eligible": 1000,
+      "work": 384351,
+      "plan": "PACKED_SCOPE EXACT + BM25 + RRF",
+      "engine_us": 259
+    },
+    "peak_rss_kib": 2114428,
+    "storage_bytes": 2180726080
+  },
+  "regression_checks": 8,
+  "fictional_e5": {
+    "excluded_decoys": 8,
+    "correction_read": true,
+    "correction_overflow_flagged": true,
+    "withdrawal_and_revision": true
+  },
+  "shadow_replay": [
+    {
+      "cancelled": false,
+      "false_invitations": 0,
+      "missed_opportunities": 0,
+      "repeats_blocked": 1,
+      "stale_evidence": 0,
+      "reversals_seen": 0
+    },
+    {
+      "cancelled": true,
+      "false_invitations": 0,
+      "missed_opportunities": 0,
+      "repeats_blocked": 0,
+      "stale_evidence": 0,
+      "reversals_seen": 5
+    }
+  ]
+}

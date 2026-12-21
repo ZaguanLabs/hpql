@@ -18,6 +18,8 @@ Set `--bin-dir` to a verified [release directory](RELEASES.md). Use the same bin
 4. During timed traffic, each worker edits a different issue and checks the next nine reads against its last write. A native reader pins a snapshot for up to the first minute and checks its original issue body while HTTP clients change it. After rollback, the native reader checks the latest committed body. The script reports request counts and samples resident memory roughly once a second.
 5. After the API workload, leave one private transaction open per worker with a staged insert. Send `SIGKILL` only to the child HPQL daemon, stop the test application and bridge, then restart all three against the same files. Verify the committed probe row, absence of every uncommitted row, all expected Gitea data, and allocation of the next issue number.
 
+The test also creates a second repository with 50 commits and two CI statuses per commit. Gitea requests the latest statuses with a long list of predicates joined by `OR`. The branch history page must return HTTP 200 and show the latest commit both before and after recovery. This check reproduced HTTP 500 with Gitea 28.5.0 and HPQL v0.4.0 and passed with HPQL v0.5.0.
+
 The test fails on an unexpected response or value. It never retries a failed application write. It removes its temporary files on normal exit and handled failures. It does not read the deployed Gitea configuration or connect to a running database. Separate Rust [recovery tests](WRITE_PERFORMANCE.md#recovery-checks) interrupt active group commits and check acknowledged rows, indexes and counters.
 
 ## Bridge behavior and limits

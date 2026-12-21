@@ -172,7 +172,15 @@ impl Access<'_> {
             return Ok(());
         }
         match stmt {
-            Statement::Get(q) => self.get(q),
+            Statement::Search { table, .. }
+            | Statement::Traverse { table, .. }
+            | Statement::Changes { table, .. } => self.require(table, Read),
+            Statement::History { table, .. } => {
+                self.require(table, Read)?;
+                self.require(table, Ddl)
+            }
+            Statement::Track { table, .. } => self.require(table, Ddl),
+            Statement::Get(q) | Statement::Analyze(q) => self.get(q),
             Statement::Put(q) => self.put(q),
             Statement::Update(q) => self.update(q),
             Statement::Delete(q) => self.delete(q),

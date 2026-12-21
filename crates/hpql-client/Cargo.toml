@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+serde_json.workspace = true
 bytes.workspace = true
 hpql-core.workspace = true
 hpql-wire.workspace = true

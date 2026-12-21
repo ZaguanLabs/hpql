@@ -30,9 +30,14 @@ OP_ERROR = 0xFF
 class HpqlError(RuntimeError):
     """Error returned by `hpqld` or the binary wire protocol."""
 
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, limit_kind: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.limit_kind = limit_kind
+        if code == 413 and limit_kind is None:
+            # Older servers only send the numeric code and a message.
+            self.limit_kind = next((kind for kind in ("work", "memory", "frame", "deadline")
+                                    if kind in message), "other")
 
 
 def encode_frame(stream_id: int, opcode: int, payload: bytes, flags: int = 0) -> bytes:

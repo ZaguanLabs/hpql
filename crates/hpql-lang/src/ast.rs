@@ -74,6 +74,27 @@ pub enum Statement {
         if_exists: bool,
     },
     Get(Box<GetQuery>),
+    Analyze(Box<GetQuery>),
+    Search {
+        table: String,
+        request: String,
+    },
+    Changes {
+        table: String,
+        request: String,
+    },
+    Track {
+        table: String,
+        request: String,
+    },
+    Traverse {
+        table: String,
+        request: String,
+    },
+    History {
+        table: String,
+        request: String,
+    },
     Put(PutQuery),
     Update(UpdateQuery),
     Delete(DeleteQuery),

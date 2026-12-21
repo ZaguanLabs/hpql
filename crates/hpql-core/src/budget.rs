@@ -124,8 +124,50 @@ impl Budget {
     }
 }
 
+/// Stable HPQL/1 limit categories for clients. Keep legacy messages intact.
+pub fn limit_kind(reason: &str) -> &'static str {
+    match reason {
+        "query work limit exceeded" => "work",
+        "query memory limit exceeded" | "shared query memory limit exceeded" => "memory",
+        "search deadline exceeded" => "deadline",
+        _ if reason.contains("frame limit") => "frame",
+        _ => "other",
+    }
+}
+
+/// Actual work charged so far, absent outside a bounded request.
+pub fn work_used() -> Option<usize> {
+    CURRENT.with_borrow(|scope| scope.as_ref().map(|b| b.work))
+}
+
+/// Per-statement ceilings and remaining memory including any retained
+/// transaction state. The shared pool can still be exhausted by other work.
+pub fn allowances() -> Option<(usize, usize, usize)> {
+    CURRENT.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .map(|b| (b.limits.work, b.limits.bytes, b.limits.bytes - b.used))
+    })
+}
+
 pub fn active() -> bool {
     CURRENT.with_borrow(Option::is_some)
+}
+
+/// Account a short-lived decode buffer at peak usage, without accumulating
+/// its size for the entire scan. Work and transaction dependencies persist.
+/// The caller must separately charge any output it keeps after this scope.
+pub fn temporary<T>(f: impl FnOnce() -> Result<T, HpqlError>) -> Result<T, HpqlError> {
+    let baseline = CURRENT.with_borrow(|scope| scope.as_ref().map(|b| b.used - b.retained));
+    let result = f();
+    if let Some(base) = baseline {
+        CURRENT.with_borrow_mut(|scope| {
+            if let Some(b) = scope {
+                b.used = base + b.retained;
+            }
+        });
+    }
+    result
 }
 
 /// A no-op outside a bounded request, including offline backup and restore.
@@ -168,6 +210,9 @@ pub struct PayloadWriter<W> {
 }
 
 impl<W> PayloadWriter<W> {
+    pub fn bytes_written(&self) -> usize {
+        MAX_PAYLOAD_LEN - self.remaining
+    }
     pub fn new(inner: W) -> Self {
         Self {
             inner,

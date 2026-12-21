@@ -1,0 +1,1939 @@
+{
+  "date": "2026-12-21",
+  "fixture": "Synthetic 109500 x 384 journal, 36500 families, 10000 conditions",
+  "cpu": "Ryzen 9 5950X",
+  "transport": "Unix socket, encrypted temporary database on tmpfs",
+  "work_limit": 200000000,
+  "default_work_limit": 10000000,
+  "storage_cache_mib": 64,
+  "previous_hpqld_sha256": "2241342170fc9fe66919aa1971734ca8797835e7761696bba50f19a9ab95c32e",
+  "current_hpqld_sha256": "7cb764f2108391c42fcea601e81af2ad4d02551166c82e97a45632e68a384a56",
+  "node_before_64_mib": {
+    "labels": {
+      "outside256": {
+        "first_ms": 17.3384,
+        "n": 6,
+        "p50_ms": 1.8259,
+        "p95_ms": 2.9936,
+        "first": {
+          "rows_fetched": 5,
+          "bytes": 3556148,
+          "engine_us": 17000,
+          "timings": {
+            "selection_us": 1846,
+            "dependencies_us": 11380,
+            "scoring_us": 2297,
+            "collection_us": 129,
+            "lexical_us": 1301,
+            "fetch_us": 29
+          }
+        },
+        "last": {
+          "rows_fetched": 5,
+          "bytes": 3556148,
+          "engine_us": 1594,
+          "timings": {
+            "selection_us": 46,
+            "dependencies_us": 0,
+            "scoring_us": 1384,
+            "collection_us": 120,
+            "lexical_us": 8,
+            "fetch_us": 20
+          }
+        }
+      },
+      "outside257": {
+        "first_ms": 100.8674,
+        "n": 5,
+        "p50_ms": 102.6447,
+        "p95_ms": 105.5374,
+        "first": {
+          "rows_fetched": 10000,
+          "bytes": 0,
+          "engine_us": 99069,
+          "timings": {
+            "selection_us": 81303,
+            "dependencies_us": 11598,
+            "scoring_us": 3892,
+            "collection_us": 352,
+            "lexical_us": 1843,
+            "fetch_us": 0
+          }
+        },
+        "last": {
+          "rows_fetched": 10000,
+          "bytes": 0,
+          "engine_us": 98727,
+          "timings": {
+            "selection_us": 80707,
+            "dependencies_us": 11796,
+            "scoring_us": 3768,
+            "collection_us": 339,
+            "lexical_us": 1964,
+            "fetch_us": 0
+          }
+        }
+      },
+      "bytes257": {
+        "code": 413,
+        "kind": "memory",
+        "message": "query memory limit exceeded",
+        "elapsed_ms": 802.3635
+      },
+      "whole_budget": {
+        "code": 413,
+        "kind": "memory",
+        "message": "query memory limit exceeded",
+        "elapsed_ms": 814.2389
+      },
+      "staged": {
+        "n": 18,
+        "p50_ms": 10.7278,
+        "p95_ms": 11.55,
+        "families": 5,
+        "rows": 15,
+        "required": 5,
+        "same_snapshot": true
+      }
+    },
+    "mixed": {
+      "condition_body": {
+        "first_ms": 107.4211,
+        "n": 6,
+        "p50_ms": 103.0452,
+        "p95_ms": 107.5347,
+        "first": {
+          "rows_fetched": 10000,
+          "bytes": 0,
+          "engine_us": 105762,
+          "timings": {
+            "selection_us": 86093,
+            "dependencies_us": 13691,
+            "scoring_us": 3695,
+            "collection_us": 349,
+            "lexical_us": 1863,
+            "fetch_us": 0
+          }
+        },
+        "last": {
+          "rows_fetched": 10000,
+          "bytes": 0,
+          "engine_us": 105796,
+          "timings": {
+            "selection_us": 86965,
+            "dependencies_us": 12353,
+            "scoring_us": 4007,
+            "collection_us": 363,
+            "lexical_us": 1967,
+            "fetch_us": 0
+          }
+        }
+      },
+      "condition_cue": {
+        "first_ms": 16.4445,
+        "n": 12,
+        "p50_ms": 2.4606,
+        "p95_ms": 3.9281,
+        "first": {
+          "rows_fetched": 5,
+          "bytes": 3556147,
+          "engine_us": 15986,
+          "timings": {
+            "selection_us": 1744,
+            "dependencies_us": 10389,
+            "scoring_us": 2386,
+            "collection_us": 122,
+            "lexical_us": 1240,
+            "fetch_us": 84
+          }
+        },
+        "last": {
+          "rows_fetched": 5,
+          "bytes": 3556147,
+          "engine_us": 1772,
+          "timings": {
+            "selection_us": 43,
+            "dependencies_us": 0,
+            "scoring_us": 1573,
+            "collection_us": 116,
+            "lexical_us": 7,
+            "fetch_us": 20
+          }
+        }
+      },
+      "journal_body": {
+        "code": 413,
+        "kind": "memory",
+        "message": "query memory limit exceeded",
+        "elapsed_ms": 603.1621
+      }
+    }
+  },
+  "node_current": {
+    "64": {
+      "labels": {
+        "default_split": {
+          "pages": 16,
+          "elapsed_ms": 44.9711,
+          "one_boundary": true,
+          "first": {
+            "plan": "PACKED_SCOPE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7680360,
+            "rows_fetched": 10
+          }
+        },
+        "initial_vector": {
+          "first_ms": 26.8506,
+          "n": 12,
+          "p50_ms": 9.8383,
+          "p95_ms": 10.3557,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 22540,
+            "timings": {
+              "selection_us": 10934,
+              "dependencies_us": 365,
+              "scoring_us": 8966,
+              "collection_us": 645,
+              "lexical_us": 0,
+              "fetch_us": 118
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9169,
+            "timings": {
+              "selection_us": 49,
+              "dependencies_us": 101,
+              "scoring_us": 8307,
+              "collection_us": 629,
+              "lexical_us": 0,
+              "fetch_us": 25
+            }
+          }
+        },
+        "initial_hybrid": {
+          "first_ms": 141.1922,
+          "n": 12,
+          "p50_ms": 9.3969,
+          "p95_ms": 9.8859,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 140647,
+            "timings": {
+              "selection_us": 11372,
+              "dependencies_us": 112506,
+              "scoring_us": 8566,
+              "collection_us": 729,
+              "lexical_us": 6864,
+              "fetch_us": 546
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 8958,
+            "timings": {
+              "selection_us": 50,
+              "dependencies_us": 0,
+              "scoring_us": 8080,
+              "collection_us": 721,
+              "lexical_us": 22,
+              "fetch_us": 25
+            }
+          }
+        },
+        "initial_narrow_hybrid": {
+          "first_ms": 44.0458,
+          "n": 8,
+          "p50_ms": 2.4625,
+          "p95_ms": 3.2455,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 43619,
+            "timings": {
+              "selection_us": 29571,
+              "dependencies_us": 10276,
+              "scoring_us": 2697,
+              "collection_us": 141,
+              "lexical_us": 824,
+              "fetch_us": 91
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 2025,
+            "timings": {
+              "selection_us": 48,
+              "dependencies_us": 0,
+              "scoring_us": 1788,
+              "collection_us": 142,
+              "lexical_us": 6,
+              "fetch_us": 25
+            }
+          }
+        },
+        "dream_background": {
+          "first_ms": 57.5021,
+          "n": 7,
+          "p50_ms": 51.3905,
+          "p95_ms": 53.5168,
+          "first": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 55326,
+            "timings": {
+              "selection_us": 2964,
+              "dependencies_us": 1127,
+              "scoring_us": 23188,
+              "collection_us": 1777,
+              "lexical_us": 0,
+              "fetch_us": 1974
+            }
+          },
+          "last": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 49812,
+            "timings": {
+              "selection_us": 46,
+              "dependencies_us": 1024,
+              "scoring_us": 23366,
+              "collection_us": 1595,
+              "lexical_us": 0,
+              "fetch_us": 590
+            }
+          }
+        },
+        "withdrawn_hybrid": {
+          "first_ms": 139.361,
+          "n": 8,
+          "p50_ms": 9.7268,
+          "p95_ms": 10.6684,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18818574,
+            "engine_us": 138970,
+            "timings": {
+              "selection_us": 12077,
+              "dependencies_us": 110530,
+              "scoring_us": 8804,
+              "collection_us": 729,
+              "lexical_us": 6709,
+              "fetch_us": 51
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18818574,
+            "engine_us": 9396,
+            "timings": {
+              "selection_us": 54,
+              "dependencies_us": 0,
+              "scoring_us": 8472,
+              "collection_us": 737,
+              "lexical_us": 28,
+              "fetch_us": 40
+            }
+          }
+        },
+        "withdrawn_vector": {
+          "first_ms": 30.7254,
+          "n": 5,
+          "p50_ms": 9.7742,
+          "p95_ms": 10.1672,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 30302,
+            "timings": {
+              "selection_us": 20895,
+              "dependencies_us": 160,
+              "scoring_us": 8509,
+              "collection_us": 640,
+              "lexical_us": 0,
+              "fetch_us": 31
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9080,
+            "timings": {
+              "selection_us": 54,
+              "dependencies_us": 134,
+              "scoring_us": 8163,
+              "collection_us": 636,
+              "lexical_us": 0,
+              "fetch_us": 31
+            }
+          }
+        },
+        "pinned_and_fresh": true,
+        "rejected_top_five": {
+          "first_ms": 15.2081,
+          "n": 5,
+          "p50_ms": 9.51,
+          "p95_ms": 10.0468,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 14843,
+            "timings": {
+              "selection_us": 4956,
+              "dependencies_us": 146,
+              "scoring_us": 8927,
+              "collection_us": 633,
+              "lexical_us": 0,
+              "fetch_us": 113
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9237,
+            "timings": {
+              "selection_us": 60,
+              "dependencies_us": 133,
+              "scoring_us": 8255,
+              "collection_us": 692,
+              "lexical_us": 0,
+              "fetch_us": 30
+            }
+          }
+        },
+        "bytes256": {
+          "first_ms": 139.1531,
+          "n": 6,
+          "p50_ms": 9.451,
+          "p95_ms": 9.9983,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819590,
+            "engine_us": 138742,
+            "timings": {
+              "selection_us": 7835,
+              "dependencies_us": 114323,
+              "scoring_us": 8796,
+              "collection_us": 738,
+              "lexical_us": 6942,
+              "fetch_us": 42
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819590,
+            "engine_us": 8992,
+            "timings": {
+              "selection_us": 52,
+              "dependencies_us": 0,
+              "scoring_us": 8109,
+              "collection_us": 719,
+              "lexical_us": 22,
+              "fetch_us": 28
+            }
+          }
+        },
+        "outside256": {
+          "first_ms": 15.9681,
+          "n": 6,
+          "p50_ms": 2.6153,
+          "p95_ms": 3.0883,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 15601,
+            "timings": {
+              "selection_us": 1526,
+              "dependencies_us": 10578,
+              "scoring_us": 2393,
+              "collection_us": 151,
+              "lexical_us": 890,
+              "fetch_us": 47
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 1799,
+            "timings": {
+              "selection_us": 43,
+              "dependencies_us": 0,
+              "scoring_us": 1598,
+              "collection_us": 121,
+              "lexical_us": 5,
+              "fetch_us": 20
+            }
+          }
+        },
+        "outside257": {
+          "first_ms": 16.8076,
+          "n": 5,
+          "p50_ms": 2.0672,
+          "p95_ms": 2.8937,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 16416,
+            "timings": {
+              "selection_us": 1636,
+              "dependencies_us": 10776,
+              "scoring_us": 2881,
+              "collection_us": 143,
+              "lexical_us": 918,
+              "fetch_us": 42
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 1412,
+            "timings": {
+              "selection_us": 36,
+              "dependencies_us": 0,
+              "scoring_us": 1220,
+              "collection_us": 120,
+              "lexical_us": 5,
+              "fetch_us": 19
+            }
+          }
+        },
+        "bytes257": {
+          "first_ms": 135.8049,
+          "n": 3,
+          "p50_ms": 9.4986,
+          "p95_ms": 9.7195,
+          "first": {
+            "rows_fetched": 6,
+            "bytes": 18819591,
+            "engine_us": 135416,
+            "timings": {
+              "selection_us": 8758,
+              "dependencies_us": 110494,
+              "scoring_us": 8563,
+              "collection_us": 721,
+              "lexical_us": 6774,
+              "fetch_us": 46
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819591,
+            "engine_us": 9286,
+            "timings": {
+              "selection_us": 46,
+              "dependencies_us": 0,
+              "scoring_us": 8388,
+              "collection_us": 727,
+              "lexical_us": 26,
+              "fetch_us": 33
+            }
+          }
+        },
+        "vector_with_long": {
+          "first_ms": 20.4098,
+          "n": 8,
+          "p50_ms": 9.5523,
+          "p95_ms": 10.2426,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 19970,
+            "timings": {
+              "selection_us": 10281,
+              "dependencies_us": 146,
+              "scoring_us": 8824,
+              "collection_us": 624,
+              "lexical_us": 0,
+              "fetch_us": 32
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9248,
+            "timings": {
+              "selection_us": 52,
+              "dependencies_us": 134,
+              "scoring_us": 8318,
+              "collection_us": 654,
+              "lexical_us": 0,
+              "fetch_us": 29
+            }
+          }
+        },
+        "short_restored": {
+          "first_ms": 138.4807,
+          "n": 5,
+          "p50_ms": 9.4627,
+          "p95_ms": 10.0271,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 138040,
+            "timings": {
+              "selection_us": 10155,
+              "dependencies_us": 111396,
+              "scoring_us": 8698,
+              "collection_us": 725,
+              "lexical_us": 6961,
+              "fetch_us": 38
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 9662,
+            "timings": {
+              "selection_us": 61,
+              "dependencies_us": 0,
+              "scoring_us": 8686,
+              "collection_us": 779,
+              "lexical_us": 26,
+              "fetch_us": 43
+            }
+          }
+        },
+        "whole_budget": {
+          "first_ms": 15.8899,
+          "n": 3,
+          "p50_ms": 9.9012,
+          "p95_ms": 10.2051,
+          "first": {
+            "rows_fetched": 15,
+            "bytes": 17520256,
+            "engine_us": 15449,
+            "timings": {
+              "selection_us": 5250,
+              "dependencies_us": 169,
+              "scoring_us": 9106,
+              "collection_us": 648,
+              "lexical_us": 0,
+              "fetch_us": 204
+            }
+          },
+          "last": {
+            "rows_fetched": 15,
+            "bytes": 17520256,
+            "engine_us": 9798,
+            "timings": {
+              "selection_us": 58,
+              "dependencies_us": 156,
+              "scoring_us": 8708,
+              "collection_us": 719,
+              "lexical_us": 0,
+              "fetch_us": 89
+            }
+          }
+        },
+        "staged": {
+          "n": 18,
+          "p50_ms": 10.8366,
+          "p95_ms": 11.5193,
+          "families": 5,
+          "rows": 15,
+          "required": 5,
+          "same_snapshot": true
+        },
+        "query_mib": 64
+      },
+      "mixed": {
+        "default_split": {
+          "pages": 16,
+          "elapsed_ms": 46.888,
+          "one_boundary": true,
+          "first": {
+            "plan": "PACKED_SCOPE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7680370,
+            "rows_fetched": 10
+          }
+        },
+        "initial_vector": {
+          "first_ms": 26.9132,
+          "n": 12,
+          "p50_ms": 9.8431,
+          "p95_ms": 10.7874,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 22709,
+            "timings": {
+              "selection_us": 12793,
+              "dependencies_us": 345,
+              "scoring_us": 8737,
+              "collection_us": 630,
+              "lexical_us": 0,
+              "fetch_us": 126
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9445,
+            "timings": {
+              "selection_us": 57,
+              "dependencies_us": 120,
+              "scoring_us": 8521,
+              "collection_us": 651,
+              "lexical_us": 0,
+              "fetch_us": 30
+            }
+          }
+        },
+        "condition_body": {
+          "first_ms": 75.4374,
+          "n": 6,
+          "p50_ms": 2.1269,
+          "p95_ms": 2.7714,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 74905,
+            "timings": {
+              "selection_us": 60220,
+              "dependencies_us": 10831,
+              "scoring_us": 2762,
+              "collection_us": 137,
+              "lexical_us": 838,
+              "fetch_us": 96
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 1977,
+            "timings": {
+              "selection_us": 42,
+              "dependencies_us": 0,
+              "scoring_us": 1773,
+              "collection_us": 122,
+              "lexical_us": 6,
+              "fetch_us": 22
+            }
+          }
+        },
+        "condition_cue": {
+          "first_ms": 15.4345,
+          "n": 12,
+          "p50_ms": 1.7555,
+          "p95_ms": 2.4399,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755448,
+            "engine_us": 15077,
+            "timings": {
+              "selection_us": 1800,
+              "dependencies_us": 10214,
+              "scoring_us": 2051,
+              "collection_us": 130,
+              "lexical_us": 838,
+              "fetch_us": 23
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755448,
+            "engine_us": 1744,
+            "timings": {
+              "selection_us": 41,
+              "dependencies_us": 0,
+              "scoring_us": 1550,
+              "collection_us": 118,
+              "lexical_us": 5,
+              "fetch_us": 18
+            }
+          }
+        },
+        "journal_body": {
+          "first_ms": 776.8979,
+          "n": 2,
+          "p50_ms": 9.5851,
+          "p95_ms": 10.0441,
+          "first": {
+            "rows_fetched": 65705,
+            "bytes": 42320492,
+            "engine_us": 776536,
+            "timings": {
+              "selection_us": 11418,
+              "dependencies_us": 109301,
+              "scoring_us": 9152,
+              "collection_us": 751,
+              "lexical_us": 310065,
+              "fetch_us": 335784
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 42320492,
+            "engine_us": 9209,
+            "timings": {
+              "selection_us": 56,
+              "dependencies_us": 0,
+              "scoring_us": 8281,
+              "collection_us": 732,
+              "lexical_us": 41,
+              "fetch_us": 35
+            }
+          }
+        },
+        "full_completed": true,
+        "same_condition_results": true,
+        "dream_background": {
+          "first_ms": 61.7595,
+          "n": 7,
+          "p50_ms": 51.0367,
+          "p95_ms": 67.56,
+          "first": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 58546,
+            "timings": {
+              "selection_us": 2773,
+              "dependencies_us": 1774,
+              "scoring_us": 23668,
+              "collection_us": 1573,
+              "lexical_us": 0,
+              "fetch_us": 2358
+            }
+          },
+          "last": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 49286,
+            "timings": {
+              "selection_us": 48,
+              "dependencies_us": 966,
+              "scoring_us": 23138,
+              "collection_us": 1523,
+              "lexical_us": 0,
+              "fetch_us": 460
+            }
+          }
+        },
+        "query_mib": 64
+      }
+    },
+    "256": {
+      "labels": {
+        "default_split": {
+          "pages": 16,
+          "elapsed_ms": 62.8411,
+          "one_boundary": true,
+          "first": {
+            "plan": "PACKED_SCOPE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7680360,
+            "rows_fetched": 10
+          }
+        },
+        "initial_vector": {
+          "first_ms": 30.8228,
+          "n": 12,
+          "p50_ms": 10.7485,
+          "p95_ms": 11.8391,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 26320,
+            "timings": {
+              "selection_us": 15633,
+              "dependencies_us": 396,
+              "scoring_us": 9464,
+              "collection_us": 638,
+              "lexical_us": 0,
+              "fetch_us": 112
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 10437,
+            "timings": {
+              "selection_us": 68,
+              "dependencies_us": 153,
+              "scoring_us": 9448,
+              "collection_us": 670,
+              "lexical_us": 0,
+              "fetch_us": 31
+            }
+          }
+        },
+        "initial_hybrid": {
+          "first_ms": 146.2887,
+          "n": 12,
+          "p50_ms": 10.3622,
+          "p95_ms": 10.8086,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 145714,
+            "timings": {
+              "selection_us": 12625,
+              "dependencies_us": 115937,
+              "scoring_us": 9334,
+              "collection_us": 733,
+              "lexical_us": 6932,
+              "fetch_us": 83
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 9885,
+            "timings": {
+              "selection_us": 52,
+              "dependencies_us": 0,
+              "scoring_us": 8953,
+              "collection_us": 757,
+              "lexical_us": 26,
+              "fetch_us": 36
+            }
+          }
+        },
+        "initial_narrow_hybrid": {
+          "first_ms": 17.0191,
+          "n": 8,
+          "p50_ms": 2.5695,
+          "p95_ms": 2.9803,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 16657,
+            "timings": {
+              "selection_us": 1903,
+              "dependencies_us": 11370,
+              "scoring_us": 2293,
+              "collection_us": 140,
+              "lexical_us": 836,
+              "fetch_us": 91
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 2205,
+            "timings": {
+              "selection_us": 39,
+              "dependencies_us": 0,
+              "scoring_us": 1981,
+              "collection_us": 135,
+              "lexical_us": 8,
+              "fetch_us": 28
+            }
+          }
+        },
+        "dream_background": {
+          "first_ms": 61.1987,
+          "n": 7,
+          "p50_ms": 52.8914,
+          "p95_ms": 55.2666,
+          "first": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 58156,
+            "timings": {
+              "selection_us": 3310,
+              "dependencies_us": 1061,
+              "scoring_us": 23790,
+              "collection_us": 1565,
+              "lexical_us": 0,
+              "fetch_us": 2034
+            }
+          },
+          "last": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 49714,
+            "timings": {
+              "selection_us": 44,
+              "dependencies_us": 998,
+              "scoring_us": 23450,
+              "collection_us": 1532,
+              "lexical_us": 0,
+              "fetch_us": 477
+            }
+          }
+        },
+        "withdrawn_hybrid": {
+          "first_ms": 137.8471,
+          "n": 8,
+          "p50_ms": 10.0199,
+          "p95_ms": 10.4723,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18818574,
+            "engine_us": 137440,
+            "timings": {
+              "selection_us": 9648,
+              "dependencies_us": 110363,
+              "scoring_us": 9142,
+              "collection_us": 1174,
+              "lexical_us": 6988,
+              "fetch_us": 53
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18818574,
+            "engine_us": 9813,
+            "timings": {
+              "selection_us": 52,
+              "dependencies_us": 0,
+              "scoring_us": 8925,
+              "collection_us": 724,
+              "lexical_us": 24,
+              "fetch_us": 30
+            }
+          }
+        },
+        "withdrawn_vector": {
+          "first_ms": 22.8921,
+          "n": 5,
+          "p50_ms": 9.7595,
+          "p95_ms": 9.9968,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 22435,
+            "timings": {
+              "selection_us": 11901,
+              "dependencies_us": 174,
+              "scoring_us": 9623,
+              "collection_us": 638,
+              "lexical_us": 0,
+              "fetch_us": 33
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9582,
+            "timings": {
+              "selection_us": 58,
+              "dependencies_us": 124,
+              "scoring_us": 8676,
+              "collection_us": 641,
+              "lexical_us": 0,
+              "fetch_us": 23
+            }
+          }
+        },
+        "pinned_and_fresh": true,
+        "rejected_top_five": {
+          "first_ms": 18.4216,
+          "n": 5,
+          "p50_ms": 10.1762,
+          "p95_ms": 10.5293,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 18044,
+            "timings": {
+              "selection_us": 7761,
+              "dependencies_us": 149,
+              "scoring_us": 9322,
+              "collection_us": 635,
+              "lexical_us": 0,
+              "fetch_us": 110
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9630,
+            "timings": {
+              "selection_us": 49,
+              "dependencies_us": 121,
+              "scoring_us": 8728,
+              "collection_us": 648,
+              "lexical_us": 0,
+              "fetch_us": 25
+            }
+          }
+        },
+        "bytes256": {
+          "first_ms": 135.465,
+          "n": 6,
+          "p50_ms": 9.959,
+          "p95_ms": 10.287,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819590,
+            "engine_us": 135059,
+            "timings": {
+              "selection_us": 7807,
+              "dependencies_us": 110404,
+              "scoring_us": 9282,
+              "collection_us": 735,
+              "lexical_us": 6728,
+              "fetch_us": 37
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819590,
+            "engine_us": 9546,
+            "timings": {
+              "selection_us": 52,
+              "dependencies_us": 0,
+              "scoring_us": 8658,
+              "collection_us": 723,
+              "lexical_us": 22,
+              "fetch_us": 29
+            }
+          }
+        },
+        "outside256": {
+          "first_ms": 15.3812,
+          "n": 6,
+          "p50_ms": 2.4548,
+          "p95_ms": 2.6278,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 15121,
+            "timings": {
+              "selection_us": 1489,
+              "dependencies_us": 10380,
+              "scoring_us": 2237,
+              "collection_us": 134,
+              "lexical_us": 839,
+              "fetch_us": 25
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 2212,
+            "timings": {
+              "selection_us": 47,
+              "dependencies_us": 0,
+              "scoring_us": 1995,
+              "collection_us": 130,
+              "lexical_us": 5,
+              "fetch_us": 22
+            }
+          }
+        },
+        "outside257": {
+          "first_ms": 16.238,
+          "n": 5,
+          "p50_ms": 2.3064,
+          "p95_ms": 2.7933,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 15853,
+            "timings": {
+              "selection_us": 1643,
+              "dependencies_us": 10622,
+              "scoring_us": 2496,
+              "collection_us": 138,
+              "lexical_us": 892,
+              "fetch_us": 40
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 1782,
+            "timings": {
+              "selection_us": 39,
+              "dependencies_us": 0,
+              "scoring_us": 1553,
+              "collection_us": 137,
+              "lexical_us": 8,
+              "fetch_us": 32
+            }
+          }
+        },
+        "bytes257": {
+          "first_ms": 137.052,
+          "n": 3,
+          "p50_ms": 9.9204,
+          "p95_ms": 10.1598,
+          "first": {
+            "rows_fetched": 6,
+            "bytes": 18819591,
+            "engine_us": 136606,
+            "timings": {
+              "selection_us": 7573,
+              "dependencies_us": 110520,
+              "scoring_us": 9033,
+              "collection_us": 746,
+              "lexical_us": 8627,
+              "fetch_us": 45
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819591,
+            "engine_us": 9517,
+            "timings": {
+              "selection_us": 57,
+              "dependencies_us": 0,
+              "scoring_us": 8620,
+              "collection_us": 718,
+              "lexical_us": 25,
+              "fetch_us": 33
+            }
+          }
+        },
+        "vector_with_long": {
+          "first_ms": 25.1931,
+          "n": 8,
+          "p50_ms": 9.9267,
+          "p95_ms": 10.1315,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 24758,
+            "timings": {
+              "selection_us": 14726,
+              "dependencies_us": 153,
+              "scoring_us": 9148,
+              "collection_us": 634,
+              "lexical_us": 0,
+              "fetch_us": 33
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9773,
+            "timings": {
+              "selection_us": 55,
+              "dependencies_us": 137,
+              "scoring_us": 8826,
+              "collection_us": 665,
+              "lexical_us": 0,
+              "fetch_us": 29
+            }
+          }
+        },
+        "short_restored": {
+          "first_ms": 141.5559,
+          "n": 5,
+          "p50_ms": 9.9205,
+          "p95_ms": 10.5198,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 141131,
+            "timings": {
+              "selection_us": 11663,
+              "dependencies_us": 112021,
+              "scoring_us": 9825,
+              "collection_us": 754,
+              "lexical_us": 6759,
+              "fetch_us": 42
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 18819078,
+            "engine_us": 9383,
+            "timings": {
+              "selection_us": 50,
+              "dependencies_us": 0,
+              "scoring_us": 8506,
+              "collection_us": 722,
+              "lexical_us": 21,
+              "fetch_us": 25
+            }
+          }
+        },
+        "whole_budget": {
+          "first_ms": 17.1789,
+          "n": 3,
+          "p50_ms": 9.9324,
+          "p95_ms": 10.2035,
+          "first": {
+            "rows_fetched": 15,
+            "bytes": 17520256,
+            "engine_us": 16800,
+            "timings": {
+              "selection_us": 6362,
+              "dependencies_us": 167,
+              "scoring_us": 9327,
+              "collection_us": 680,
+              "lexical_us": 0,
+              "fetch_us": 200
+            }
+          },
+          "last": {
+            "rows_fetched": 15,
+            "bytes": 17520256,
+            "engine_us": 9623,
+            "timings": {
+              "selection_us": 56,
+              "dependencies_us": 132,
+              "scoring_us": 8651,
+              "collection_us": 648,
+              "lexical_us": 0,
+              "fetch_us": 76
+            }
+          }
+        },
+        "staged": {
+          "n": 18,
+          "p50_ms": 11.4405,
+          "p95_ms": 12.3043,
+          "families": 5,
+          "rows": 15,
+          "required": 5,
+          "same_snapshot": true
+        },
+        "query_mib": 256
+      },
+      "mixed": {
+        "default_split": {
+          "pages": 16,
+          "elapsed_ms": 46.6469,
+          "one_boundary": true,
+          "first": {
+            "plan": "PACKED_SCOPE EXACT",
+            "eligible_keys": 10000,
+            "vectors_scored": 20000,
+            "whole_index_passes": 0,
+            "work_charged": 7680370,
+            "rows_fetched": 10
+          }
+        },
+        "initial_vector": {
+          "first_ms": 44.0829,
+          "n": 12,
+          "p50_ms": 9.8772,
+          "p95_ms": 10.678,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 39876,
+            "timings": {
+              "selection_us": 29209,
+              "dependencies_us": 542,
+              "scoring_us": 9270,
+              "collection_us": 648,
+              "lexical_us": 0,
+              "fetch_us": 128
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 17520256,
+            "engine_us": 9528,
+            "timings": {
+              "selection_us": 50,
+              "dependencies_us": 102,
+              "scoring_us": 8653,
+              "collection_us": 639,
+              "lexical_us": 0,
+              "fetch_us": 25
+            }
+          }
+        },
+        "condition_body": {
+          "first_ms": 24.449,
+          "n": 6,
+          "p50_ms": 2.6094,
+          "p95_ms": 3.0607,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 23949,
+            "timings": {
+              "selection_us": 9064,
+              "dependencies_us": 11463,
+              "scoring_us": 2302,
+              "collection_us": 139,
+              "lexical_us": 861,
+              "fetch_us": 103
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755449,
+            "engine_us": 2233,
+            "timings": {
+              "selection_us": 38,
+              "dependencies_us": 0,
+              "scoring_us": 2035,
+              "collection_us": 122,
+              "lexical_us": 5,
+              "fetch_us": 19
+            }
+          }
+        },
+        "condition_cue": {
+          "first_ms": 16.4671,
+          "n": 12,
+          "p50_ms": 2.5208,
+          "p95_ms": 3.1504,
+          "first": {
+            "rows_fetched": 5,
+            "bytes": 1755448,
+            "engine_us": 16113,
+            "timings": {
+              "selection_us": 2035,
+              "dependencies_us": 10451,
+              "scoring_us": 2399,
+              "collection_us": 195,
+              "lexical_us": 993,
+              "fetch_us": 24
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 1755448,
+            "engine_us": 1659,
+            "timings": {
+              "selection_us": 37,
+              "dependencies_us": 0,
+              "scoring_us": 1465,
+              "collection_us": 123,
+              "lexical_us": 5,
+              "fetch_us": 17
+            }
+          }
+        },
+        "journal_body": {
+          "first_ms": 837.0051,
+          "n": 2,
+          "p50_ms": 10.6465,
+          "p95_ms": 12.2012,
+          "first": {
+            "rows_fetched": 65705,
+            "bytes": 42320492,
+            "engine_us": 836606,
+            "timings": {
+              "selection_us": 22599,
+              "dependencies_us": 112415,
+              "scoring_us": 9558,
+              "collection_us": 757,
+              "lexical_us": 339659,
+              "fetch_us": 351550
+            }
+          },
+          "last": {
+            "rows_fetched": 5,
+            "bytes": 42320492,
+            "engine_us": 11730,
+            "timings": {
+              "selection_us": 60,
+              "dependencies_us": 0,
+              "scoring_us": 10769,
+              "collection_us": 750,
+              "lexical_us": 40,
+              "fetch_us": 36
+            }
+          }
+        },
+        "full_completed": true,
+        "same_condition_results": true,
+        "dream_background": {
+          "first_ms": 74.1007,
+          "n": 7,
+          "p50_ms": 51.3898,
+          "p95_ms": 65.3805,
+          "first": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 70230,
+            "timings": {
+              "selection_us": 14427,
+              "dependencies_us": 1985,
+              "scoring_us": 23625,
+              "collection_us": 1567,
+              "lexical_us": 0,
+              "fetch_us": 2242
+            }
+          },
+          "last": {
+            "rows_fetched": 160,
+            "bytes": 1600275,
+            "engine_us": 49676,
+            "timings": {
+              "selection_us": 41,
+              "dependencies_us": 1082,
+              "scoring_us": 23220,
+              "collection_us": 1523,
+              "lexical_us": 0,
+              "fetch_us": 597
+            }
+          }
+        },
+        "query_mib": 256
+      }
+    }
+  },
+  "bun_current_64_mib": {
+    "labels": {
+      "hybrid": {
+        "n": 20,
+        "p50_ms": 9.4779,
+        "p95_ms": 10.0654,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 141336,
+          "timings": {
+            "selection_us": 7398,
+            "dependencies_us": 115946,
+            "scoring_us": 8524,
+            "collection_us": 730,
+            "lexical_us": 6822,
+            "fetch_us": 1343
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 8998,
+          "timings": {
+            "selection_us": 50,
+            "dependencies_us": 0,
+            "scoring_us": 8120,
+            "collection_us": 721,
+            "lexical_us": 22,
+            "fetch_us": 25
+          }
+        }
+      },
+      "dream_background": {
+        "n": 20,
+        "p50_ms": 51.9051,
+        "p95_ms": 54.4484,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 160,
+          "engine_us": 51734,
+          "timings": {
+            "selection_us": 27,
+            "dependencies_us": 1140,
+            "scoring_us": 24091,
+            "collection_us": 1636,
+            "lexical_us": 0,
+            "fetch_us": 553
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 160,
+          "engine_us": 52351,
+          "timings": {
+            "selection_us": 73,
+            "dependencies_us": 1365,
+            "scoring_us": 24178,
+            "collection_us": 1738,
+            "lexical_us": 0,
+            "fetch_us": 685
+          }
+        }
+      },
+      "whole_budget": {
+        "n": 20,
+        "p50_ms": 9.9307,
+        "p95_ms": 10.7527,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 10252,
+          "timings": {
+            "selection_us": 37,
+            "dependencies_us": 147,
+            "scoring_us": 9147,
+            "collection_us": 650,
+            "lexical_us": 0,
+            "fetch_us": 210
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 9104,
+          "timings": {
+            "selection_us": 54,
+            "dependencies_us": 128,
+            "scoring_us": 8144,
+            "collection_us": 632,
+            "lexical_us": 0,
+            "fetch_us": 82
+          }
+        }
+      },
+      "family_packet": {
+        "n": 20,
+        "p50_ms": 9.4679,
+        "p95_ms": 9.7926,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 9146,
+          "timings": {
+            "selection_us": 30,
+            "dependencies_us": 126,
+            "scoring_us": 8200,
+            "collection_us": 647,
+            "lexical_us": 0,
+            "fetch_us": 83
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 9070,
+          "timings": {
+            "selection_us": 53,
+            "dependencies_us": 128,
+            "scoring_us": 8106,
+            "collection_us": 637,
+            "lexical_us": 0,
+            "fetch_us": 84
+          }
+        }
+      },
+      "outside256": {
+        "n": 20,
+        "p50_ms": 1.738,
+        "p95_ms": 2.5123,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 15650,
+          "timings": {
+            "selection_us": 1702,
+            "dependencies_us": 10617,
+            "scoring_us": 2213,
+            "collection_us": 134,
+            "lexical_us": 942,
+            "fetch_us": 24
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 1571,
+          "timings": {
+            "selection_us": 36,
+            "dependencies_us": 0,
+            "scoring_us": 1379,
+            "collection_us": 119,
+            "lexical_us": 5,
+            "fetch_us": 20
+          }
+        }
+      },
+      "outside257": {
+        "n": 20,
+        "p50_ms": 1.6555,
+        "p95_ms": 2.0714,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 14990,
+          "timings": {
+            "selection_us": 1451,
+            "dependencies_us": 10386,
+            "scoring_us": 2043,
+            "collection_us": 133,
+            "lexical_us": 937,
+            "fetch_us": 23
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 1443,
+          "timings": {
+            "selection_us": 36,
+            "dependencies_us": 0,
+            "scoring_us": 1250,
+            "collection_us": 119,
+            "lexical_us": 5,
+            "fetch_us": 20
+          }
+        }
+      }
+    },
+    "mixed": {
+      "hybrid": {
+        "n": 20,
+        "p50_ms": 9.3914,
+        "p95_ms": 10.429,
+        "first": {
+          "text_rows_fetched": 65700,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 65705,
+          "engine_us": 783497,
+          "timings": {
+            "selection_us": 18351,
+            "dependencies_us": 116420,
+            "scoring_us": 8308,
+            "collection_us": 726,
+            "lexical_us": 325999,
+            "fetch_us": 312714
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 9030,
+          "timings": {
+            "selection_us": 48,
+            "dependencies_us": 0,
+            "scoring_us": 8118,
+            "collection_us": 726,
+            "lexical_us": 39,
+            "fetch_us": 34
+          }
+        }
+      },
+      "dream_background": {
+        "n": 20,
+        "p50_ms": 51.14,
+        "p95_ms": 52.4326,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 160,
+          "engine_us": 51944,
+          "timings": {
+            "selection_us": 27,
+            "dependencies_us": 1136,
+            "scoring_us": 24352,
+            "collection_us": 1639,
+            "lexical_us": 0,
+            "fetch_us": 539
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 160,
+          "engine_us": 49808,
+          "timings": {
+            "selection_us": 43,
+            "dependencies_us": 1025,
+            "scoring_us": 23530,
+            "collection_us": 1560,
+            "lexical_us": 0,
+            "fetch_us": 471
+          }
+        }
+      },
+      "whole_budget": {
+        "n": 20,
+        "p50_ms": 9.1291,
+        "p95_ms": 9.7701,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 9431,
+          "timings": {
+            "selection_us": 33,
+            "dependencies_us": 203,
+            "scoring_us": 8287,
+            "collection_us": 635,
+            "lexical_us": 0,
+            "fetch_us": 213
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 8988,
+          "timings": {
+            "selection_us": 52,
+            "dependencies_us": 126,
+            "scoring_us": 8027,
+            "collection_us": 633,
+            "lexical_us": 0,
+            "fetch_us": 85
+          }
+        }
+      },
+      "family_packet": {
+        "n": 20,
+        "p50_ms": 9.2942,
+        "p95_ms": 10.0164,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 8967,
+          "timings": {
+            "selection_us": 36,
+            "dependencies_us": 123,
+            "scoring_us": 8022,
+            "collection_us": 638,
+            "lexical_us": 0,
+            "fetch_us": 86
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 15,
+          "family_plan": "INDEX_SCAN USING by_family",
+          "fallback_reason": null,
+          "rows_fetched": 15,
+          "engine_us": 9247,
+          "timings": {
+            "selection_us": 59,
+            "dependencies_us": 147,
+            "scoring_us": 8221,
+            "collection_us": 653,
+            "lexical_us": 0,
+            "fetch_us": 98
+          }
+        }
+      },
+      "outside256": {
+        "n": 20,
+        "p50_ms": 1.6913,
+        "p95_ms": 2.1997,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 15007,
+          "timings": {
+            "selection_us": 1603,
+            "dependencies_us": 10120,
+            "scoring_us": 2259,
+            "collection_us": 131,
+            "lexical_us": 850,
+            "fetch_us": 26
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 1453,
+          "timings": {
+            "selection_us": 37,
+            "dependencies_us": 0,
+            "scoring_us": 1256,
+            "collection_us": 122,
+            "lexical_us": 5,
+            "fetch_us": 21
+          }
+        }
+      },
+      "outside257": {
+        "n": 20,
+        "p50_ms": 1.6027,
+        "p95_ms": 1.818,
+        "first": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 14557,
+          "timings": {
+            "selection_us": 1459,
+            "dependencies_us": 10089,
+            "scoring_us": 1960,
+            "collection_us": 124,
+            "lexical_us": 886,
+            "fetch_us": 23
+          }
+        },
+        "last": {
+          "text_rows_fetched": 0,
+          "family_rows_fetched": 0,
+          "family_plan": null,
+          "fallback_reason": null,
+          "rows_fetched": 5,
+          "engine_us": 1464,
+          "timings": {
+            "selection_us": 34,
+            "dependencies_us": 0,
+            "scoring_us": 1279,
+            "collection_us": 116,
+            "lexical_us": 4,
+            "fetch_us": 18
+          }
+        }
+      }
+    }
+  },
+  "original_regressions_passed": 8,
+  "fictional_e5": {
+    "excluded_decoys": 8,
+    "correction_read": true,
+    "correction_overflow_flagged": true,
+    "withdrawal_and_revision": true
+  }
+}

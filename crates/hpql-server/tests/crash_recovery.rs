@@ -327,3 +327,80 @@ async fn terminate_releases_idle_locks_and_replies_to_the_waiting_writer() -> an
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn kill_between_feed_pages_preserves_only_durable_work() -> anyhow::Result<()> {
+    use serde_json::{Value as Json, json};
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let (mut child, config) = start(&dir, &key).await?;
+    let mut db = Client::connect(&config).await?;
+    db.query("TABLE notes {id i64 PRIMARY KEY, rev i64};", HashMap::new())
+        .await?;
+    db.query("TABLE jobs {id i64 PRIMARY KEY, pos str};", HashMap::new())
+        .await?;
+    let params = |j: Json| HashMap::from([("r".to_owned(), Value::Json(j.to_string()))]);
+    db.query(
+        "TRACK notes $r;",
+        params(json!({"retention":20,"version":"rev"})),
+    )
+    .await?;
+    let result = |response| -> anyhow::Result<Json> {
+        let hpql_wire::QueryResponse::Rows { rows, .. } = response else {
+            anyhow::bail!("missing change page")
+        };
+        let Value::Json(body) = &rows[0].values[0] else {
+            anyhow::bail!("missing result")
+        };
+        Ok(serde_json::from_str(body)?)
+    };
+    let feed = "CHANGES notes $r;";
+    let base = result(db.query(feed, params(json!({}))).await?)?;
+    db.query("PUT notes {id:1,rev:1},{id:2,rev:1};", HashMap::new())
+        .await?;
+    let first = result(
+        db.query(feed, params(json!({"since":base["through"],"limit":1})))
+            .await?,
+    )?;
+    assert_eq!(first["events"][0]["end"], false);
+    let params_for = |cursor: &Json| {
+        HashMap::from([("cursor".into(), Value::Str(cursor.as_str().unwrap().into()))])
+    };
+    db.query("BEGIN;", HashMap::new()).await?;
+    db.query("PUT jobs {id:1,pos:$cursor};", params_for(&first["next"]))
+        .await?;
+    db.query("COMMIT;", HashMap::new()).await?;
+    db.query("BEGIN;", HashMap::new()).await?;
+    db.query(
+        "PUT jobs {id:2,pos:$cursor};",
+        params_for(&first["through"]),
+    )
+    .await?;
+    db.query("DELETE notes WHERE id=2;", HashMap::new()).await?;
+    child.0.kill()?;
+    child.0.wait()?;
+    let engine = Engine::open(Arc::new(MultiDbStorage::open_existing(dir.path(), &key)?))?;
+    let jobs = engine.export_table_rows("default", "jobs")?;
+    assert_eq!(jobs.len(), 1);
+    let Value::Str(cursor) = &jobs[0]["pos"] else {
+        anyhow::bail!("missing durable cursor")
+    };
+    let QueryResult::Rows { rows, .. } = engine.execute_str(
+        &mut Session::default(),
+        feed,
+        &params(json!({"since":cursor})),
+    )?
+    else {
+        anyhow::bail!("missing resumed page")
+    };
+    let Value::Json(body) = &rows[0].values[0] else {
+        anyhow::bail!("missing result")
+    };
+    let resumed: Json = serde_json::from_str(body)?;
+    assert_eq!(resumed["events"].as_array().unwrap().len(), 1);
+    assert_eq!(resumed["events"][0]["event"]["id"], 2);
+    assert_eq!(resumed["events"][0]["event"]["ordinal"], 1);
+    assert_eq!(resumed["events"][0]["end"], true);
+    assert_eq!(resumed["through"], first["through"]);
+    Ok(())
+}

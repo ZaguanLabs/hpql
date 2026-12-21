@@ -11,8 +11,14 @@ import {
   parseJsonPreserveBigInt,
   tryDecodeFrame,
 } from "../src/protocol.js";
-import { HpqlPool } from "../src/client.js";
+import { HpqlError, HpqlPool } from "../src/client.js";
 import { getHpqlPool, resetHpqlPool } from "../src/next.js";
+
+assert.equal(new HpqlError(413, "query work limit exceeded").limitKind, "work");
+assert.equal(new HpqlError(413, "shared query memory limit exceeded").limitKind, "memory");
+assert.equal(new HpqlError(413, "quota", "work").limitKind, "work");
+assert.equal(new HpqlError(413, "background search busy").limitKind, "other");
+assert.equal(new HpqlError(400, "query work limit exceeded").limitKind, undefined);
 
 // 1. Oversized frame header (4 GiB) rejected immediately before buffering/OOM.
 {
@@ -26,6 +32,8 @@ import { getHpqlPool, resetHpqlPool } from "../src/next.js";
 // 2. Empty array encodes as JSON, non-empty finite numeric array as VecF32.
 assert.deepEqual(encodeParam([]), { Json: "[]" });
 assert.deepEqual(encodeParam([1.5, 2.5]), { VecF32: [1.5, 2.5] });
+assert.deepEqual(encodeParam(new Float32Array([1.5, 2.5])), { VecF32: [1.5, 2.5] });
+assert.throws(() => encodeParam(new Float32Array([NaN])), /Float32Array/);
 
 // 3. Exact BigInt (> 2^53) and Decimal preserve full precision.
 {
@@ -57,12 +65,13 @@ assert.deepEqual(encodeParam([1.5, 2.5]), { VecF32: [1.5, 2.5] });
 // 5. HpqlPool wakes waiting acquirer when active connection breaks (no deadlock).
 {
   let connCount = 0;
+  const controller = new AbortController();
   const server = net.createServer((sock) => {
     const id = ++connCount;
     let buf = Buffer.alloc(0);
     let handshakeDone = false;
     sock.on("data", (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, Buffer.from(chunk)]);
       if (!handshakeDone) {
         if (buf.length < 8) return;
         buf = buf.subarray(8);
@@ -81,6 +90,10 @@ assert.deepEqual(encodeParam([1.5, 2.5]), { VecF32: [1.5, 2.5] });
             }),
           );
         } else if (res.frame.opcode === Opcode.Query) {
+          if (res.frame.payload.includes("SEARCH")) {
+            controller.abort();
+            continue;
+          }
           if (id === 1) {
             // Abruptly destroy first connection mid-query to trigger broken release.
             sock.destroy();
@@ -116,6 +129,12 @@ assert.deepEqual(encodeParam([1.5, 2.5]), { VecF32: [1.5, 2.5] });
   assert.ok(r1 instanceof Error);
   assert.deepEqual(r2, { kind: "message", text: "RECOVERED" });
   assert.equal(connCount, 2);
+  // Abort an in-flight query while another borrower waits for this slot.
+  const interrupted = pool.search("docs", { inputs: [{id:"p", vector:[1]}], limit: 1 }, { signal: controller.signal });
+  const queued = pool.query("SELECT 3;");
+  await assert.rejects(interrupted, /cancelled/);
+  assert.deepEqual(await queued, { kind: "message", text: "RECOVERED" });
+  assert.equal(connCount, 3);
 
   await pool.close();
   server.close();

@@ -64,6 +64,10 @@ impl Transaction {
         Ok(self.snapshot.get(table, key)? == live.get(table, key)?)
     }
 
+    pub fn modifies(&self, table: &str) -> bool {
+        self.changes.contains_key(table)
+    }
+
     pub fn has_writes(&self) -> bool {
         !self.changes.is_empty()
     }

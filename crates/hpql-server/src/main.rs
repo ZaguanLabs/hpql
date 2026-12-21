@@ -104,6 +104,10 @@ struct ServerArgs {
     #[arg(long, env = "HPQL_QUERY_POOL_MB", default_value = "256")]
     query_pool_mb: std::num::NonZeroUsize,
 
+    /// Shared SEARCH eligibility and positional posting cache in MiB. Zero disables it.
+    #[arg(long, env = "HPQL_SEARCH_CACHE_MB", default_value_t = 64)]
+    search_cache_mb: usize,
+
     /// Work units per statement.
     #[arg(long, env = "HPQL_MAX_QUERY_WORK", default_value = "10000000")]
     max_query_work: std::num::NonZeroUsize,
@@ -186,7 +190,7 @@ impl Drop for SocketCleanupGuard<'_> {
     }
 }
 
-fn validate_args(args: &ServerArgs) -> Result<(usize, ServerLimits)> {
+fn validate_args(args: &ServerArgs) -> Result<(usize, usize, ServerLimits)> {
     let bytes = |mb: std::num::NonZeroUsize| {
         mb.get()
             .checked_mul(1024 * 1024)
@@ -218,7 +222,11 @@ fn validate_args(args: &ServerArgs) -> Result<(usize, ServerLimits)> {
         bail!("specify at least one listener: --unix-socket, --listen-tls, or --listen-insecure");
     }
 
-    Ok((cache_bytes, limits))
+    let search_cache = args
+        .search_cache_mb
+        .checked_mul(1 << 20)
+        .context("search cache setting exceeds address space")?;
+    Ok((cache_bytes, search_cache, limits))
 }
 
 fn parse_socket_mode(value: &str) -> Result<u32, String> {
@@ -238,7 +246,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = ServerArgs::parse();
-    let (cache_bytes, limits) = validate_args(&args)?;
+    let (cache_bytes, search_cache, limits) = validate_args(&args)?;
     let key_path = args.key_file.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "--key-file is required for encryption at rest (generate one with `hpql keygen <path>`)"
@@ -253,9 +261,9 @@ async fn main() -> Result<()> {
         u64::from(args.min_free_disk_mb) << 20,
     )?);
     let limits = Arc::new(limits.with_disk_reserve(storage.disk_reserve()));
-    let engine = Arc::new(Engine::open(
-        Arc::clone(&storage) as Arc<dyn hpql_storage::StorageEngine>
-    )?);
+    let mut engine = Engine::open(Arc::clone(&storage) as Arc<dyn hpql_storage::StorageEngine>)?;
+    engine.set_search_cache_bytes(search_cache);
+    let engine = Arc::new(engine);
 
     if let Some(pw) = &args.root_password
         && engine.ensure_bootstrap_admin(&args.root_user, pw)?

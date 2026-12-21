@@ -631,6 +631,33 @@ impl ReadView for redb::ReadTransaction {
         Ok(results)
     }
 
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(0)),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let iter = tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        let mut count = 0;
+        for entry in iter.take(cap) {
+            charge(0, 1)?;
+            let (k, _) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            count += 1;
+        }
+        Ok(Some(count))
+    }
+
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
         charge(0, 1)?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
@@ -844,6 +871,15 @@ impl ReadView for redb::ReadTransaction {
 }
 
 impl ReadView for RedbStorage {
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        self.read()?.estimate_prefix(table, prefix, cap)
+    }
+
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         self.read()?.get(table, key)
     }

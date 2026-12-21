@@ -2,6 +2,8 @@
 
 Use `EXPLAIN GET` to see which index HPQL plans to read, whether it can stop after a page, and how it will handle joins and grouping. The output describes the plan before execution. It does not measure actual rows read.
 
+Use [`EXPLAIN ANALYZE GET`](RETRIEVAL.md#starting-with-exact-retrieval) to execute a non-locking read and inspect vector comparisons, physical passes, fetched candidates, work and output bytes.
+
 ## Newest actions in one repository
 
 The following example uses the same keys as the local benchmark.

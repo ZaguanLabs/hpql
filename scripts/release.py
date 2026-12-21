@@ -36,7 +36,7 @@ def source_digest():
     paths = [ROOT / f for f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
                                 "deny.toml", "LICENSE")]
     for directory, patterns in (("crates", ("*.rs", "Cargo.toml")),
-                                ("scripts", ("*.py",)), ("deploy", ("*.py", "*.sh", "*.service",
+                                ("scripts", ("*.py", "*.ts")), ("deploy", ("*.py", "*.sh", "*.service",
                                                                       "*.timer", "*.example")),
                                 ("sdk", ("*.ts", "*.go", "go.mod", "*.php", "*.py"))):
         for pattern in patterns:

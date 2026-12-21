@@ -747,7 +747,7 @@ fn on_conflict_target_joins_on_update_cursors_and_strict_checks() {
 }
 
 #[test]
-fn vector_near_progressive_expansion_and_tx_delta_overlay() {
+fn vector_near_filtered_ranking_and_tx_delta_overlay() {
     let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
     let mut a = Session::default();
     let mut b = Session::default();
@@ -952,4 +952,87 @@ fn indexed_fk_cascade_and_batched_nested_and_snapshot_reads() {
         numbers(run(&db, &mut s, "GET books SCAN SELECT COUNT(*);")),
         [56]
     );
+}
+
+fn points() -> (Engine, Session) {
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE points { id i64 PRIMARY KEY, kind i64, v vec<f32,2>, INDEX by_kind (kind), VECTOR INDEX idx (v) USING HNSW METRIC cosine };",
+    );
+    for id in 1..=12 {
+        run(
+            &db,
+            &mut s,
+            &format!(
+                "PUT points {{ id: {id}, kind: {id}, v: [1.0, {}.0] }};",
+                id - 1
+            ),
+        );
+    }
+    (db, s)
+}
+
+#[test]
+fn pinned_near_survives_delete_update_insert_and_local_overlay() {
+    let (db, mut reader) = points();
+    let mut writer = Session::default();
+    let search = "GET points NEAR(v, [1.0, 0.0], LIMIT 1) SELECT id;";
+    run(&db, &mut reader, "BEGIN;");
+    run(
+        &db,
+        &mut writer,
+        "UPDATE points WHERE id=1 SET v=[-1.0,0.0];",
+    );
+    assert_eq!(numbers(run(&db, &mut writer, search)), [2]);
+    assert_eq!(numbers(run(&db, &mut reader, search)), [1]);
+    run(&db, &mut writer, "DELETE points WHERE id=1;");
+    run(
+        &db,
+        &mut writer,
+        "PUT points {id: 0, kind: 1, v: [1.0,0.0]};",
+    );
+    assert_eq!(numbers(run(&db, &mut reader, search)), [1]);
+    run(
+        &db,
+        &mut reader,
+        "PUT points {id: -1, kind: 1, v: [1.0,0.0]};",
+    );
+    assert_eq!(numbers(run(&db, &mut reader, search)), [-1]);
+    run(&db, &mut reader, "ROLLBACK;");
+    assert_eq!(numbers(run(&db, &mut reader, search)), [0]);
+}
+
+#[test]
+fn near_limits_only_after_join_and_subquery_eligibility() {
+    let (db, mut s) = points();
+    run(&db, &mut s, "TABLE allowed { id i64 PRIMARY KEY };");
+    run(&db, &mut s, "PUT allowed {id:12};");
+    for sql in [
+        "GET points p INNER JOIN allowed a ON p.id=a.id NEAR(v,[1.0,0.0],LIMIT 1) SELECT p.id;",
+        "GET points WHERE id IN (GET allowed SCAN SELECT id) NEAR(v,[1.0,0.0],LIMIT 1) SELECT id;",
+    ] {
+        assert_eq!(numbers(run(&db, &mut s, sql)), [12]);
+    }
+}
+
+#[test]
+fn indexed_near_is_bounded_even_if_empty_or_underfilled() {
+    let (db, mut s) = points();
+    for (kind, expected) in [(12, vec![12]), (99, vec![])] {
+        let sql = format!("GET points p WHERE p.kind={kind} NEAR(v,[1.0,0.0],LIMIT 5) SELECT id;");
+        assert!(plan(&db, &sql).contains("by_kind"));
+        let limits = QueryLimits::new(1 << 20, 1 << 20, 50);
+        let got = db
+            .execute_limited(
+                &mut s,
+                &parse_statement(&sql).unwrap(),
+                &Params::new(),
+                &limits,
+            )
+            .unwrap();
+        assert_eq!(numbers(got), expected);
+    }
 }

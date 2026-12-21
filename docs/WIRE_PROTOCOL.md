@@ -68,7 +68,9 @@ The native server accepts Query and BulkInsert. Prepare, Prepared, Execute and E
 | `0x14` | `ResultSet` | S -> C | JSON containing `Rows`, `Message` or `Explain` |
 | `0x16` | `BulkInsert` | C -> S | JSON with `table` and `rows` |
 
-The server accepts up to 1 MiB and 32,768 tokens per statement, 4,096 bound parameters and 10,000 rows per bulk insert. A JSON request may contain at most 524,288 opening array or object delimiters and commas combined, excluding strings. The parser bounds recursive descent at 16 nested calls and limits chains of logical and arithmetic operators to 64 per outer expression. Foreign key deletion cascades stop at depth 32.
+The server accepts up to 1 MiB and 32,768 tokens per statement, 4,096 bound parameters and 10,000 rows per bulk insert. A JSON request may contain at most 524,288 opening array or object delimiters and commas combined, excluding strings. Foreign key deletion cascades stop at depth 32.
+
+The parser allows 16 nested calls and up to 4,096 combined `AND`, `OR` and arithmetic operators per outer expression. Operator chains have a separate depth budget of 64. HPQL balances chains of `AND` or `OR` at each precedence level and preserves left-to-right short-circuit evaluation. Each arithmetic operator in a chain still consumes one level.
 
 The MySQL bridge supports single command packets up to 8 MiB, SQL text up to 1 MiB, 4,096 placeholders and 256 prepared statements per session. SQL text plus two bytes per placeholder across prepared statements must fit in 1 MiB. SQL translation limits unquoted commas to 16,384, inline subqueries to 64 and their nesting to 16.
 
@@ -92,11 +94,13 @@ Alternatively, send `BEGIN`, `COMMIT` and `ROLLBACK` as ordinary queries with `t
 ### Errors (Any `stream_id`)
 | Opcode | Name | Direction | Payload |
 | :--- | :--- | :--- | :--- |
-| `0xFF` | `Error` | S -> C | `JSON with code and message` |
+| `0xFF` | `Error` | S -> C | `JSON with code, message and optional limit_kind` |
 
 ---
 
-A complete request that exceeds a resource allowance normally gets code 413 on its original stream. Reads can request a smaller page. Oversized mutation results are rejected before commit. An invalid frame length, an admission timeout or an I/O timeout closes the connection. See [resource limits](DEPLOYMENT.md#resource-limits).
+Code 410 means a change or history cursor requires a fresh snapshot. See [committed changes](RETRIEVAL.md#committed-changes).
+
+A complete request that exceeds a resource allowance normally gets code 413 on its original stream. For code 413 the optional `limit_kind` is `work`, `memory`, `frame`, `deadline` or `other`. Older servers may omit it. Read clients can retry a smaller page for the first three categories. Oversized mutation results are rejected before commit. An invalid frame length, an admission timeout or an I/O timeout closes the connection. See [resource limits](DEPLOYMENT.md#resource-limits).
 
 ## 4. Value Encoding
 
@@ -120,3 +124,13 @@ Version 1 uses JSON in query payloads and responses. For example, an integer par
 | `0x0D` | `NestedRows` | `row_count: u32 LE` + encoded child rows (for nested FK queries!) |
 
 > **Why `0x0D NestedRows` matters:** Multi-level nested relational queries (`GET users { orders { items { ... } } }`) serialize directly as structured trees on the wire—eliminating parent-row duplication and ORM re-hydration overhead.
+
+## Retrieval payloads
+
+[Retrieval statements](RETRIEVAL.md) use the standard Query opcode, one bound Json request and a Rows reply with one Json field named `result`. The Rust and TypeScript clients start with JSON coordinate arrays. A SEARCH result with `packed_supported: true` enables packed requests on that connection. Clients can keep sending JSON. Servers predating SEARCH do not support either form of that operation.
+
+`packed_f32_le` is a standard base64 string containing consecutive IEEE 754 little-endian f32 coordinates in input order. Supply exactly `inputs.length × indexed dimension × 4` decoded bytes. Omit each input's vector or send an empty array in packed mode. Mixed shapes, non-finite components and malformed encodings fail. The existing 16 MiB frame limit includes JSON escaping and base64 expansion. Split large batches in a transaction to retain one read boundary.
+
+A SEARCH request with `estimate_only: true` and a representative input returns an empty result list and an `estimate` object on the same connection. See [planning a batch](RETRIEVAL.md#planning-a-batch). A lexical specification can set `max_depth` to widen the component lists within a bound. Each input reports `depth_used`, `vector_truncated` and `text_truncated` separately from missing required context.
+
+For grouped, costed SEARCH, `family_limit` enables optional per-family `context`. Count `hits`, `corrections` and `context` against the same per-input budget. The response includes `family_plan`, `fallback_reason`, `family_rows_fetched` and `text_rows_fetched`. See [family expansion](RETRIEVAL.md#family-expansion-and-corrections).

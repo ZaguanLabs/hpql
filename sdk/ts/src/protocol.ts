@@ -57,7 +57,7 @@ export function encodeFrame(
   return buf;
 }
 
-function stringifyWithBigInt(value: unknown): string {
+export function stringifyWithBigInt(value: unknown): string {
   if (typeof value === "bigint") {
     return value.toString();
   }
@@ -160,6 +160,10 @@ export function encodeParam(val: unknown): unknown {
     return Number.isSafeInteger(val) ? { I64: val } : { F64: val };
   }
   if (typeof val === "string") return { Str: val };
+  if (val instanceof Float32Array) {
+    if (!val.length || !val.every(Number.isFinite)) throw new RangeError("Invalid Float32Array");
+    return { VecF32: Array.from(val) };
+  }
   if (val instanceof Uint8Array) return { Bytes: Array.from(val) };
   if (
     Array.isArray(val) &&
@@ -197,7 +201,7 @@ export function decodeValue(raw: unknown): unknown {
   }
   if ("Json" in obj && typeof obj.Json === "string") {
     try {
-      return JSON.parse(obj.Json);
+      return parseJsonPreserveBigInt(obj.Json);
     } catch {
       return obj.Json;
     }

@@ -10,6 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hpql import AsyncHpqlClient, HpqlClient
 
 
+SEARCH = {"column": "embedding", "limit": 1, "inputs": [{"id": "p", "vector": [1, 0, 0]}]}
+
+
+HYBRID = dict(SEARCH, lexical={"column": "name"},
+              inputs=[dict(SEARCH["inputs"][0], text="Guitar")])
+
+
 def run_sync(socket_path: str, password: str) -> None:
     with HpqlClient.connect(
         socket_path=socket_path,
@@ -18,6 +25,11 @@ def run_sync(socket_path: str, password: str) -> None:
         database="giggin",
     ) as client:
         client.ping()
+        assert client.estimate_search("products", SEARCH)["work_per_input"] == 6
+        plan = client.estimate_search("products", HYBRID)
+        assert plan["cold_work_lower_bound"] == plan["eligible_text_bytes"] + 6
+        assert client.search("products", HYBRID)["scope_admitted"]
+        assert client.search("products", SEARCH)["results"][0]["hits"][0]["id"] == 1
         users = client.query_rows(
             "GET users WHERE email = $email SELECT id, name, orders(WHERE status = 'paid') { id, total_cents };",
             {"email": "stig@giggin.es"},
@@ -42,6 +54,12 @@ async def run_async(socket_path: str, password: str) -> None:
         database="giggin",
     ) as client:
         await client.ping()
+        assert (await client.estimate_search("products", SEARCH))["rows"] == 2
+        plan = await client.estimate_search("products", HYBRID)
+        assert plan["lexical_work_lower_bound"] == 0
+        assert plan["cache_admission"] == "hit"
+        result = await client.search("products", SEARCH)
+        assert result["results"][0]["hits"][0]["id"] == 1
         rows = await client.query_rows(
             "GET users WHERE email = $email SELECT id, name;",
             {"email": "stig@giggin.es"},

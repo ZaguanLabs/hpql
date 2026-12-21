@@ -51,6 +51,7 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
         }
         // Reset per-statement operator counter so large dumps do not accumulate across statements.
         parser.operators = 0;
+        parser.chain_height = 0;
         stmts.push(parser.parse_stmt()?);
         if !parser.is_eof() {
             parser.expect_kind(&TokenKind::Semicolon)?;
@@ -64,6 +65,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     operators: usize,
+    chain_height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -73,6 +75,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             operators: 0,
+            chain_height: 0,
         }
     }
 
@@ -91,13 +94,23 @@ impl<'a> Parser<'a> {
         result
     }
 
-    // Left-associative loops also build recursive trees. Bound them before
-    // constructing nodes, including when a later parse error drops the tree.
-    fn binary_operator(&mut self) -> Result<(), HpqlError> {
+    // Bound the expression's total width independently from the recursive
+    // paths walked by planning, evaluation, cloning and drop.
+    fn count_operator(&mut self) -> Result<(), HpqlError> {
         self.operators += 1;
-        if self.operators > 64 {
+        if self.operators > 4096 {
             return Err(HpqlError::ResourceLimit(
                 "expression operator limit exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn extend_chain(&mut self, levels: usize) -> Result<(), HpqlError> {
+        self.chain_height += levels;
+        if self.chain_height > 64 {
+            return Err(HpqlError::ResourceLimit(
+                "expression operator depth limit exceeded".into(),
             ));
         }
         Ok(())
@@ -234,6 +247,26 @@ impl<'a> Parser<'a> {
         if self.eat_kw("ALTER") {
             return self.parse_alter();
         }
+        for keyword in ["SEARCH", "CHANGES", "TRACK", "TRAVERSE", "HISTORY"] {
+            if self.eat_kw(keyword) {
+                let table = self.expect_ident()?;
+                let Some(Token {
+                    kind: TokenKind::Param(request),
+                    ..
+                }) = self.bump()
+                else {
+                    return Err(self.err("expected bound request parameter"));
+                };
+                let request = request.clone();
+                return Ok(match keyword {
+                    "SEARCH" => Statement::Search { table, request },
+                    "CHANGES" => Statement::Changes { table, request },
+                    "TRACK" => Statement::Track { table, request },
+                    "TRAVERSE" => Statement::Traverse { table, request },
+                    _ => Statement::History { table, request },
+                });
+            }
+        }
         if self.eat_kw("GET") {
             return Ok(Statement::Get(Box::new(self.parse_get()?)));
         }
@@ -262,6 +295,10 @@ impl<'a> Parser<'a> {
             return Ok(Statement::SetOption { key, value });
         }
         if self.eat_kw("EXPLAIN") {
+            if self.eat_kw("ANALYZE") {
+                self.expect_kw("GET")?;
+                return Ok(Statement::Analyze(Box::new(self.parse_get()?)));
+            }
             let inner = self.nested(Self::parse_stmt)?;
             return Ok(Statement::Explain(Box::new(inner)));
         }
@@ -1242,36 +1279,58 @@ impl<'a> Parser<'a> {
     fn parse_expr(&mut self) -> Result<Expr, HpqlError> {
         if self.depth == 0 {
             self.operators = 0;
+            self.chain_height = 0;
         }
         self.nested(Self::parse_or)
     }
 
     fn parse_or(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_and()?;
-        while self.eat_kw("OR") {
-            let right = self.parse_and()?;
-            self.binary_operator()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::Or,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.logical_chain("OR", BinOp::Or, Self::parse_and)
     }
 
     fn parse_and(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_not()?;
-        while self.eat_kw("AND") {
-            let right = self.parse_not()?;
-            self.binary_operator()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            };
+        self.logical_chain("AND", BinOp::And, Self::parse_not)
+    }
+
+    // AND and OR are associative under three-valued logic. Balance each
+    // precedence level separately, preserving left-to-right short circuiting.
+    fn logical_chain(
+        &mut self,
+        keyword: &str,
+        op: BinOp,
+        operand: fn(&mut Self) -> Result<Expr, HpqlError>,
+    ) -> Result<Expr, HpqlError> {
+        fn combine(terms: &mut std::vec::IntoIter<Expr>, n: usize, op: BinOp) -> Expr {
+            if n == 1 {
+                return terms.next().expect("counted operand");
+            }
+            let left = n.div_ceil(2);
+            Expr::Binary {
+                left: Box::new(combine(terms, left, op)),
+                op,
+                right: Box::new(combine(terms, n - left, op)),
+            }
         }
-        Ok(left)
+
+        let outer = std::mem::take(&mut self.chain_height);
+        let first = operand(self)?;
+        if !self.is_kw(keyword) {
+            self.chain_height = self.chain_height.max(outer);
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        let mut deepest = self.chain_height;
+        while self.eat_kw(keyword) {
+            self.count_operator()?;
+            self.chain_height = 0;
+            terms.push(operand(self)?);
+            deepest = deepest.max(self.chain_height);
+        }
+        let n = terms.len();
+        self.chain_height = deepest;
+        self.extend_chain(n.next_power_of_two().ilog2() as usize)?;
+        self.chain_height = self.chain_height.max(outer);
+        Ok(combine(&mut terms.into_iter(), n, op))
     }
 
     fn parse_not(&mut self) -> Result<Expr, HpqlError> {
@@ -1374,7 +1433,8 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_mul()?;
-            self.binary_operator()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1395,7 +1455,8 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.parse_primary()?;
-            self.binary_operator()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1615,7 +1676,8 @@ mod limit_tests {
             format!("{}SHOW TABLES;", "EXPLAIN ".repeat(20)),
             format!("GET t SCAN WHERE {}true{};", "(".repeat(19), ")".repeat(19)),
             format!("GET t SCAN SELECT {}1;", "- ".repeat(19)),
-            format!("GET t SCAN WHERE {}true;", "true AND ".repeat(65)),
+            format!("GET t SCAN WHERE {}true;", "true AND ".repeat(4097)),
+            format!("GET t SCAN WHERE {}true;", "true OR ".repeat(4097)),
             format!("GET t SCAN SELECT {}1;", "1 + ".repeat(65)),
         ] {
             assert!(
@@ -1624,6 +1686,33 @@ mod limit_tests {
             );
         }
         parse_statement("GET t SCAN WHERE name = '(((EXPLAIN' SELECT id;").unwrap();
+    }
+
+    #[test]
+    fn wide_commit_status_filters_have_bounded_paths() {
+        fn height(expr: &Expr) -> usize {
+            match expr {
+                Expr::Binary { left, right, .. } => 1 + height(left).max(height(right)),
+                _ => 0,
+            }
+        }
+        for n in [33, 50, 100, 1000] {
+            let terms = vec!["(`index`=$i AND sha=$sha)"; n].join(" OR ");
+            let sql = format!("(repo_id=$repo) AND ({terms})");
+            let tokens = crate::tokenize_limited(&sql, 32_768).unwrap();
+            let mut parser = Parser::new(&tokens);
+            let expr = parser.parse_expr().unwrap();
+            assert!(parser.is_eof());
+            assert!(height(&expr) <= 13);
+            assert_eq!(parser.operators, 2 * n);
+        }
+        let widest = format!("GET t SCAN WHERE {}true;", "true AND ".repeat(4096));
+        parse_program(&widest.repeat(2)).unwrap();
+        let deep = format!("GET t SCAN WHERE ({}1 = 1) OR false;", "1 + ".repeat(64));
+        assert!(matches!(
+            parse_statement(&deep),
+            Err(HpqlError::ResourceLimit(_))
+        ));
     }
 
     #[test]

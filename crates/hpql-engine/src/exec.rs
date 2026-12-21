@@ -2,12 +2,16 @@
 
 //! Deterministic planner and query executor for `hpql-engine`.
 
+mod changes;
 mod group;
 mod join;
 mod scan;
+mod search;
 mod sequence;
 mod snapshot;
 mod subquery;
+mod traverse;
+pub(crate) mod vector;
 pub use snapshot::Snapshot;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -85,6 +89,8 @@ pub struct Session {
     pub strict_indexes: bool,
     tx: Option<ActiveTx>,
     snapshot: Option<hpql_storage::Transaction>,
+    pinned: Option<vector::Pinned>,
+    stats: Mutex<Option<vector::Stats>>,
     identity: Option<Identity>,
 }
 
@@ -96,6 +102,8 @@ impl Default for Session {
             strict_indexes: true,
             tx: None,
             snapshot: None,
+            pinned: None,
+            stats: Mutex::default(),
             identity: None,
         }
     }
@@ -153,6 +161,8 @@ enum AccessPlan {
         prefixes: Vec<Vec<u8>>,
     },
     VectorSearch {
+        source: Box<AccessPlan>,
+        packed: bool,
         index_name: String,
         column: String,
         metric: VectorMetric,
@@ -243,6 +253,9 @@ pub struct Engine {
     catalog: RwLock<Catalog>,
     table_cache: RwLock<TableCacheMap>,
     vectors: RwLock<VectorIndexMap>,
+    publication: RwLock<()>,
+    background_search: Mutex<()>,
+    scopes: Mutex<search::Scopes>,
     locks: Arc<RowLockManager>,
     ddl_mu: Mutex<()>,
     schema_generation: AtomicU64,
@@ -268,6 +281,9 @@ impl Engine {
             catalog: RwLock::new(catalog),
             table_cache: RwLock::new(HashMap::new()),
             vectors: RwLock::new(HashMap::new()),
+            publication: RwLock::default(),
+            background_search: Mutex::default(),
+            scopes: Mutex::default(),
             locks: Arc::default(),
             ddl_mu: Mutex::new(()),
             schema_generation: AtomicU64::new(generation),
@@ -765,7 +781,14 @@ impl Engine {
         }
 
         // A simple read already runs inside one redb read transaction.
-        let complex = matches!(stmt, Get(q) if !q.joins.is_empty()
+        let complex = matches!(
+            stmt,
+            Statement::Analyze(_)
+                | Statement::Search { .. }
+                | Statement::Changes { .. }
+                | Statement::History { .. }
+                | Statement::Traverse { .. }
+        ) || matches!(stmt, Get(q) if !q.joins.is_empty()
             || q.near.is_some()
             || q.filter.as_ref().is_some_and(expr_has_subquery)
             || q.select.iter().any(|item| matches!(item, SelectItem::Nested(_))));
@@ -860,7 +883,7 @@ impl Engine {
             let db = session.database.clone();
             let tx = session.writer()?;
             tx.locks = Locks::new(Arc::clone(&self.locks));
-            tx.data = self.begin_watched_tx(&db)?;
+            (tx.data, tx.pinned) = self.begin_watched_tx(&db)?;
             result = self.execute_inner(session, stmt, params);
         }
         let tx = session.writer()?;
@@ -899,13 +922,15 @@ impl Engine {
         for _ in 0..8 {
             let seq_before = self.quiescent_seq()?;
             self.authorize(session, stmt)?;
-            let snap = self.storage.begin_db_transaction(&session.database)?;
+            let (snap, pinned) = self.pin(&session.database)?;
             if self.schema_commit_seq.load(Ordering::Acquire) != seq_before {
                 continue;
             }
             session.snapshot = Some(snap);
+            session.pinned = Some(pinned);
             let res = self.execute_inner(session, stmt, params);
             session.snapshot = None;
+            session.pinned = None;
             if self.schema_commit_seq.load(Ordering::Acquire) == seq_before {
                 return res;
             }
@@ -983,10 +1008,13 @@ impl Engine {
         Ok(self.schema_generation.load(Ordering::Acquire))
     }
 
-    fn begin_watched_tx(&self, db: &str) -> Result<hpql_storage::Transaction, HpqlError> {
-        let data = self.storage.begin_db_transaction(db)?;
+    fn begin_watched_tx(
+        &self,
+        db: &str,
+    ) -> Result<(hpql_storage::Transaction, vector::Pinned), HpqlError> {
+        let (data, pinned) = self.pin(db)?;
         data.watch_key(crate::catalog::META_TABLE, crate::catalog::SCHEMA_GEN_KEY)?;
-        Ok(data)
+        Ok((data, pinned))
     }
 
     fn start_tx(&self, db: &str, expected_gen: u64) -> Result<ActiveTx, HpqlError> {
@@ -999,11 +1027,11 @@ impl Engine {
         locks: Arc<Locks>,
         expected_gen: u64,
     ) -> Result<ActiveTx, HpqlError> {
-        let data = self.begin_watched_tx(db)?;
+        let (data, pinned) = self.begin_watched_tx(db)?;
         if self.schema_generation.load(Ordering::Acquire) != expected_gen {
             return Err(HpqlError::TransactionConflict);
         }
-        Ok(ActiveTx::new(data, locks, expected_gen))
+        Ok(ActiveTx::new(data, locks, expected_gen, pinned))
     }
 
     fn commit(&self, tx: ActiveTx) -> Result<(), HpqlError> {
@@ -1016,18 +1044,38 @@ impl Engine {
         if tx.generation != self.schema_generation.load(Ordering::Acquire) {
             return Err(HpqlError::TransactionConflict);
         }
-        if tx.vectors.is_empty() {
-            return self.commit_and_advance_sequences(tx.data, &tx.sequence_advances);
+        drop(tx.pinned);
+        let writing = tx.data.has_writes();
+        if writing {
+            self.scopes
+                .lock()
+                .map_err(vector::poisoned)?
+                .start_write(&tx.data);
         }
-        self.commit_and_advance_sequences(tx.data, &tx.sequence_advances)?;
-        let vectors = self
-            .vectors
-            .read()
-            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
-        for ((db, table, col, pk), vector) in tx.vectors {
-            if let Some(index) = vectors.get(&(db, table, col)) {
+        let result = self.commit_and_advance_sequences(tx.data, &tx.sequence_advances, tx.vectors);
+        if writing {
+            self.scopes.lock().map_err(vector::poisoned)?.end_write();
+        }
+        result
+    }
+
+    fn publish(
+        &self,
+        data: hpql_storage::Transaction,
+        changes: crate::transaction::VectorChanges,
+    ) -> Result<(), HpqlError> {
+        if changes.is_empty() {
+            return self.storage.commit(data);
+        }
+        // Publish immediately after row durability, even if a later sequence
+        // checkpoint fails. Snapshot capture holds the matching read lock.
+        let _publication = self.publication.write().map_err(vector::poisoned)?;
+        let targets = self.vectors.read().map_err(vector::poisoned)?;
+        self.storage.commit(data)?;
+        for ((db, table, col, pk), vector) in changes {
+            if let Some(index) = targets.get(&(db, table, col)) {
                 if let Some(v) = vector {
-                    index.upsert(&pk, &v)?;
+                    index.upsert_projected(&pk, &v.coordinates, v.projection)?;
                 } else {
                     index.remove(&pk)?;
                 }
@@ -1094,6 +1142,22 @@ impl Engine {
                 self.exec_drop_table(session, name, *if_exists)
             }
             Statement::Get(q) => self.exec_get(session, q, params),
+            Statement::Traverse { table, request } => {
+                self.traverse(session, table, &search::request(params, request)?)
+            }
+            Statement::Track { table, request } => {
+                self.track(session, table, search::request(params, request)?)
+            }
+            Statement::Changes { table, request } => {
+                self.changes(session, table, &search::request(params, request)?)
+            }
+            Statement::History { table, request } => {
+                self.history(session, table, search::request(params, request)?)
+            }
+            Statement::Search { table, request } => {
+                self.search(session, table, search::request(params, request)?)
+            }
+            Statement::Analyze(q) => self.analyze(session, q, params),
             Statement::Put(q) => self
                 .exec_put(session, q, params)
                 .and_then(QueryResult::check_returning),
@@ -1498,7 +1562,11 @@ impl Engine {
         let pk = &Self::pk_col(tbl)?.name;
         for row in rows {
             if let (Some(key), Some(Value::VecF32(v))) = (row.get(pk), row.get(column)) {
-                index.upsert(&encode_key_value(key), v)?;
+                index.upsert_projected(
+                    &encode_key_value(key),
+                    v,
+                    vector::projection(tbl, row, None),
+                )?;
             }
         }
         Ok(index)
@@ -1530,7 +1598,11 @@ impl Engine {
                     if !Self::is_expired(tbl_def, &row, now) {
                         for (column, index) in &indexes {
                             if let Some(Value::VecF32(v)) = row.get(column) {
-                                index.upsert(key, v)?;
+                                index.upsert_projected(
+                                    key,
+                                    v,
+                                    vector::projection(tbl_def, &row, None),
+                                )?;
                             }
                         }
                     }
@@ -1599,6 +1671,7 @@ impl Engine {
             Self::stage_clear(tx.snapshot(), &table, ops)
         };
         purge(Self::data_table_name(db, &tbl.name))?;
+        purge(changes::name(db, &tbl.name))?;
         for idx in Self::all_indexes(tbl) {
             purge(Self::idx_table_name(db, &tbl.name, &idx.name))?;
         }
@@ -2220,6 +2293,9 @@ impl Engine {
 
         Self::validate_table(&tbl)?;
         self.verify_alter_fks(&session.database, table_name, &tbl, &plan.dropped_cols)?;
+        if !plan.dropped_cols.is_empty() {
+            self.check_tracking(&session.database, table_name, &plan.dropped_cols)?;
+        }
 
         self.publish_alter(
             &session.database,
@@ -2228,7 +2304,8 @@ impl Engine {
             &plan.changed_indexes,
             &plan.backfill,
             plan.non_null_no_default.as_deref(),
-            plan.rebuild_vectors,
+            plan.rebuild_vectors
+                || (!tbl.vector_indexes.is_empty() && old_tbl.columns != tbl.columns),
         )?;
         Ok(QueryResult::Message(format!(
             "ALTERED TABLE `{table_name}`"
@@ -2426,7 +2503,7 @@ impl Engine {
                 for (column, index) in additions {
                     if let Some(Value::VecF32(v)) = row.get(column) {
                         charge(64 + key.len() + v.len() * 4, 1)?;
-                        index.upsert(key, v)?;
+                        index.upsert_projected(key, v, vector::projection(tbl, &row, None))?;
                     }
                 }
             }
@@ -2624,7 +2701,6 @@ impl Engine {
         strict: bool,
         params: &Params,
     ) -> Result<AccessPlan, HpqlError> {
-        let alias = get.and_then(|query| query.alias.as_deref());
         if let Some(near_clause) = get.and_then(|query| query.near.as_ref()) {
             let vidx = table
                 .vector_indexes
@@ -2637,7 +2713,21 @@ impl Engine {
                         near_clause.column, near_clause.column
                     ),
                 })?;
+            let source = Self::relational_access(table, outer, filter, get, true, strict, params)?;
+            let packed = filter.is_none()
+                && table.ttl_column.is_none()
+                && outer.is_none()
+                && get.is_some_and(|q| {
+                    q.joins.is_empty()
+                        && !q.distinct
+                        && q.group_by.is_empty()
+                        && !has_aggregates(&q.select)
+                        && q.after.is_none()
+                        && q.order_by.is_empty()
+                });
             return Ok(AccessPlan::VectorSearch {
+                source: Box::new(source),
+                packed,
                 index_name: vidx.name.clone(),
                 column: vidx.column.clone(),
                 metric: vidx.metric,
@@ -2645,6 +2735,19 @@ impl Engine {
             });
         }
 
+        Self::relational_access(table, outer, filter, get, allow_scan, strict, params)
+    }
+
+    fn relational_access(
+        table: &TableDef,
+        outer: Option<&RowMap>,
+        filter: Option<&Expr>,
+        get: Option<&GetQuery>,
+        allow_scan: bool,
+        strict: bool,
+        params: &Params,
+    ) -> Result<AccessPlan, HpqlError> {
+        let alias = get.and_then(|query| query.alias.as_deref());
         let pk_col = Self::pk_col(table)?;
         // Avoid building predicate vectors and cloning values for point reads.
         if let Some(Expr::Binary {
@@ -2709,9 +2812,9 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         charge(256, 1)?;
         match stmt {
-            Statement::Get(q) => {
+            Statement::Get(q) | Statement::Analyze(q) => {
                 let tbl = self.get_table(&session.database, &q.table)?;
-                let plan = Self::plan_access(
+                let mut plan = Self::plan_access(
                     &tbl,
                     None,
                     q.filter.as_ref(),
@@ -2720,6 +2823,7 @@ impl Engine {
                     session.strict_indexes,
                     params,
                 )?;
+                self.refine_near(session, &tbl, &mut plan, q, params)?;
                 let plan_desc = match &plan {
                     AccessPlan::PkLookup { .. } => "PK_LOOKUP".to_owned(),
                     AccessPlan::PkMultiLookup { key_vals } => {
@@ -2746,8 +2850,17 @@ impl Engine {
                         column,
                         metric,
                         limit,
+                        source,
+                        packed,
                     } => {
-                        format!("VECTOR_SEARCH {index_name}({column}, {metric:?}, limit={limit})")
+                        let method = if *packed {
+                            "PACKED_FLAT".to_string()
+                        } else {
+                            vector::describe(source)
+                        };
+                        format!(
+                            "VECTOR_SEARCH {index_name}({column}, {metric:?}, limit={limit}) EXACT {method}"
+                        )
                     }
                     AccessPlan::FullScan => "FULL_SCAN (explicit SCAN)".to_owned(),
                 };
@@ -3152,7 +3265,7 @@ impl Engine {
                     .data
                     .is_current(self.storage.as_ref(), &table, &pk_bytes)?
                 {
-                    tx.data = self.begin_watched_tx(&db)?;
+                    (tx.data, tx.pinned) = self.begin_watched_tx(&db)?;
                 }
             }
         }
@@ -3437,24 +3550,38 @@ impl Engine {
                 value: pk_bytes.to_vec(),
             });
         }
+        changes::record(tx, db, tbl, pk_bytes, old_row, Some(new_row))?;
         tx.data.stage(ops)?;
         for vidx in &tbl.vector_indexes {
+            let key = (
+                db.to_owned(),
+                tbl.name.clone(),
+                vidx.column.clone(),
+                pk_bytes.to_vec(),
+            );
             let value = match new_row.get(&vidx.column) {
                 Some(Value::VecF32(v)) => {
-                    hpql_core::budget::retain(96 + pk_bytes.len() + v.len() * 4)?;
-                    Some(v.clone())
+                    // Only the first change compares against the published row.
+                    // Never carry a private intermediate revision across commit.
+                    let previous = old_row.filter(|_| !tx.vectors.contains_key(&key));
+                    let projection = vector::projection(tbl, new_row, previous);
+                    let bytes = projection
+                        .fields
+                        .iter()
+                        .flatten()
+                        .map(heap_bytes)
+                        .sum::<usize>()
+                        + projection.fields.len() * size_of::<Option<Value>>()
+                        + projection.text.capacity() * size_of::<hpql_storage::vector::TextField>();
+                    hpql_core::budget::retain(96 + pk_bytes.len() + v.len() * 4 + bytes)?;
+                    Some(crate::transaction::ProjectedVector {
+                        coordinates: v.clone(),
+                        projection,
+                    })
                 }
                 _ => None,
             };
-            tx.vectors.insert(
-                (
-                    db.to_owned(),
-                    tbl.name.clone(),
-                    vidx.column.clone(),
-                    pk_bytes.to_vec(),
-                ),
-                value,
-            );
+            tx.vectors.insert(key, value);
         }
         Ok(())
     }
@@ -3478,7 +3605,7 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let tbl = self.get_table(&session.database, &q.table)?;
         let effective_scan = q.allow_scan || outer_allow_scan;
-        let plan = Self::plan_access(
+        let mut plan = Self::plan_access(
             &tbl,
             outer_row,
             q.filter.as_ref(),
@@ -3488,6 +3615,9 @@ impl Engine {
             params,
         )?;
 
+        if outer_row.is_none() {
+            self.refine_near(session, &tbl, &mut plan, q, params)?;
+        }
         if let Some(column) = scan::count_column(q, &tbl) {
             return self.table_count(session, q, column);
         }
@@ -3709,103 +3839,16 @@ impl Engine {
                 )?;
                 decode_live_rows(tbl, &raw_rows)
             }
-            AccessPlan::VectorSearch { column, limit, .. } => {
-                self.fetch_vector_candidates(session, tbl, column, *limit, query, top_level, params)
-            }
+            AccessPlan::VectorSearch { source, packed, .. } => self.fetch_vector_candidates(
+                session,
+                tbl,
+                source,
+                *packed,
+                query.ok_or_else(|| HpqlError::Storage("missing NEAR".into()))?,
+                top_level,
+                params,
+            ),
             AccessPlan::FullScan => Self::scan_table_rows(view, db, tbl),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_vector_candidates(
-        &self,
-        session: &Session,
-        tbl: &TableDef,
-        column: &str,
-        limit: usize,
-        query: Option<&GetQuery>,
-        top_level: bool,
-        params: &Params,
-    ) -> Result<Vec<RowMap>, HpqlError> {
-        let db = &session.database;
-        let view = session.view(self);
-        let near_clause = query.and_then(|q| q.near.as_ref()).ok_or_else(|| {
-            HpqlError::Storage("missing NEAR clause for vector search".to_owned())
-        })?;
-        let Value::VecF32(qvec) = eval_expr(&near_clause.query_vec, None, params)? else {
-            return Err(HpqlError::TypeMismatch {
-                expected: "vec<f32, N>".to_owned(),
-                actual: "non-vector".to_owned(),
-            });
-        };
-        let index = self
-            .vectors
-            .read()
-            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?
-            .get(&(db.clone(), tbl.name.clone(), column.to_owned()))
-            .cloned()
-            .ok_or_else(|| HpqlError::Storage(format!("vector index on `{column}` not loaded")))?;
-
-        let mut deltas: HashMap<&[u8], Option<&[f32]>> = HashMap::new();
-        if let Some(tx) = &session.tx {
-            for ((vdb, vtbl, vcol, pk), vec_opt) in &tx.vectors {
-                if vdb == db && vtbl == &tbl.name && vcol == column {
-                    deltas.insert(pk.as_slice(), vec_opt.as_deref());
-                }
-            }
-        }
-        let total_vecs = index.len().saturating_add(deltas.len());
-        if total_vecs == 0 {
-            let _ = index.search_with_deltas(&qvec, 1, &deltas)?;
-            return Ok(Vec::new());
-        }
-
-        let page_lim = query.and_then(|g| g.limit).unwrap_or(limit).max(limit);
-        let offset = query.and_then(|g| g.offset).unwrap_or(0);
-        let need = page_lim.saturating_add(offset).saturating_add(1);
-        let precheck_filter = query
-            .filter(|g| top_level && g.joins.is_empty())
-            .and_then(|g| g.filter.as_ref())
-            .filter(|f| !expr_has_subquery(f));
-        let filter_needs_qual = precheck_filter.is_some_and(expr_has_qualifier);
-        let alias = query.and_then(|g| g.alias.as_deref());
-
-        let mut k = need.saturating_mul(4).max(need).min(total_vecs);
-        loop {
-            let hits = index.search_with_deltas(&qvec, k, &deltas)?;
-            let mut rows = Vec::with_capacity(hits.len().min(need.saturating_mul(2)));
-            let mut need_resort = false;
-            for (pk_bytes, hit_dist) in &hits {
-                let Some(mut row) = Self::fetch_row_by_pk_bytes(view, db, tbl, pk_bytes)? else {
-                    continue;
-                };
-                let dist = match row.get(column) {
-                    Some(Value::VecF32(rv)) => index.score_pair(&qvec, rv)?,
-                    _ => continue,
-                };
-                if dist.to_bits() != hit_dist.to_bits() {
-                    need_resort = true;
-                }
-                row.insert("_distance".to_owned(), Value::F64(f64::from(dist)));
-                if let Some(filter) = precheck_filter
-                    && !eval_vector_filter(filter, tbl, alias, &row, filter_needs_qual, params)?
-                {
-                    continue;
-                }
-                rows.push(row);
-            }
-            if rows.len() >= need || hits.len() < k || k >= total_vecs {
-                if need_resort {
-                    rows.sort_by(|a, b| {
-                        compare_values(
-                            a.get("_distance").unwrap_or(&Value::Null),
-                            b.get("_distance").unwrap_or(&Value::Null),
-                        )
-                    });
-                }
-                return Ok(rows);
-            }
-            k = k.saturating_mul(4).min(total_vecs);
         }
     }
 
@@ -4918,6 +4961,7 @@ impl Engine {
             });
         }
         tx.lock(db, &tbl.name, &pk_bytes)?;
+        changes::record(tx, db, tbl, &pk_bytes, Some(row), None)?;
         tx.data.stage(ops)?;
         for vidx in &tbl.vector_indexes {
             hpql_core::budget::retain(96 + pk_bytes.len())?;
@@ -5403,6 +5447,7 @@ fn is_ddl_or_admin(stmt: &Statement) -> bool {
     matches!(
         stmt,
         Statement::CreateTable { .. }
+            | Statement::Track { .. }
             | Statement::DropTable { .. }
             | Statement::AlterTable { .. }
             | Statement::CreateDatabase { .. }
@@ -5481,7 +5526,7 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
         }
     }
     match stmt {
-        Statement::Get(q) => query_has_for_update(q),
+        Statement::Get(q) | Statement::Analyze(q) => query_has_for_update(q),
         Statement::Update(q) => {
             expr_has_for_update(&q.filter)
                 || q.assignments.iter().any(|(_, e)| expr_has_for_update(e))

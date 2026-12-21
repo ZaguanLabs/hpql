@@ -1060,6 +1060,11 @@ async fn execute_authorized(
             }
             Statement::Get(_) if !statement_has_for_update(&stmt) => (),
             Statement::Explain(_)
+            | Statement::Search { .. }
+            | Statement::Analyze(_)
+            | Statement::History { .. }
+            | Statement::Changes { .. }
+            | Statement::Traverse { .. }
             | Statement::ShowDatabases
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
@@ -1099,6 +1104,7 @@ const fn error_code(err: &HpqlError) -> u16 {
         HpqlError::AuthFailed => 401,
         HpqlError::PermissionDenied(_) => 403,
         HpqlError::TransactionConflict | HpqlError::TransactionState(_) => 409,
+        HpqlError::Resnapshot => 410,
         HpqlError::ResourceLimit(_) => 413,
         HpqlError::UnindexedQuery { .. } => 422,
         _ => 500,
@@ -1116,6 +1122,7 @@ async fn send_error<W: AsyncWrite + Unpin>(
         Opcode::Error,
         &ErrorResponse {
             code,
+            limit_kind: (code == 413).then(|| hpql_core::budget::limit_kind(message).into()),
             message: message.to_owned(),
         },
     )?;

@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 hpql-core.workspace = true
 hpql-crypto.workspace = true
 hpql-lang.workspace = true

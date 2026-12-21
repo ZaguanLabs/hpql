@@ -109,6 +109,17 @@ pub trait ReadView: Send + Sync {
     /// Scans all key-value pairs whose key starts with `prefix`, in lexicographic order.
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError>;
 
+    /// Optional planner estimate. Read at most `cap` index entries without
+    /// fetching data rows. Never use estimates to exclude a result.
+    fn estimate_prefix(
+        &self,
+        _table: &str,
+        _prefix: &[u8],
+        _cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        Ok(None)
+    }
+
     /// Stop as soon as the visitor has enough matching rows. The secondary
     /// index and data rows must come from the same snapshot.
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {

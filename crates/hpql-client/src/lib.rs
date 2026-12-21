@@ -2,6 +2,7 @@
 
 //! Official async Rust client for `hpqld` over Unix sockets, TLS 1.3, and opt-in plaintext TCP.
 
+pub mod search;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -90,6 +91,7 @@ pub struct Client {
     /// True whenever a request is in flight or was cancelled/timed out before a
     /// matched response arrived. Prevents cross-query response swaps on reuse.
     poisoned: bool,
+    packed_search: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -148,6 +150,7 @@ fn decode_server_error(err: ErrorResponse) -> HpqlError {
         401 => HpqlError::AuthFailed,
         403 => HpqlError::PermissionDenied(err.message),
         409 if err.message.contains("conflict") => HpqlError::TransactionConflict,
+        410 => HpqlError::Resnapshot,
         413 | 429 | 503 => HpqlError::ResourceLimit(err.message),
         422 => HpqlError::UnindexedQuery {
             table: String::new(),
@@ -302,6 +305,7 @@ impl Client {
                     database: ok.database,
                     io_timeout: DEFAULT_IO_TIMEOUT,
                     poisoned: false,
+                    packed_search: false,
                 })
             }
             Opcode::Error => {

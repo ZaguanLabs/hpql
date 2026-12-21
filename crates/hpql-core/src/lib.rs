@@ -3,6 +3,7 @@
 //! Core domain types, schema definitions, values, and error taxonomy for `hpql`.
 
 pub mod budget;
+pub mod search;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,6 +34,9 @@ pub enum HpqlError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    #[error("resnapshot required: cursor is stale, foreign or unavailable")]
+    Resnapshot,
+
     #[error("transaction conflict, retry the transaction")]
     TransactionConflict,
 
@@ -47,6 +51,17 @@ pub enum HpqlError {
 
     #[error("wire protocol error: {0}")]
     Wire(String),
+}
+
+impl HpqlError {
+    /// Distinguish quota exhaustion from admission failures. Only the former
+    /// can be addressed by making a smaller read on the same connection.
+    pub fn limit_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::ResourceLimit(reason) => Some(budget::limit_kind(reason)),
+            _ => None,
+        }
+    }
 }
 
 /// Supported column data types in HPQL.

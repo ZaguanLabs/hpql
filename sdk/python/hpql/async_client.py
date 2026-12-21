@@ -186,12 +186,24 @@ class AsyncHpqlClient:
             if opcode == OP_ERROR:
                 self._poisoned = False
                 err = json.loads(payload.decode("utf-8"))
-                raise HpqlError(err.get("code", 500), err.get("message", "query failed"))
+                raise HpqlError(err.get("code", 500), err.get("message", "query failed"), err.get("limit_kind"))
             if opcode != OP_RESULT_SET:
                 self._poison_locked()
                 raise HpqlError(500, f"Unexpected response opcode: {opcode}")
             self._poisoned = False
             return hydrate_response(payload)
+
+    async def search(self, table: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Run one typed SEARCH batch on the current session snapshot."""
+        if not table.isascii() or not table.isidentifier() or len(table) > 128:
+            raise ValueError("Invalid search table")
+        rows = await self.query_rows(f"SEARCH `{table}` $request;", {"request": request})
+        return rows[0]["result"]
+
+    async def estimate_search(self, table: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Estimate scope and page size from one input without scoring."""
+        result = await self.search(table, dict(request, inputs=request["inputs"][:1], estimate_only=True))
+        return dict(result["estimate"], boundary=result["boundary"])
 
     async def query_rows(
         self, statement: str, params: dict[str, Any] | None = None
