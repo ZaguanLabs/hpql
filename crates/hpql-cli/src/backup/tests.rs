@@ -1500,3 +1500,35 @@ fn diff_and_index_fail_closed_on_tampering_wrong_lineage_and_misuse() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn encrypted_restore_keeps_ids_consumed_by_rollback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+    let dest_key = MasterKey::generate();
+    let source = seed_engine(&dir.path().join("source.hpqldb"), &key)?;
+    let mut session = Session::default();
+    let params = Params::new();
+    let insert = "PUT notes { tag: 'probe', body: 'test' };";
+    for sql in ["USE app;", "BEGIN;", insert, "ROLLBACK;"] {
+        source.execute_str(&mut session, sql, &params)?;
+    }
+    let archive = dir.path().join("snapshot.hpqlbak");
+    create_backup(&source, &archive, Some(&key))?;
+    let dest = dir.path().join("restored");
+    restore_backup_multi_db(&dest, &dest_key, &archive, Some(&key), false, None)?;
+    let restored = Engine::open(Arc::new(MultiDbStorage::open_existing(&dest, &dest_key)?))?;
+    assert_eq!(
+        restored.snapshot()?.catalog().databases["app"].sequences["notes"],
+        2
+    );
+    let mut session = Session::default();
+    restored.execute_str(&mut session, "USE app;", &params)?;
+    let QueryResult::Rows { last_insert_id, .. } =
+        restored.execute_str(&mut session, insert, &params)?
+    else {
+        panic!("expected an insert ID");
+    };
+    assert_eq!(last_insert_id, Some(3));
+    Ok(())
+}

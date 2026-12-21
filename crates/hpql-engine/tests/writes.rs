@@ -527,3 +527,24 @@ fn sequence_update_reports_its_own_id_only_when_a_row_changed() {
     };
     assert_eq!(rows[0].values, [Value::I64(44)]);
 }
+
+#[test]
+fn restored_sequence_does_not_reuse_deleted_ids() {
+    let source = engine();
+    let mut s = Session::default();
+    run(&source, &mut s, CREATE);
+    assert_eq!(generated(&source, &mut s), 1);
+    assert_eq!(generated(&source, &mut s), 2);
+    run(&source, &mut s, "DELETE actions WHERE id=2;");
+    let snap = source.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored");
+    let key = MasterKey::generate();
+    let open =
+        || Engine::open(Arc::new(RedbStorage::open_encrypted(&path, &key).unwrap())).unwrap();
+    {
+        let restored = open();
+        restored.migrate_from_snapshot(&snap).unwrap();
+    }
+    assert_eq!(generated(&open(), &mut s), 3);
+}

@@ -255,6 +255,12 @@ Compare application records, counts, permissions and representative indexed quer
 
 `restore --force` replaces **all databases and users** in the target. Keep a separate copy of the original file and key. The CLI rejects live, aliased or unrelated targets. It builds a separate encrypted database, verifies the archive, checks foreign keys after all tables load, reopens the file and checks the storage tree. An error before publication leaves the destination unchanged. On Unix, replacement preserves the existing owner and group and syncs the parent directory. If the directory sync fails after replacement, the CLI reports that publication happened. Check the installed file before retrying.
 
+### Auto-increment counters after restore
+
+Use the v0.5.3 or newer CLI for logical restores and layout migrations. In v0.5.2, replaying rows into a nonempty table could lower the saved counter to the highest remaining ID. This can happen after a deletion, a rolled-back insert or an unused reservation. The next insert could reuse an ID.
+
+The fix reads existing archives without a format conversion. If a database was already restored with an affected version, upgrading cannot reconstruct a counter that was lost. Restore the original archive into a separate directory with the fixed CLI, compare the counters and reconcile any writes made since the original restore. Keep the current database intact until the comparison is complete.
+
 ### Restore with a reference schema
 
 Use this optional migration for an older catalog that lost column declarations. An ordinary restore preserves its archived schema. For Gitea, first run a fresh migration using the **same Gitea build and settings** and the candidate HPQL server and bridge in isolation. Use the same database name. Stop the reference services and review the schema differences before proceeding. Keep a verified restore of the original archive and a matching copy of the application files for rollback.

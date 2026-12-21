@@ -213,8 +213,11 @@ impl Engine {
             let entry = ranges
                 .0
                 .entry((db.to_owned(), table.to_owned()))
+                // An explicit ID below a pre-existing high-water mark cannot
+                // prove that any of those IDs are unused. This also applies
+                // when restoring rows after deleting the highest ID.
                 .or_insert(Range {
-                    issued: id,
+                    issued: ceiling,
                     ceiling,
                 });
             entry.issued = entry.issued.max(id);
