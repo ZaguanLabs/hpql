@@ -9,7 +9,7 @@ use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
 
 use super::{
     Engine, Params, QueryResult, RowMap, compare_keys, eval_aggregate_expr, eval_having_expr,
-    heap_bytes, resolve_col, values_equal,
+    heap_bytes, values_equal,
 };
 
 /// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
@@ -167,7 +167,11 @@ pub(super) fn deduplicate(
     Ok(())
 }
 
-fn buckets<'a>(rows: &'a [RowMap], columns: &[ColRef]) -> Result<Vec<Vec<&'a RowMap>>, HpqlError> {
+fn buckets<'a>(
+    rows: &'a [RowMap],
+    columns: &[&Expr],
+    params: &Params,
+) -> Result<Vec<Vec<&'a RowMap>>, HpqlError> {
     charge(rows.len().saturating_mul(size_of::<&RowMap>()), rows.len())?;
     if columns.is_empty() {
         // COUNT and friends have a single bucket even for empty input.
@@ -180,7 +184,7 @@ fn buckets<'a>(rows: &'a [RowMap], columns: &[ColRef]) -> Result<Vec<Vec<&'a Row
         let values = columns
             .iter()
             .map(|column| {
-                let value = resolve_col(column, Some(row));
+                let value = super::eval_expr(column, Some(row), params)?;
                 charge(heap_bytes(&value), 0)?;
                 Ok(value)
             })
@@ -221,13 +225,64 @@ fn order_key(
     eval_aggregate_expr(expr, bucket, params)
 }
 
+// A GROUP BY name may refer to a computed projection, e.g. HOUR(ts) AS label.
+// An actual input column takes precedence over a same-named alias.
+fn group_terms<'a>(rows: &[RowMap], q: &'a GetQuery) -> Vec<&'a Expr> {
+    q.group_by
+        .iter()
+        .map(|term| {
+            if let Expr::Col(col) = term
+                && col.qualifier.is_none()
+                && !rows.first().is_some_and(|row| row.contains_key(&col.name))
+                && let Some(expr) = q.select.iter().find_map(|s| match s {
+                    SelectItem::Expr {
+                        expr,
+                        alias: Some(a),
+                    } if a == &col.name => Some(expr),
+                    _ => None,
+                })
+            {
+                return expr;
+            }
+            term
+        })
+        .collect()
+}
+
+fn grouping_sets<'a>(
+    rows: &'a [RowMap],
+    terms: &[&Expr],
+    rollup: bool,
+    params: &Params,
+) -> Result<Vec<(usize, Vec<&'a RowMap>)>, HpqlError> {
+    let mut groups = Vec::new();
+    if rollup && rows.is_empty() {
+        return Ok(groups);
+    }
+    let start = if rollup { 0 } else { terms.len() };
+    // Recompute each subtotal from the original rows. DISTINCT metrics cannot
+    // be obtained by summing the child groups.
+    for depth in (start..=terms.len()).rev() {
+        let set = buckets(rows, &terms[..depth], params)?;
+        charge(set.len() * 32, set.len())?;
+        groups.extend(set.into_iter().map(|group| (depth, group)));
+    }
+    Ok(groups)
+}
+
 impl Engine {
     pub(super) fn exec_grouped(
         rows: &[RowMap],
         q: &GetQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        let groups = buckets(rows, &q.group_by)?;
+        let terms = group_terms(rows, q);
+        let groups = grouping_sets(
+            rows,
+            &terms,
+            q.grouping == hpql_lang::ast::Grouping::Rollup,
+            params,
+        )?;
         for item in &q.select {
             if !matches!(item, SelectItem::Expr { .. }) {
                 return Err(HpqlError::Syntax {
@@ -251,12 +306,16 @@ impl Engine {
                     expr: Expr::FuncCall { name, .. },
                     ..
                 } => name.to_ascii_lowercase(),
+                SelectItem::Expr {
+                    expr: Expr::GroupConcat(_),
+                    ..
+                } => "group_concat".into(),
                 _ => format!("col_{idx}"),
             })
             .collect();
         let mut keyed = Vec::new();
         let mut out_rows = Vec::with_capacity(groups.len());
-        for bucket in groups {
+        for (depth, bucket) in groups {
             if let Some(having_expr) = &q.having
                 && !eval_having_expr(having_expr, &bucket, params)?
             {
@@ -269,7 +328,11 @@ impl Engine {
             let mut values = Vec::with_capacity(q.select.len());
             for item in &q.select {
                 values.push(if let SelectItem::Expr { expr, .. } = item {
-                    eval_aggregate_expr(expr, &bucket, params)?
+                    if terms[depth..].contains(&expr) {
+                        Value::Null
+                    } else {
+                        eval_aggregate_expr(expr, &bucket, params)?
+                    }
                 } else {
                     Value::Null
                 });
@@ -311,6 +374,61 @@ impl Engine {
             last_insert_id: None,
         })
     }
+}
+
+/// Evaluate sort keys before sorting, charging both the sort and the output
+/// (a parameterized separator may be much longer than an input record).
+pub(super) fn concatenate(
+    group: &hpql_lang::ast::GroupConcat,
+    bucket: &[&RowMap],
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let Value::Str(separator) = super::eval_expr(&group.separator, None, params)? else {
+        return Err(HpqlError::TypeMismatch {
+            expected: "string separator".into(),
+            actual: "non-string separator".into(),
+        });
+    };
+    let n = bucket.len();
+    let order = &group.order_by;
+    charge(
+        n.saturating_mul(96 + size_of::<Value>() * order.len()),
+        n.saturating_mul(order.len())
+            .saturating_mul(n.max(1).ilog2() as usize),
+    )?;
+    let mut parts = Vec::with_capacity(n);
+    for row in bucket {
+        let Value::Str(part) = super::eval_expr(&group.value, Some(row), params)? else {
+            continue;
+        };
+        let keys = order
+            .iter()
+            .map(|item| super::eval_expr(&item.expr, Some(row), params))
+            .collect::<Result<Vec<_>, _>>()?;
+        parts.push((keys, part));
+    }
+    if parts.is_empty() {
+        return Ok(Value::Null);
+    }
+    if !order.is_empty() {
+        parts.sort_by(|(a, _), (b, _)| compare_keys(a, b, order));
+    }
+    let mut out = String::new();
+    let mut first = true;
+    let mut seen = HashSet::new();
+    for (_, part) in &parts {
+        if group.distinct && !seen.insert(part) {
+            continue;
+        }
+        if !first {
+            charge(separator.len(), 1)?;
+            out.push_str(&separator);
+        }
+        charge(part.len(), 1)?;
+        out.push_str(part);
+        first = false;
+    }
+    Ok(Value::Str(out))
 }
 
 #[cfg(test)]

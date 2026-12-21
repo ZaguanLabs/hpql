@@ -243,6 +243,9 @@ impl Access<'_> {
 
     fn put(&self, q: &hpql_lang::ast::PutQuery) -> Result<(), HpqlError> {
         self.require(&q.table, Privilege::Write)?;
+        if let Some((_, source)) = &q.source {
+            self.get(source)?;
+        }
         for (_, expr) in q.rows.iter().flatten() {
             self.expr(&q.table, expr)?;
         }
@@ -359,6 +362,9 @@ impl Access<'_> {
     }
 
     fn get(&self, q: &GetQuery) -> Result<(), HpqlError> {
+        if let Some(source) = &q.derived {
+            self.get(&source.query)?;
+        }
         self.require(&q.table, Privilege::Read)?;
         if q.for_update {
             self.require(&q.table, Privilege::Write)?;
@@ -375,6 +381,7 @@ impl Access<'_> {
             .filter
             .iter()
             .chain(&q.having)
+            .chain(&q.group_by)
             .chain(q.near.iter().map(|n| &n.query_vec))
         {
             self.expr(&q.table, expr)?;
@@ -461,6 +468,11 @@ impl Access<'_> {
                     self.expr(table, item)?;
                 }
             }
+            Expr::GroupConcat(group) => {
+                for expr in group.expressions() {
+                    self.expr(table, expr)?;
+                }
+            }
             Expr::FuncCall { args, .. } => {
                 for arg in args {
                     self.expr(table, arg)?;
@@ -498,6 +510,7 @@ fn expr_reads_columns(expr: &Expr) -> bool {
                 .any(|(c, v)| expr_reads_columns(c) || expr_reads_columns(v))
                 || else_expr.as_deref().is_some_and(expr_reads_columns)
         }
+        Expr::GroupConcat(group) => group.expressions().any(expr_reads_columns),
         Expr::FuncCall { args, .. } => args.iter().any(expr_reads_columns),
         _ => false,
     }

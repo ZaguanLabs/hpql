@@ -8,7 +8,7 @@ use hpql_core::{
 };
 
 use crate::ast::{
-    AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery, Grouping,
     JoinClause, JoinKind, NearClause, NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem,
     Statement, UpdateQuery,
 };
@@ -66,6 +66,7 @@ struct Parser<'a> {
     depth: usize,
     operators: usize,
     chain_height: usize,
+    counters: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -76,6 +77,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             operators: 0,
             chain_height: 0,
+            counters: Vec::new(),
         }
     }
 
@@ -882,9 +884,71 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn derived_source(&mut self) -> Result<crate::ast::DerivedSource, HpqlError> {
+        let mut counters = Vec::new();
+        // MariaDB ranking queries cross-join constant, single-row initializers.
+        // Accept only local zero-initialized counters, never session state.
+        while self.eat_kw("SELECT") {
+            self.expect_kind(&TokenKind::At)?;
+            let name = self.expect_ident()?.to_ascii_lowercase();
+            self.expect_kind(&TokenKind::Colon)?;
+            self.expect_kind(&TokenKind::Eq)?;
+            if self.expect_usize()? != 0 || counters.contains(&name) || counters.len() >= 64 {
+                return Err(self.err("expected unique zero-initialized counters (maximum 64)"));
+            }
+            counters.push(name);
+            self.expect_kind(&TokenKind::RParen)?;
+            self.eat_kw("AS");
+            self.expect_ident()?;
+            self.expect_kind(&TokenKind::Comma)?;
+            self.expect_kind(&TokenKind::LParen)?;
+        }
+        self.expect_kw("GET")?;
+        let query = self.nested(Self::parse_get)?;
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(crate::ast::DerivedSource { query, counters })
+    }
+
+    fn parse_group_by(&mut self) -> Result<(Vec<Expr>, Grouping), HpqlError> {
+        let group_by = if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            let mut cols = vec![self.parse_expr()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                cols.push(self.parse_expr()?);
+            }
+            cols
+        } else {
+            Vec::new()
+        };
+
+        let rollup = !group_by.is_empty() && self.eat_kw("WITH");
+        if rollup {
+            self.expect_kw("ROLLUP")?;
+            if group_by.len() > 16 {
+                return Err(HpqlError::ResourceLimit("rollup depth exceeded".into()));
+            }
+        }
+        Ok((
+            group_by,
+            if rollup {
+                Grouping::Rollup
+            } else {
+                Grouping::Ordinary
+            },
+        ))
+    }
+
     fn parse_get(&mut self) -> Result<GetQuery, HpqlError> {
         let distinct = self.eat_kw("DISTINCT");
-        let table = self.expect_ident()?;
+        let derived = self
+            .eat_kind(&TokenKind::LParen)
+            .then(|| self.derived_source().map(Box::new))
+            .transpose()?;
+        let table = if let Some(source) = &derived {
+            source.query.table.clone()
+        } else {
+            self.expect_ident()?
+        };
         let mut allow_scan = self.eat_kw("SCAN");
         let alias = if !allow_scan && (self.eat_kw("AS") || self.is_alias_candidate()) {
             Some(self.expect_ident()?)
@@ -903,17 +967,7 @@ impl<'a> Parser<'a> {
         };
         let near = self.parse_near()?;
 
-        let group_by = if self.eat_kw("GROUP") {
-            self.expect_kw("BY")?;
-            let mut cols = vec![self.parse_col_ref()?];
-            while self.eat_kind(&TokenKind::Comma) {
-                cols.push(self.parse_col_ref()?);
-            }
-            cols
-        } else {
-            Vec::new()
-        };
-
+        let (group_by, grouping) = self.parse_group_by()?;
         let having = if self.eat_kw("HAVING") {
             Some(self.parse_expr()?)
         } else {
@@ -939,11 +993,16 @@ impl<'a> Parser<'a> {
             false
         };
 
+        let previous = std::mem::take(&mut self.counters);
+        if let Some(source) = &derived {
+            self.counters.clone_from(&source.counters);
+        }
         let select = if self.eat_kw("SELECT") {
             self.parse_select_list()?
         } else {
             vec![SelectItem::Star]
         };
+        self.counters = previous;
 
         if order_by.is_empty() {
             order_by = self.parse_order_by()?;
@@ -963,6 +1022,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(GetQuery {
+            derived,
             distinct,
             table,
             alias,
@@ -971,6 +1031,7 @@ impl<'a> Parser<'a> {
             filter,
             near,
             group_by,
+            grouping,
             having,
             order_by,
             after,
@@ -1157,6 +1218,23 @@ impl<'a> Parser<'a> {
 
     fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
         let table = self.expect_ident()?;
+        if self.eat_kind(&TokenKind::LParen) {
+            let mut columns = vec![self.expect_ident()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                columns.push(self.expect_ident()?);
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            self.expect_kw("FROM")?;
+            self.expect_kw("GET")?;
+            let source = self.nested(Self::parse_get)?;
+            return Ok(PutQuery {
+                table,
+                rows: Vec::new(),
+                source: Some((columns, Box::new(source))),
+                on_conflict: None,
+                returning: Vec::new(),
+            });
+        }
         let mut rows = vec![self.parse_field_block()?];
         while self.eat_kind(&TokenKind::Comma) {
             rows.push(self.parse_field_block()?);
@@ -1192,6 +1270,7 @@ impl<'a> Parser<'a> {
         Ok(PutQuery {
             table,
             rows,
+            source: None,
             on_conflict,
             returning,
         })
@@ -1258,22 +1337,6 @@ impl<'a> Parser<'a> {
             filter,
             returning,
         })
-    }
-
-    fn parse_col_ref(&mut self) -> Result<ColRef, HpqlError> {
-        let first = self.expect_ident()?;
-        if self.eat_kind(&TokenKind::Dot) {
-            let name = self.expect_ident()?;
-            Ok(ColRef {
-                qualifier: Some(first),
-                name,
-            })
-        } else {
-            Ok(ColRef {
-                qualifier: None,
-                name: first,
-            })
-        }
     }
 
     fn parse_expr(&mut self) -> Result<Expr, HpqlError> {
@@ -1357,10 +1420,27 @@ impl<'a> Parser<'a> {
                 Some(Token {
                     kind: TokenKind::Ident(s),
                     ..
-                }) if s.eq_ignore_ascii_case("IN")
+                }) if s.eq_ignore_ascii_case("IN") || s.eq_ignore_ascii_case("BETWEEN")
             );
         if negated_in {
             self.pos += 1;
+        }
+        if self.eat_kw("BETWEEN") {
+            let lower = self.parse_add()?;
+            self.expect_kw("AND")?;
+            let upper = self.parse_add()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
+            let range = Expr::FuncCall {
+                name: "between".into(),
+                distinct: false,
+                args: vec![left, lower, upper],
+            };
+            return Ok(if negated_in {
+                Expr::Not(Box::new(range))
+            } else {
+                range
+            });
         }
         if self.eat_kw("IN") {
             self.expect_kind(&TokenKind::LParen)?;
@@ -1432,9 +1512,24 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            let interval = self.eat_kw("INTERVAL");
             let right = self.parse_mul()?;
             self.count_operator()?;
             self.extend_chain(1)?;
+            if interval {
+                self.expect_kw("SECOND")?;
+                left = Expr::FuncCall {
+                    name: if op == BinOp::Add {
+                        "add_seconds"
+                    } else {
+                        "sub_seconds"
+                    }
+                    .into(),
+                    distinct: false,
+                    args: vec![left, right],
+                };
+                continue;
+            }
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1451,6 +1546,8 @@ impl<'a> Parser<'a> {
                 BinOp::Mul
             } else if self.eat_kind(&TokenKind::Slash) {
                 BinOp::Div
+            } else if self.eat_kw("FDIV") {
+                BinOp::FloatDiv
             } else {
                 break;
             };
@@ -1466,7 +1563,38 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    fn counter(&mut self) -> Result<Expr, HpqlError> {
+        let name = self.expect_ident()?.to_ascii_lowercase();
+        if !self.counters.contains(&name) {
+            return Err(self.err("undeclared query counter"));
+        }
+        let col = Expr::Col(ColRef {
+            qualifier: None,
+            name: format!("@{name}"),
+        });
+        if !self.eat_kind(&TokenKind::Colon) {
+            return Ok(col);
+        }
+        self.expect_kind(&TokenKind::Eq)?;
+        self.expect_kind(&TokenKind::At)?;
+        if !self.expect_ident()?.eq_ignore_ascii_case(&name) {
+            return Err(self.err("counter assignment must increment itself"));
+        }
+        self.expect_kind(&TokenKind::Plus)?;
+        if self.expect_usize()? != 1 {
+            return Err(self.err("expected increment by one"));
+        }
+        Ok(Expr::FuncCall {
+            name: "increment_counter".into(),
+            distinct: false,
+            args: vec![col],
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, HpqlError> {
+        if self.eat_kind(&TokenKind::At) {
+            return self.counter();
+        }
         if self.eat_kind(&TokenKind::LParen) {
             if self.eat_kw("GET") {
                 let sub = self.nested(Self::parse_get)?;
@@ -1552,10 +1680,89 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Accept only a self-contained expression of the form
+    // IF((@v := expr) < threshold, replacement, @v). The binding never
+    // escapes this expression and the engine evaluates its value just once.
+    fn parse_bound_if(&mut self) -> Result<Expr, HpqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        self.expect_kind(&TokenKind::At)?;
+        let binding = self.expect_ident()?;
+        self.expect_kind(&TokenKind::Colon)?;
+        self.expect_kind(&TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        self.expect_kind(&TokenKind::RParen)?;
+        let name = if self.eat_kind(&TokenKind::Eq) {
+            "if_eq_else_value"
+        } else {
+            self.expect_kind(&TokenKind::Lt)?;
+            "if_lt_else_value"
+        };
+        let threshold = self.parse_expr()?;
+        self.expect_kind(&TokenKind::Comma)?;
+        let replacement = self.parse_expr()?;
+        self.expect_kind(&TokenKind::Comma)?;
+        self.expect_kind(&TokenKind::At)?;
+        if !self.expect_ident()?.eq_ignore_ascii_case(&binding) {
+            return Err(self.err("expected the variable bound inside IF"));
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::FuncCall {
+            name: name.into(),
+            distinct: false,
+            args: vec![value, threshold, replacement],
+        })
+    }
+
     fn parse_ident_or_call(&mut self, name: String) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
+            if name.eq_ignore_ascii_case("if")
+                && matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+                && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::At))
+            {
+                return self.parse_bound_if();
+            }
+            if name.eq_ignore_ascii_case("cast") {
+                let arg = self.parse_expr()?;
+                self.expect_kw("AS")?;
+                self.expect_kw("SIGNED")?;
+                self.eat_kw("INTEGER");
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::FuncCall {
+                    name: "cast_signed".into(),
+                    distinct: false,
+                    args: vec![arg],
+                });
+            }
             let distinct = self.eat_kw("DISTINCT");
             let mut args = Vec::new();
+            if name.eq_ignore_ascii_case("group_concat") {
+                args.push(self.parse_expr()?);
+                while self.eat_kind(&TokenKind::Comma) {
+                    args.push(self.parse_expr()?);
+                }
+                let order_by = self.parse_order_by()?;
+                let separator = if self.eat_kw("SEPARATOR") {
+                    let sep = self.parse_expr()?;
+                    if !matches!(sep, Expr::Param(_) | Expr::Str(_)) {
+                        return Err(self.err("expected a string or parameter after SEPARATOR"));
+                    }
+                    sep
+                } else {
+                    Expr::Str(",".into())
+                };
+                self.expect_kind(&TokenKind::RParen)?;
+                let value = Expr::FuncCall {
+                    name: "concat".into(),
+                    distinct: false,
+                    args,
+                };
+                return Ok(Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
+                    distinct,
+                    value,
+                    order_by,
+                    separator,
+                })));
+            }
             if !self.eat_kind(&TokenKind::RParen) {
                 loop {
                     if self.eat_kind(&TokenKind::Star) {
@@ -1589,12 +1796,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_case(&mut self) -> Result<Expr, HpqlError> {
+        // A column is stable within a row. Do not duplicate arbitrary
+        // expressions (especially volatile functions) for every branch.
+        let subject = if self.is_kw("WHEN") {
+            None
+        } else {
+            let Expr::Col(col) = self.parse_expr()? else {
+                return Err(self.err("expected a column or WHEN after CASE"));
+            };
+            Some(col)
+        };
         let mut branches = Vec::new();
         while self.eat_kw("WHEN") {
-            let cond = self.parse_expr()?;
+            let mut cond = self.parse_expr()?;
+            if let Some(col) = &subject {
+                cond = Expr::Binary {
+                    left: Box::new(Expr::Col(col.clone())),
+                    op: BinOp::Eq,
+                    right: Box::new(cond),
+                };
+            }
             self.expect_kw("THEN")?;
             let result = self.parse_expr()?;
             branches.push((cond, result));
+        }
+        if branches.is_empty() {
+            return Err(self.err("CASE requires WHEN"));
         }
         let else_expr = if self.eat_kw("ELSE") {
             Some(Box::new(self.parse_expr()?))

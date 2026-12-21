@@ -136,6 +136,9 @@ fn check_query(engine: &Engine, db: &str, q: &GetQuery, scopes: &mut Vec<LocalSc
     if q.for_update {
         return false;
     }
+    if q.derived.is_some() {
+        return false;
+    }
     let Ok(base_tbl) = engine.get_table(db, &q.table) else {
         return false;
     };
@@ -185,7 +188,7 @@ fn check_query_clauses(
     {
         return false;
     }
-    if !q.group_by.iter().all(|c| check_col(c, scopes)) {
+    if !q.group_by.iter().all(|c| check_expr(engine, db, c, scopes)) {
         return false;
     }
     if let Some(having) = &q.having
@@ -248,6 +251,9 @@ fn check_expr(engine: &Engine, db: &str, expr: &Expr, scopes: &mut Vec<LocalScop
             check_expr(engine, db, expr, scopes)
                 && list.iter().all(|item| check_expr(engine, db, item, scopes))
         }
+        Expr::GroupConcat(group) => group
+            .expressions()
+            .all(|arg| check_expr(engine, db, arg, scopes)),
         Expr::FuncCall { name, args, .. } => {
             if name.eq_ignore_ascii_case("uuid") || name.eq_ignore_ascii_case("uuid7") {
                 return false;

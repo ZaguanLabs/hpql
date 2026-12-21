@@ -60,6 +60,7 @@ impl PreparedStmt {
 }
 
 struct BridgeSession {
+    locks: crate::named_locks::NamedLocks,
     conn_id: u32,
     hpql: Client,
     database: String,
@@ -217,17 +218,15 @@ async fn handle_command_packet<W: AsyncWrite + Unpin>(
 
     let started = (!cfg.slow_threshold.is_zero() && matches!(cmd, COM_QUERY | COM_STMT_EXECUTE))
         .then(Instant::now);
-    let command = execute_command(session, cmd, body);
+    let command = execute_command(session, cmd, body, Some(slot));
     // A timed-out backend exchange must never be reused for a different command.
     let Ok(reply) = tokio::time::timeout(Duration::from_secs(120), command).await else {
-        drop(slot);
         if cfg.slow_logs.allow() {
             warn!(cmd, "bridge command timed out, closing backend connection");
         }
         return Ok(false);
     };
     // Release the concurrency slot before writing to a potentially slow client.
-    drop(slot);
 
     if let Some(started) = started
         && started.elapsed() >= cfg.slow_threshold
@@ -342,6 +341,7 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
         in_transaction: false,
         next_stmt_id: 1,
         stmts: HashMap::new(),
+        locks: crate::named_locks::NamedLocks::default(),
     }))
 }
 
@@ -385,7 +385,12 @@ fn handle_stmt_send_long_data(session: &mut BridgeSession, body: &[u8]) {
     stmt.long_data_bytes = new_stmt_bytes;
 }
 
-async fn execute_command(session: &mut BridgeSession, cmd: u8, body: &[u8]) -> CommandReply {
+async fn execute_command(
+    session: &mut BridgeSession,
+    cmd: u8,
+    body: &[u8],
+    slot: Option<tokio::sync::SemaphorePermit<'_>>,
+) -> CommandReply {
     if matches!(cmd, COM_QUERY | COM_STMT_PREPARE) && body.len() > crate::translate::MAX_SQL_BYTES {
         return CommandReply::Err {
             code: 1153,
@@ -399,9 +404,9 @@ async fn execute_command(session: &mut BridgeSession, cmd: u8, body: &[u8]) -> C
         COM_PING => execute_ping_cmd(session).await,
         COM_STMT_RESET => execute_stmt_reset_cmd(session, body),
         COM_INIT_DB => execute_init_db_cmd(session, body).await,
-        COM_QUERY => execute_query_cmd(session, body).await,
+        COM_QUERY => execute_query_cmd(session, body, slot).await,
         COM_STMT_PREPARE => execute_prepare_cmd(session, body),
-        COM_STMT_EXECUTE => execute_stmt(session, body).await,
+        COM_STMT_EXECUTE => execute_stmt(session, body, slot).await,
         COM_STMT_CLOSE => {
             handle_stmt_close(session, body);
             CommandReply::None
@@ -485,9 +490,20 @@ async fn execute_init_db_cmd(session: &mut BridgeSession, body: &[u8]) -> Comman
     }
 }
 
-async fn execute_query_cmd(session: &mut BridgeSession, body: &[u8]) -> CommandReply {
-    let sql = String::from_utf8_lossy(body);
-    match execute_sql(session, &sql, &[]).await {
+async fn execute_query_cmd(
+    session: &mut BridgeSession,
+    body: &[u8],
+    slot: Option<tokio::sync::SemaphorePermit<'_>>,
+) -> CommandReply {
+    let Some((sql, values)) = crate::text::bind_literals(body) else {
+        return CommandReply::Err {
+            code: 1064,
+            state: "42000",
+            message: "Invalid SQL encoding or quoted literal".into(),
+            close: false,
+        };
+    };
+    match execute_sql(session, &sql, &values, true, slot).await {
         Ok(ExecOutcome::Ok {
             affected,
             last_insert_id,
@@ -603,7 +619,7 @@ async fn dispatch_command<S: AsyncRead + AsyncWrite + Unpin>(
     body: &[u8],
     reply_seq: u8,
 ) -> io::Result<bool> {
-    let reply = execute_command(session, cmd, body).await;
+    let reply = execute_command(session, cmd, body, None).await;
     write_command_reply(
         stream,
         &session.database,
@@ -625,7 +641,11 @@ fn can_prepare(stmts: &HashMap<u32, PreparedStmt>, bytes: usize, params: u16) ->
     retained + bytes + 2 * usize::from(params) <= 1024 * 1024
 }
 
-async fn execute_stmt(session: &mut BridgeSession, body: &[u8]) -> CommandReply {
+async fn execute_stmt(
+    session: &mut BridgeSession,
+    body: &[u8],
+    slot: Option<tokio::sync::SemaphorePermit<'_>>,
+) -> CommandReply {
     if body.len() < 4 {
         return CommandReply::Err {
             code: 1243,
@@ -673,7 +693,7 @@ async fn execute_stmt(session: &mut BridgeSession, body: &[u8]) -> CommandReply 
         }
     };
 
-    match execute_sql(session, &sql, &bound_values).await {
+    match execute_sql(session, &sql, &bound_values, false, slot).await {
         Ok(ExecOutcome::Ok {
             affected,
             last_insert_id,
@@ -701,12 +721,29 @@ async fn execute_stmt(session: &mut BridgeSession, body: &[u8]) -> CommandReply 
     }
 }
 
+fn scalar_result(column: &str, value: Value) -> ExecOutcome {
+    ExecOutcome::ResultSet {
+        columns: vec![column.into()],
+        rows: vec![Row {
+            values: vec![value],
+        }],
+    }
+}
+
 async fn execute_sql(
     session: &mut BridgeSession,
     sql: &str,
     bound: &[Value],
+    text_protocol: bool,
+    slot: Option<tokio::sync::SemaphorePermit<'_>>,
 ) -> Result<ExecOutcome, BridgeError> {
     match plan_sql(sql) {
+        SqlPlan::NamedLock(call) => {
+            // A waiter must not occupy the backend slot its owner may need to finish.
+            drop(slot);
+            let value = session.locks.execute(&call, bound).await;
+            Ok(scalar_result(call.column(), value))
+        }
         SqlPlan::OkNoOp => Ok(ExecOutcome::Ok {
             affected: 0,
             last_insert_id: 0,
@@ -741,12 +778,10 @@ async fn execute_sql(
             Ok(build_show_columns(session, &table, full).await?)
         }
         SqlPlan::ShowIndexes { table } => Ok(build_show_indexes(session, &table).await?),
-        SqlPlan::InfoSchemata => Ok(ExecOutcome::ResultSet {
-            columns: vec!["DEFAULT_COLLATION_NAME".to_owned()],
-            rows: vec![Row {
-                values: vec![Value::Str("utf8mb4_bin".to_owned())],
-            }],
-        }),
+        SqlPlan::InfoSchemata => Ok(scalar_result(
+            "DEFAULT_COLLATION_NAME",
+            Value::Str("utf8mb4_bin".into()),
+        )),
         SqlPlan::InfoTables {
             select_cols,
             table_filter,
@@ -776,7 +811,9 @@ async fn execute_sql(
             )
             .await?)
         }
-        SqlPlan::Hpql(stmt) => Ok(execute_hpql_statement(session, &stmt, bound).await?),
+        SqlPlan::Hpql(stmt) => {
+            Ok(execute_hpql_statement(session, &stmt, bound, text_protocol).await?)
+        }
         SqlPlan::TooComplex => Err(BridgeError::MySql {
             code: 1226,
             state: "42000",
@@ -799,12 +836,16 @@ async fn execute_hpql_statement(
     session: &mut BridgeSession,
     stmt: &str,
     bound: &[Value],
+    text_protocol: bool,
 ) -> Result<ExecOutcome, HpqlError> {
     let mut params = HashMap::with_capacity(bound.len());
     for (i, val) in bound.iter().enumerate() {
         params.insert(format!("p{}", i + 1), val.clone());
     }
 
+    if text_protocol && !params.is_empty() {
+        crate::text::apply_column_types(&mut session.hpql, stmt, &mut params).await?;
+    }
     let resp = session.hpql.query(stmt, params).await?;
     if stmt.eq_ignore_ascii_case("BEGIN;") {
         session.in_transaction = true;
@@ -1460,6 +1501,7 @@ mod tests {
             in_transaction: false,
             next_stmt_id: 1,
             stmts: HashMap::new(),
+            locks: crate::named_locks::NamedLocks::default(),
         };
         let (mut stream, mut client) = tokio::io::duplex(1024);
         for expected in [true, false] {
@@ -1556,6 +1598,7 @@ mod tests {
             in_transaction: false,
             next_stmt_id: 1,
             stmts: HashMap::new(),
+            locks: crate::named_locks::NamedLocks::default(),
         };
         let (mut stream, mut client) = tokio::io::duplex(4096);
 

@@ -32,6 +32,36 @@ fn generated(db: &Engine, s: &mut Session) -> i64 {
 }
 
 #[test]
+fn insert_from_query_is_atomic_and_uses_a_stable_input() {
+    let db = engine();
+    let mut s = Session::default();
+    run(&db, &mut s, CREATE);
+    run(&db, &mut s, "PUT actions {id: 1,n: 1}, {id: 2,n: 2};");
+    for (sql, count) in [
+        ("PUT actions (n) FROM GET actions WHERE id=99 SELECT n;", 0),
+        ("PUT actions (n) FROM GET actions SCAN SELECT n;", 2),
+    ] {
+        let QueryResult::Rows { affected, .. } = run(&db, &mut s, sql) else {
+            panic!()
+        };
+        assert_eq!(affected, count);
+    }
+    for bad in [
+        "PUT actions (n,n) FROM GET actions SCAN SELECT id,n;",
+        "PUT actions (n) FROM GET actions SCAN SELECT id,n;",
+        "PUT actions (id,n) FROM GET actions SCAN ORDER BY id SELECT 6-id,n;",
+    ] {
+        assert!(db.execute_str(&mut s, bad, &Params::new()).is_err());
+    }
+    let QueryResult::Rows { rows, .. } =
+        run(&db, &mut s, "GET actions SCAN SELECT COUNT(*), SUM(n);")
+    else {
+        panic!()
+    };
+    assert_eq!(rows[0].values, [Value::I64(4), Value::I64(6)]);
+}
+
+#[test]
 fn reservations_survive_rollback_explicit_ids_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -344,4 +374,156 @@ fn failed_or_rolled_back_explicit_pk_never_exhausts_auto_increment_and_drop_rese
     run(&db, &mut s, "DROP TABLE actions;");
     run(&db, &mut s, CREATE);
     assert_eq!(generated(&db, &mut s), 1);
+}
+
+#[test]
+fn mysql_checksums_and_incoming_values_survive_unique_conflicts() {
+    let db = engine();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE pages { id i64 PRIMARY KEY AUTO_INCREMENT, name str, hash u32, UNIQUE by_name(name) };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT pages {name:'a',hash:1}, {name:'b',hash:2};",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT pages {name:'a',hash:crc32('123456789')}, {name:'b',hash:crc32(unhex(''))} ON CONFLICT UPDATE { hash=VALUES(hash) };",
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET pages SCAN ORDER BY id SELECT id,hash,crc32(NULL);",
+    ) else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].values,
+        [Value::I64(1), Value::I64(3_421_780_262), Value::Null]
+    );
+    assert_eq!(rows[1].values, [Value::I64(2), Value::I64(0), Value::Null]);
+    for bad in [
+        "PUT pages {name:'a',hash:0} ON CONFLICT UPDATE { id=VALUES(id) };",
+        "PUT pages {name:'a',hash:0} ON CONFLICT UPDATE {hash=VALUES(missing)};",
+        "PUT pages {name:'c',hash:crc32(1)};",
+    ] {
+        assert!(db.execute_str(&mut s, bad, &Params::new()).is_err());
+    }
+}
+
+#[test]
+fn ordered_group_concat_keeps_archive_order_nulls_and_custom_separator() {
+    let db = engine();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE metric {id u32 PRIMARY KEY, site i32, name str?, score f64};",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT metric {id: 1,site:7,name:'done',score:1}, {id:2,site:7,name:null,score:3}, {id:3,site:7,name:'done',score:4};",
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET metric SCAN GROUP BY site SELECT site, GROUP_CONCAT(CONCAT(id,'|',name,'|',score) ORDER BY id DESC SEPARATOR ';') AS archives, GROUP_CONCAT(DISTINCT name), GROUP_CONCAT(id,':',score ORDER BY score ASC);",
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].values,
+        [
+            Value::I32(7),
+            Value::Str("3|done|4;1|done|1".into()),
+            Value::Str("done".into()),
+            Value::Str("1:1,2:3,3:4".into())
+        ]
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET metric WHERE id=2 SELECT GROUP_CONCAT(name);",
+    ) else {
+        panic!()
+    };
+    assert_eq!(rows[0].values, [Value::Null]);
+}
+
+#[test]
+fn simple_case_and_round_for_visit_details() {
+    let db = engine();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE conversions {id i64 PRIMARY KEY, goal i32?, revenue f64?};",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT conversions {id: 1,goal:-1,revenue:1.236}, {id:2,goal:null,revenue:null};",
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET conversions SCAN ORDER BY id SELECT CASE goal WHEN -1 THEN 'cart' WHEN 0 THEN 'order' ELSE 'other' END AS event, ROUND(revenue,2) AS amount;",
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].values,
+        [Value::Str("cart".into()), Value::F64(1.24)]
+    );
+    assert_eq!(rows[1].values, [Value::Str("other".into()), Value::Null]);
+    assert!(parse_statement("GET conversions SCAN SELECT CASE goal END;").is_err());
+}
+
+#[test]
+fn sequence_update_reports_its_own_id_only_when_a_row_changed() {
+    let db = engine();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE sequences {name str PRIMARY KEY, value i64};",
+    );
+    run(&db, &mut s, "PUT sequences {name:'monthly',value:42};");
+    let sql = "UPDATE sequences WHERE name='monthly' SET value=LAST_INSERT_ID(value + 1);";
+    for next in [43, 44] {
+        let QueryResult::Rows {
+            affected,
+            last_insert_id,
+            ..
+        } = run(&db, &mut s, sql)
+        else {
+            panic!()
+        };
+        assert_eq!(last_insert_id, Some(next));
+        assert_eq!(affected, 1);
+    }
+    let QueryResult::Rows {
+        affected,
+        last_insert_id,
+        ..
+    } = run(&db, &mut s, &sql.replace("monthly", "absent"))
+    else {
+        panic!()
+    };
+    assert_eq!((affected, last_insert_id), (0, None));
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET sequences WHERE name='monthly' SELECT value;",
+    ) else {
+        panic!()
+    };
+    assert_eq!(rows[0].values, [Value::I64(44)]);
 }

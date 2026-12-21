@@ -2,7 +2,7 @@
 
 use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Row, SortOrder, TableDef, Value};
-use hpql_lang::ast::{Expr, GetQuery, SelectItem};
+use hpql_lang::ast::{BinOp, Expr, GetQuery, SelectItem};
 use hpql_storage::RowScan;
 
 use super::{
@@ -118,7 +118,11 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
     }
 }
 
-pub(super) fn count_column<'a>(q: &'a GetQuery, table: &TableDef) -> Option<&'a str> {
+pub(super) fn count_column<'a>(
+    q: &'a GetQuery,
+    table: &TableDef,
+    plan: &AccessPlan,
+) -> Option<&'a str> {
     let [
         SelectItem::Expr {
             expr:
@@ -136,7 +140,11 @@ pub(super) fn count_column<'a>(q: &'a GetQuery, table: &TableDef) -> Option<&'a 
     if !name.eq_ignore_ascii_case("count")
         || !matches!(args.as_slice(), [Expr::Str(s)] if s == "*")
         || table.ttl_column.is_some()
-        || q.filter.is_some()
+        || q.filter.as_ref().is_some_and(expr_has_subquery)
+        || !matches!(
+            plan,
+            AccessPlan::FullScan | AccessPlan::IndexScan { .. } | AccessPlan::IndexMultiScan { .. }
+        )
         || q.near.is_some()
         || q.for_update
         || !q.joins.is_empty()
@@ -154,12 +162,19 @@ impl Engine {
     pub(super) fn table_count(
         &self,
         session: &Session,
+        tbl: &TableDef,
         q: &GetQuery,
         column: &str,
+        plan: &AccessPlan,
+        params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        let count = session
-            .view(self)
-            .row_count(&Self::data_table_name(&session.database, &q.table))?;
+        let count = if let Some(filter) = &q.filter {
+            self.count_matching(session, tbl, q.alias.as_deref(), filter, plan, params)?
+        } else {
+            session
+                .view(self)
+                .row_count(&Self::data_table_name(&session.database, &q.table))?
+        };
         let n =
             i64::try_from(count).map_err(|_| HpqlError::Storage("row count exceeds i64".into()))?;
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
@@ -176,6 +191,170 @@ impl Engine {
             affected: 0,
             last_insert_id: None,
         })
+    }
+
+    /// Only the counter survives each visit. Keep transaction read tracking
+    /// and work charges, but release the decoded row and its qualified fields.
+    fn count_matching(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        alias: Option<&str>,
+        filter: &Expr,
+        plan: &AccessPlan,
+        params: &Params,
+    ) -> Result<u64, HpqlError> {
+        let mut count = 0_u64;
+        let mut visit = |_: &[u8], raw: &[u8]| {
+            hpql_core::budget::temporary(|| {
+                let mut row = decode_row_for_table(tbl, raw)?;
+                if alias.is_some() {
+                    qualify_base_rows(std::slice::from_mut(&mut row), &tbl.name, alias, None)?;
+                }
+                if self.eval_filter(session, tbl, filter, &row, params, false, None)? {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| HpqlError::Storage("row count overflow".into()))?;
+                }
+                Ok(true)
+            })
+        };
+        self.walk_candidates(session, tbl, plan, &mut visit)?;
+        Ok(count)
+    }
+
+    fn walk_candidates(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        plan: &AccessPlan,
+        visit: &mut hpql_storage::RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let view = session.view(self);
+        let data = Self::data_table_name(&session.database, &tbl.name);
+        let mut walk = |index: Option<(&str, &[u8])>| {
+            view.walk_rows(
+                RowScan {
+                    data: &data,
+                    index,
+                    reverse: false,
+                },
+                visit,
+            )
+        };
+        match plan {
+            AccessPlan::FullScan => walk(None)?,
+            AccessPlan::IndexScan {
+                index_name,
+                prefix_vals,
+                ..
+            } => {
+                let index = Self::idx_table_name(&session.database, &tbl.name, index_name);
+                let prefix = Self::encode_index_prefix_vals(
+                    prefix_vals,
+                    &Self::index_column_orders(tbl, index_name),
+                );
+                walk(Some((&index, &prefix)))?;
+            }
+            AccessPlan::IndexMultiScan {
+                index_name,
+                prefixes,
+            } => {
+                // The planner deduplicates these equal-width column prefixes.
+                let index = Self::idx_table_name(&session.database, &tbl.name, index_name);
+                for prefix in prefixes {
+                    walk(Some((&index, prefix)))?;
+                }
+            }
+            _ => unreachable!("expected scan plan"),
+        }
+        Ok(())
+    }
+
+    /// Reject rows outside a leading base-table range before expanding joins.
+    /// Only deterministic comparisons on real columns are pushed. The original
+    /// WHERE still runs on the completed join, including all residual terms.
+    pub(super) fn prefilter(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        plan: &AccessPlan,
+        params: &Params,
+    ) -> Result<Option<Vec<RowMap>>, HpqlError> {
+        if !matches!(
+            plan,
+            AccessPlan::IndexScan { .. } | AccessPlan::IndexMultiScan { .. } | AccessPlan::FullScan
+        ) || q.for_update
+            || (q.joins.is_empty() && q.group_by.is_empty() && !has_aggregates(&q.select))
+        {
+            return Ok(None);
+        }
+        let mut todo: Vec<_> = q.filter.iter().collect();
+        let mut tests = Vec::new();
+        while let Some(expr) = todo.pop() {
+            let Expr::Binary { left, op, right } = expr else {
+                break;
+            };
+            if *op == BinOp::And {
+                todo.extend([right.as_ref(), left.as_ref()]);
+                continue;
+            }
+            let Expr::Col(col) = left.as_ref() else {
+                break;
+            };
+            if !matches!(
+                op,
+                BinOp::Eq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::NotEq
+            ) || !matches!(
+                right.as_ref(),
+                Expr::Param(_) | Expr::Int(_) | Expr::Str(_) | Expr::Float(_)
+            ) || !tbl.columns.iter().any(|c| c.name == col.name)
+                || col
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|alias| alias != q.alias.as_deref().unwrap_or(&tbl.name))
+                || (!q.joins.is_empty() && col.qualifier.is_none())
+            {
+                break;
+            }
+            let Ok(value) = super::eval_expr(right, None, params) else {
+                break;
+            };
+            tests.push((&col.name, *op, value));
+        }
+        if tests.is_empty() {
+            return Ok(None);
+        }
+        let now = now_micros();
+        let mut rows = Vec::new();
+        self.walk_candidates(session, tbl, plan, &mut |_, raw| {
+            let matched = hpql_core::budget::temporary(|| {
+                let row = decode_row_for_table(tbl, raw)?;
+                if Self::is_expired(tbl, &row, now) {
+                    return Ok(None);
+                }
+                for (col, op, v) in &tests {
+                    charge(0, 1)?;
+                    // Keep NULL for the normal three-valued WHERE evaluation.
+                    if let Some(value) = row.get(*col)
+                        && matches!(
+                            super::eval_binary_values(value, *op, v)?,
+                            Value::Bool(false)
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(row))
+            })?;
+            if let Some(row) = matched {
+                charge(super::row_bytes(&row), 1)?;
+                rows.push(row);
+            }
+            Ok(true)
+        })?;
+        Ok(Some(rows))
     }
 
     pub(super) fn read_page(

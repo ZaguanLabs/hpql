@@ -3,6 +3,7 @@
 //! Deterministic planner and query executor for `hpql-engine`.
 
 mod changes;
+mod derived;
 mod group;
 mod join;
 mod scan;
@@ -788,7 +789,7 @@ impl Engine {
                 | Statement::Changes { .. }
                 | Statement::History { .. }
                 | Statement::Traverse { .. }
-        ) || matches!(stmt, Get(q) if !q.joins.is_empty()
+        ) || matches!(stmt, Get(q) if q.derived.is_some() || !q.joins.is_empty()
             || q.near.is_some()
             || q.filter.as_ref().is_some_and(expr_has_subquery)
             || q.select.iter().any(|item| matches!(item, SelectItem::Nested(_))));
@@ -2865,8 +2866,12 @@ impl Engine {
                     AccessPlan::FullScan => "FULL_SCAN (explicit SCAN)".to_owned(),
                 };
                 let mut lines = vec![format!("ACCESS {}: {plan_desc}", tbl.name)];
-                if scan::count_column(q, &tbl).is_some() {
-                    lines[0] = format!("ACCESS {}: TABLE_COUNT", tbl.name);
+                if scan::count_column(q, &tbl, &plan).is_some() {
+                    if q.filter.is_some() {
+                        lines.push("STREAM COUNT".into());
+                    } else {
+                        lines[0] = format!("ACCESS {}: TABLE_COUNT", tbl.name);
+                    }
                 } else if let Some(order) = scan::page_order(q, &tbl, &plan) {
                     lines.push(format!("STREAM PAGE {order:?}"));
                 } else if !q.order_by.is_empty() {
@@ -3154,8 +3159,48 @@ impl Engine {
         let mut returned = Vec::new();
         let mut affected = 0;
         let mut last_insert_id = None;
-        for fields in &q.rows {
-            if let Some(row) = self.put_row(session, &tbl, q, fields, params)? {
+        // Materialize the source before writing, including for self-inserts.
+        // Conflicts and row validation use the ordinary transactional PUT path.
+        let selected = if let Some((targets, source)) = &q.source {
+            let QueryResult::Rows { columns, rows, .. } = self.exec_get(session, source, params)?
+            else {
+                return Err(HpqlError::Storage("expected rows for PUT source".into()));
+            };
+            let mut seen = std::collections::HashSet::new();
+            if targets.len() != columns.len()
+                || targets
+                    .iter()
+                    .any(|name| !seen.insert(name) || !tbl.columns.iter().any(|c| &c.name == name))
+            {
+                return Err(HpqlError::Storage("invalid PUT source column list".into()));
+            }
+            Some((targets, rows))
+        } else {
+            None
+        };
+        let literals = q.rows.iter().map(|fields| {
+            let mut incoming = RowMap::new();
+            for (name, expr) in fields {
+                if incoming
+                    .insert(name.clone(), eval_expr(expr, None, params)?)
+                    .is_some()
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "duplicate column `{name}` in PUT on table `{}`",
+                        tbl.name
+                    )));
+                }
+            }
+            Ok(incoming)
+        });
+        let projected = selected.into_iter().flat_map(|(targets, rows)| {
+            rows.into_iter().map(move |row| {
+                charge(targets.len() * 96, targets.len())?;
+                Ok(targets.iter().cloned().zip(row.values).collect::<RowMap>())
+            })
+        });
+        for incoming in literals.chain(projected) {
+            if let Some(row) = self.put_row(session, &tbl, q, incoming?, params)? {
                 if affected == 0 {
                     last_insert_id = match row.get(&pk_col.name) {
                         Some(Value::I64(n)) => Some(*n),
@@ -3189,8 +3234,7 @@ impl Engine {
         db: &str,
         tbl: &TableDef,
         q: &PutQuery,
-        fields: &[(String, Expr)],
-        params: &Params,
+        mut incoming: RowMap,
     ) -> Result<(RowMap, Option<i64>), HpqlError> {
         let pk_col = Self::pk_col(tbl)?;
         if let Some(oc) = &q.on_conflict {
@@ -3203,17 +3247,6 @@ impl Engine {
                 }
             }
         }
-        let mut incoming = RowMap::new();
-        for (col_name, expr) in fields {
-            let val = eval_expr(expr, None, params)?;
-            if incoming.insert(col_name.clone(), val).is_some() {
-                return Err(HpqlError::Storage(format!(
-                    "duplicate column `{col_name}` in PUT on table `{}`",
-                    tbl.name
-                )));
-            }
-        }
-
         // Validate and coerce non-PK columns first so malformed rows never consume
         // or advance AUTO_INCREMENT sequences.
         let mut row = RowMap::new();
@@ -3241,12 +3274,11 @@ impl Engine {
         session: &mut Session,
         tbl: &TableDef,
         q: &PutQuery,
-        fields: &[(String, Expr)],
+        incoming: RowMap,
         params: &Params,
     ) -> Result<Option<RowMap>, HpqlError> {
         let pk_col = Self::pk_col(tbl)?;
-        let (row, explicit_auto_id) =
-            self.build_put_row(&session.database, tbl, q, fields, params)?;
+        let (row, explicit_auto_id) = self.build_put_row(&session.database, tbl, q, incoming)?;
 
         let pk_val = row
             .get(&pk_col.name)
@@ -3301,7 +3333,7 @@ impl Engine {
                         session.view(self),
                         &session.database,
                         tbl,
-                        &conflict.row,
+                        (&conflict.row, &row),
                         updates,
                         params,
                     )?;
@@ -3344,19 +3376,43 @@ impl Engine {
         view: &dyn ReadView,
         db: &str,
         tbl: &TableDef,
-        old: &RowMap,
+        (old, incoming): (&RowMap, &RowMap),
         updates: &[(String, Expr)],
         params: &Params,
     ) -> Result<RowMap, HpqlError> {
         let mut merged = old.clone();
         for (col_name, expr) in updates {
-            let val = eval_expr(expr, Some(&merged), params)?;
+            // VALUES(col) on the right of an upsert assignment refers to
+            // this tuple's coerced value, even after earlier assignments.
+            let val = if let Expr::FuncCall {
+                name,
+                args,
+                distinct: false,
+            } = expr
+                && name.eq_ignore_ascii_case("values")
+                && let [Expr::Col(col)] = args.as_slice()
+                && col.qualifier.is_none()
+            {
+                incoming
+                    .get(&col.name)
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!("unknown incoming column `{}`", col.name))
+                    })?
+                    .clone()
+            } else {
+                eval_expr(expr, Some(&merged), params)?
+            };
             let col_def = tbl
                 .columns
                 .iter()
                 .find(|c| &c.name == col_name)
                 .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
+            if col_def.primary_key && old.get(col_name) != Some(&coerced) {
+                return Err(HpqlError::Storage(
+                    "upsert cannot change a primary key".into(),
+                ));
+            }
             merged.insert(col_name.clone(), coerced);
         }
         self.verify_foreign_keys(view, db, tbl, &merged)?;
@@ -3603,8 +3659,13 @@ impl Engine {
         params: &Params,
         outer_allow_scan: bool,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, &q.table)?;
         let effective_scan = q.allow_scan || outer_allow_scan;
+        if let Some(source) = &q.derived {
+            let input =
+                self.exec_get_with_outer(session, &source.query, None, params, effective_scan)?;
+            return derived::execute(input, q, &source.counters, params);
+        }
+        let tbl = self.get_table(&session.database, &q.table)?;
         let mut plan = Self::plan_access(
             &tbl,
             outer_row,
@@ -3618,8 +3679,10 @@ impl Engine {
         if outer_row.is_none() {
             self.refine_near(session, &tbl, &mut plan, q, params)?;
         }
-        if let Some(column) = scan::count_column(q, &tbl) {
-            return self.table_count(session, q, column);
+        if outer_row.is_none()
+            && let Some(column) = scan::count_column(q, &tbl, &plan)
+        {
+            return self.table_count(session, &tbl, q, column, &plan, params);
         }
         let page = if outer_row.is_none() {
             scan::page_order(q, &tbl, &plan)
@@ -3628,6 +3691,10 @@ impl Engine {
         };
         let mut rows = if let Some(order) = page {
             self.read_page(session, &tbl, q, &plan, order, params)?
+        } else if outer_row.is_none()
+            && let Some(base) = self.prefilter(session, &tbl, q, &plan, params)?
+        {
+            base
         } else {
             self.fetch_candidates(session, &tbl, &plan, Some(q), outer_row.is_none(), params)?
         };
@@ -4159,6 +4226,9 @@ impl Engine {
                     self.eval_expr_with_subquery(session, right, row, params, allow_scan, cache)?;
                 Ok(as_tribool(&eval_binary_values(&l, *op, &r)?))
             }
+            Expr::FuncCall { .. } if expr_has_subquery(expr) => Ok(as_tribool(
+                &self.eval_expr_with_subquery(session, expr, row, params, allow_scan, cache)?,
+            )),
             _ => Ok(as_tribool(&eval_expr(expr, Some(row), params)?)),
         }
     }
@@ -4295,6 +4365,33 @@ impl Engine {
         allow_scan: bool,
         cache: Option<&mut subquery::SubqueryCache>,
     ) -> Result<Value, HpqlError> {
+        let mut cache = cache;
+        if let Expr::FuncCall { name, args, .. } = expr
+            && (name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("ifnull"))
+        {
+            return first_non_null(args, |e| {
+                self.eval_expr_with_subquery(
+                    session,
+                    e,
+                    row,
+                    params,
+                    allow_scan,
+                    cache.as_deref_mut(),
+                )
+            });
+        }
+        if let Expr::Binary { left, op, right } = expr {
+            return eval_binary_with(left, *op, right, &mut |e| {
+                self.eval_expr_with_subquery(
+                    session,
+                    e,
+                    row,
+                    params,
+                    allow_scan,
+                    cache.as_deref_mut(),
+                )
+            });
+        }
         if let Expr::ScalarSubquery(sub) = expr {
             let key = std::ptr::from_ref(sub.as_ref()) as usize;
             if let Some(c) = cache.as_deref()
@@ -4621,6 +4718,7 @@ impl Engine {
         let candidates = self.fetch_candidates(session, &tbl, &plan, None, true, params)?;
 
         let mut updated_rows = Vec::new();
+        let mut last_insert_id = None;
         let mut affected = 0;
         let caller = self.session_user_snapshot(session)?;
         let incoming_fks = if candidates.is_empty() {
@@ -4636,7 +4734,9 @@ impl Engine {
                 old.get(&pk_col.name)
                     .ok_or_else(|| HpqlError::Storage("missing primary key".to_owned()))?,
             );
-            let new_row = self.apply_update_assignments(session, &tbl, &old, q, params)?;
+            let (new_row, assigned_id) =
+                self.apply_update_assignments(session, &tbl, &old, q, params)?;
+            last_insert_id = assigned_id.or(last_insert_id);
             self.verify_foreign_keys(session.view(self), &session.database, &tbl, &new_row)?;
             let db = session.database.clone();
             Self::write_row_with_indexes(
@@ -4670,7 +4770,7 @@ impl Engine {
                 rows: Vec::new(),
                 next_cursor: None,
                 affected,
-                last_insert_id: None,
+                last_insert_id,
             })
         } else {
             let (columns, projected) = self.project_rows(
@@ -4687,7 +4787,7 @@ impl Engine {
                 rows: projected,
                 next_cursor: None,
                 affected,
-                last_insert_id: None,
+                last_insert_id,
             })
         }
     }
@@ -4699,15 +4799,38 @@ impl Engine {
         old: &RowMap,
         q: &UpdateQuery,
         params: &Params,
-    ) -> Result<RowMap, HpqlError> {
+    ) -> Result<(RowMap, Option<i64>), HpqlError> {
         let mut new_row = old.clone();
+        let mut last_insert_id = None;
         for (col_name, expr) in &q.assignments {
             let col_def = tbl
                 .columns
                 .iter()
                 .find(|c| &c.name == col_name)
                 .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
-            let val = if matches!(expr, Expr::ScalarSubquery(_)) {
+            // Return the ID from the same atomic update that advanced the
+            // sequence. A separate read can observe a different writer.
+            let val = if let Expr::FuncCall {
+                name,
+                distinct: false,
+                args,
+            } = expr
+                && name.eq_ignore_ascii_case("last_insert_id")
+                && let [arg] = args.as_slice()
+            {
+                let id = match eval_expr(arg, Some(&new_row), params)? {
+                    Value::I64(n) if n >= 0 => n,
+                    Value::I32(n) if n >= 0 => i64::from(n),
+                    _ => {
+                        return Err(HpqlError::TypeMismatch {
+                            expected: "nonnegative integer".into(),
+                            actual: "invalid LAST_INSERT_ID argument".into(),
+                        });
+                    }
+                };
+                last_insert_id = Some(id);
+                Value::I64(id)
+            } else if matches!(expr, Expr::ScalarSubquery(_)) {
                 // Qualify the outer columns separately. They must never be
                 // written to the row, and the query must see staged changes.
                 charge(row_bytes(&new_row), 1)?;
@@ -4720,7 +4843,7 @@ impl Engine {
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
             new_row.insert(col_name.clone(), coerced);
         }
-        Ok(new_row)
+        Ok((new_row, last_insert_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5477,7 +5600,11 @@ fn is_session_meta_stmt(stmt: &Statement) -> bool {
 /// Returns true if a statement (including any nested subquery) uses `FOR UPDATE`.
 pub fn statement_has_for_update(stmt: &Statement) -> bool {
     fn query_has_for_update(q: &GetQuery) -> bool {
-        if q.for_update {
+        if q.for_update
+            || q.derived
+                .as_ref()
+                .is_some_and(|s| query_has_for_update(&s.query))
+        {
             return true;
         }
         if q.joins.iter().any(|j| {
@@ -5487,6 +5614,7 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
         }
         if q.filter.as_ref().is_some_and(expr_has_for_update)
             || q.having.as_ref().is_some_and(expr_has_for_update)
+            || q.group_by.iter().any(expr_has_for_update)
         {
             return true;
         }
@@ -5520,6 +5648,7 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                     .any(|(c, r)| expr_has_for_update(c) || expr_has_for_update(r))
                     || else_expr.as_deref().is_some_and(expr_has_for_update)
             }
+            Expr::GroupConcat(group) => group.expressions().any(expr_has_for_update),
             Expr::FuncCall { args, .. } => args.iter().any(expr_has_for_update),
             Expr::Exists { filter, .. } => filter.as_deref().is_some_and(expr_has_for_update),
             _ => false,
@@ -5532,11 +5661,15 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                 || q.assignments.iter().any(|(_, e)| expr_has_for_update(e))
         }
         Statement::Delete(q) => expr_has_for_update(&q.filter),
-        Statement::Put(q) => q
-            .rows
-            .iter()
-            .flat_map(|r| r.iter())
-            .any(|(_, e)| expr_has_for_update(e)),
+        Statement::Put(q) => {
+            q.source
+                .as_ref()
+                .is_some_and(|(_, source)| query_has_for_update(source))
+                || q.rows
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .any(|(_, e)| expr_has_for_update(e))
+        }
         _ => false,
     }
 }
@@ -5739,6 +5872,7 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
     // Descend through scalar wrappers while keeping subqueries in their own scope.
     fn aggregate(expr: &Expr) -> bool {
         match expr {
+            Expr::GroupConcat(_) => true,
             Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
                 "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => true,
                 _ => args.iter().any(aggregate),
@@ -5814,6 +5948,7 @@ fn eval_aggregate_expr(
                 None => Ok(Value::Null),
             }
         }
+        Expr::GroupConcat(group) => group::concatenate(group, bucket, params),
         Expr::FuncCall {
             name,
             distinct,
@@ -5838,6 +5973,7 @@ fn eval_aggregate_func(
         "COALESCE" | "IFNULL" => {
             first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, params))
         }
+        "ROUND" => crate::eval::eval_round(args, |arg| eval_aggregate_expr(arg, bucket, params)),
         "COUNT" => eval_count_aggregate(distinct, args, bucket, params),
         "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, params),
         "MIN" | "MAX" => {
@@ -5952,7 +6088,10 @@ fn eval_sum_avg_aggregate(
     let mut floating = None;
     let mut count = 0_u64;
     for r in bucket {
-        let val = eval_expr(arg, Some(r), params)?;
+        let val = match eval_expr(arg, Some(r), params)? {
+            Value::Bool(v) => Value::I64(i64::from(v)),
+            other => other,
+        };
         if !matches!(
             val,
             Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
@@ -6208,6 +6347,7 @@ fn expr_has_qualifier(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             expr_has_qualifier(expr) || list.iter().any(expr_has_qualifier)
         }
+        Expr::GroupConcat(group) => group.expressions().any(expr_has_qualifier),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_qualifier),
         Expr::Case {
             branches,
@@ -6262,6 +6402,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
         }
+        Expr::GroupConcat(group) => group.expressions().any(expr_has_subquery),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_subquery),
         Expr::Case {
             branches,

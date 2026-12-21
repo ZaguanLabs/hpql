@@ -144,11 +144,11 @@ drop_table_stmt = "DROP" "TABLE" [ "IF" "EXISTS" ] ident ;
 
 dml_stmt        = get_stmt | put_stmt | update_stmt | delete_stmt ;
 
-get_stmt        = "GET" [ "DISTINCT" ] ident [ [ "AS" ] ident ] [ "SCAN" ]
+get_stmt        = "GET" [ "DISTINCT" ] ( ident | derived_source ) [ [ "AS" ] ident ] [ "SCAN" ]
                   { join_clause }
                   [ "WHERE" expr ]
                   [ near_clause ]
-                  [ "GROUP" "BY" col_ref { "," col_ref } ]
+                  [ "GROUP" "BY" expr { "," expr } [ "WITH" "ROLLUP" ] ]
                   [ "HAVING" expr ]
                   [ "ORDER" "BY" order_item { "," order_item } ]
                   [ "AFTER" ( param | string_lit ) ]
@@ -157,7 +157,9 @@ get_stmt        = "GET" [ "DISTINCT" ] ident [ [ "AS" ] ident ] [ "SCAN" ]
                   [ "FOR" "UPDATE" ]
                   [ "SELECT" select_item { "," select_item } ] ;
 
-join_clause     = ( "INNER" | "LEFT" ) "JOIN" ident [ ident ] "ON" expr ;
+derived_source  = { "(" "SELECT" "@" ident ":=" "0" ")" [ "AS" ] ident "," }
+                  "(" get_stmt ")" ;
+join_clause     = [ "INNER" | "LEFT" ] "JOIN" ( ident | "(" get_stmt ")" ) [ [ "AS" ] ident ] "ON" expr ;
 near_clause     = "NEAR" "(" ident "," ( param | vec_lit ) "," "LIMIT" ( int_lit | param ) ")" ;
 order_item      = expr [ "ASC" | "DESC" ] ;
 
@@ -171,7 +173,8 @@ nested_opts     = [ "WHERE" expr ] [ "ORDER" "BY" order_item { "," order_item } 
 put_row         = "{" field_assign { "," field_assign } [ "," ] "}" ;
 put_stmt        = "PUT" ident put_row { "," put_row }
                   [ on_conflict_clause ]
-                  [ return_clause ] ;
+                  [ return_clause ]
+                | "PUT" ident "(" ident { "," ident } ")" "FROM" get_stmt ;
 
 on_conflict_clause = "ON" "CONFLICT" [ "(" ident { "," ident } ")" ]
                      ( "NOTHING" | "UPDATE" "{" field_assign { "," field_assign } [ "," ] "}" ) ;

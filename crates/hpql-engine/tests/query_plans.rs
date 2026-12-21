@@ -69,6 +69,77 @@ fn database() -> (Engine, Session) {
 }
 
 #[test]
+fn derived_rankings_are_ordered_capped_and_local_to_the_query() {
+    let (db, mut s) = database();
+    let sql = "GET (GET (SELECT @c:=0) init,
+                  (GET events SCAN ORDER BY id DESC SELECT id) actual
+                  SELECT CASE WHEN @c=3 THEN 3 ELSE @c:=@c+1 END AS pos, actual.id) ranked
+               GROUP BY pos ORDER BY pos SELECT pos, COUNT(*), SUM(id);";
+    for _ in 0..2 {
+        assert_eq!(numbers(run(&db, &mut s, sql)), [1, 1, 7, 2, 1, 6, 3, 5, 15]);
+    }
+    assert!(parse_statement("GET events SCAN SELECT @c;").is_err());
+    assert!(parse_statement(&sql.replace("@c:=0", "@c:=1")).is_err());
+    assert!(parse_statement(&sql.replace("@c+1", "@c+2")).is_err());
+}
+
+#[test]
+fn rollup_recomputes_distinct_counts_at_each_level() {
+    use Value::I64;
+    let (db, mut s) = database();
+    let sql = "GET events SCAN GROUP BY repo_id, label WITH ROLLUP
+               SELECT repo_id, kind+1 AS label, COUNT(DISTINCT tick), COUNT(*);";
+    let rows = page(run(&db, &mut s, sql)).0;
+    assert_eq!(rows.len(), 9);
+    assert!(rows.contains(&vec![I64(7), I64(3), I64(2), I64(2)]));
+    assert!(rows.contains(&vec![I64(7), Null, I64(3), I64(5)]));
+    assert!(rows.contains(&vec![Null, Null, I64(5), I64(7)]));
+}
+
+#[test]
+fn archive_expressions_handle_ranges_time_and_fractional_metrics() {
+    let (db, mut s) = database();
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET events SCAN WHERE tick NOT BETWEEN 15 AND 25 ORDER BY id SELECT id;"
+        )),
+        [6, 7]
+    );
+    let rows = page(run(&db, &mut s,
+        "GET events WHERE repo_id=7 SELECT ROUND(SUM(CASE WHEN ABS(tick-20)>4 THEN 0 ELSE 1 FDIV 3 * tick END),2), FLOOR(1 FDIV 2), 1 FDIV 0, ABS(NULL), CHAR_LENGTH('å文');")).0;
+    assert_eq!(
+        rows,
+        [vec![
+            Value::F64(6.67),
+            Value::F64(0.0),
+            Null,
+            Null,
+            Value::I64(2)
+        ]]
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE timings { id i64 PRIMARY KEY, ts timestamp };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT timings {id: 1, ts: '2026-12-19 23:59:59'};",
+    );
+    assert_eq!(
+        numbers(run(
+            &db,
+            &mut s,
+            "GET timings SCAN GROUP BY label SELECT HOUR(ts + INTERVAL 1 SECOND) AS label, COUNT(*);"
+        )),
+        [0, 1]
+    );
+}
+
+#[test]
 fn ordered_index_pages_respect_prefix_filter_ties_and_offset() {
     let (db, mut s) = database();
     let sql = "GET events e WHERE e.repo_id = 7 AND e.kind != 3 ORDER BY e.tick DESC, e.id DESC LIMIT 2 OFFSET 1 SELECT e.id;";
@@ -1035,4 +1106,124 @@ fn indexed_near_is_bounded_even_if_empty_or_underfilled() {
             .unwrap();
         assert_eq!(numbers(got), expected);
     }
+}
+
+#[test]
+fn filtered_counts_stream_aliases_without_retaining_each_candidate() {
+    let (db, mut s) = database();
+    run(
+        &db,
+        &mut s,
+        "TABLE clicks {id i64 PRIMARY KEY,site i32,tick i64,INDEX site_time(site,tick)};",
+    );
+    let rows = (0..128)
+        .map(|id| format!("{{id:{id},site:{},tick:{id}}}", id % 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&db, &mut s, &format!("PUT clicks {rows};"));
+    let limits = QueryLimits::new(16 * 1024, 16 * 1024, 100_000);
+    for (sql, expected) in [
+        (
+            "GET clicks AS c WHERE c.site IN (1,1) AND c.tick >= 100 SELECT COUNT(*) AS hits;",
+            14,
+        ),
+        ("GET clicks WHERE site=0 AND tick>=100 SELECT COUNT(*);", 14),
+        ("GET clicks SCAN WHERE tick>=100 SELECT COUNT(*);", 28),
+        (
+            "GET clicks WHERE site IN (0,1,1) AND tick>=100 SELECT COUNT(*);",
+            28,
+        ),
+    ] {
+        assert!(plan(&db, sql).contains("STREAM COUNT"));
+        assert_eq!(
+            numbers(
+                db.execute_limited(
+                    &mut s,
+                    &parse_statement(sql).unwrap(),
+                    &Params::new(),
+                    &limits
+                )
+                .unwrap()
+            ),
+            vec![expected]
+        );
+    }
+    let sql = parse_statement("GET clicks SCAN WHERE tick>=100 SELECT COUNT(*);").unwrap();
+    let work = QueryLimits::new(16 * 1024, 16 * 1024, 20);
+    assert!(matches!(
+        db.execute_limited(&mut s, &sql, &Params::new(), &work),
+        Err(HpqlError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn report_chunks_sort_by_numeric_suffix_with_local_if_bindings() {
+    let (db, mut s) = database();
+    run(
+        &db,
+        &mut s,
+        "TABLE chunks { id i64 PRIMARY KEY, name str };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT chunks {id: 1, name: 'part_10_next'}, {id: 2, name: 'part'}, {id: 3, name: 'part_2'}, {id: 4, name: 'part_chunk_7'};",
+    );
+    let sql = "GET chunks SCAN ORDER BY CAST(IF(
+        (@id := SUBSTRING(SUBSTRING(name, IF(SUBSTRING(name, 5, 7) = '_chunk_', 12, 6)), 1,
+          IF((@pos := LOCATE('_', SUBSTRING(name, IF(SUBSTRING(name, 5, 7) = '_chunk_', 12, 6))) - 1) < 0, LENGTH(name), @pos)))
+          = '', -1, @id) AS SIGNED) ASC SELECT id;";
+    assert_eq!(numbers(run(&db, &mut s, sql)), [2, 3, 4, 1]);
+    let row = page(run(&db, &mut s, "GET chunks WHERE id=2 SELECT SUBSTRING('téλ', -2, 1), LOCATE('λ','téλ'), LENGTH('téλ'), CHAR_LENGTH('téλ'), SUBSTRING(null, 2), IF(0, 1/0, 5), CAST(' -12_next' AS SIGNED);")).0;
+    assert_eq!(
+        row[0],
+        [
+            Value::Str("é".into()),
+            Value::I64(3),
+            Value::I64(5),
+            Value::I64(3),
+            Null,
+            Value::I64(5),
+            Value::I64(-12)
+        ]
+    );
+    assert!(parse_statement("GET chunks SELECT IF((@x := id) = 1, 0, @y);").is_err());
+    assert!(parse_statement("GET chunks SELECT @x;").is_err());
+}
+
+#[test]
+fn composite_join_probes_preserve_primary_order_and_residuals() {
+    let (db, mut s) = database();
+    run(
+        &db,
+        &mut s,
+        "TABLE metrics { id i64 PRIMARY KEY, bucket u32, name str, UNIQUE by_bucket(bucket, name) };",
+    );
+    run(
+        &db,
+        &mut s,
+        "PUT metrics {id: 20, bucket: 7, name: 'a'}, {id: 10, bucket: 7, name: 'z'}, {id: 15, bucket: 7, name: 'skip'};",
+    );
+    let more = (100..500)
+        .map(|id| format!("{{id:{id},bucket:{id},name:'other'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&db, &mut s, &format!("PUT metrics {more};"));
+    let sql = "GET events e LEFT JOIN metrics m ON m.bucket=e.repo_id AND m.name!='skip' WHERE e.id=1 SELECT m.id;";
+    assert!(plan(&db, sql).contains("LOOKUP by_bucket"));
+    let limits = QueryLimits::new(32768, 32768, 300);
+    let joined = db
+        .execute_limited(
+            &mut s,
+            &parse_statement(sql).unwrap(),
+            &Params::new(),
+            &limits,
+        )
+        .unwrap();
+    assert_eq!(numbers(joined), [10, 20]);
+    let multiple = "GET events e SCAN LEFT JOIN metrics m ON m.bucket=e.repo_id AND m.name!='skip' WHERE e.id IN (1,6) SELECT m.id;";
+    assert_eq!(
+        page(run(&db, &mut s, multiple)).0,
+        [vec![Value::I64(10)], vec![Value::I64(20)], vec![Null]]
+    );
 }

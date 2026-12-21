@@ -46,7 +46,7 @@ fn lookup_any<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a Column
 }
 
 pub(super) fn has_index(tbl: &TableDef, column: &str) -> bool {
-    lookup(tbl, column).is_some()
+    lookup_any(tbl, column).is_some()
 }
 
 fn compatible_for_probe(target: &ColumnType, value: &Value) -> bool {
@@ -155,7 +155,11 @@ pub(super) fn candidates(
     left: &ColRef,
     right: &ColRef,
 ) -> Result<Option<Vec<RowMap>>, HpqlError> {
-    let Some((access, target)) = lookup(table, &right.name) else {
+    let (access, target, composite) = if let Some((index, ty)) = lookup(table, &right.name) {
+        (index, ty, false)
+    } else if let Some((index, ty)) = lookup_any(table, &right.name) {
+        (index, ty, true)
+    } else {
         return Ok(None);
     };
     let mut keys = HashSet::new();
@@ -173,7 +177,23 @@ pub(super) fn candidates(
         }
     }
     let key_vec: Vec<Vec<u8>> = keys.into_iter().collect();
-    fetch(view, db, table, &access, &key_vec).map(Some)
+    let mut matched = fetch(view, db, table, &access, &key_vec)?;
+    // A composite prefix is ordered by the remaining index columns. Restore
+    // the table scan's PK order within each hash bucket before applying ON,
+    // so duplicate matches and LIMIT retain their original encounter order.
+    if composite && matched.len() > 1 {
+        let pk = &Engine::pk_col(table)?.name;
+        let n = matched.len();
+        charge(n.saturating_mul(64), n.saturating_mul(n.ilog2() as usize))?;
+        for row in &matched {
+            let value = row
+                .get(pk)
+                .ok_or_else(|| HpqlError::Storage("missing primary key".into()))?;
+            charge(heap_bytes(value).saturating_mul(2), 1)?;
+        }
+        matched.sort_by_cached_key(|row| encode_key_value(&row[pk]));
+    }
+    Ok(Some(matched))
 }
 
 pub(super) fn children(
@@ -381,7 +401,7 @@ impl Engine {
             && let Some((_, right)) = self.join_equality(session, q, base, join)?
         {
             let table = self.get_table(&session.database, &join.table)?;
-            if let Some((access, _)) = lookup(&table, &right.name) {
+            if let Some((access, _)) = lookup_any(&table, &right.name) {
                 let key = match access {
                     Lookup::Primary => "PRIMARY".into(),
                     Lookup::Secondary(name, _) => name,

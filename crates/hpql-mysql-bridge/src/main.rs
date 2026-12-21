@@ -4,8 +4,10 @@
 //! that lets unmodified SQL applications (e.g., Gitea, `mysql` CLI, PHP PDO) connect
 //! over a Unix socket or TCP and run directly on `hpqld`.
 
+mod named_locks;
 mod protocol;
 mod session;
+mod text;
 mod translate;
 
 use std::path::PathBuf;

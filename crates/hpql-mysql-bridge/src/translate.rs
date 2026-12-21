@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 /// Execution plan produced from an incoming `MySQL` SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqlPlan {
+    NamedLock(crate::named_locks::LockCall),
     TooComplex,
     /// No-op session/metadata command (`SET NAMES`, `SET AUTOCOMMIT=1`, table charset/engine hints).
     OkNoOp,
@@ -73,7 +74,7 @@ pub(crate) const MAX_SQL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ALLOWED_PACKET_STR: &str = "8388608";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SegmentKind {
+pub(crate) enum SegmentKind {
     Code,
     SingleQuoted,
     DoubleQuoted,
@@ -82,10 +83,10 @@ enum SegmentKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Segment {
-    kind: SegmentKind,
-    start: usize,
-    end: usize,
+pub(crate) struct Segment {
+    pub kind: SegmentKind,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Validates an unquoted SQL identifier before interpolating it inside backticks.
@@ -116,14 +117,14 @@ fn parse_single_ident(raw: &str) -> Option<String> {
     validate_ident(ident).map(str::to_owned)
 }
 
-fn scan_quoted(sql: &str, bytes: &[u8], start: usize) -> usize {
+fn scan_quoted(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += 1;
             if i < bytes.len() {
-                i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += 1;
             }
         } else if bytes[i] == quote {
             if bytes.get(i + 1) == Some(&quote) {
@@ -164,7 +165,10 @@ fn scan_line_comment(bytes: &[u8], mut i: usize) -> usize {
 /// Tokenizes `sql` into contiguous non-overlapping UTF-8 byte ranges so quotes and comments
 /// are never misinterpreted as SQL syntax.
 fn scan_sql_segments(sql: &str) -> Vec<Segment> {
-    let bytes = sql.as_bytes();
+    scan_bytes(sql.as_bytes())
+}
+
+pub(crate) fn scan_bytes(bytes: &[u8]) -> Vec<Segment> {
     let mut segs = Vec::new();
     let mut i = 0;
 
@@ -172,11 +176,11 @@ fn scan_sql_segments(sql: &str) -> Vec<Segment> {
         let start = i;
         let kind = match bytes[i] {
             b'\'' => {
-                i = scan_quoted(sql, bytes, start);
+                i = scan_quoted(bytes, start);
                 SegmentKind::SingleQuoted
             }
             b'"' => {
-                i = scan_quoted(sql, bytes, start);
+                i = scan_quoted(bytes, start);
                 SegmentKind::DoubleQuoted
             }
             b'`' => {
@@ -376,6 +380,18 @@ fn plan_checked_sql(raw_sql: &str) -> SqlPlan {
         );
     }
 
+    // The first keyword can be followed by a line break or a tab. Normalize
+    // only that boundary so literal data, comments and offsets stay intact.
+    let normalized;
+    let trimmed = if let Some((verb, tail)) = trimmed.split_once(['\n', '\t', '\r'])
+        && !verb.contains(' ')
+        && verb.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        normalized = format!("{verb} {tail}");
+        normalized.as_str()
+    } else {
+        trimmed
+    };
     let upper = trimmed.to_ascii_uppercase();
 
     // 1. Transaction control & session no-ops
@@ -506,6 +522,9 @@ fn match_info_schema(trimmed: &str) -> Option<SqlPlan> {
 
 fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
     let body = sql.get(6..)?.trim();
+    if let Some(call) = crate::named_locks::LockCall::parse(body) {
+        return Some(SqlPlan::NamedLock(call));
+    }
     let items = split_top_level_csv(body);
     let mut columns = Vec::with_capacity(items.len());
     let mut values = Vec::with_capacity(items.len());
@@ -602,6 +621,11 @@ fn translate_dml_or_ddl(q: &str) -> SqlPlan {
 
 fn translate_select(q: &str) -> Option<String> {
     let after_select = q.get(6..)?.trim();
+    // SQL_NO_CACHE only controls the MariaDB result cache.
+    let after_select = match after_select.split_once(char::is_whitespace) {
+        Some((word, rest)) if word.eq_ignore_ascii_case("SQL_NO_CACHE") => rest.trim_start(),
+        _ => after_select,
+    };
     let (distinct, after_distinct) = if after_select
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("DISTINCT "))
@@ -628,7 +652,21 @@ fn translate_select(q: &str) -> Option<String> {
 
 fn normalize_select_cols(cols: &str) -> String {
     // Replace MySQL `COUNT(1)` -> `COUNT(*)` cleanly outside quotes/comments.
-    replace_case_insensitive_code(cols, "COUNT(1)", "COUNT(*)")
+    let normalized = replace_case_insensitive_code(cols, "COUNT(1)", "COUNT(*)");
+    // SQL division of two integer metrics retains the fractional part.
+    if !normalized.contains('/') {
+        return normalized;
+    }
+    let mut out = String::new();
+    for segment in scan_sql_segments(&normalized) {
+        let part = &normalized[segment.start..segment.end];
+        if segment.kind == SegmentKind::Code {
+            out.push_str(&part.replace('/', " FDIV "));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 fn normalize_from_rest(rest: &str) -> String {
@@ -636,9 +674,120 @@ fn normalize_from_rest(rest: &str) -> String {
     // implicit comma-joins `tbl1, tbl2` -> `tbl1 INNER JOIN tbl2 ON true`,
     // and MySQL `LIMIT offset, count` -> `LIMIT count OFFSET offset`.
     let mut s = replace_case_insensitive_code(rest, "LEFT OUTER JOIN", "LEFT JOIN");
-    s = rewrite_implicit_comma_join(&s);
+    if let Some(unhinted) = without_index_hint(&s) {
+        s = unhinted;
+    }
+    if let Some(expanded) = rewrite_using(&s) {
+        s = expanded;
+    }
+    if !s.starts_with('(') {
+        s = rewrite_implicit_comma_join(&s);
+    }
     s = rewrite_mysql_limit_comma(&s);
-    s
+    reduce_right_join(&s).unwrap_or(s)
+}
+
+/// A mandatory comparison on the left input discards every unmatched
+/// right-hand row. Keep the original table order and indexed lookups.
+fn reduce_right_join(rest: &str) -> Option<String> {
+    use hpql_lang::ast::{BinOp, Expr};
+
+    fn rejects_null(expr: &Expr, lhs: &str) -> bool {
+        let Expr::Binary { left, op, right } = expr else {
+            return false;
+        };
+        match op {
+            BinOp::And => rejects_null(left, lhs) || rejects_null(right, lhs),
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                matches!(left.as_ref(), Expr::Col(col) if col.qualifier.as_deref() == Some(lhs))
+            }
+            _ => false,
+        }
+    }
+
+    let right = find_top_level_kw(rest, "RIGHT")?;
+    let join = find_top_level_kw(rest, "JOIN")?;
+    if !rest.get(right + 5..join)?.trim().is_empty() {
+        return None;
+    }
+    let candidate = format!("{}INNER {}", &rest[..right], &rest[join..]);
+    let hpql_lang::Statement::Get(q) =
+        hpql_lang::parse_statement(&format!("GET {candidate} SELECT *;")).ok()?
+    else {
+        return None;
+    };
+    let lhs = q.alias.as_deref().unwrap_or(&q.table);
+    if q.joins
+        .iter()
+        .any(|j| j.alias.as_deref().unwrap_or(&j.table) == lhs)
+    {
+        return None;
+    }
+    rejects_null(q.filter.as_ref()?, lhs).then_some(candidate)
+}
+
+/// Index hints only affect `MySQL`'s planner. HPQL chooses its own index.
+fn without_index_hint(rest: &str) -> Option<String> {
+    let (_, suffix) = next_ident_token(rest)?;
+    let hint = suffix.trim_start();
+    let (kind, tail) = hint.split_once(char::is_whitespace)?;
+    if !["FORCE", "USE", "IGNORE"]
+        .iter()
+        .any(|k| kind.eq_ignore_ascii_case(k))
+    {
+        return None;
+    }
+    let (keyword, body) = tail.split_once('(')?;
+    if !keyword.trim().eq_ignore_ascii_case("INDEX") && !keyword.trim().eq_ignore_ascii_case("KEY")
+    {
+        return None;
+    }
+    let (keys, after) = extract_balanced_parens(body)?;
+    for key in split_top_level_csv(keys) {
+        parse_single_ident(key)?;
+    }
+    Some(format!(
+        "{} {}",
+        rest[..rest.len() - suffix.len()].trim_end(),
+        after.trim_start()
+    ))
+}
+
+/// Expand a two-table USING clause without guessing the provenance of a
+/// merged column in a chain of joins.
+fn rewrite_using(rest: &str) -> Option<String> {
+    fn qualifier(raw: &str) -> Option<String> {
+        let words: Vec<_> = raw.split_whitespace().collect();
+        match words.as_slice() {
+            [name] | [_, name] => parse_single_ident(name),
+            [_, kw, name] if kw.eq_ignore_ascii_case("AS") => parse_single_ident(name),
+            _ => None,
+        }
+    }
+    let using = find_top_level_kw(rest, "USING")?;
+    let join = find_top_level_kw(&rest[..using], "JOIN")?;
+    let mut lhs = rest[..join].trim_end();
+    if let Some((table, word)) = lhs.rsplit_once(char::is_whitespace)
+        && (word.eq_ignore_ascii_case("INNER") || word.eq_ignore_ascii_case("LEFT"))
+    {
+        lhs = table;
+    }
+    let left = qualifier(lhs)?;
+    let right = qualifier(&rest[join + 4..using])?;
+    let (keys, tail) = extract_balanced_parens(rest[using + 5..].trim_start().strip_prefix('(')?)?;
+    let mut conditions = Vec::new();
+    for key in split_top_level_csv(keys) {
+        let col = parse_single_ident(key)?;
+        conditions.push(format!("`{left}`.`{col}` = `{right}`.`{col}`"));
+        if conditions.len() > 64 {
+            return None;
+        }
+    }
+    Some(format!(
+        "{}ON {}{tail}",
+        &rest[..using],
+        conditions.join(" AND ")
+    ))
 }
 
 /// Rewrites `FROM tbl1, tbl2 WHERE ...` into `tbl1 INNER JOIN tbl2 ON true WHERE ...`.
@@ -812,13 +961,24 @@ fn append_code_without_unquoted_qualifier(
 
 fn translate_insert(q: &str) -> Option<String> {
     let into_pos = find_top_level_kw(q, "INTO")?;
-    if !q[..into_pos].trim().eq_ignore_ascii_case("INSERT") {
+    let prefix = q[..into_pos].trim();
+    let ignore = prefix.eq_ignore_ascii_case("INSERT IGNORE");
+    if !ignore && !prefix.eq_ignore_ascii_case("INSERT") {
         return None;
     }
     let after_into = q.get(into_pos + 4..)?.trim();
     let open_cols = *unquoted_positions(after_into, '(').first()?;
     let table = after_into[..open_cols].trim();
     let (cols_body, after_cols) = extract_balanced_parens(after_into.get(open_cols + 1..)?)?;
+    let tail = after_cols.trim_start();
+    if !ignore && find_top_level_kw(tail, "SELECT") == Some(0) {
+        parse_single_ident(table)?;
+        for col in split_top_level_csv(cols_body) {
+            parse_single_ident(col)?;
+        }
+        let source = translate_select(tail)?;
+        return Some(format!("PUT {table} ({cols_body}) FROM {source}"));
+    }
     let vals_pos = find_top_level_kw(after_cols, "VALUES")?;
     if !after_cols[..vals_pos].trim().is_empty() {
         return None;
@@ -854,15 +1014,26 @@ fn translate_insert(q: &str) -> Option<String> {
             }
             rem = rest.trim_start();
         }
-        if find_top_level_kw(rem, "VALUES").is_some()
-            || split_top_level_csv(rem).iter().any(|assignment| {
-                !matches!(assignment.split_once('='), Some((lhs, rhs))
-                    if !lhs.trim().is_empty() && !rhs.trim().is_empty())
-            })
-        {
-            return None;
+        for assignment in split_top_level_csv(rem) {
+            let (lhs, rhs) = assignment.split_once('=')?;
+            if lhs.trim().is_empty() || rhs.trim().is_empty() {
+                return None;
+            }
+            if let Some(pos) = find_top_level_kw(rhs, "VALUES") {
+                let (name, tail) =
+                    extract_balanced_parens(rhs[pos + 6..].trim_start().strip_prefix('(')?)?;
+                let name = parse_single_ident(name)?;
+                if !rhs[..pos].trim().is_empty()
+                    || !tail.trim().is_empty()
+                    || !cols.iter().any(|col| col.trim_matches('`') == name)
+                {
+                    return None;
+                }
+            }
         }
         conflict = format!(" ON CONFLICT UPDATE {{ {rem} }}");
+    } else if ignore {
+        conflict = " ON CONFLICT NOTHING".into();
     }
 
     if cols_body.len().saturating_mul(tuples.len()) > MAX_SQL_BYTES {
@@ -887,6 +1058,43 @@ fn translate_insert(q: &str) -> Option<String> {
     Some(format!("PUT {table} {}{conflict};", out.join(", ")))
 }
 
+/// HPQL string equality already compares the exact bytes. Retain the single
+/// conditional UPDATE used by session handlers for concurrent writes.
+fn binary_equality(filter: &str) -> Option<String> {
+    use hpql_lang::TokenKind::{Eq, Ident, LParen, Param, QuotedIdent, RParen, StringLit};
+
+    if !filter
+        .as_bytes()
+        .windows(4)
+        .any(|s| s.eq_ignore_ascii_case(b"cast"))
+    {
+        return None;
+    }
+    let tokens = hpql_lang::tokenize(filter).ok()?;
+    let mut out = String::new();
+    let mut copied = 0;
+    for window in tokens.windows(8) {
+        if matches!(&window[0].kind, Ident(s) if s.eq_ignore_ascii_case("CAST"))
+            && window[1].kind == LParen
+            && matches!(window[2].kind, Ident(_) | QuotedIdent(_))
+            && matches!(&window[3].kind, Ident(s) if s.eq_ignore_ascii_case("AS"))
+            && matches!(&window[4].kind, Ident(s) if s.eq_ignore_ascii_case("BINARY"))
+            && window[5].kind == RParen
+            && window[6].kind == Eq
+            && matches!(window[7].kind, Param(_) | StringLit(_))
+        {
+            out.push_str(&filter[copied..window[0].span.start]);
+            out.push_str(&filter[window[2].span.start..window[2].span.end]);
+            copied = window[5].span.end;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&filter[copied..]);
+    Some(out)
+}
+
 fn translate_update(q: &str) -> Option<String> {
     let after_update = q.get(6..)?.trim();
     let set_pos = find_top_level_kw(after_update, "SET")?;
@@ -898,6 +1106,7 @@ fn translate_update(q: &str) -> Option<String> {
         let set_clause = strip_table_qualifier(after_set[..where_pos].trim(), raw_tbl, false);
         let where_clause =
             strip_table_qualifier(after_set.get(where_pos + 5..)?.trim(), raw_tbl, false);
+        let where_clause = binary_equality(&where_clause).unwrap_or(where_clause);
         Some(format!(
             "UPDATE {table} WHERE {where_clause} SET {set_clause};"
         ))
@@ -942,8 +1151,11 @@ fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> 
                     && current
                         .get(pos + 1..)
                         .map(strip_leading_comments)
-                        .and_then(|s| s.get(..7))
-                        .is_some_and(|s| s.eq_ignore_ascii_case("SELECT "))
+                        .is_some_and(|s| {
+                            s.get(..6)
+                                .is_some_and(|verb| verb.eq_ignore_ascii_case("SELECT"))
+                                && s.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+                        })
                 {
                     found_open = Some(pos);
                     break;
@@ -1968,6 +2180,93 @@ mod tests {
     }
 
     #[test]
+    fn right_joins_require_a_null_rejecting_filter_before_reduction() {
+        let from = "conversions c RIGHT JOIN visits v ON c.id=v.id";
+        for filter in [
+            "",
+            " WHERE c.id IS NULL",
+            " WHERE v.id=1",
+            " WHERE c.id=1 OR v.id=2",
+            " WHERE COALESCE(c.id, 0) = 0",
+        ] {
+            assert!(reduce_right_join(&format!("{from}{filter}")).is_none());
+        }
+        let SqlPlan::Hpql(stmt) = plan_sql(&format!(
+            "SELECT ROUND(SUM(1 / c.n * c.revenue), 2) AS total, 'x/y' AS path
+             FROM {from} WHERE c.ts>=? AND v.ts<=c.ts GROUP BY c.id"
+        )) else {
+            panic!("expected translated query")
+        };
+        assert!(
+            stmt.contains("INNER JOIN") && stmt.contains("FDIV") && stmt.contains("'x/y'"),
+            "{stmt}"
+        );
+        hpql_lang::parse_statement(&stmt).unwrap();
+    }
+
+    #[test]
+    fn translates_nested_ranking_with_local_counter() {
+        let SqlPlan::Hpql(stmt) = plan_sql(
+            "SELECT pos, COUNT(*) FROM (
+                SELECT CASE WHEN @c=5 THEN 5 ELSE @c:=@c+1 END AS pos
+                FROM (SELECT @c:=0) init, (SELECT id FROM events ORDER BY id) actual
+            ) ranked GROUP BY pos WITH ROLLUP",
+        ) else {
+            panic!("expected translated query")
+        };
+        hpql_lang::parse_statement(&stmt).unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+
+    #[test]
+    fn translates_using_and_optimizer_hints_outside_literals() {
+        assert_eq!(
+            plan_sql(
+                "SELECT SQL_NO_CACHE distinct `key` FROM locks WHERE UNIX_TIMESTAMP() <= expiry_time"
+            ),
+            SqlPlan::Hpql(
+                "GET DISTINCT locks WHERE UNIX_TIMESTAMP() <= expiry_time SELECT `key`;".into()
+            )
+        );
+        assert_eq!(plan_sql("SELECT access,t2.idsite FROM `access` as t1 JOIN `sites` as t2 USING (idsite) WHERE login = ?"),
+            SqlPlan::Hpql("GET `access` as t1 JOIN `sites` as t2 ON `t1`.`idsite` = `t2`.`idsite` WHERE login = $p1 SELECT access,t2.idsite;".into()));
+        assert_eq!(
+            plan_sql("SELECT id FROM visits FORCE INDEX (by_time) WHERE name = 'USING (id)'"),
+            SqlPlan::Hpql("GET visits WHERE name = 'USING (id)' SELECT id;".into())
+        );
+        assert_eq!(
+            plan_sql("INSERT IGNORE INTO visits (id) VALUES (?)"),
+            SqlPlan::Hpql("PUT visits { id: $p1 } ON CONFLICT NOTHING;".into())
+        );
+        assert_eq!(
+            plan_sql("INSERT INTO visits (id,n) VALUES (?,?) ON DUPLICATE KEY UPDATE n=VALUES(n)"),
+            SqlPlan::Hpql(
+                "PUT visits { id: $p1, n: $p2 } ON CONFLICT UPDATE { n=VALUES(n) };".into()
+            )
+        );
+    }
+
+    #[test]
+    fn session_compare_and_set_preserves_the_original_filter() {
+        assert_eq!(
+            plan_sql("UPDATE sessions SET data = ? WHERE id = ? AND CAST(`data` AS BINARY) = ?"),
+            SqlPlan::Hpql("UPDATE sessions WHERE id = $p2 AND `data` = $p3 SET data = $p1;".into())
+        );
+        assert!(binary_equality("name='CAST(data AS BINARY) = 1'").is_none());
+        assert!(binary_equality("CAST(data AS BINARY(1)) = $p1").is_none());
+    }
+
+    #[test]
+    fn multiline_select_handles_table_alias_and_limit() {
+        let SqlPlan::Hpql(stmt) = plan_sql(
+            "\n\tSELECT\n v.* FROM visits AS v WHERE v.site IN (?) ORDER BY v.id DESC LIMIT 0, 6",
+        ) else {
+            panic!()
+        };
+        assert!(stmt.starts_with("GET visits AS v"));
+        hpql_lang::parse_statement(&stmt).unwrap();
+    }
+
+    #[test]
     fn translates_counter_upsert_as_a_single_put() {
         assert_eq!(
             plan_sql("INSERT INTO issue_index (group_id, max_index) VALUES (?,1) ON DUPLICATE KEY UPDATE max_index = max_index+1"),
@@ -1981,10 +2280,24 @@ mod tests {
             "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE n=VALUES(n)",
             "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE n=",
             "INSERT INTO t (id) VALUES (1) RETURNING id",
-            "INSERT IGNORE INTO t (id) VALUES (1)",
+            "INSERT IGNORE INTO t (id) VALUES (1) RETURNING id",
         ] {
             assert!(translate_insert(sql).is_none());
         }
+    }
+
+    #[test]
+    fn translates_insert_from_query_in_one_statement() {
+        let SqlPlan::Hpql(stmt) = plan_sql(
+            "INSERT INTO permissions (idsite, login, access) SELECT ?, login, ? FROM users WHERE login = ?",
+        ) else {
+            panic!("expected translated query")
+        };
+        assert_eq!(
+            stmt,
+            "PUT permissions (idsite, login, access) FROM GET users WHERE login = $p3 SELECT $p1, login, $p2;"
+        );
+        hpql_lang::parse_statement(&stmt).unwrap();
     }
 
     #[test]

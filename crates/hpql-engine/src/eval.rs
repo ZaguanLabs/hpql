@@ -2,6 +2,8 @@
 
 //! Expression evaluation, type validation, and value comparison helpers.
 
+mod strings;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -274,8 +276,30 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
             _ => Ok(Value::Bool(false)),
         },
+        BinOp::FloatDiv => {
+            let result = float_number(l)? / float_number(r)?;
+            Ok(if result.is_finite() {
+                Value::F64(result)
+            } else {
+                Value::Null
+            })
+        }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(l, op, r),
         BinOp::And | BinOp::Or => unreachable!(),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn float_number(value: &Value) -> Result<f64, HpqlError> {
+    match value {
+        Value::I64(n) => Ok(*n as f64),
+        Value::I32(n) => Ok(f64::from(*n)),
+        Value::F64(n) => Ok(*n),
+        Value::Decimal { mantissa, scale } => Ok(*mantissa as f64 / 10_f64.powi(i32::from(*scale))),
+        _ => Err(HpqlError::TypeMismatch {
+            expected: "numeric".into(),
+            actual: "non-numeric operand".into(),
+        }),
     }
 }
 
@@ -285,6 +309,12 @@ fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
         // Widen before arithmetic. Assignment still checks the target column.
         (Value::I32(a), Value::I64(_)) => eval_arith(&Value::I64(i64::from(*a)), op, r),
         (Value::I64(_), Value::I32(b)) => eval_arith(l, op, &Value::I64(i64::from(*b))),
+        (Value::F64(_), Value::I32(_) | Value::I64(_) | Value::Decimal { .. }) => {
+            eval_arith(l, op, &Value::F64(float_number(r)?))
+        }
+        (Value::I32(_) | Value::I64(_) | Value::Decimal { .. }, Value::F64(_)) => {
+            eval_arith(&Value::F64(float_number(l)?), op, r)
+        }
         (Value::I64(a), Value::I64(b)) => {
             let res = match op {
                 BinOp::Add => a.checked_add(*b),
@@ -346,6 +376,190 @@ pub(crate) fn first_non_null(
     Ok(Value::Null)
 }
 
+pub(crate) fn eval_round(
+    args: &[Expr],
+    mut evaluate: impl FnMut(&Expr) -> Result<Value, HpqlError>,
+) -> Result<Value, HpqlError> {
+    let digits = match args {
+        [_] => 0,
+        [_, scale] => match evaluate(scale)? {
+            Value::Null => return Ok(Value::Null),
+            Value::I64(n) => n,
+            Value::I32(n) => i64::from(n),
+            _ => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "integer precision".into(),
+                    actual: "non-integer precision".into(),
+                });
+            }
+        },
+        _ => {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "round() expects 1 or 2 arguments".into(),
+            });
+        }
+    };
+    let value = evaluate(&args[0])?;
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::F64(v) => {
+            let exponent = i32::try_from(digits.clamp(-308, 308)).unwrap_or_default();
+            let scale = 10f64.powi(exponent);
+            let scaled = v * scale;
+            if !scaled.is_finite() {
+                return Ok(value);
+            }
+            let result = scaled.round() / scale;
+            if !result.is_finite() {
+                return Err(HpqlError::Storage("rounded number out of range".into()));
+            }
+            Ok(Value::F64(result))
+        }
+        Value::I32(_) | Value::I64(_) if digits >= 0 => Ok(value),
+        _ => Err(HpqlError::TypeMismatch {
+            expected: "floating point value or integer with nonnegative precision".into(),
+            actual: "unsupported round() operand".into(),
+        }),
+    }
+}
+
+fn eval_concat(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    if args.is_empty() {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "concat() expects at least one argument".into(),
+        });
+    }
+    let mut out = String::new();
+    for arg in args {
+        let part = match eval_expr(arg, row, params)? {
+            Value::Null => return Ok(Value::Null),
+            Value::Str(s) => s,
+            Value::Bool(v) => u8::from(v).to_string(),
+            Value::I32(v) => v.to_string(),
+            Value::I64(v) => v.to_string(),
+            Value::F64(v) => v.to_string(),
+            _ => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "string or number".into(),
+                    actual: "unsupported concat() operand".into(),
+                });
+            }
+        };
+        charge(part.len(), 1)?;
+        out.push_str(&part);
+    }
+    Ok(Value::Str(out))
+}
+
+fn eval_conditional(
+    op: &str,
+    args: &[Expr],
+    row: Option<&RowMap>,
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let [first, second, third] = args else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "IF expects three arguments".into(),
+        });
+    };
+    let value = eval_expr(first, row, params)?;
+    if op == "if" {
+        return eval_expr(if is_truthy(&value) { second } else { third }, row, params);
+    }
+    let cmp = if op == "if_eq_else_value" {
+        BinOp::Eq
+    } else {
+        BinOp::Lt
+    };
+    let test = eval_expr(second, row, params)?;
+    if is_truthy(&eval_binary_values(&value, cmp, &test)?) {
+        eval_expr(third, row, params)
+    } else {
+        Ok(value)
+    }
+}
+
+fn eval_between(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    let [expr, lower, upper] = args else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "between() requires three arguments".into(),
+        });
+    };
+    let value = eval_expr(expr, row, params)?;
+    let low = eval_binary_values(&value, BinOp::GtEq, &eval_expr(lower, row, params)?)?;
+    let high = eval_binary_values(&value, BinOp::LtEq, &eval_expr(upper, row, params)?)?;
+    Ok(match (low, high) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+        (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+        _ => Value::Null,
+    })
+}
+
+fn eval_time(
+    op: &str,
+    args: &[Expr],
+    row: Option<&RowMap>,
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let error = || HpqlError::Syntax {
+        offset: 0,
+        message: format!("invalid time arguments for {op}"),
+    };
+    if op == "hour" {
+        let [arg] = args else { return Err(error()) };
+        let hour = match eval_expr(arg, row, params)? {
+            Value::Null => return Ok(Value::Null),
+            Value::Timestamp(t) => t.div_euclid(3_600_000_000).rem_euclid(24),
+            Value::Str(s) => {
+                let t = s.rsplit([' ', 'T']).next().ok_or_else(error)?;
+                let (h, _) = t.split_once(':').ok_or_else(error)?;
+                h.parse::<i64>().map_err(|_| error())?
+            }
+            _ => return Err(error()),
+        };
+        return Ok(Value::I64(hour));
+    }
+    let [base, offset] = args else {
+        return Err(error());
+    };
+    let t = match eval_expr(base, row, params)? {
+        Value::Null => return Ok(Value::Null),
+        Value::Timestamp(t) => t,
+        _ => return Err(error()),
+    };
+    let seconds = match eval_expr(offset, row, params)? {
+        Value::Null => return Ok(Value::Null),
+        Value::I64(n) => n,
+        Value::I32(n) => i64::from(n),
+        _ => return Err(error()),
+    };
+    let micros = seconds.checked_mul(1_000_000).ok_or_else(error)?;
+    let result = if op == "add_seconds" {
+        t.checked_add(micros)
+    } else {
+        t.checked_sub(micros)
+    };
+    result.map(Value::Timestamp).ok_or_else(error)
+}
+
+fn eval_abs(value: Value) -> Result<Value, HpqlError> {
+    let overflow = || HpqlError::Storage("absolute value overflow".into());
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::I32(n) => Ok(Value::I64(i64::from(n).abs())),
+        Value::I64(n) => Ok(Value::I64(n.checked_abs().ok_or_else(overflow)?)),
+        Value::Decimal { mantissa, scale } => Ok(Value::Decimal {
+            mantissa: mantissa.checked_abs().ok_or_else(overflow)?,
+            scale,
+        }),
+        v => Ok(Value::F64(float_number(&v)?.abs())),
+    }
+}
+
 fn eval_func(
     name: &str,
     args: &[Expr],
@@ -353,19 +567,42 @@ fn eval_func(
     params: &Params,
 ) -> Result<Value, HpqlError> {
     match name.to_ascii_lowercase().as_str() {
+        op @ ("hour" | "add_seconds" | "sub_seconds") => eval_time(op, args, row, params),
         "now" => Ok(Value::Timestamp(now_micros())),
+        "unix_timestamp" if args.is_empty() => Ok(Value::I64(now_micros() / 1_000_000)),
         "uuid7" => Ok(Value::Uuid(Uuid::now_v7())),
         "uuid" => Ok(Value::Uuid(Uuid::new_v4())),
+        op @ ("if" | "if_eq_else_value" | "if_lt_else_value") => {
+            eval_conditional(op, args, row, params)
+        }
+        op @ ("substring" | "substr" | "length" | "char_length" | "character_length" | "locate"
+        | "cast_signed") => {
+            if args.len() > 3 {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("too many arguments to {op}()"),
+                });
+            }
+            let values = args
+                .iter()
+                .map(|arg| eval_expr(arg, row, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            strings::evaluate(op, &values)
+        }
         "coalesce" | "ifnull" => first_non_null(args, |arg| eval_expr(arg, row, params)),
-        "lower" => {
+        op @ ("lower" | "upper") => {
             let arg = args.first().ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
-                message: "lower() expects 1 argument".to_owned(),
+                message: format!("{op}() expects 1 argument"),
             })?;
             match eval_expr(arg, row, params)? {
                 Value::Str(s) => {
                     charge(s.len().saturating_mul(3), 1)?;
-                    Ok(Value::Str(s.to_lowercase()))
+                    Ok(Value::Str(if op == "lower" {
+                        s.to_lowercase()
+                    } else {
+                        s.to_uppercase()
+                    }))
                 }
                 other => Err(HpqlError::TypeMismatch {
                     expected: "str".to_owned(),
@@ -373,21 +610,35 @@ fn eval_func(
                 }),
             }
         }
-        "upper" => {
-            let arg = args.first().ok_or_else(|| HpqlError::Syntax {
-                offset: 0,
-                message: "upper() expects 1 argument".to_owned(),
-            })?;
-            match eval_expr(arg, row, params)? {
-                Value::Str(s) => {
-                    charge(s.len().saturating_mul(3), 1)?;
-                    Ok(Value::Str(s.to_uppercase()))
+        "round" => eval_round(args, |arg| eval_expr(arg, row, params)),
+        "abs" if args.len() == 1 => eval_abs(eval_expr(&args[0], row, params)?),
+        "between" => eval_between(args, row, params),
+        "floor" if args.len() == 1 => match eval_expr(&args[0], row, params)? {
+            v @ (Value::I32(_) | Value::I64(_) | Value::Null) => Ok(v),
+            v => Ok(Value::F64(float_number(&v)?.floor())),
+        },
+        "concat" => eval_concat(args, row, params),
+        "crc32" => {
+            let [arg] = args else {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "crc32() expects 1 argument".to_owned(),
+                });
+            };
+            let input = eval_expr(arg, row, params)?;
+            let bytes = match &input {
+                Value::Null => return Ok(Value::Null),
+                Value::Str(s) => s.as_bytes(),
+                Value::Bytes(b) => b.as_slice(),
+                _ => {
+                    return Err(HpqlError::TypeMismatch {
+                        expected: "str or bytes".to_owned(),
+                        actual: "non-string argument to crc32()".to_owned(),
+                    });
                 }
-                other => Err(HpqlError::TypeMismatch {
-                    expected: "str".to_owned(),
-                    actual: format!("{other:?}"),
-                }),
-            }
+            };
+            charge(0, 1 + bytes.len() / 64)?;
+            Ok(Value::I64(i64::from(crc32fast::hash(bytes))))
         }
         "unhex" => {
             let arg = args.first().ok_or_else(|| HpqlError::Syntax {

@@ -185,9 +185,25 @@ pub enum CursorSpec {
     Literal(String),
 }
 
+/// A materialized SELECT used in FROM. Any counters are private to the
+/// projection of this source, initialized once per execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedSource {
+    pub query: GetQuery,
+    pub counters: Vec<String>,
+}
+
+/// Grouping levels emitted for GROUP BY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouping {
+    Ordinary,
+    Rollup,
+}
+
 /// `GET` query statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetQuery {
+    pub derived: Option<Box<DerivedSource>>,
     pub distinct: bool,
     pub table: String,
     pub alias: Option<String>,
@@ -195,7 +211,8 @@ pub struct GetQuery {
     pub joins: Vec<JoinClause>,
     pub filter: Option<Expr>,
     pub near: Option<NearClause>,
-    pub group_by: Vec<ColRef>,
+    pub group_by: Vec<Expr>,
+    pub grouping: Grouping,
     pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
     pub after: Option<CursorSpec>,
@@ -224,6 +241,8 @@ pub struct OnConflict {
 pub struct PutQuery {
     pub table: String,
     pub rows: Vec<Vec<(String, Expr)>>,
+    /// An alternative to literal rows. The query runs in the write transaction.
+    pub source: Option<(Vec<String>, Box<GetQuery>)>,
     pub on_conflict: Option<OnConflict>,
     pub returning: Vec<SelectItem>,
 }
@@ -266,6 +285,24 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    FloatDiv,
+}
+
+/// The order within an aggregate is independent of the order of its groups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupConcat {
+    pub distinct: bool,
+    pub value: Expr,
+    pub order_by: Vec<OrderItem>,
+    pub separator: Expr,
+}
+
+impl GroupConcat {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        [&self.value, &self.separator]
+            .into_iter()
+            .chain(self.order_by.iter().map(|item| &item.expr))
+    }
 }
 
 /// Expression AST node.
@@ -314,6 +351,7 @@ pub enum Expr {
         distinct: bool,
         args: Vec<Expr>,
     },
+    GroupConcat(Box<GroupConcat>),
     Exists {
         relation: String,
         filter: Option<Box<Expr>>,

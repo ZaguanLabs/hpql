@@ -23,6 +23,8 @@ The check runs script syntax and package rejection tests, formatting, dependency
 
 The release test starts the daemon, checks admin and scoped health responses, exercises MariaDB access, rollback, column defaults, metadata, counter upserts and aggregate assignments through the bridge, runs the Go, TypeScript, Python and PHP SDK tests, and checks committed data after encrypted backup and restore. The smoke test also restarts a disposable daemon with a deliberately unreachable free-space threshold. It verifies refused writes, read access and readiness metrics without filling the disk. The TypeScript suite seeds fixtures for Python and PHP. The bridge currently requires explicit column names in `INSERT` statements. Run the separate [Gitea compatibility and recovery test](GITEA_TESTS.md) with the intended application version and rehearse the upgrade in staging.
 
+For analytics workloads, follow the [Matomo compatibility checks](MATOMO.md) on an isolated copy before switching application traffic.
+
 ## Retrieval release checks
 
 Use the built binaries with disposable synthetic data. The [ten-year workload](RETRIEVAL_BENCHMARKS.md) needs Bun and the bundled SDK. It tests default-limit errors and pagination, restarts with a test-only work allowance, and records scoped, grouped, verified, hybrid and 32-input searches alongside bare `NEAR`. Record the daemon digest with the JSON. Compare cold engine counters and warm latency separately. The prose variant includes 65,700 passages of 619 bytes. Both runs check the 256-to-257 byte transition on an excluded row, background matching, required reversals and exact membership of a 15-row evidence packet.

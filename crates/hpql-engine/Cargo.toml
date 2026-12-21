@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
+crc32fast = "1.5"
 hpql-core.workspace = true
 hpql-crypto.workspace = true
 hpql-lang.workspace = true

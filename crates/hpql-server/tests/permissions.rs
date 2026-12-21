@@ -103,6 +103,8 @@ async fn read_scope_covers_the_entire_query() {
     let join = "GET posts p INNER JOIN users u ON p.author_id = u.id WHERE p.id = 2 SELECT u.name;";
     for stmt in [
         join,
+        "GET (GET posts p INNER JOIN users u ON p.author_id = u.id WHERE p.id = 2 SELECT u.name) data SELECT *;",
+        "GET posts WHERE id = 2 GROUP BY (GET users SCAN LIMIT 1 SELECT name) SELECT COUNT(*);",
         "GET posts p LEFT JOIN (GET users SCAN SELECT id, name) u ON p.author_id = u.id WHERE p.id = 2 SELECT u.name;",
         "GET posts WHERE id = 2 SELECT author { name };",
         "GET posts WHERE id = 2 SELECT notes { id };",
@@ -114,6 +116,16 @@ async fn read_scope_covers_the_entire_query() {
     ] {
         denied(&mut app, stmt).await;
     }
+    run(
+        &mut admin,
+        "GRANT WRITE ON default.posts TO 'app'@'localhost';",
+    )
+    .await;
+    denied(
+        &mut app,
+        "PUT posts (id, author_id, title) FROM GET users SCAN SELECT 21, id, name;",
+    )
+    .await;
     run(
         &mut admin,
         "GRANT READ ON default.users TO 'app'@'localhost';",
