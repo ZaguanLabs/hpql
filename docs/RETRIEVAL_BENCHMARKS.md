@@ -1,8 +1,26 @@
 # Retrieval measurements for .LIFE
 
-Local engineering measurements, 21 December 2026. The [latest results](prose-retest-results.json), [earlier scoped retest](scoped-retest-results.json), [initial scoped results](life-scope-results.json) and [earlier measurements](retrieval-results.json) include per-query counters. These results cover a development checkout based on HPQL 0.4.0 (`9b5c66c`). [Retrieval guide](RETRIEVAL.md) describes the API and rollout constraints.
+Local engineering measurements, 21 December 2026. The [parent write retest](parent-retest-results.json) compares v0.5.0 with a development build. The [prose retest](prose-retest-results.json), [earlier scoped retest](scoped-retest-results.json), [initial scoped results](life-scope-results.json) and [earlier measurements](retrieval-results.json) cover development builds based on HPQL 0.4.0 (`9b5c66c`). The [retrieval guide](RETRIEVAL.md) describes the API and rollout constraints.
 
 The host was an AMD Ryzen 9 5950X with 32 GiB of RAM on x86-64 Linux. The release daemon used encrypted disposable storage on tmpfs, a 64 MiB redb cache, a private Unix socket and the default durability settings. The filesystem matters for interpreting capture latency. The machine was shared and some trials overlapped compilation and tests. Client timings include serialization, transport, execution and decoding. The Python runs use the bundled SDK. The benchmarks use synthetic data. The separate correctness checks used fictional inputs with a locally cached E5 model. Inference time is excluded.
+
+## Parent writes during hybrid search
+
+The .LIFE Node 24 stream runner started with 109,500 synthetic passages and appended ten sources and ten passages per simulated day. It compared the same query before and after inserting a source for another owner. Every fifth day it edited a phrase and withdrew a source while another session held an older snapshot. The table gives client medians with 64 MiB per statement, a 64 MiB search cache and 200 million work units.
+
+| Operation | Samples | v0.5.0 | Development build | Parent checks before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Full query after an unreferenced parent insert | 30 | 140.10 ms | 11.06 ms | 109,510–109,800 → 0 |
+| Full query after appending ten entries | 30 | 138.80 ms | 23.49 ms | 109,510–109,800 → 13–133 |
+| Repeat without a write | 30 | 10.53 ms | 11.13 ms | 0 → 0 |
+| Full query after one passage edit | 30 | 22.13 ms | 23.01 ms | 3–123 → 3–123 |
+| Condition query after withdrawal | 6 | 16.12 ms | 4.90 ms | 10,005–10,030 → 1–6 |
+
+All 30 unrelated inserts preserved the full scope and required zero body reads for indexing. Appends read ten new bodies. Checks after a withdrawal include earlier rejections because only successful checks transfer to a rebuilt scope. The median ten-entry transaction took 3.50 ms before and 3.71 ms after. These short runs on a shared workstation cannot establish a write latency bound. Cold preparation still took about 1.77 seconds. Restarting, reducing the cache to 16 MiB and disabling it produced identical final rankings and evidence.
+
+In a separate run, a copy of the runner requested a costed family packet before and after each unrelated insert and compared the full results. All 30 daily rankings and evidence packets matched across builds. The development build performed zero parent checks on all 30 repeated packet requests.
+
+The two in-tree archive runs also checked a 15-row evidence packet across an unrelated insert. With both uniform and common words, withdrawing a family then required three checks and reused 109,497. Run the archive commands in the [release checks](RELEASES.md#retrieval-release-checks). For the independent workload, run `python3 "$BUNDLE/stream.py" --hpql "$HP"` from the .LIFE checkout with the v0.5.0 verification bundle. Match the daemon digest in the results because both builds report version 0.5.0.
 
 ## Prose, corrections and cache reuse
 

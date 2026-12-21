@@ -1262,3 +1262,186 @@ fn parent_checks_require_unchanged_blocks_sources_and_rules() {
     assert_eq!(fresh["dependency_reused"], 0);
     assert_eq!(fresh["eligible_keys"], 0);
 }
+
+#[test]
+fn parent_writes_recheck_only_attached_passages_and_preserve_pinned_evidence() {
+    let mut db = engine();
+    let mut reader = Session::default();
+    let mut writer = Session::default();
+    family_fixture(&db, &mut reader);
+    // Keep an eligible family on each side of a block boundary, all sharing
+    // a source. Other families and the previously rejected rows stay put.
+    exec(
+        &db,
+        &mut writer,
+        "PUT parents {id:3,owner_id:1,rev:1,visible:true};",
+    );
+    exec(
+        &db,
+        &mut writer,
+        "UPDATE packets WHERE id IN (0,1,2,129,130,131,297,298,299) SET parent=3;",
+    );
+    let q = "SEARCH packets $r;";
+    let req = json!({"column":"v","filter":{"owner_id":1},"group_by":"family","version":"revision",
+        "inputs":[{"id":"p","vector":[1,0],"text":"row"}],"limit":5,"fields":["body","reversal"],
+        "valid_at":10,"valid_from":"lo","valid_to":"hi","lexical":{"column":"body"},
+        "dependencies":[{"table":"parents","source_id":"parent","source_version":"revision","version":"rev","filter":{"visible":true}}],
+        "family_limit":3,"cost":{"column":"units","profile":"fixture","budget":60,"required":"reversal"}});
+    let cold = call(&db, &mut reader, q, req.clone());
+    assert_eq!(cold["eligible_keys"], 300);
+    assert_eq!(
+        cold["results"][0]["corrections"].as_array().unwrap().len(),
+        5
+    );
+    exec(
+        &db,
+        &mut writer,
+        "PUT parents {id:4,owner_id:2,rev:1,visible:true};",
+    );
+    let after = call(&db, &mut reader, q, req.clone());
+    assert_eq!(after["results"], cold["results"]);
+    assert_eq!(after["dependency_checks"], 0);
+    assert_eq!(after["scope_cached"], true);
+
+    for change in ["rev=2", "owner_id=2", "visible=false"] {
+        exec(&db, &mut reader, "BEGIN;");
+        let before = call(&db, &mut reader, q, req.clone());
+        exec(
+            &db,
+            &mut writer,
+            &format!("UPDATE parents WHERE id=3 SET {change};"),
+        );
+        let fresh = call(&db, &mut writer, q, req.clone());
+        assert_eq!(fresh["eligible_keys"], 291);
+        assert_eq!(fresh["dependency_reused"], 291);
+        // Nine affected passages plus the two previously rejected siblings.
+        assert_eq!(fresh["dependency_checks"], 11);
+        assert_ne!(fresh["results"], cold["results"]);
+        let pinned = call(&db, &mut reader, q, req.clone());
+        assert_eq!(pinned["boundary"], before["boundary"]);
+        assert_eq!(pinned["results"], cold["results"]);
+        exec(&db, &mut reader, "ROLLBACK;");
+        db.set_search_cache_bytes(0);
+        let reference = call(&db, &mut reader, q, req.clone());
+        assert_eq!(fresh["results"], reference["results"]);
+        assert_eq!(reference["dependency_checks"], 302);
+        db.set_search_cache_bytes(64 << 20);
+        call(&db, &mut reader, q, req.clone());
+        exec(
+            &db,
+            &mut writer,
+            "UPDATE parents WHERE id=3 SET rev=1,owner_id=1,visible=true;",
+        );
+        let restored = call(&db, &mut reader, q, req.clone());
+        assert_eq!(restored["results"], cold["results"]);
+        assert_eq!(restored["dependency_checks"], 11);
+    }
+}
+
+#[test]
+fn parent_keys_cover_repeated_sources_missing_rows_and_moved_slots() {
+    let db = engine();
+    let mut s = Session::default();
+    exec(&db, &mut s, "TABLE sources {id str PRIMARY KEY, rev i64};");
+    exec(&db, &mut s, "TABLE rules {id str PRIMARY KEY, rev i64};");
+    exec(
+        &db,
+        &mut s,
+        "TABLE memos {id i64 PRIMARY KEY, a str, b str, gate str, rev i64, body str, v vec<f32,2>, VECTOR INDEX idx(v) USING HNSW METRIC dot};",
+    );
+    exec(
+        &db,
+        &mut s,
+        "PUT sources {id:'a',rev:1},{id:'β',rev:1},{id:'c',rev:1};",
+    );
+    exec(&db, &mut s, "PUT rules {id:'a',rev:1};");
+    exec(
+        &db,
+        &mut s,
+        "PUT memos
+        {id:1,a:'a',b:'β',gate:'a',rev:1,body:'one',v:[3.0,0.0]},
+        {id:2,a:'a',b:'c',gate:'a',rev:1,body:'two',v:[2.0,0.0]},
+        {id:3,a:'c',b:'c',gate:'new',rev:1,body:'three',v:[1.0,0.0]};",
+    );
+    let q = "SEARCH memos $r;";
+    let req = json!({"column":"v","limit":3,"lexical":{"column":"body"},
+    "inputs":[{"id":"q","text":"three","vector":[1,0]}],
+    "dependencies":[
+        {"table":"sources","source_id":"a","source_version":"rev","version":"rev"},
+        {"table":"sources","source_id":"b","source_version":"rev","version":"rev"},
+        {"table":"rules","source_id":"gate","source_version":"rev","version":"rev"}
+    ]});
+    let read = |s: &mut Session| call(&db, s, q, req.clone());
+    assert_eq!(read(&mut s)["eligible_keys"], 2);
+    // Same encoded key as a dependency in a different table.
+    exec(&db, &mut s, "PUT rules {id:'β',rev:1};");
+    assert_eq!(read(&mut s)["scope_cached"], true);
+    exec(&db, &mut s, "PUT rules {id:'new',rev:1};");
+    let added = read(&mut s);
+    assert_eq!(added["eligible_keys"], 3);
+    assert_eq!(added["dependency_checks"], 1);
+    exec(&db, &mut s, "BEGIN;");
+    exec(&db, &mut s, "DELETE sources WHERE id='β';");
+    exec(&db, &mut s, "UPDATE rules WHERE id='new' SET rev=2;");
+    exec(&db, &mut s, "COMMIT;");
+    let edited = read(&mut s);
+    assert_eq!(edited["eligible_keys"], 1);
+    assert_eq!(edited["dependency_checks"], 2);
+    assert_eq!(edited["results"][0]["hits"][0]["id"], 2);
+    // Rebuild the changed projection after swap-removal and a reassignment.
+    exec(&db, &mut s, "DELETE memos WHERE id=1;");
+    exec(&db, &mut s, "UPDATE memos WHERE id=3 SET gate='β';");
+    assert_eq!(read(&mut s)["eligible_keys"], 2);
+    exec(&db, &mut s, "DELETE rules WHERE id='β';");
+    let moved = read(&mut s);
+    assert_eq!(moved["dependency_checks"], 1);
+    assert_eq!(moved["results"], edited["results"]);
+    exec(&db, &mut s, "UPDATE sources WHERE id='a' SET rev=2;");
+    exec(&db, &mut s, "PUT rules {id:'β',rev:1};");
+    let changed = read(&mut s);
+    assert_eq!(changed["eligible_keys"], 1);
+    assert_eq!(changed["results"][0]["hits"][0]["id"], 3);
+}
+
+#[test]
+fn a_scope_cannot_borrow_a_different_parent_mapping_or_an_evicted_one() {
+    let mut db = engine();
+    let mut s = Session::default();
+    seed_passages(&db, &mut s);
+    let q = "SEARCH passages $r;";
+    let primary = json!({"column":"v","limit":3,"group_by":"family",
+        "inputs":[{"id":"q","profile":1,"vector":[1,0],"text":"part-23"}],
+        "filter":{"owner_id":1,"profile_id":1,"active":true},
+        "lexical":{"column":"body","keep_punctuation":true},
+        "dependencies":[{"table":"originals","source_id":"parent","source_version":"rev","version":"rev","filter":{"visible":true}}]
+    });
+    let mut other = primary.clone();
+    other["dependencies"][0]["source_id"] = json!("owner_id");
+    let cold = call(&db, &mut s, q, primary.clone());
+    assert_eq!(cold["eligible_keys"], 264);
+    assert_eq!(call(&db, &mut s, q, other.clone())["eligible_keys"], 0);
+    // The latest mapping references only owner_id 1. Its absence of key 4
+    // proves nothing about the previous mapping for the same two tables.
+    exec(
+        &db,
+        &mut s,
+        "UPDATE originals WHERE id=4 SET visible=false;",
+    );
+    assert_eq!(call(&db, &mut s, q, other)["scope_cached"], true);
+    let changed = call(&db, &mut s, q, primary.clone());
+    assert_eq!(changed["eligible_keys"], 255);
+    assert_eq!(changed["scope_cached"], false);
+
+    // Allow the scope but leave too little room for a reverse directory.
+    db.set_search_cache_bytes(
+        usize::try_from(changed["scope_bytes"].as_u64().unwrap()).unwrap() + 1024,
+    );
+    let small = call(&db, &mut s, q, primary.clone());
+    assert_eq!(small["scope_admitted"], true);
+    assert_eq!(small["results"], changed["results"]);
+    exec(&db, &mut s, "UPDATE originals WHERE id=4 SET visible=true;");
+    let restored = call(&db, &mut s, q, primary);
+    assert_eq!(restored["results"], cold["results"]);
+    assert_eq!(restored["dependency_checks"], 384);
+    assert_eq!(restored["dependency_reused"], 0);
+}

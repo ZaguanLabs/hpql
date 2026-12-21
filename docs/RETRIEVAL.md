@@ -69,13 +69,21 @@ The shared search cache retains up to 16 prepared scopes and a separate set of i
 | Packed search field | Meaning |
 | --- | --- |
 | `scope_cache_limit_bytes` | Configured shared allowance, in bytes |
-| `scope_bytes`, `postings_bytes` | Estimated standalone scope footprint including the referenced segments, and the portion attributable to those segments. Shared segments count once against the cache |
+| `scope_bytes`, `postings_bytes` | Estimated standalone scope footprint including the referenced segments, and the portion attributable to those segments. Shared segments count once against the cache. Separate parent metadata also draws from the cache allowance |
 | `scope_cached`, `scope_admitted` | The entire scope was a hit, and the scope was present or admitted at lookup or build time. Other requests may evict it |
 | `scope_miss_reason` | `cold` on a new admitted scope, `oversized` if its estimated footprint exceeds the allowance, `disabled` at zero, `ttl` for expiring dependencies, or `snapshot_changed` when concurrent publication or an older snapshot prevents admission. Null for hits and plans that bypass the scope cache. Check `fallback_reason` on row plans |
 | `text_rows_reused`, `text_rows_indexed` | Eligible non-null text revisions read from existing postings and tokenized on this request. Only missing inline bodies contribute to `text_rows_fetched` |
 | `dependency_reused` | Positive parent checks reused while building a different scope. A full scope hit skips this step entirely |
 
-Writes to the searched table or a source table invalidate the affected eligibility lists. A hybrid reader can reuse successful dependency checks for the same rules on unchanged vector blocks. Each block contains at most 128 slots. Passage edits replace the block identity and parent writes discard all matching checks. The reader still applies current filters and validity bounds. Expiring sources and old snapshots bypass this optimization. A pinned reader continues to use its original row and vector view. A private write takes the row path and cannot populate shared entries.
+### Parent changes and reuse
+
+A hybrid search can reuse successful checks for the same dependency rules on unchanged vector blocks. Each block contains at most 128 slots. Passage writes invalidate prepared scopes for that table and replace the identities of the affected blocks. A fresh reader still applies the current filters and validity bounds.
+
+HPQL keeps a reverse lookup for one set of dependency rules. It covers every projected parent key, including references to missing or rejected parents. Before publishing a write, HPQL checks the staged keys against this lookup. An unrelated source insert can leave the entire scope intact. A matching key invalidates the scope and clears the successful checks for every passage referencing that key. The next search checks those passages and previously rejected candidates again before computing BM25 statistics. This also handles a missing parent being created or a hidden parent becoming visible.
+
+For example, withdrawing one parent of three passages in a fully eligible 109,500-row archive yields three `dependency_checks` and 109,497 `dependency_reused` on the next full search. A complete scope hit after an unrelated write reports `scope_cached: true` and zero for both counters. Family expansion can use the same verified membership when resolving siblings on the pinned projection.
+
+The reverse lookup uses up to 8 MiB within the shared allowance. Construction runs after scoring and evidence collection and can be skipped under memory or work pressure. If the lookup is absent, belongs to different rules or exceeds the bounded write-time lookup budget, HPQL invalidates conservatively. Expiring sources and old snapshots bypass shared verification. A pinned reader continues to see its original row and vector view. A private write takes the row path and cannot populate shared entries.
 
 `timings` gives engine microseconds in `selection_us`, `dependencies_us`, `scoring_us`, `collection_us`, `lexical_us` and `fetch_us`. Compare first and repeated requests. The flat and graph paths include heap work in scoring. The row path includes base reads in selection. Tiny steps may round to zero. Planning, scheduling and encoding can make the sum differ from total engine time and client latency.
 

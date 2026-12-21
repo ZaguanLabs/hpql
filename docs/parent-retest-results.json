@@ -1,0 +1,227 @@
+{
+  "date": "2026-12-21",
+  "fixture": "synthetic",
+  "runner_sha256": {
+    "stream.py": "75e19c8040cd1b2ce70a5a1fa8538a25ce95b1568a056c23c54aa2753f1a0502",
+    "stream.cjs": "2e55050ec22ee836fa34063923b107757c35997af9c3cd588f67d02b7398904c"
+  },
+  "days": 30,
+  "initial_passages": 109500,
+  "dimensions": 384,
+  "query_mib": 64,
+  "search_cache_mib": 64,
+  "stream_work_units": 200000000,
+  "v0.5.0": {
+    "hpqld_sha256": "7bf5ea51dc9a52221d0e6f96907b0b08a16abef5000d8d781d10ca34c3f4fb6e",
+    "reopen_and_cache_variants_match": true,
+    "default_preparation_ms": 181.4289,
+    "cold_ms": 1761.37,
+    "append_transaction": {
+      "n": 30,
+      "median_ms": 3.503
+    },
+    "unreferenced_parent": {
+      "n": 30,
+      "median_ms": 140.0995,
+      "scope_hits": 0,
+      "dependency_checks": [
+        109510,
+        109800
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "full": {
+      "n": 30,
+      "median_ms": 138.797,
+      "scope_hits": 0,
+      "dependency_checks": [
+        109510,
+        109800
+      ],
+      "text_rows_fetched": [
+        10,
+        10
+      ]
+    },
+    "repeat": {
+      "n": 30,
+      "median_ms": 10.5285,
+      "scope_hits": 30,
+      "dependency_checks": [
+        0,
+        0
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "passage_only": {
+      "n": 30,
+      "median_ms": 22.126,
+      "scope_hits": 0,
+      "dependency_checks": [
+        3,
+        123
+      ],
+      "text_rows_fetched": [
+        1,
+        1
+      ]
+    },
+    "condition": {
+      "n": 30,
+      "median_ms": 5.6835,
+      "scope_hits": 0,
+      "dependency_checks": [
+        0,
+        5
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "withdraw": {
+      "n": 6,
+      "median_ms": 16.1215,
+      "scope_hits": 0,
+      "dependency_checks": [
+        10005,
+        10030
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    }
+  },
+  "candidate": {
+    "hpqld_sha256": "78cb5493a6b2a3b61b78f790c432e552225b6833d0555ecaddccb19c1bd1d553",
+    "reopen_and_cache_variants_match": true,
+    "default_preparation_ms": 252.2056,
+    "cold_ms": 1766.39,
+    "append_transaction": {
+      "n": 30,
+      "median_ms": 3.7115
+    },
+    "unreferenced_parent": {
+      "n": 30,
+      "median_ms": 11.0575,
+      "scope_hits": 30,
+      "dependency_checks": [
+        0,
+        0
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "full": {
+      "n": 30,
+      "median_ms": 23.485,
+      "scope_hits": 0,
+      "dependency_checks": [
+        13,
+        133
+      ],
+      "text_rows_fetched": [
+        10,
+        10
+      ]
+    },
+    "repeat": {
+      "n": 30,
+      "median_ms": 11.134,
+      "scope_hits": 30,
+      "dependency_checks": [
+        0,
+        0
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "passage_only": {
+      "n": 30,
+      "median_ms": 23.014,
+      "scope_hits": 0,
+      "dependency_checks": [
+        3,
+        123
+      ],
+      "text_rows_fetched": [
+        1,
+        1
+      ]
+    },
+    "condition": {
+      "n": 30,
+      "median_ms": 6.0,
+      "scope_hits": 0,
+      "dependency_checks": [
+        0,
+        5
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    },
+    "withdraw": {
+      "n": 6,
+      "median_ms": 4.9015,
+      "scope_hits": 0,
+      "dependency_checks": [
+        1,
+        6
+      ],
+      "text_rows_fetched": [
+        0,
+        0
+      ]
+    }
+  },
+  "archives": {
+    "common": {
+      "unreferenced_parent": {
+        "first_ms": 10.21241800000007,
+        "dependency_checks": 0,
+        "scope_cached": true,
+        "text_rows_fetched": 0,
+        "family_rows_fetched": 15
+      },
+      "withdrawn": {
+        "dependency_checks": 3,
+        "dependency_reused": 109497,
+        "text_rows_fetched": 0,
+        "eligible_keys": 109497
+      }
+    },
+    "uniform": {
+      "unreferenced_parent": {
+        "first_ms": 13.033789999999954,
+        "dependency_checks": 0,
+        "scope_cached": true,
+        "text_rows_fetched": 0,
+        "family_rows_fetched": 15
+      },
+      "withdrawn": {
+        "dependency_checks": 3,
+        "dependency_reused": 109497,
+        "text_rows_fetched": 0,
+        "eligible_keys": 109497
+      }
+    }
+  },
+  "additional_comparison": {
+    "identical_daily_rankings": 30,
+    "identical_daily_evidence_packets": 30,
+    "candidate_parent_lookups_after_unreferenced_insert": 0
+  }
+}

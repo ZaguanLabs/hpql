@@ -68,6 +68,14 @@ impl Transaction {
         self.changes.contains_key(table)
     }
 
+    /// Final staged keys, including deletions, without copying keys or values.
+    pub fn modified_keys(&self, table: &str) -> impl Iterator<Item = &[u8]> {
+        self.changes
+            .get(table)
+            .into_iter()
+            .flat_map(|rows| rows.keys().map(Vec::as_slice))
+    }
+
     pub fn has_writes(&self) -> bool {
         !self.changes.is_empty()
     }

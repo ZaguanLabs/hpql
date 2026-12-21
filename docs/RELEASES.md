@@ -36,6 +36,8 @@ python3 -B scripts/bench-retrieval.py --life --archive common --requests 20
 python3 -B scripts/life-replay.py --days 3650
 ```
 
+Both archive runs compare the complete evidence packet before and after inserting an unrelated parent. The repeat must perform zero parent checks and fetch zero text bodies for indexing. Withdrawing one referenced parent must recheck its three passages and reuse the other 109,497 checks. The Rust retrieval tests also compare revision, owner and visibility changes with a cold search while another session holds the original snapshot.
+
 ## Reproducing the bundle
 
 Release builds use fresh Cargo targets, remapped build paths, a fixed source date, `CFLAGS=-std=gnu11` and the checked-in lockfile. Compare results with the same Linux architecture, Rust distribution, native compiler, linker and build environment. The build records compiler identity, package version, architecture, glibc requirements and a source fingerprint in `build-info.json`. The fingerprint includes local edits. Use a clean, reviewed revision for distribution and record the revision alongside the printed digest.

@@ -286,15 +286,33 @@ async function archiveRun() {
   assert.deepEqual(await run("next_day",{...subset,valid_at:3651},0,0),conditions);
   await pool.query("PUT activity {id:1,active:true};");
   assert.deepEqual(await run("other_table",full,0,0),baseline);
+  const packet = { ...full, fields:["reversal","units"], family_limit:3,
+    cost:{column:"units",profile:"fixture",budget:60,required:"reversal"} };
+  const evidence = await search(packet);
+  assert.equal(evidence.results[0]!.used_cost,60);
+  const insertStart = performance.now();
+  await pool.query("PUT originals {id:36501,rev:1,owner_id:2,visible:true};");
+  const insert_ms = performance.now() - insertStart;
+  const start = performance.now();
+  const untouched = await search(packet);
+  const first_ms = performance.now() - start;
+  assert.deepEqual(untouched.results,evidence.results);
+  assert.equal(untouched.dependency_checks,0);
+  assert.equal(untouched.text_rows_fetched,0);
+  record.unreferenced_parent = {insert_ms,first_ms,...stats(untouched)};
   await pool.query("UPDATE passages WHERE id=109500 SET body=$text;",{text:"other ".repeat(110)});
   assert.deepEqual(await run("excluded_edit",subset,0,0),conditions);
   record.partial = await estimate(full);
   assert.deepEqual(await run("archive_after_edit",full,1,1),baseline);
   await pool.query("UPDATE passages WHERE id=1 SET body=$text;",{text:"revised ".repeat(110)+" aurora rain fjord"});
   await run("phrase_edit",subset,1,1,false);
+  // Isolate the subsequent parent change from the partially checked block.
+  await search(full);
   await pool.query("UPDATE originals WHERE id=1 SET visible=false;");
   const withdrawn = await search(full);
   assert.equal(withdrawn.text_rows_fetched,0);
+  assert.equal(withdrawn.dependency_checks,3);
+  assert.equal(withdrawn.dependency_reused,109_497);
   assert(withdrawn.results[0]!.hits.every(h=>h.group!==1 && h.text_rank === null));
   record.withdrawn = stats(withdrawn);
   return record;

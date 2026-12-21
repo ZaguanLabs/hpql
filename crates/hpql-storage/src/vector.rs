@@ -251,12 +251,27 @@ impl SlotMask {
         self.0[slot / BLOCK].1 |= 1u128 << (slot % BLOCK);
     }
 
+    pub fn remove(&mut self, slot: usize) {
+        self.0[slot / BLOCK].1 &= !(1u128 << (slot % BLOCK));
+    }
+
     pub fn bytes(&self) -> usize {
         self.0.capacity() * size_of::<(u64, u128)>()
     }
 }
 
 impl VectorSnapshot {
+    /// A block revision identifies the projected fields and slot order as
+    /// well as the vectors. A swap or append also replaces the revision.
+    pub fn projection_blocks(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (u64, std::ops::Range<usize>)> {
+        self.blocks.iter().enumerate().map(|(i, b)| {
+            let start = i * BLOCK;
+            (b.revision, start..start + b.keys.len())
+        })
+    }
+
     pub fn slot_mask(&self, previous: Option<&SlotMask>) -> Result<SlotMask, HpqlError> {
         const {
             assert!(BLOCK <= 128);

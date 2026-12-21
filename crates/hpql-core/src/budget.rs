@@ -176,6 +176,16 @@ pub fn charge(bytes: usize, work: usize) -> Result<(), HpqlError> {
     account(bytes, work, false)
 }
 
+/// Reserve optional cache construction work. A refusal leaves the active
+/// budget unchanged. The caller must skip the optimization on refusal.
+pub fn try_charge_cache(bytes: usize, work: usize) -> bool {
+    CURRENT.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .is_none_or(|b| work <= (b.limits.work - b.work) / 2 && b.debit(bytes, work).is_ok())
+    })
+}
+
 /// Account for state kept until a transaction is dropped.
 #[inline]
 pub fn retain(bytes: usize) -> Result<(), HpqlError> {
@@ -241,6 +251,22 @@ impl<W: std::io::Write> std::io::Write for PayloadWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_cache_cannot_poison_or_overdraw_the_query_budget() {
+        let pool = QueryLimits::new(12, 10, 4);
+        let (other, result) = pool.start().run(|| charge(9, 0));
+        result.unwrap();
+        let (_, result) = pool.start().run(|| {
+            assert!(!try_charge_cache(4, 1));
+            assert!(!try_charge_cache(1, 4));
+            assert_eq!(work_used(), Some(0));
+            drop(other);
+            assert!(try_charge_cache(4, 1));
+            charge(6, 3)
+        });
+        result.unwrap();
+    }
 
     #[test]
     fn reservations_survive_statements_and_release_after_failure() {

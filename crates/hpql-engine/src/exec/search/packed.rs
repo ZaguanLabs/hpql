@@ -1,6 +1,8 @@
 //! An exact plan for broad scopes. Slots and scalar columns travel together
 //! through block copies, replacement and swap-removal. No row bytes or
 //! coordinates are retained in a prepared scope.
+mod parents;
+
 use super::lexical::Segment;
 use super::{
     AccessPlan, Candidate, Doc, Engine, Fence, HpqlError, Inverted, Matches, QueryResult, RowMap,
@@ -9,8 +11,9 @@ use super::{
 };
 use hpql_core::search::SearchEstimate;
 use hpql_storage::vector::{Scorer, SlotMask};
+use parents::Parents;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const DEFAULT_CACHE: usize = 64 << 20;
@@ -81,19 +84,20 @@ impl Scope {
     }
 }
 
-/// Only affirmative dependency checks can be reused. A source-table write
-/// discards the entire set. A passage write changes its block identity. The
+/// Only affirmative dependency checks can be reused across scopes. The
 /// new reader still applies every scalar, group and time predicate itself.
 struct Verified {
     key: String,
     sources: Vec<String>,
     mask: SlotMask,
+    parents: Option<Arc<Parents>>,
 }
 
 impl Verified {
     fn bytes(&self) -> usize {
         128 + self.key.capacity()
             + self.mask.bytes()
+            + self.parents.as_ref().map_or(0, |p| p.bytes)
             + self.sources.capacity() * size_of::<String>()
             + self.sources.iter().map(String::capacity).sum::<usize>()
     }
@@ -103,6 +107,9 @@ struct Entry {
     key: String,
     tables: Vec<String>,
     scope: Arc<Scope>,
+    // A scope can survive a source write only with its own complete proof.
+    // Eviction of the proof must release its memory even if scopes survive.
+    parents: Weak<Parents>,
 }
 
 /// Do not share a projection across a concurrent publication. Invalidation
@@ -148,17 +155,27 @@ impl Scopes {
     }
 
     pub(in crate::exec) fn start_write(&mut self, data: &hpql_storage::Transaction) {
-        if self
-            .verified
-            .as_ref()
-            .is_some_and(|v| v.sources.iter().any(|name| data.modifies(name)))
+        let mut unchanged = None;
+        if let Some(v) = &mut self.verified
+            && v.sources.iter().any(|name| data.modifies(name))
         {
-            self.verified = None;
+            match v
+                .parents
+                .as_ref()
+                .and_then(|p| p.invalidate(data, &v.sources, &mut v.mask))
+            {
+                Some(false) => unchanged = v.parents.as_ref().map(Arc::downgrade),
+                Some(true) => {}
+                None => self.verified = None,
+            }
         }
         self.writers += 1;
         self.serial = self.serial.wrapping_add(1);
-        self.entries
-            .retain(|entry| !entry.tables.iter().any(|name| data.modifies(name)));
+        self.entries.retain(|entry| {
+            !data.modifies(&entry.tables[0])
+                && (!entry.tables[1..].iter().any(|name| data.modifies(name))
+                    || unchanged.as_ref().is_some_and(|p| p.ptr_eq(&entry.parents)))
+        });
     }
 
     pub(in crate::exec) fn end_write(&mut self) {
@@ -217,12 +234,13 @@ impl Scopes {
         if let Some(new) = verified {
             self.verified = Some(new);
         }
-        if self
-            .verified
-            .as_ref()
-            .is_some_and(|v| v.bytes() > self.limit - used)
+        if let Some(v) = &mut self.verified
+            && v.bytes() > self.limit - used
         {
-            self.verified = None;
+            v.parents = None;
+            if v.bytes() > self.limit - used {
+                self.verified = None;
+            }
         }
         self.entries.push_front(entry);
         None
@@ -421,15 +439,12 @@ impl Engine {
         if cache.limit == 0 || cache.stamp() != stamp {
             return Ok(None);
         }
-        let previous = cache
-            .verified
-            .as_ref()
-            .filter(|v| v.key == key)
-            .map(|v| &v.mask);
+        let previous = cache.verified.as_ref().filter(|v| v.key == key);
         Ok(Some(Verified {
             key,
             sources: tables[1..].to_vec(),
-            mask: idx.slot_mask(previous)?,
+            mask: idx.slot_mask(previous.map(|v| &v.mask))?,
+            parents: previous.and_then(|v| v.parents.clone()),
         }))
     }
 
@@ -837,6 +852,7 @@ impl Engine {
             .map_err(vector::poisoned)?
             .get(stamp, &key);
         out.timings.selection_us += micros(selection);
+        let mut verified = None;
         let scope = if let Some(value) = cached {
             out.scope_cached = true;
             out.scope_admitted = true;
@@ -845,7 +861,7 @@ impl Engine {
             }
             value
         } else {
-            let mut verified = self.verified_slots(s, req, idx, &tables, stamp)?;
+            verified = self.verified_slots(s, req, idx, &tables, stamp)?;
             let mut scope = self.prepare_scope(
                 s,
                 tbl,
@@ -858,26 +874,7 @@ impl Engine {
                 &check,
             )?;
             scope.bytes += key.len() + tables.iter().map(String::len).sum::<usize>();
-            let scope = Arc::new(scope);
-            let miss = self.scopes.lock().map_err(vector::poisoned)?.put(
-                stamp,
-                Entry {
-                    key,
-                    tables,
-                    scope: Arc::clone(&scope),
-                },
-                verified,
-            );
-            out.scope_admitted = miss.is_none();
-            out.scope_miss_reason = Some(
-                if fences.iter().any(|f| f.table.ttl_column.is_some()) {
-                    "ttl"
-                } else {
-                    miss.unwrap_or("cold")
-                }
-                .into(),
-            );
-            scope
+            Arc::new(scope)
         };
         out.postings_bytes = scope.posting_bytes();
         out.scope_bytes = scope.bytes + out.postings_bytes;
@@ -1005,6 +1002,49 @@ impl Engine {
             out.timings.fetch_us += micros(t);
             out.results.push(m);
         }
+        // Prepare optional invalidation metadata only after ranking and
+        // evidence assembly have consumed their share of the query budget.
+        if !out.scope_cached {
+            let mut parents = Weak::new();
+            if let Some(v) = &mut verified {
+                let columns = req
+                    .dependencies
+                    .iter()
+                    .map(|d| position(tbl, &d.source_id).expect("projected dependency"))
+                    .collect::<Vec<_>>();
+                v.parents = hpql_core::budget::temporary(|| {
+                    Parents::build(
+                        v.parents.as_ref(),
+                        idx,
+                        &columns,
+                        out.scope_cache_limit_bytes.saturating_sub(out.scope_bytes),
+                        &check,
+                    )
+                })?;
+                if let Some(index) = &v.parents {
+                    parents = Arc::downgrade(index);
+                }
+            }
+            let miss = self.scopes.lock().map_err(vector::poisoned)?.put(
+                stamp,
+                Entry {
+                    key,
+                    tables,
+                    scope,
+                    parents,
+                },
+                verified,
+            );
+            out.scope_admitted = miss.is_none();
+            out.scope_miss_reason = Some(
+                if fences.iter().any(|f| f.table.ttl_column.is_some()) {
+                    "ttl"
+                } else {
+                    miss.unwrap_or("cold")
+                }
+                .into(),
+            );
+        }
         check()?;
         out.engine_us = micros(start);
         out.work_charged = hpql_core::budget::work_used();
@@ -1064,7 +1104,20 @@ impl Engine {
         let spec = req.cost.as_ref().expect("costed request");
         let mut docs = Vec::new();
         let mut dependencies = Duration::ZERO;
-        let mut collect = |mut row: RowMap| -> Result<(), HpqlError> {
+        let checked_scope = !out.eligibility_deferred
+            && !fences.is_empty()
+            && fences.iter().all(|f| f.table.ttl_column.is_none());
+        let directory = if checked_scope && family_index.is_some() && expand {
+            let key = (s.database.clone(), tbl.name.clone(), req.column.clone());
+            self.vectors
+                .read()
+                .map_err(vector::poisoned)?
+                .get(&key)
+                .cloned()
+        } else {
+            None
+        };
+        let mut collect = |mut row: RowMap, from_scope: bool| -> Result<(), HpqlError> {
             out.rows_fetched += 1;
             if expand {
                 out.family_rows_fetched += 1;
@@ -1097,13 +1150,26 @@ impl Engine {
             let key_bytes = heap_bytes(value) + heap_bytes(&row[pk]);
             let id = scalar(&row[pk])?;
             let winner = winners.get_mut(&id);
-            if winner.is_none() && !fences.is_empty() {
+            if winner.is_none() && !fences.is_empty() && !(checked_scope && from_scope) {
                 let start = Instant::now();
-                let accepted = self.fresh(s, &row, fences)?;
+                // A verified scope contains every eligible slot in ascending
+                // order, including siblings outside the ranking depth. An old
+                // directory cannot resolve the pinned row, so check it directly.
+                let accepted = if let Some(directory) = &directory
+                    && let Some(slot) =
+                        directory.slot_in(idx, &crate::eval::encode_key_value(&row[pk]))?
+                {
+                    scope.slots.binary_search(&slot).is_ok()
+                } else {
+                    out.dependency_checks += 1;
+                    let fresh = self.fresh(s, &row, fences)?;
+                    if !fresh {
+                        out.dependency_rejections += 1;
+                    }
+                    fresh
+                };
                 dependencies += start.elapsed();
-                out.dependency_checks += 1;
                 if !accepted {
-                    out.dependency_rejections += 1;
                     return Ok(());
                 }
             }
@@ -1136,7 +1202,7 @@ impl Engine {
                     ordered: None,
                     prefix_vals: vec![(*value).clone()],
                 };
-                self.visit_eligible(s, tbl, &plan, &mut collect)?;
+                self.visit_eligible(s, tbl, &plan, &mut |row| collect(row, false))?;
             }
         } else {
             let fetch = |doc: usize| {
@@ -1155,7 +1221,7 @@ impl Engine {
                         check()?;
                     }
                     if groups.contains_key(&d.group) {
-                        collect(fetch(i)?)?;
+                        collect(fetch(i)?, true)?;
                     }
                 }
             } else {
@@ -1163,7 +1229,7 @@ impl Engine {
                     out.family_plan = Some("PK_LOOKUP".into());
                 }
                 for c in &best {
-                    collect(fetch(c.doc)?)?;
+                    collect(fetch(c.doc)?, true)?;
                 }
             }
         }
