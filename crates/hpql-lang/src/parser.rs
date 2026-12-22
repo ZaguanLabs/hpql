@@ -3,8 +3,8 @@
 //! Recursive-descent parser for HPQL statements.
 
 use hpql_core::{
-    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, HpqlError, IndexDef, SortOrder,
-    TableDef, VectorIndexDef, VectorMetric,
+    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, FulltextIndexDef, HpqlError,
+    IndexDef, SortOrder, TableDef, VectorIndexDef, VectorMetric,
 };
 
 use crate::ast::{
@@ -20,13 +20,27 @@ pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
         return Err(HpqlError::ResourceLimit("statement exceeds 1 MiB".into()));
     }
     let tokens = crate::tokenize_limited(input, 32_768)?;
-    let mut parser = Parser::new(&tokens);
+    let mut parser = Parser::new(input, &tokens);
     let stmt = parser.parse_stmt()?;
     parser.eat_kind(&TokenKind::Semicolon);
     if !parser.is_eof() {
         return Err(parser.err("unexpected trailing tokens after statement"));
     }
     Ok(stmt)
+}
+
+/// Parses a standalone HPQL expression (e.g., partial-index `WHERE` predicates).
+pub fn parse_expr(input: &str) -> Result<Expr, HpqlError> {
+    if input.len() > 64 * 1024 {
+        return Err(HpqlError::ResourceLimit("expression exceeds 64 KiB".into()));
+    }
+    let tokens = crate::tokenize_limited(input, 4_096)?;
+    let mut parser = Parser::new(input, &tokens);
+    let expr = parser.parse_expr()?;
+    if !parser.is_eof() {
+        return Err(parser.err("unexpected trailing tokens after expression"));
+    }
+    Ok(expr)
 }
 
 /// Parses one or more semicolon-separated HPQL statements.
@@ -37,7 +51,7 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
         ));
     }
     let tokens = crate::tokenize_limited(input, crate::MAX_PROGRAM_TOKENS)?;
-    let mut parser = Parser::new(&tokens);
+    let mut parser = Parser::new(input, &tokens);
     let mut stmts = Vec::new();
     while !parser.is_eof() {
         while parser.eat_kind(&TokenKind::Semicolon) {}
@@ -61,6 +75,7 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
@@ -70,8 +85,9 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    const fn new(tokens: &'a [Token]) -> Self {
+    const fn new(input: &'a str, tokens: &'a [Token]) -> Self {
         Self {
+            input,
             tokens,
             pos: 0,
             depth: 0,
@@ -537,6 +553,7 @@ impl<'a> Parser<'a> {
         let mut columns = Vec::new();
         let mut indexes = Vec::new();
         let mut vector_indexes = Vec::new();
+        let mut fulltext_indexes = Vec::new();
         let mut ttl_column = None;
 
         while !self.eat_kind(&TokenKind::RBrace) {
@@ -547,6 +564,9 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("VECTOR") {
                 self.expect_kw("INDEX")?;
                 vector_indexes.push(self.parse_vector_index_def()?);
+            } else if self.eat_kw("FULLTEXT") {
+                self.expect_kw("INDEX")?;
+                fulltext_indexes.push(self.parse_fulltext_index_def()?);
             } else if self.eat_kw("TTL") {
                 ttl_column = Some(self.expect_ident()?);
             } else {
@@ -561,6 +581,7 @@ impl<'a> Parser<'a> {
                 columns,
                 indexes,
                 vector_indexes,
+                fulltext_indexes,
                 ttl_column,
             },
             if_not_exists,
@@ -781,11 +802,80 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
+        let mut include = Vec::new();
+        if self.eat_kw("INCLUDE") {
+            self.expect_kind(&TokenKind::LParen)?;
+            loop {
+                include.push(self.expect_ident()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+        }
+        let where_sql = if self.eat_kw("WHERE") {
+            let start_off = self.peek().map_or(self.input.len(), |t| t.span.start);
+            let _ = self.parse_expr()?;
+            let end_off = self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .map_or(start_off, |t| t.span.end);
+            Some(self.input[start_off..end_off].trim().to_owned())
+        } else {
+            None
+        };
         Ok(IndexDef {
             name,
             columns,
             unique,
+            include,
+            where_sql,
         })
+    }
+
+    fn parse_fulltext_index_def(&mut self) -> Result<FulltextIndexDef, HpqlError> {
+        let name = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            let weight_tenths = if self.eat_kw("WEIGHT") {
+                match self.bump() {
+                    Some(Token {
+                        kind: TokenKind::IntLit(s),
+                        ..
+                    }) => {
+                        let n: i64 = s.parse().map_err(|_| self.err("invalid integer WEIGHT"))?;
+                        if n <= 0 {
+                            return Err(self.err("WEIGHT must be positive"));
+                        }
+                        u16::try_from(n.saturating_mul(10)).unwrap_or(u16::MAX)
+                    }
+                    Some(Token {
+                        kind: TokenKind::FloatLit(s),
+                        ..
+                    }) => {
+                        let f: f64 = s.parse().map_err(|_| self.err("invalid float WEIGHT"))?;
+                        if !f.is_finite() || f <= 0.0 {
+                            return Err(self.err("WEIGHT must be positive"));
+                        }
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let w = (f * 10.0).round().clamp(1.0, f64::from(u16::MAX)) as u16;
+                        w
+                    }
+                    _ => return Err(self.err("expected positive numeric WEIGHT")),
+                }
+            } else {
+                10
+            };
+            columns.push((col, weight_tenths));
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(FulltextIndexDef { name, columns })
     }
 
     fn parse_vector_index_def(&mut self) -> Result<VectorIndexDef, HpqlError> {
@@ -1927,7 +2017,7 @@ mod limit_tests {
             let terms = vec!["(`index`=$i AND sha=$sha)"; n].join(" OR ");
             let sql = format!("(repo_id=$repo) AND ({terms})");
             let tokens = crate::tokenize_limited(&sql, 32_768).unwrap();
-            let mut parser = Parser::new(&tokens);
+            let mut parser = Parser::new(&sql, &tokens);
             let expr = parser.parse_expr().unwrap();
             assert!(parser.is_eof());
             assert!(height(&expr) <= 13);

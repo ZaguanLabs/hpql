@@ -30,6 +30,7 @@ pub struct Transaction {
     pub(crate) reads: Mutex<BTreeSet<Read>>,
     pub(crate) changes: Changes,
     pub(crate) revision: Option<(Arc<AtomicU64>, u64)>,
+    pub(crate) track_write_reads: bool,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -52,6 +53,7 @@ impl Transaction {
             reads: Mutex::default(),
             changes: Changes::default(),
             revision: None,
+            track_write_reads: true,
         }
     }
 
@@ -100,7 +102,79 @@ impl Transaction {
         Ok(())
     }
 
+    /// Fast table-grouped staging avoiding per-op `String` table name clones and repeated
+    /// outer `BTreeMap` lookups on hot incremental transactions.
+    pub fn stage_table(
+        &mut self,
+        table: String,
+        ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<(), HpqlError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if !self.track_write_reads && !hpql_core::budget::is_active() {
+            let tbl_map = self.changes.entry(table).or_default();
+            for (key, value) in ops {
+                let bytes = value.as_ref().map_or(0, Vec::capacity);
+                if let Some(slot) = tbl_map.get_mut(&key) {
+                    slot.reserved = slot.reserved.max(bytes);
+                    slot.value = value;
+                } else {
+                    tbl_map.insert(
+                        key,
+                        Change {
+                            value,
+                            reserved: bytes,
+                        },
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let batch: Vec<BatchOp> = ops
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some(v) => BatchOp::Put {
+                    table: table.clone(),
+                    key,
+                    value: v,
+                },
+                None => BatchOp::Delete {
+                    table: table.clone(),
+                    key,
+                },
+            })
+            .collect();
+        self.stage(batch)
+    }
+
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        // Fast single-pass path when no memory budget is active and the storage backend
+        // validates `tx.changes` directly on conflict (e.g., `PackedStorage`).
+        if !self.track_write_reads && !hpql_core::budget::is_active() {
+            for op in ops {
+                let (table, key, value) = match op {
+                    BatchOp::Put { table, key, value } => (table, key, Some(value)),
+                    BatchOp::Delete { table, key } => (table, key, None),
+                };
+                let bytes = value.as_ref().map_or(0, Vec::capacity);
+                let tbl_map = self.changes.entry(table).or_default();
+                if let Some(slot) = tbl_map.get_mut(&key) {
+                    slot.reserved = slot.reserved.max(bytes);
+                    slot.value = value;
+                } else {
+                    tbl_map.insert(
+                        key,
+                        Change {
+                            value,
+                            reserved: bytes,
+                        },
+                    );
+                }
+            }
+            return Ok(());
+        }
+
         // Compute all budget reservations up front so any limit failure leaves
         // `self.changes` and `self.reads` completely untouched.
         let mut reads = self
@@ -183,6 +257,39 @@ impl Transaction {
         }
         Ok(())
     }
+
+    /// Checks whether any live key exists under `prefix` in a **UNIQUE** index table.
+    ///
+    /// Because a committed snapshot can contain at most one live entry matching a non-null
+    /// unique index prefix, if this transaction already staged a delete tombstone for a key
+    /// under `prefix` (and no live put under `prefix`), no live key can exist in the snapshot —
+    /// avoiding unnecessary cold index block reads during delete-then-reinsert updates.
+    pub fn unique_prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        if !self.changes.contains_key(table) {
+            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            return self.snapshot.prefix_exists(table, prefix);
+        }
+        let mut deleted_in_tx = false;
+        if let Some(changes) = self.changes.get(table) {
+            for (key, Change { value, .. }) in changes.range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                if value.is_some() {
+                    return Ok(true);
+                }
+                deleted_in_tx = true;
+            }
+        }
+        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+        if deleted_in_tx {
+            return Ok(false);
+        }
+        self.snapshot.prefix_exists(table, prefix)
+    }
 }
 
 impl ReadView for Transaction {
@@ -247,6 +354,70 @@ impl ReadView for Transaction {
             }
             visitor(key, raw)
         })
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if !self.changes.contains_key(table) {
+            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            return self
+                .snapshot
+                .walk_prefix_raw(table, prefix, reverse, visitor);
+        }
+        let pairs = self.scan_prefix(table, prefix)?;
+        if reverse {
+            for (k, v) in pairs.into_iter().rev() {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        } else {
+            for (k, v) in pairs {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        if !self.changes.contains_key(table) {
+            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            return self.snapshot.prefix_exists(table, prefix);
+        }
+        if let Some(changes) = self.changes.get(table) {
+            for (key, Change { value, .. }) in changes.range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                if value.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+        let changes = self.changes.get(table);
+        let mut found = false;
+        self.snapshot
+            .walk_prefix_raw(table, prefix, false, &mut |k, _| {
+                if let Some(c) = changes
+                    && let Some(Change { value: None, .. }) = c.get(k)
+                {
+                    return Ok(true);
+                }
+                found = true;
+                Ok(false)
+            })?;
+        Ok(found)
     }
 
     fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {

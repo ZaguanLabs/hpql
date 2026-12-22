@@ -182,6 +182,12 @@ impl Scopes {
         self.writers -= 1;
     }
 
+    pub(in crate::exec) fn invalidate_all(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.entries.clear();
+        self.verified = None;
+    }
+
     fn get(&mut self, stamp: Option<u64>, key: &str) -> Option<Arc<Scope>> {
         if stamp.is_none() || stamp != self.stamp() {
             return None;

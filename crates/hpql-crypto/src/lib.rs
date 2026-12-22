@@ -61,6 +61,21 @@ impl MasterKey {
         Self(raw)
     }
 
+    /// Derives a 256-bit [`MasterKey`] from a user passphrase and a per-database salt
+    /// using `Argon2id`. `salt` must be at least 8 bytes.
+    pub fn derive_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Result<Self, HpqlError> {
+        if salt.len() < 8 {
+            return Err(HpqlError::Crypto(
+                "passphrase KDF salt must be at least 8 bytes".to_owned(),
+            ));
+        }
+        let mut raw = [0u8; MASTER_KEY_LEN];
+        Argon2::default()
+            .hash_password_into(passphrase, salt, &mut raw)
+            .map_err(|e| HpqlError::Crypto(format!("argon2id key derivation failed: {e}")))?;
+        Ok(Self(raw))
+    }
+
     /// Derives a domain-separated 256-bit subkey via keyed `BLAKE2b-256`.
     #[must_use]
     pub fn derive_subkey(&self, domain: &[u8]) -> Self {
@@ -456,6 +471,23 @@ mod tests {
         assert!(c_b.decrypt_page(7, &sealed).is_err());
         assert!(c_d.decrypt_page(7, &sealed).is_err());
         assert!(c_a.decrypt_page(8, &sealed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn passphrase_kdf_is_deterministic_and_salted() -> Result<(), HpqlError> {
+        let salt_a = b"HPQL-KDF1-0123456789abcdef";
+        let salt_b = b"HPQL-KDF1-fedcba9876543210";
+        let k1 = MasterKey::derive_from_passphrase(b"correct-horse", salt_a)?;
+        let k2 = MasterKey::derive_from_passphrase(b"correct-horse", salt_a)?;
+        let k3 = MasterKey::derive_from_passphrase(b"wrong-horse", salt_a)?;
+        let k4 = MasterKey::derive_from_passphrase(b"correct-horse", salt_b)?;
+
+        let sealed = PageCipher::new(&k1).encrypt_page(1, b"hello")?;
+        assert_eq!(PageCipher::new(&k2).decrypt_page(1, &sealed)?, b"hello");
+        assert!(PageCipher::new(&k3).decrypt_page(1, &sealed).is_err());
+        assert!(PageCipher::new(&k4).decrypt_page(1, &sealed).is_err());
+        assert!(MasterKey::derive_from_passphrase(b"pw", b"short").is_err());
         Ok(())
     }
 }

@@ -2,18 +2,23 @@
 name: hpql
 description: >
   Design schemas, write index-first queries, run migrations, configure security,
-  deploy `hpql-mysql-bridge` for drop-in MySQL/MariaDB apps (e.g., Gitea/XORM),
-  sync bidirectionally with MariaDB, and integrate TypeScript/Next.js, PHP,
-  Python, Go, and Rust SDKs for `hpql` (High Performance Query Language) and
-  `hpqld`. Use whenever working with `.hpql` schemas, `hpqld` servers, `hpql`
-  CLI commands, `hpql-mysql-bridge`, Prisma/MariaDB-to-HPQL migrations, or
-  `@hpql/client` / `hpql/php-client` / `hpql` Python / `sdk/go` drivers.
+  embed local single-file HPQL databases in Rust with `hpql-embedded` (pure-Rust
+  SQLite3 alternative with optional encryption, covering/partial indexes,
+  persistent code-aware BM25F full-text search, streaming bulk loading, and
+  graph traversal), deploy `hpql-mysql-bridge` for drop-in MySQL/MariaDB apps
+  (e.g., Gitea/XORM), sync bidirectionally with MariaDB, and integrate
+  TypeScript/Next.js, PHP, Python, Go, and Rust SDKs for `hpql` (High
+  Performance Query Language) and `hpqld`. Use whenever working with `.hpql`
+  schemas, `hpql-embedded` / `hpql-embed`, `hpqld` servers, `hpql` CLI commands,
+  `hpql-mysql-bridge`, Prisma/MariaDB-to-HPQL migrations, or `@hpql/client` /
+  `hpql/php-client` / `hpql` Python / `sdk/go` drivers.
 license: Apache-2.0
 ---
 
 # `hpql` Agent Skill
 
-`hpql` is a lean, 100% safe-Rust (`#![forbid(unsafe_code)]`), encrypted-at-rest (`XChaCha20-Poly1305` + transparent pure-Rust LZ4 large-row compression) relational + vector database server consisting of three binaries:
+`hpql` is a lean, 100% safe-Rust (`#![forbid(unsafe_code)]`), block-compressed relational + full-text + vector + graph database available both as a standalone embedded Rust library and as a multi-tenant database server:
+- `hpql-embedded`: zero-C, zero-daemon embeddable Rust crate (no `tokio`/`rustls`/`clap`/SQLite) backed by single-file block-compressed LSM storage (`HPQLPK1` unencrypted with full CRC32C checksums, or `HPQLPKE1` with `XChaCha20-Poly1305` AEAD + optional `Argon2id` passphrase, plus crash-safe A/B superblocks).
 - `hpqld`: the database server daemon (Unix socket, TLS 1.3, opt-in plaintext TCP, keyed BLAKE2b auth cache, group-commit writer).
 - `hpql`: the CLI tool (REPL, queries, `EXPLAIN`, migrations, Prisma/MariaDB/NDJSON importers, online streaming `mariadb`/`hpql`/`ndjson` dumps, TS codegen, encrypted backups, offline `compact`, and benchmarker).
 - `hpql-mysql-bridge`: drop-in MySQL v10 wire-protocol proxy (`mysql_native_password`, binary prepared statements, `INFORMATION_SCHEMA`, slow-SQL logging) letting existing MySQL/MariaDB apps (like Gitea/XORM) run on `hpqld` over a Unix socket with zero app code changes.
@@ -25,7 +30,7 @@ license: Apache-2.0
 1. **Index-First by Default:** `GET`, `UPDATE`, and `DELETE` MUST filter on a `PRIMARY KEY`, `UNIQUE`, `INDEX` leading column (supports composite prefixes & `IN (...)` multi-lookups), or `VECTOR INDEX` (`NEAR`). Unindexed queries fail fast in `strict` mode unless you explicitly opt in with `SCAN` (or disable per session with `SET strict_indexes = false;` for ORM workloads).
 2. **Non-Null by Default:** Columns are `NOT NULL` unless suffixed with `?` (e.g., `bio str?`).
 3. **Always Bind `$params`:** Never interpolate untrusted user input into HPQL strings—always use `$param` bindings in SDK calls.
-4. **Encryption at Rest Is Mandatory:** Always generate a 256-bit key (`hpql keygen master.key`) and pass `--key-file`. Never commit key files, and pass daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`).
+4. **Encryption at Rest & Checksums:** For `hpqld` servers, encryption is mandatory — generate a 256-bit key (`hpql keygen master.key`), pass `--key-file`, never commit key files, and supply daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`). For local `hpql-embedded` databases, choose **unencrypted (`HPQLPK1`)** for disposable caches/code indexers (still protected by per-block/manifest/superblock/WAL CRC32C checksums + A/B superblocks) or **encrypted (`HPQLPKE1`)** (`XChaCha20-Poly1305` + raw key or per-file salted `Argon2id` passphrase) for sensitive local stores. Both modes fail closed on corruption, wrong keys, or cross-mode opens.
 5. **Single-Socket MariaDB-Style Model:** Run **one** `hpqld` daemon on `/run/hpqld/hpql.sock` (`0600 hpql:hpql`) and **one** stateless, zero-secret `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (`0660 hpql:hpql-clients`). Just run `CREATE DATABASE`, `CREATE USER`, and `GRANT ALL ON db.* TO 'user'@'localhost'` — every app immediately connects to the same `/run/hpqld/mysql.sock` with full per-database RBAC enforced by `hpqld` (zero bridge user files, zero restarts). Use TLS 1.3 (`--listen-tls`) across networks; only enable `--listen-insecure --allow-insecure-tcp` on trusted private networks.
 
 ---
@@ -94,6 +99,35 @@ TABLE sessions {
   expires_at timestamp,
 
   TTL expires_at
+};
+
+-- Covering indexes (`INCLUDE`), partial indexes (`WHERE`), and persistent code-aware `FULLTEXT INDEX`
+TABLE symbols {
+  rowid          i64 PRIMARY KEY,
+  id             str UNIQUE,
+  name           str,
+  qualified_name str,
+  symbol_type    str,
+  file_path      str,
+  start_line     i32,
+  signature      str?,
+  docstring      str?,
+
+  INDEX idx_sym_file (file_path, start_line) INCLUDE (name, symbol_type, start_line),
+  INDEX idx_sym_name (name) INCLUDE (id, file_path, start_line),
+  FULLTEXT INDEX idx_sym_fts (name WEIGHT 8, qualified_name WEIGHT 5, signature WEIGHT 2, docstring WEIGHT 1)
+};
+
+TABLE relationships {
+  rowid            i64 PRIMARY KEY,
+  source_symbol_id i64,
+  target_symbol_id str?,
+  target_rowid     i64?,
+  relationship_type str,
+  line             i32,
+
+  INDEX idx_rel_src (source_symbol_id) INCLUDE (target_symbol_id, target_rowid, relationship_type, line),
+  INDEX idx_rel_tgt (target_symbol_id) INCLUDE (source_symbol_id, line) WHERE target_symbol_id IS NOT NULL
 };
 ```
 
@@ -309,3 +343,80 @@ async with await AsyncHpqlClient.connect(
     )
     # `res = await db.query("PUT posts { title: $t };", {"t": "Hi"})` -> `res["last_insert_id"]`
 ```
+
+---
+
+## 7. Embedded Rust SDK (`hpql-embedded`)
+
+Use `hpql-embedded` when an application wants a fast, single-file local database without running `hpqld` or linking C/`libsqlite3` (for example, local code indexers like Bit Lantern, CLI tools, desktop apps, and local agent state).
+
+### Dependency & Architecture Guarantees
+- Add `hpql-embedded` to `Cargo.toml` (100% `#![forbid(unsafe_code)]`, zero C dependencies, no `tokio`/`rustls`/`clap`).
+- Storage engine: single-file block-compressed LSM (`PackedStorage`) with LZ4 blocks (8 KiB data/FTS, 4 KiB secondary indexes), prefix-compressed `KeyIndex` + 4 B/block contiguous `BlockDirectory`, compact `MANIFEST_V2`, 4-shard Clock `RowCache` + `BlockCache`, and clean-close WAL checkpointing.
+- Integrity & recovery: per-block, per-WAL-frame, manifest, and A/B ping-pong superblock **CRC32C** even in unencrypted `HPQLPK1` mode; optional **`XChaCha20-Poly1305` AEAD** + per-file salted **`Argon2id`** in `HPQLPKE1` mode. Fails closed on 1-bit corruption, mid-WAL tampering, wrong keys/passphrases, or unencrypted/encrypted mode mismatches, while automatically truncating torn trailing WAL bytes and falling back across A/B superblocks on crash.
+
+### Opening a Local Database
+```rust
+use hpql_embedded::{Database, EncryptionKey, OpenOptions, StorageDurability};
+
+// 1. Unencrypted local file (fastest for disposable local caches / code indexes; still CRC32C-checked)
+let mut db = OpenOptions::new()
+    .unencrypted()
+    .cache_bytes(4 * 1024 * 1024)       // 0 for write-only build processes; 3–4 MiB for query processes
+    .search_cache_bytes(0)              // set > 0 only when using structured `SEARCH` vector+lexical scopes
+    .durability(StorageDurability::Normal) // Full (fsync/tx), Normal (OS-buffered WAL + fsync on segment/close), None
+    .open("index.hpqldb")?;
+
+// 2. Authenticated encrypted file (`HPQLPKE1`) via 256-bit key, key file, or Argon2id passphrase
+let key = EncryptionKey::generate();
+let enc_db = Database::open_encrypted("vault.hpqldb", &key)?;
+let keyfile_db = Database::open_with_key_file("vault.hpqldb", "master.key")?;
+let pass_db = Database::open_with_passphrase("vault.hpqldb", "strong-passphrase")?;
+
+// 3. Ephemeral in-memory database (tests / scratch)
+let mem_db = Database::in_memory()?;
+```
+
+### Cold Bulk Indexing (`BulkLoader` + `compact`)
+For large initial builds, open with `.cache_bytes(0).search_cache_bytes(0)` and stream positional rows into `db.bulk_loader()` with bounded chunks (~1.2 MiB) so peak RSS stays ~11–14 MiB even on 800k+ row corpora:
+```rust
+use hpql_core::Value;
+
+let mut loader = db.bulk_loader();
+for sym in stream_symbols() {
+    loader.push("symbols", vec![
+        Value::I64(sym.rowid),
+        Value::Str(sym.id),
+        Value::Str(sym.name),
+        // ... all columns in table schema order
+    ]);
+    if loader.buffered_bytes() >= 1_200_000 {
+        loader.flush_chunk()?; // writes compressed segment; defers manifest until finish()
+    }
+}
+loader.finish()?;   // releases bulk arenas, publishes one atomic manifest + A/B superblock flip
+db.compact()?;      // merges chunks into 1 optimal single-segment file via atomic rename
+```
+
+### Incremental Transactional Updates (e.g., 1-File Re-Index)
+Always prepare `DELETE` statements once, wrap delete + re-insert in `db.transaction(...)` (or `db.transaction_with_retry(16, ...)` for multi-threaded writers), and prefer `execute_prepared_1` + `bulk_insert_positional`:
+```rust
+let del_rels = db.prepare("DELETE relationships WHERE source_file_path = $f;")?;
+let del_syms = db.prepare("DELETE symbols WHERE file_path = $f;")?;
+
+db.transaction(|tx| {
+    tx.execute_prepared_1(&del_rels, "f", Value::Str(file_path.clone()))?;
+    tx.execute_prepared_1(&del_syms, "f", Value::Str(file_path.clone()))?;
+    tx.bulk_insert_positional("symbols", new_symbol_rows)?;
+    tx.bulk_insert_positional("relationships", new_rel_rows)?;
+    Ok(())
+})?;
+```
+
+### Low-Latency Queries, Persistent Full-Text Search & Native Graph Traversal
+- **Pre-compiled single-table `GET`s**: `db.prepare(...)` compiles eligible PK and covering/secondary index queries into zero-parse `CompiledGet` plans. Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` to avoid `HashMap` parameter allocations.
+- **Covering + Partial Indexes**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add `WHERE col IS NOT NULL` on sparse nullable indexes to shrink index size and speed up writes.
+- **Persistent Code-Aware BM25F Full-Text Search**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...)` in DDL and query with `db.fts_search("symbols", "idx", "parse tree*", 25)?`. Splits `camelCase`/`PascalCase`/`snake_case`, supports multi-term AND + `prefix*` queries, stays incrementally updated on DML, and persists directly in the `.hpqldb` file with zero rebuild on reopen.
+- **Zero-JSON Integer Graph BFS**: Pre-compile with `db.prepare_traverse_i64("relationships", "source_symbol_id", "target_rowid", Some("relationship_type"))?` and execute via `db.execute_traverse_i64(&plan, start_rowid, Some("calls"), 2, 8, 32)?`.
+- **Typed Deserialization & Scalar Lookups**: Use `db.query_as::<T>(...)`, `db.query_one::<T>(...)`, `db.query_scalar::<T>(...)`, and `db.query_prepared_as::<T>(...)` / `query_prepared_scalar::<T>(...)` (plus `params! { "k" => v }`).
+- **Concurrency**: `Database` is `Send + Sync`; share `Arc<Database>` across threads for concurrent lock-free snapshot reads and serialized MVCC writes with `transaction_with_retry`.

@@ -98,6 +98,47 @@ impl RowLockManager {
         }
     }
 
+    /// Acquires exclusive locks on a batch of primary keys in the same `(db, table)` under
+    /// a single mutex acquisition when uncontended, falling back to `lock_row` on contention.
+    pub fn lock_rows_batch(
+        &self,
+        session_id: u64,
+        db: &str,
+        table: &str,
+        pks: &[Vec<u8>],
+    ) -> Result<(), HpqlError> {
+        if pks.is_empty() {
+            return Ok(());
+        }
+        let mut contended_start: Option<usize> = None;
+        {
+            let mut state = self.state.lock().map_err(|_| poisoned())?;
+            let db_owned = db.to_owned();
+            let tbl_owned = table.to_owned();
+            let base_cost = 192 + db.len() + table.len();
+            for (i, pk) in pks.iter().enumerate() {
+                let key = (db_owned.clone(), tbl_owned.clone(), pk.clone());
+                match state.owners.get(&key).copied() {
+                    Some(owner) if owner == session_id => {}
+                    Some(_) => {
+                        contended_start = Some(i);
+                        break;
+                    }
+                    None => {
+                        hpql_core::budget::retain(base_cost + pk.len())?;
+                        state.assign(Arc::new(key), session_id);
+                    }
+                }
+            }
+        }
+        if let Some(start) = contended_start {
+            for pk in &pks[start..] {
+                self.lock_row(session_id, db, table, pk)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Re-entering a held lock does not allocate another retained lock.
     pub fn lock_row(
         &self,

@@ -16,6 +16,10 @@ pub(super) fn name(db: &str, table: &str) -> String {
     Engine::idx_table_name(db, table, "internal:changes")
 }
 
+pub(super) fn is_tracked(view: &dyn ReadView, db: &str, table: &str) -> Result<bool, HpqlError> {
+    Ok(view.get(&name(db, table), HEAD)?.is_some())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Track {

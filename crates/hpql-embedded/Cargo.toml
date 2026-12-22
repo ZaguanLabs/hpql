@@ -1,0 +1,25 @@
+[package]
+name = "hpql-embedded"
+description = "Embeddable pure-Rust local HPQL database engine (encrypted or unencrypted, zero external daemon)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hpql-core.workspace = true
+hpql-crypto.workspace = true
+hpql-engine.workspace = true
+hpql-lang.workspace = true
+hpql-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

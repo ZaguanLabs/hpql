@@ -32,6 +32,20 @@ impl Locks {
         self.acquired.store(true, Ordering::Relaxed);
         Ok(())
     }
+
+    pub(crate) fn lock_batch(
+        &self,
+        db: &str,
+        table: &str,
+        pks: &[Vec<u8>],
+    ) -> Result<(), HpqlError> {
+        if pks.is_empty() {
+            return Ok(());
+        }
+        self.manager.lock_rows_batch(self.owner, db, table, pks)?;
+        self.acquired.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl Drop for Locks {
@@ -90,5 +104,14 @@ impl ActiveTx {
 
     pub(crate) fn lock(&self, db: &str, table: &str, pk: &[u8]) -> Result<(), HpqlError> {
         self.locks.lock(db, table, pk)
+    }
+
+    pub(crate) fn lock_batch(
+        &self,
+        db: &str,
+        table: &str,
+        pks: &[Vec<u8>],
+    ) -> Result<(), HpqlError> {
+        self.locks.lock_batch(db, table, pks)
     }
 }

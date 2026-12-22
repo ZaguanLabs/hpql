@@ -9,9 +9,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+crc32fast = "1.5"
 fs2 = "0.4"
 hpql-core.workspace = true
 hpql-crypto.workspace = true
+lz4_flex.workspace = true
 redb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

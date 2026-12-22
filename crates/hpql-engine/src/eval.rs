@@ -1323,28 +1323,25 @@ pub fn coerce_value(
     }
 }
 
-/// Encodes a [`Value`] into an order-preserving key byte sequence for B-tree lookups.
-#[must_use]
-pub fn encode_key_value(val: &Value) -> Vec<u8> {
+/// Encodes a [`Value`] into an order-preserving key byte sequence, appending into `out`.
+pub fn encode_key_value_into(val: &Value, out: &mut Vec<u8>) {
     match val {
-        Value::Null => vec![0x00],
-        Value::Bool(b) => vec![0x01, u8::from(*b)],
+        Value::Null => out.push(0x00),
+        Value::Bool(b) => {
+            out.push(0x01);
+            out.push(u8::from(*b));
+        }
         Value::I32(v) => {
-            let mut out = Vec::with_capacity(5);
             out.push(0x02);
             let bits = u32::from_be_bytes(v.to_be_bytes()) ^ 0x8000_0000;
             out.extend_from_slice(&bits.to_be_bytes());
-            out
         }
         Value::I64(v) | Value::Timestamp(v) => {
-            let mut out = Vec::with_capacity(9);
             out.push(0x03);
             let bits = u64::from_be_bytes(v.to_be_bytes()) ^ 0x8000_0000_0000_0000;
             out.extend_from_slice(&bits.to_be_bytes());
-            out
         }
         Value::F64(f) => {
-            let mut out = Vec::with_capacity(9);
             out.push(0x04);
             // Canonicalize -0.0 to +0.0 and NaN to a single quiet NaN so UNIQUE and ORDER match.
             let canon = if *f == 0.0 {
@@ -1361,36 +1358,37 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
                 bits ^ (1_u64 << 63)
             };
             out.extend_from_slice(&ordered.to_be_bytes());
-            out
         }
         Value::Date(days) => {
-            let mut out = Vec::with_capacity(5);
             out.push(0x05);
             let bits = u32::from_be_bytes(days.to_be_bytes()) ^ 0x8000_0000;
             out.extend_from_slice(&bits.to_be_bytes());
-            out
         }
         Value::Str(s) => {
-            let mut out = Vec::with_capacity(1 + s.len());
             out.push(0x06);
             out.extend_from_slice(s.as_bytes());
-            out
         }
         Value::Bytes(b) => {
-            let mut out = Vec::with_capacity(1 + b.len());
             out.push(0x07);
             out.extend_from_slice(b);
-            out
         }
         Value::Uuid(u) => {
-            let mut out = Vec::with_capacity(17);
             out.push(0x08);
             out.extend_from_slice(u.as_bytes());
-            out
         }
-        Value::Decimal { mantissa, scale } => encode_decimal_key(*mantissa, *scale),
-        other => format!("{other:?}").into_bytes(),
+        Value::Decimal { mantissa, scale } => {
+            out.extend_from_slice(&encode_decimal_key(*mantissa, *scale));
+        }
+        other => out.extend_from_slice(format!("{other:?}").as_bytes()),
     }
+}
+
+/// Encodes a [`Value`] into an order-preserving key byte sequence for B-tree lookups.
+#[must_use]
+pub fn encode_key_value(val: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    encode_key_value_into(val, &mut out);
+    out
 }
 
 /// Encodes a decimal `(mantissa, scale)` into a canonical, scale-normalized,
@@ -1425,14 +1423,14 @@ fn encode_decimal_key(mantissa: i128, scale: u8) -> Vec<u8> {
     out
 }
 
-/// Encodes one secondary-index column value with `0x00 -> 0x00 0xFF` byte-stuffing
-/// and `0x00 0x00` terminator (inverted for `DESC`), making composite keys prefix-free,
-/// collision-free, and strictly order-preserving.
-pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, out: &mut Vec<u8>) {
-    let raw = encode_key_value(val);
-    let start = out.len();
-    out.reserve(raw.len() + 4);
-    for byte in raw {
+#[inline]
+fn push_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    // Fast path when no zero bytes appear (common for UTF-8 strings).
+    if !bytes.contains(&0x00) {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for &byte in bytes {
         if byte == 0x00 {
             out.push(0x00);
             out.push(0xFF);
@@ -1440,8 +1438,71 @@ pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, o
             out.push(byte);
         }
     }
-    out.push(0x00);
-    out.push(0x00);
+}
+
+/// Encodes one secondary-index column value with `0x00 -> 0x00 0xFF` byte-stuffing
+/// and `0x00 0x00` terminator (inverted for `DESC`), making composite keys prefix-free,
+/// collision-free, and strictly order-preserving.
+pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, out: &mut Vec<u8>) {
+    let start = out.len();
+    match val {
+        Value::Null => {
+            out.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00]);
+        }
+        Value::Bool(b) => {
+            if *b {
+                out.extend_from_slice(&[0x01, 0x01, 0x00, 0x00]);
+            } else {
+                out.extend_from_slice(&[0x01, 0x00, 0xFF, 0x00, 0x00]);
+            }
+        }
+        Value::I32(v) => {
+            let bits = u32::from_be_bytes(v.to_be_bytes()) ^ 0x8000_0000;
+            out.reserve(12);
+            out.push(0x02);
+            push_escaped_bytes(&bits.to_be_bytes(), out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::I64(v) | Value::Timestamp(v) => {
+            let bits = u64::from_be_bytes(v.to_be_bytes()) ^ 0x8000_0000_0000_0000;
+            out.reserve(20);
+            out.push(0x03);
+            push_escaped_bytes(&bits.to_be_bytes(), out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::Date(days) => {
+            let bits = u32::from_be_bytes(days.to_be_bytes()) ^ 0x8000_0000;
+            out.reserve(12);
+            out.push(0x05);
+            push_escaped_bytes(&bits.to_be_bytes(), out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::Str(s) => {
+            let bytes = s.as_bytes();
+            out.reserve(bytes.len() + 3);
+            out.push(0x06);
+            push_escaped_bytes(bytes, out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::Bytes(b) => {
+            out.reserve(b.len() + 3);
+            out.push(0x07);
+            push_escaped_bytes(b, out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::Uuid(u) => {
+            out.reserve(24);
+            out.push(0x08);
+            push_escaped_bytes(u.as_bytes(), out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        _ => {
+            let raw = encode_key_value(val);
+            out.reserve(raw.len() + 4);
+            push_escaped_bytes(&raw, out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+    }
     if order == hpql_core::SortOrder::Desc {
         for b in &mut out[start..] {
             *b = !*b;

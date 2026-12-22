@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -23,8 +23,48 @@ use redb::{
 
 use crate::{
     BatchOp, DiskReserve, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine, Transaction,
-    encrypted::EncryptedFileBackend, transaction::Read,
+    encrypted::{EncryptedFileBackend, has_encrypted_magic},
+    transaction::Read,
 };
+
+/// Commit durability policy for [`RedbStorage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// Strict crash-safe durability (`fsync` on every commit group; default).
+    #[default]
+    Full,
+    /// Eventual durability (equivalent to `SQLite` WAL `synchronous=NORMAL`).
+    /// Survives process crashes; recent commits may be lost on sudden power loss.
+    Normal,
+    /// No per-commit `fsync` (fastest for disposable caches or shadow cold-builds).
+    None,
+}
+
+impl Durability {
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Normal => 1,
+            Self::None => 2,
+        }
+    }
+
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Normal,
+            2 => Self::None,
+            _ => Self::Full,
+        }
+    }
+
+    const fn to_redb(self) -> redb::Durability {
+        match self {
+            Self::Full => redb::Durability::Immediate,
+            Self::Normal => redb::Durability::Eventual,
+            Self::None => redb::Durability::None,
+        }
+    }
+}
 
 const MAX_GROUP_COMMIT_BATCH: usize = 64;
 const MAX_VALIDATE_STEPS: usize = 5_000_000;
@@ -32,6 +72,7 @@ const MAX_VALIDATE_STEPS: usize = 5_000_000;
 enum Batch {
     Direct(Vec<BatchOp>),
     Checked(Transaction),
+    BulkSorted(Vec<(String, KvPairs)>),
 }
 
 struct CommitRequest {
@@ -45,6 +86,7 @@ struct CommitRequest {
 pub struct RedbStorage {
     db: Arc<Database>,
     revision: Arc<AtomicU64>,
+    durability: Arc<AtomicU8>,
     writer_tx: Option<mpsc::Sender<CommitRequest>>,
     writer_handle: Option<thread::JoinHandle<()>>,
     writer_failed: Arc<AtomicBool>,
@@ -71,16 +113,26 @@ impl std::fmt::Debug for RedbStorage {
 
 impl RedbStorage {
     fn from_database(db: Database) -> Result<Self, HpqlError> {
-        Self::start_writer(db, None)
+        Self::start_writer_with_durability(db, None, Durability::Full)
     }
 
     fn start_writer(db: Database, disk: Option<Arc<DiskReserve>>) -> Result<Self, HpqlError> {
+        Self::start_writer_with_durability(db, disk, Durability::Full)
+    }
+
+    fn start_writer_with_durability(
+        db: Database,
+        disk: Option<Arc<DiskReserve>>,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
         let guard = disk.clone();
         let db = Arc::new(db);
         let (writer_tx, writer_rx) = mpsc::channel::<CommitRequest>();
         let writer_db = Arc::clone(&db);
         let revision = Arc::new(AtomicU64::new(0));
         let writer_revision = Arc::clone(&revision);
+        let durability_flag = Arc::new(AtomicU8::new(durability.to_u8()));
+        let writer_durability = Arc::clone(&durability_flag);
         let writer_failed = Arc::new(AtomicBool::new(false));
         let failed = Arc::clone(&writer_failed);
 
@@ -91,6 +143,7 @@ impl RedbStorage {
                     &writer_db,
                     &writer_rx,
                     &writer_revision,
+                    &writer_durability,
                     &failed,
                     guard.as_deref(),
                 );
@@ -100,11 +153,23 @@ impl RedbStorage {
         Ok(Self {
             db,
             revision,
+            durability: durability_flag,
             writer_tx: Some(writer_tx),
             writer_handle: Some(writer_handle),
             writer_failed,
             disk,
         })
+    }
+
+    /// Returns the active commit durability mode.
+    #[must_use]
+    pub fn durability(&self) -> Durability {
+        Durability::from_u8(self.durability.load(Ordering::Acquire))
+    }
+
+    /// Updates the commit durability mode for subsequent commits.
+    pub fn set_durability(&self, durability: Durability) {
+        self.durability.store(durability.to_u8(), Ordering::Release);
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` with a bounded cache.
@@ -113,8 +178,108 @@ impl RedbStorage {
         master_key: &MasterKey,
         cache_bytes: usize,
     ) -> Result<Self, HpqlError> {
+        Self::open_encrypted_with_options(path, master_key, cache_bytes, Durability::Full)
+    }
+
+    /// Opens or creates an **encrypted-at-rest** `redb` database with explicit cache and durability.
+    pub fn open_encrypted_with_options(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
         let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
-        Self::from_database(db)
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens an existing encrypted `redb` database with explicit cache and durability.
+    pub fn open_existing_encrypted_with_options(
+        path: &Path,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::existing(path, master_key),
+            cache_bytes,
+        )?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens or creates a **passphrase-protected** `HPQLENC2` database with explicit cache and durability.
+    pub fn open_with_passphrase_options(
+        path: impl AsRef<Path>,
+        passphrase: &[u8],
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::open_with_passphrase(path, passphrase),
+            cache_bytes,
+        )?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens an existing passphrase-protected `HPQLENC2` database with explicit cache and durability.
+    pub fn open_existing_with_passphrase_options(
+        path: &Path,
+        passphrase: &[u8],
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::existing_with_passphrase(path, passphrase),
+            cache_bytes,
+        )?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens or creates an **unencrypted** local `redb` database at `path`.
+    ///
+    /// Fails closed if `path` contains an HPQL encrypted header (`HPQLENC1`/`HPQLENC2`).
+    pub fn open_unencrypted_with_options(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let path = path.as_ref();
+        if has_encrypted_magic(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to inspect database file: {e}")))?
+        {
+            return Err(HpqlError::Storage(
+                "database is encrypted; supply a master key or passphrase to open it".into(),
+            ));
+        }
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to open unencrypted database: {e}")))?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens an existing **unencrypted** local `redb` database without creating a missing file.
+    pub fn open_existing_unencrypted_with_options(
+        path: &Path,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        if has_encrypted_magic(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to inspect database file: {e}")))?
+        {
+            return Err(HpqlError::Storage(
+                "database is encrypted; supply a master key or passphrase to open it".into(),
+            ));
+        }
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .open(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to open unencrypted database: {e}")))?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens or creates an **unencrypted** local `redb` database (default 16 MiB cache, `Full` durability).
+    pub fn open_unencrypted(path: impl AsRef<Path>) -> Result<Self, HpqlError> {
+        Self::open_unencrypted_with_options(path, 16 * 1024 * 1024, Durability::Full)
     }
 
     /// Checks the database filesystem once per commit group before opening
@@ -223,6 +388,43 @@ impl RedbStorage {
             EncryptedFileBackend::existing(path.as_ref(), master_key),
             64 * 1024 * 1024,
         )?;
+        Self::compact_database(&mut db)
+    }
+
+    /// Compacts a passphrase-protected `HPQLENC2` database file in place.
+    ///
+    /// Must be called offline (not concurrently with another open handle on `path`).
+    pub fn compact_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &[u8],
+    ) -> Result<bool, HpqlError> {
+        let mut db = Self::database(
+            EncryptedFileBackend::existing_with_passphrase(path.as_ref(), passphrase),
+            64 * 1024 * 1024,
+        )?;
+        Self::compact_database(&mut db)
+    }
+
+    /// Compacts an unencrypted `redb` database file in place, reclaiming `CoW` slack pages.
+    ///
+    /// Must be called offline (not concurrently with another open handle on `path`).
+    pub fn compact_unencrypted(path: impl AsRef<Path>) -> Result<bool, HpqlError> {
+        let path = path.as_ref();
+        if has_encrypted_magic(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to inspect database file: {e}")))?
+        {
+            return Err(HpqlError::Storage(
+                "database is encrypted; supply a master key or passphrase to compact it".into(),
+            ));
+        }
+        let mut db = Database::builder()
+            .set_cache_size(64 * 1024 * 1024)
+            .open(path)
+            .map_err(|e| HpqlError::Storage(format!("failed to open unencrypted database: {e}")))?;
+        Self::compact_database(&mut db)
+    }
+
+    fn compact_database(db: &mut Database) -> Result<bool, HpqlError> {
         let mut compacted_any = false;
         // `redb::Database::compact` may take up to two passes to reclaim freed CoW regions.
         for _ in 0..2 {
@@ -251,6 +453,7 @@ fn group_commit_loop(
     db: &Database,
     rx: &mpsc::Receiver<CommitRequest>,
     revision: &Arc<AtomicU64>,
+    durability: &Arc<AtomicU8>,
     failed: &AtomicBool,
     disk: Option<&DiskReserve>,
 ) {
@@ -284,7 +487,8 @@ fn group_commit_loop(
             }
             continue;
         }
-        let res = apply_group_tx(db, &mut group, revision);
+        let active_durability = Durability::from_u8(durability.load(Ordering::Acquire));
+        let res = apply_group_tx(db, &mut group, revision, active_durability);
         // A failed publish may have an uncertain durable outcome. Conflicts
         // and per-request limits are individual outcomes and never set this flag.
         if res.is_err() && !failed.swap(true, Ordering::AcqRel) {
@@ -461,8 +665,10 @@ fn apply_group_tx(
     db: &Database,
     group: &mut [CommitRequest],
     revision: &Arc<AtomicU64>,
+    durability: Durability,
 ) -> Result<(), String> {
-    let write_tx = db.begin_write().map_err(|e| e.to_string())?;
+    let mut write_tx = db.begin_write().map_err(|e| e.to_string())?;
+    write_tx.set_durability(durability.to_redb());
     let mut tables = GroupTables::new(&write_tx)?;
     for (position, req) in group.iter_mut().enumerate() {
         match std::mem::replace(&mut req.batch, Batch::Direct(Vec::new())) {
@@ -477,6 +683,18 @@ fn apply_group_tx(
                                 apply_changes(t, [(key, None)])?;
                             }
                         }
+                    }
+                }
+            }
+            Batch::BulkSorted(table_batches) => {
+                for (table, pairs) in table_batches {
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    let t = tables.table(&table)?;
+                    for (key, value) in pairs {
+                        t.insert(key.as_slice(), value.as_slice())
+                            .map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -701,10 +919,11 @@ impl ReadView for redb::ReadTransaction {
             charge(0, 1)?;
             let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
             if scan.index.is_some() {
+                let pk_bytes = crate::index_value_pk(v.value());
                 if let Some(raw) = data
-                    .get(v.value())
+                    .get(pk_bytes)
                     .map_err(|e| HpqlError::Storage(e.to_string()))?
-                    && !visitor(v.value(), raw.value())?
+                    && !visitor(pk_bytes, raw.value())?
                 {
                     break;
                 }
@@ -747,8 +966,9 @@ impl ReadView for redb::ReadTransaction {
             if !k.value().starts_with(prefix) {
                 break;
             }
+            let pk_bytes = crate::index_value_pk(pk.value());
             if let Some(raw) = data_tbl
-                .get(pk.value())
+                .get(pk_bytes)
                 .map_err(|e| HpqlError::Storage(e.to_string()))?
             {
                 charge(32 + raw.value().len(), 1)?;
@@ -796,7 +1016,7 @@ impl ReadView for redb::ReadTransaction {
                 if !k.value().starts_with(prefix) {
                     break;
                 }
-                let pk_bytes = pk.value();
+                let pk_bytes = crate::index_value_pk(pk.value());
                 charge(64 + pk_bytes.len(), 1)?;
                 if seen_pks.insert(pk_bytes.to_vec())
                     && let Some(raw) = data_tbl
@@ -980,6 +1200,13 @@ impl StorageEngine for RedbStorage {
         }
         self.submit(Batch::Direct(ops.to_vec()))
     }
+
+    fn bulk_put_sorted(&self, tables: Vec<(String, KvPairs)>) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, pairs)| pairs.is_empty()) {
+            return Ok(());
+        }
+        self.submit(Batch::BulkSorted(tables))
+    }
 }
 
 impl RedbStorage {
@@ -1152,7 +1379,7 @@ mod tests {
             request(b"dependent"),
             request(b"other"),
         ];
-        apply_group_tx(&db.db, &mut group, &db.revision).unwrap();
+        apply_group_tx(&db.db, &mut group, &db.revision, Durability::Full).unwrap();
         assert!(!group[0].conflict);
         assert!(group[1].conflict);
         assert!(!group[2].conflict);

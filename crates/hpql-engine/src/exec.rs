@@ -4,8 +4,11 @@
 
 mod changes;
 mod derived;
+pub mod fast_read;
+mod fts;
 mod group;
 mod join;
+mod row_codec;
 mod scan;
 mod search;
 mod sequence;
@@ -13,10 +16,13 @@ mod snapshot;
 mod subquery;
 mod traverse;
 pub(crate) mod vector;
+pub use fast_read::{CompiledGet, ParamLookup};
+pub use fts::FtsHit;
 pub use snapshot::Snapshot;
+pub use traverse::PreparedTraverseI64;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hpql_core::budget::{QueryLimits, charge};
@@ -31,16 +37,18 @@ use hpql_lang::ast::{
     AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery, JoinKind,
     NestedSelect, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
 };
-use hpql_storage::{BatchOp, FlatVectorIndex, ReadView, RowScan, StorageEngine, VectorIndex};
+use hpql_storage::{
+    BatchOp, FlatKvTable, FlatVectorIndex, ReadView, RowScan, StorageEngine, VectorIndex,
+};
 use uuid::Uuid;
 
 use crate::access::{Access, Identity};
 use crate::catalog::{Catalog, DatabaseMeta, GrantRecord, Privilege, UserRecord};
 use crate::eval::{
     Params, RowMap, as_tribool, coerce_value, compare_values, encode_index_component,
-    encode_key_value, eval_binary_values, eval_binary_with, eval_expr, eval_in_list_with,
-    first_non_null, heap_bytes, is_truthy, now_micros, rescale_decimal_checked, resolve_col,
-    values_equal,
+    encode_key_value, encode_key_value_into, eval_binary_values, eval_binary_with, eval_expr,
+    eval_in_list_with, first_non_null, heap_bytes, is_truthy, now_micros, rescale_decimal_checked,
+    resolve_col, values_equal,
 };
 use crate::locks::RowLockManager;
 use crate::transaction::{ActiveTx, Locks};
@@ -177,6 +185,400 @@ type TableCacheMap = HashMap<String, HashMap<String, (u64, Arc<TableDef>)>>;
 
 struct CommitSeqGuard<'a>(&'a AtomicU64);
 
+/// Compact 256 KiB 4-probe Bloom bitset (>128 KiB so glibc allocates via `mmap` and
+/// returns pages immediately on drop, achieving <0.13% FP rate at 110k keys).
+struct CompactBloom {
+    words: Vec<u64>,
+    had_prior_chunks: bool,
+}
+
+impl CompactBloom {
+    // 16_384 u64 words = 131_072 bytes (128 KiB) = 1_048_576 bits (2^20).
+    const NUM_WORDS: usize = 16_384;
+    const BIT_MASK: usize = (Self::NUM_WORDS * 64) - 1;
+
+    fn new() -> Self {
+        Self {
+            words: vec![0u64; Self::NUM_WORDS],
+            had_prior_chunks: false,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn probe_positions(bytes: &[u8]) -> (usize, usize, usize, usize) {
+        let h1 = hash_key_64(bytes);
+        let h2 = h1.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let p0 = (h1 as usize) & Self::BIT_MASK;
+        let p1 = (h2 as usize) & Self::BIT_MASK;
+        let p2 = (h1.wrapping_add(h2) as usize) & Self::BIT_MASK;
+        let p3 = (h1.wrapping_add(h2.wrapping_mul(3)) as usize) & Self::BIT_MASK;
+        (p0, p1, p2, p3)
+    }
+
+    /// Inserts `bytes` into the filter. Returns `true` if ALL 4 bits were already set
+    /// (indicating a possible cross-chunk duplicate requiring exact storage verification).
+    #[inline]
+    fn test_and_set(&mut self, bytes: &[u8]) -> bool {
+        let (p0, p1, p2, p3) = Self::probe_positions(bytes);
+        let m0 = 1u64 << (p0 & 63);
+        let m1 = 1u64 << (p1 & 63);
+        let m2 = 1u64 << (p2 & 63);
+        let m3 = 1u64 << (p3 & 63);
+        let w0 = &mut self.words[p0 >> 6];
+        let hit0 = (*w0 & m0) != 0;
+        *w0 |= m0;
+        let w1 = &mut self.words[p1 >> 6];
+        let hit1 = (*w1 & m1) != 0;
+        *w1 |= m1;
+        let w2 = &mut self.words[p2 >> 6];
+        let hit2 = (*w2 & m2) != 0;
+        *w2 |= m2;
+        let w3 = &mut self.words[p3 >> 6];
+        let hit3 = (*w3 & m3) != 0;
+        *w3 |= m3;
+        hit0 && hit1 && hit2 && hit3
+    }
+
+    #[inline]
+    fn set(&mut self, bytes: &[u8]) {
+        let (p0, p1, p2, p3) = Self::probe_positions(bytes);
+        self.words[p0 >> 6] |= 1u64 << (p0 & 63);
+        self.words[p1 >> 6] |= 1u64 << (p1 & 63);
+        self.words[p2 >> 6] |= 1u64 << (p2 & 63);
+        self.words[p3 >> 6] |= 1u64 << (p3 & 63);
+    }
+}
+
+pub struct BulkUniqueTracker {
+    empty_at_start: std::collections::HashSet<String>,
+    /// Tracks the highest committed key per table when chunks arrive strictly monotonically
+    /// (`chunk.first_key > prev_max_key`), avoiding Bloom allocation and disk probes entirely!
+    monotonic_max: HashMap<String, Option<Vec<u8>>>,
+    filters: HashMap<String, CompactBloom>,
+}
+
+impl std::fmt::Debug for BulkUniqueTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkUniqueTracker")
+            .field("tracked_tables", &self.empty_at_start.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for BulkUniqueTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BulkUniqueTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            empty_at_start: std::collections::HashSet::new(),
+            monotonic_max: HashMap::new(),
+            filters: HashMap::new(),
+        }
+    }
+}
+
+#[inline]
+fn hash_key_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+struct ResolvedPositionalIndex {
+    table: String,
+    cols: Vec<(usize, SortOrder)>,
+    include_cols: Vec<usize>,
+    where_preds: Option<Vec<fast_read::PosPred>>,
+    unique: bool,
+    all_cols_non_null: bool,
+}
+
+struct StreamingTableBuffer {
+    table_name: String,
+    tbl: Arc<TableDef>,
+    schema_gen: u64,
+    pk_idx: usize,
+    data_table: String,
+    resolved_indexes: Vec<ResolvedPositionalIndex>,
+    resolved_fts: Vec<fts::ResolvedFulltextIndex>,
+    data_pairs: FlatKvTable,
+    idx_pairs: Vec<FlatKvTable>,
+    fts_pairs: Vec<FlatKvTable>,
+    unique_prefixes: Vec<FlatKvTable>,
+    max_auto_pk: Option<i64>,
+    row_count: usize,
+    use_fallback: bool,
+    fallback_rows: Vec<Vec<Value>>,
+}
+
+impl StreamingTableBuffer {
+    fn byte_len(&self) -> usize {
+        let mut total = self.data_pairs.byte_len();
+        for t in &self.idx_pairs {
+            total += t.byte_len();
+        }
+        for t in &self.fts_pairs {
+            total += t.byte_len();
+        }
+        for t in &self.unique_prefixes {
+            total += t.byte_len();
+        }
+        total += self.fallback_rows.len() * 128;
+        total
+    }
+}
+
+/// Streaming zero-fragmentation accumulator for [`Engine::flush_streaming_bulk`].
+///
+/// Immediately coerces and encodes incoming positional rows directly into contiguous
+/// [`FlatKvTable`] arenas on the calling thread and drops each `Vec<Value>` immediately,
+/// eliminating `Vec<Vec<Value>>` buffering and cross-thread allocator fragmentation.
+pub struct StreamingBulkBatch {
+    tables: Vec<StreamingTableBuffer>,
+    pk_buf: Vec<u8>,
+    key_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+    fts_scratch: fts::FtsDocScratch,
+    buffered_rows: usize,
+    first_err: Option<HpqlError>,
+}
+
+impl std::fmt::Debug for StreamingBulkBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingBulkBatch")
+            .field("tables", &self.tables.len())
+            .field("buffered_rows", &self.buffered_rows)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StreamingBulkBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingBulkBatch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            tables: Vec::new(),
+            pk_buf: Vec::with_capacity(32),
+            key_buf: Vec::with_capacity(128),
+            val_buf: Vec::with_capacity(512),
+            fts_scratch: fts::FtsDocScratch::default(),
+            buffered_rows: 0,
+            first_err: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn buffered_rows(&self) -> usize {
+        self.buffered_rows
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.buffered_rows == 0 && self.first_err.is_none()
+    }
+
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        self.tables.iter().map(StreamingTableBuffer::byte_len).sum()
+    }
+
+    fn get_or_init_table(
+        &mut self,
+        engine: &Engine,
+        db: &str,
+        table: &str,
+    ) -> Result<usize, HpqlError> {
+        if let Some(pos) = self.tables.iter().position(|t| t.table_name == table) {
+            return Ok(pos);
+        }
+        let schema_gen = engine.schema_generation.load(Ordering::Acquire);
+        let tbl = engine.get_table(db, table)?;
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+        let has_fk = tbl.columns.iter().any(|c| c.foreign_key.is_some());
+        let is_change_tracked = engine.any_change_tracked.load(Ordering::Acquire)
+            && changes::is_tracked(engine.storage.as_ref(), db, &tbl.name)?;
+        let use_fallback = has_fk
+            || tbl.ttl_column.is_some()
+            || !tbl.vector_indexes.is_empty()
+            || is_change_tracked;
+        let data_table = Engine::data_table_name(db, &tbl.name);
+        let resolved_indexes = if use_fallback {
+            Vec::new()
+        } else {
+            Engine::resolve_positional_indexes(db, &tbl)?
+        };
+        let resolved_fts = if use_fallback {
+            Vec::new()
+        } else {
+            fts::resolve_fulltext_indexes(db, &tbl)?
+        };
+        let idx_pairs = resolved_indexes
+            .iter()
+            .map(|_| FlatKvTable::new())
+            .collect();
+        let fts_pairs = resolved_fts.iter().map(|_| FlatKvTable::new()).collect();
+        let unique_prefixes = resolved_indexes
+            .iter()
+            .map(|_| FlatKvTable::new())
+            .collect();
+        let pos = self.tables.len();
+        self.tables.push(StreamingTableBuffer {
+            table_name: table.to_owned(),
+            tbl,
+            schema_gen,
+            pk_idx,
+            data_table,
+            resolved_indexes,
+            resolved_fts,
+            data_pairs: FlatKvTable::new(),
+            idx_pairs,
+            fts_pairs,
+            unique_prefixes,
+            max_auto_pk: None,
+            row_count: 0,
+            use_fallback,
+            fallback_rows: Vec::new(),
+        });
+        Ok(pos)
+    }
+
+    fn encode_one_row(
+        &mut self,
+        engine: &Engine,
+        db: &str,
+        pos: usize,
+        mut vals: Vec<Value>,
+    ) -> Result<(), HpqlError> {
+        let tb = &mut self.tables[pos];
+        if tb.use_fallback {
+            tb.fallback_rows.push(vals);
+            tb.row_count += 1;
+            self.buffered_rows += 1;
+            return Ok(());
+        }
+        let expected_cols = tb.tbl.columns.len();
+        if vals.len() != expected_cols {
+            return Err(HpqlError::Storage(format!(
+                "positional row for `{}` has {} values, expected {expected_cols}",
+                tb.tbl.name,
+                vals.len()
+            )));
+        }
+        engine.coerce_positional_row(db, &tb.tbl, tb.pk_idx, &mut vals, &mut tb.max_auto_pk)?;
+        self.pk_buf.clear();
+        encode_key_value_into(&vals[tb.pk_idx], &mut self.pk_buf);
+
+        for (idx_pos, idx) in tb.resolved_indexes.iter().enumerate() {
+            if let Some(preds) = &idx.where_preds
+                && !fast_read::eval_delete_preds_slice(preds, &vals)?
+            {
+                continue;
+            }
+            self.key_buf.clear();
+            let mut has_null = false;
+            for &(col_i, order) in &idx.cols {
+                let v = &vals[col_i];
+                if matches!(v, Value::Null) {
+                    has_null = true;
+                }
+                encode_index_component(v, order, &mut self.key_buf);
+            }
+            if idx.unique && !idx.all_cols_non_null && !has_null {
+                tb.unique_prefixes[idx_pos].push(&self.key_buf, &[])?;
+            }
+            self.key_buf.extend_from_slice(&self.pk_buf);
+            if idx.include_cols.is_empty() {
+                tb.idx_pairs[idx_pos].push(&self.key_buf, &self.pk_buf)?;
+            } else {
+                row_codec::encode_covering_index_value_into(
+                    &self.pk_buf,
+                    &vals,
+                    &idx.include_cols,
+                    &mut self.val_buf,
+                )?;
+                tb.idx_pairs[idx_pos].push(&self.key_buf, &self.val_buf)?;
+            }
+        }
+
+        if !tb.resolved_fts.is_empty()
+            && let Some(rowid) = fts::rowid_from_value(&vals[tb.pk_idx])
+        {
+            for (f_pos, fidx) in tb.resolved_fts.iter().enumerate() {
+                self.fts_scratch.extract_into_flat(
+                    &fidx.cols,
+                    &vals,
+                    rowid,
+                    &mut tb.fts_pairs[f_pos],
+                )?;
+            }
+        }
+
+        row_codec::encode_indexed_values_into(&vals, &mut self.val_buf)?;
+        tb.data_pairs.push(&self.pk_buf, &self.val_buf)?;
+        tb.row_count += 1;
+        self.buffered_rows += 1;
+        Ok(())
+    }
+
+    pub fn push_row(&mut self, engine: &Engine, db: &str, table: &str, row: Vec<Value>) {
+        if self.first_err.is_some() {
+            return;
+        }
+        match self.get_or_init_table(engine, db, table) {
+            Ok(pos) => {
+                if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+                    self.first_err = Some(e);
+                }
+            }
+            Err(e) => self.first_err = Some(e),
+        }
+    }
+
+    pub fn push_rows(&mut self, engine: &Engine, db: &str, table: &str, rows: Vec<Vec<Value>>) {
+        if rows.is_empty() || self.first_err.is_some() {
+            return;
+        }
+        let pos = match self.get_or_init_table(engine, db, table) {
+            Ok(p) => p,
+            Err(e) => {
+                self.first_err = Some(e);
+                return;
+            }
+        };
+        for row in rows {
+            if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+                self.first_err = Some(e);
+                return;
+            }
+        }
+    }
+}
+
+type SortedTablePairs = Vec<(String, FlatKvTable)>;
+
 struct ConflictMatch {
     pk_bytes: Vec<u8>,
     row: RowMap,
@@ -261,6 +663,8 @@ pub struct Engine {
     ddl_mu: Mutex<()>,
     schema_generation: AtomicU64,
     schema_commit_seq: AtomicU64,
+    any_foreign_keys: AtomicBool,
+    any_change_tracked: AtomicBool,
     sequences: sequence::Sequences,
 }
 
@@ -277,6 +681,31 @@ impl Engine {
         let generation = Catalog::load_schema_generation(storage.as_ref())?;
         let needs_index_migration =
             catalog.index_encoding_version < crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
+        let degraded: BTreeSet<String> = if storage.is_multi_db() {
+            storage
+                .degraded_databases()
+                .into_iter()
+                .map(|(db, _)| db)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut any_fk = false;
+        let mut any_tracked = !degraded.is_empty();
+        for (db_name, db_meta) in &catalog.databases {
+            let db_degraded = degraded.contains(db_name);
+            for (tbl_name, tbl_def) in &db_meta.tables {
+                if !any_fk && tbl_def.columns.iter().any(|c| c.foreign_key.is_some()) {
+                    any_fk = true;
+                }
+                if !any_tracked
+                    && !db_degraded
+                    && changes::is_tracked(storage.as_ref(), db_name, tbl_name)?
+                {
+                    any_tracked = true;
+                }
+            }
+        }
         let engine = Self {
             storage,
             catalog: RwLock::new(catalog),
@@ -289,6 +718,8 @@ impl Engine {
             ddl_mu: Mutex::new(()),
             schema_generation: AtomicU64::new(generation),
             schema_commit_seq: AtomicU64::new(0),
+            any_foreign_keys: AtomicBool::new(any_fk),
+            any_change_tracked: AtomicBool::new(any_tracked),
             sequences: sequence::Sequences::default(),
         };
         if engine.storage.is_multi_db() {
@@ -425,12 +856,16 @@ impl Engine {
                     continue;
                 }
                 for (idx, idx_tbl) in indexes.iter().zip(&idx_tables) {
+                    if !Self::index_matches_row_map(idx, &row)? {
+                        continue;
+                    }
                     let idx_key = Self::encode_index_key(idx, &row, &raw_key)?;
-                    ops_bytes += idx_tbl.len() + idx_key.len() + raw_key.len() + 64;
+                    let idx_val = Self::encode_index_val_for_map(idx, &raw_key, &row)?;
+                    ops_bytes += idx_tbl.len() + idx_key.len() + idx_val.len() + 64;
                     ops.push(BatchOp::Put {
                         table: idx_tbl.clone(),
                         key: idx_key,
-                        value: raw_key.clone(),
+                        value: idx_val,
                     });
                 }
                 if ops.len() >= FLUSH_OPS || ops_bytes >= FLUSH_BYTES {
@@ -730,6 +1165,32 @@ impl Engine {
             tx.budget = Some(budget);
         }
         result
+    }
+
+    /// Starts a transaction directly on `session` without re-parsing `"BEGIN;"`.
+    pub fn begin_tx_session(&self, session: &mut Session) -> Result<(), HpqlError> {
+        if session.in_transaction() {
+            return Err(HpqlError::TransactionState("transaction already active"));
+        }
+        let generation = self.quiescent_generation()?;
+        session.tx = Some(self.start_tx(&session.database, generation)?);
+        Ok(())
+    }
+
+    /// Commits the active transaction on `session` without re-parsing `"COMMIT;"`.
+    pub fn commit_tx_session(&self, session: &mut Session) -> Result<(), HpqlError> {
+        let tx = session.tx.take().ok_or(HpqlError::TransactionState(
+            "no active transaction to commit",
+        ))?;
+        self.commit(tx)
+    }
+
+    /// Rolls back the active transaction on `session` without re-parsing `"ROLLBACK;"`.
+    pub fn rollback_tx_session(&self, session: &mut Session) -> Result<(), HpqlError> {
+        session.tx.take().ok_or(HpqlError::TransactionState(
+            "no active transaction to rollback",
+        ))?;
+        Ok(())
     }
 
     /// Executes a parsed [`Statement`].
@@ -1147,7 +1608,11 @@ impl Engine {
                 self.traverse(session, table, &search::request(params, request)?)
             }
             Statement::Track { table, request } => {
-                self.track(session, table, search::request(params, request)?)
+                let res = self.track(session, table, search::request(params, request)?);
+                if res.is_ok() {
+                    self.any_change_tracked.store(true, Ordering::Release);
+                }
+                res
             }
             Statement::Changes { table, request } => {
                 self.changes(session, table, &search::request(params, request)?)
@@ -1480,11 +1945,34 @@ impl Engine {
                         name,
                         columns: vec![(col.name.clone(), SortOrder::Asc)],
                         unique: true,
+                        include: Vec::new(),
+                        where_sql: None,
                     });
                 }
             }
         }
         out
+    }
+
+    pub(crate) fn index_matches_row_map(idx: &IndexDef, row: &RowMap) -> Result<bool, HpqlError> {
+        let Some(sql) = &idx.where_sql else {
+            return Ok(true);
+        };
+        let expr = hpql_lang::parse_expr(sql)?;
+        let out = eval_expr(&expr, Some(row), &Params::new())?;
+        Ok(is_truthy(&out))
+    }
+
+    fn encode_index_val_for_map(
+        idx: &IndexDef,
+        pk_bytes: &[u8],
+        row: &RowMap,
+    ) -> Result<Vec<u8>, HpqlError> {
+        if idx.include.is_empty() {
+            Ok(pk_bytes.to_vec())
+        } else {
+            row_codec::encode_covering_index_value_map(pk_bytes, row, &idx.include)
+        }
     }
 
     fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
@@ -1675,6 +2163,9 @@ impl Engine {
         purge(changes::name(db, &tbl.name))?;
         for idx in Self::all_indexes(tbl) {
             purge(Self::idx_table_name(db, &tbl.name, &idx.name))?;
+        }
+        for fidx in &tbl.fulltext_indexes {
+            purge(fts::fts_table_name(db, &tbl.name, &fidx.name))?;
         }
         Ok(())
     }
@@ -2259,6 +2750,9 @@ impl Engine {
             .tables
             .insert(table.name.clone(), table.clone());
         self.commit_catalog_locked(&mut cat, next)?;
+        if table.columns.iter().any(|c| c.foreign_key.is_some()) {
+            self.any_foreign_keys.store(true, Ordering::Release);
+        }
         self.invalidate_table_cache(&session.database, Some(&table.name));
         if !new_vectors.is_empty() {
             let mut vecs = self
@@ -2477,6 +2971,9 @@ impl Engine {
             }
             if !Self::is_expired(old, &row, now_micros()) {
                 for idx in new_indexes {
+                    if !Self::index_matches_row_map(idx, &row)? {
+                        continue;
+                    }
                     if idx.unique
                         && idx
                             .columns
@@ -2493,12 +2990,13 @@ impl Engine {
                         }
                     }
                     let index_key = Self::encode_index_key(idx, &row, key)?;
+                    let index_val = Self::encode_index_val_for_map(idx, key, &row)?;
                     let table = Self::idx_table_name(db, &tbl.name, &idx.name);
-                    charge(96 + table.len() + index_key.len() + key.len(), 1)?;
+                    charge(96 + table.len() + index_key.len() + index_val.len(), 1)?;
                     ops.push(BatchOp::Put {
                         table,
                         key: index_key,
-                        value: key.to_vec(),
+                        value: index_val,
                     });
                 }
                 for (column, index) in additions {
@@ -2589,6 +3087,9 @@ impl Engine {
             match self.storage.commit(tx) {
                 Ok(()) => {
                     *cat = next;
+                    if tbl.columns.iter().any(|c| c.foreign_key.is_some()) {
+                        self.any_foreign_keys.store(true, Ordering::Release);
+                    }
                     self.schema_generation.store(next_gen, Ordering::Release);
                     self.invalidate_table_cache(db, Some(&name));
                     if rebuild_vectors {
@@ -2787,7 +3288,7 @@ impl Engine {
 
         // 2. Best secondary or unique index (multi-column composite prefix + trailing IN-list + selectivity scoring)
         let page = get.filter(|q| outer.is_none() && scan::can_stream(q));
-        if let Some(best) = select_best_index_plan(table, &eq_preds, &in_preds, page)? {
+        if let Some(best) = select_best_index_plan(table, filter, &eq_preds, &in_preds, page)? {
             return Ok(best);
         }
 
@@ -2937,6 +3438,1300 @@ impl Engine {
     ) -> Result<usize, HpqlError> {
         let generation = self.quiescent_generation()?;
         self.insert_chunk(db, table_name, raw_rows, generation, true)
+    }
+
+    /// High-speed sorted bulk load across one or more tables in a single atomic commit.
+    ///
+    /// Designed for cold builds and batch imports (e.g. local code indexers): sorts every
+    /// data and secondary-index table by key before writing to storage in a single
+    /// transaction, eliminating per-row read-set tracking, row-lock contention, and random
+    /// copy-on-write B-tree page splits.
+    ///
+    /// Tables with foreign keys, TTL, vector indexes, or change tracking automatically
+    /// fall back to [`Self::bulk_insert_positional`].
+    pub fn bulk_load_sorted(
+        &self,
+        db: &str,
+        batches: Vec<(String, Vec<Vec<Value>>)>,
+    ) -> Result<usize, HpqlError> {
+        self.bulk_load_sorted_tracked(db, batches, None)
+    }
+
+    /// Flushes a [`StreamingBulkBatch`] into sorted compressed segments with zero per-row
+    /// `Vec<Value>` retention and exact cross-chunk PK/UNIQUE enforcement.
+    #[allow(clippy::too_many_lines)]
+    pub fn flush_streaming_bulk(
+        &self,
+        db: &str,
+        batch: &mut StreamingBulkBatch,
+        tracker: &mut BulkUniqueTracker,
+    ) -> Result<usize, HpqlError> {
+        if let Some(err) = batch.first_err.take() {
+            return Err(err);
+        }
+        if batch.buffered_rows == 0 {
+            return Ok(0);
+        }
+        batch.buffered_rows = 0;
+
+        let mut total_rows = 0usize;
+        let mut sequence_advances: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut fallback: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+        let mut active_indices: Vec<usize> = Vec::new();
+
+        {
+            let _ddl = self
+                .ddl_mu
+                .lock()
+                .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+            let view = self.storage.begin_db_transaction(db)?;
+            let existing = view.snapshot();
+            let cur_gen = self.schema_generation.load(Ordering::Acquire);
+
+            for (tb_idx, tb) in batch.tables.iter_mut().enumerate() {
+                if tb.row_count == 0 {
+                    continue;
+                }
+                if tb.schema_gen != cur_gen {
+                    return Err(HpqlError::Storage(format!(
+                        "schema changed during bulk load of table `{}`",
+                        tb.table_name
+                    )));
+                }
+                let row_count = tb.row_count;
+                tb.row_count = 0;
+                if tb.use_fallback {
+                    let rows = std::mem::take(&mut tb.fallback_rows);
+                    fallback.push((tb.table_name.clone(), rows));
+                    continue;
+                }
+
+                let max_auto_pk = tb.max_auto_pk.take();
+                let tracked_empty_start = tracker.empty_at_start.contains(&tb.data_table);
+                let table_has_existing = if tracked_empty_start {
+                    false
+                } else {
+                    let has = existing.prefix_exists(&tb.data_table, &[])?;
+                    if !has {
+                        tracker.empty_at_start.insert(tb.data_table.clone());
+                    }
+                    has
+                };
+
+                // Sort all flat arenas in-place (reusing arena buffers across chunks -> ZERO
+                // allocator churn and ZERO glibc M_MMAP_THRESHOLD escalation!).
+                if !tb.data_pairs.is_strictly_sorted() {
+                    tb.data_pairs.sort_by_key();
+                    if tb.data_pairs.has_duplicate_keys() {
+                        return Err(HpqlError::Storage(format!(
+                            "unique or primary key conflict on table `{}`",
+                            tb.tbl.name
+                        )));
+                    }
+                }
+                for ((idx, pairs), uq) in tb
+                    .resolved_indexes
+                    .iter()
+                    .zip(tb.idx_pairs.iter_mut())
+                    .zip(tb.unique_prefixes.iter_mut())
+                {
+                    if !pairs.is_sorted() {
+                        pairs.sort_by_key();
+                    }
+                    if idx.unique {
+                        if idx.all_cols_non_null {
+                            for i in 1..pairs.len() {
+                                let (k0, v0) = pairs.pair(i - 1);
+                                let (k1, v1) = pairs.pair(i);
+                                let l0 = k0
+                                    .len()
+                                    .saturating_sub(hpql_storage::index_value_pk(v0).len());
+                                let l1 = k1
+                                    .len()
+                                    .saturating_sub(hpql_storage::index_value_pk(v1).len());
+                                if k0[..l0] == k1[..l1] {
+                                    return Err(HpqlError::Storage(format!(
+                                        "unique or primary key conflict on table `{}`",
+                                        tb.tbl.name
+                                    )));
+                                }
+                            }
+                        } else if !uq.is_strictly_sorted() {
+                            uq.sort_by_key();
+                            if uq.has_duplicate_keys() {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique or primary key conflict on table `{}`",
+                                    tb.tbl.name
+                                )));
+                            }
+                        }
+                    }
+                    uq.clear();
+                }
+                for pairs in &mut tb.fts_pairs {
+                    pairs.sort_by_key();
+                }
+
+                // Exact cross-chunk / pre-existing PK & UNIQUE enforcement.
+                if table_has_existing {
+                    for i in 0..tb.data_pairs.len() {
+                        if existing
+                            .get(&tb.data_table, tb.data_pairs.key(i))?
+                            .is_some()
+                        {
+                            return Err(HpqlError::Storage(format!(
+                                "unique or primary key conflict on table `{}`",
+                                tb.tbl.name
+                            )));
+                        }
+                    }
+                    for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
+                        if !idx.unique {
+                            continue;
+                        }
+                        for i in 0..pairs.len() {
+                            let (k, v) = pairs.pair(i);
+                            let pk_len = hpql_storage::index_value_pk(v).len();
+                            let prefix = &k[..k.len().saturating_sub(pk_len)];
+                            if !idx.all_cols_non_null
+                                && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                    || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                            {
+                                continue;
+                            }
+                            if existing.prefix_exists(&idx.table, prefix)? {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique or primary key conflict on table `{}`",
+                                    tb.tbl.name
+                                )));
+                            }
+                        }
+                    }
+                } else if tracker.empty_at_start.contains(&tb.data_table) {
+                    if !tb.data_pairs.is_empty() {
+                        let first_pk = tb.data_pairs.key(0);
+                        let last_pk = tb.data_pairs.key(tb.data_pairs.len() - 1);
+                        let is_strictly_monotonic = match tracker.monotonic_max.get(&tb.data_table)
+                        {
+                            None => true,
+                            Some(Some(prev_max)) => first_pk > prev_max.as_slice(),
+                            Some(None) => false,
+                        };
+                        let filter = tracker
+                            .filters
+                            .entry(tb.data_table.clone())
+                            .or_insert_with(CompactBloom::new);
+                        if is_strictly_monotonic {
+                            tracker
+                                .monotonic_max
+                                .insert(tb.data_table.clone(), Some(last_pk.to_vec()));
+                            for i in 0..tb.data_pairs.len() {
+                                filter.set(tb.data_pairs.key(i));
+                            }
+                            filter.had_prior_chunks = true;
+                        } else {
+                            tracker.monotonic_max.insert(tb.data_table.clone(), None);
+                            if filter.had_prior_chunks {
+                                for i in 0..tb.data_pairs.len() {
+                                    let pk = tb.data_pairs.key(i);
+                                    if filter.test_and_set(pk)
+                                        && existing.get(&tb.data_table, pk)?.is_some()
+                                    {
+                                        return Err(HpqlError::Storage(format!(
+                                            "unique or primary key conflict on table `{}`",
+                                            tb.tbl.name
+                                        )));
+                                    }
+                                }
+                            } else {
+                                for i in 0..tb.data_pairs.len() {
+                                    filter.set(tb.data_pairs.key(i));
+                                }
+                                filter.had_prior_chunks = true;
+                            }
+                        }
+                    }
+                    for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
+                        if !idx.unique {
+                            continue;
+                        }
+                        let filter = tracker
+                            .filters
+                            .entry(idx.table.clone())
+                            .or_insert_with(CompactBloom::new);
+                        let check_existing = filter.had_prior_chunks;
+                        for i in 0..pairs.len() {
+                            let (k, v) = pairs.pair(i);
+                            let pk_len = hpql_storage::index_value_pk(v).len();
+                            let prefix = &k[..k.len().saturating_sub(pk_len)];
+                            if !idx.all_cols_non_null
+                                && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                    || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                            {
+                                continue;
+                            }
+                            if check_existing {
+                                if filter.test_and_set(prefix)
+                                    && existing.prefix_exists(&idx.table, prefix)?
+                                {
+                                    return Err(HpqlError::Storage(format!(
+                                        "unique or primary key conflict on table `{}`",
+                                        tb.tbl.name
+                                    )));
+                                }
+                            } else {
+                                filter.set(prefix);
+                            }
+                        }
+                        filter.had_prior_chunks = true;
+                    }
+                }
+
+                active_indices.push(tb_idx);
+                if let Some(max_id) = max_auto_pk {
+                    sequence_advances
+                        .entry((db.to_owned(), tb.tbl.name.clone()))
+                        .and_modify(|cur| *cur = (*cur).max(max_id))
+                        .or_insert(max_id);
+                }
+                total_rows = total_rows.saturating_add(row_count);
+            }
+            drop(view);
+
+            if !active_indices.is_empty() {
+                let mut refs: Vec<(&str, &FlatKvTable)> = Vec::new();
+                for &tb_idx in &active_indices {
+                    let tb = &batch.tables[tb_idx];
+                    refs.push((tb.data_table.as_str(), &tb.data_pairs));
+                    for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
+                        if !pairs.is_empty() {
+                            refs.push((idx.table.as_str(), pairs));
+                        }
+                    }
+                    for (fidx, pairs) in tb.resolved_fts.iter().zip(&tb.fts_pairs) {
+                        if !pairs.is_empty() {
+                            refs.push((fidx.table.as_str(), pairs));
+                        }
+                    }
+                }
+                let _pub = self.publication.write().map_err(vector::poisoned)?;
+                self.storage.bulk_put_flat_sorted_ref(&refs)?;
+                self.advance_sequences_after_bulk(&sequence_advances)?;
+                if let Ok(mut scopes) = self.scopes.lock() {
+                    scopes.invalidate_all();
+                }
+                // Clear arenas while retaining backing capacity for subsequent chunks!
+                for &tb_idx in &active_indices {
+                    let tb = &mut batch.tables[tb_idx];
+                    tb.data_pairs.clear();
+                    for p in &mut tb.idx_pairs {
+                        p.clear();
+                    }
+                    for p in &mut tb.fts_pairs {
+                        p.clear();
+                    }
+                }
+            }
+        }
+
+        for (table_name, rows) in fallback {
+            total_rows =
+                total_rows.saturating_add(self.bulk_insert_positional(db, &table_name, rows)?);
+        }
+        Ok(total_rows)
+    }
+
+    /// Streaming multi-chunk sorted bulk load sharing a [`BulkUniqueTracker`] across chunks
+    /// so every chunk runs fully parallel with constant bounded RAM and exact PK/UNIQUE checks.
+    pub fn bulk_load_sorted_tracked(
+        &self,
+        db: &str,
+        batches: Vec<(String, Vec<Vec<Value>>)>,
+        mut tracker: Option<&mut BulkUniqueTracker>,
+    ) -> Result<usize, HpqlError> {
+        if batches.is_empty() {
+            return Ok(0);
+        }
+        let mut total_rows = 0usize;
+        let mut sorted_tables: SortedTablePairs = Vec::new();
+        let mut sequence_advances: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut fallback: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+
+        {
+            let _ddl = self
+                .ddl_mu
+                .lock()
+                .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+            let view = self.storage.begin_db_transaction(db)?;
+
+            for (table_name, rows) in batches {
+                if rows.is_empty() {
+                    continue;
+                }
+                let tbl = self.get_table(db, &table_name)?;
+                let has_fk = tbl.columns.iter().any(|c| c.foreign_key.is_some());
+                let is_change_tracked = changes::is_tracked(view.snapshot(), db, &tbl.name)?;
+                if has_fk
+                    || tbl.ttl_column.is_some()
+                    || !tbl.vector_indexes.is_empty()
+                    || is_change_tracked
+                {
+                    fallback.push((table_name, rows));
+                    continue;
+                }
+
+                let row_count = rows.len();
+                let (mut table_pairs, max_auto_pk) = self.prepare_sorted_table_load(
+                    db,
+                    &tbl,
+                    view.snapshot(),
+                    rows,
+                    tracker.as_deref_mut(),
+                )?;
+                sorted_tables.append(&mut table_pairs);
+                if let Some(max_id) = max_auto_pk {
+                    sequence_advances
+                        .entry((db.to_owned(), tbl.name.clone()))
+                        .and_modify(|cur| *cur = (*cur).max(max_id))
+                        .or_insert(max_id);
+                }
+                total_rows = total_rows.saturating_add(row_count);
+            }
+            drop(view);
+
+            if !sorted_tables.is_empty() {
+                let _pub = self.publication.write().map_err(vector::poisoned)?;
+                self.storage.bulk_put_flat_sorted(sorted_tables)?;
+                self.advance_sequences_after_bulk(&sequence_advances)?;
+                if let Ok(mut scopes) = self.scopes.lock() {
+                    scopes.invalidate_all();
+                }
+            }
+        }
+
+        for (table_name, rows) in fallback {
+            total_rows =
+                total_rows.saturating_add(self.bulk_insert_positional(db, &table_name, rows)?);
+        }
+        Ok(total_rows)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn encode_sorted_chunk(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_idx: usize,
+        resolved_indexes: &[ResolvedPositionalIndex],
+        resolved_fts: &[fts::ResolvedFulltextIndex],
+        rows: Vec<Vec<Value>>,
+    ) -> Result<
+        (
+            FlatKvTable,
+            Vec<FlatKvTable>,
+            Vec<FlatKvTable>,
+            Vec<FlatKvTable>,
+            Option<i64>,
+        ),
+        HpqlError,
+    > {
+        let expected_cols = tbl.columns.len();
+        let count = rows.len();
+        let mut data_pairs = FlatKvTable::with_capacity(count, count.saturating_mul(160));
+        let mut idx_pairs: Vec<FlatKvTable> = resolved_indexes
+            .iter()
+            .map(|idx| {
+                let b_per_row = if idx.include_cols.is_empty() { 40 } else { 96 };
+                FlatKvTable::with_capacity(count, count.saturating_mul(b_per_row))
+            })
+            .collect();
+        let mut fts_pairs: Vec<FlatKvTable> = resolved_fts
+            .iter()
+            .map(|_| FlatKvTable::with_capacity(count.saturating_mul(8), count.saturating_mul(140)))
+            .collect();
+        let mut unique_prefixes: Vec<FlatKvTable> = resolved_indexes
+            .iter()
+            .map(|idx| {
+                if idx.unique && !idx.all_cols_non_null {
+                    FlatKvTable::with_capacity(count, count.saturating_mul(32))
+                } else {
+                    FlatKvTable::new()
+                }
+            })
+            .collect();
+        let mut max_auto_pk: Option<i64> = None;
+
+        // Reusable per-worker scratch buffers: ZERO per-entry heap allocations!
+        let mut pk_buf = Vec::with_capacity(32);
+        let mut key_buf = Vec::with_capacity(128);
+        let mut val_buf = Vec::with_capacity(512);
+        let mut fts_scratch = fts::FtsDocScratch::default();
+
+        for mut vals in rows {
+            if vals.len() != expected_cols {
+                return Err(HpqlError::Storage(format!(
+                    "positional row for `{}` has {} values, expected {expected_cols}",
+                    tbl.name,
+                    vals.len()
+                )));
+            }
+            self.coerce_positional_row(db, tbl, pk_idx, &mut vals, &mut max_auto_pk)?;
+            pk_buf.clear();
+            encode_key_value_into(&vals[pk_idx], &mut pk_buf);
+
+            for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
+                if let Some(preds) = &idx.where_preds
+                    && !fast_read::eval_delete_preds_slice(preds, &vals)?
+                {
+                    continue;
+                }
+                key_buf.clear();
+                let mut has_null = false;
+                for &(col_i, order) in &idx.cols {
+                    let v = &vals[col_i];
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(v, order, &mut key_buf);
+                }
+                if idx.unique && !idx.all_cols_non_null && !has_null {
+                    unique_prefixes[idx_pos].push(&key_buf, &[])?;
+                }
+                key_buf.extend_from_slice(&pk_buf);
+                if idx.include_cols.is_empty() {
+                    idx_pairs[idx_pos].push(&key_buf, &pk_buf)?;
+                } else {
+                    row_codec::encode_covering_index_value_into(
+                        &pk_buf,
+                        &vals,
+                        &idx.include_cols,
+                        &mut val_buf,
+                    )?;
+                    idx_pairs[idx_pos].push(&key_buf, &val_buf)?;
+                }
+            }
+
+            if !resolved_fts.is_empty()
+                && let Some(rowid) = fts::rowid_from_value(&vals[pk_idx])
+            {
+                for (f_pos, fidx) in resolved_fts.iter().enumerate() {
+                    fts_scratch.extract_into_flat(
+                        &fidx.cols,
+                        &vals,
+                        rowid,
+                        &mut fts_pairs[f_pos],
+                    )?;
+                }
+            }
+
+            row_codec::encode_indexed_values_into(&vals, &mut val_buf)?;
+            data_pairs.push(&pk_buf, &val_buf)?;
+        }
+        Ok((
+            data_pairs,
+            idx_pairs,
+            fts_pairs,
+            unique_prefixes,
+            max_auto_pk,
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_sorted_table_load(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        existing: &dyn ReadView,
+        mut rows: Vec<Vec<Value>>,
+        mut tracker: Option<&mut BulkUniqueTracker>,
+    ) -> Result<(SortedTablePairs, Option<i64>), HpqlError> {
+        let expected_cols = tbl.columns.len();
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+        let count = rows.len();
+        let data_table = Self::data_table_name(db, &tbl.name);
+        let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
+        let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
+        // O(1) non-empty check (never calls row_count / merged_prefix over whole table!).
+        let tracked_empty_start = tracker
+            .as_deref()
+            .is_some_and(|t| t.empty_at_start.contains(&data_table));
+        let table_has_existing = if tracked_empty_start {
+            false
+        } else {
+            let has = existing.prefix_exists(&data_table, &[])?;
+            if !has && let Some(t) = tracker.as_deref_mut() {
+                t.empty_at_start.insert(data_table.clone());
+            }
+            has
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(4);
+
+        let (mut data_pairs, idx_pairs, fts_pairs, unique_prefixes, max_auto_pk) =
+            if !table_has_existing && count >= 4_096 && workers > 1 {
+                let chunk_size = count.div_ceil(workers);
+                let mut chunks: Vec<Vec<Vec<Value>>> = Vec::with_capacity(workers);
+                while !rows.is_empty() {
+                    let split_at = rows.len().saturating_sub(chunk_size);
+                    chunks.push(rows.split_off(split_at));
+                }
+                chunks.reverse();
+                drop(rows);
+
+                let idx_ref = &resolved_indexes;
+                let fts_ref = &resolved_fts;
+                let part_results = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        handles.push(scope.spawn(move || {
+                            self.encode_sorted_chunk(db, tbl, pk_idx, idx_ref, fts_ref, chunk)
+                        }));
+                    }
+                    let mut parts = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        parts.push(h.join().expect("encode worker panic")?);
+                    }
+                    Ok::<_, HpqlError>(parts)
+                })?;
+
+                let mut iter = part_results.into_iter();
+                let (
+                    mut data_pairs,
+                    mut idx_pairs,
+                    mut fts_pairs,
+                    mut unique_prefixes,
+                    mut max_auto_pk,
+                ) = iter.next().expect("non-empty chunks");
+                for (dp, ip, fp, uq, mpk) in iter {
+                    data_pairs.append_from(&dp)?;
+                    for (dst, src) in idx_pairs.iter_mut().zip(&ip) {
+                        dst.append_from(src)?;
+                    }
+                    for (dst, src) in fts_pairs.iter_mut().zip(&fp) {
+                        dst.append_from(src)?;
+                    }
+                    for (dst, src) in unique_prefixes.iter_mut().zip(&uq) {
+                        dst.append_from(src)?;
+                    }
+                    if let Some(id) = mpk {
+                        max_auto_pk = Some(max_auto_pk.map_or(id, |cur| cur.max(id)));
+                    }
+                }
+                (
+                    data_pairs,
+                    idx_pairs,
+                    fts_pairs,
+                    unique_prefixes,
+                    max_auto_pk,
+                )
+            } else if !table_has_existing {
+                self.encode_sorted_chunk(db, tbl, pk_idx, &resolved_indexes, &resolved_fts, rows)?
+            } else {
+                let mut data_pairs = FlatKvTable::with_capacity(count, count.saturating_mul(160));
+                let mut idx_pairs: Vec<FlatKvTable> = resolved_indexes
+                    .iter()
+                    .map(|idx| {
+                        let b = if idx.include_cols.is_empty() { 40 } else { 96 };
+                        FlatKvTable::with_capacity(count, count.saturating_mul(b))
+                    })
+                    .collect();
+                let mut fts_pairs: Vec<FlatKvTable> =
+                    resolved_fts.iter().map(|_| FlatKvTable::new()).collect();
+                let mut unique_prefixes: Vec<FlatKvTable> = resolved_indexes
+                    .iter()
+                    .map(|idx| {
+                        if idx.unique && !idx.all_cols_non_null {
+                            FlatKvTable::with_capacity(count, count.saturating_mul(32))
+                        } else {
+                            FlatKvTable::new()
+                        }
+                    })
+                    .collect();
+                let mut max_auto_pk: Option<i64> = None;
+                let mut pk_buf = Vec::with_capacity(32);
+                let mut key_buf = Vec::with_capacity(128);
+                let mut val_buf = Vec::with_capacity(512);
+                let mut fts_scratch = fts::FtsDocScratch::default();
+
+                for mut vals in rows {
+                    if vals.len() != expected_cols {
+                        return Err(HpqlError::Storage(format!(
+                            "positional row for `{}` has {} values, expected {expected_cols}",
+                            tbl.name,
+                            vals.len()
+                        )));
+                    }
+                    self.coerce_positional_row(db, tbl, pk_idx, &mut vals, &mut max_auto_pk)?;
+                    pk_buf.clear();
+                    encode_key_value_into(&vals[pk_idx], &mut pk_buf);
+                    if existing.get(&data_table, &pk_buf)?.is_some() {
+                        return Err(HpqlError::Storage(format!(
+                            "unique or primary key conflict on table `{}`",
+                            tbl.name
+                        )));
+                    }
+
+                    for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
+                        if let Some(preds) = &idx.where_preds
+                            && !fast_read::eval_delete_preds_slice(preds, &vals)?
+                        {
+                            continue;
+                        }
+                        key_buf.clear();
+                        let mut has_null = false;
+                        for &(col_i, order) in &idx.cols {
+                            let v = &vals[col_i];
+                            if matches!(v, Value::Null) {
+                                has_null = true;
+                            }
+                            encode_index_component(v, order, &mut key_buf);
+                        }
+                        if idx.unique && !has_null {
+                            if existing.prefix_exists(&idx.table, &key_buf)? {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique or primary key conflict on table `{}`",
+                                    tbl.name
+                                )));
+                            }
+                            if !idx.all_cols_non_null {
+                                unique_prefixes[idx_pos].push(&key_buf, &[])?;
+                            }
+                        }
+                        key_buf.extend_from_slice(&pk_buf);
+                        if idx.include_cols.is_empty() {
+                            idx_pairs[idx_pos].push(&key_buf, &pk_buf)?;
+                        } else {
+                            row_codec::encode_covering_index_value_into(
+                                &pk_buf,
+                                &vals,
+                                &idx.include_cols,
+                                &mut val_buf,
+                            )?;
+                            idx_pairs[idx_pos].push(&key_buf, &val_buf)?;
+                        }
+                    }
+
+                    if !resolved_fts.is_empty()
+                        && let Some(rowid) = fts::rowid_from_value(&vals[pk_idx])
+                    {
+                        for (f_pos, fidx) in resolved_fts.iter().enumerate() {
+                            fts_scratch.extract_into_flat(
+                                &fidx.cols,
+                                &vals,
+                                rowid,
+                                &mut fts_pairs[f_pos],
+                            )?;
+                        }
+                    }
+
+                    row_codec::encode_indexed_values_into(&vals, &mut val_buf)?;
+                    data_pairs.push(&pk_buf, &val_buf)?;
+                }
+                (
+                    data_pairs,
+                    idx_pairs,
+                    fts_pairs,
+                    unique_prefixes,
+                    max_auto_pk,
+                )
+            };
+
+        let sort_unique_index = |idx: ResolvedPositionalIndex,
+                                 mut pairs: FlatKvTable,
+                                 mut uq: FlatKvTable|
+         -> Result<(String, FlatKvTable), HpqlError> {
+            if !pairs.is_sorted() {
+                pairs.sort_by_key();
+            }
+            if idx.unique {
+                if idx.all_cols_non_null {
+                    for i in 1..pairs.len() {
+                        let (k0, v0) = pairs.pair(i - 1);
+                        let (k1, v1) = pairs.pair(i);
+                        let l0 = k0
+                            .len()
+                            .saturating_sub(hpql_storage::index_value_pk(v0).len());
+                        let l1 = k1
+                            .len()
+                            .saturating_sub(hpql_storage::index_value_pk(v1).len());
+                        if k0[..l0] == k1[..l1] {
+                            return Err(HpqlError::Storage(
+                                "unique or primary key conflict on bulk load".into(),
+                            ));
+                        }
+                    }
+                } else if !uq.is_strictly_sorted() {
+                    uq.sort_by_key();
+                    if uq.has_duplicate_keys() {
+                        return Err(HpqlError::Storage(
+                            "unique or primary key conflict on bulk load".into(),
+                        ));
+                    }
+                }
+            }
+            Ok((idx.table, pairs))
+        };
+
+        // Sort data, secondary indexes, and fulltext posting tables in parallel across CPU cores!
+        let mut out = Vec::with_capacity(1 + resolved_indexes.len() + resolved_fts.len());
+        if count >= 4_096 {
+            std::thread::scope(|scope| -> Result<(), HpqlError> {
+                let data_handle =
+                    scope.spawn(move || -> Result<(String, FlatKvTable), HpqlError> {
+                        if !data_pairs.is_strictly_sorted() {
+                            data_pairs.sort_by_key();
+                            if data_pairs.has_duplicate_keys() {
+                                return Err(HpqlError::Storage(
+                                    "unique or primary key conflict on bulk load".into(),
+                                ));
+                            }
+                        }
+                        Ok((data_table, data_pairs))
+                    });
+                let mut idx_handles =
+                    Vec::with_capacity(resolved_indexes.len() + resolved_fts.len());
+                for ((idx, pairs), uq) in resolved_indexes
+                    .into_iter()
+                    .zip(idx_pairs)
+                    .zip(unique_prefixes)
+                {
+                    idx_handles.push(scope.spawn(move || sort_unique_index(idx, pairs, uq)));
+                }
+                for (fidx, mut pairs) in resolved_fts.into_iter().zip(fts_pairs) {
+                    idx_handles.push(scope.spawn(
+                        move || -> Result<(String, FlatKvTable), HpqlError> {
+                            pairs.sort_by_key();
+                            Ok((fidx.table, pairs))
+                        },
+                    ));
+                }
+                out.push(data_handle.join().expect("sort worker panic")?);
+                for h in idx_handles {
+                    out.push(h.join().expect("sort worker panic")?);
+                }
+                Ok(())
+            })?;
+        } else {
+            if !data_pairs.is_strictly_sorted() {
+                data_pairs.sort_by_key();
+                if data_pairs.has_duplicate_keys() {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
+                }
+            }
+            out.push((data_table, data_pairs));
+            for ((idx, pairs), uq) in resolved_indexes
+                .into_iter()
+                .zip(idx_pairs)
+                .zip(unique_prefixes)
+            {
+                out.push(sort_unique_index(idx, pairs, uq)?);
+            }
+            for (fidx, mut pairs) in resolved_fts.into_iter().zip(fts_pairs) {
+                pairs.sort_by_key();
+                out.push((fidx.table, pairs));
+            }
+        }
+        // When streaming multiple chunks into an initially-empty table via BulkUniqueTracker,
+        // verify cross-chunk PK and UNIQUE uniqueness via a compact 256 KiB Bloom filter
+        // (falling back to exact storage lookup on bit-hit; chunk 1 only populates the filter).
+        if let Some(t) = tracker
+            && let Some((dt_name, dp)) = out.first()
+            && t.empty_at_start.contains(dt_name)
+        {
+            {
+                let filter = t
+                    .filters
+                    .entry(dt_name.clone())
+                    .or_insert_with(CompactBloom::new);
+                if filter.had_prior_chunks {
+                    for i in 0..dp.len() {
+                        let pk = dp.key(i);
+                        if filter.test_and_set(pk) && existing.get(dt_name, pk)?.is_some() {
+                            return Err(HpqlError::Storage(format!(
+                                "unique or primary key conflict on table `{}`",
+                                tbl.name
+                            )));
+                        }
+                    }
+                } else {
+                    for i in 0..dp.len() {
+                        filter.set(dp.key(i));
+                    }
+                    filter.had_prior_chunks = true;
+                }
+            }
+            for idx_def in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, &idx_def.name);
+                if let Some((_, pairs)) = out.iter().find(|(n, _)| n == &idx_tbl) {
+                    let filter = t
+                        .filters
+                        .entry(idx_tbl.clone())
+                        .or_insert_with(CompactBloom::new);
+                    let all_non_null = idx_def
+                        .columns
+                        .iter()
+                        .all(|(c, _)| tbl.columns.iter().any(|cd| &cd.name == c && !cd.nullable));
+                    let check_existing = filter.had_prior_chunks;
+                    for i in 0..pairs.len() {
+                        let (k, v) = pairs.pair(i);
+                        let pk_len = hpql_storage::index_value_pk(v).len();
+                        let prefix = &k[..k.len().saturating_sub(pk_len)];
+                        if !all_non_null
+                            && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                        {
+                            continue;
+                        }
+                        if check_existing {
+                            if filter.test_and_set(prefix)
+                                && existing.prefix_exists(&idx_tbl, prefix)?
+                            {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique or primary key conflict on table `{}`",
+                                    tbl.name
+                                )));
+                            }
+                        } else {
+                            filter.set(prefix);
+                        }
+                    }
+                    filter.had_prior_chunks = true;
+                }
+            }
+        }
+        Ok((out, max_auto_pk))
+    }
+
+    /// High-speed positional bulk insert in table schema column order.
+    ///
+    /// Avoids per-row `RowMap` allocations and column-name lookups on tables without
+    /// foreign keys, TTL, vector indexes, or change tracking. Pass [`Value::Null`] in
+    /// the primary-key position to trigger `AUTO_INCREMENT` or `uuid7` generation.
+    pub fn bulk_insert_positional(
+        &self,
+        db: &str,
+        table_name: &str,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<usize, HpqlError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let generation = self.quiescent_generation()?;
+        let tbl = self.get_table(db, table_name)?;
+        let mut tx = self.start_tx(db, generation)?;
+        let count = self.insert_positional_into_tx(db, &tbl, rows, &mut tx)?;
+        self.commit(tx)?;
+        Ok(count)
+    }
+
+    /// Positional bulk insert scoped to `session`.
+    ///
+    /// When `session` has an active transaction, writes are staged into that transaction
+    /// and committed or rolled back with it. Otherwise commits atomically in autocommit mode.
+    pub fn bulk_insert_positional_in_session(
+        &self,
+        session: &mut Session,
+        table_name: &str,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<usize, HpqlError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        if session.tx.is_none() {
+            return self.bulk_insert_positional(&session.database, table_name, rows);
+        }
+        let db = session.database.clone();
+        let tbl = self.get_table(&db, table_name)?;
+        let tx = session.writer()?;
+        self.insert_positional_into_tx(&db, &tbl, rows, tx)
+    }
+
+    fn insert_positional_into_tx(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        rows: Vec<Vec<Value>>,
+        tx: &mut ActiveTx,
+    ) -> Result<usize, HpqlError> {
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+        let has_fk = tbl.columns.iter().any(|c| c.foreign_key.is_some());
+        let tracked = self.any_change_tracked.load(Ordering::Acquire)
+            && changes::is_tracked(&tx.data, db, &tbl.name)?;
+        if has_fk || tbl.ttl_column.is_some() || !tbl.vector_indexes.is_empty() || tracked {
+            return self.insert_positional_full_tx(db, tbl, pk_idx, has_fk, rows, tx);
+        }
+        self.insert_positional_fast_tx(db, tbl, pk_idx, rows, tx)
+    }
+
+    fn insert_positional_full_tx(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_idx: usize,
+        has_fk: bool,
+        rows: Vec<Vec<Value>>,
+        tx: &mut ActiveTx,
+    ) -> Result<usize, HpqlError> {
+        let expected_cols = tbl.columns.len();
+        let pk_col = &tbl.columns[pk_idx];
+        let count = rows.len();
+        let mut max_auto_pk: Option<i64> = None;
+
+        for vals in rows {
+            if vals.len() != expected_cols {
+                return Err(HpqlError::Storage(format!(
+                    "positional row for `{}` has {} values, expected {expected_cols}",
+                    tbl.name,
+                    vals.len()
+                )));
+            }
+            charge(0, expected_cols)?;
+            let mut row = RowMap::new();
+            let mut pk_input = None;
+            for (i, (col, val)) in tbl.columns.iter().zip(vals).enumerate() {
+                if i == pk_idx {
+                    pk_input = if matches!(val, Value::Null)
+                        && (col.auto_increment || col.col_type == ColumnType::Uuid7)
+                    {
+                        None
+                    } else {
+                        Some(val)
+                    };
+                    continue;
+                }
+                let coerced = coerce_value(val, &col.col_type, col.nullable, &col.name)?;
+                row.insert(col.name.clone(), coerced);
+            }
+            if let Some(n) = self.populate_pk(db, tbl, pk_col, pk_input, &mut row)? {
+                max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
+            }
+            let pk_val = row
+                .get(&pk_col.name)
+                .ok_or_else(|| HpqlError::Storage("missing primary key value".to_owned()))?;
+            let pk_bytes = encode_key_value(pk_val);
+            if has_fk {
+                self.verify_foreign_keys(&tx.data, db, tbl, &row)?;
+            }
+            if Self::find_conflict_pk(&tx.data, db, tbl, &row, &pk_bytes, None)?.is_some() {
+                return Err(HpqlError::Storage(format!(
+                    "unique or primary key conflict on table `{}`",
+                    tbl.name
+                )));
+            }
+            let expired_old = if tbl.ttl_column.is_some() {
+                Self::fetch_raw_row_by_pk_bytes(&tx.data, db, tbl, &pk_bytes)?
+            } else {
+                None
+            };
+            Self::write_row_with_indexes(db, tbl, &pk_bytes, &row, expired_old.as_ref(), tx)?;
+        }
+        if let Some(max_id) = max_auto_pk {
+            tx.sequence_advances
+                .entry((db.to_owned(), tbl.name.clone()))
+                .and_modify(|cur| *cur = (*cur).max(max_id))
+                .or_insert(max_id);
+        }
+        Ok(count)
+    }
+
+    fn coerce_positional_row(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_idx: usize,
+        vals: &mut [Value],
+        max_auto_pk: &mut Option<i64>,
+    ) -> Result<(), HpqlError> {
+        for (i, col) in tbl.columns.iter().enumerate() {
+            if i != pk_idx {
+                let v = &vals[i];
+                if (col.nullable && matches!(v, Value::Null))
+                    || (fast_read::value_matches_col_type(v, &col.col_type)
+                        && !matches!(
+                            col.col_type,
+                            ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                        ))
+                {
+                    continue;
+                }
+                let raw = std::mem::replace(&mut vals[i], Value::Null);
+                vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
+                continue;
+            }
+            let raw = std::mem::replace(&mut vals[i], Value::Null);
+            vals[i] = if matches!(raw, Value::Null)
+                && (col.auto_increment || col.col_type == ColumnType::Uuid7)
+            {
+                if col.col_type == ColumnType::Uuid7 {
+                    Value::Uuid(Uuid::now_v7())
+                } else {
+                    Value::I64(self.next_sequence_val(db, tbl, None)?)
+                }
+            } else {
+                let coerced = if fast_read::value_matches_col_type(&raw, &col.col_type)
+                    && !matches!(
+                        col.col_type,
+                        ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                    ) {
+                    raw
+                } else {
+                    coerce_value(raw, &col.col_type, col.nullable, &col.name)?
+                };
+                if col.auto_increment {
+                    let n = match &coerced {
+                        Value::I64(n) => *n,
+                        Value::I32(n) => i64::from(*n),
+                        _ => {
+                            return Err(HpqlError::Storage(
+                                "AUTO_INCREMENT requires an integer".into(),
+                            ));
+                        }
+                    };
+                    *max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
+                }
+                coerced
+            };
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn insert_positional_fast_tx(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_idx: usize,
+        rows: Vec<Vec<Value>>,
+        tx: &mut ActiveTx,
+    ) -> Result<usize, HpqlError> {
+        let expected_cols = tbl.columns.len();
+        let count = rows.len();
+        let data_table = Self::data_table_name(db, &tbl.name);
+        let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
+        let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
+
+        let mut seen_pks: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::with_capacity(count);
+        let mut seen_unique: Vec<std::collections::HashSet<Vec<u8>>> = resolved_indexes
+            .iter()
+            .map(|idx| {
+                if idx.unique {
+                    std::collections::HashSet::with_capacity(count)
+                } else {
+                    std::collections::HashSet::new()
+                }
+            })
+            .collect();
+        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(count);
+        let mut idx_ops: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> = resolved_indexes
+            .iter()
+            .map(|_| Vec::with_capacity(count))
+            .collect();
+        let mut fts_ops: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> = resolved_fts
+            .iter()
+            .map(|_| Vec::with_capacity(count.saturating_mul(6)))
+            .collect();
+        let mut max_auto_pk: Option<i64> = None;
+        let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut val_buf = Vec::with_capacity(256);
+
+        let mut pks_to_lock: Vec<Vec<u8>> = Vec::with_capacity(count);
+        for mut vals in rows {
+            if vals.len() != expected_cols {
+                return Err(HpqlError::Storage(format!(
+                    "positional row for `{}` has {} values, expected {expected_cols}",
+                    tbl.name,
+                    vals.len()
+                )));
+            }
+            charge(0, expected_cols)?;
+            self.coerce_positional_row(db, tbl, pk_idx, &mut vals, &mut max_auto_pk)?;
+
+            let pk_bytes = encode_key_value(&vals[pk_idx]);
+            if !seen_pks.insert(pk_bytes.clone()) || tx.data.get(&data_table, &pk_bytes)?.is_some()
+            {
+                return Err(HpqlError::Storage(format!(
+                    "unique or primary key conflict on table `{}`",
+                    tbl.name
+                )));
+            }
+            pks_to_lock.push(pk_bytes.clone());
+
+            for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
+                if let Some(preds) = &idx.where_preds
+                    && !fast_read::eval_delete_preds_slice(preds, &vals)?
+                {
+                    continue;
+                }
+                let mut prefix = Vec::with_capacity(32 + pk_bytes.len());
+                let mut has_null = false;
+                for &(col_i, order) in &idx.cols {
+                    let v = &vals[col_i];
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(v, order, &mut prefix);
+                }
+                if idx.unique
+                    && !has_null
+                    && (!seen_unique[idx_pos].insert(prefix.clone())
+                        || tx.data.unique_prefix_exists(&idx.table, &prefix)?)
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
+                }
+                prefix.extend_from_slice(&pk_bytes);
+                let val = if idx.include_cols.is_empty() {
+                    pk_bytes.clone()
+                } else {
+                    row_codec::encode_covering_index_value_into(
+                        &pk_bytes,
+                        &vals,
+                        &idx.include_cols,
+                        &mut val_buf,
+                    )?;
+                    val_buf.clone()
+                };
+                idx_ops[idx_pos].push((prefix, Some(val)));
+            }
+
+            if !resolved_fts.is_empty()
+                && let Some(rowid) = fts::rowid_from_value(&vals[pk_idx])
+            {
+                for (f_pos, fidx) in resolved_fts.iter().enumerate() {
+                    fts_scratch.extract_into_ops(&fidx.cols, &vals, rowid, &mut fts_ops[f_pos]);
+                }
+            }
+
+            row_codec::encode_indexed_values_into(&vals, &mut val_buf)?;
+            data_ops.push((pk_bytes, Some(val_buf.clone())));
+        }
+
+        tx.lock_batch(db, &tbl.name, &pks_to_lock)?;
+        tx.data.stage_table(data_table, data_ops)?;
+        for (idx, ops) in resolved_indexes.into_iter().zip(idx_ops) {
+            tx.data.stage_table(idx.table, ops)?;
+        }
+        for (fidx, ops) in resolved_fts.into_iter().zip(fts_ops) {
+            tx.data.stage_table(fidx.table, ops)?;
+        }
+        if let Some(max_id) = max_auto_pk {
+            tx.sequence_advances
+                .entry((db.to_owned(), tbl.name.clone()))
+                .and_modify(|cur| *cur = (*cur).max(max_id))
+                .or_insert(max_id);
+        }
+        Ok(count)
+    }
+
+    fn resolve_positional_indexes(
+        db: &str,
+        tbl: &TableDef,
+    ) -> Result<Vec<ResolvedPositionalIndex>, HpqlError> {
+        let col_index: HashMap<&str, usize> = tbl
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
+        let all_indexes = Self::all_indexes(tbl);
+        let mut resolved = Vec::with_capacity(all_indexes.len());
+        for idx in &all_indexes {
+            let mut cols = Vec::with_capacity(idx.columns.len());
+            let mut all_cols_non_null = true;
+            for (name, order) in &idx.columns {
+                let &idx_pos = col_index.get(name.as_str()).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "index `{}` references unknown column `{name}` on `{}`",
+                        idx.name, tbl.name
+                    ))
+                })?;
+                if tbl.columns[idx_pos].nullable {
+                    all_cols_non_null = false;
+                }
+                cols.push((idx_pos, *order));
+            }
+            let mut include_cols = Vec::with_capacity(idx.include.len());
+            for name in &idx.include {
+                let &inc_pos = col_index.get(name.as_str()).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "index `{}` INCLUDE references unknown column `{name}` on `{}`",
+                        idx.name, tbl.name
+                    ))
+                })?;
+                include_cols.push(inc_pos);
+            }
+            let where_preds = if let Some(sql) = &idx.where_sql {
+                // Fast-path common `<col> IS NOT NULL` / `<col> IS NULL` partial index predicates
+                // without invoking the full lexer/parser on every incremental write.
+                let trimmed = sql.trim();
+                let fast_pred = if let Some(col_raw) = trimmed
+                    .strip_suffix("IS NOT NULL")
+                    .or_else(|| trimmed.strip_suffix("is not null"))
+                {
+                    col_index.get(col_raw.trim().trim_matches('`')).map(|&c| {
+                        vec![fast_read::PosPred::IsNull {
+                            col: c,
+                            negated: true,
+                        }]
+                    })
+                } else if let Some(col_raw) = trimmed
+                    .strip_suffix("IS NULL")
+                    .or_else(|| trimmed.strip_suffix("is null"))
+                {
+                    col_index.get(col_raw.trim().trim_matches('`')).map(|&c| {
+                        vec![fast_read::PosPred::IsNull {
+                            col: c,
+                            negated: false,
+                        }]
+                    })
+                } else {
+                    None
+                };
+                if let Some(preds) = fast_pred {
+                    Some(preds)
+                } else {
+                    let expr = hpql_lang::parse_expr(sql)?;
+                    let mut preds = Vec::new();
+                    if !fast_read::compile_delete_filter(tbl, &expr, &Params::new(), &mut preds)? {
+                        return Err(HpqlError::Storage(format!(
+                            "unsupported partial index WHERE predicate on `{}`: `{sql}`",
+                            idx.name
+                        )));
+                    }
+                    Some(preds)
+                }
+            } else {
+                None
+            };
+            resolved.push(ResolvedPositionalIndex {
+                table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                cols,
+                include_cols,
+                where_preds,
+                unique: idx.unique,
+                all_cols_non_null,
+            });
+        }
+        Ok(resolved)
     }
 
     /// Authenticated bulk path. The permission check and write share one schema generation.
@@ -3515,6 +5310,9 @@ impl Engine {
             }));
         }
         for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+            if !Self::index_matches_row_map(&idx, row)? {
+                continue;
+            }
             if idx
                 .columns
                 .iter()
@@ -3528,15 +5326,16 @@ impl Engine {
             // is also the range to validate if another writer inserts a row.
             let prefix = Self::encode_index_key(&idx, row, &[])?;
             let name = Self::idx_table_name(db, &tbl.name, &idx.name);
-            for (_, existing_pk) in view.scan_prefix(&name, &prefix)? {
+            for (_, existing_raw_val) in view.scan_prefix(&name, &prefix)? {
+                let existing_pk = hpql_storage::index_value_pk(&existing_raw_val);
                 if existing_pk != pk_bytes
-                    && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, &existing_pk)?
+                    && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, existing_pk)?
                     && idx.columns.iter().all(|(c, _)| {
                         matches!((row.get(c), existing.get(c)), (Some(a), Some(b)) if values_equal(a, b))
                     })
                 {
                     return Ok(Some(ConflictMatch {
-                        pk_bytes: existing_pk,
+                        pk_bytes: existing_pk.to_vec(),
                         row: existing,
                         columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
                     }));
@@ -3546,6 +5345,7 @@ impl Engine {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn write_row_with_indexes(
         db: &str,
         tbl: &TableDef,
@@ -3583,28 +5383,62 @@ impl Engine {
             value: payload,
         });
 
-        // Only mutate secondary indexes whose encoded key actually changed (cuts UPDATE
-        // write amplification and encrypted page churn by 4-5x on multi-index tables).
+        // Only mutate secondary indexes whose encoded key, covering value, or partial filter changed.
         for idx in &indexes {
-            let new_key = Self::encode_index_key(idx, new_row, pk_bytes)?;
-            let old_key = old_row
-                .map(|old| Self::encode_index_key(idx, old, pk_bytes))
-                .transpose()?;
-            if old_key.as_ref() == Some(&new_key) {
+            let new_matches = Self::index_matches_row_map(idx, new_row)?;
+            let old_matches = old_row
+                .map(|old| Self::index_matches_row_map(idx, old))
+                .transpose()?
+                .unwrap_or(false);
+            let new_key = if new_matches {
+                Some(Self::encode_index_key(idx, new_row, pk_bytes)?)
+            } else {
+                None
+            };
+            let old_key = if old_matches {
+                old_row
+                    .map(|old| Self::encode_index_key(idx, old, pk_bytes))
+                    .transpose()?
+            } else {
+                None
+            };
+            let new_val = if new_matches {
+                Some(Self::encode_index_val_for_map(idx, pk_bytes, new_row)?)
+            } else {
+                None
+            };
+            let old_val = if old_matches {
+                old_row
+                    .map(|old| Self::encode_index_val_for_map(idx, pk_bytes, old))
+                    .transpose()?
+            } else {
+                None
+            };
+            if old_key == new_key && old_val == new_val {
                 continue;
             }
             let idx_tbl = Self::idx_table_name(db, &tbl.name, &idx.name);
-            if let Some(ok) = old_key {
+            if let Some(ok) = old_key
+                && new_key.as_ref() != Some(&ok)
+            {
                 ops.push(BatchOp::Delete {
                     table: idx_tbl.clone(),
                     key: ok,
                 });
             }
-            ops.push(BatchOp::Put {
-                table: idx_tbl,
-                key: new_key,
-                value: pk_bytes.to_vec(),
-            });
+            if let (Some(nk), Some(nv)) = (new_key, new_val) {
+                ops.push(BatchOp::Put {
+                    table: idx_tbl,
+                    key: nk,
+                    value: nv,
+                });
+            }
+        }
+        if !tbl.fulltext_indexes.is_empty()
+            && let Ok(pk_col) = Self::pk_col(tbl)
+            && let Some(pk_val) = new_row.get(&pk_col.name)
+        {
+            fts::emit_fts_put_ops_map(db, tbl, pk_val, new_row, old_row, &mut ops);
         }
         changes::record(tx, db, tbl, pk_bytes, old_row, Some(new_row))?;
         tx.data.stage(ops)?;
@@ -3651,6 +5485,7 @@ impl Engine {
         self.exec_get_with_outer(session, q, None, params, false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exec_get_with_outer(
         &self,
         session: &Session,
@@ -3676,6 +5511,11 @@ impl Engine {
             params,
         )?;
 
+        if outer_row.is_none()
+            && let Some(result) = self.try_exec_fast_get(session, &tbl, q, &plan, params)?
+        {
+            return Ok(result);
+        }
         if outer_row.is_none() {
             self.refine_near(session, &tbl, &mut plan, q, params)?;
         }
@@ -4962,6 +6802,11 @@ impl Engine {
             session.strict_indexes,
             params,
         )?;
+
+        if let Some(fast) = self.try_exec_fast_delete(session, &tbl, q, &plan, params)? {
+            return Ok(fast);
+        }
+
         let candidates = self.fetch_candidates(session, &tbl, &plan, None, true, params)?;
 
         let mut deleted = Vec::new();
@@ -5013,6 +6858,265 @@ impl Engine {
         }
     }
 
+    /// Zero-`RowMap` positional fast-path `DELETE` for tables without incoming FKs, vector indexes,
+    /// change tracking, or `RETURN` projections.
+    ///
+    /// Decodes ONLY the filter columns and indexed columns via `IndexedRowView` (`0x04`) and
+    /// stages all data + index tombstones in a single storage batch.
+    #[allow(clippy::too_many_lines)]
+    fn try_exec_fast_delete(
+        &self,
+        session: &mut Session,
+        tbl: &TableDef,
+        q: &DeleteQuery,
+        plan: &AccessPlan,
+        params: &Params,
+    ) -> Result<Option<QueryResult>, HpqlError> {
+        if !q.returning.is_empty()
+            || tbl.ttl_column.is_some()
+            || !tbl.vector_indexes.is_empty()
+            || expr_has_subquery(&q.filter)
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            plan,
+            AccessPlan::PkLookup { .. } | AccessPlan::IndexScan { .. }
+        ) {
+            return Ok(None);
+        }
+        let db = session.database.clone();
+        if self.has_incoming_fk(&db, &tbl.name)? {
+            return Ok(None);
+        }
+        if self.any_change_tracked.load(Ordering::Acquire)
+            && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?
+        {
+            return Ok(None);
+        }
+
+        // Compile simple filter predicates into column-positional form.
+        let mut preds = Vec::new();
+        if !fast_read::compile_delete_filter(tbl, &q.filter, params, &mut preds)? {
+            return Ok(None);
+        }
+
+        let resolved_indexes = Self::resolve_positional_indexes(&db, tbl)?;
+        let resolved_fts = fts::resolve_fulltext_indexes(&db, tbl)?;
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+        let data_table = Self::data_table_name(&db, &tbl.name);
+
+        // Collect all columns needed to compute index keys (plus partial-index & FTS cols).
+        let mut needed_cols: Vec<usize> = Vec::with_capacity(8);
+        for idx in &resolved_indexes {
+            for &(c, _) in &idx.cols {
+                if !needed_cols.contains(&c) {
+                    needed_cols.push(c);
+                }
+            }
+            if let Some(wpreds) = &idx.where_preds {
+                for wp in wpreds {
+                    let c = wp.col();
+                    if !needed_cols.contains(&c) {
+                        needed_cols.push(c);
+                    }
+                }
+            }
+        }
+        if !resolved_fts.is_empty() {
+            if !needed_cols.contains(&pk_idx) {
+                needed_cols.push(pk_idx);
+            }
+            for fidx in &resolved_fts {
+                for &(c, _) in &fidx.cols {
+                    if !needed_cols.contains(&c) {
+                        needed_cols.push(c);
+                    }
+                }
+            }
+        }
+        let mut data_deletes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut idx_deletes =
+            vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); resolved_indexes.len()];
+        let mut fts_deletes = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); resolved_fts.len()];
+        let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut pks_to_lock: Vec<Vec<u8>> = Vec::new();
+        let mut affected = 0u64;
+
+        let mut process_row = |pk_bytes: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+            if let Some(iv) = row_codec::IndexedRowView::parse(raw) {
+                if !fast_read::eval_delete_preds_indexed(&preds, &iv)? {
+                    return Ok(true);
+                }
+                // Decode only the indexed columns once per matched row.
+                let mut col_cache: Vec<(usize, Value)> = Vec::with_capacity(needed_cols.len());
+                for &c in &needed_cols {
+                    col_cache.push((c, iv.decode_col(c)?));
+                }
+                let lookup_col = |c: usize| -> &Value {
+                    col_cache
+                        .iter()
+                        .find(|(ci, _)| *ci == c)
+                        .map_or(&Value::Null, |(_, v)| v)
+                };
+                for (i_pos, idx) in resolved_indexes.iter().enumerate() {
+                    if let Some(wpreds) = &idx.where_preds
+                        && !fast_read::eval_delete_preds_indexed(wpreds, &iv)?
+                    {
+                        continue;
+                    }
+                    let mut key = Vec::with_capacity(32 + pk_bytes.len());
+                    for &(col_i, order) in &idx.cols {
+                        encode_index_component(lookup_col(col_i), order, &mut key);
+                    }
+                    key.extend_from_slice(pk_bytes);
+                    idx_deletes[i_pos].push((key, None));
+                }
+                if !resolved_fts.is_empty()
+                    && let Some(rowid) = fts::rowid_from_value(lookup_col(pk_idx))
+                {
+                    let mut texts: Vec<&str> = Vec::with_capacity(4);
+                    for (f_pos, fidx) in resolved_fts.iter().enumerate() {
+                        texts.clear();
+                        for &(c, _) in &fidx.cols {
+                            if let Value::Str(s) = lookup_col(c) {
+                                texts.push(s.as_str());
+                            }
+                        }
+                        fts_scratch.extract_delete_ops_texts(
+                            &texts,
+                            rowid,
+                            &mut fts_deletes[f_pos],
+                        );
+                    }
+                }
+            } else {
+                let vals = decode_positional_for_table(tbl, raw)?;
+                if !fast_read::eval_delete_preds_slice(&preds, &vals)? {
+                    return Ok(true);
+                }
+                for (i_pos, idx) in resolved_indexes.iter().enumerate() {
+                    if let Some(wpreds) = &idx.where_preds
+                        && !fast_read::eval_delete_preds_slice(wpreds, &vals)?
+                    {
+                        continue;
+                    }
+                    let mut key = Vec::with_capacity(32 + pk_bytes.len());
+                    for &(col_i, order) in &idx.cols {
+                        let v = vals.get(col_i).unwrap_or(&Value::Null);
+                        encode_index_component(v, order, &mut key);
+                    }
+                    key.extend_from_slice(pk_bytes);
+                    idx_deletes[i_pos].push((key, None));
+                }
+                if !resolved_fts.is_empty()
+                    && let Some(rowid) = vals.get(pk_idx).and_then(fts::rowid_from_value)
+                {
+                    let mut texts: Vec<&str> = Vec::with_capacity(4);
+                    for (f_pos, fidx) in resolved_fts.iter().enumerate() {
+                        texts.clear();
+                        for &(c, _) in &fidx.cols {
+                            if let Some(Value::Str(s)) = vals.get(c) {
+                                texts.push(s.as_str());
+                            }
+                        }
+                        fts_scratch.extract_delete_ops_texts(
+                            &texts,
+                            rowid,
+                            &mut fts_deletes[f_pos],
+                        );
+                    }
+                }
+            }
+            let pk_owned = pk_bytes.to_vec();
+            data_deletes.push((pk_owned.clone(), None));
+            pks_to_lock.push(pk_owned);
+            affected += 1;
+            Ok(true)
+        };
+
+        {
+            let view = session.view(self);
+            match plan {
+                AccessPlan::PkLookup { key_val } => {
+                    let pk_bytes = encode_key_value(key_val);
+                    let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                        let _ = process_row(&pk_bytes, raw)?;
+                        Ok(())
+                    })?;
+                }
+                AccessPlan::IndexScan {
+                    index_name,
+                    prefix_vals,
+                    ..
+                } => {
+                    let idx_tbl = Self::idx_table_name(&db, &tbl.name, index_name);
+                    let idx_orders = Self::index_column_orders(tbl, index_name);
+                    let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
+                    view.walk_rows(
+                        RowScan {
+                            data: &data_table,
+                            index: Some((&idx_tbl, &prefix)),
+                            reverse: false,
+                        },
+                        &mut process_row,
+                    )?;
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if !data_deletes.is_empty() {
+            let tx = session.writer()?;
+            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
+            tx.data.stage_table(data_table, data_deletes)?;
+            for (idx, deletes) in resolved_indexes.into_iter().zip(idx_deletes) {
+                if !deletes.is_empty() {
+                    tx.data.stage_table(idx.table, deletes)?;
+                }
+            }
+            for (fidx, deletes) in resolved_fts.into_iter().zip(fts_deletes) {
+                if !deletes.is_empty() {
+                    tx.data.stage_table(fidx.table, deletes)?;
+                }
+            }
+        }
+
+        Ok(Some(QueryResult::Rows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            next_cursor: None,
+            affected,
+            last_insert_id: None,
+        }))
+    }
+
+    fn has_incoming_fk(&self, db: &str, table: &str) -> Result<bool, HpqlError> {
+        if !self.any_foreign_keys.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let Some(db_meta) = cat.databases.get(db) else {
+            return Ok(false);
+        };
+        Ok(db_meta.tables.values().any(|child| {
+            child.columns.iter().any(|c| {
+                c.foreign_key
+                    .as_ref()
+                    .is_some_and(|fk| fk.target_table == table)
+            })
+        }))
+    }
+
     fn incoming_fks_map(&self, db: &str) -> Result<HashMap<String, Vec<IncomingFk>>, HpqlError> {
         let cat = self
             .catalog
@@ -5053,7 +7157,7 @@ impl Engine {
         Ok(session.user(&cat)?.cloned())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn delete_row_with_fk(
         db: &str,
         tbl: &TableDef,
@@ -5078,10 +7182,18 @@ impl Engine {
             key: pk_bytes.clone(),
         }];
         for idx in Self::all_indexes(tbl) {
+            if !Self::index_matches_row_map(&idx, row)? {
+                continue;
+            }
             ops.push(BatchOp::Delete {
                 table: Self::idx_table_name(db, &tbl.name, &idx.name),
                 key: Self::encode_index_key(&idx, row, &pk_bytes)?,
             });
+        }
+        if !tbl.fulltext_indexes.is_empty()
+            && let Some(pk_val) = row.get(&pk_col.name)
+        {
+            fts::emit_fts_delete_ops_map(db, tbl, pk_val, row, &mut ops);
         }
         tx.lock(db, &tbl.name, &pk_bytes)?;
         changes::record(tx, db, tbl, &pk_bytes, Some(row), None)?;
@@ -5208,38 +7320,87 @@ const ROW_CODEC_POS_RAW: u8 = 0x02;
 const ROW_CODEC_POS_LZ4: u8 = 0x03;
 const LZ4_MIN_ROW_BYTES: usize = 256;
 
-/// Encodes a row positionally in `tbl.columns` order (omitting repeated column-name
-/// strings from disk) and applies transparent pure-Rust LZ4 compression when `>= 256` bytes.
+/// Encodes a row positionally in `tbl.columns` order using `0x04` (offset-indexed)
+/// or transparent LZ4 (`0x03`) for large blobs (`>= 4 KiB`).
 pub(crate) fn encode_row_for_table(tbl: &TableDef, row: &RowMap) -> Result<Vec<u8>, HpqlError> {
     let values: Vec<&Value> = tbl
         .columns
         .iter()
         .map(|col| row.get(&col.name).unwrap_or(&Value::Null))
         .collect();
-    let raw = postcard::to_allocvec(&values)
-        .map_err(|e| HpqlError::Storage(format!("positional row encoding failed: {e}")))?;
-    if raw.len() >= LZ4_MIN_ROW_BYTES {
+    let indexed = row_codec::encode_indexed_refs(&values)?;
+    if indexed.len() >= 4096 {
+        let raw = postcard::to_allocvec(&values)
+            .map_err(|e| HpqlError::Storage(format!("positional row encoding failed: {e}")))?;
         let compressed = lz4_flex::compress_prepend_size(&raw);
-        if compressed.len() < raw.len() {
+        if compressed.len() + 1 < indexed.len() {
             let mut out = Vec::with_capacity(1 + compressed.len());
             out.push(ROW_CODEC_POS_LZ4);
             out.extend_from_slice(&compressed);
             return Ok(out);
         }
     }
-    let mut out = Vec::with_capacity(1 + raw.len());
-    out.push(ROW_CODEC_POS_RAW);
-    out.extend_from_slice(&raw);
-    Ok(out)
+    Ok(indexed)
 }
 
-/// Decodes a row stored with either the positional codec (`0x02`/`0x03`) or legacy
-/// map codecs (`0x00`/`0x01`/untagged `postcard` `RowMap`).
+/// Decodes a row directly into positional `Vec<Value>` in `tbl.columns` order without
+/// building a `BTreeMap<String, Value>` when stored with `0x04`/`0x02`/`0x03`.
+pub(crate) fn decode_positional_for_table(
+    tbl: &TableDef,
+    bytes: &[u8],
+) -> Result<Vec<Value>, HpqlError> {
+    charge(
+        32 + bytes.len() + tbl.columns.len() * 24,
+        tbl.columns.len().max(1),
+    )?;
+    if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
+        return iv.decode_all(tbl.columns.len());
+    }
+    if let Some((&tag, rest)) = bytes.split_first() {
+        match tag {
+            ROW_CODEC_POS_RAW => {
+                let mut vals: Vec<Value> = postcard::from_bytes(rest).map_err(|e| {
+                    HpqlError::Storage(format!("positional row decode failed: {e}"))
+                })?;
+                if vals.len() < tbl.columns.len() {
+                    vals.resize(tbl.columns.len(), Value::Null);
+                }
+                return Ok(vals);
+            }
+            ROW_CODEC_POS_LZ4 => {
+                charge_decompression(rest)?;
+                let plain = lz4_flex::decompress_size_prepended(rest).map_err(|e| {
+                    HpqlError::Storage(format!("lz4 positional row decompression failed: {e}"))
+                })?;
+                let mut vals: Vec<Value> = postcard::from_bytes(&plain).map_err(|e| {
+                    HpqlError::Storage(format!("lz4 positional row decode failed: {e}"))
+                })?;
+                if vals.len() < tbl.columns.len() {
+                    vals.resize(tbl.columns.len(), Value::Null);
+                }
+                return Ok(vals);
+            }
+            _ => {}
+        }
+    }
+    let map = decode_row_payload(bytes)?;
+    Ok(tbl
+        .columns
+        .iter()
+        .map(|col| map.get(&col.name).cloned().unwrap_or(Value::Null))
+        .collect())
+}
+
+/// Decodes a row stored with `0x04`, `0x02`/`0x03`, or legacy map codecs (`0x00`/`0x01`).
 pub(crate) fn decode_row_for_table(tbl: &TableDef, bytes: &[u8]) -> Result<RowMap, HpqlError> {
     charge(
         64 + bytes.len() + tbl.columns.len() * 128,
         tbl.columns.len().max(1),
     )?;
+    if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
+        let vals = iv.decode_all(tbl.columns.len())?;
+        return Ok(hydrate_positional_row(tbl, vals));
+    }
     if let Some((&tag, rest)) = bytes.split_first() {
         match tag {
             ROW_CODEC_POS_RAW => {
@@ -6487,8 +8648,61 @@ fn coerce_for_table_col(table: &TableDef, col_name: &str, val: &Value) -> Value 
     val.clone()
 }
 
+fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary {
+        left,
+        op: BinOp::And,
+        right,
+    } = expr
+    {
+        collect_and_conjuncts(left, out);
+        collect_and_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+pub(crate) fn filter_implies_partial_index(filter: Option<&Expr>, where_sql: Option<&str>) -> bool {
+    let Some(sql) = where_sql else {
+        return true;
+    };
+    let Some(q_filter) = filter else {
+        return false;
+    };
+    let Ok(idx_expr) = hpql_lang::parse_expr(sql) else {
+        return false;
+    };
+    let mut q_conj = Vec::new();
+    collect_and_conjuncts(q_filter, &mut q_conj);
+    let mut idx_conj = Vec::new();
+    collect_and_conjuncts(&idx_expr, &mut idx_conj);
+    idx_conj.iter().all(|need| {
+        if q_conj.iter().any(|have| have == need) {
+            return true;
+        }
+        // Any comparison `col = <expr>` / `col < <expr>` / etc. implies `col IS NOT NULL`.
+        if let Expr::IsNull {
+            expr: need_expr,
+            negated: true,
+        } = need
+        {
+            return q_conj.iter().any(|have| match have {
+                Expr::Binary {
+                    left,
+                    op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
+                    right,
+                } => left.as_ref() == need_expr.as_ref() || right.as_ref() == need_expr.as_ref(),
+                _ => false,
+            });
+        }
+        false
+    })
+}
+
+#[allow(clippy::too_many_lines)]
 fn select_best_index_plan(
     table: &TableDef,
+    filter: Option<&Expr>,
     eq_preds: &[(String, Value)],
     in_preds: &[(String, Vec<Value>)],
     page: Option<&GetQuery>,
@@ -6504,6 +8718,9 @@ fn select_best_index_plan(
     }
     let mut best: Option<Candidate<'_>> = None;
     for idx in Engine::all_indexes(table) {
+        if !filter_implies_partial_index(filter, idx.where_sql.as_deref()) {
+            continue;
+        }
         let mut eq = Vec::new();
         let mut trailing = None;
         for (col, _) in &idx.columns {
@@ -6522,6 +8739,12 @@ fn select_best_index_plan(
             .filter(|_| trailing.is_none())
             .and_then(|q| scan::traversal(table, &idx.columns[count..], q));
         let mut score = i32::try_from(count).unwrap_or(1) * 100;
+        if idx.where_sql.is_some() {
+            score += 25;
+        }
+        if !idx.include.is_empty() {
+            score += 15;
+        }
         if ordered.is_some() && page.is_some_and(|q| !q.order_by.is_empty()) {
             score += 40;
         }

@@ -9,7 +9,7 @@ pub mod parser;
 use hpql_core::HpqlError;
 
 pub use ast::{CursorSpec, Statement};
-pub use parser::{parse_program, parse_statement};
+pub use parser::{parse_expr, parse_program, parse_statement};
 
 const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROGRAM_TOKENS: usize = 2_000_000;

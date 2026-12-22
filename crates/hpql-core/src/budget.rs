@@ -60,6 +60,13 @@ thread_local! {
     static CURRENT: RefCell<Option<Budget>> = const { RefCell::new(None) };
 }
 
+/// Returns whether a query budget is currently active on this thread.
+#[inline]
+#[must_use]
+pub fn is_active() -> bool {
+    CURRENT.with(|c| c.borrow().is_some())
+}
+
 struct Scope(Option<Budget>);
 impl Drop for Scope {
     fn drop(&mut self) {

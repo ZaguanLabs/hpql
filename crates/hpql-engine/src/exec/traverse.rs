@@ -40,7 +40,7 @@ enum Direction {
 fn endpoint(d: &TableDef, key: &str) -> Result<String, HpqlError> {
     Engine::all_indexes(d)
         .into_iter()
-        .find(|idx| idx.columns.first().is_some_and(|(k, _)| k == key))
+        .find(|idx| idx.where_sql.is_none() && idx.columns.first().is_some_and(|(k, _)| k == key))
         .map(|idx| idx.name)
         .ok_or_else(|| HpqlError::UnindexedQuery {
             table: d.name.clone(),
@@ -162,4 +162,296 @@ impl Engine {
             &json!({"paths":paths,"visited":visited,"truncated":truncated,"boundary":s.pinned()?.id}),
         )
     }
+
+    /// Pre-compiles a zero-JSON integer-endpoint traversal plan so repeated traversals
+    /// avoid catalog lookups, index metadata scans, and table-name allocations.
+    pub fn prepare_traverse_i64(
+        &self,
+        db: &str,
+        table: &str,
+        source_col: &str,
+        target_col: &str,
+        kind_col: Option<&str>,
+    ) -> Result<PreparedTraverseI64, HpqlError> {
+        let schema_generation = self.schema_generation();
+        let tbl = self.get_table(db, table)?;
+        // Prefer an index on `source_col` whose `INCLUDE` covers `target_col` (and `kind_col`).
+        let all_idx = Self::all_indexes(&tbl);
+        let chosen_idx = all_idx
+            .iter()
+            .filter(|idx| {
+                idx.where_sql.is_none() && idx.columns.first().is_some_and(|(k, _)| k == source_col)
+            })
+            .max_by_key(|idx| {
+                let has_tgt = idx.include.iter().any(|c| c == target_col);
+                let has_kind = kind_col.is_none_or(|kc| idx.include.iter().any(|c| c == kc));
+                (has_tgt && has_kind, has_tgt)
+            })
+            .ok_or_else(|| HpqlError::UnindexedQuery {
+                table: tbl.name.clone(),
+                hint: format!("index edge endpoint {source_col}"),
+            })?;
+        let src_order = chosen_idx
+            .columns
+            .first()
+            .map_or(hpql_core::SortOrder::Asc, |(_, o)| *o);
+        let idx_tbl = Self::idx_table_name(db, table, &chosen_idx.name);
+        let data_tbl = Self::data_table_name(db, table);
+        let tgt_pos = tbl
+            .columns
+            .iter()
+            .position(|c| c.name == target_col)
+            .ok_or_else(|| invalid("unknown target column"))?;
+        let kind_pos = kind_col
+            .map(|k| {
+                tbl.columns
+                    .iter()
+                    .position(|c| c.name == k)
+                    .ok_or_else(|| invalid("unknown kind column"))
+            })
+            .transpose()?;
+        let covering_cols = chosen_idx
+            .include
+            .iter()
+            .position(|c| c == target_col)
+            .and_then(|t_inc| {
+                let k_inc = match kind_col {
+                    Some(kc) => Some(chosen_idx.include.iter().position(|c| c == kc)?),
+                    None => None,
+                };
+                Some((t_inc, k_inc))
+            });
+        Ok(PreparedTraverseI64 {
+            schema_generation,
+            database: db.to_owned(),
+            table_name: table.to_owned(),
+            source_col: source_col.to_owned(),
+            target_col: target_col.to_owned(),
+            kind_col: kind_col.map(str::to_owned),
+            table: tbl,
+            data_tbl,
+            idx_tbl,
+            src_order,
+            tgt_pos,
+            kind_pos,
+            covering_cols,
+        })
+    }
+
+    /// Executes a pre-compiled [`PreparedTraverseI64`] with zero catalog lookups,
+    /// stack-encoded `i64` prefixes, and zero-copy `IndexedRowView` filtering (and
+    /// zero data-table lookups when the source index has `INCLUDE` covering columns).
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_traverse_i64(
+        &self,
+        plan: &PreparedTraverseI64,
+        start: i64,
+        allowed_kind: Option<&str>,
+        max_hops: usize,
+        fan_out: usize,
+        max_visited: usize,
+    ) -> Result<Vec<(i64, usize)>, HpqlError> {
+        if self.schema_generation() != plan.schema_generation {
+            let fresh = self.prepare_traverse_i64(
+                &plan.database,
+                &plan.table_name,
+                &plan.source_col,
+                &plan.target_col,
+                plan.kind_col.as_deref(),
+            )?;
+            return self.execute_traverse_i64(
+                &fresh,
+                start,
+                allowed_kind,
+                max_hops,
+                fan_out,
+                max_visited,
+            );
+        }
+        let view = self.storage.as_ref();
+        let cap = max_visited.min(32);
+        let mut seen_vec: Vec<i64> = Vec::with_capacity(cap);
+        seen_vec.push(start);
+        let mut seen_set: Option<std::collections::HashSet<i64>> = None;
+        let mut queue: VecDeque<(i64, usize)> = VecDeque::with_capacity(cap);
+        queue.push_back((start, 0));
+        let mut out = Vec::with_capacity(cap);
+
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_hops || seen_vec.len() >= max_visited {
+                continue;
+            }
+            let (prefix_buf, prefix_len) = encode_i64_index_prefix(cur, plan.src_order);
+            let prefix = &prefix_buf[..prefix_len];
+            let mut fan = 0usize;
+            if let Some((tgt_inc, kind_inc)) = plan.covering_cols {
+                view.walk_prefix_raw(&plan.idx_tbl, prefix, false, &mut |_, idx_val| {
+                    if fan >= fan_out || seen_vec.len() >= max_visited {
+                        return Ok(false);
+                    }
+                    let Some(payload) = hpql_storage::index_value_covering_payload(idx_val) else {
+                        return Ok(true);
+                    };
+                    let Some(iv) = super::row_codec::IndexedRowView::parse(payload) else {
+                        return Ok(true);
+                    };
+                    if let (Some(kp), Some(want)) = (kind_inc, allowed_kind)
+                        && !iv.col_str_eq(kp, want)?
+                    {
+                        return Ok(true);
+                    }
+                    if let Some(next) = iv.col_i64(tgt_inc)? {
+                        let is_new = if let Some(ref mut set) = seen_set {
+                            if set.insert(next) {
+                                seen_vec.push(next);
+                                true
+                            } else {
+                                false
+                            }
+                        } else if seen_vec.contains(&next) {
+                            false
+                        } else {
+                            seen_vec.push(next);
+                            if seen_vec.len() >= 32 {
+                                seen_set = Some(seen_vec.iter().copied().collect());
+                            }
+                            true
+                        };
+                        if is_new {
+                            out.push((next, depth + 1));
+                            queue.push_back((next, depth + 1));
+                            fan += 1;
+                        }
+                    }
+                    Ok(true)
+                })?;
+                continue;
+            }
+            view.walk_rows(
+                RowScan {
+                    data: &plan.data_tbl,
+                    index: Some((&plan.idx_tbl, prefix)),
+                    reverse: false,
+                },
+                &mut |_, raw| {
+                    if fan >= fan_out || seen_vec.len() >= max_visited {
+                        return Ok(false);
+                    }
+                    let next_opt = if let Some(iv) = super::row_codec::IndexedRowView::parse(raw) {
+                        if let (Some(kp), Some(want)) = (plan.kind_pos, allowed_kind)
+                            && !iv.col_str_eq(kp, want)?
+                        {
+                            return Ok(true);
+                        }
+                        iv.col_i64(plan.tgt_pos)?
+                    } else {
+                        let vals = super::decode_positional_for_table(&plan.table, raw)?;
+                        if let (Some(kp), Some(want)) = (plan.kind_pos, allowed_kind)
+                            && !matches!(vals.get(kp), Some(hpql_core::Value::Str(s)) if s == want)
+                        {
+                            return Ok(true);
+                        }
+                        match vals.get(plan.tgt_pos) {
+                            Some(hpql_core::Value::I64(n)) => Some(*n),
+                            _ => None,
+                        }
+                    };
+                    if let Some(next) = next_opt {
+                        let is_new = if let Some(ref mut set) = seen_set {
+                            if set.insert(next) {
+                                seen_vec.push(next);
+                                true
+                            } else {
+                                false
+                            }
+                        } else if seen_vec.contains(&next) {
+                            false
+                        } else {
+                            seen_vec.push(next);
+                            if seen_vec.len() >= 32 {
+                                seen_set = Some(seen_vec.iter().copied().collect());
+                            }
+                            true
+                        };
+                        if is_new {
+                            out.push((next, depth + 1));
+                            queue.push_back((next, depth + 1));
+                            fan += 1;
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Zero-JSON, O(1) selective-column multi-hop BFS over an integer-endpoint edge table.
+    ///
+    /// Returns `(reached_node_id, hop_depth)` pairs (excluding `start`) using `IndexedRowView`
+    /// (`0x04`) so unprojected edge metadata columns are never decoded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn traverse_i64(
+        &self,
+        db: &str,
+        table: &str,
+        start: i64,
+        source_col: &str,
+        target_col: &str,
+        kind_col: Option<&str>,
+        allowed_kind: Option<&str>,
+        max_hops: usize,
+        fan_out: usize,
+        max_visited: usize,
+    ) -> Result<Vec<(i64, usize)>, HpqlError> {
+        let plan = self.prepare_traverse_i64(db, table, source_col, target_col, kind_col)?;
+        self.execute_traverse_i64(&plan, start, allowed_kind, max_hops, fan_out, max_visited)
+    }
+}
+
+/// Pre-compiled integer-endpoint BFS traversal plan.
+#[derive(Debug, Clone)]
+pub struct PreparedTraverseI64 {
+    schema_generation: u64,
+    database: String,
+    table_name: String,
+    source_col: String,
+    target_col: String,
+    kind_col: Option<String>,
+    table: std::sync::Arc<TableDef>,
+    data_tbl: String,
+    idx_tbl: String,
+    src_order: hpql_core::SortOrder,
+    tgt_pos: usize,
+    kind_pos: Option<usize>,
+    covering_cols: Option<(usize, Option<usize>)>,
+}
+
+#[inline]
+fn encode_i64_index_prefix(val: i64, order: hpql_core::SortOrder) -> ([u8; 20], usize) {
+    let mut raw = [0u8; 9];
+    raw[0] = 0x03; // I64 tag in encode_key_value
+    let bits = u64::from_be_bytes(val.to_be_bytes()) ^ 0x8000_0000_0000_0000;
+    raw[1..9].copy_from_slice(&bits.to_be_bytes());
+    let mut out = [0u8; 20];
+    let mut len = 0usize;
+    for byte in raw {
+        if byte == 0x00 {
+            out[len] = 0x00;
+            out[len + 1] = 0xFF;
+            len += 2;
+        } else {
+            out[len] = byte;
+            len += 1;
+        }
+    }
+    out[len] = 0x00;
+    out[len + 1] = 0x00;
+    len += 2;
+    if order == hpql_core::SortOrder::Desc {
+        for b in &mut out[..len] {
+            *b = !*b;
+        }
+    }
+    (out, len)
 }

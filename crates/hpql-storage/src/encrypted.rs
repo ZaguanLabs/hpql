@@ -51,6 +51,30 @@ const V2_SB_SEALED_LEN: usize = NONCE_LEN + V2_SB_PLAIN_LEN + TAG_LEN;
 const STRIPE_COUNT: usize = 64;
 const V2_PAGE_DOMAIN: &[u8] = b"hpql-storage-v2-pages";
 const V2_SUPERBLOCK_DOMAIN: &[u8] = b"hpql-storage-v2-superblock";
+const V2_PASSPHRASE_SALT_PREFIX: &[u8] = b"HPQL-KDF1";
+
+fn derive_passphrase_key(passphrase: &[u8], db_id: &[u8; 16]) -> io::Result<MasterKey> {
+    let mut salt = [0u8; 25];
+    salt[..9].copy_from_slice(V2_PASSPHRASE_SALT_PREFIX);
+    salt[9..25].copy_from_slice(db_id);
+    MasterKey::derive_from_passphrase(passphrase, &salt)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Returns `true` if `path` exists and begins with an HPQL encrypted header (`HPQLENC1`/`HPQLENC2`).
+pub fn has_encrypted_magic(path: &Path) -> io::Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut magic = [0u8; 8];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == HEADER_MAGIC_V1 || &magic == HEADER_MAGIC_V2),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 struct SuperblockMeta {
     db_id: [u8; 16],
@@ -303,6 +327,29 @@ impl EncryptedFileBackend {
         Ok(backend)
     }
 
+    /// Exclusively opens or creates a passphrase-protected `HPQLENC2` database at `path`.
+    ///
+    /// Derives a per-database 256-bit key via `Argon2id` salted with the file's random 128-bit `db_id`.
+    pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &[u8]) -> io::Result<Self> {
+        let path = path.as_ref();
+        let (file, created) = open_locked(path, true)?;
+        let backend = Self::from_locked_passphrase(file, passphrase, created)?;
+        #[cfg(unix)]
+        if created {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(backend)
+    }
+
+    pub(crate) fn existing_with_passphrase(path: &Path, passphrase: &[u8]) -> io::Result<Self> {
+        let (file, _) = open_locked(path, false)?;
+        Self::from_locked_passphrase(file, passphrase, false)
+    }
+
     pub(crate) fn existing(path: &Path, master_key: &MasterKey) -> io::Result<Self> {
         let (file, _) = open_locked(path, false)?;
         Self::from_locked(file, master_key, false)
@@ -311,6 +358,34 @@ impl EncryptedFileBackend {
     pub(crate) fn initialize(file: File, master_key: &MasterKey) -> io::Result<Self> {
         lock(&file)?;
         Self::from_locked(file, master_key, true)
+    }
+
+    fn from_locked_passphrase(
+        mut file: File,
+        passphrase: &[u8],
+        created: bool,
+    ) -> io::Result<Self> {
+        let phys_len = file.metadata()?.len();
+        if created {
+            if phys_len != 0 {
+                return Err(invalid("expected an empty staging file"));
+            }
+            let db_id = random_db_id().map_err(|e| io::Error::other(e.to_string()))?;
+            let master_key = derive_passphrase_key(passphrase, &db_id)?;
+            return Self::create_v2_with_id(file, &master_key, db_id);
+        }
+        if phys_len < 8 {
+            return Err(invalid("truncated encrypted database header"));
+        }
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        match &magic {
+            HEADER_MAGIC_V2 => Self::open_v2_with_passphrase(file, passphrase, phys_len),
+            HEADER_MAGIC_V1 => Err(invalid(
+                "passphrase encryption requires HPQLENC2 format (run `hpql compact` to upgrade)",
+            )),
+            _ => Err(invalid("invalid encrypted database header")),
+        }
     }
 
     fn from_locked(mut file: File, master_key: &MasterKey, created: bool) -> io::Result<Self> {
@@ -333,8 +408,16 @@ impl EncryptedFileBackend {
         }
     }
 
-    fn create_v2(mut file: File, master_key: &MasterKey) -> io::Result<Self> {
+    fn create_v2(file: File, master_key: &MasterKey) -> io::Result<Self> {
         let db_id = random_db_id().map_err(|e| io::Error::other(e.to_string()))?;
+        Self::create_v2_with_id(file, master_key, db_id)
+    }
+
+    fn create_v2_with_id(
+        mut file: File,
+        master_key: &MasterKey,
+        db_id: [u8; 16],
+    ) -> io::Result<Self> {
         let cipher = PageCipher::new_v2(master_key, V2_PAGE_DOMAIN, db_id);
         let sb_cipher = PageCipher::new_v2(master_key, V2_SUPERBLOCK_DOMAIN, db_id);
         let block_0 = [0u8; LOGICAL_BLOCK_LEN];
@@ -369,7 +452,7 @@ impl EncryptedFileBackend {
         })
     }
 
-    fn open_v2(mut file: File, master_key: &MasterKey, mut phys_len: u64) -> io::Result<Self> {
+    fn read_v2_db_id(file: &mut File, phys_len: u64) -> io::Result<[u8; 16]> {
         if phys_len < V2_DATA_OFFSET {
             return Err(invalid("truncated encrypted database superblock"));
         }
@@ -380,7 +463,30 @@ impl EncryptedFileBackend {
         if header_rest[16..].iter().any(|&b| b != 0) {
             return Err(invalid("invalid encrypted database v2 header"));
         }
+        Ok(db_id)
+    }
 
+    fn open_v2(mut file: File, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
+        let db_id = Self::read_v2_db_id(&mut file, phys_len)?;
+        Self::open_v2_with_key(file, master_key, db_id, phys_len)
+    }
+
+    fn open_v2_with_passphrase(
+        mut file: File,
+        passphrase: &[u8],
+        phys_len: u64,
+    ) -> io::Result<Self> {
+        let db_id = Self::read_v2_db_id(&mut file, phys_len)?;
+        let master_key = derive_passphrase_key(passphrase, &db_id)?;
+        Self::open_v2_with_key(file, &master_key, db_id, phys_len)
+    }
+
+    fn open_v2_with_key(
+        file: File,
+        master_key: &MasterKey,
+        db_id: [u8; 16],
+        mut phys_len: u64,
+    ) -> io::Result<Self> {
         let cipher = PageCipher::new_v2(master_key, V2_PAGE_DOMAIN, db_id);
         let sb_cipher = PageCipher::new_v2(master_key, V2_SUPERBLOCK_DOMAIN, db_id);
 

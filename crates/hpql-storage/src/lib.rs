@@ -10,6 +10,7 @@ mod disk;
 pub use disk::DiskReserve;
 pub mod encrypted;
 pub mod multi_db;
+pub mod packed;
 pub mod redb_backend;
 mod transaction;
 pub mod vector;
@@ -18,15 +19,169 @@ pub use transaction::Transaction;
 
 use hpql_core::HpqlError;
 
-pub use encrypted::{EncryptedFileBackend, ReplacementGuard};
+pub use encrypted::{EncryptedFileBackend, ReplacementGuard, has_encrypted_magic};
 pub use multi_db::{
     DATABASES_DIR, LEGACY_DB_FILE, MultiDbStorage, SYSTEM_DB_FILE, storage_table_db,
 };
-pub use redb_backend::RedbStorage;
+pub use packed::{PackedStorage, inspect_packed_magic};
+pub use redb_backend::{Durability, RedbStorage};
 pub use vector::FlatVectorIndex;
 
 /// Ordered list of raw key-value byte pairs returned by range/prefix scans.
 pub type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Compact, zero-fragmentation arena storing `(key, value)` pairs in a single contiguous buffer.
+///
+/// Each entry is indexed by a 16-byte `(key_off, key_len, val_off, val_len)` descriptor rather
+/// than two heap-allocated `Vec<u8>`s. Large arenas (>128 KiB) are served via `mmap` by the
+/// system allocator and immediately returned to the OS on drop, eliminating heap fragmentation
+/// and speeding up in-place sorting.
+#[derive(Debug, Default, Clone)]
+pub struct FlatKvTable {
+    data: Vec<u8>,
+    entries: Vec<(u32, u32, u32, u32)>,
+}
+
+impl FlatKvTable {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(entry_cap: usize, byte_cap: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(byte_cap),
+            entries: Vec::with_capacity(entry_cap),
+        }
+    }
+
+    pub fn push(&mut self, key: &[u8], val: &[u8]) -> Result<(), HpqlError> {
+        let k_off = u32::try_from(self.data.len())
+            .map_err(|_| HpqlError::Storage("flat bulk arena exceeds 4 GiB".into()))?;
+        let k_len = u32::try_from(key.len())
+            .map_err(|_| HpqlError::Storage("bulk key exceeds 4 GiB".into()))?;
+        self.data.extend_from_slice(key);
+        let v_off = u32::try_from(self.data.len())
+            .map_err(|_| HpqlError::Storage("flat bulk arena exceeds 4 GiB".into()))?;
+        let v_len = u32::try_from(val.len())
+            .map_err(|_| HpqlError::Storage("bulk value exceeds 4 GiB".into()))?;
+        self.data.extend_from_slice(val);
+        self.entries.push((k_off, k_len, v_off, v_len));
+        Ok(())
+    }
+
+    pub fn append_from(&mut self, other: &Self) -> Result<(), HpqlError> {
+        if other.is_empty() {
+            return Ok(());
+        }
+        let base = u32::try_from(self.data.len())
+            .map_err(|_| HpqlError::Storage("flat bulk arena exceeds 4 GiB".into()))?;
+        let new_len = self
+            .data
+            .len()
+            .checked_add(other.data.len())
+            .ok_or_else(|| HpqlError::Storage("flat bulk arena exceeds 4 GiB".into()))?;
+        let _ = u32::try_from(new_len)
+            .map_err(|_| HpqlError::Storage("flat bulk arena exceeds 4 GiB".into()))?;
+        self.data.extend_from_slice(&other.data);
+        self.entries.reserve(other.entries.len());
+        for &(ko, kl, vo, vl) in &other.entries {
+            self.entries.push((base + ko, kl, base + vo, vl));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Clears all entries while retaining backing buffers for zero-churn reuse across chunks.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.entries.clear();
+    }
+
+    /// Approximate resident byte size of this flat arena (`data + entries`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.data.len() + self.entries.len() * std::mem::size_of::<(u32, u32, u32, u32)>()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn key(&self, idx: usize) -> &[u8] {
+        let (ko, kl, _, _) = self.entries[idx];
+        let s = ko as usize;
+        &self.data[s..s + kl as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn val(&self, idx: usize) -> &[u8] {
+        let (_, _, vo, vl) = self.entries[idx];
+        let s = vo as usize;
+        &self.data[s..s + vl as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pair(&self, idx: usize) -> (&[u8], &[u8]) {
+        let (ko, kl, vo, vl) = self.entries[idx];
+        let ks = ko as usize;
+        let vs = vo as usize;
+        (
+            &self.data[ks..ks + kl as usize],
+            &self.data[vs..vs + vl as usize],
+        )
+    }
+
+    #[must_use]
+    pub fn is_strictly_sorted(&self) -> bool {
+        let data = self.data.as_slice();
+        self.entries.windows(2).all(|w| {
+            let k0 = &data[w[0].0 as usize..w[0].0 as usize + w[0].1 as usize];
+            let k1 = &data[w[1].0 as usize..w[1].0 as usize + w[1].1 as usize];
+            k0 < k1
+        })
+    }
+
+    #[must_use]
+    pub fn is_sorted(&self) -> bool {
+        let data = self.data.as_slice();
+        self.entries.windows(2).all(|w| {
+            let k0 = &data[w[0].0 as usize..w[0].0 as usize + w[0].1 as usize];
+            let k1 = &data[w[1].0 as usize..w[1].0 as usize + w[1].1 as usize];
+            k0 <= k1
+        })
+    }
+
+    #[must_use]
+    pub fn has_duplicate_keys(&self) -> bool {
+        let data = self.data.as_slice();
+        self.entries.windows(2).any(|w| {
+            let k0 = &data[w[0].0 as usize..w[0].0 as usize + w[0].1 as usize];
+            let k1 = &data[w[1].0 as usize..w[1].0 as usize + w[1].1 as usize];
+            k0 == k1
+        })
+    }
+
+    pub fn sort_by_key(&mut self) {
+        let data = self.data.as_slice();
+        self.entries.sort_unstable_by(|a, b| {
+            let ka = &data[a.0 as usize..a.0 as usize + a.1 as usize];
+            let kb = &data[b.0 as usize..b.0 as usize + b.1 as usize];
+            ka.cmp(kb)
+        });
+    }
+}
+
 pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), HpqlError> + 'a;
 
 /// The visitor receives the primary key and borrowed row. Return false to stop.
@@ -53,8 +208,9 @@ impl RowScan<'_> {
         }
         for (key, value) in entries {
             if self.index.is_some() {
-                if let Some(raw) = view.get(self.data, &value)?
-                    && !visitor(&value, &raw)?
+                let pk = index_value_pk(&value);
+                if let Some(raw) = view.get(self.data, pk)?
+                    && !visitor(pk, &raw)?
                 {
                     break;
                 }
@@ -64,6 +220,35 @@ impl RowScan<'_> {
         }
         Ok(())
     }
+}
+
+/// Tag byte marking a covering secondary-index value (`[0xFE][pk_len: u16 LE][pk][payload]`).
+pub const COVERING_INDEX_MAGIC: u8 = 0xFE;
+
+/// Extracts the primary key bytes from a secondary-index value, stripping any covering payload.
+#[inline]
+#[must_use]
+pub fn index_value_pk(val: &[u8]) -> &[u8] {
+    if val.first() == Some(&COVERING_INDEX_MAGIC) && val.len() >= 3 {
+        let pk_len = usize::from(u16::from_le_bytes([val[1], val[2]]));
+        if 3 + pk_len <= val.len() {
+            return &val[3..3 + pk_len];
+        }
+    }
+    val
+}
+
+/// Extracts the inline `INCLUDE` covering payload from a secondary-index value, if present.
+#[inline]
+#[must_use]
+pub fn index_value_covering_payload(val: &[u8]) -> Option<&[u8]> {
+    if val.first() == Some(&COVERING_INDEX_MAGIC) && val.len() >= 3 {
+        let pk_len = usize::from(u16::from_le_bytes([val[1], val[2]]));
+        if 3 + pk_len <= val.len() {
+            return Some(&val[3 + pk_len..]);
+        }
+    }
+    None
 }
 
 /// Single mutation inside an atomic [`StorageEngine::apply_batch`] call.
@@ -84,6 +269,22 @@ pub enum BatchOp {
 pub trait ReadView: Send + Sync {
     /// Fetches a single value by key from a named logical table.
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError>;
+
+    /// Borrows a single value slice directly from the backing cache when supported,
+    /// avoiding a `Vec<u8>` allocation on hot point lookups.
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if let Some(v) = self.get(table, key)? {
+            visitor(&v)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 
     /// Compare a snapshot value without copying its payload when supported.
     fn matches_value(
@@ -126,6 +327,42 @@ pub trait ReadView: Send + Sync {
         scan.materialized(self, visitor)
     }
 
+    /// Streams raw `(key, value)` pairs for `prefix` in `table` (optionally reversed) with
+    /// early stop when `visitor` returns `Ok(false)`. Ideal for covering index scans and FTS.
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let pairs = self.scan_prefix(table, prefix)?;
+        if reverse {
+            for (k, v) in pairs.into_iter().rev() {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        } else {
+            for (k, v) in pairs {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if at least one key in `table` starts with `prefix` (stops at first hit).
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        let mut found = false;
+        self.walk_prefix_raw(table, prefix, false, &mut |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
     /// Physical row count. The caller must handle TTL and logical filters.
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
         let mut count = 0;
@@ -149,13 +386,14 @@ pub trait ReadView: Send + Sync {
         let entries = self.scan_prefix(index_table, prefix)?;
         let cap = limit.map_or(entries.len(), |l| l.min(entries.len()));
         let mut rows = Vec::with_capacity(cap);
-        for (_, pk_bytes) in entries {
+        for (_, raw_idx_val) in entries {
             if let Some(lim) = limit
                 && rows.len() >= lim
             {
                 break;
             }
-            if let Some(raw) = self.get(data_table, &pk_bytes)? {
+            let pk_bytes = index_value_pk(&raw_idx_val);
+            if let Some(raw) = self.get(data_table, pk_bytes)? {
                 rows.push(raw);
             }
         }
@@ -174,9 +412,10 @@ pub trait ReadView: Send + Sync {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for prefix in prefixes {
-            for (_, pk) in self.scan_prefix(index_table, prefix)? {
-                if seen.insert(pk.clone())
-                    && let Some(raw) = self.get(data_table, &pk)?
+            for (_, raw_idx_val) in self.scan_prefix(index_table, prefix)? {
+                let pk = index_value_pk(&raw_idx_val);
+                if seen.insert(pk.to_vec())
+                    && let Some(raw) = self.get(data_table, pk)?
                 {
                     out.push(raw);
                 }
@@ -271,6 +510,49 @@ pub trait StorageEngine: ReadView {
 
     /// Atomically applies a batch of puts and deletes across one or more logical tables.
     fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError>;
+
+    /// Atomically inserts pre-sorted `(key, value)` pairs into named logical tables
+    /// in a single write transaction. Supplying keys in ascending lexicographic order
+    /// minimizes B-tree page splits and copy-on-write amplification.
+    fn bulk_put_sorted(&self, tables: Vec<(String, KvPairs)>) -> Result<(), HpqlError> {
+        let mut ops = Vec::new();
+        for (table, pairs) in tables {
+            for (key, value) in pairs {
+                ops.push(BatchOp::Put {
+                    table: table.clone(),
+                    key,
+                    value,
+                });
+            }
+        }
+        self.apply_batch(&ops)
+    }
+
+    /// Atomically inserts pre-sorted flat arenas (`FlatKvTable`) into named logical tables,
+    /// avoiding per-entry heap allocations during bulk ingest.
+    fn bulk_put_flat_sorted(&self, tables: Vec<(String, FlatKvTable)>) -> Result<(), HpqlError> {
+        let mut converted = Vec::with_capacity(tables.len());
+        for (table, flat) in tables {
+            let mut pairs = Vec::with_capacity(flat.len());
+            for i in 0..flat.len() {
+                let (k, v) = flat.pair(i);
+                pairs.push((k.to_vec(), v.to_vec()));
+            }
+            converted.push((table, pairs));
+        }
+        self.bulk_put_sorted(converted)
+    }
+
+    /// Atomically inserts pre-sorted borrowed flat arenas (`FlatKvTable`) into named logical
+    /// tables, enabling callers to reuse arena buffers across streaming chunks with zero
+    /// allocator churn.
+    fn bulk_put_flat_sorted_ref(&self, tables: &[(&str, &FlatKvTable)]) -> Result<(), HpqlError> {
+        let owned = tables
+            .iter()
+            .map(|&(name, flat)| (name.to_owned(), flat.clone()))
+            .collect();
+        self.bulk_put_flat_sorted(owned)
+    }
 }
 
 /// Native approximate nearest-neighbor vector index abstraction.

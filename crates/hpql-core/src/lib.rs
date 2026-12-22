@@ -178,6 +178,12 @@ pub struct IndexDef {
     pub name: String,
     pub columns: Vec<(String, SortOrder)>,
     pub unique: bool,
+    /// Optional non-key covering columns stored inline in the index value (`INCLUDE (...)`).
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Optional partial-index filter predicate (`WHERE ...`) stored as HPQL expression text.
+    #[serde(default)]
+    pub where_sql: Option<String>,
 }
 
 /// Native vector index definition.
@@ -186,6 +192,15 @@ pub struct VectorIndexDef {
     pub name: String,
     pub column: String,
     pub metric: VectorMetric,
+}
+
+/// Persistent code-aware full-text (BM25F) index definition.
+///
+/// Weights are stored in tenths (`10` = weight `1.0`, `80` = weight `8.0`) to keep `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FulltextIndexDef {
+    pub name: String,
+    pub columns: Vec<(String, u16)>,
 }
 
 /// Index / query sort direction.
@@ -202,6 +217,8 @@ pub struct TableDef {
     pub columns: Vec<ColumnDef>,
     pub indexes: Vec<IndexDef>,
     pub vector_indexes: Vec<VectorIndexDef>,
+    #[serde(default)]
+    pub fulltext_indexes: Vec<FulltextIndexDef>,
     pub ttl_column: Option<String>,
 }
 

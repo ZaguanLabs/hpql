@@ -136,7 +136,7 @@ pub(super) fn source(
             key_val: key_val.clone(),
         });
     }
-    Ok(select_best_index_plan(table, filters, &[], None)?.unwrap_or(AccessPlan::FullScan))
+    Ok(select_best_index_plan(table, None, filters, &[], None)?.unwrap_or(AccessPlan::FullScan))
 }
 
 struct Doc {

@@ -1,0 +1,4257 @@
+#![forbid(unsafe_code)]
+
+//! Single-file, crash-safe, block-compressed LSM storage engine (`HPQLPK1` / `HPQLPKE1`).
+//!
+//! Designed for embedded and high-throughput local workloads:
+//! - **Single file** with A/B ping-pong crash-safe superblocks (`4 KiB` slots).
+//! - **Prefix-compressed + LZ4-compressed 8 KiB sorted data blocks** with restart-point binary search.
+//! - **Per-table Bloom filters** (~10 bits/key) for O(1) negative lookups.
+//! - **CRC32C checksums on every block, manifest, superblock, and WAL frame** even in unencrypted mode.
+//! - **Optional `XChaCha20-Poly1305` AEAD encryption** (raw key or per-file salted `Argon2id` passphrase).
+//! - **Parallel sorted bulk-load** (`bulk_put_sorted`) and low-latency append-only WAL incremental writes.
+//! - **Bounded 16-shard block cache** keeping resident memory strictly capped.
+
+mod block;
+mod bloom;
+mod cache;
+mod segment;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use hpql_core::HpqlError;
+use hpql_core::budget::charge;
+use hpql_crypto::{MasterKey, PageCipher, random_db_id};
+
+use crate::transaction::Read as TxRead;
+use crate::{
+    BatchOp, Durability, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine, Transaction,
+};
+
+use block::{
+    BlockBuilder, BlockData, BlockHit, ReusableBlockCursor, compress_block_into, decode_varint,
+    encode_varint, seal_block, unseal_block,
+};
+use bloom::BloomFilter;
+use cache::{BlockCache, RowCache};
+use segment::{
+    BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, build_segment_direct_flat,
+    build_segment_parallel, decode_manifest, encode_manifest, shortest_separator, table_uses_bloom,
+    target_block_bytes_for_table,
+};
+
+const MAGIC_PLAIN: &[u8; 8] = b"HPQLPK1\0";
+const MAGIC_ENC: &[u8; 8] = b"HPQLPKE1";
+const WAL_MAGIC: &[u8; 4] = b"HPWL";
+const WAL_MAGIC_V2: &[u8; 4] = b"HPW2";
+
+const HEADER_LEN: u64 = 4096;
+const SLOT_A_OFFSET: u64 = 4096;
+const SLOT_B_OFFSET: u64 = 8192;
+const DATA_START_OFFSET: u64 = 12_288;
+const SB_PLAIN_LEN: usize = 48;
+const SB_PLAIN_SEALED_LEN: usize = 4 + SB_PLAIN_LEN;
+const SB_ENC_SEALED_LEN: usize = hpql_crypto::NONCE_LEN + SB_PLAIN_LEN + 16;
+
+const DEFAULT_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MEM_FLUSH_BYTES: usize = 8 * 1024 * 1024;
+
+const PAGE_DOMAIN: &[u8] = b"hpql-packed-v1-blocks";
+const SB_DOMAIN: &[u8] = b"hpql-packed-v1-superblock";
+const PASSPHRASE_SALT_PREFIX: &[u8] = b"HPQL-KDF1";
+
+/// Inspects an existing file's magic header to identify `PackedStorage` files.
+///
+/// Returns `Ok(None)` if the file does not exist or is not a `PackedStorage` file,
+/// `Ok(Some(false))` for unencrypted `HPQLPK1`, and `Ok(Some(true))` for encrypted `HPQLPKE1`.
+pub fn inspect_packed_magic(path: &Path) -> io::Result<Option<bool>> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut magic = [0u8; 8];
+    match file.read_exact(&mut magic) {
+        Ok(()) => {
+            if &magic == MAGIC_PLAIN {
+                Ok(Some(false))
+            } else if &magic == MAGIC_ENC {
+                Ok(Some(true))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn derive_passphrase_key(passphrase: &[u8], db_id: &[u8; 16]) -> io::Result<MasterKey> {
+    let mut salt = [0u8; 25];
+    salt[..9].copy_from_slice(PASSPHRASE_SALT_PREFIX);
+    salt[9..25].copy_from_slice(db_id);
+    MasterKey::derive_from_passphrase(passphrase, &salt)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+#[derive(Clone, Copy)]
+enum KeySource<'a> {
+    None,
+    Key(&'a MasterKey),
+    Passphrase(&'a [u8]),
+}
+
+impl KeySource<'_> {
+    fn is_encrypted(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn resolve_ciphers(&self, db_id: [u8; 16]) -> io::Result<Option<(PageCipher, PageCipher)>> {
+        match self {
+            Self::None => Ok(None),
+            Self::Key(key) => Ok(Some((
+                PageCipher::new_v2(key, PAGE_DOMAIN, db_id),
+                PageCipher::new_v2(key, SB_DOMAIN, db_id),
+            ))),
+            Self::Passphrase(pass) => {
+                let key = derive_passphrase_key(pass, &db_id)?;
+                Ok(Some((
+                    PageCipher::new_v2(&key, PAGE_DOMAIN, db_id),
+                    PageCipher::new_v2(&key, SB_DOMAIN, db_id),
+                )))
+            }
+        }
+    }
+}
+
+type MemPrefixEntries = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+type GroupedWalOps = Vec<(String, MemPrefixEntries)>;
+
+struct DataLookupCtx<'a> {
+    segments: &'a [Arc<Segment>],
+    read_seq: u64,
+    data_table: &'a str,
+    single_data_seg: Option<&'a TableSegment>,
+    mem_data_tbl: Option<&'a VersionedTable>,
+    last_block: Option<(usize, Arc<BlockData>)>,
+}
+
+enum BackingStore {
+    File {
+        file: File,
+        #[cfg(not(unix))]
+        io_mu: Mutex<()>,
+    },
+    Memory(RwLock<Vec<u8>>),
+}
+
+impl std::fmt::Debug for BackingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { .. } => f.write_str("BackingStore::File"),
+            Self::Memory(_) => f.write_str("BackingStore::Memory"),
+        }
+    }
+}
+
+impl BackingStore {
+    fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::File { file, .. } => Ok(file.metadata()?.len()),
+            Self::Memory(buf) => Ok(buf
+                .read()
+                .map_err(|_| io::Error::other("memory store lock poisoned"))?
+                .len() as u64),
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::File { file } => file.read_exact_at(buf, offset),
+            #[cfg(not(unix))]
+            Self::File { file, io_mu } => {
+                let _g = io_mu
+                    .lock()
+                    .map_err(|_| io::Error::other("file io lock poisoned"))?;
+                let mut f = file.try_clone()?;
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(buf)
+            }
+            Self::Memory(mem) => {
+                let guard = mem
+                    .read()
+                    .map_err(|_| io::Error::other("memory store lock poisoned"))?;
+                let start = usize::try_from(offset)
+                    .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow"))?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "len overflow"))?;
+                if end > guard.len() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+                }
+                buf.copy_from_slice(&guard[start..end]);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::File { file } => file.write_all_at(data, offset),
+            #[cfg(not(unix))]
+            Self::File { file, io_mu } => {
+                let _g = io_mu
+                    .lock()
+                    .map_err(|_| io::Error::other("file io lock poisoned"))?;
+                let mut f = file.try_clone()?;
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(data)
+            }
+            Self::Memory(mem) => {
+                let mut guard = mem
+                    .write()
+                    .map_err(|_| io::Error::other("memory store lock poisoned"))?;
+                let start = usize::try_from(offset)
+                    .map_err(|_| io::Error::other("memory offset overflow"))?;
+                let end = start
+                    .checked_add(data.len())
+                    .ok_or_else(|| io::Error::other("memory len overflow"))?;
+                if end > guard.len() {
+                    guard.resize(end, 0);
+                }
+                guard[start..end].copy_from_slice(data);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        match self {
+            Self::File { file, .. } => file.set_len(len),
+            Self::Memory(mem) => {
+                let mut guard = mem
+                    .write()
+                    .map_err(|_| io::Error::other("memory store lock poisoned"))?;
+                let new_len =
+                    usize::try_from(len).map_err(|_| io::Error::other("memory len overflow"))?;
+                guard.resize(new_len, 0);
+                Ok(())
+            }
+        }
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        match self {
+            Self::File { file, .. } => file.sync_data(),
+            Self::Memory(_) => Ok(()),
+        }
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        match self {
+            Self::File { file, .. } => file.sync_all(),
+            Self::Memory(_) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Superblock {
+    generation: u64,
+    manifest_offset: u64,
+    manifest_len: u32,
+    next_seg_id: u32,
+    data_end: u64,
+    wal_start: u64,
+    commit_seq: u64,
+}
+
+impl Superblock {
+    fn encode_plain(&self) -> [u8; SB_PLAIN_LEN] {
+        let mut out = [0u8; SB_PLAIN_LEN];
+        out[0..8].copy_from_slice(&self.generation.to_le_bytes());
+        out[8..16].copy_from_slice(&self.manifest_offset.to_le_bytes());
+        out[16..20].copy_from_slice(&self.manifest_len.to_le_bytes());
+        out[20..24].copy_from_slice(&self.next_seg_id.to_le_bytes());
+        out[24..32].copy_from_slice(&self.data_end.to_le_bytes());
+        out[32..40].copy_from_slice(&self.wal_start.to_le_bytes());
+        out[40..48].copy_from_slice(&self.commit_seq.to_le_bytes());
+        out
+    }
+
+    fn decode_plain(buf: &[u8]) -> Option<Self> {
+        if buf.len() != SB_PLAIN_LEN {
+            return None;
+        }
+        let generation = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+        if generation == 0 {
+            return None;
+        }
+        Some(Self {
+            generation,
+            manifest_offset: u64::from_le_bytes(buf[8..16].try_into().ok()?),
+            manifest_len: u32::from_le_bytes(buf[16..20].try_into().ok()?),
+            next_seg_id: u32::from_le_bytes(buf[20..24].try_into().ok()?),
+            data_end: u64::from_le_bytes(buf[24..32].try_into().ok()?),
+            wal_start: u64::from_le_bytes(buf[32..40].try_into().ok()?),
+            commit_seq: u64::from_le_bytes(buf[40..48].try_into().ok()?),
+        })
+    }
+}
+
+fn sb_aad(db_id: &[u8; 16], slot: u8) -> [u8; 28] {
+    let mut aad = [0u8; 28];
+    aad[..11].copy_from_slice(b"HPQLPKE1-SB");
+    aad[11..27].copy_from_slice(db_id);
+    aad[27] = slot;
+    aad
+}
+
+fn seal_superblock(
+    sb: &Superblock,
+    db_id: &[u8; 16],
+    slot: u8,
+    sb_cipher: Option<&PageCipher>,
+) -> Result<Vec<u8>, HpqlError> {
+    let plain = sb.encode_plain();
+    if let Some(c) = sb_cipher {
+        let aad = sb_aad(db_id, slot);
+        c.encrypt_authenticated(&aad, &plain)
+    } else {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(b"HPQLPK1-SB");
+        hasher.update(db_id);
+        hasher.update(&[slot]);
+        hasher.update(&plain);
+        let crc = hasher.finalize();
+        let mut out = Vec::with_capacity(SB_PLAIN_SEALED_LEN);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&plain);
+        Ok(out)
+    }
+}
+
+fn unseal_superblock(
+    sealed: &[u8],
+    db_id: &[u8; 16],
+    slot: u8,
+    sb_cipher: Option<&PageCipher>,
+) -> Option<Superblock> {
+    if let Some(c) = sb_cipher {
+        let aad = sb_aad(db_id, slot);
+        let plain = c.decrypt_authenticated(&aad, sealed).ok()?;
+        Superblock::decode_plain(&plain)
+    } else {
+        if sealed.len() != SB_PLAIN_SEALED_LEN {
+            return None;
+        }
+        let expected_crc = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
+        let plain = &sealed[4..];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(b"HPQLPK1-SB");
+        hasher.update(db_id);
+        hasher.update(&[slot]);
+        hasher.update(plain);
+        if hasher.finalize() != expected_crc {
+            return None;
+        }
+        Superblock::decode_plain(plain)
+    }
+}
+
+fn slot_offset(slot: u8) -> u64 {
+    if slot == 0 {
+        SLOT_A_OFFSET
+    } else {
+        SLOT_B_OFFSET
+    }
+}
+
+fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (file, created) = if create {
+        match options.create_new(true).open(path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (options.create_new(false).open(path)?, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        (options.open(path)?, false)
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular database file",
+        ));
+    }
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "database is already open in another process",
+            )
+        } else {
+            e
+        }
+    })?;
+    let path_meta = path.symlink_metadata()?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "database path must be a regular file, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let held = file.metadata()?;
+        if (held.dev(), held.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "database path changed while acquiring lock",
+            ));
+        }
+    }
+    Ok((file, created))
+}
+
+/// Versioned in-memory write buffer (`table -> key -> [(commit_seq, Option<value>)]`).
+pub(crate) type OptionalEntries = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+pub(crate) type TableEntriesInput = Vec<(String, TableEntries)>;
+type SegmentList = Arc<Vec<Arc<Segment>>>;
+
+/// Compact MVCC version list avoiding a separate heap `Vec` allocation in the 99.9% single-version case.
+#[derive(Debug, Clone)]
+enum MemVersions {
+    Single(u64, Option<Box<[u8]>>),
+    Multi(Vec<(u64, Option<Box<[u8]>>)>),
+}
+
+impl MemVersions {
+    #[inline]
+    fn get_at(&self, read_seq: u64) -> BlockHit<'_> {
+        match self {
+            Self::Single(seq, val) => {
+                if *seq <= read_seq {
+                    match val.as_deref() {
+                        Some(v) => BlockHit::Value(v),
+                        None => BlockHit::Tombstone,
+                    }
+                } else {
+                    BlockHit::Missing
+                }
+            }
+            Self::Multi(versions) => {
+                let idx = versions.partition_point(|(seq, _)| *seq <= read_seq);
+                if idx == 0 {
+                    return BlockHit::Missing;
+                }
+                match versions[idx - 1].1.as_deref() {
+                    Some(v) => BlockHit::Value(v),
+                    None => BlockHit::Tombstone,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn latest(&self) -> Option<&[u8]> {
+        match self {
+            Self::Single(_, val) => val.as_deref(),
+            Self::Multi(versions) => versions.last().and_then(|(_, v)| v.as_deref()),
+        }
+    }
+
+    fn push(&mut self, seq: u64, val: Option<Box<[u8]>>) {
+        match self {
+            Self::Single(s, v) => {
+                if *s == seq {
+                    *v = val;
+                } else {
+                    let prev = (*s, v.take());
+                    *self = Self::Multi(vec![prev, (seq, val)]);
+                }
+            }
+            Self::Multi(versions) => {
+                if let Some(last) = versions.last_mut()
+                    && last.0 == seq
+                {
+                    last.1 = val;
+                } else {
+                    versions.push((seq, val));
+                }
+            }
+        }
+    }
+
+    fn overwrite_single(&mut self, seq: u64, val: Option<Box<[u8]>>) {
+        *self = Self::Single(seq, val);
+    }
+}
+
+type VersionedTable = BTreeMap<Box<[u8]>, MemVersions>;
+type MemTables = HashMap<String, VersionedTable>;
+type WalOp = (String, Vec<u8>, Option<Vec<u8>>);
+
+struct MutableState {
+    segments: SegmentList,
+    mem: MemTables,
+    mem_bytes: usize,
+    active_slot: u8,
+    generation: u64,
+    next_seg_id: u32,
+    manifest_offset: u64,
+    manifest_len: u32,
+    data_end: u64,
+    wal_end: u64,
+}
+
+impl MutableState {
+    fn mem_get(&self, table: &str, key: &[u8], read_seq: u64) -> BlockHit<'_> {
+        let Some(tbl) = self.mem.get(table) else {
+            return BlockHit::Missing;
+        };
+        let Some(versions) = tbl.get(key) else {
+            return BlockHit::Missing;
+        };
+        versions.get_at(read_seq)
+    }
+
+    fn apply_mem_op(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>, seq: u64) {
+        let added = key.len() + value.as_ref().map_or(0, Vec::len) + 32;
+        let tbl = self.mem.entry(table.to_owned()).or_default();
+        let kbox = key.into_boxed_slice();
+        let vbox = value.map(Vec::into_boxed_slice);
+        if let Some(versions) = tbl.get_mut(&kbox) {
+            versions.push(seq, vbox);
+        } else {
+            tbl.insert(kbox, MemVersions::Single(seq, vbox));
+        }
+        self.mem_bytes = self.mem_bytes.saturating_add(added);
+    }
+
+    /// Startup WAL replay helper: no concurrent readers exist yet, so overwrite the single
+    /// latest version in-place instead of retaining superseded MVCC history in RAM.
+    fn apply_mem_op_replay(&mut self, table: &str, key: &[u8], value: Option<&[u8]>, seq: u64) {
+        let added = key.len() + value.map_or(0, <[u8]>::len) + 32;
+        let tbl = self.mem.entry(table.to_owned()).or_default();
+        let vbox = value.map(Box::<[u8]>::from);
+        if let Some(versions) = tbl.get_mut(key) {
+            versions.overwrite_single(seq, vbox);
+        } else {
+            tbl.insert(key.into(), MemVersions::Single(seq, vbox));
+            self.mem_bytes = self.mem_bytes.saturating_add(added);
+        }
+    }
+}
+
+struct PackedInner {
+    store: BackingStore,
+    db_id: [u8; 16],
+    cipher: Option<PageCipher>,
+    sb_cipher: Option<PageCipher>,
+    cache: BlockCache,
+    row_cache: RowCache,
+    state: RwLock<MutableState>,
+    write_mu: Mutex<()>,
+    commit_seq: Arc<AtomicU64>,
+    mem_empty: AtomicBool,
+    durability: AtomicU8,
+    defer_manifest: AtomicBool,
+    mem_flush_bytes: usize,
+    writer_failed: AtomicBool,
+}
+
+impl std::fmt::Debug for PackedInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackedInner")
+            .field("store", &self.store)
+            .field("encrypted", &self.cipher.is_some())
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PackedInner {
+    fn load_block_into_cursor(
+        &self,
+        handle: BlockRef,
+        cursor: &mut ReusableBlockCursor,
+    ) -> Result<(), HpqlError> {
+        let len = handle.len as usize;
+        if len <= 12_288 {
+            let mut stack_buf = [0u8; 12_288];
+            let sealed = &mut stack_buf[..len];
+            self.store
+                .read_exact_at(handle.offset, sealed)
+                .map_err(|e| {
+                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+                })?;
+            cursor.load_sealed(sealed, handle.offset, self.cipher.as_ref())
+        } else {
+            let mut sealed = vec![0u8; len];
+            self.store
+                .read_exact_at(handle.offset, &mut sealed)
+                .map_err(|e| {
+                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+                })?;
+            cursor.load_sealed(&sealed, handle.offset, self.cipher.as_ref())
+        }
+    }
+
+    fn load_block_uncached(&self, handle: BlockRef) -> Result<BlockData, HpqlError> {
+        let len = handle.len as usize;
+        if len <= 12_288 {
+            let mut stack_buf = [0u8; 12_288];
+            let sealed = &mut stack_buf[..len];
+            self.store
+                .read_exact_at(handle.offset, sealed)
+                .map_err(|e| {
+                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+                })?;
+            unseal_block(sealed, handle.offset, self.cipher.as_ref())
+        } else {
+            let mut sealed = vec![0u8; len];
+            self.store
+                .read_exact_at(handle.offset, &mut sealed)
+                .map_err(|e| {
+                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+                })?;
+            unseal_block(&sealed, handle.offset, self.cipher.as_ref())
+        }
+    }
+
+    fn load_block(&self, handle: BlockRef) -> Result<Arc<BlockData>, HpqlError> {
+        if let Some(hit) = self.cache.get(handle.offset) {
+            return Ok(hit);
+        }
+        let block = Arc::new(self.load_block_uncached(handle)?);
+        self.cache.insert(handle.offset, Arc::clone(&block));
+        Ok(block)
+    }
+
+    fn get_in_segments(
+        &self,
+        segments: &[Arc<Segment>],
+        table: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, HpqlError> {
+        for seg in segments.iter().rev() {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            if !tbl.bloom.may_contain(key) {
+                continue;
+            }
+            let Some(blk_idx) = tbl.locate_block(key) else {
+                continue;
+            };
+            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            match block.get(key)? {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    return Ok(Some(v.to_vec()));
+                }
+                BlockHit::Tombstone => return Ok(None),
+                BlockHit::Missing => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn get_with_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            match guard.mem_get(table, key, read_seq) {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    return Ok(true);
+                }
+                BlockHit::Tombstone => return Ok(false),
+                BlockHit::Missing => {}
+            }
+        }
+        let top_seg_id = segments.last().map_or(0, |s| s.id);
+        if top_seg_id != 0
+            && self.row_cache.is_enabled()
+            && let Some(res) = self.row_cache.get_with(top_seg_id, table, key, |v| {
+                charge(v.len(), 1)?;
+                visitor(v)?;
+                Ok::<bool, HpqlError>(true)
+            })
+        {
+            return res;
+        }
+        for seg in segments.iter().rev() {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            if !tbl.bloom.may_contain(key) {
+                continue;
+            }
+            let Some(blk_idx) = tbl.locate_block(key) else {
+                continue;
+            };
+            // When RowCache is active, bypass BlockCache on point misses so random PK lookups
+            // never thrash or fragment BlockCache's uniform 4 KiB index-scan working set!
+            let handle = tbl.block_ref(blk_idx);
+            if top_seg_id != 0 && self.row_cache.is_enabled() {
+                let uncached = self.load_block_uncached(handle)?;
+                match uncached.get(key)? {
+                    BlockHit::Value(v) => {
+                        self.row_cache.insert(top_seg_id, table, key, v);
+                        charge(v.len(), 1)?;
+                        visitor(v)?;
+                        return Ok(true);
+                    }
+                    BlockHit::Tombstone => return Ok(false),
+                    BlockHit::Missing => {}
+                }
+                continue;
+            }
+            let block = self.load_block(handle)?;
+            match block.get(key)? {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    return Ok(true);
+                }
+                BlockHit::Tombstone => return Ok(false),
+                BlockHit::Missing => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn get_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, HpqlError> {
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            match guard.mem_get(table, key, read_seq) {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    return Ok(Some(v.to_vec()));
+                }
+                BlockHit::Tombstone => return Ok(None),
+                BlockHit::Missing => {}
+            }
+        }
+        self.get_in_segments(segments, table, key)
+    }
+
+    fn matches_value_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        charge(0, 1)?;
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            match guard.mem_get(table, key, read_seq) {
+                BlockHit::Value(v) => return Ok(expected == Some(v)),
+                BlockHit::Tombstone => return Ok(expected.is_none()),
+                BlockHit::Missing => {}
+            }
+        }
+        for seg in segments.iter().rev() {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            if !tbl.bloom.may_contain(key) {
+                continue;
+            }
+            let Some(blk_idx) = tbl.locate_block(key) else {
+                continue;
+            };
+            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            match block.get(key)? {
+                BlockHit::Value(v) => return Ok(expected == Some(v)),
+                BlockHit::Tombstone => return Ok(expected.is_none()),
+                BlockHit::Missing => {}
+            }
+        }
+        Ok(expected.is_none())
+    }
+
+    /// Returns the single `TableSegment` if `table` lives in at most one segment and `mem`
+    /// contains NO entries matching `prefix` (so incremental edits to other files/keys never
+    /// force unrelated queries off the zero-merge fast path!).
+    fn single_clean_table_for_prefix<'a>(
+        &self,
+        segments: &'a [Arc<Segment>],
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<Option<&'a TableSegment>, HpqlError> {
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if let Some(tbl) = guard.mem.get(table) {
+                let has_overlap = if prefix.is_empty() {
+                    !tbl.is_empty()
+                } else {
+                    tbl.range::<[u8], _>((
+                        std::ops::Bound::Included(prefix),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(prefix))
+                };
+                if has_overlap {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut found: Option<&'a TableSegment> = None;
+        for seg in segments {
+            if let Some(tbl) = seg.tables.get(table) {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(tbl);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Returns `Some(None)` if `table` is in 0 matching segments, `Some(Some(tbl))` if `table`
+    /// is in 1 clean segment overlapping `prefix`, or `None` otherwise.
+    #[allow(clippy::option_option)]
+    fn single_clean_or_empty_for_prefix<'a>(
+        segments: &'a [Arc<Segment>],
+        table: &str,
+        prefix: &[u8],
+    ) -> Option<Option<&'a TableSegment>> {
+        // O(1) zero-alloc fast path for the common single-segment steady state!
+        if segments.len() == 1 {
+            return match segments[0].tables.get(table) {
+                Some(tbl) if tbl.has_tombstones => None,
+                other => Some(other),
+            };
+        }
+        let mut found: Option<&'a TableSegment> = None;
+        for seg in segments {
+            if let Some(tbl) = seg.tables.get(table) {
+                if !prefix.is_empty() {
+                    let (s, e) = tbl.block_range_for_prefix(prefix);
+                    if s >= e {
+                        continue;
+                    }
+                }
+                if found.is_some() || tbl.has_tombstones {
+                    return None;
+                }
+                found = Some(tbl);
+            }
+        }
+        Some(found)
+    }
+
+    /// Returns the single `TableSegment` for `table` regardless of `mem` overrides.
+    fn single_segment_table<'a>(
+        segments: &'a [Arc<Segment>],
+        table: &str,
+    ) -> Option<&'a TableSegment> {
+        let mut found: Option<&'a TableSegment> = None;
+        for seg in segments {
+            if let Some(tbl) = seg.tables.get(table) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(tbl);
+            }
+        }
+        found
+    }
+
+    fn single_clean_table<'a>(
+        &self,
+        segments: &'a [Arc<Segment>],
+        table: &str,
+    ) -> Result<Option<&'a TableSegment>, HpqlError> {
+        self.single_clean_table_for_prefix(segments, table, &[])
+    }
+
+    /// Collects merged live `(key, value)` entries in `[prefix, prefix_end)` across mem + all segments.
+    fn merged_prefix(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, HpqlError> {
+        // Walk oldest -> newest so newer entries overwrite older ones and tombstones delete.
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for seg in segments {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(tbl.block_ref(bi))?;
+                let cont = block.visit_prefix(prefix, &mut |k, v| {
+                    charge(32 + k.len() + v.map_or(0, <[u8]>::len), 1)?;
+                    if let Some(val) = v {
+                        merged.insert(k.to_vec(), val.to_vec());
+                    } else {
+                        merged.remove(k);
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+        }
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if let Some(tbl) = guard.mem.get(table) {
+                let iter = tbl.range::<[u8], _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ));
+                for (k, versions) in iter {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    match versions.get_at(read_seq) {
+                        BlockHit::Missing => {}
+                        BlockHit::Value(val) => {
+                            charge(32 + k.len() + val.len(), 1)?;
+                            merged.insert(k.to_vec(), val.to_vec());
+                        }
+                        BlockHit::Tombstone => {
+                            merged.remove(k.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    fn scan_prefix_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<KvPairs, HpqlError> {
+        if let Some(tbl) = self.single_clean_table_for_prefix(segments, table, prefix)? {
+            let mut out = Vec::new();
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(tbl.block_ref(bi))?;
+                let cont = block.visit_prefix(prefix, &mut |k, v| {
+                    if let Some(val) = v {
+                        charge(64 + k.len() + val.len(), 1)?;
+                        out.push((k.to_vec(), val.to_vec()));
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        Ok(self
+            .merged_prefix(segments, read_seq, table, prefix)?
+            .into_iter()
+            .collect())
+    }
+
+    fn visit_prefix_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+        visitor: &mut crate::Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some(tbl) = self.single_clean_table_for_prefix(segments, table, prefix)? {
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(tbl.block_ref(bi))?;
+                let cont = block.visit_prefix(prefix, &mut |k, v| {
+                    if let Some(val) = v {
+                        visitor(k, val)?;
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        for (k, v) in self.merged_prefix(segments, read_seq, table, prefix)? {
+            visitor(&k, &v)?;
+        }
+        Ok(())
+    }
+
+    /// Collects only the memtable entries for `(table, prefix)` visible at `read_seq`, in sorted key order.
+    fn collect_mem_prefix_from_state(
+        state: &MutableState,
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+    ) -> MemPrefixEntries {
+        let Some(tbl) = state.mem.get(table) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (k, versions) in tbl.range::<[u8], _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            match versions.get_at(read_seq) {
+                BlockHit::Missing => {}
+                BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
+                BlockHit::Tombstone => out.push((k.to_vec(), None)),
+            }
+        }
+        out
+    }
+
+    /// Point lookup inside a hoisted `TableSegment` using a 1-slot local block cache so
+    /// consecutive index-scan hits in the same data block skip both `locate_block` binary search
+    /// and `BlockCache` locking, and check hoisted `mem_data_tbl` without re-locking `self.state`.
+    fn get_data_row_cached(
+        &self,
+        ctx: &mut DataLookupCtx<'_>,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if let Some(mem_tbl) = ctx.mem_data_tbl
+            && let Some(versions) = mem_tbl.get(key)
+        {
+            match versions.get_at(ctx.read_seq) {
+                BlockHit::Missing => {}
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    return Ok(true);
+                }
+                BlockHit::Tombstone => return Ok(false),
+            }
+        }
+        if let Some(tbl) = ctx.single_data_seg {
+            if let Some((cached_idx, ref blk)) = ctx.last_block
+                && tbl.block_contains_key(cached_idx, key)
+            {
+                return match blk.get(key)? {
+                    BlockHit::Value(v) => {
+                        charge(v.len(), 1)?;
+                        visitor(v)?;
+                        Ok(true)
+                    }
+                    BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                };
+            }
+            let Some(blk_idx) = tbl.locate_block(key) else {
+                return Ok(false);
+            };
+            let loaded = self.load_block(tbl.block_ref(blk_idx))?;
+            ctx.last_block = Some((blk_idx, Arc::clone(&loaded)));
+            return match loaded.get(key)? {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    Ok(true)
+                }
+                BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+            };
+        }
+        // Fall back to multi-segment lookup (without re-locking `self.state` since `mem_data_tbl`
+        // was already checked above!).
+        for seg in ctx.segments.iter().rev() {
+            let Some(tbl) = seg.tables.get(ctx.data_table) else {
+                continue;
+            };
+            if !tbl.bloom.may_contain(key) {
+                continue;
+            }
+            let Some(blk_idx) = tbl.locate_block(key) else {
+                continue;
+            };
+            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            match block.get(key)? {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    return Ok(true);
+                }
+                BlockHit::Tombstone => return Ok(false),
+                BlockHit::Missing => {}
+            }
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    fn emit_walk_row(
+        &self,
+        ctx: &mut DataLookupCtx<'_>,
+        is_index: bool,
+        k: &[u8],
+        val: &[u8],
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<bool, HpqlError> {
+        charge(0, 1)?;
+        if is_index {
+            let pk = crate::index_value_pk(val);
+            let mut cont_inner = true;
+            let _ = self.get_data_row_cached(ctx, pk, &mut |raw| {
+                cont_inner = visitor(pk, raw)?;
+                Ok(())
+            })?;
+            Ok(cont_inner)
+        } else {
+            visitor(k, val)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn walk_rows_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        scan: RowScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let (source_tbl, prefix) = scan.index.unwrap_or((scan.data, &[]));
+        let is_index = scan.index.is_some();
+        let single_data_seg = if is_index {
+            Self::single_segment_table(segments, scan.data)
+        } else {
+            None
+        };
+        // Streaming path whenever base segment is clean and at most 4 delta segments overlay it.
+        if let Some((seg_tbl, overlay_segs)) = Self::base_and_small_overlay(segments, source_tbl) {
+            {
+                let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(
+                        self.state
+                            .read()
+                            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+                    )
+                };
+                let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
+                    Self::collect_mem_prefix_from_state(g, read_seq, source_tbl, prefix)
+                });
+                let mem_entries = if overlay_segs.is_empty() {
+                    mem_only
+                } else {
+                    self.collect_overlay_entries(overlay_segs, mem_only, source_tbl, prefix)?
+                };
+                let mem_data_tbl = if is_index {
+                    mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
+                } else {
+                    None
+                };
+                let mut ctx = DataLookupCtx {
+                    segments,
+                    read_seq,
+                    data_table: scan.data,
+                    single_data_seg,
+                    mem_data_tbl,
+                    last_block: None,
+                };
+                if let Some(tbl) = seg_tbl {
+                    let (start, end) = tbl.block_range_for_prefix(prefix);
+                    if scan.reverse {
+                        let mut mi = mem_entries.len();
+                        for bi in (start..end).rev() {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let entries = block.collect_prefix(prefix)?;
+                            for (k, v) in entries.into_iter().rev() {
+                                while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
+                                    mi -= 1;
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                                if mi > 0 && mem_entries[mi - 1].0.as_slice() == k.as_slice() {
+                                    mi -= 1;
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    {
+                                        return Ok(());
+                                    }
+                                } else if let Some(val) = v
+                                    && !self.emit_walk_row(&mut ctx, is_index, &k, &val, visitor)?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        while mi > 0 {
+                            mi -= 1;
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !self.emit_walk_row(
+                                    &mut ctx,
+                                    is_index,
+                                    &mem_entries[mi].0,
+                                    mv,
+                                    visitor,
+                                )?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    } else if mem_entries.is_empty() {
+                        for bi in start..end {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let mut stopped = false;
+                            let cont = block.visit_prefix(prefix, &mut |k, v| {
+                                let Some(val) = v else {
+                                    return Ok(true);
+                                };
+                                let keep =
+                                    self.emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
+                                if !keep {
+                                    stopped = true;
+                                }
+                                Ok(keep)
+                            })?;
+                            if stopped || !cont {
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        let mut mi = 0usize;
+                        for bi in start..end {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let mut stopped = false;
+                            let cont = block.visit_prefix(prefix, &mut |k, v| {
+                                while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    {
+                                        stopped = true;
+                                        return Ok(false);
+                                    }
+                                    mi += 1;
+                                }
+                                if mi < mem_entries.len() && mem_entries[mi].0.as_slice() == k {
+                                    let keep = if let Some(mv) = &mem_entries[mi].1 {
+                                        self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    } else {
+                                        true
+                                    };
+                                    mi += 1;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                if let Some(val) = v {
+                                    let keep =
+                                        self.emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                Ok(true)
+                            })?;
+                            if stopped || !cont {
+                                return Ok(());
+                            }
+                        }
+                        while mi < mem_entries.len() {
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !self.emit_walk_row(
+                                    &mut ctx,
+                                    is_index,
+                                    &mem_entries[mi].0,
+                                    mv,
+                                    visitor,
+                                )?
+                            {
+                                return Ok(());
+                            }
+                            mi += 1;
+                        }
+                    }
+                } else if scan.reverse {
+                    for (k, v) in mem_entries.iter().rev() {
+                        if let Some(mv) = v
+                            && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                        {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    for (k, v) in &mem_entries {
+                        if let Some(mv) = v
+                            && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // General merged walk across multiple segments + memtable.
+        let merged = self.merged_prefix(segments, read_seq, source_tbl, prefix)?;
+        let mem_guard = if is_index && !self.mem_empty.load(Ordering::Acquire) {
+            Some(
+                self.state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+            )
+        } else {
+            None
+        };
+        let mem_data_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(scan.data));
+        let mut ctx = DataLookupCtx {
+            segments,
+            read_seq,
+            data_table: scan.data,
+            single_data_seg,
+            mem_data_tbl,
+            last_block: None,
+        };
+        if scan.reverse {
+            for (k, v) in merged.into_iter().rev() {
+                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
+                    break;
+                }
+            }
+        } else {
+            for (k, v) in merged {
+                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collects matching entries for `(table, prefix)` across `overlay_segs` (oldest-to-newest)
+    /// and merges `mem_entries` on top, returning a sorted deduplicated delta list.
+    ///
+    /// For typical small delta segments (e.g. flushed WAL), 98%+ of prefixes have zero matches
+    /// in `overlay_segs`, allowing the base segment `segments[0]` to stream with zero allocation!
+    fn collect_overlay_entries(
+        &self,
+        overlay_segs: &[Arc<Segment>],
+        mem_entries: MemPrefixEntries,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<MemPrefixEntries, HpqlError> {
+        let mut any_overlay = false;
+        let mut delta: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for seg in overlay_segs {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            if tbl.is_empty()
+                || (!prefix.is_empty()
+                    && (prefix > tbl.table_last_key()
+                        || (!tbl.first_key_0().starts_with(prefix) && prefix < tbl.first_key_0())))
+            {
+                continue;
+            }
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(tbl.block_ref(bi))?;
+                let cont = block.visit_prefix(prefix, &mut |k, v| {
+                    any_overlay = true;
+                    delta.insert(k.to_vec(), v.map(<[u8]>::to_vec));
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+        }
+        if !any_overlay {
+            return Ok(mem_entries);
+        }
+        for (k, v) in mem_entries {
+            delta.insert(k, v);
+        }
+        Ok(delta.into_iter().collect())
+    }
+
+    /// Returns `Some((base_opt, overlay_segs))` when `segments[0]` is a clean base segment
+    /// (no tombstones) and `segments[1..]` has at most 4 small delta segments, enabling
+    /// zero-allocation streaming merges even after WAL flushes.
+    fn base_and_small_overlay<'a>(
+        segments: &'a [Arc<Segment>],
+        table: &str,
+    ) -> Option<(Option<&'a TableSegment>, &'a [Arc<Segment>])> {
+        if segments.is_empty() {
+            return Some((None, &[]));
+        }
+        if segments.len() > 5 {
+            return None;
+        }
+        let base = segments[0].tables.get(table);
+        if base.is_some_and(|t| t.has_tombstones) {
+            return None;
+        }
+        Some((base, &segments[1..]))
+    }
+
+    /// Streams raw `(key, value)` pairs for `(table, prefix)` without any secondary data-table lookup.
+    /// Uses the single-segment + memtable streaming merge with early stop when possible.
+    #[allow(clippy::too_many_lines)]
+    fn walk_prefix_raw_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some((seg_tbl, overlay_segs)) = Self::base_and_small_overlay(segments, table) {
+            {
+                let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(
+                        self.state
+                            .read()
+                            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+                    )
+                };
+                let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
+                    Self::collect_mem_prefix_from_state(g, read_seq, table, prefix)
+                });
+                drop(mem_guard);
+                let mem_entries = if overlay_segs.is_empty() {
+                    mem_only
+                } else {
+                    self.collect_overlay_entries(overlay_segs, mem_only, table, prefix)?
+                };
+                if let Some(tbl) = seg_tbl {
+                    let (start, end) = tbl.block_range_for_prefix(prefix);
+                    if reverse {
+                        let mut mi = mem_entries.len();
+                        for bi in (start..end).rev() {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let entries = block.collect_prefix(prefix)?;
+                            for (k, v) in entries.into_iter().rev() {
+                                while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
+                                    mi -= 1;
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !visitor(&mem_entries[mi].0, mv)?
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                                if mi > 0 && mem_entries[mi - 1].0.as_slice() == k.as_slice() {
+                                    mi -= 1;
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !visitor(&mem_entries[mi].0, mv)?
+                                    {
+                                        return Ok(());
+                                    }
+                                } else if let Some(val) = v
+                                    && !visitor(&k, &val)?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        while mi > 0 {
+                            mi -= 1;
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !visitor(&mem_entries[mi].0, mv)?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    } else if mem_entries.is_empty() {
+                        for bi in start..end {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let mut stopped = false;
+                            let cont = block.visit_prefix(prefix, &mut |k, v| {
+                                let Some(val) = v else {
+                                    return Ok(true);
+                                };
+                                charge(0, 1)?;
+                                let keep = visitor(k, val)?;
+                                if !keep {
+                                    stopped = true;
+                                }
+                                Ok(keep)
+                            })?;
+                            if stopped || !cont {
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        let mut mi = 0usize;
+                        for bi in start..end {
+                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let mut stopped = false;
+                            let cont = block.visit_prefix(prefix, &mut |k, v| {
+                                while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !visitor(&mem_entries[mi].0, mv)?
+                                    {
+                                        stopped = true;
+                                        return Ok(false);
+                                    }
+                                    mi += 1;
+                                }
+                                if mi < mem_entries.len() && mem_entries[mi].0.as_slice() == k {
+                                    let keep = if let Some(mv) = &mem_entries[mi].1 {
+                                        visitor(&mem_entries[mi].0, mv)?
+                                    } else {
+                                        true
+                                    };
+                                    mi += 1;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                if let Some(val) = v {
+                                    charge(0, 1)?;
+                                    let keep = visitor(k, val)?;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                Ok(true)
+                            })?;
+                            if stopped || !cont {
+                                return Ok(());
+                            }
+                        }
+                        while mi < mem_entries.len() {
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !visitor(&mem_entries[mi].0, mv)?
+                            {
+                                return Ok(());
+                            }
+                            mi += 1;
+                        }
+                    }
+                } else if reverse {
+                    for (k, v) in mem_entries.iter().rev() {
+                        if let Some(mv) = v
+                            && !visitor(k, mv)?
+                        {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    for (k, v) in &mem_entries {
+                        if let Some(mv) = v
+                            && !visitor(k, mv)?
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let merged = self.merged_prefix(segments, read_seq, table, prefix)?;
+        if reverse {
+            for (k, v) in merged.into_iter().rev() {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        } else {
+            for (k, v) in merged {
+                if !visitor(&k, &v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prefix_exists_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<bool, HpqlError> {
+        // Fast zero-allocation check against memtable + single segment!
+        if let Some(seg_tbl) = Self::single_clean_or_empty_for_prefix(segments, table, prefix) {
+            {
+                let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(
+                        self.state
+                            .read()
+                            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+                    )
+                };
+                let mem_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(table));
+                let mut deleted_in_mem: Option<Vec<&[u8]>> = None;
+                if let Some(mt) = mem_tbl {
+                    for (k, versions) in mt.range::<[u8], _>((
+                        std::ops::Bound::Included(prefix),
+                        std::ops::Bound::Unbounded,
+                    )) {
+                        if !k.starts_with(prefix) {
+                            break;
+                        }
+                        match versions.get_at(read_seq) {
+                            BlockHit::Missing => {}
+                            BlockHit::Value(_) => return Ok(true),
+                            BlockHit::Tombstone => {
+                                deleted_in_mem.get_or_insert_with(Vec::new).push(k.as_ref());
+                            }
+                        }
+                    }
+                }
+                if let Some(tbl) = seg_tbl {
+                    let (start, end) = tbl.block_range_for_prefix(prefix);
+                    for bi in start..end {
+                        let block = self.load_block(tbl.block_ref(bi))?;
+                        let mut found = false;
+                        let cont = block.visit_prefix(prefix, &mut |k, v| {
+                            if v.is_some() {
+                                let hidden = deleted_in_mem
+                                    .as_ref()
+                                    .is_some_and(|dels| dels.binary_search(&k).is_ok());
+                                if !hidden {
+                                    found = true;
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        })?;
+                        if found {
+                            return Ok(true);
+                        }
+                        if !cont {
+                            break;
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        let mut found = false;
+        self.walk_prefix_raw_at(segments, read_seq, table, prefix, false, &mut |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    fn row_count_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+    ) -> Result<u64, HpqlError> {
+        charge(0, 1)?;
+        if let Some(tbl) = self.single_clean_table(segments, table)?
+            && !tbl.has_tombstones
+        {
+            return Ok(tbl.live_count);
+        }
+        Ok(self.merged_prefix(segments, read_seq, table, &[])?.len() as u64)
+    }
+
+    fn estimate_prefix_at(
+        &self,
+        segments: &[Arc<Segment>],
+        read_seq: u64,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        if let Some(tbl) = self.single_clean_table(segments, table)? {
+            let mut count = 0usize;
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(tbl.block_ref(bi))?;
+                let keep_going = block.visit_prefix(prefix, &mut |_, v| {
+                    if v.is_some() {
+                        charge(0, 1)?;
+                        count += 1;
+                    }
+                    Ok(count < cap)
+                })?;
+                if count >= cap || !keep_going {
+                    break;
+                }
+            }
+            return Ok(Some(count));
+        }
+        let merged = self.merged_prefix(segments, read_seq, table, prefix)?;
+        Ok(Some(merged.len().min(cap)))
+    }
+
+    fn encode_wal_grouped_into(grouped: &[(String, MemPrefixEntries)], out: &mut Vec<u8>) {
+        encode_varint(grouped.len(), out);
+        for (table, ops) in grouped {
+            encode_varint(table.len(), out);
+            out.extend_from_slice(table.as_bytes());
+            encode_varint(ops.len(), out);
+            for (key, val) in ops {
+                encode_varint(key.len(), out);
+                out.extend_from_slice(key);
+                match val {
+                    None => encode_varint(0, out),
+                    Some(v) => {
+                        encode_varint(v.len() + 1, out);
+                        out.extend_from_slice(v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_wal_grouped(grouped: &[(String, MemPrefixEntries)]) -> Vec<u8> {
+        let approx: usize = grouped
+            .iter()
+            .map(|(t, ops)| t.len() + 8 + ops.len() * 48)
+            .sum();
+        let mut out = Vec::with_capacity(approx + 8);
+        Self::encode_wal_grouped_into(grouped, &mut out);
+        out
+    }
+
+    fn encode_wal_ops(ops: &[WalOp]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ops.len() * 64 + 8);
+        encode_varint(ops.len(), &mut out);
+        for (table, key, val) in ops {
+            encode_varint(table.len(), &mut out);
+            out.extend_from_slice(table.as_bytes());
+            encode_varint(key.len(), &mut out);
+            out.extend_from_slice(key);
+            match val {
+                None => encode_varint(0, &mut out),
+                Some(v) => {
+                    encode_varint(v.len() + 1, &mut out);
+                    out.extend_from_slice(v);
+                }
+            }
+        }
+        out
+    }
+
+    fn decode_wal_ops(mut input: &[u8]) -> Result<Vec<WalOp>, HpqlError> {
+        let err = || HpqlError::Storage("corrupt WAL frame".into());
+        let (count, rest) = decode_varint(input).ok_or_else(err)?;
+        input = rest;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (tlen, rest) = decode_varint(input).ok_or_else(err)?;
+            if rest.len() < tlen {
+                return Err(err());
+            }
+            let (tbytes, rest) = rest.split_at(tlen);
+            let table = String::from_utf8(tbytes.to_vec()).map_err(|_| err())?;
+            let (klen, rest) = decode_varint(rest).ok_or_else(err)?;
+            if rest.len() < klen {
+                return Err(err());
+            }
+            let (kbytes, rest) = rest.split_at(klen);
+            let (vtag, rest) = decode_varint(rest).ok_or_else(err)?;
+            let (val, rest) = if vtag == 0 {
+                (None, rest)
+            } else {
+                let vlen = vtag - 1;
+                if rest.len() < vlen {
+                    return Err(err());
+                }
+                let (vbytes, tail) = rest.split_at(vlen);
+                (Some(vbytes.to_vec()), tail)
+            };
+            out.push((table, kbytes.to_vec(), val));
+            input = rest;
+        }
+        if !input.is_empty() {
+            return Err(err());
+        }
+        Ok(out)
+    }
+
+    /// Direct borrowed-arena segment writer (skips `FlatBlocks` intermediate copy and allows
+    /// callers to reuse `FlatKvTable` buffers across streaming chunks).
+    #[allow(clippy::too_many_lines)]
+    fn write_segment_direct_flat_locked(
+        &self,
+        tables_input: &[(&str, &crate::FlatKvTable)],
+        new_seq: u64,
+    ) -> Result<(), HpqlError> {
+        let (base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                guard.wal_end,
+                u64::from(guard.next_seg_id),
+                Arc::clone(&guard.segments),
+                guard.active_slot,
+                guard.generation,
+            )
+        };
+
+        let skip_bloom = self.defer_manifest.load(Ordering::Acquire);
+        let (segment, seg_total_bytes) = build_segment_direct_flat(
+            seg_id,
+            tables_input,
+            base_offset,
+            self.cipher.as_ref(),
+            skip_bloom,
+            |off, bytes| {
+                self.store
+                    .write_all_at(off, bytes)
+                    .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
+            },
+        )?;
+        let manifest_offset = base_offset + seg_total_bytes;
+
+        let mut next_segments = (*prev_segments).clone();
+        if !segment.tables.is_empty() {
+            next_segments.push(Arc::new(segment));
+        }
+        let next_seg_id = u32::try_from(seg_id + 1)
+            .map_err(|_| HpqlError::Storage("segment id overflow".into()))?;
+
+        if self.defer_manifest.load(Ordering::Acquire) {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.segments = Arc::new(next_segments);
+            guard.next_seg_id = next_seg_id;
+            guard.data_end = manifest_offset;
+            guard.wal_end = manifest_offset;
+            self.commit_seq.store(new_seq, Ordering::Release);
+            return Ok(());
+        }
+
+        let manifest_raw = encode_manifest(&next_segments);
+        let manifest_sealed = seal_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
+        let manifest_len = u32::try_from(manifest_sealed.len())
+            .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+        self.store
+            .write_all_at(manifest_offset, &manifest_sealed)
+            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+
+        let new_data_end = manifest_offset + u64::from(manifest_len);
+        let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
+        if durability != Durability::None {
+            self.store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
+        }
+
+        let next_slot = prev_slot ^ 1;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+        let sb = Superblock {
+            generation: next_gen,
+            manifest_offset,
+            manifest_len,
+            next_seg_id,
+            data_end: new_data_end,
+            wal_start: new_data_end,
+            commit_seq: new_seq,
+        };
+        let sb_sealed = seal_superblock(&sb, &self.db_id, next_slot, self.sb_cipher.as_ref())?;
+        self.store
+            .write_all_at(slot_offset(next_slot), &sb_sealed)
+            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if durability == Durability::Full {
+            self.store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.segments = Arc::new(next_segments);
+        guard.active_slot = next_slot;
+        guard.generation = next_gen;
+        guard.next_seg_id = next_seg_id;
+        guard.manifest_offset = manifest_offset;
+        guard.manifest_len = manifest_len;
+        guard.data_end = new_data_end;
+        guard.wal_end = new_data_end;
+        self.commit_seq.store(new_seq, Ordering::Release);
+        Ok(())
+    }
+
+    /// Writes a new segment + updated manifest and flips the A/B superblock atomically.
+    /// Caller MUST hold `self.write_mu`.
+    #[allow(clippy::too_many_lines)]
+    fn write_segment_locked(
+        &self,
+        tables_input: TableEntriesInput,
+        clear_mem: bool,
+        new_seq: u64,
+    ) -> Result<(), HpqlError> {
+        let (base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                guard.wal_end,
+                u64::from(guard.next_seg_id),
+                Arc::clone(&guard.segments),
+                guard.active_slot,
+                guard.generation,
+            )
+        };
+
+        let (segment, seg_total_bytes, sealed_chunks) =
+            build_segment_parallel(seg_id, tables_input, base_offset, self.cipher.as_ref())?;
+
+        for (chunk_off, chunk_bytes) in sealed_chunks {
+            if !chunk_bytes.is_empty() {
+                self.store
+                    .write_all_at(chunk_off, &chunk_bytes)
+                    .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))?;
+            }
+        }
+        let manifest_offset = base_offset + seg_total_bytes;
+
+        let mut next_segments = (*prev_segments).clone();
+        if !segment.tables.is_empty() {
+            next_segments.push(Arc::new(segment));
+        }
+        let next_seg_id = u32::try_from(seg_id + 1)
+            .map_err(|_| HpqlError::Storage("segment id overflow".into()))?;
+
+        // During multi-chunk streaming bulk loads, defer manifest serialization & superblock
+        // flips until the final chunk so we avoid O(N^2) manifest rewrites and keep crashes
+        // 100% atomic against the previous committed superblock.
+        if self.defer_manifest.load(Ordering::Acquire) {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.segments = Arc::new(next_segments);
+            if clear_mem {
+                guard.mem.clear();
+                guard.mem_bytes = 0;
+                self.mem_empty.store(true, Ordering::Release);
+            }
+            guard.next_seg_id = next_seg_id;
+            guard.data_end = manifest_offset;
+            guard.wal_end = manifest_offset;
+            self.commit_seq.store(new_seq, Ordering::Release);
+            return Ok(());
+        }
+
+        let manifest_raw = encode_manifest(&next_segments);
+        let manifest_sealed = seal_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
+        let manifest_len = u32::try_from(manifest_sealed.len())
+            .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+        self.store
+            .write_all_at(manifest_offset, &manifest_sealed)
+            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+
+        let new_data_end = manifest_offset + u64::from(manifest_len);
+        let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
+        if durability != Durability::None {
+            self.store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
+        }
+
+        let next_slot = prev_slot ^ 1;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+        let sb = Superblock {
+            generation: next_gen,
+            manifest_offset,
+            manifest_len,
+            next_seg_id,
+            data_end: new_data_end,
+            wal_start: new_data_end,
+            commit_seq: new_seq,
+        };
+        let sb_sealed = seal_superblock(&sb, &self.db_id, next_slot, self.sb_cipher.as_ref())?;
+        self.store
+            .write_all_at(slot_offset(next_slot), &sb_sealed)
+            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if durability == Durability::Full {
+            self.store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.segments = Arc::new(next_segments);
+        if clear_mem {
+            guard.mem.clear();
+            guard.mem_bytes = 0;
+            self.mem_empty.store(true, Ordering::Release);
+        }
+        guard.active_slot = next_slot;
+        guard.generation = next_gen;
+        guard.next_seg_id = next_seg_id;
+        guard.manifest_offset = manifest_offset;
+        guard.manifest_len = manifest_len;
+        guard.data_end = new_data_end;
+        guard.wal_end = new_data_end;
+        self.commit_seq.store(new_seq, Ordering::Release);
+        Ok(())
+    }
+
+    /// Flushes the in-memory WAL buffer into an immutable compressed segment.
+    /// Caller MUST hold `self.write_mu`.
+    fn flush_mem_locked(&self) -> Result<(), HpqlError> {
+        let (tables_input, cur_seq) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if guard.mem.is_empty() {
+                return Ok(());
+            }
+            let mut tables = Vec::with_capacity(guard.mem.len());
+            for (name, map) in &guard.mem {
+                let mut entries = Vec::with_capacity(map.len());
+                for (k, versions) in map {
+                    entries.push((k.to_vec(), versions.latest().map(<[u8]>::to_vec)));
+                }
+                tables.push((name.clone(), TableEntries::Versioned(entries)));
+            }
+            (tables, self.commit_seq.load(Ordering::Acquire))
+        };
+        self.write_segment_locked(tables_input, true, cur_seq)
+    }
+
+    /// Appends table-grouped incremental ops to WAL (`HPW2`) and `MemTable` without cloning
+    /// table names per key or re-looking up the table map on every op.
+    /// Caller MUST hold `self.write_mu`.
+    fn commit_grouped_ops_locked(&self, grouped: GroupedWalOps) -> Result<(), HpqlError> {
+        if grouped.is_empty() {
+            return Ok(());
+        }
+        if self.writer_failed.load(Ordering::Acquire) {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".into(),
+            ));
+        }
+        let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
+        let wal_offset = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.wal_end
+        };
+
+        let frame = if self.cipher.is_none() {
+            // Unencrypted fast path: encode WAL2 header + flags + CRC32C + ops into ONE buffer
+            // with zero intermediate copies!
+            let mut est = 21 + grouped.len() * 32;
+            for (t, ops) in &grouped {
+                est += t.len() + ops.len() * 48;
+            }
+            let mut f = Vec::with_capacity(est);
+            f.extend_from_slice(WAL_MAGIC_V2);
+            f.extend_from_slice(&0u32.to_le_bytes()); // sealed_len placeholder
+            f.extend_from_slice(&next_seq.to_le_bytes());
+            f.push(0x00u8); // FLAG_RAW
+            f.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+            Self::encode_wal_grouped_into(&grouped, &mut f);
+            let sealed_len = u32::try_from(f.len() - 16)
+                .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
+            f[4..8].copy_from_slice(&sealed_len.to_le_bytes());
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&[0x00u8]);
+            crc.update(&(wal_offset + 16).to_le_bytes());
+            crc.update(&f[21..]);
+            f[17..21].copy_from_slice(&crc.finalize().to_le_bytes());
+            f
+        } else {
+            let raw_ops = Self::encode_wal_grouped(&grouped);
+            let sealed = seal_raw_uncompressed(&raw_ops, wal_offset + 16, self.cipher.as_ref())?;
+            let sealed_len = u32::try_from(sealed.len())
+                .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
+            let mut f = Vec::with_capacity(16 + sealed.len());
+            f.extend_from_slice(WAL_MAGIC_V2);
+            f.extend_from_slice(&sealed_len.to_le_bytes());
+            f.extend_from_slice(&next_seq.to_le_bytes());
+            f.extend_from_slice(&sealed);
+            f
+        };
+
+        let write_res = self.store.write_all_at(wal_offset, &frame).and_then(|()| {
+            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
+                self.store.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = write_res {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+        }
+
+        let should_flush = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let mut added_bytes = 0usize;
+            for (table, ops) in grouped {
+                let tbl_map = guard.mem.entry(table).or_default();
+                for (key, val) in ops {
+                    added_bytes = added_bytes
+                        .saturating_add(key.len() + val.as_ref().map_or(0, Vec::len) + 32);
+                    let kbox = key.into_boxed_slice();
+                    let vbox = val.map(Vec::into_boxed_slice);
+                    if let Some(versions) = tbl_map.get_mut(&kbox) {
+                        versions.push(next_seq, vbox);
+                    } else {
+                        tbl_map.insert(kbox, MemVersions::Single(next_seq, vbox));
+                    }
+                }
+            }
+            guard.mem_bytes = guard.mem_bytes.saturating_add(added_bytes);
+            guard.wal_end = wal_offset + frame.len() as u64;
+            self.mem_empty.store(false, Ordering::Release);
+            self.commit_seq.store(next_seq, Ordering::Release);
+            guard.mem_bytes >= self.mem_flush_bytes
+        };
+
+        if should_flush {
+            self.flush_mem_locked()?;
+        }
+        Ok(())
+    }
+
+    /// Appends incremental ops to WAL and `MemTable`; auto-flushes when `MemTable` exceeds threshold.
+    /// Caller MUST hold `self.write_mu`.
+    fn commit_ops_locked(&self, ops: Vec<WalOp>) -> Result<(), HpqlError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if self.writer_failed.load(Ordering::Acquire) {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".into(),
+            ));
+        }
+        let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
+        let wal_offset = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.wal_end
+        };
+
+        let raw_ops = Self::encode_wal_ops(&ops);
+        let sealed = seal_block(&raw_ops, wal_offset + 16, self.cipher.as_ref())?;
+        let sealed_len = u32::try_from(sealed.len())
+            .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
+        let mut frame = Vec::with_capacity(16 + sealed.len());
+        frame.extend_from_slice(WAL_MAGIC);
+        frame.extend_from_slice(&sealed_len.to_le_bytes());
+        frame.extend_from_slice(&next_seq.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+
+        let write_res = self.store.write_all_at(wal_offset, &frame).and_then(|()| {
+            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
+                self.store.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = write_res {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+        }
+
+        let should_flush = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            for (table, key, val) in ops {
+                guard.apply_mem_op(&table, key, val, next_seq);
+            }
+            guard.wal_end = wal_offset + frame.len() as u64;
+            self.mem_empty.store(false, Ordering::Release);
+            self.commit_seq.store(next_seq, Ordering::Release);
+            guard.mem_bytes >= self.mem_flush_bytes
+        };
+
+        if should_flush {
+            self.flush_mem_locked()?;
+        }
+        Ok(())
+    }
+
+    fn validate_tx_locked(&self, tx: &mut Transaction) -> Result<(), HpqlError> {
+        let cur_seq = self.commit_seq.load(Ordering::Acquire);
+        if tx
+            .revision
+            .as_ref()
+            .is_some_and(|(src, pinned)| Arc::ptr_eq(src, &self.commit_seq) && *pinned == cur_seq)
+        {
+            return Ok(());
+        }
+        let segments = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            Arc::clone(&guard.segments)
+        };
+        let reads = tx
+            .reads
+            .get_mut()
+            .map_err(|_| HpqlError::Storage("transaction read set lock poisoned".into()))?;
+        for read in reads.iter() {
+            match read {
+                TxRead::Key(table, key) => {
+                    let current = self.get_at(&segments, cur_seq, table, key)?;
+                    if !tx.snapshot.matches_value(table, key, current.as_deref())? {
+                        return Err(HpqlError::TransactionConflict);
+                    }
+                }
+                TxRead::Prefix(table, prefix) => {
+                    let live = self.scan_prefix_at(&segments, cur_seq, table, prefix)?;
+                    let snap = tx.snapshot.scan_prefix(table, prefix)?;
+                    if live != snap {
+                        return Err(HpqlError::TransactionConflict);
+                    }
+                }
+            }
+        }
+        // When `track_write_reads` is disabled, validate every written key directly on conflict.
+        if !tx.track_write_reads {
+            for (table, changes) in &tx.changes {
+                for key in changes.keys() {
+                    let current = self.get_at(&segments, cur_seq, table, key)?;
+                    if !tx.snapshot.matches_value(table, key, current.as_deref())? {
+                        return Err(HpqlError::TransactionConflict);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pinned MVCC snapshot view into [`PackedStorage`].
+struct PackedSnapshot {
+    inner: Arc<PackedInner>,
+    segments: Arc<Vec<Arc<Segment>>>,
+    read_seq: u64,
+}
+
+impl ReadView for PackedSnapshot {
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
+        self.inner.get_at(&self.segments, self.read_seq, table, key)
+    }
+
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.inner
+            .get_with_at(&self.segments, self.read_seq, table, key, visitor)
+    }
+
+    fn matches_value(
+        &self,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        self.inner
+            .matches_value_at(&self.segments, self.read_seq, table, key, expected)
+    }
+
+    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
+        self.inner
+            .scan_prefix_at(&self.segments, self.read_seq, table, prefix)
+    }
+
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        self.inner
+            .estimate_prefix_at(&self.segments, self.read_seq, table, prefix, cap)
+    }
+
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        self.inner
+            .walk_rows_at(&self.segments, self.read_seq, scan, visitor)
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.inner.walk_prefix_raw_at(
+            &self.segments,
+            self.read_seq,
+            table,
+            prefix,
+            reverse,
+            visitor,
+        )
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        self.inner
+            .prefix_exists_at(&self.segments, self.read_seq, table, prefix)
+    }
+
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        self.inner
+            .row_count_at(&self.segments, self.read_seq, table)
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
+        self.scan_prefix(table, &[])
+    }
+
+    fn visit_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        visitor: &mut crate::Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.inner
+            .visit_prefix_at(&self.segments, self.read_seq, table, prefix, visitor)
+    }
+
+    fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
+        self.visit_prefix(table, &[], visitor)
+    }
+}
+
+/// High-performance single-file block-compressed LSM [`StorageEngine`].
+#[derive(Debug)]
+pub struct PackedStorage {
+    inner: Arc<PackedInner>,
+}
+
+impl Drop for PackedStorage {
+    fn drop(&mut self) {
+        // Mirror SQLite WAL automatic checkpoint-on-close: when the last handle drops cleanly
+        // with a substantial pending WAL (>= 256 KiB), flush it into a compact compressed
+        // segment so the next process opens instantaneously with zero WAL replay RAM.
+        const CLEAN_CLOSE_WAL_THRESHOLD: usize = 256 * 1024;
+        if Arc::strong_count(&self.inner) == 1
+            && !self.inner.mem_empty.load(Ordering::Acquire)
+            && !self.inner.writer_failed.load(Ordering::Acquire)
+            && !self.inner.defer_manifest.load(Ordering::Acquire)
+        {
+            let should_flush = self
+                .inner
+                .state
+                .read()
+                .is_ok_and(|g| g.mem_bytes >= CLEAN_CLOSE_WAL_THRESHOLD);
+            if should_flush {
+                let _ = self.flush();
+            }
+        }
+        // Ensure buffered WAL writes are persisted on clean close.
+        let dur = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
+        if dur != Durability::None && !self.inner.writer_failed.load(Ordering::Acquire) {
+            let _ = self.inner.store.sync_data();
+        }
+    }
+}
+
+impl PackedStorage {
+    /// Creates an ephemeral in-memory `PackedStorage` instance.
+    pub fn in_memory() -> Result<Self, HpqlError> {
+        Self::in_memory_with_cache(DEFAULT_BLOCK_CACHE_BYTES)
+    }
+
+    /// Creates an ephemeral in-memory `PackedStorage` with an explicit block cache byte limit.
+    pub fn in_memory_with_cache(cache_bytes: usize) -> Result<Self, HpqlError> {
+        let store = BackingStore::Memory(RwLock::new(Vec::new()));
+        let inner = Self::init_new(store, KeySource::None, cache_bytes, Durability::Normal)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Opens or creates an **unencrypted** `HPQLPK1` database file (still CRC32C-checksummed!).
+    pub fn open_unencrypted(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::None,
+            cache_bytes,
+            durability,
+            create_if_missing,
+        )
+    }
+
+    /// Opens or creates an **encrypted** `HPQLPKE1` database file using a 256-bit [`MasterKey`].
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::Key(key),
+            cache_bytes,
+            durability,
+            create_if_missing,
+        )
+    }
+
+    /// Opens or creates a **passphrase-protected** `HPQLPKE1` database file (`Argon2id` KDF).
+    pub fn open_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &[u8],
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::Passphrase(passphrase),
+            cache_bytes,
+            durability,
+            create_if_missing,
+        )
+    }
+
+    /// Returns the active commit durability mode.
+    #[must_use]
+    pub fn durability(&self) -> Durability {
+        Durability::from_u8(self.inner.durability.load(Ordering::Acquire))
+    }
+
+    /// Updates the commit durability mode for subsequent writes.
+    pub fn set_durability(&self, durability: Durability) {
+        self.inner
+            .durability
+            .store(durability.to_u8(), Ordering::Release);
+    }
+
+    /// Flushes any pending in-memory WAL entries into a compressed sorted segment.
+    pub fn flush(&self) -> Result<(), HpqlError> {
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner.flush_mem_locked()
+    }
+
+    /// Ensures all previously written data is synced to durable storage.
+    pub fn sync_durable(&self) -> Result<(), HpqlError> {
+        self.inner
+            .store
+            .sync_data()
+            .map_err(|e| HpqlError::Storage(format!("storage sync failed: {e}")))
+    }
+
+    /// Controls whether intermediate bulk segment writes defer manifest serialization and
+    /// superblock flips until [`Self::publish_deferred_manifest`] (or the final segment write).
+    pub fn set_bulk_defer_manifest(&self, defer: bool) {
+        self.inner.defer_manifest.store(defer, Ordering::Release);
+    }
+
+    /// Publishes any segments written while `defer_manifest` was enabled by writing one manifest
+    /// and atomically flipping the A/B superblock.
+    pub fn publish_deferred_manifest(&self) -> Result<(), HpqlError> {
+        self.inner.defer_manifest.store(false, Ordering::Release);
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let (manifest_offset, segments, prev_slot, prev_gen, next_seg_id, cur_seq) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                guard.wal_end,
+                Arc::clone(&guard.segments),
+                guard.active_slot,
+                guard.generation,
+                guard.next_seg_id,
+                self.inner.commit_seq.load(Ordering::Acquire),
+            )
+        };
+        let manifest_raw = encode_manifest(&segments);
+        let manifest_sealed =
+            seal_block(&manifest_raw, manifest_offset, self.inner.cipher.as_ref())?;
+        let manifest_len = u32::try_from(manifest_sealed.len())
+            .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+        self.inner
+            .store
+            .write_all_at(manifest_offset, &manifest_sealed)
+            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+
+        let new_data_end = manifest_offset + u64::from(manifest_len);
+        let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
+        if durability != Durability::None {
+            self.inner
+                .store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("manifest sync failed: {e}")))?;
+        }
+        let next_slot = prev_slot ^ 1;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+        let sb = Superblock {
+            generation: next_gen,
+            manifest_offset,
+            manifest_len,
+            next_seg_id,
+            data_end: new_data_end,
+            wal_start: new_data_end,
+            commit_seq: cur_seq,
+        };
+        let sb_sealed = seal_superblock(
+            &sb,
+            &self.inner.db_id,
+            next_slot,
+            self.inner.sb_cipher.as_ref(),
+        )?;
+        self.inner
+            .store
+            .write_all_at(slot_offset(next_slot), &sb_sealed)
+            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if durability == Durability::Full {
+            self.inner
+                .store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        }
+        let mut guard = self
+            .inner
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.active_slot = next_slot;
+        guard.generation = next_gen;
+        guard.manifest_offset = manifest_offset;
+        guard.manifest_len = manifest_len;
+        guard.data_end = new_data_end;
+        guard.wal_end = new_data_end;
+        Ok(())
+    }
+
+    /// Offline crash-safe compaction: merges all segments and WAL into one optimal-density
+    /// single-segment file via atomic sibling rename, reclaiming all tombstones and slack space.
+    pub fn compact_unencrypted(path: impl AsRef<Path>) -> Result<bool, HpqlError> {
+        Self::compact_file(path.as_ref(), KeySource::None)
+    }
+
+    /// Offline crash-safe compaction for a key-encrypted `HPQLPKE1` database file.
+    pub fn compact_encrypted(path: impl AsRef<Path>, key: &MasterKey) -> Result<bool, HpqlError> {
+        Self::compact_file(path.as_ref(), KeySource::Key(key))
+    }
+
+    /// Offline crash-safe compaction for a passphrase-protected `HPQLPKE1` database file.
+    pub fn compact_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &[u8],
+    ) -> Result<bool, HpqlError> {
+        Self::compact_file(path.as_ref(), KeySource::Passphrase(passphrase))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn compact_file(path: &Path, key_source: KeySource<'_>) -> Result<bool, HpqlError> {
+        let old_len = std::fs::metadata(path)
+            .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?
+            .len();
+        // Use 0-byte BlockCache during sequential uncached compaction so peak RSS stays minimal!
+        let src = Self::open_internal(
+            path,
+            match key_source {
+                KeySource::None => KeySource::None,
+                KeySource::Key(k) => KeySource::Key(k),
+                KeySource::Passphrase(p) => KeySource::Passphrase(p),
+            },
+            0,
+            Durability::Normal,
+            false,
+        )?;
+
+        // Extract per-table segments so each table's source metadata can be dropped the instant
+        // it finishes compacting (peak RAM = max(src, dst) instead of src + dst!).
+        let (mut per_table_segs, num_segs, cur_seq, all_table_names) = {
+            let mut guard = src
+                .inner
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let old_segs = std::mem::replace(&mut guard.segments, Arc::new(Vec::new()));
+            let num_segs = old_segs.len();
+            let mut names: BTreeSet<String> = BTreeSet::new();
+            let mut by_table: HashMap<String, Vec<(usize, TableSegment)>> = HashMap::new();
+            match Arc::try_unwrap(old_segs) {
+                Ok(vec_segs) => {
+                    for (seg_idx, seg_arc) in vec_segs.into_iter().enumerate() {
+                        match Arc::try_unwrap(seg_arc) {
+                            Ok(seg) => {
+                                for (name, tbl) in seg.tables {
+                                    if !tbl.is_empty() {
+                                        names.insert(name.clone());
+                                        by_table.entry(name).or_default().push((seg_idx, tbl));
+                                    }
+                                }
+                            }
+                            Err(seg_arc) => {
+                                for (name, tbl) in &seg_arc.tables {
+                                    if !tbl.is_empty() {
+                                        names.insert(name.clone());
+                                        by_table
+                                            .entry(name.clone())
+                                            .or_default()
+                                            .push((seg_idx, tbl.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(old_segs) => {
+                    for (seg_idx, seg) in old_segs.iter().enumerate() {
+                        for (name, tbl) in &seg.tables {
+                            if !tbl.is_empty() {
+                                names.insert(name.clone());
+                                by_table
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .push((seg_idx, tbl.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            for name in guard.mem.keys() {
+                names.insert(name.clone());
+            }
+            (
+                by_table,
+                num_segs,
+                src.inner.commit_seq.load(Ordering::Acquire),
+                names,
+            )
+        };
+
+        let tmp_path = sibling_temp_path(path);
+        let _ = std::fs::remove_file(&tmp_path);
+        let dst = Self::open_internal(&tmp_path, key_source, 0, Durability::Normal, true)?;
+
+        // Stream tables on the calling thread with reusable zero-alloc ReusableBlockCursor,
+        // zero-alloc index min-heap, streaming BloomFilter, and 64 KiB batched writes so ZERO
+        // extra allocator thread arenas are created!
+        let next_file_off = Mutex::new(DATA_START_OFFSET);
+        let table_names: Vec<String> = all_table_names.into_iter().collect();
+
+        let compact_one_table = |name: String,
+                                 mut tbl_segs: Vec<(usize, TableSegment)>|
+         -> Result<Option<(String, TableSegment)>, HpqlError> {
+            let target_bytes = target_block_bytes_for_table(&name);
+            let mem_entries = {
+                let guard = src
+                    .inner
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                PackedInner::collect_mem_prefix_from_state(&guard, cur_seq, &name, &[])
+            };
+            let want_bloom = table_uses_bloom(&name);
+
+            // FAST PATH: If all source segments for this table have zero tombstones, zero
+            // memtable overrides, and strictly disjoint key ranges (`seg[i].last < seg[i+1].first`),
+            // pass pre-compressed blocks straight through with ZERO BlockBuilder & ZERO LZ4 compression!
+            if mem_entries.is_empty()
+                && !tbl_segs.is_empty()
+                && tbl_segs
+                    .iter()
+                    .all(|(_, t)| !t.has_tombstones && !t.is_empty())
+            {
+                tbl_segs.sort_by(|a, b| a.1.first_key_0().cmp(b.1.first_key_0()));
+                let strictly_disjoint = tbl_segs
+                    .windows(2)
+                    .all(|w| w[0].1.table_last_key() < w[1].1.first_key_0());
+                if strictly_disjoint {
+                    let est_live: usize = tbl_segs
+                        .iter()
+                        .map(|(_, t)| usize::try_from(t.live_count).unwrap_or(usize::MAX))
+                        .fold(0usize, usize::saturating_add);
+                    let total_blocks: usize = tbl_segs.iter().map(|(_, t)| t.num_blocks()).sum();
+                    let mut bloom = if want_bloom {
+                        BloomFilter::with_capacity(est_live)
+                    } else {
+                        BloomFilter::with_capacity(0)
+                    };
+                    let mut key_builder = KeyIndexBuilder::with_capacity(total_blocks);
+                    let mut fk_scratch: Vec<u8> = Vec::with_capacity(64);
+                    let mut block_offsets: Vec<u64> = Vec::with_capacity(total_blocks);
+                    let mut block_lens: Vec<u32> = Vec::with_capacity(total_blocks);
+                    let mut live_count = 0u64;
+                    let mut cursor_opt = want_bloom.then(|| ReusableBlockCursor::with_capacity(0));
+
+                    let overhead = if dst.inner.cipher.is_some() {
+                        hpql_crypto::NONCE_LEN + 1 + 16
+                    } else {
+                        5
+                    };
+                    let batch_flush_bytes: usize = 64 * 1024;
+                    let mut read_buf: Vec<u8> = Vec::with_capacity(target_bytes + 1024);
+                    let mut plain_buf: Vec<u8> = Vec::with_capacity(target_bytes + 512);
+                    let mut write_buf: Vec<u8> = Vec::with_capacity(batch_flush_bytes + 32 * 1024);
+                    let mut batch_start = {
+                        let total_est: u64 =
+                            tbl_segs.iter().map(|(_, t)| t.total_sealed_bytes()).sum();
+                        let mut off = next_file_off.lock().map_err(|_| {
+                            HpqlError::Storage("compact offset lock poisoned".into())
+                        })?;
+                        let start = *off;
+                        *off = start
+                            .checked_add(total_est)
+                            .ok_or_else(|| HpqlError::Storage("compact offset overflow".into()))?;
+                        start
+                    };
+                    let mut cur_off = batch_start;
+                    let mut prev_seg_last: &[u8] = &[];
+
+                    for (_, tbl) in &tbl_segs {
+                        live_count = live_count.saturating_add(tbl.live_count);
+                        for bi in 0..tbl.num_blocks() {
+                            if bi == 0 && !prev_seg_last.is_empty() {
+                                let sep = shortest_separator(prev_seg_last, tbl.first_key_0());
+                                key_builder.push(sep);
+                            } else if bi == 0 {
+                                key_builder.push(tbl.first_key_0());
+                            } else {
+                                tbl.keys.decode_key_into(bi, &mut fk_scratch);
+                                key_builder.push(&fk_scratch);
+                            }
+
+                            let handle = tbl.block_ref(bi);
+                            read_buf.resize(handle.len as usize, 0);
+                            src.inner
+                                .store
+                                .read_exact_at(handle.offset, &mut read_buf)
+                                .map_err(|e| {
+                                    HpqlError::Storage(format!(
+                                        "compact passthrough read failed at {}: {e}",
+                                        handle.offset
+                                    ))
+                                })?;
+
+                            let decrypted;
+                            let (flag, body): (u8, &[u8]) = if let Some(c) =
+                                src.inner.cipher.as_ref()
+                            {
+                                decrypted = c.decrypt_page(handle.offset, &read_buf)?;
+                                let (&flag, rest) = decrypted.split_first().ok_or_else(|| {
+                                    HpqlError::Storage("empty encrypted block".into())
+                                })?;
+                                (flag, rest)
+                            } else {
+                                if read_buf.len() < 5 {
+                                    return Err(HpqlError::Storage("truncated data block".into()));
+                                }
+                                let flag = read_buf[0];
+                                let expected_crc = u32::from_le_bytes([
+                                    read_buf[1],
+                                    read_buf[2],
+                                    read_buf[3],
+                                    read_buf[4],
+                                ]);
+                                let body = &read_buf[5..];
+                                let mut hasher = crc32fast::Hasher::new();
+                                hasher.update(&[flag]);
+                                hasher.update(&handle.offset.to_le_bytes());
+                                hasher.update(body);
+                                if hasher.finalize() != expected_crc {
+                                    return Err(HpqlError::Storage(format!(
+                                        "data block checksum mismatch at offset {} (corruption detected)",
+                                        handle.offset
+                                    )));
+                                }
+                                (flag, body)
+                            };
+
+                            if let Some(cur) = cursor_opt.as_mut() {
+                                cur.load_body(flag, body)?;
+                                while cur.is_valid() {
+                                    bloom.insert_key(cur.key());
+                                    cur.advance()?;
+                                }
+                            }
+
+                            let sealed_len = body.len() + overhead;
+                            let len_u32 = u32::try_from(sealed_len).map_err(|_| {
+                                HpqlError::Storage("block exceeds 4 GiB limit".into())
+                            })?;
+                            if let Some(c) = dst.inner.cipher.as_ref() {
+                                plain_buf.clear();
+                                plain_buf.push(flag);
+                                plain_buf.extend_from_slice(body);
+                                let enc = c.encrypt_page(cur_off, &plain_buf)?;
+                                write_buf.extend_from_slice(&enc);
+                            } else {
+                                write_buf.push(flag);
+                                let mut crc = crc32fast::Hasher::new();
+                                crc.update(&[flag]);
+                                crc.update(&cur_off.to_le_bytes());
+                                crc.update(body);
+                                write_buf.extend_from_slice(&crc.finalize().to_le_bytes());
+                                write_buf.extend_from_slice(body);
+                            }
+                            block_offsets.push(cur_off);
+                            block_lens.push(len_u32);
+                            cur_off += u64::from(len_u32);
+
+                            if write_buf.len() >= batch_flush_bytes {
+                                dst.inner
+                                    .store
+                                    .write_all_at(batch_start, &write_buf)
+                                    .map_err(|e| {
+                                        HpqlError::Storage(format!(
+                                            "compact passthrough write failed: {e}"
+                                        ))
+                                    })?;
+                                write_buf.clear();
+                                batch_start = cur_off;
+                            }
+                        }
+                        prev_seg_last = tbl.table_last_key();
+                    }
+                    if !write_buf.is_empty() {
+                        dst.inner
+                            .store
+                            .write_all_at(batch_start, &write_buf)
+                            .map_err(|e| {
+                                HpqlError::Storage(format!("compact passthrough write failed: {e}"))
+                            })?;
+                    }
+                    let last_key = tbl_segs.last().map_or(&[][..], |(_, t)| t.table_last_key());
+                    return Ok(Some((
+                        name,
+                        TableSegment::from_key_index(
+                            key_builder.finish(last_key),
+                            block_offsets,
+                            block_lens,
+                            bloom,
+                            live_count,
+                            false,
+                        ),
+                    )));
+                }
+            }
+
+            let mut sources: Vec<CompactCursor<'_>> = Vec::with_capacity(tbl_segs.len() + 1);
+            let mut est_live: usize = 0;
+            for (seg_idx, tbl) in &tbl_segs {
+                est_live =
+                    est_live.saturating_add(usize::try_from(tbl.live_count).unwrap_or(usize::MAX));
+                let c = CompactCursor::from_segment(&src.inner, tbl, *seg_idx, 0)?;
+                if c.peek_key().is_some() {
+                    sources.push(c);
+                }
+            }
+            if !mem_entries.is_empty() {
+                est_live = est_live.saturating_add(mem_entries.len());
+                sources.push(CompactCursor::from_mem(mem_entries, num_segs + 1));
+            }
+            if sources.is_empty() {
+                return Ok(None);
+            }
+            let mut builder = BlockBuilder::new();
+            let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+            let mut plain_buf = Vec::with_capacity(target_bytes + 512);
+            let mut last_key: Vec<u8> = Vec::new();
+            let mut prev_block_last_key: Vec<u8> = Vec::new();
+            let mut key_builder = KeyIndexBuilder::new();
+            let mut block_offsets: Vec<u64> = Vec::new();
+            let mut block_lens: Vec<u32> = Vec::new();
+            let mut bloom = if want_bloom {
+                BloomFilter::with_capacity(est_live)
+            } else {
+                BloomFilter::with_capacity(0)
+            };
+            let mut live_count = 0u64;
+
+            // Batched write arena (~64 KiB per flush => fewer pwrite syscalls & tiny RSS!).
+            let batch_flush_bytes: usize = 64 * 1024;
+            let mut pending_bodies: Vec<u8> = Vec::with_capacity(batch_flush_bytes + 16 * 1024);
+            let mut pending_meta: Vec<(u32, u32, u8)> = Vec::with_capacity(64);
+            let mut write_buf: Vec<u8> = Vec::with_capacity(batch_flush_bytes + 32 * 1024);
+
+            let mut heap = CompactIndexHeap::with_capacity(sources.len());
+            for (idx, c) in sources.iter().enumerate() {
+                if c.peek_key().is_some() {
+                    heap.push(idx, &sources);
+                }
+            }
+            let mut winner_key: Vec<u8> = Vec::with_capacity(64);
+
+            let overhead = if dst.inner.cipher.is_some() {
+                hpql_crypto::NONCE_LEN + 1 + 16
+            } else {
+                5
+            };
+            let flush_batch = |pending_bodies: &mut Vec<u8>,
+                               pending_meta: &mut Vec<(u32, u32, u8)>,
+                               write_buf: &mut Vec<u8>,
+                               plain_buf: &mut Vec<u8>,
+                               block_offsets: &mut Vec<u64>,
+                               block_lens: &mut Vec<u32>|
+             -> Result<(), HpqlError> {
+                if pending_meta.is_empty() {
+                    return Ok(());
+                }
+                let total_sealed: u64 = pending_meta
+                    .iter()
+                    .map(|&(_, blen, _)| (blen as usize + overhead) as u64)
+                    .sum();
+                let batch_start = {
+                    let mut off = next_file_off
+                        .lock()
+                        .map_err(|_| HpqlError::Storage("compact offset lock poisoned".into()))?;
+                    let cur = *off;
+                    *off = cur
+                        .checked_add(total_sealed)
+                        .ok_or_else(|| HpqlError::Storage("compact offset overflow".into()))?;
+                    cur
+                };
+                write_buf.clear();
+                let mut cur_off = batch_start;
+                for &(boff, blen, flag) in pending_meta.iter() {
+                    let body = &pending_bodies[boff as usize..boff as usize + blen as usize];
+                    let sealed_len = body.len() + overhead;
+                    let len_u32 = u32::try_from(sealed_len)
+                        .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+                    if let Some(c) = dst.inner.cipher.as_ref() {
+                        plain_buf.clear();
+                        plain_buf.push(flag);
+                        plain_buf.extend_from_slice(body);
+                        let enc = c.encrypt_page(cur_off, plain_buf)?;
+                        write_buf.extend_from_slice(&enc);
+                    } else {
+                        write_buf.push(flag);
+                        let mut crc = crc32fast::Hasher::new();
+                        crc.update(&[flag]);
+                        crc.update(&cur_off.to_le_bytes());
+                        crc.update(body);
+                        write_buf.extend_from_slice(&crc.finalize().to_le_bytes());
+                        write_buf.extend_from_slice(body);
+                    }
+                    block_offsets.push(cur_off);
+                    block_lens.push(len_u32);
+                    cur_off += u64::from(len_u32);
+                }
+                dst.inner
+                    .store
+                    .write_all_at(batch_start, write_buf)
+                    .map_err(|e| HpqlError::Storage(format!("compact block write failed: {e}")))?;
+                pending_bodies.clear();
+                pending_meta.clear();
+                Ok(())
+            };
+
+            let push_built_block = |builder: &mut BlockBuilder,
+                                    comp_buf: &mut Vec<u8>,
+                                    key_builder: &mut KeyIndexBuilder,
+                                    prev_block_last_key: &mut Vec<u8>,
+                                    pending_bodies: &mut Vec<u8>,
+                                    pending_meta: &mut Vec<(u32, u32, u8)>,
+                                    write_buf: &mut Vec<u8>,
+                                    plain_buf: &mut Vec<u8>,
+                                    block_offsets: &mut Vec<u64>,
+                                    block_lens: &mut Vec<u32>|
+             -> Result<(), HpqlError> {
+                let (fk, raw) = builder.finish_borrow();
+                let sep = shortest_separator(prev_block_last_key, fk);
+                key_builder.push(sep);
+                let (flag, body) = compress_block_into(raw, comp_buf);
+                let boff = u32::try_from(pending_bodies.len()).unwrap_or(u32::MAX);
+                let blen = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                pending_bodies.extend_from_slice(body);
+                pending_meta.push((boff, blen, flag));
+                prev_block_last_key.clear();
+                prev_block_last_key.extend_from_slice(builder.last_key());
+                builder.reset();
+                if pending_bodies.len() >= batch_flush_bytes {
+                    flush_batch(
+                        pending_bodies,
+                        pending_meta,
+                        write_buf,
+                        plain_buf,
+                        block_offsets,
+                        block_lens,
+                    )?;
+                }
+                Ok(())
+            };
+
+            while let Some(top_idx) = heap.pop(&sources) {
+                winner_key.clear();
+                if let Some(k) = sources[top_idx].peek_key() {
+                    winner_key.extend_from_slice(k);
+                } else {
+                    continue;
+                }
+                if let Some(val) = sources[top_idx].peek_val() {
+                    if !builder.is_empty()
+                        && builder.estimated_size() + winner_key.len() + val.len() + 16
+                            > target_bytes
+                    {
+                        push_built_block(
+                            &mut builder,
+                            &mut comp_buf,
+                            &mut key_builder,
+                            &mut prev_block_last_key,
+                            &mut pending_bodies,
+                            &mut pending_meta,
+                            &mut write_buf,
+                            &mut plain_buf,
+                            &mut block_offsets,
+                            &mut block_lens,
+                        )?;
+                    }
+                    if want_bloom {
+                        bloom.insert_key(&winner_key);
+                    }
+                    builder.add(&winner_key, Some(val));
+                    last_key.clear();
+                    last_key.extend_from_slice(&winner_key);
+                    live_count += 1;
+                }
+                sources[top_idx].advance()?;
+                if sources[top_idx].peek_key().is_some() {
+                    heap.push(top_idx, &sources);
+                }
+                while let Some(next_idx) = heap.peek()
+                    && sources[next_idx].peek_key() == Some(winner_key.as_slice())
+                {
+                    let dup_idx = heap.pop(&sources).expect("peeked index");
+                    sources[dup_idx].advance()?;
+                    if sources[dup_idx].peek_key().is_some() {
+                        heap.push(dup_idx, &sources);
+                    }
+                }
+            }
+            if !builder.is_empty() {
+                push_built_block(
+                    &mut builder,
+                    &mut comp_buf,
+                    &mut key_builder,
+                    &mut prev_block_last_key,
+                    &mut pending_bodies,
+                    &mut pending_meta,
+                    &mut write_buf,
+                    &mut plain_buf,
+                    &mut block_offsets,
+                    &mut block_lens,
+                )?;
+            }
+            flush_batch(
+                &mut pending_bodies,
+                &mut pending_meta,
+                &mut write_buf,
+                &mut plain_buf,
+                &mut block_offsets,
+                &mut block_lens,
+            )?;
+            if block_offsets.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((
+                name,
+                TableSegment::from_key_index(
+                    key_builder.finish(&last_key),
+                    block_offsets,
+                    block_lens,
+                    bloom,
+                    live_count,
+                    false,
+                ),
+            )))
+        };
+
+        // Stream single-threaded so glibc never allocates permanent extra per-thread arenas.
+        let mut table_map: HashMap<String, TableSegment> =
+            HashMap::with_capacity(table_names.len());
+        for name in table_names {
+            let tbl_segs = per_table_segs.remove(&name).unwrap_or_default();
+            if let Some((k, v)) = compact_one_table(name, tbl_segs)? {
+                table_map.insert(k, v);
+            }
+        }
+        let cursor = *next_file_off
+            .lock()
+            .map_err(|_| HpqlError::Storage("compact offset lock poisoned".into()))?;
+        drop(src);
+
+        let next_segments: Vec<Arc<Segment>> = if table_map.is_empty() {
+            Vec::new()
+        } else {
+            vec![Arc::new(Segment {
+                id: 1,
+                tables: table_map,
+            })]
+        };
+        let manifest_offset = cursor;
+        let manifest_raw = encode_manifest(&next_segments);
+        let manifest_sealed =
+            seal_block(&manifest_raw, manifest_offset, dst.inner.cipher.as_ref())?;
+        let manifest_len = u32::try_from(manifest_sealed.len())
+            .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+        dst.inner
+            .store
+            .write_all_at(manifest_offset, &manifest_sealed)
+            .map_err(|e| HpqlError::Storage(format!("compact manifest write failed: {e}")))?;
+        let new_data_end = manifest_offset + u64::from(manifest_len);
+
+        dst.inner
+            .store
+            .sync_data()
+            .map_err(|e| HpqlError::Storage(format!("compact data sync failed: {e}")))?;
+
+        let sb = Superblock {
+            generation: 2,
+            manifest_offset,
+            manifest_len,
+            next_seg_id: if next_segments.is_empty() { 1 } else { 2 },
+            data_end: new_data_end,
+            wal_start: new_data_end,
+            commit_seq: cur_seq.max(1),
+        };
+        let sb_sealed = seal_superblock(&sb, &dst.inner.db_id, 1, dst.inner.sb_cipher.as_ref())?;
+        dst.inner
+            .store
+            .write_all_at(slot_offset(1), &sb_sealed)
+            .map_err(|e| HpqlError::Storage(format!("compact superblock write failed: {e}")))?;
+        dst.inner
+            .store
+            .sync_all()
+            .map_err(|e| HpqlError::Storage(format!("compact sync failed: {e}")))?;
+        let new_len = dst
+            .inner
+            .store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("compact len failed: {e}")))?;
+        drop(dst);
+
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(new_len < old_len)
+    }
+
+    fn open_internal(
+        path: &Path,
+        key_source: KeySource<'_>,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        let (file, created) = open_locked(path, create_if_missing)
+            .map_err(|e| HpqlError::Storage(format!("failed to open `{}`: {e}", path.display())))?;
+        let store = BackingStore::File {
+            file,
+            #[cfg(not(unix))]
+            io_mu: Mutex::new(()),
+        };
+        let inner = if created {
+            let inner = Self::init_new(store, key_source, cache_bytes, durability)?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            inner
+        } else {
+            Self::open_existing(store, key_source, cache_bytes, durability)?
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    fn init_new(
+        store: BackingStore,
+        key_source: KeySource<'_>,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<PackedInner, HpqlError> {
+        let db_id = random_db_id()?;
+        let encrypted = key_source.is_encrypted();
+        let ciphers = key_source
+            .resolve_ciphers(db_id)
+            .map_err(|e| HpqlError::Crypto(e.to_string()))?;
+        let (cipher, sb_cipher) = match ciphers {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
+        };
+
+        let mut prefix = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(12_288)];
+        let magic = if encrypted { MAGIC_ENC } else { MAGIC_PLAIN };
+        prefix[0..8].copy_from_slice(magic);
+        prefix[8..24].copy_from_slice(&db_id);
+        let hdr_crc = crc32fast::hash(&prefix[0..24]);
+        prefix[24..28].copy_from_slice(&hdr_crc.to_le_bytes());
+
+        let sb = Superblock {
+            generation: 1,
+            manifest_offset: 0,
+            manifest_len: 0,
+            next_seg_id: 1,
+            data_end: DATA_START_OFFSET,
+            wal_start: DATA_START_OFFSET,
+            commit_seq: 0,
+        };
+        let sb_sealed = seal_superblock(&sb, &db_id, 0, sb_cipher.as_ref())?;
+        let slot_a = usize::try_from(SLOT_A_OFFSET).unwrap_or(4096);
+        prefix[slot_a..slot_a + sb_sealed.len()].copy_from_slice(&sb_sealed);
+
+        store
+            .write_all_at(0, &prefix)
+            .map_err(|e| HpqlError::Storage(format!("header init write failed: {e}")))?;
+        if durability != Durability::None {
+            store
+                .sync_all()
+                .map_err(|e| HpqlError::Storage(format!("header init sync failed: {e}")))?;
+        }
+
+        let row_cache_bytes = (cache_bytes * 2 / 7).min(1_179_648);
+        let block_cache_bytes = cache_bytes.saturating_sub(row_cache_bytes);
+        Ok(PackedInner {
+            store,
+            db_id,
+            cipher,
+            sb_cipher,
+            cache: BlockCache::new(block_cache_bytes),
+            row_cache: RowCache::new(row_cache_bytes),
+            state: RwLock::new(MutableState {
+                segments: Arc::new(Vec::new()),
+                mem: HashMap::new(),
+                mem_bytes: 0,
+                active_slot: 0,
+                generation: 1,
+                next_seg_id: 1,
+                manifest_offset: 0,
+                manifest_len: 0,
+                data_end: DATA_START_OFFSET,
+                wal_end: DATA_START_OFFSET,
+            }),
+            write_mu: Mutex::new(()),
+            commit_seq: Arc::new(AtomicU64::new(0)),
+            mem_empty: AtomicBool::new(true),
+            durability: AtomicU8::new(durability.to_u8()),
+            defer_manifest: AtomicBool::new(false),
+            mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            writer_failed: AtomicBool::new(false),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_existing(
+        store: BackingStore,
+        key_source: KeySource<'_>,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<PackedInner, HpqlError> {
+        let file_len = store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
+        if file_len < DATA_START_OFFSET {
+            return Err(HpqlError::Storage(
+                "truncated packed database header or superblock".into(),
+            ));
+        }
+
+        let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
+        store
+            .read_exact_at(0, &mut header)
+            .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
+        let magic = &header[0..8];
+        let is_encrypted_file = if magic == MAGIC_ENC {
+            true
+        } else if magic == MAGIC_PLAIN {
+            false
+        } else if magic == b"HPQLENC1" || magic == b"HPQLENC2" {
+            return Err(HpqlError::Storage(
+                "database uses legacy HPQLENC format (open with RedbStorage or migrate)".into(),
+            ));
+        } else {
+            return Err(HpqlError::Storage("invalid packed database header".into()));
+        };
+
+        if is_encrypted_file && !key_source.is_encrypted() {
+            return Err(HpqlError::Storage(
+                "database is encrypted; supply a master key or passphrase to open it".into(),
+            ));
+        }
+        if !is_encrypted_file && key_source.is_encrypted() {
+            return Err(HpqlError::Storage(
+                "database is unencrypted; open without an encryption key or passphrase".into(),
+            ));
+        }
+
+        let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+        if crc32fast::hash(&header[0..24]) != expected_crc || header[28..].iter().any(|&b| b != 0) {
+            return Err(HpqlError::Storage(
+                "corrupt packed database header checksum".into(),
+            ));
+        }
+
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&header[8..24]);
+        let ciphers = key_source
+            .resolve_ciphers(db_id)
+            .map_err(|e| HpqlError::Crypto(e.to_string()))?;
+        let (cipher, sb_cipher) = match ciphers {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
+        };
+
+        let sb_len = if is_encrypted_file {
+            SB_ENC_SEALED_LEN
+        } else {
+            SB_PLAIN_SEALED_LEN
+        };
+        let mut primary_buf = vec![0u8; sb_len];
+        let mut backup_buf = vec![0u8; sb_len];
+        store
+            .read_exact_at(SLOT_A_OFFSET, &mut primary_buf)
+            .map_err(|e| HpqlError::Storage(format!("failed to read superblock A: {e}")))?;
+        store
+            .read_exact_at(SLOT_B_OFFSET, &mut backup_buf)
+            .map_err(|e| HpqlError::Storage(format!("failed to read superblock B: {e}")))?;
+
+        let sb_a = unseal_superblock(&primary_buf, &db_id, 0, sb_cipher.as_ref());
+        let sb_b = unseal_superblock(&backup_buf, &db_id, 1, sb_cipher.as_ref());
+        let (active_slot, sb) = match (sb_a, sb_b) {
+            (Some(a), Some(b)) => {
+                if b.generation > a.generation {
+                    (1u8, b)
+                } else {
+                    (0u8, a)
+                }
+            }
+            (Some(a), None) => (0u8, a),
+            (None, Some(b)) => (1u8, b),
+            (None, None) => {
+                return Err(HpqlError::Storage(
+                    "superblock authentication/checksum failed (wrong key/passphrase or corruption)"
+                        .into(),
+                ));
+            }
+        };
+
+        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
+            return Err(HpqlError::Storage(
+                "packed database truncated below committed data boundary".into(),
+            ));
+        }
+
+        let segments = if sb.manifest_len > 0 {
+            let m_raw = {
+                let mut m_sealed = vec![0u8; sb.manifest_len as usize];
+                store
+                    .read_exact_at(sb.manifest_offset, &mut m_sealed)
+                    .map_err(|e| HpqlError::Storage(format!("failed to read manifest: {e}")))?;
+                unseal_raw(&m_sealed, sb.manifest_offset, cipher.as_ref())?
+            };
+            decode_manifest(&m_raw)?
+        } else {
+            Vec::new()
+        };
+
+        let mut state = MutableState {
+            segments: Arc::new(segments),
+            mem: HashMap::new(),
+            mem_bytes: 0,
+            active_slot,
+            generation: sb.generation,
+            next_seg_id: sb.next_seg_id,
+            manifest_offset: sb.manifest_offset,
+            manifest_len: sb.manifest_len,
+            data_end: sb.data_end,
+            wal_end: sb.wal_start,
+        };
+        let mut commit_seq = sb.commit_seq;
+
+        // Replay committed WAL frames after `sb.wal_start`; cleanly truncate any torn trailing frame.
+        let mut cursor = sb.wal_start;
+        let mut sealed_buf: Vec<u8> = Vec::new();
+        while cursor + 16 <= file_len {
+            let mut fhdr = [0u8; 16];
+            if store.read_exact_at(cursor, &mut fhdr).is_err() {
+                break;
+            }
+            let is_v2 = &fhdr[0..4] == WAL_MAGIC_V2;
+            if !is_v2 && &fhdr[0..4] != WAL_MAGIC {
+                break;
+            }
+            let sealed_len = u32::from_le_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]) as usize;
+            let frame_seq = u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
+            let frame_end = cursor.saturating_add(16).saturating_add(sealed_len as u64);
+            if frame_end > file_len || frame_seq <= commit_seq {
+                break;
+            }
+            sealed_buf.resize(sealed_len, 0);
+            if store.read_exact_at(cursor + 16, &mut sealed_buf).is_err() {
+                break;
+            }
+            let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher.as_ref()) else {
+                // If bytes remain after this frame, this is mid-WAL corruption -> fail closed.
+                if frame_end < file_len {
+                    return Err(HpqlError::Storage(
+                        "WAL frame integrity verification failed (corruption or tampering)".into(),
+                    ));
+                }
+                break;
+            };
+            if is_v2 {
+                // Decode WAL2 directly into `state.mem` without allocating an intermediate Vec.
+                let err = || HpqlError::Storage("corrupt WAL v2 frame".into());
+                let (table_count, mut input) = decode_varint(&raw_ops).ok_or_else(err)?;
+                for _ in 0..table_count {
+                    let (tlen, r) = decode_varint(input).ok_or_else(err)?;
+                    if r.len() < tlen {
+                        return Err(err());
+                    }
+                    let (tbytes, r) = r.split_at(tlen);
+                    let table = std::str::from_utf8(tbytes).map_err(|_| err())?;
+                    let (op_count, mut rest) = decode_varint(r).ok_or_else(err)?;
+                    for _ in 0..op_count {
+                        let (klen, r2) = decode_varint(rest).ok_or_else(err)?;
+                        if r2.len() < klen {
+                            return Err(err());
+                        }
+                        let (kbytes, r2) = r2.split_at(klen);
+                        let (vtag, r2) = decode_varint(r2).ok_or_else(err)?;
+                        let (val, r2) = if vtag == 0 {
+                            (None, r2)
+                        } else {
+                            let vlen = vtag - 1;
+                            if r2.len() < vlen {
+                                return Err(err());
+                            }
+                            let (vbytes, tail) = r2.split_at(vlen);
+                            (Some(vbytes), tail)
+                        };
+                        state.apply_mem_op_replay(table, kbytes, val, frame_seq);
+                        rest = r2;
+                    }
+                    input = rest;
+                }
+                if !input.is_empty() {
+                    return Err(err());
+                }
+            } else {
+                let ops = PackedInner::decode_wal_ops(&raw_ops)?;
+                for (table, key, val) in ops {
+                    state.apply_mem_op_replay(&table, &key, val.as_deref(), frame_seq);
+                }
+            }
+            commit_seq = frame_seq;
+            cursor = frame_end;
+        }
+        state.wal_end = cursor;
+        if cursor < file_len {
+            // Reclaim uncommitted/torn trailing bytes after crash.
+            store
+                .set_len(cursor)
+                .map_err(|e| HpqlError::Storage(format!("WAL tail truncate failed: {e}")))?;
+        }
+        let mem_empty = state.mem.is_empty();
+
+        let row_cache_bytes = (cache_bytes * 2 / 7).min(1_179_648);
+        let block_cache_bytes = cache_bytes.saturating_sub(row_cache_bytes);
+        Ok(PackedInner {
+            store,
+            db_id,
+            cipher,
+            sb_cipher,
+            cache: BlockCache::new(block_cache_bytes),
+            row_cache: RowCache::new(row_cache_bytes),
+            state: RwLock::new(state),
+            write_mu: Mutex::new(()),
+            commit_seq: Arc::new(AtomicU64::new(commit_seq)),
+            mem_empty: AtomicBool::new(mem_empty),
+            durability: AtomicU8::new(durability.to_u8()),
+            defer_manifest: AtomicBool::new(false),
+            mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            writer_failed: AtomicBool::new(false),
+        })
+    }
+
+    fn current_view(&self) -> Result<(SegmentList, u64), HpqlError> {
+        let seq = self.inner.commit_seq.load(Ordering::Acquire);
+        let segs = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            Arc::clone(&guard.segments)
+        };
+        Ok((segs, seq))
+    }
+}
+
+/// Zero-allocation binary min-heap of source indices for K-way streaming compaction.
+/// Compares `sources[i].peek_key()` in place (higher `priority` wins on equal keys).
+struct CompactIndexHeap {
+    nodes: Vec<usize>,
+}
+
+impl CompactIndexHeap {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn is_better(a: usize, b: usize, sources: &[CompactCursor<'_>]) -> bool {
+        let ka = sources[a].peek_key().unwrap_or(&[]);
+        let kb = sources[b].peek_key().unwrap_or(&[]);
+        match ka.cmp(kb) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => {
+                sources[a].priority > sources[b].priority
+                    || (sources[a].priority == sources[b].priority && a > b)
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<usize> {
+        self.nodes.first().copied()
+    }
+
+    fn push(&mut self, src_idx: usize, sources: &[CompactCursor<'_>]) {
+        let mut i = self.nodes.len();
+        self.nodes.push(src_idx);
+        while i > 0 {
+            let parent = (i - 1) >> 1;
+            if Self::is_better(self.nodes[i], self.nodes[parent], sources) {
+                self.nodes.swap(i, parent);
+                i = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pop(&mut self, sources: &[CompactCursor<'_>]) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let top = self.nodes.swap_remove(0);
+        let n = self.nodes.len();
+        let mut i = 0usize;
+        loop {
+            let left = (i << 1) + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let best = if right < n && Self::is_better(self.nodes[right], self.nodes[left], sources)
+            {
+                right
+            } else {
+                left
+            };
+            if Self::is_better(self.nodes[best], self.nodes[i], sources) {
+                self.nodes.swap(i, best);
+                i = best;
+            } else {
+                break;
+            }
+        }
+        Some(top)
+    }
+}
+
+enum CompactSource<'a> {
+    Segment {
+        inner: &'a PackedInner,
+        tbl: &'a TableSegment,
+        next_block: usize,
+        cursor: ReusableBlockCursor,
+    },
+    Mem {
+        entries: MemPrefixEntries,
+        pos: usize,
+    },
+}
+
+struct CompactCursor<'a> {
+    source: CompactSource<'a>,
+    priority: usize,
+}
+
+impl<'a> CompactCursor<'a> {
+    fn from_segment(
+        inner: &'a PackedInner,
+        tbl: &'a TableSegment,
+        priority: usize,
+        raw_cap: usize,
+    ) -> Result<Self, HpqlError> {
+        let mut cursor = Self {
+            source: CompactSource::Segment {
+                inner,
+                tbl,
+                next_block: 0,
+                cursor: ReusableBlockCursor::with_capacity(raw_cap),
+            },
+            priority,
+        };
+        cursor.refill()?;
+        Ok(cursor)
+    }
+
+    fn from_mem(entries: MemPrefixEntries, priority: usize) -> Self {
+        Self {
+            source: CompactSource::Mem { entries, pos: 0 },
+            priority,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), HpqlError> {
+        let CompactSource::Segment {
+            inner,
+            tbl,
+            next_block,
+            cursor,
+        } = &mut self.source
+        else {
+            return Ok(());
+        };
+        while !cursor.is_valid() {
+            if *next_block >= tbl.num_blocks() {
+                break;
+            }
+            let handle = tbl.block_ref(*next_block);
+            *next_block += 1;
+            inner.load_block_into_cursor(handle, cursor)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn peek_key(&self) -> Option<&[u8]> {
+        match &self.source {
+            CompactSource::Segment { cursor, .. } => cursor.is_valid().then(|| cursor.key()),
+            CompactSource::Mem { entries, pos } => entries.get(*pos).map(|(k, _)| k.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn peek_val(&self) -> Option<&[u8]> {
+        match &self.source {
+            CompactSource::Segment { cursor, .. } => {
+                if cursor.is_valid() {
+                    cursor.val()
+                } else {
+                    None
+                }
+            }
+            CompactSource::Mem { entries, pos } => {
+                entries.get(*pos).and_then(|(_, v)| v.as_deref())
+            }
+        }
+    }
+
+    fn advance(&mut self) -> Result<(), HpqlError> {
+        match &mut self.source {
+            CompactSource::Segment { cursor, .. } => {
+                if !cursor.advance()? {
+                    self.refill()?;
+                }
+            }
+            CompactSource::Mem { entries, pos } => {
+                if *pos < entries.len() {
+                    *pos += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn seal_raw_uncompressed(
+    raw: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+) -> Result<Vec<u8>, HpqlError> {
+    const FLAG_RAW: u8 = 0x00;
+    if let Some(c) = cipher {
+        let mut plain = Vec::with_capacity(1 + raw.len());
+        plain.push(FLAG_RAW);
+        plain.extend_from_slice(raw);
+        c.encrypt_page(offset, &plain)
+    } else {
+        let mut out = Vec::with_capacity(5 + raw.len());
+        out.push(FLAG_RAW);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[FLAG_RAW]);
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(raw);
+        out.extend_from_slice(&hasher.finalize().to_le_bytes());
+        out.extend_from_slice(raw);
+        Ok(out)
+    }
+}
+
+fn unseal_raw(
+    sealed: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+) -> Result<Vec<u8>, HpqlError> {
+    let decrypted;
+    let (flag, body): (u8, &[u8]) = if let Some(c) = cipher {
+        decrypted = c.decrypt_page(offset, sealed)?;
+        let (&flag, rest) = decrypted
+            .split_first()
+            .ok_or_else(|| HpqlError::Storage("empty encrypted record".into()))?;
+        (flag, rest)
+    } else {
+        if sealed.len() < 5 {
+            return Err(HpqlError::Storage("truncated record".into()));
+        }
+        let flag = sealed[0];
+        let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
+        let body = &sealed[5..];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[flag]);
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(body);
+        if hasher.finalize() != expected_crc {
+            return Err(HpqlError::Storage(format!(
+                "record checksum mismatch at offset {offset} (corruption detected)"
+            )));
+        }
+        (flag, body)
+    };
+    if (flag & 0x01) != 0 {
+        lz4_flex::decompress_size_prepended(body)
+            .map_err(|e| HpqlError::Storage(format!("LZ4 decompression failed: {e}")))
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+fn sibling_temp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(|| "db".into(), std::ffi::OsStr::to_os_string);
+    name.push(".compact.tmp");
+    path.with_file_name(name)
+}
+
+impl ReadView for PackedStorage {
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.get_at(&segs, seq, table, key)
+    }
+
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.get_with_at(&segs, seq, table, key, visitor)
+    }
+
+    fn matches_value(
+        &self,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner
+            .matches_value_at(&segs, seq, table, key, expected)
+    }
+
+    fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.scan_prefix_at(&segs, seq, table, prefix)
+    }
+
+    fn estimate_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        cap: usize,
+    ) -> Result<Option<usize>, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner
+            .estimate_prefix_at(&segs, seq, table, prefix, cap)
+    }
+
+    fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.walk_rows_at(&segs, seq, scan, visitor)
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner
+            .walk_prefix_raw_at(&segs, seq, table, prefix, reverse, visitor)
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.prefix_exists_at(&segs, seq, table, prefix)
+    }
+
+    fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner.row_count_at(&segs, seq, table)
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
+        self.scan_prefix(table, &[])
+    }
+
+    fn visit_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        visitor: &mut crate::Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let (segs, seq) = self.current_view()?;
+        self.inner
+            .visit_prefix_at(&segs, seq, table, prefix, visitor)
+    }
+
+    fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
+        self.visit_prefix(table, &[], visitor)
+    }
+}
+
+impl StorageEngine for PackedStorage {
+    fn writer_healthy(&self) -> bool {
+        !self.inner.writer_failed.load(Ordering::Acquire)
+    }
+
+    fn begin_transaction(&self) -> Result<Transaction, HpqlError> {
+        let (segments, read_seq) = self.current_view()?;
+        let snap = PackedSnapshot {
+            inner: Arc::clone(&self.inner),
+            segments,
+            read_seq,
+        };
+        let mut tx = Transaction::new(Box::new(snap));
+        tx.revision = Some((Arc::clone(&self.inner.commit_seq), read_seq));
+        tx.track_write_reads = false;
+        Ok(tx)
+    }
+
+    fn commit(&self, mut tx: Transaction) -> Result<(), HpqlError> {
+        if !tx.has_writes() {
+            return Ok(());
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner.validate_tx_locked(&mut tx)?;
+        let mut grouped = Vec::with_capacity(tx.changes.len());
+        for (table, changes) in tx.changes {
+            let mut ops = Vec::with_capacity(changes.len());
+            for (key, slot) in changes {
+                ops.push((key, slot.value));
+            }
+            if !ops.is_empty() {
+                grouped.push((table, ops));
+            }
+        }
+        self.inner.commit_grouped_ops_locked(grouped)
+    }
+
+    fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner
+            .commit_ops_locked(vec![(table.to_owned(), key.to_vec(), Some(value.to_vec()))])
+    }
+
+    fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError> {
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let (segs, seq) = self.current_view()?;
+        let existed = self.inner.get_at(&segs, seq, table, key)?.is_some();
+        if existed {
+            self.inner
+                .commit_ops_locked(vec![(table.to_owned(), key.to_vec(), None)])?;
+        }
+        Ok(existed)
+    }
+
+    fn apply_batch(&self, ops: &[BatchOp]) -> Result<(), HpqlError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let mut converted = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                BatchOp::Put { table, key, value } => {
+                    converted.push((table.clone(), key.clone(), Some(value.clone())));
+                }
+                BatchOp::Delete { table, key } => {
+                    converted.push((table.clone(), key.clone(), None));
+                }
+            }
+        }
+        self.inner.commit_ops_locked(converted)
+    }
+
+    fn bulk_put_flat_sorted(
+        &self,
+        tables: Vec<(String, crate::FlatKvTable)>,
+    ) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, flat)| flat.is_empty()) {
+            return Ok(());
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner.flush_mem_locked()?;
+        let next_seq = self.inner.commit_seq.load(Ordering::Acquire) + 1;
+        let converted: TableEntriesInput = tables
+            .into_iter()
+            .map(|(name, flat)| (name, TableEntries::Flat(flat)))
+            .collect();
+        self.inner.write_segment_locked(converted, false, next_seq)
+    }
+
+    fn bulk_put_flat_sorted_ref(
+        &self,
+        tables: &[(&str, &crate::FlatKvTable)],
+    ) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, flat)| flat.is_empty()) {
+            return Ok(());
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner.flush_mem_locked()?;
+        let next_seq = self.inner.commit_seq.load(Ordering::Acquire) + 1;
+        self.inner
+            .write_segment_direct_flat_locked(tables, next_seq)
+    }
+
+    fn bulk_put_sorted(&self, tables: Vec<(String, KvPairs)>) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, pairs)| pairs.is_empty()) {
+            return Ok(());
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        // Flush any pending WAL entries first so segment chronology stays exact.
+        self.inner.flush_mem_locked()?;
+        let next_seq = self.inner.commit_seq.load(Ordering::Acquire) + 1;
+        let converted: TableEntriesInput = tables
+            .into_iter()
+            .map(|(name, pairs)| (name, TableEntries::Live(pairs)))
+            .collect();
+        self.inner.write_segment_locked(converted, false, next_seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_unencrypted_round_trip_and_bit_flip_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("packed.hpqldb");
+
+        {
+            let store =
+                PackedStorage::open_unencrypted(&path, 4 * 1024 * 1024, Durability::Normal, true)?;
+            let mut pairs = Vec::new();
+            for i in 0..500u32 {
+                pairs.push((
+                    format!("src/module_{:02}/fn_{:04}", i % 10, i).into_bytes(),
+                    format!("payload_value_for_symbol_{i}_repeated_padding_text").into_bytes(),
+                ));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            store.bulk_put_sorted(vec![("symbols".to_owned(), pairs)])?;
+            store.put("symbols", b"z_extra", b"wal_value")?;
+            store.delete("symbols", b"src/module_00/fn_0000")?;
+        }
+
+        // Reopen and verify bulk + WAL replay + tombstone hiding.
+        {
+            let reopened =
+                PackedStorage::open_unencrypted(&path, 4 * 1024 * 1024, Durability::Normal, false)?;
+            assert_eq!(
+                reopened.get("symbols", b"z_extra")?,
+                Some(b"wal_value".to_vec())
+            );
+            assert_eq!(reopened.get("symbols", b"src/module_00/fn_0000")?, None);
+            assert!(reopened.get("symbols", b"src/module_01/fn_0001")?.is_some());
+            assert_eq!(reopened.row_count("symbols")?, 500);
+        }
+
+        // Compact and verify everything survives with tombstones stripped.
+        PackedStorage::compact_unencrypted(&path)?;
+        {
+            let reopened =
+                PackedStorage::open_unencrypted(&path, 4 * 1024 * 1024, Durability::Normal, false)?;
+            assert_eq!(
+                reopened.get("symbols", b"z_extra")?,
+                Some(b"wal_value".to_vec())
+            );
+            assert_eq!(reopened.get("symbols", b"src/module_00/fn_0000")?, None);
+            assert_eq!(reopened.row_count("symbols")?, 500);
+        }
+
+        // Flip 1 bit inside the committed data block region -> MUST fail closed on read!
+        let mut raw = std::fs::read(&path)?;
+        let flip_idx = usize::try_from(DATA_START_OFFSET).unwrap() + 16;
+        raw[flip_idx] ^= 0x01;
+        std::fs::write(&path, &raw)?;
+
+        let corrupted =
+            PackedStorage::open_unencrypted(&path, 4 * 1024 * 1024, Durability::Normal, false)?;
+        let res = corrupted.get("symbols", b"src/module_01/fn_0001");
+        assert!(
+            res.is_err(),
+            "expected CRC32C bit-flip detection, got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn packed_encrypted_passphrase_hides_plaintext_and_rejects_wrong_passphrase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("vault.hpqldb");
+        let secret = b"super-secret-packed-record-xyz123456789";
+
+        {
+            let store = PackedStorage::open_with_passphrase(
+                &path,
+                b"my-passphrase",
+                4 * 1024 * 1024,
+                Durability::Full,
+                true,
+            )?;
+            store.bulk_put_sorted(vec![(
+                "notes".to_owned(),
+                vec![(b"k1".to_vec(), secret.to_vec())],
+            )])?;
+            store.put("notes", b"k2", b"wal-secret-entry")?;
+        }
+
+        let raw = std::fs::read(&path)?;
+        assert!(!raw.windows(secret.len()).any(|w| w == secret));
+        assert!(!raw.windows(16).any(|w| w == b"wal-secret-entry"));
+
+        // Unencrypted open & wrong passphrase must fail closed.
+        assert!(PackedStorage::open_unencrypted(&path, 4 << 20, Durability::Full, false).is_err());
+        assert!(
+            PackedStorage::open_with_passphrase(&path, b"wrong", 4 << 20, Durability::Full, false)
+                .is_err()
+        );
+
+        let ok = PackedStorage::open_with_passphrase(
+            &path,
+            b"my-passphrase",
+            4 << 20,
+            Durability::Full,
+            false,
+        )?;
+        assert_eq!(ok.get("notes", b"k1")?, Some(secret.to_vec()));
+        assert_eq!(ok.get("notes", b"k2")?, Some(b"wal-secret-entry".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_mvcc_snapshot_isolation_and_conflict_detection() -> Result<(), HpqlError> {
+        let store = PackedStorage::in_memory()?;
+        store.put("acct", b"1", b"100")?;
+
+        let mut tx_a = store.begin_transaction()?;
+        let mut tx_b = store.begin_transaction()?;
+
+        assert_eq!(tx_a.get("acct", b"1")?, Some(b"100".to_vec()));
+        assert_eq!(tx_b.get("acct", b"1")?, Some(b"100".to_vec()));
+
+        tx_a.stage(vec![BatchOp::Put {
+            table: "acct".into(),
+            key: b"1".to_vec(),
+            value: b"90".to_vec(),
+        }])?;
+        store.commit(tx_a)?;
+
+        // tx_b still sees its pinned snapshot (100), and committing must detect conflict!
+        assert_eq!(tx_b.get("acct", b"1")?, Some(b"100".to_vec()));
+        tx_b.stage(vec![BatchOp::Put {
+            table: "acct".into(),
+            key: b"1".to_vec(),
+            value: b"80".to_vec(),
+        }])?;
+        assert!(matches!(
+            store.commit(tx_b),
+            Err(HpqlError::TransactionConflict)
+        ));
+        assert_eq!(store.get("acct", b"1")?, Some(b"90".to_vec()));
+        Ok(())
+    }
+}

@@ -2,6 +2,7 @@
 
 **High Performance Query Language** — a lean, secure, Rust-native relational + vector CRUD database server built for the 90% of web & AI workloads.
 
+- **Embedded Rust library (`hpql-embedded`):** Pure-Rust, zero-C, zero-daemon single-file local database (`HPQLPK1` unencrypted with full CRC32C checksums or `HPQLPKE1` `XChaCha20-Poly1305` + `Argon2id` passphrase), with block-compressed LSM storage, covering (`INCLUDE`) and partial (`WHERE`) indexes, persistent code-aware BM25F `FULLTEXT INDEX`, streaming `BulkLoader`, pre-compiled queries, and native multi-hop graph traversal.
 - The `hpqld` daemon and `hpql` CLI support queries, imports, migrations, dumps, backup and restore. The optional `hpql-mysql-bridge` serves MySQL and MariaDB clients.
 - **100% safe first-party Rust:** `#![forbid(unsafe_code)]` across every workspace crate.
 - **Security & lean storage built in:** Native `XChaCha20-Poly1305` authenticated encryption at rest, transparent pure-Rust LZ4 compression for large row payloads (`>= 512 B`, cutting CI log/YAML tables by 5–10x before page encryption), Unix domain sockets (`0600`), TLS 1.3 (`rustls`), opt-in plaintext TCP, and MariaDB-style `CREATE DATABASE` / `CREATE USER` / `GRANT` with `Argon2id` password hashing.
@@ -28,7 +29,7 @@
 
 ## Official SDKs (Zero-Dependency Binary `HPQL/1` Drivers)
 
-- **Rust:** [`crates/hpql-client`](crates/hpql-client)
+- **Rust (Client & Embedded):** [`crates/hpql-client`](crates/hpql-client) (`HPQL/1` client) & [`crates/hpql-embedded`](crates/hpql-embedded) (pure-Rust local embedded engine)
 - **TypeScript / Next.js:** [`sdk/ts`](sdk/ts) (`@hpql/client` & `@hpql/client/next`)
 - **Go (+ `database/sql` / XORM driver):** [`sdk/go`](sdk/go) (`hpql` & `hpqlsql` with `LastInsertId`, `CREATE TABLE`/`CREATE INDEX`, and `IN (SELECT ...)` translation)
 - **PHP 8.2+:** [`sdk/php`](sdk/php) (`hpql/php-client`)

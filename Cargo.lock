@@ -397,7 +397,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hpql-cli"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake2",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-client"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "base64",
  "bytes",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-core"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-crypto"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -457,8 +457,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpql-embedded"
+version = "0.6.0"
+dependencies = [
+ "hpql-core",
+ "hpql-crypto",
+ "hpql-engine",
+ "hpql-lang",
+ "hpql-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "hpql-engine"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -477,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-lang"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "hpql-core",
  "thiserror",
@@ -485,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-mysql-bridge"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -502,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-server"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -529,12 +545,14 @@ dependencies = [
 
 [[package]]
 name = "hpql-storage"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
+ "crc32fast",
  "fs2",
  "hpql-core",
  "hpql-crypto",
  "libc",
+ "lz4_flex",
  "redb",
  "tempfile",
  "thiserror",
@@ -543,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "hpql-wire"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "hpql-core",

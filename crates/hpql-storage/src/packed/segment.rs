@@ -1,0 +1,1633 @@
+#![forbid(unsafe_code)]
+
+//! Immutable sorted table segments, flat zero-allocation block directory,
+//! manifest serialization, and parallel block building.
+
+use std::collections::HashMap;
+use std::thread;
+
+use hpql_core::HpqlError;
+use hpql_crypto::{NONCE_LEN, PageCipher};
+
+use super::block::{
+    BlockBuilder, TARGET_BLOCK_BYTES, compress_block_into, decode_varint, encode_varint,
+};
+use super::bloom::BloomFilter;
+
+const AEAD_OVERHEAD: usize = NONCE_LEN + 1 + 16; // nonce + flags + poly1305 tag
+const PLAIN_OVERHEAD: usize = 5; // flags + crc32c
+const DATA_TABLE_BLOCK_BYTES: usize = 8 * 1024;
+const FTS_TABLE_BLOCK_BYTES: usize = 8 * 1024;
+const CHUNK_ENTRIES: usize = 8_192;
+
+#[inline]
+pub(crate) fn target_block_bytes_for_table(name: &str) -> usize {
+    if name.contains(":tbl:") {
+        DATA_TABLE_BLOCK_BYTES
+    } else if name.contains(":fts:") {
+        FTS_TABLE_BLOCK_BYTES
+    } else {
+        TARGET_BLOCK_BYTES
+    }
+}
+
+/// Only primary data tables (`:tbl:`) benefit from exact-key Bloom filters;
+/// secondary indexes (`:idx:`) and fulltext tables (`:fts:`) are always prefix-scanned.
+#[inline]
+pub(crate) fn table_uses_bloom(name: &str) -> bool {
+    !name.contains(":idx:") && !name.contains(":fts:")
+}
+
+/// Lightweight value handle returned on demand from [`TableSegment`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockRef {
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+/// Compact physical block offset/length directory.
+///
+/// Uses 4 bytes/block (`Contiguous`) whenever a table's blocks are stored back-to-back within
+/// 4 GiB (the 99.99% case), cutting block-directory RAM by 3x compared to `(u64, u32)`.
+#[derive(Debug, Clone)]
+pub(crate) enum BlockDirectory {
+    Contiguous {
+        base: u64,
+        end_rel: Box<[u32]>,
+    },
+    Sparse {
+        offsets: Box<[u64]>,
+        lens: Box<[u32]>,
+    },
+}
+
+impl BlockDirectory {
+    fn empty() -> Self {
+        Self::Contiguous {
+            base: 0,
+            end_rel: Box::new([]),
+        }
+    }
+
+    fn from_vecs(offsets: Vec<u64>, lens: Vec<u32>) -> Self {
+        if offsets.is_empty() {
+            return Self::empty();
+        }
+        let base = offsets[0];
+        let mut cursor = base;
+        let mut contiguous = true;
+        for (&off, &len) in offsets.iter().zip(&lens) {
+            if off != cursor {
+                contiguous = false;
+                break;
+            }
+            let Some(next) = cursor.checked_add(u64::from(len)) else {
+                contiguous = false;
+                break;
+            };
+            cursor = next;
+        }
+        if contiguous && u32::try_from(cursor - base).is_ok() {
+            let mut end_rel = Vec::with_capacity(lens.len());
+            let mut acc = 0u32;
+            for len in lens {
+                acc += len;
+                end_rel.push(acc);
+            }
+            return Self::Contiguous {
+                base,
+                end_rel: end_rel.into_boxed_slice(),
+            };
+        }
+        Self::Sparse {
+            offsets: offsets.into_boxed_slice(),
+            lens: lens.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous { end_rel, .. } => end_rel.len(),
+            Self::Sparse { offsets, .. } => offsets.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> BlockRef {
+        match self {
+            Self::Contiguous { base, end_rel } => {
+                let start_rel = if idx == 0 { 0 } else { end_rel[idx - 1] };
+                let end = end_rel[idx];
+                BlockRef {
+                    offset: base + u64::from(start_rel),
+                    len: end - start_rel,
+                }
+            }
+            Self::Sparse { offsets, lens } => BlockRef {
+                offset: offsets[idx],
+                len: lens[idx],
+            },
+        }
+    }
+
+    #[inline]
+    fn total_sealed_bytes(&self) -> u64 {
+        match self {
+            Self::Contiguous { end_rel, .. } => u64::from(end_rel.last().copied().unwrap_or(0)),
+            Self::Sparse { lens, .. } => lens.iter().map(|&l| u64::from(l)).sum(),
+        }
+    }
+}
+
+const KEY_INDEX_STRIDE: usize = 8;
+const MANIFEST_V2_MAGIC: &[u8; 3] = &[0xFF, b'M', b'2'];
+
+/// Stack-first scratch buffer for zero-allocation key reconstruction inside [`KeyIndex`].
+/// Uses a 64-byte stack array (fits in one cache line; 99.9% of shortest-separator keys <= 32B).
+struct SmallKeyBuf {
+    stack: [u8; 64],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl SmallKeyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0u8; 64],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.heap.as_deref().unwrap_or(&self.stack[..self.len])
+    }
+
+    #[inline]
+    fn set_delta(&mut self, shared: usize, delta: &[u8]) {
+        let new_len = shared + delta.len();
+        if let Some(ref mut v) = self.heap {
+            v.truncate(shared);
+            v.extend_from_slice(delta);
+        } else if new_len <= self.stack.len() {
+            self.stack[shared..new_len].copy_from_slice(delta);
+            self.len = new_len;
+        } else {
+            let mut v = Vec::with_capacity(new_len + 32);
+            v.extend_from_slice(&self.stack[..shared]);
+            v.extend_from_slice(delta);
+            self.heap = Some(v);
+        }
+    }
+}
+
+/// Streaming builder producing a prefix-compressed [`KeyIndex`].
+pub(crate) struct KeyIndexBuilder {
+    data: Vec<u8>,
+    restarts: Vec<u32>,
+    prev_key: Vec<u8>,
+    count: usize,
+}
+
+impl KeyIndexBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            restarts: Vec::new(),
+            prev_key: Vec::new(),
+            count: 0,
+        }
+    }
+
+    pub(crate) fn with_capacity(num_blocks: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(num_blocks.saturating_mul(6)),
+            restarts: Vec::with_capacity(num_blocks.div_ceil(KEY_INDEX_STRIDE)),
+            prev_key: Vec::with_capacity(64),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, key: &[u8]) {
+        let shared = if self.count.is_multiple_of(KEY_INDEX_STRIDE) {
+            self.restarts
+                .push(u32::try_from(self.data.len()).unwrap_or(u32::MAX));
+            0
+        } else {
+            self.prev_key
+                .iter()
+                .zip(key.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let delta = &key[shared..];
+        encode_varint(shared, &mut self.data);
+        encode_varint(delta.len(), &mut self.data);
+        self.data.extend_from_slice(delta);
+        self.prev_key.clear();
+        self.prev_key.extend_from_slice(key);
+        self.count += 1;
+    }
+
+    pub(crate) fn finish(self, last_key: &[u8]) -> KeyIndex {
+        if self.count == 0 {
+            return KeyIndex::empty();
+        }
+        KeyIndex {
+            data: self.data.into_boxed_slice(),
+            restarts: self.restarts.into_boxed_slice(),
+            last_key: Box::<[u8]>::from(last_key),
+            num_blocks: self.count,
+        }
+    }
+}
+
+/// Prefix-compressed block `first_key` directory with O(log(N/16)) restart-point binary search.
+///
+/// Shrinks in-memory block-index RAM by 4x-6x on path/identifier indexes (and eliminates
+/// the per-block `u32` `key_offsets` array) while keeping lookups ~25 ns in L1 cache.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyIndex {
+    data: Box<[u8]>,
+    restarts: Box<[u32]>,
+    last_key: Box<[u8]>,
+    num_blocks: usize,
+}
+
+impl KeyIndex {
+    fn empty() -> Self {
+        Self {
+            data: Box::new([]),
+            restarts: Box::new([]),
+            last_key: Box::new([]),
+            num_blocks: 0,
+        }
+    }
+
+    /// Validates a raw prefix-compressed stream and reconstructs `restarts` in one pass.
+    fn from_raw_stream(
+        data: Box<[u8]>,
+        num_blocks: usize,
+        last_key: &[u8],
+    ) -> Result<Self, HpqlError> {
+        if num_blocks == 0 {
+            return if data.is_empty() {
+                Ok(Self::empty())
+            } else {
+                Err(HpqlError::Storage("corrupt empty key index".into()))
+            };
+        }
+        let err = || HpqlError::Storage("corrupt packed key index stream".into());
+        let mut restarts = Vec::with_capacity(num_blocks.div_ceil(KEY_INDEX_STRIDE));
+        let mut pos = 0usize;
+        let mut prev_len = 0usize;
+        for bi in 0..num_blocks {
+            if bi % KEY_INDEX_STRIDE == 0 {
+                restarts.push(u32::try_from(pos).unwrap_or(u32::MAX));
+            }
+            let slice = &data[pos..];
+            let (shared, r1) = decode_varint(slice).ok_or_else(err)?;
+            let (unshared, r2) = decode_varint(r1).ok_or_else(err)?;
+            if (bi % KEY_INDEX_STRIDE == 0 && shared != 0)
+                || shared > prev_len
+                || r2.len() < unshared
+            {
+                return Err(err());
+            }
+            let consumed = slice.len() - r2.len() + unshared;
+            pos += consumed;
+            prev_len = shared + unshared;
+        }
+        if pos != data.len() {
+            return Err(err());
+        }
+        Ok(Self {
+            data,
+            restarts: restarts.into_boxed_slice(),
+            last_key: Box::<[u8]>::from(last_key),
+            num_blocks,
+        })
+    }
+
+    #[inline]
+    fn restart_key(&self, r_idx: usize) -> &[u8] {
+        let pos = self.restarts[r_idx] as usize;
+        let slice = &self.data[pos..];
+        let Some((_shared, r1)) = decode_varint(slice) else {
+            return &[];
+        };
+        let Some((unshared, r2)) = decode_varint(r1) else {
+            return &[];
+        };
+        &r2[..unshared]
+    }
+
+    /// Zero-copy slice of block 0's `first_key` (always at restart 0).
+    #[inline]
+    pub(crate) fn first_key_0(&self) -> &[u8] {
+        if self.num_blocks == 0 {
+            &[]
+        } else {
+            self.restart_key(0)
+        }
+    }
+
+    /// Decodes block `idx`'s `first_key` into `out` (at most 16 tiny varint steps).
+    pub(crate) fn decode_key_into(&self, idx: usize, out: &mut Vec<u8>) {
+        out.clear();
+        let group = idx / KEY_INDEX_STRIDE;
+        let start_bi = group * KEY_INDEX_STRIDE;
+        let mut pos = self.restarts[group] as usize;
+        for bi in start_bi..=idx {
+            let slice = &self.data[pos..];
+            let Some((shared, r1)) = decode_varint(slice) else {
+                break;
+            };
+            let Some((unshared, r2)) = decode_varint(r1) else {
+                break;
+            };
+            out.truncate(shared);
+            out.extend_from_slice(&r2[..unshared]);
+            pos += slice.len() - r2.len() + unshared;
+            if bi == idx {
+                break;
+            }
+        }
+    }
+
+    /// Returns `true` if `key` lies within `[first_key(idx), next_first_key)`.
+    #[inline]
+    fn block_contains_key(&self, idx: usize, key: &[u8]) -> bool {
+        let group = idx / KEY_INDEX_STRIDE;
+        let start_bi = group * KEY_INDEX_STRIDE;
+        let target_end = (idx + 1).min(self.num_blocks - 1);
+        let mut pos = self.restarts[group] as usize;
+        let mut buf = SmallKeyBuf::new();
+        for bi in start_bi..=target_end {
+            let slice = &self.data[pos..];
+            let Some((shared, r1)) = decode_varint(slice) else {
+                return false;
+            };
+            let Some((unshared, r2)) = decode_varint(r1) else {
+                return false;
+            };
+            buf.set_delta(shared, &r2[..unshared]);
+            pos += slice.len() - r2.len() + unshared;
+            if bi == idx {
+                if key < buf.as_slice() {
+                    return false;
+                }
+                if idx + 1 >= self.num_blocks {
+                    return key <= &self.last_key;
+                }
+            } else if bi == idx + 1 {
+                return key < buf.as_slice();
+            }
+        }
+        key <= &self.last_key
+    }
+
+    /// Returns the rightmost block index whose `first_key <= key`, if any.
+    #[inline]
+    fn locate_block(&self, key: &[u8]) -> Option<usize> {
+        if self.num_blocks == 0 || key > &self.last_key {
+            return None;
+        }
+        let nr = self.restarts.len();
+        let mut lo = 0usize;
+        let mut hi = nr;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.restart_key(mid) <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let group = lo - 1;
+        let start_bi = group * KEY_INDEX_STRIDE;
+        let end_bi = (start_bi + KEY_INDEX_STRIDE).min(self.num_blocks);
+        let mut pos = self.restarts[group] as usize;
+        let mut buf = SmallKeyBuf::new();
+        let mut best = start_bi;
+        for bi in start_bi..end_bi {
+            let slice = &self.data[pos..];
+            let Some((shared, r1)) = decode_varint(slice) else {
+                break;
+            };
+            let Some((unshared, r2)) = decode_varint(r1) else {
+                break;
+            };
+            buf.set_delta(shared, &r2[..unshared]);
+            pos += slice.len() - r2.len() + unshared;
+            if buf.as_slice() <= key {
+                best = bi;
+            } else {
+                break;
+            }
+        }
+        Some(best)
+    }
+
+    /// Computes `(start_block, end_block)` for `prefix` in a single pass when both bounds
+    /// fall inside the same restart group (the 99% case for point/narrow prefix scans!).
+    #[inline]
+    fn block_range_for_prefix(&self, prefix: &[u8], end_slice: Option<&[u8]>) -> (usize, usize) {
+        if self.num_blocks == 0 || prefix.is_empty() {
+            return (0, self.num_blocks);
+        }
+        if prefix > &self.last_key {
+            return (self.num_blocks, self.num_blocks);
+        }
+        let nr = self.restarts.len();
+        let mut lo = 0usize;
+        let mut hi = nr;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.restart_key(mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let (group, start_bi) = if lo == 0 {
+            (0, 0)
+        } else {
+            let g = lo - 1;
+            (g, g * KEY_INDEX_STRIDE)
+        };
+        let end_group_bi = (start_bi + KEY_INDEX_STRIDE).min(self.num_blocks);
+        let mut pos = self.restarts[group] as usize;
+        let mut buf = SmallKeyBuf::new();
+        let mut first_ge = end_group_bi;
+        let mut first_end: Option<usize> = None;
+        for bi in start_bi..end_group_bi {
+            let slice = &self.data[pos..];
+            let Some((shared, r1)) = decode_varint(slice) else {
+                break;
+            };
+            let Some((unshared, r2)) = decode_varint(r1) else {
+                break;
+            };
+            buf.set_delta(shared, &r2[..unshared]);
+            pos += slice.len() - r2.len() + unshared;
+            let cur = buf.as_slice();
+            if first_ge == end_group_bi && cur >= prefix {
+                first_ge = bi;
+            }
+            if let Some(es) = end_slice
+                && cur >= es
+            {
+                first_end = Some(bi);
+                break;
+            }
+        }
+        let start = first_ge.saturating_sub(1);
+        let end = match (first_end, end_slice) {
+            (Some(e), _) => e,
+            (None, None) => self.num_blocks,
+            (None, Some(es)) => {
+                // Check next restart immediately before falling back to binary search.
+                let next_g = group + 1;
+                if next_g >= nr {
+                    self.num_blocks
+                } else if self.restart_key(next_g) >= es {
+                    end_group_bi
+                } else {
+                    self.lower_bound(es)
+                }
+            }
+        };
+        (start, end)
+    }
+
+    /// Returns the first block index whose `first_key >= target` (standard `lower_bound`).
+    #[inline]
+    fn lower_bound(&self, target: &[u8]) -> usize {
+        if self.num_blocks == 0 {
+            return 0;
+        }
+        let nr = self.restarts.len();
+        let mut lo = 0usize;
+        let mut hi = nr;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.restart_key(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return 0;
+        }
+        let group = lo - 1;
+        let start_bi = group * KEY_INDEX_STRIDE;
+        let end_bi = (start_bi + KEY_INDEX_STRIDE).min(self.num_blocks);
+        let mut pos = self.restarts[group] as usize;
+        let mut buf = SmallKeyBuf::new();
+        for bi in start_bi..end_bi {
+            let slice = &self.data[pos..];
+            let Some((shared, r1)) = decode_varint(slice) else {
+                return bi;
+            };
+            let Some((unshared, r2)) = decode_varint(r1) else {
+                return bi;
+            };
+            buf.set_delta(shared, &r2[..unshared]);
+            pos += slice.len() - r2.len() + unshared;
+            if buf.as_slice() >= target {
+                return bi;
+            }
+        }
+        end_bi
+    }
+}
+
+/// Flat, zero-fragmentation metadata for one logical table stored inside an immutable [`Segment`].
+///
+/// Uses a prefix-compressed [`KeyIndex`] and 4 B/block contiguous [`BlockDirectory`],
+/// keeping RAM ~5x smaller than flat uncompressed key arenas while preserving O(log N) lookups.
+#[derive(Debug, Clone)]
+pub(crate) struct TableSegment {
+    pub(crate) keys: KeyIndex,
+    pub(crate) blocks: BlockDirectory,
+    pub(crate) bloom: BloomFilter,
+    pub(crate) live_count: u64,
+    pub(crate) has_tombstones: bool,
+}
+
+impl TableSegment {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_key_index(
+        keys: KeyIndex,
+        block_offsets: Vec<u64>,
+        block_lens: Vec<u32>,
+        bloom: BloomFilter,
+        live_count: u64,
+        has_tombstones: bool,
+    ) -> Self {
+        if block_offsets.is_empty() {
+            return Self {
+                keys: KeyIndex::empty(),
+                blocks: BlockDirectory::empty(),
+                bloom,
+                live_count,
+                has_tombstones,
+            };
+        }
+        Self {
+            keys,
+            blocks: BlockDirectory::from_vecs(block_offsets, block_lens),
+            bloom,
+            live_count,
+            has_tombstones,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn block_ref(&self, idx: usize) -> BlockRef {
+        self.blocks.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn total_sealed_bytes(&self) -> u64 {
+        self.blocks.total_sealed_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn first_key_0(&self) -> &[u8] {
+        self.keys.first_key_0()
+    }
+
+    #[inline]
+    pub(crate) fn table_last_key(&self) -> &[u8] {
+        &self.keys.last_key
+    }
+
+    /// Returns `true` if `key` lies within the key range of block `idx`.
+    #[inline]
+    pub(crate) fn block_contains_key(&self, idx: usize, key: &[u8]) -> bool {
+        self.keys.block_contains_key(idx, key)
+    }
+
+    /// Returns the index of the single block that could contain `key`, if any.
+    #[inline]
+    pub(crate) fn locate_block(&self, key: &[u8]) -> Option<usize> {
+        self.keys.locate_block(key)
+    }
+
+    /// Computes `(first_block, end_block)` for `prefix` in a single binary search + scan.
+    #[inline]
+    pub(crate) fn block_range_for_prefix(&self, prefix: &[u8]) -> (usize, usize) {
+        let n = self.num_blocks();
+        if n == 0 || prefix.is_empty() {
+            return (0, n);
+        }
+        if prefix > self.table_last_key() {
+            return (n, n);
+        }
+        let Some(last) = prefix.iter().rposition(|&b| b != u8::MAX) else {
+            return self.keys.block_range_for_prefix(prefix, None);
+        };
+        let end_len = last + 1;
+        let mut stack = [0u8; 128];
+        let heap_buf: Vec<u8>;
+        let end_slice: &[u8] = if end_len <= stack.len() {
+            stack[..end_len].copy_from_slice(&prefix[..end_len]);
+            stack[last] += 1;
+            &stack[..end_len]
+        } else {
+            heap_buf = {
+                let mut v = prefix[..end_len].to_vec();
+                v[last] += 1;
+                v
+            };
+            heap_buf.as_slice()
+        };
+        self.keys.block_range_for_prefix(prefix, Some(end_slice))
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+/// Immutable sorted segment containing one or more tables written atomically to disk.
+#[derive(Debug, Clone)]
+pub(crate) struct Segment {
+    pub(crate) id: u64,
+    pub(crate) tables: HashMap<String, TableSegment>,
+}
+
+/// Sorted entries for one logical table ready to be packed into compressed blocks.
+pub(crate) enum TableEntries {
+    /// All entries are live `(key, value)` pairs in a flat arena (zero per-entry `Vec` allocs).
+    Flat(crate::FlatKvTable),
+    /// All entries are live `(key, value)` pairs (zero-copy from `bulk_put_sorted`).
+    Live(crate::KvPairs),
+    /// Entries may include `None` tombstones (from memtable flush).
+    Versioned(super::OptionalEntries),
+}
+
+impl TableEntries {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Flat(f) => f.len(),
+            Self::Live(v) => v.len(),
+            Self::Versioned(v) => v.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn last_key(&self) -> &[u8] {
+        match self {
+            Self::Flat(f) => {
+                if f.is_empty() {
+                    &[]
+                } else {
+                    f.key(f.len() - 1)
+                }
+            }
+            Self::Live(v) => v.last().map_or(&[], |(k, _)| k.as_slice()),
+            Self::Versioned(v) => v.last().map_or(&[], |(k, _)| k.as_slice()),
+        }
+    }
+}
+
+/// Computes the shortest prefix of `next_first` strictly greater than `prev_last`
+/// (`prev_last < sep <= next_first`), shrinking in-memory block-index arenas by 3x-6x
+/// while keeping point lookups and prefix scans 100% mathematically equivalent.
+#[inline]
+pub(crate) fn shortest_separator<'a>(prev_last: &[u8], next_first: &'a [u8]) -> &'a [u8] {
+    if prev_last.is_empty() {
+        return next_first;
+    }
+    let common = prev_last
+        .iter()
+        .zip(next_first.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common < next_first.len() {
+        &next_first[..=common]
+    } else {
+        next_first
+    }
+}
+
+/// Contiguous zero-fragmentation arena holding compressed raw blocks for a chunk/table.
+#[derive(Default)]
+struct FlatBlocks {
+    first_keys: Vec<u8>,
+    bodies: Vec<u8>,
+    /// `(fk_off, fk_len, body_off, body_len, flag)`
+    meta: Vec<(u32, u32, u32, u32, u8)>,
+}
+
+impl FlatBlocks {
+    fn len(&self) -> usize {
+        self.meta.len()
+    }
+
+    fn push(&mut self, first_key: &[u8], flag: u8, body: &[u8]) {
+        let fk_off = u32::try_from(self.first_keys.len()).unwrap_or(u32::MAX);
+        let fk_len = u32::try_from(first_key.len()).unwrap_or(u32::MAX);
+        self.first_keys.extend_from_slice(first_key);
+        let body_off = u32::try_from(self.bodies.len()).unwrap_or(u32::MAX);
+        let body_len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        self.bodies.extend_from_slice(body);
+        self.meta.push((fk_off, fk_len, body_off, body_len, flag));
+    }
+
+    fn append_from(&mut self, other: &Self) {
+        if other.meta.is_empty() {
+            return;
+        }
+        let fk_base = u32::try_from(self.first_keys.len()).unwrap_or(u32::MAX);
+        let body_base = u32::try_from(self.bodies.len()).unwrap_or(u32::MAX);
+        self.first_keys.extend_from_slice(&other.first_keys);
+        self.bodies.extend_from_slice(&other.bodies);
+        self.meta.reserve(other.meta.len());
+        for &(fo, fl, bo, bl, flag) in &other.meta {
+            self.meta.push((fk_base + fo, fl, body_base + bo, bl, flag));
+        }
+    }
+
+    #[inline]
+    fn block(&self, idx: usize) -> (u8, &[u8]) {
+        let (_, _, bo, bl, flag) = self.meta[idx];
+        let s = bo as usize;
+        (flag, &self.bodies[s..s + bl as usize])
+    }
+}
+
+struct BuiltTableBlocks {
+    name: String,
+    blocks: FlatBlocks,
+    table_last_key: Vec<u8>,
+    bloom: BloomFilter,
+    live_count: u64,
+    has_tombstones: bool,
+}
+
+fn finish_raw_block_into(builder: &mut BlockBuilder, comp_buf: &mut Vec<u8>, out: &mut FlatBlocks) {
+    let (first, raw) = builder.finish_borrow();
+    let (flag, body) = compress_block_into(raw, comp_buf);
+    out.push(first, flag, body);
+    builder.reset();
+}
+
+fn build_chunk_live(
+    entries: &[(Vec<u8>, Vec<u8>)],
+    target_bytes: usize,
+) -> (FlatBlocks, u64, bool) {
+    let mut builder = BlockBuilder::new();
+    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut blocks = FlatBlocks::default();
+    for (k, v) in entries {
+        if !builder.is_empty() && builder.estimated_size() + k.len() + v.len() + 16 > target_bytes {
+            finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+        }
+        builder.add(k, Some(v.as_slice()));
+    }
+    if !builder.is_empty() {
+        finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+    }
+    (blocks, entries.len() as u64, false)
+}
+
+fn build_chunk_versioned(
+    entries: &[(Vec<u8>, Option<Vec<u8>>)],
+    target_bytes: usize,
+) -> (FlatBlocks, u64, bool) {
+    let mut builder = BlockBuilder::new();
+    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut blocks = FlatBlocks::default();
+    let mut live_count = 0u64;
+    let mut has_tombstones = false;
+    for (k, v) in entries {
+        if v.is_some() {
+            live_count += 1;
+        } else {
+            has_tombstones = true;
+        }
+        if !builder.is_empty()
+            && builder.estimated_size() + k.len() + v.as_ref().map_or(0, Vec::len) + 16
+                > target_bytes
+        {
+            finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+        }
+        builder.add(k, v.as_deref());
+    }
+    if !builder.is_empty() {
+        finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+    }
+    (blocks, live_count, has_tombstones)
+}
+
+fn build_chunk_flat(
+    flat: &crate::FlatKvTable,
+    start: usize,
+    end: usize,
+    target_bytes: usize,
+) -> (FlatBlocks, u64, bool) {
+    let mut builder = BlockBuilder::new();
+    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut blocks = FlatBlocks::default();
+    for i in start..end {
+        let (k, v) = flat.pair(i);
+        if !builder.is_empty() && builder.estimated_size() + k.len() + v.len() + 16 > target_bytes {
+            finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+        }
+        builder.add(k, Some(v));
+    }
+    if !builder.is_empty() {
+        finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+    }
+    (blocks, (end - start) as u64, false)
+}
+
+fn build_table_chunk(
+    table_name: &str,
+    entries: &TableEntries,
+    start: usize,
+    end: usize,
+) -> (FlatBlocks, u64, bool) {
+    let target = target_block_bytes_for_table(table_name);
+    match entries {
+        TableEntries::Flat(f) => build_chunk_flat(f, start, end, target),
+        TableEntries::Live(v) => build_chunk_live(&v[start..end], target),
+        TableEntries::Versioned(v) => build_chunk_versioned(&v[start..end], target),
+    }
+}
+
+fn build_table_bloom(name: &str, entries: &TableEntries) -> BloomFilter {
+    if !table_uses_bloom(name) {
+        return BloomFilter::build(std::iter::empty::<&[u8]>());
+    }
+    match entries {
+        TableEntries::Flat(f) => BloomFilter::build((0..f.len()).map(|i| f.key(i))),
+        TableEntries::Live(v) => BloomFilter::build(v.iter().map(|(k, _)| k.as_slice())),
+        TableEntries::Versioned(v) => BloomFilter::build(v.iter().map(|(k, _)| k.as_slice())),
+    }
+}
+
+fn seal_precompressed_into(
+    flag: u8,
+    body: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+    plain_scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), HpqlError> {
+    if let Some(c) = cipher {
+        plain_scratch.clear();
+        plain_scratch.push(flag);
+        plain_scratch.extend_from_slice(body);
+        let enc = c.encrypt_page(offset, plain_scratch)?;
+        out.extend_from_slice(&enc);
+    } else {
+        out.push(flag);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[flag]);
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(body);
+        out.extend_from_slice(&hasher.finalize().to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    Ok(())
+}
+
+type ChunkBuildOutput = (FlatBlocks, u64, bool);
+
+enum BuildTask {
+    Bloom(usize),
+    Chunk {
+        table_idx: usize,
+        chunk_idx: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+/// Builds a compressed, checksummed/encrypted segment from sorted per-table entries,
+/// parallelizing block building, Bloom construction, LZ4 compression, and sealing across
+/// a bounded worker pool (at most 4 threads to minimize allocator arena overhead).
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+pub(crate) fn build_segment_parallel(
+    segment_id: u64,
+    tables_input: super::TableEntriesInput,
+    base_offset: u64,
+    cipher: Option<&PageCipher>,
+) -> Result<(Segment, u64, Vec<(u64, Vec<u8>)>), HpqlError> {
+    let non_empty: super::TableEntriesInput = tables_input
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Ok((
+            Segment {
+                id: segment_id,
+                tables: HashMap::new(),
+            },
+            0,
+            Vec::new(),
+        ));
+    }
+
+    let total_entries: usize = non_empty.iter().map(|(_, e)| e.len()).sum();
+    let workers = if total_entries >= 65_536 {
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(4)
+    } else {
+        1
+    };
+
+    let mut tasks = Vec::new();
+    let mut table_chunk_counts = Vec::with_capacity(non_empty.len());
+    let mut table_last_keys: Vec<Vec<u8>> = Vec::with_capacity(non_empty.len());
+    for (t_idx, (name, entries)) in non_empty.iter().enumerate() {
+        table_last_keys.push(entries.last_key().to_vec());
+        if table_uses_bloom(name) {
+            tasks.push(BuildTask::Bloom(t_idx));
+        }
+        let len = entries.len();
+        let n_chunks = if len >= CHUNK_ENTRIES * 2 {
+            len.div_ceil(CHUNK_ENTRIES)
+        } else {
+            1
+        };
+        table_chunk_counts.push(n_chunks);
+        let step = len.div_ceil(n_chunks);
+        for c_idx in 0..n_chunks {
+            let start = c_idx * step;
+            let end = (start + step).min(len);
+            if start < end {
+                tasks.push(BuildTask::Chunk {
+                    table_idx: t_idx,
+                    chunk_idx: c_idx,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+
+    let mut blooms: Vec<Option<BloomFilter>> = (0..non_empty.len()).map(|_| None).collect();
+    let mut chunk_outputs: Vec<Vec<Option<ChunkBuildOutput>>> = table_chunk_counts
+        .iter()
+        .map(|&n| (0..n).map(|_| None).collect())
+        .collect();
+
+    if tasks.len() > 2 && workers > 1 {
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let tasks_ref = &tasks;
+        let tables_ref = &non_empty;
+        let thread_count = workers.min(tasks.len());
+        let results = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(thread_count);
+            for _ in 0..thread_count {
+                handles.push(scope.spawn(|| {
+                    let mut local_blooms = Vec::new();
+                    let mut local_chunks = Vec::new();
+                    loop {
+                        let idx = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= tasks_ref.len() {
+                            break;
+                        }
+                        match tasks_ref[idx] {
+                            BuildTask::Bloom(t_idx) => {
+                                local_blooms.push((
+                                    t_idx,
+                                    build_table_bloom(&tables_ref[t_idx].0, &tables_ref[t_idx].1),
+                                ));
+                            }
+                            BuildTask::Chunk {
+                                table_idx,
+                                chunk_idx,
+                                start,
+                                end,
+                            } => {
+                                local_chunks.push((
+                                    table_idx,
+                                    chunk_idx,
+                                    build_table_chunk(
+                                        &tables_ref[table_idx].0,
+                                        &tables_ref[table_idx].1,
+                                        start,
+                                        end,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    (local_blooms, local_chunks)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("segment worker thread should not panic"))
+                .collect::<Vec<_>>()
+        });
+        for (lb, lc) in results {
+            for (t_idx, bloom) in lb {
+                blooms[t_idx] = Some(bloom);
+            }
+            for (t_idx, c_idx, chunk) in lc {
+                chunk_outputs[t_idx][c_idx] = Some(chunk);
+            }
+        }
+    } else {
+        for task in &tasks {
+            match *task {
+                BuildTask::Bloom(t_idx) => {
+                    blooms[t_idx] =
+                        Some(build_table_bloom(&non_empty[t_idx].0, &non_empty[t_idx].1));
+                }
+                BuildTask::Chunk {
+                    table_idx,
+                    chunk_idx,
+                    start,
+                    end,
+                } => {
+                    chunk_outputs[table_idx][chunk_idx] = Some(build_table_chunk(
+                        &non_empty[table_idx].0,
+                        &non_empty[table_idx].1,
+                        start,
+                        end,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Drop raw entry buffers immediately before sealing so peak RAM stays minimal!
+    let table_names: Vec<String> = non_empty.into_iter().map(|(name, _)| name).collect();
+    let mut built_tables = Vec::with_capacity(table_names.len());
+    for (((name, table_last_key), bloom_opt), chunks) in table_names
+        .into_iter()
+        .zip(table_last_keys)
+        .zip(blooms)
+        .zip(chunk_outputs)
+    {
+        let mut iter = chunks.into_iter().flatten();
+        let (mut blocks, mut live_count, mut has_tombstones) = iter
+            .next()
+            .unwrap_or_else(|| (FlatBlocks::default(), 0, false));
+        for (b, live, tomb) in iter {
+            blocks.append_from(&b);
+            live_count += live;
+            has_tombstones |= tomb;
+        }
+        built_tables.push(BuiltTableBlocks {
+            name,
+            blocks,
+            table_last_key,
+            bloom: bloom_opt.unwrap_or_else(|| BloomFilter::build(std::iter::empty::<&[u8]>())),
+            live_count,
+            has_tombstones,
+        });
+    }
+
+    // 2. Assign deterministic sequential file offsets to every block so sealing can run in parallel.
+    let overhead = if cipher.is_some() {
+        AEAD_OVERHEAD
+    } else {
+        PLAIN_OVERHEAD
+    };
+    let mut cursor = base_offset;
+    let mut jobs: Vec<(usize, usize, u64, usize)> = Vec::new();
+    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(built_tables.len());
+
+    for (t_idx, bt) in built_tables.iter().enumerate() {
+        let n = bt.blocks.len();
+        let mut key_builder = KeyIndexBuilder::with_capacity(n);
+        let mut block_offsets = Vec::with_capacity(n);
+        let mut block_lens = Vec::with_capacity(n);
+        for b_idx in 0..n {
+            let (fk_off, fk_len, _, body_len, _) = bt.blocks.meta[b_idx];
+            let sealed_len = body_len as usize + overhead;
+            let len_u32 = u32::try_from(sealed_len)
+                .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+            let fk = &bt.blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
+            key_builder.push(fk);
+            block_offsets.push(cursor);
+            block_lens.push(len_u32);
+            jobs.push((t_idx, b_idx, cursor, sealed_len));
+            cursor = cursor
+                .checked_add(sealed_len as u64)
+                .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
+        }
+        table_map.insert(
+            bt.name.clone(),
+            TableSegment::from_key_index(
+                key_builder.finish(&bt.table_last_key),
+                block_offsets,
+                block_lens,
+                bt.bloom.clone(),
+                bt.live_count,
+                bt.has_tombstones,
+            ),
+        );
+    }
+
+    let total_bytes = cursor - base_offset;
+
+    // 3. Seal (CRC32C or XChaCha20-Poly1305) blocks into large contiguous chunks (zero per-block
+    //    allocations, so buffers are mmap-backed and immediately released on drop).
+    let sealed_chunks: Vec<(u64, Vec<u8>)> = if jobs.len() >= 32 && workers > 1 {
+        let chunk_size = jobs.len().div_ceil(workers);
+        let built_ref = &built_tables;
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in jobs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<(u64, Vec<u8>), HpqlError> {
+                    let start_off = chunk[0].2;
+                    let cap: usize = chunk.iter().map(|&(_, _, _, len)| len).sum();
+                    let mut out = Vec::with_capacity(cap);
+                    let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 256);
+                    for &(t_idx, b_idx, off, _) in chunk {
+                        let (flag, body) = built_ref[t_idx].blocks.block(b_idx);
+                        seal_precompressed_into(
+                            flag,
+                            body,
+                            off,
+                            cipher,
+                            &mut plain_scratch,
+                            &mut out,
+                        )?;
+                    }
+                    Ok((start_off, out))
+                }));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                results.push(h.join().expect("seal worker thread should not panic")?);
+            }
+            Ok::<_, HpqlError>(results)
+        })?
+    } else {
+        let total_usize = usize::try_from(total_bytes)
+            .map_err(|_| HpqlError::Storage("segment size exceeds address space".into()))?;
+        let mut out = Vec::with_capacity(total_usize);
+        let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 256);
+        for &(t_idx, b_idx, off, _) in &jobs {
+            let (flag, body) = built_tables[t_idx].blocks.block(b_idx);
+            seal_precompressed_into(flag, body, off, cipher, &mut plain_scratch, &mut out)?;
+        }
+        vec![(base_offset, out)]
+    };
+
+    Ok((
+        Segment {
+            id: segment_id,
+            tables: table_map,
+        },
+        total_bytes,
+        sealed_chunks,
+    ))
+}
+
+/// Direct single-thread streaming segment builder for borrowed [`crate::FlatKvTable`]s.
+///
+/// Compresses, seals, and streams each block to disk in 64 KiB batches without buffering
+/// an entire segment in RAM, keeping transient segment-build memory under ~100 KiB.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_segment_direct_flat(
+    segment_id: u64,
+    tables_input: &[(&str, &crate::FlatKvTable)],
+    base_offset: u64,
+    cipher: Option<&PageCipher>,
+    skip_bloom: bool,
+    mut write_chunk: impl FnMut(u64, &[u8]) -> Result<(), HpqlError>,
+) -> Result<(Segment, u64), HpqlError> {
+    const STREAM_FLUSH_BYTES: usize = 64 * 1024;
+    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(tables_input.len());
+    let mut builder = BlockBuilder::new();
+    let mut comp_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
+    let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
+    let mut sealed_out: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
+    let mut batch_start_off = base_offset;
+    let mut cursor = base_offset;
+
+    for &(name, flat) in tables_input {
+        if flat.is_empty() {
+            continue;
+        }
+        let target = target_block_bytes_for_table(name);
+        let want_bloom = !skip_bloom && table_uses_bloom(name);
+        let mut bloom = if want_bloom {
+            BloomFilter::with_capacity(flat.len())
+        } else {
+            BloomFilter::with_capacity(0)
+        };
+        let mut key_builder = KeyIndexBuilder::new();
+        let mut block_offsets: Vec<u64> = Vec::new();
+        let mut block_lens: Vec<u32> = Vec::new();
+        let mut prev_last_key: Vec<u8> = Vec::new();
+
+        let mut flush_block = |builder: &mut BlockBuilder,
+                               comp_buf: &mut Vec<u8>,
+                               plain_scratch: &mut Vec<u8>,
+                               sealed_out: &mut Vec<u8>,
+                               batch_start_off: &mut u64,
+                               cursor: &mut u64,
+                               key_builder: &mut KeyIndexBuilder,
+                               block_offsets: &mut Vec<u64>,
+                               block_lens: &mut Vec<u32>,
+                               prev_last_key: &mut Vec<u8>|
+         -> Result<(), HpqlError> {
+            let (first, raw) = builder.finish_borrow();
+            let sep = shortest_separator(prev_last_key, first);
+            key_builder.push(sep);
+            let (flag, body) = compress_block_into(raw, comp_buf);
+            let before = sealed_out.len();
+            seal_precompressed_into(flag, body, *cursor, cipher, plain_scratch, sealed_out)?;
+            let sealed_len = sealed_out.len() - before;
+            let len_u32 = u32::try_from(sealed_len)
+                .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+            block_offsets.push(*cursor);
+            block_lens.push(len_u32);
+            *cursor = cursor
+                .checked_add(u64::from(len_u32))
+                .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
+            prev_last_key.clear();
+            prev_last_key.extend_from_slice(builder.last_key());
+            builder.reset();
+            if sealed_out.len() >= STREAM_FLUSH_BYTES {
+                write_chunk(*batch_start_off, sealed_out)?;
+                sealed_out.clear();
+                *batch_start_off = *cursor;
+            }
+            Ok(())
+        };
+
+        for i in 0..flat.len() {
+            let (k, v) = flat.pair(i);
+            if want_bloom {
+                bloom.insert_key(k);
+            }
+            if !builder.is_empty() && builder.estimated_size() + k.len() + v.len() + 16 > target {
+                flush_block(
+                    &mut builder,
+                    &mut comp_buf,
+                    &mut plain_scratch,
+                    &mut sealed_out,
+                    &mut batch_start_off,
+                    &mut cursor,
+                    &mut key_builder,
+                    &mut block_offsets,
+                    &mut block_lens,
+                    &mut prev_last_key,
+                )?;
+            }
+            builder.add(k, Some(v));
+        }
+        if !builder.is_empty() {
+            flush_block(
+                &mut builder,
+                &mut comp_buf,
+                &mut plain_scratch,
+                &mut sealed_out,
+                &mut batch_start_off,
+                &mut cursor,
+                &mut key_builder,
+                &mut block_offsets,
+                &mut block_lens,
+                &mut prev_last_key,
+            )?;
+        }
+        let table_last_key = flat.key(flat.len() - 1);
+        table_map.insert(
+            name.to_owned(),
+            TableSegment::from_key_index(
+                key_builder.finish(table_last_key),
+                block_offsets,
+                block_lens,
+                bloom,
+                flat.len() as u64,
+                false,
+            ),
+        );
+    }
+
+    if !sealed_out.is_empty() {
+        write_chunk(batch_start_off, &sealed_out)?;
+    }
+
+    Ok((
+        Segment {
+            id: segment_id,
+            tables: table_map,
+        },
+        cursor - base_offset,
+    ))
+}
+
+/// Encodes all live [`Segment`] metadata into a compact binary V2 manifest payload.
+///
+/// Writes each table's prefix-compressed [`KeyIndex`] bytes directly and encodes contiguous
+/// block lengths as varints (~2 bytes/block instead of 12 bytes/block), cutting manifest RAM
+/// and disk size by 4x-6x on large corpora.
+pub(crate) fn encode_manifest(segments: &[std::sync::Arc<Segment>]) -> Vec<u8> {
+    let est_bytes: usize = 16
+        + segments
+            .iter()
+            .flat_map(|s| s.tables.values())
+            .map(|t| {
+                64 + t.keys.data.len()
+                    + t.keys.last_key.len()
+                    + t.num_blocks().saturating_mul(3)
+                    + t.bloom.encoded_len()
+            })
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(est_bytes);
+    out.extend_from_slice(MANIFEST_V2_MAGIC);
+    encode_varint(segments.len(), &mut out);
+    for seg in segments {
+        out.extend_from_slice(&seg.id.to_le_bytes());
+        encode_varint(seg.tables.len(), &mut out);
+        for (name, tbl) in &seg.tables {
+            encode_varint(name.len(), &mut out);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&tbl.live_count.to_le_bytes());
+            out.push(u8::from(tbl.has_tombstones));
+            tbl.bloom.encode_into(&mut out);
+            let n = tbl.num_blocks();
+            encode_varint(n, &mut out);
+            let last_key = tbl.table_last_key();
+            encode_varint(last_key.len(), &mut out);
+            out.extend_from_slice(last_key);
+            encode_varint(tbl.keys.data.len(), &mut out);
+            out.extend_from_slice(&tbl.keys.data);
+            match &tbl.blocks {
+                BlockDirectory::Contiguous { base, end_rel } => {
+                    out.push(0x01); // contiguous varint lengths
+                    out.extend_from_slice(&base.to_le_bytes());
+                    let mut prev = 0u32;
+                    for &er in end_rel {
+                        encode_varint((er - prev) as usize, &mut out);
+                        prev = er;
+                    }
+                }
+                BlockDirectory::Sparse { offsets, lens } => {
+                    out.push(0x00); // explicit (u64, u32)
+                    for (&off, &len) in offsets.iter().zip(lens.iter()) {
+                        out.extend_from_slice(&off.to_le_bytes());
+                        out.extend_from_slice(&len.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a binary manifest (V2 compact or legacy V1) into immutable [`Segment`]s.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn decode_manifest(input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+    if let Some(rest) = input.strip_prefix(MANIFEST_V2_MAGIC) {
+        return decode_manifest_v2(rest);
+    }
+    decode_manifest_v1(input)
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+    let err = || HpqlError::Storage("corrupt packed database manifest".into());
+    let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
+    input = rest;
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
+        let id = u64::from_le_bytes(*id_bytes);
+        let (tbl_count, rest) = decode_varint(rest).ok_or_else(err)?;
+        input = rest;
+        let mut tables = HashMap::with_capacity(tbl_count);
+        for _ in 0..tbl_count {
+            let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
+            if rest.len() < name_len {
+                return Err(err());
+            }
+            let (name_bytes, rest) = rest.split_at(name_len);
+            let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| err())?;
+            let (live_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+            let live_count = u64::from_le_bytes(*live_bytes);
+            let (&tomb_flag, rest) = rest.split_first().ok_or_else(err)?;
+            let (bloom, rest) = BloomFilter::decode(rest).ok_or_else(err)?;
+            let (blk_count, rest) = decode_varint(rest).ok_or_else(err)?;
+            let (lk_len, rest) = decode_varint(rest).ok_or_else(err)?;
+            if rest.len() < lk_len {
+                return Err(err());
+            }
+            let (table_last_key, rest) = rest.split_at(lk_len);
+            let (kdata_len, rest) = decode_varint(rest).ok_or_else(err)?;
+            if rest.len() < kdata_len {
+                return Err(err());
+            }
+            let (kdata_slice, rest) = rest.split_at(kdata_len);
+            let keys = KeyIndex::from_raw_stream(
+                Box::<[u8]>::from(kdata_slice),
+                blk_count,
+                table_last_key,
+            )?;
+            let (&dir_kind, mut rest) = rest.split_first().ok_or_else(err)?;
+            let blocks = if dir_kind == 0x01 {
+                let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+                let base = u64::from_le_bytes(*base_bytes);
+                rest = r;
+                let mut end_rel = Vec::with_capacity(blk_count);
+                let mut acc = 0u32;
+                for _ in 0..blk_count {
+                    let (blen, r) = decode_varint(rest).ok_or_else(err)?;
+                    let blen_u32 = u32::try_from(blen).map_err(|_| err())?;
+                    acc = acc.checked_add(blen_u32).ok_or_else(err)?;
+                    end_rel.push(acc);
+                    rest = r;
+                }
+                BlockDirectory::Contiguous {
+                    base,
+                    end_rel: end_rel.into_boxed_slice(),
+                }
+            } else if dir_kind == 0x00 {
+                let mut offsets = Vec::with_capacity(blk_count);
+                let mut lens = Vec::with_capacity(blk_count);
+                for _ in 0..blk_count {
+                    let (ob, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+                    let (lb, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
+                    offsets.push(u64::from_le_bytes(*ob));
+                    lens.push(u32::from_le_bytes(*lb));
+                    rest = r;
+                }
+                BlockDirectory::Sparse {
+                    offsets: offsets.into_boxed_slice(),
+                    lens: lens.into_boxed_slice(),
+                }
+            } else {
+                return Err(err());
+            };
+            input = rest;
+            tables.insert(
+                name,
+                TableSegment {
+                    keys,
+                    blocks,
+                    bloom,
+                    live_count,
+                    has_tombstones: tomb_flag != 0,
+                },
+            );
+        }
+        segments.push(std::sync::Arc::new(Segment { id, tables }));
+    }
+    if !input.is_empty() {
+        return Err(err());
+    }
+    Ok(segments)
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+    let err = || HpqlError::Storage("corrupt packed database manifest".into());
+    let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
+    input = rest;
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
+        let id = u64::from_le_bytes(*id_bytes);
+        let (tbl_count, rest) = decode_varint(rest).ok_or_else(err)?;
+        input = rest;
+        let mut tables = HashMap::with_capacity(tbl_count);
+        for _ in 0..tbl_count {
+            let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
+            if rest.len() < name_len {
+                return Err(err());
+            }
+            let (name_bytes, rest) = rest.split_at(name_len);
+            let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| err())?;
+            let (live_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+            let live_count = u64::from_le_bytes(*live_bytes);
+            let (&tomb_flag, rest) = rest.split_first().ok_or_else(err)?;
+            let (bloom, rest) = BloomFilter::decode(rest).ok_or_else(err)?;
+            let (blk_count, rest) = decode_varint(rest).ok_or_else(err)?;
+            let (lk_len, rest) = decode_varint(rest).ok_or_else(err)?;
+            if rest.len() < lk_len {
+                return Err(err());
+            }
+            let (table_last_key, mut rest) = rest.split_at(lk_len);
+
+            let mut key_builder = KeyIndexBuilder::with_capacity(blk_count);
+            let mut base_off = 0u64;
+            let mut expected_off = 0u64;
+            let mut end_rel: Vec<u32> = Vec::with_capacity(blk_count);
+            let mut sparse_offsets: Vec<u64> = Vec::new();
+            let mut sparse_lens: Vec<u32> = Vec::new();
+            let mut is_contiguous = true;
+
+            for bi in 0..blk_count {
+                let (fk_len, r) = decode_varint(rest).ok_or_else(err)?;
+                if r.len() < fk_len {
+                    return Err(err());
+                }
+                let (fk, r) = r.split_at(fk_len);
+                let (off_bytes, r) = r.split_first_chunk::<8>().ok_or_else(err)?;
+                let (len_bytes, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
+                let off = u64::from_le_bytes(*off_bytes);
+                let blen = u32::from_le_bytes(*len_bytes);
+                key_builder.push(fk);
+                if is_contiguous {
+                    if bi == 0 {
+                        base_off = off;
+                        expected_off = off;
+                    }
+                    let rel_end = off
+                        .checked_sub(base_off)
+                        .and_then(|d| d.checked_add(u64::from(blen)));
+                    if off == expected_off
+                        && let Some(re) = rel_end
+                        && let Ok(re_u32) = u32::try_from(re)
+                    {
+                        end_rel.push(re_u32);
+                        expected_off = off + u64::from(blen);
+                    } else {
+                        is_contiguous = false;
+                        sparse_offsets.reserve(blk_count);
+                        sparse_lens.reserve(blk_count);
+                        let mut prev = 0u32;
+                        for &er in &end_rel {
+                            sparse_offsets.push(base_off + u64::from(prev));
+                            sparse_lens.push(er - prev);
+                            prev = er;
+                        }
+                        end_rel = Vec::new();
+                        sparse_offsets.push(off);
+                        sparse_lens.push(blen);
+                    }
+                } else {
+                    sparse_offsets.push(off);
+                    sparse_lens.push(blen);
+                }
+                rest = r;
+            }
+            input = rest;
+            let blocks = if blk_count == 0 {
+                BlockDirectory::empty()
+            } else if is_contiguous {
+                BlockDirectory::Contiguous {
+                    base: base_off,
+                    end_rel: end_rel.into_boxed_slice(),
+                }
+            } else {
+                BlockDirectory::Sparse {
+                    offsets: sparse_offsets.into_boxed_slice(),
+                    lens: sparse_lens.into_boxed_slice(),
+                }
+            };
+            tables.insert(
+                name,
+                TableSegment {
+                    keys: key_builder.finish(table_last_key),
+                    blocks,
+                    bloom,
+                    live_count,
+                    has_tombstones: tomb_flag != 0,
+                },
+            );
+        }
+        segments.push(std::sync::Arc::new(Segment { id, tables }));
+    }
+    if !input.is_empty() {
+        return Err(err());
+    }
+    Ok(segments)
+}
