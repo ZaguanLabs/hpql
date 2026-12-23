@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
+use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -4047,19 +4047,20 @@ impl PackedStorage {
         };
 
         // Detect inode replacement (e.g. writer process ran `compact()` and atomically renamed).
-        let mut inode_changed = false;
         #[cfg(unix)]
-        {
-            if let Ok(path_meta) = path.symlink_metadata()
-                && path_meta.is_file()
-                && let Ok(Some((dev, ino))) = cur_store.file_identity()
-                && (dev, ino) != (path_meta.dev(), path_meta.ino())
-            {
-                inode_changed = true;
-            }
-        }
+        let inode_changed = path
+            .symlink_metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .zip(cur_store.file_identity().ok().flatten())
+            .is_some_and(|(path_meta, (dev, ino))| {
+                (dev, ino) != (path_meta.dev(), path_meta.ino())
+            });
         #[cfg(not(unix))]
-        let _ = path;
+        let inode_changed = {
+            let _ = path;
+            false
+        };
 
         if inode_changed {
             let file = open_read_only_file(path).map_err(|e| {

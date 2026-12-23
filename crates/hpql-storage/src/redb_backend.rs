@@ -501,11 +501,15 @@ fn group_commit_loop(
         revision.fetch_add(1, Ordering::Release);
         for req in group.drain(..) {
             let outcome = match &res {
-                Ok(()) if let Some(msg) = req.limit_exceeded => {
-                    Err(HpqlError::ResourceLimit(msg.into()))
+                Ok(()) => {
+                    if let Some(msg) = req.limit_exceeded {
+                        Err(HpqlError::ResourceLimit(msg.into()))
+                    } else if req.conflict {
+                        Err(HpqlError::TransactionConflict)
+                    } else {
+                        Ok(())
+                    }
                 }
-                Ok(()) if req.conflict => Err(HpqlError::TransactionConflict),
-                Ok(()) => Ok(()),
                 Err(msg) => Err(HpqlError::Storage(msg.clone())),
             };
             let _ = req.reply.send(outcome);
