@@ -352,7 +352,7 @@ Use `hpql-embedded` when an application wants a fast, single-file local database
 
 ### Dependency & Architecture Guarantees
 - Add `hpql-embedded` to `Cargo.toml` (100% `#![forbid(unsafe_code)]`, zero C dependencies, no `tokio`/`rustls`/`clap`).
-- Storage engine: single-file block-compressed LSM (`PackedStorage`) with LZ4 blocks (8 KiB data/FTS, 4 KiB secondary indexes), prefix-compressed `KeyIndex` + 4 B/block contiguous `BlockDirectory`, compact `MANIFEST_V2`, 4-shard Clock `RowCache` + `BlockCache`, and clean-close WAL checkpointing.
+- Storage engine: single-file block-compressed LSM (`PackedStorage`) with LZ4 blocks (8 KiB data/FTS, 4 KiB secondary indexes), prefix-compressed `KeyIndex` + 4 B/block contiguous `BlockDirectory`, per-segment immutable footers (`SEG_FOOTER_V1`) referenced by a 20 B/segment pointer manifest (`MANIFEST_V3`, eliminating O(N²) manifest bloat on multi-thousand-commit builds), automatic size-tiered L0→L1 minor compaction (32-segment default ceiling, or configurable via `auto_compact_segments(Some(n))` / `db.compact_minor()`), 4-shard Clock `RowCache` + `BlockCache`, and clean-close WAL checkpointing.
 - Integrity & recovery: per-block, per-WAL-frame, manifest, and A/B ping-pong superblock **CRC32C** even in unencrypted `HPQLPK1` mode; optional **`XChaCha20-Poly1305` AEAD** + per-file salted **`Argon2id`** in `HPQLPKE1` mode. Physical corruption, checksum mismatch, truncation, and decompression failures return typed **`Error::Corrupt(String)`** (distinct from transient I/O or lock errors in `Error::Storage`), while automatically truncating torn trailing WAL bytes and falling back across A/B superblocks on crash.
 
 ### Opening a Local Database

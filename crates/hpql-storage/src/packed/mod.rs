@@ -45,8 +45,8 @@ use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
 use segment::{
     BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, build_segment_direct_flat,
-    build_segment_parallel, decode_manifest, encode_manifest, shortest_separator, table_uses_bloom,
-    target_block_bytes_for_table,
+    build_segment_parallel, decode_manifest_with_footers, encode_manifest, encode_segment_footer,
+    shortest_separator, table_uses_bloom, target_block_bytes_for_table,
 };
 
 const MAGIC_PLAIN: &[u8; 8] = b"HPQLPK1\0";
@@ -64,6 +64,12 @@ const SB_ENC_SEALED_LEN: usize = hpql_crypto::NONCE_LEN + SB_PLAIN_LEN + 16;
 
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MEM_FLUSH_BYTES: usize = 8 * 1024 * 1024;
+/// Default ceiling before automatic size-tiered L0→L1 minor compaction triggers on file-backed stores.
+const DEFAULT_MINOR_COMPACT_SEGMENTS: usize = 32;
+/// Maximum number of segments merged in a single minor-compaction pass.
+const MAX_MINOR_COMPACT_RUN: usize = 32;
+/// Minimum file size before space-amplification (>3x live bytes) triggers full in-place reclamation.
+const FULL_RECLAIM_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 const PAGE_DOMAIN: &[u8] = b"hpql-packed-v1-blocks";
 const SB_DOMAIN: &[u8] = b"hpql-packed-v1-superblock";
@@ -2934,7 +2940,7 @@ impl PackedInner {
         };
 
         let skip_bloom = self.defer_manifest.load(Ordering::Acquire);
-        let (segment, seg_total_bytes) = build_segment_direct_flat(
+        let (mut segment, seg_total_bytes) = build_segment_direct_flat(
             seg_id,
             tables_input,
             base_offset,
@@ -2946,7 +2952,11 @@ impl PackedInner {
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
             },
         )?;
-        let manifest_offset = base_offset + seg_total_bytes;
+        let mut cursor = base_offset + seg_total_bytes;
+        if !segment.tables.is_empty() {
+            cursor = write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment)?;
+        }
+        let manifest_offset = cursor;
 
         let mut next_segments = (*prev_segments).clone();
         if !segment.tables.is_empty() {
@@ -3048,7 +3058,7 @@ impl PackedInner {
             )
         };
 
-        let (segment, seg_total_bytes, sealed_chunks) =
+        let (mut segment, seg_total_bytes, sealed_chunks) =
             build_segment_parallel(seg_id, tables_input, base_offset, self.cipher.as_ref())?;
 
         for (chunk_off, chunk_bytes) in sealed_chunks {
@@ -3058,7 +3068,11 @@ impl PackedInner {
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))?;
             }
         }
-        let manifest_offset = base_offset + seg_total_bytes;
+        let mut cursor = base_offset + seg_total_bytes;
+        if !segment.tables.is_empty() {
+            cursor = write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment)?;
+        }
+        let manifest_offset = cursor;
 
         let mut next_segments = (*prev_segments).clone();
         if !segment.tables.is_empty() {
@@ -4056,7 +4070,7 @@ impl PackedStorage {
                     "packed database truncated below committed data boundary".into(),
                 ));
             }
-            let segments = Self::load_manifest(&new_store, &sb, self.inner.cipher.as_ref())?;
+            let segments = Self::load_manifest(&new_store, &sb, self.inner.cipher.as_ref(), &[])?;
             let mut next_state = MutableState {
                 store: new_store,
                 db_id: new_db_id,
@@ -4145,7 +4159,16 @@ impl PackedStorage {
         }
 
         // Superblock generation advanced (or file length shrank after tail truncation): reload manifest + WAL.
-        let segments = Self::load_manifest(&cur_store, &sb, self.inner.cipher.as_ref())?;
+        let prev_segments = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            Arc::clone(&guard.segments)
+        };
+        let segments =
+            Self::load_manifest(&cur_store, &sb, self.inner.cipher.as_ref(), &prev_segments)?;
         let mut next_state = MutableState {
             store: cur_store,
             db_id: cur_db_id,
@@ -4231,8 +4254,19 @@ impl PackedStorage {
             .map_or(0, |guard| guard.segments.len())
     }
 
-    /// Configures an optional automatic L0 compaction threshold (`Some(n)` compacts in place
-    /// whenever active segments exceed `n` after a flush, bulk publish, or commit; `None` disables).
+    /// Returns the sealed byte length of the active top-level manifest on disk.
+    #[must_use]
+    pub fn manifest_len(&self) -> u32 {
+        self.inner
+            .state
+            .read()
+            .map_or(0, |guard| guard.manifest_len)
+    }
+
+    /// Configures an optional automatic L0 compaction threshold (`Some(n)` runs size-tiered
+    /// minor compaction whenever active segments exceed `n` after a flush, bulk publish, or
+    /// commit; `None` falls back to the built-in 32-segment minor compaction safety ceiling on
+    /// file-backed stores).
     pub fn set_auto_compact_segments(&self, max_segments: Option<usize>) {
         let val = max_segments.map_or(0, |n| n.max(2));
         self.inner
@@ -4248,18 +4282,353 @@ impl PackedStorage {
     }
 
     fn maybe_auto_compact(&self) -> Result<(), HpqlError> {
-        let threshold = self.inner.auto_compact_segments.load(Ordering::Acquire);
-        if threshold == 0
-            || self.inner.path.is_none()
-            || self.inner.read_only
-            || self.inner.defer_manifest.load(Ordering::Acquire)
-        {
+        if self.inner.read_only || self.inner.defer_manifest.load(Ordering::Acquire) {
             return Ok(());
         }
-        if self.segment_count() > threshold {
-            let _ = self.compact_in_place()?;
+        let configured = self.inner.auto_compact_segments.load(Ordering::Acquire);
+        let threshold = if configured > 0 {
+            configured
+        } else if self.inner.path.is_some() {
+            DEFAULT_MINOR_COMPACT_SEGMENTS
+        } else {
+            return Ok(());
+        };
+        while self.segment_count() > threshold {
+            if !self.compact_minor()? {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Runs one size-tiered L0→L1 minor compaction pass, merging a contiguous slice of
+    /// similarly sized segments into one replacement segment without rewriting huge base
+    /// segments. Falls back to full [`Self::compact_in_place`] only when all segments belong
+    /// to one tier or file space amplification exceeds 3x live data (above 64 MiB).
+    #[allow(clippy::too_many_lines)]
+    pub fn compact_minor(&self) -> Result<bool, HpqlError> {
+        self.require_writable()?;
+        let write_guard = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        if !self.inner.mem_empty.load(Ordering::Acquire) {
+            self.inner.flush_mem_locked()?;
+        }
+        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen, cur_seq) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                Arc::clone(&guard.store),
+                guard.db_id,
+                guard.wal_end,
+                u64::from(guard.next_seg_id),
+                Arc::clone(&guard.segments),
+                guard.active_slot,
+                guard.generation,
+                self.inner.commit_seq.load(Ordering::Acquire),
+            )
+        };
+        if prev_segments.len() < 2 {
+            return Ok(false);
+        }
+        let Some((lo, hi)) = pick_minor_compaction_range(&prev_segments) else {
+            return Ok(false);
+        };
+        let live_bytes: u64 = prev_segments
+            .iter()
+            .map(|s| s.data_bytes)
+            .fold(0u64, u64::saturating_add);
+        let file_len = store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("minor compact stat failed: {e}")))?;
+        let need_full_reclaim = self.inner.path.is_some()
+            && ((lo == 0 && hi + 1 == prev_segments.len())
+                || file_len
+                    > live_bytes
+                        .saturating_mul(3)
+                        .max(FULL_RECLAIM_MIN_FILE_BYTES));
+        if need_full_reclaim {
+            drop(write_guard);
+            let _ = self.compact_in_place()?;
+            return Ok(true);
+        }
+
+        // Preserve tombstones whenever older segments (`0..lo`) exist beneath the merged tier.
+        let drop_tombstones = lo == 0;
+        let mut by_table: HashMap<String, Vec<(usize, TableSegment)>> = HashMap::new();
+        for (rel_idx, seg) in prev_segments[lo..=hi].iter().enumerate() {
+            for (name, tbl) in &seg.tables {
+                if !tbl.is_empty() {
+                    by_table
+                        .entry(name.clone())
+                        .or_default()
+                        .push((rel_idx, tbl.clone()));
+                }
+            }
+        }
+        let mut table_names: Vec<String> = by_table.keys().cloned().collect();
+        table_names.sort();
+
+        let mut cursor = base_offset;
+        let mut merged_tables: HashMap<String, TableSegment> =
+            HashMap::with_capacity(table_names.len());
+        let mut comp_buf = Vec::with_capacity(block::TARGET_BLOCK_BYTES + 512);
+        let mut plain_buf = Vec::with_capacity(block::TARGET_BLOCK_BYTES + 512);
+        let mut write_buf = Vec::with_capacity(64 * 1024 + block::TARGET_BLOCK_BYTES + 512);
+
+        for name in table_names {
+            let Some(tbl_segs) = by_table.remove(&name) else {
+                continue;
+            };
+            // Single-segment table with no tombstones to drop: reuse immutable blocks in-place!
+            if tbl_segs.len() == 1 && (!drop_tombstones || !tbl_segs[0].1.has_tombstones) {
+                merged_tables.insert(name, tbl_segs.into_iter().next().unwrap().1);
+                continue;
+            }
+            let target_bytes = target_block_bytes_for_table(&name);
+            let want_bloom = table_uses_bloom(&name);
+            let est_live: usize = tbl_segs
+                .iter()
+                .map(|(_, t)| usize::try_from(t.live_count).unwrap_or(usize::MAX))
+                .fold(0usize, usize::saturating_add);
+            let mut bloom = if want_bloom {
+                BloomFilter::with_capacity(est_live)
+            } else {
+                BloomFilter::with_capacity(0)
+            };
+
+            let mut sources: Vec<CompactCursor<'_>> = Vec::with_capacity(tbl_segs.len());
+            for (prio, tbl) in &tbl_segs {
+                let c = CompactCursor::from_segment(&self.inner, &store, tbl, *prio, target_bytes)?;
+                if c.peek_key().is_some() {
+                    sources.push(c);
+                }
+            }
+            let mut heap = CompactIndexHeap::with_capacity(sources.len());
+            for idx in 0..sources.len() {
+                heap.push(idx, &sources);
+            }
+
+            let mut builder = BlockBuilder::new();
+            let mut key_builder = KeyIndexBuilder::new();
+            let mut block_offsets: Vec<u64> = Vec::new();
+            let mut block_lens: Vec<u32> = Vec::new();
+            let mut prev_last_key: Vec<u8> = Vec::new();
+            let mut cur_key: Vec<u8> = Vec::new();
+            let mut last_key: Vec<u8> = Vec::new();
+            let mut live_count = 0u64;
+            let mut has_tombstones = false;
+            let mut batch_start = cursor;
+            write_buf.clear();
+
+            let flush_block = |builder: &mut BlockBuilder,
+                               comp_buf: &mut Vec<u8>,
+                               plain_buf: &mut Vec<u8>,
+                               write_buf: &mut Vec<u8>,
+                               batch_start: &mut u64,
+                               cursor: &mut u64,
+                               key_builder: &mut KeyIndexBuilder,
+                               block_offsets: &mut Vec<u64>,
+                               block_lens: &mut Vec<u32>,
+                               prev_last_key: &mut Vec<u8>|
+             -> Result<(), HpqlError> {
+                let (first, raw) = builder.finish_borrow();
+                let sep = shortest_separator(prev_last_key, first);
+                key_builder.push(sep);
+                let (flag, body) = compress_block_into(raw, comp_buf);
+                let before = write_buf.len();
+                segment::seal_precompressed_into(
+                    flag,
+                    body,
+                    *cursor,
+                    self.inner.cipher.as_ref(),
+                    plain_buf,
+                    write_buf,
+                )?;
+                let len_u32 = u32::try_from(write_buf.len() - before)
+                    .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+                block_offsets.push(*cursor);
+                block_lens.push(len_u32);
+                *cursor = cursor
+                    .checked_add(u64::from(len_u32))
+                    .ok_or_else(|| HpqlError::Storage("minor compact offset overflow".into()))?;
+                prev_last_key.clear();
+                prev_last_key.extend_from_slice(builder.last_key());
+                builder.reset();
+                if write_buf.len() >= 64 * 1024 {
+                    store.write_all_at(*batch_start, write_buf).map_err(|e| {
+                        HpqlError::Storage(format!("minor compact write failed: {e}"))
+                    })?;
+                    write_buf.clear();
+                    *batch_start = *cursor;
+                }
+                Ok(())
+            };
+
+            while let Some(win_idx) = heap.pop(&sources) {
+                cur_key.clear();
+                if let Some(k) = sources[win_idx].peek_key() {
+                    cur_key.extend_from_slice(k);
+                }
+                let val_opt = sources[win_idx].peek_val().map(<[u8]>::to_vec);
+                sources[win_idx].advance()?;
+                if sources[win_idx].peek_key().is_some() {
+                    heap.push(win_idx, &sources);
+                }
+                while let Some(next_idx) = heap.peek() {
+                    if sources[next_idx].peek_key() != Some(cur_key.as_slice()) {
+                        break;
+                    }
+                    let dup_idx = heap.pop(&sources).unwrap();
+                    sources[dup_idx].advance()?;
+                    if sources[dup_idx].peek_key().is_some() {
+                        heap.push(dup_idx, &sources);
+                    }
+                }
+                if val_opt.is_none() && drop_tombstones {
+                    continue;
+                }
+                let val_len = val_opt.as_ref().map_or(0, Vec::len);
+                if !builder.is_empty()
+                    && builder.estimated_size() + cur_key.len() + val_len + 16 > target_bytes
+                {
+                    flush_block(
+                        &mut builder,
+                        &mut comp_buf,
+                        &mut plain_buf,
+                        &mut write_buf,
+                        &mut batch_start,
+                        &mut cursor,
+                        &mut key_builder,
+                        &mut block_offsets,
+                        &mut block_lens,
+                        &mut prev_last_key,
+                    )?;
+                }
+                if want_bloom {
+                    bloom.insert_key(&cur_key);
+                }
+                if val_opt.is_some() {
+                    live_count += 1;
+                } else {
+                    has_tombstones = true;
+                }
+                last_key.clear();
+                last_key.extend_from_slice(&cur_key);
+                builder.add(&cur_key, val_opt.as_deref());
+            }
+
+            if !builder.is_empty() {
+                flush_block(
+                    &mut builder,
+                    &mut comp_buf,
+                    &mut plain_buf,
+                    &mut write_buf,
+                    &mut batch_start,
+                    &mut cursor,
+                    &mut key_builder,
+                    &mut block_offsets,
+                    &mut block_lens,
+                    &mut prev_last_key,
+                )?;
+            }
+            if !write_buf.is_empty() {
+                store
+                    .write_all_at(batch_start, &write_buf)
+                    .map_err(|e| HpqlError::Storage(format!("minor compact write failed: {e}")))?;
+                write_buf.clear();
+            }
+            if !block_offsets.is_empty() {
+                merged_tables.insert(
+                    name,
+                    TableSegment::from_key_index(
+                        key_builder.finish(&last_key),
+                        block_offsets,
+                        block_lens,
+                        bloom,
+                        live_count,
+                        has_tombstones,
+                    ),
+                );
+            }
+        }
+
+        let mut merged_seg = Segment::new(seg_id, merged_tables);
+        if !merged_seg.tables.is_empty() {
+            cursor =
+                write_segment_footer(&store, self.inner.cipher.as_ref(), cursor, &mut merged_seg)?;
+        }
+        let manifest_offset = cursor;
+
+        let mut next_segments = Vec::with_capacity(prev_segments.len() - (hi - lo));
+        next_segments.extend_from_slice(&prev_segments[..lo]);
+        if !merged_seg.tables.is_empty() {
+            next_segments.push(Arc::new(merged_seg));
+        }
+        next_segments.extend_from_slice(&prev_segments[hi + 1..]);
+
+        let next_seg_id = u32::try_from(seg_id + 1)
+            .map_err(|_| HpqlError::Storage("segment id overflow".into()))?;
+        let manifest_raw = encode_manifest(&next_segments);
+        let manifest_sealed =
+            seal_block(&manifest_raw, manifest_offset, self.inner.cipher.as_ref())?;
+        let manifest_len = u32::try_from(manifest_sealed.len())
+            .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+        store
+            .write_all_at(manifest_offset, &manifest_sealed)
+            .map_err(|e| HpqlError::Storage(format!("minor compact manifest write failed: {e}")))?;
+
+        let new_data_end = manifest_offset + u64::from(manifest_len);
+        let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
+        if durability != Durability::None {
+            store
+                .sync_data()
+                .map_err(|e| HpqlError::Storage(format!("minor compact sync failed: {e}")))?;
+        }
+        let next_slot = prev_slot ^ 1;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+        let sb = Superblock {
+            generation: next_gen,
+            manifest_offset,
+            manifest_len,
+            next_seg_id,
+            data_end: new_data_end,
+            wal_start: new_data_end,
+            commit_seq: cur_seq,
+        };
+        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        store
+            .write_all_at(slot_offset(next_slot), &sb_sealed)
+            .map_err(|e| {
+                HpqlError::Storage(format!("minor compact superblock write failed: {e}"))
+            })?;
+        if durability == Durability::Full {
+            store.sync_data().map_err(|e| {
+                HpqlError::Storage(format!("minor compact superblock sync failed: {e}"))
+            })?;
+        }
+
+        let mut guard = self
+            .inner
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.segments = Arc::new(next_segments);
+        guard.active_slot = next_slot;
+        guard.generation = next_gen;
+        guard.next_seg_id = next_seg_id;
+        guard.manifest_offset = manifest_offset;
+        guard.manifest_len = manifest_len;
+        guard.data_end = new_data_end;
+        guard.wal_end = new_data_end;
+        Ok(true)
     }
 
     /// Ensures all previously written data is synced to durable storage.
@@ -4911,17 +5280,17 @@ impl PackedStorage {
                 table_map.insert(k, v);
             }
         }
-        let cursor = *next_file_off
+        let mut cursor = *next_file_off
             .lock()
             .map_err(|_| HpqlError::Storage("compact offset lock poisoned".into()))?;
 
         let next_segments: Vec<Arc<Segment>> = if table_map.is_empty() {
             Vec::new()
         } else {
-            vec![Arc::new(Segment {
-                id: 1,
-                tables: table_map,
-            })]
+            let mut seg = Segment::new(1, table_map);
+            cursor =
+                write_segment_footer(&dst_store, self.inner.cipher.as_ref(), cursor, &mut seg)?;
+            vec![Arc::new(seg)]
         };
         let manifest_offset = cursor;
         let manifest_raw = encode_manifest(&next_segments);
@@ -5180,6 +5549,7 @@ impl PackedStorage {
         store: &BackingStore,
         sb: &Superblock,
         cipher: Option<&PageCipher>,
+        reuse: &[Arc<Segment>],
     ) -> Result<Vec<Arc<Segment>>, HpqlError> {
         if sb.manifest_len == 0 {
             return Ok(Vec::new());
@@ -5189,7 +5559,22 @@ impl PackedStorage {
             .read_exact_at(sb.manifest_offset, &mut m_sealed)
             .map_err(|e| HpqlError::Storage(format!("failed to read manifest: {e}")))?;
         let m_raw = unseal_raw(&m_sealed, sb.manifest_offset, cipher)?;
-        decode_manifest(&m_raw)
+        let mut footer_buf: Vec<u8> = Vec::new();
+        decode_manifest_with_footers(&m_raw, reuse, |footer_offset, footer_len| {
+            let end = footer_offset
+                .checked_add(u64::from(footer_len))
+                .ok_or_else(|| HpqlError::Corrupt("segment footer offset overflow".into()))?;
+            if footer_offset < DATA_START_OFFSET || end > sb.manifest_offset {
+                return Err(HpqlError::Corrupt(
+                    "segment footer pointer out of bounds".into(),
+                ));
+            }
+            footer_buf.resize(footer_len as usize, 0);
+            store
+                .read_exact_at(footer_offset, &mut footer_buf)
+                .map_err(|e| HpqlError::Storage(format!("failed to read segment footer: {e}")))?;
+            unseal_raw(&footer_buf, footer_offset, cipher)
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5360,7 +5745,7 @@ impl PackedStorage {
             ));
         }
 
-        let segments = Self::load_manifest(&store, &sb, cipher.as_ref())?;
+        let segments = Self::load_manifest(&store, &sb, cipher.as_ref(), &[])?;
 
         let store = Arc::new(store);
         let mut state = MutableState {
@@ -5612,6 +5997,65 @@ impl<'a> CompactCursor<'a> {
         }
         Ok(())
     }
+}
+
+fn write_segment_footer(
+    store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    footer_offset: u64,
+    seg: &mut Segment,
+) -> Result<u64, HpqlError> {
+    if seg.tables.is_empty() {
+        return Ok(footer_offset);
+    }
+    let footer_raw = encode_segment_footer(seg);
+    let footer_sealed = seal_block(&footer_raw, footer_offset, cipher)?;
+    let footer_len = u32::try_from(footer_sealed.len())
+        .map_err(|_| HpqlError::Storage("segment footer exceeds 4 GiB".into()))?;
+    store
+        .write_all_at(footer_offset, &footer_sealed)
+        .map_err(|e| HpqlError::Storage(format!("segment footer write failed: {e}")))?;
+    seg.footer_offset = footer_offset;
+    seg.footer_len = footer_len;
+    footer_offset
+        .checked_add(u64::from(footer_len))
+        .ok_or_else(|| HpqlError::Storage("segment footer offset overflow".into()))
+}
+
+/// Picks a contiguous slice `lo..=hi` of similarly sized segments for size-tiered minor
+/// compaction so small L0/L1 batches merge without rewriting a much larger base segment.
+fn pick_minor_compaction_range(segments: &[Arc<Segment>]) -> Option<(usize, usize)> {
+    let n = segments.len();
+    if n < 2 {
+        return None;
+    }
+    let sz = |i: usize| segments[i].data_bytes.max(1);
+    for hi in (1..n).rev() {
+        let hi_sz = sz(hi);
+        let mut lo = hi;
+        while lo > 0 && (hi - lo + 1) < MAX_MINOR_COMPACT_RUN {
+            let prev_sz = sz(lo - 1);
+            if prev_sz <= hi_sz.saturating_mul(4) && hi_sz <= prev_sz.saturating_mul(4) {
+                lo -= 1;
+            } else {
+                break;
+            }
+        }
+        if lo < hi {
+            return Some((lo, hi));
+        }
+    }
+    // Strictly exponential pyramid (no two adjacent tiers within 4x): merge the smallest adjacent pair.
+    let mut best_i = n - 2;
+    let mut best_sum = sz(best_i).saturating_add(sz(best_i + 1));
+    for i in 0..n - 1 {
+        let s = sz(i).saturating_add(sz(i + 1));
+        if s < best_sum {
+            best_sum = s;
+            best_i = i;
+        }
+    }
+    Some((best_i, best_i + 1))
 }
 
 fn seal_raw_uncompressed(
@@ -5926,7 +6370,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
-        let _w = self
+        let write_guard = self
             .inner
             .write_mu
             .lock()
@@ -5937,7 +6381,10 @@ impl StorageEngine for PackedStorage {
             .into_iter()
             .map(|(name, flat)| (name, TableEntries::Flat(flat)))
             .collect();
-        self.inner.write_segment_locked(converted, false, next_seq)
+        self.inner
+            .write_segment_locked(converted, false, next_seq)?;
+        drop(write_guard);
+        self.maybe_auto_compact()
     }
 
     fn bulk_put_flat_sorted_ref(
@@ -5948,7 +6395,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
-        let _w = self
+        let write_guard = self
             .inner
             .write_mu
             .lock()
@@ -5956,7 +6403,9 @@ impl StorageEngine for PackedStorage {
         self.inner.flush_mem_locked()?;
         let next_seq = self.inner.commit_seq.load(Ordering::Acquire) + 1;
         self.inner
-            .write_segment_direct_flat_locked(tables, next_seq)
+            .write_segment_direct_flat_locked(tables, next_seq)?;
+        drop(write_guard);
+        self.maybe_auto_compact()
     }
 
     fn bulk_put_sorted(&self, tables: Vec<(String, KvPairs)>) -> Result<(), HpqlError> {
@@ -5964,7 +6413,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
-        let _w = self
+        let write_guard = self
             .inner
             .write_mu
             .lock()
@@ -5976,7 +6425,10 @@ impl StorageEngine for PackedStorage {
             .into_iter()
             .map(|(name, pairs)| (name, TableEntries::Live(pairs)))
             .collect();
-        self.inner.write_segment_locked(converted, false, next_seq)
+        self.inner
+            .write_segment_locked(converted, false, next_seq)?;
+        drop(write_guard);
+        self.maybe_auto_compact()
     }
 }
 
@@ -6123,6 +6575,73 @@ mod tests {
             Err(HpqlError::TransactionConflict)
         ));
         assert_eq!(store.get("acct", b"1")?, Some(b"90".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_segment_footer_corruption_and_tier_picker() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let make_seg = |id: u64, bytes: u64| {
+            Arc::new(Segment {
+                id,
+                tables: HashMap::new(),
+                footer_offset: 0,
+                footer_len: 0,
+                data_bytes: bytes,
+            })
+        };
+        // Big base + 4 small L0 segments -> picks ONLY the 4 small L0 segments (`1..=4`).
+        let s1 = vec![
+            make_seg(1, 100_000_000),
+            make_seg(2, 1_000_000),
+            make_seg(3, 1_200_000),
+            make_seg(4, 900_000),
+            make_seg(5, 1_100_000),
+        ];
+        assert_eq!(pick_minor_compaction_range(&s1), Some((1, 4)));
+
+        // Big base + medium L1s + 1 tiny newest L0 -> merges the medium L1s (`1..=3`), never base.
+        let s2 = vec![
+            make_seg(1, 500_000_000),
+            make_seg(2, 10_000_000),
+            make_seg(3, 12_000_000),
+            make_seg(4, 9_000_000),
+            make_seg(5, 100_000),
+        ];
+        assert_eq!(pick_minor_compaction_range(&s2), Some((1, 3)));
+
+        // Strictly exponential pyramid -> merges the 2 smallest adjacent segments (`3..=4`).
+        let s3 = vec![
+            make_seg(1, 1_000_000_000),
+            make_seg(2, 100_000_000),
+            make_seg(3, 10_000_000),
+            make_seg(4, 1_000_000),
+            make_seg(5, 100_000),
+        ];
+        assert_eq!(pick_minor_compaction_range(&s3), Some((3, 4)));
+
+        // Corrupting a byte inside a segment footer fails closed with HpqlError::Corrupt.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("footer_corrupt.hpqldb");
+        let footer_off = {
+            let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, true)?;
+            store.bulk_put_sorted(vec![(
+                "t".to_owned(),
+                vec![(b"k1".to_vec(), b"v1".to_vec())],
+            )])?;
+            let guard = store.inner.state.read().unwrap();
+            let seg = &guard.segments[0];
+            assert!(seg.footer_len > 0);
+            seg.footer_offset
+        };
+        let mut bytes = std::fs::read(&path)?;
+        bytes[usize::try_from(footer_off).unwrap() + 2] ^= 0xFF;
+        std::fs::write(&path, bytes)?;
+        let res = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, false);
+        assert!(
+            matches!(res, Err(HpqlError::Corrupt(_))),
+            "expected Corrupt on tampered segment footer, got {res:?}"
+        );
         Ok(())
     }
 }

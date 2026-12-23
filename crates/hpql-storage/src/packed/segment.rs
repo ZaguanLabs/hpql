@@ -147,6 +147,8 @@ impl BlockDirectory {
 
 const KEY_INDEX_STRIDE: usize = 8;
 const MANIFEST_V2_MAGIC: &[u8; 3] = &[0xFF, b'M', b'2'];
+const MANIFEST_V3_MAGIC: &[u8; 3] = &[0xFF, b'M', b'3'];
+const SEG_FOOTER_V1_MAGIC: &[u8; 3] = &[0xFF, b'S', b'1'];
 
 /// Stack-first scratch buffer for zero-allocation key reconstruction inside [`KeyIndex`].
 /// Uses a 64-byte stack array (fits in one cache line; 99.9% of shortest-separator keys <= 32B).
@@ -706,6 +708,48 @@ pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 pub(crate) struct Segment {
     pub(crate) id: u64,
     pub(crate) tables: HashMap<String, TableSegment>,
+    /// On-disk byte offset & sealed length of this segment's immutable footer (`0, 0` only for
+    /// legacy V1/V2 segments loaded before their first rewrite/compaction).
+    pub(crate) footer_offset: u64,
+    pub(crate) footer_len: u32,
+    /// Total compressed/sealed data block bytes owned by this segment (used by size-tiered
+    /// L0→L1 minor compaction to avoid rewriting huge base segments).
+    pub(crate) data_bytes: u64,
+}
+
+impl Segment {
+    pub(crate) fn new(id: u64, tables: HashMap<String, TableSegment>) -> Self {
+        let data_bytes = tables
+            .values()
+            .map(TableSegment::total_sealed_bytes)
+            .fold(0u64, u64::saturating_add);
+        Self {
+            id,
+            tables,
+            footer_offset: 0,
+            footer_len: 0,
+            data_bytes,
+        }
+    }
+
+    pub(crate) fn with_footer(
+        id: u64,
+        tables: HashMap<String, TableSegment>,
+        footer_offset: u64,
+        footer_len: u32,
+    ) -> Self {
+        let data_bytes = tables
+            .values()
+            .map(TableSegment::total_sealed_bytes)
+            .fold(0u64, u64::saturating_add);
+        Self {
+            id,
+            tables,
+            footer_offset,
+            footer_len,
+            data_bytes,
+        }
+    }
 }
 
 /// Sorted entries for one logical table ready to be packed into compressed blocks.
@@ -964,7 +1008,7 @@ fn build_table_bloom(name: &str, entries: &TableEntries) -> BloomFilter {
     }
 }
 
-fn seal_precompressed_into(
+pub(crate) fn seal_precompressed_into(
     flag: u8,
     body: &[u8],
     offset: u64,
@@ -1017,14 +1061,7 @@ pub(crate) fn build_segment_parallel(
         .filter(|(_, entries)| !entries.is_empty())
         .collect();
     if non_empty.is_empty() {
-        return Ok((
-            Segment {
-                id: segment_id,
-                tables: HashMap::new(),
-            },
-            0,
-            Vec::new(),
-        ));
+        return Ok((Segment::new(segment_id, HashMap::new()), 0, Vec::new()));
     }
 
     let total_entries: usize = non_empty.iter().map(|(_, e)| e.len()).sum();
@@ -1272,10 +1309,7 @@ pub(crate) fn build_segment_parallel(
     };
 
     Ok((
-        Segment {
-            id: segment_id,
-            tables: table_map,
-        },
+        Segment::new(segment_id, table_map),
         total_bytes,
         sealed_chunks,
     ))
@@ -1408,84 +1442,260 @@ pub(crate) fn build_segment_direct_flat(
         write_chunk(batch_start_off, &sealed_out)?;
     }
 
-    Ok((
-        Segment {
-            id: segment_id,
-            tables: table_map,
-        },
-        cursor - base_offset,
-    ))
+    Ok((Segment::new(segment_id, table_map), cursor - base_offset))
 }
 
-/// Encodes all live [`Segment`] metadata into a compact binary V2 manifest payload.
+fn estimate_tables_encoded_len(tables: &HashMap<String, TableSegment>) -> usize {
+    tables
+        .values()
+        .map(|t| {
+            64 + t.keys.data.len()
+                + t.keys.last_key.len()
+                + t.num_blocks().saturating_mul(3)
+                + t.bloom.encoded_len()
+        })
+        .sum()
+}
+
+fn encode_segment_tables_v2(tables: &HashMap<String, TableSegment>, out: &mut Vec<u8>) {
+    encode_varint(tables.len(), out);
+    for (name, tbl) in tables {
+        encode_varint(name.len(), out);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&tbl.live_count.to_le_bytes());
+        out.push(u8::from(tbl.has_tombstones));
+        tbl.bloom.encode_into(out);
+        let n = tbl.num_blocks();
+        encode_varint(n, out);
+        let last_key = tbl.table_last_key();
+        encode_varint(last_key.len(), out);
+        out.extend_from_slice(last_key);
+        encode_varint(tbl.keys.data.len(), out);
+        out.extend_from_slice(&tbl.keys.data);
+        match &tbl.blocks {
+            BlockDirectory::Contiguous { base, end_rel } => {
+                out.push(0x01); // contiguous varint lengths
+                out.extend_from_slice(&base.to_le_bytes());
+                let mut prev = 0u32;
+                for &er in end_rel {
+                    encode_varint((er - prev) as usize, out);
+                    prev = er;
+                }
+            }
+            BlockDirectory::Sparse { offsets, lens } => {
+                out.push(0x00); // explicit (u64, u32)
+                for (&off, &len) in offsets.iter().zip(lens.iter()) {
+                    out.extend_from_slice(&off.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_segment_tables_v2(
+    mut input: &[u8],
+) -> Result<(HashMap<String, TableSegment>, &[u8]), HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt packed database segment metadata".into());
+    let (tbl_count, rest) = decode_varint(input).ok_or_else(err)?;
+    input = rest;
+    let mut tables = HashMap::with_capacity(tbl_count);
+    for _ in 0..tbl_count {
+        let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
+        if rest.len() < name_len {
+            return Err(err());
+        }
+        let (name_bytes, rest) = rest.split_at(name_len);
+        let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| err())?;
+        let (live_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+        let live_count = u64::from_le_bytes(*live_bytes);
+        let (&tomb_flag, rest) = rest.split_first().ok_or_else(err)?;
+        let (bloom, rest) = BloomFilter::decode(rest).ok_or_else(err)?;
+        let (blk_count, rest) = decode_varint(rest).ok_or_else(err)?;
+        let (lk_len, rest) = decode_varint(rest).ok_or_else(err)?;
+        if rest.len() < lk_len {
+            return Err(err());
+        }
+        let (table_last_key, rest) = rest.split_at(lk_len);
+        let (kdata_len, rest) = decode_varint(rest).ok_or_else(err)?;
+        if rest.len() < kdata_len {
+            return Err(err());
+        }
+        let (kdata_slice, rest) = rest.split_at(kdata_len);
+        let keys =
+            KeyIndex::from_raw_stream(Box::<[u8]>::from(kdata_slice), blk_count, table_last_key)?;
+        let (&dir_kind, mut rest) = rest.split_first().ok_or_else(err)?;
+        let blocks = if dir_kind == 0x01 {
+            let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+            let base = u64::from_le_bytes(*base_bytes);
+            rest = r;
+            let mut end_rel = Vec::with_capacity(blk_count);
+            let mut acc = 0u32;
+            for _ in 0..blk_count {
+                let (blen, r) = decode_varint(rest).ok_or_else(err)?;
+                let blen_u32 = u32::try_from(blen).map_err(|_| err())?;
+                acc = acc.checked_add(blen_u32).ok_or_else(err)?;
+                end_rel.push(acc);
+                rest = r;
+            }
+            BlockDirectory::Contiguous {
+                base,
+                end_rel: end_rel.into_boxed_slice(),
+            }
+        } else if dir_kind == 0x00 {
+            let mut offsets = Vec::with_capacity(blk_count);
+            let mut lens = Vec::with_capacity(blk_count);
+            for _ in 0..blk_count {
+                let (ob, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+                let (lb, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
+                offsets.push(u64::from_le_bytes(*ob));
+                lens.push(u32::from_le_bytes(*lb));
+                rest = r;
+            }
+            BlockDirectory::Sparse {
+                offsets: offsets.into_boxed_slice(),
+                lens: lens.into_boxed_slice(),
+            }
+        } else {
+            return Err(err());
+        };
+        input = rest;
+        tables.insert(
+            name,
+            TableSegment {
+                keys,
+                blocks,
+                bloom,
+                live_count,
+                has_tombstones: tomb_flag != 0,
+            },
+        );
+    }
+    Ok((tables, input))
+}
+
+/// Encodes one segment's table directory (`KeyIndex`, block directory, Bloom filters) into a
+/// self-contained immutable footer written once right after the segment's data blocks.
+pub(crate) fn encode_segment_footer(seg: &Segment) -> Vec<u8> {
+    let est = 16 + estimate_tables_encoded_len(&seg.tables);
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(SEG_FOOTER_V1_MAGIC);
+    out.extend_from_slice(&seg.id.to_le_bytes());
+    encode_segment_tables_v2(&seg.tables, &mut out);
+    out
+}
+
+/// Decodes a self-contained segment footer (`SEG_FOOTER_V1`) and verifies `segment_id`.
+pub(crate) fn decode_segment_footer(
+    input: &[u8],
+    expected_id: u64,
+    footer_offset: u64,
+    footer_len: u32,
+) -> Result<Segment, HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt packed segment footer".into());
+    let rest = input.strip_prefix(SEG_FOOTER_V1_MAGIC).ok_or_else(err)?;
+    let (id_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+    let id = u64::from_le_bytes(*id_bytes);
+    if id != expected_id {
+        return Err(HpqlError::Corrupt(
+            "segment footer id mismatch (corruption or tampering)".into(),
+        ));
+    }
+    let (tables, tail) = decode_segment_tables_v2(rest)?;
+    if !tail.is_empty() {
+        return Err(err());
+    }
+    Ok(Segment::with_footer(id, tables, footer_offset, footer_len))
+}
+
+/// Encodes all live [`Segment`] pointers into a tiny V3 pointer manifest (20 bytes per segment:
+/// `segment_id: u64`, `footer_offset: u64`, `footer_len: u32`).
 ///
-/// Writes each table's prefix-compressed [`KeyIndex`] bytes directly and encodes contiguous
-/// block lengths as varints (~2 bytes/block instead of 12 bytes/block), cutting manifest RAM
-/// and disk size by 4x-6x on large corpora.
+/// Legacy V1/V2 segments carried over before their first rewrite (`footer_len == 0`) are
+/// seamlessly inlined right after their 20-byte header so no offline migration is required.
 pub(crate) fn encode_manifest(segments: &[std::sync::Arc<Segment>]) -> Vec<u8> {
-    let est_bytes: usize = 16
-        + segments
-            .iter()
-            .flat_map(|s| s.tables.values())
-            .map(|t| {
-                64 + t.keys.data.len()
-                    + t.keys.last_key.len()
-                    + t.num_blocks().saturating_mul(3)
-                    + t.bloom.encoded_len()
-            })
-            .sum::<usize>();
-    let mut out = Vec::with_capacity(est_bytes);
-    out.extend_from_slice(MANIFEST_V2_MAGIC);
+    let legacy_bytes: usize = segments
+        .iter()
+        .filter(|s| s.footer_len == 0)
+        .map(|s| estimate_tables_encoded_len(&s.tables))
+        .sum();
+    let mut out = Vec::with_capacity(16 + segments.len().saturating_mul(20) + legacy_bytes);
+    out.extend_from_slice(MANIFEST_V3_MAGIC);
     encode_varint(segments.len(), &mut out);
     for seg in segments {
         out.extend_from_slice(&seg.id.to_le_bytes());
-        encode_varint(seg.tables.len(), &mut out);
-        for (name, tbl) in &seg.tables {
-            encode_varint(name.len(), &mut out);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&tbl.live_count.to_le_bytes());
-            out.push(u8::from(tbl.has_tombstones));
-            tbl.bloom.encode_into(&mut out);
-            let n = tbl.num_blocks();
-            encode_varint(n, &mut out);
-            let last_key = tbl.table_last_key();
-            encode_varint(last_key.len(), &mut out);
-            out.extend_from_slice(last_key);
-            encode_varint(tbl.keys.data.len(), &mut out);
-            out.extend_from_slice(&tbl.keys.data);
-            match &tbl.blocks {
-                BlockDirectory::Contiguous { base, end_rel } => {
-                    out.push(0x01); // contiguous varint lengths
-                    out.extend_from_slice(&base.to_le_bytes());
-                    let mut prev = 0u32;
-                    for &er in end_rel {
-                        encode_varint((er - prev) as usize, &mut out);
-                        prev = er;
-                    }
-                }
-                BlockDirectory::Sparse { offsets, lens } => {
-                    out.push(0x00); // explicit (u64, u32)
-                    for (&off, &len) in offsets.iter().zip(lens.iter()) {
-                        out.extend_from_slice(&off.to_le_bytes());
-                        out.extend_from_slice(&len.to_le_bytes());
-                    }
-                }
-            }
+        out.extend_from_slice(&seg.footer_offset.to_le_bytes());
+        out.extend_from_slice(&seg.footer_len.to_le_bytes());
+        if seg.footer_len == 0 {
+            encode_segment_tables_v2(&seg.tables, &mut out);
         }
     }
     out
 }
 
-/// Decodes a binary manifest (V2 compact or legacy V1) into immutable [`Segment`]s.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn decode_manifest(input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+/// Decodes a binary manifest (V3 pointer manifest, V2 compact, or legacy V1) into immutable
+/// [`Segment`]s, reusing any already-loaded segments matching `(id, footer_offset, footer_len)`.
+pub(crate) fn decode_manifest_with_footers(
+    input: &[u8],
+    reuse: &[std::sync::Arc<Segment>],
+    mut read_footer: impl FnMut(u64, u32) -> Result<Vec<u8>, HpqlError>,
+) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+    if let Some(rest) = input.strip_prefix(MANIFEST_V3_MAGIC) {
+        return decode_manifest_v3(rest, reuse, &mut read_footer);
+    }
     if let Some(rest) = input.strip_prefix(MANIFEST_V2_MAGIC) {
         return decode_manifest_v2(rest);
     }
     decode_manifest_v1(input)
 }
 
-#[allow(clippy::too_many_lines)]
+fn decode_manifest_v3(
+    mut input: &[u8],
+    reuse: &[std::sync::Arc<Segment>],
+    read_footer: &mut impl FnMut(u64, u32) -> Result<Vec<u8>, HpqlError>,
+) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
+    let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
+    input = rest;
+    let reuse_map: HashMap<(u64, u64, u32), &std::sync::Arc<Segment>> = if reuse.is_empty() {
+        HashMap::new()
+    } else {
+        reuse
+            .iter()
+            .filter(|s| s.footer_len > 0)
+            .map(|s| ((s.id, s.footer_offset, s.footer_len), s))
+            .collect()
+    };
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
+        let (off_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+        let (len_bytes, rest) = rest.split_first_chunk::<4>().ok_or_else(err)?;
+        let id = u64::from_le_bytes(*id_bytes);
+        let footer_offset = u64::from_le_bytes(*off_bytes);
+        let footer_len = u32::from_le_bytes(*len_bytes);
+        if footer_len == 0 {
+            let (tables, tail) = decode_segment_tables_v2(rest)?;
+            input = tail;
+            segments.push(std::sync::Arc::new(Segment::new(id, tables)));
+        } else {
+            input = rest;
+            if let Some(existing) = reuse_map.get(&(id, footer_offset, footer_len)) {
+                segments.push(std::sync::Arc::clone(existing));
+            } else {
+                let raw = read_footer(footer_offset, footer_len)?;
+                let seg = decode_segment_footer(&raw, id, footer_offset, footer_len)?;
+                segments.push(std::sync::Arc::new(seg));
+            }
+        }
+    }
+    if !input.is_empty() {
+        return Err(err());
+    }
+    Ok(segments)
+}
+
 fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
     let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
     let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
@@ -1494,84 +1704,9 @@ fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
     for _ in 0..seg_count {
         let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
         let id = u64::from_le_bytes(*id_bytes);
-        let (tbl_count, rest) = decode_varint(rest).ok_or_else(err)?;
-        input = rest;
-        let mut tables = HashMap::with_capacity(tbl_count);
-        for _ in 0..tbl_count {
-            let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
-            if rest.len() < name_len {
-                return Err(err());
-            }
-            let (name_bytes, rest) = rest.split_at(name_len);
-            let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| err())?;
-            let (live_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-            let live_count = u64::from_le_bytes(*live_bytes);
-            let (&tomb_flag, rest) = rest.split_first().ok_or_else(err)?;
-            let (bloom, rest) = BloomFilter::decode(rest).ok_or_else(err)?;
-            let (blk_count, rest) = decode_varint(rest).ok_or_else(err)?;
-            let (lk_len, rest) = decode_varint(rest).ok_or_else(err)?;
-            if rest.len() < lk_len {
-                return Err(err());
-            }
-            let (table_last_key, rest) = rest.split_at(lk_len);
-            let (kdata_len, rest) = decode_varint(rest).ok_or_else(err)?;
-            if rest.len() < kdata_len {
-                return Err(err());
-            }
-            let (kdata_slice, rest) = rest.split_at(kdata_len);
-            let keys = KeyIndex::from_raw_stream(
-                Box::<[u8]>::from(kdata_slice),
-                blk_count,
-                table_last_key,
-            )?;
-            let (&dir_kind, mut rest) = rest.split_first().ok_or_else(err)?;
-            let blocks = if dir_kind == 0x01 {
-                let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-                let base = u64::from_le_bytes(*base_bytes);
-                rest = r;
-                let mut end_rel = Vec::with_capacity(blk_count);
-                let mut acc = 0u32;
-                for _ in 0..blk_count {
-                    let (blen, r) = decode_varint(rest).ok_or_else(err)?;
-                    let blen_u32 = u32::try_from(blen).map_err(|_| err())?;
-                    acc = acc.checked_add(blen_u32).ok_or_else(err)?;
-                    end_rel.push(acc);
-                    rest = r;
-                }
-                BlockDirectory::Contiguous {
-                    base,
-                    end_rel: end_rel.into_boxed_slice(),
-                }
-            } else if dir_kind == 0x00 {
-                let mut offsets = Vec::with_capacity(blk_count);
-                let mut lens = Vec::with_capacity(blk_count);
-                for _ in 0..blk_count {
-                    let (ob, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-                    let (lb, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
-                    offsets.push(u64::from_le_bytes(*ob));
-                    lens.push(u32::from_le_bytes(*lb));
-                    rest = r;
-                }
-                BlockDirectory::Sparse {
-                    offsets: offsets.into_boxed_slice(),
-                    lens: lens.into_boxed_slice(),
-                }
-            } else {
-                return Err(err());
-            };
-            input = rest;
-            tables.insert(
-                name,
-                TableSegment {
-                    keys,
-                    blocks,
-                    bloom,
-                    live_count,
-                    has_tombstones: tomb_flag != 0,
-                },
-            );
-        }
-        segments.push(std::sync::Arc::new(Segment { id, tables }));
+        let (tables, tail) = decode_segment_tables_v2(rest)?;
+        input = tail;
+        segments.push(std::sync::Arc::new(Segment::new(id, tables)));
     }
     if !input.is_empty() {
         return Err(err());
@@ -1687,7 +1822,7 @@ fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
                 },
             );
         }
-        segments.push(std::sync::Arc::new(Segment { id, tables }));
+        segments.push(std::sync::Arc::new(Segment::new(id, tables)));
     }
     if !input.is_empty() {
         return Err(err());

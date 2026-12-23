@@ -1249,9 +1249,20 @@ impl Database {
     /// Returns the number of immutable LSM segments currently active in this database.
     ///
     /// Callers running multi-batch cold builds can inspect this count and invoke
-    /// [`Self::compact`] when desired.
+    /// [`Self::compact`] or [`Self::compact_minor`] when desired.
     pub fn segment_count(&self) -> Result<usize, HpqlError> {
         Ok(self.storage_ref()?.segment_count())
+    }
+
+    /// Returns the sealed byte length of the active top-level pointer manifest on disk.
+    pub fn manifest_len(&self) -> Result<u32, HpqlError> {
+        Ok(self.storage_ref()?.manifest_len())
+    }
+
+    /// Runs one size-tiered L0→L1 minor compaction pass, merging similarly sized segments
+    /// without rewriting a much larger base segment.
+    pub fn compact_minor(&self) -> Result<bool, HpqlError> {
+        self.storage_ref()?.compact_minor()
     }
 
     /// Configures an optional automatic L0 compaction threshold (`Some(n)` triggers online

@@ -3355,3 +3355,224 @@ fn bug7_and_bug8_delta_after_flat_and_rowref_copy() -> Result<(), Box<dyn std::e
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug9_pointer_manifest_size_and_minor_compaction_preserves_base_and_tombstones()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("bug9_firefox.hpqldb");
+
+    // 1. 80 consecutive BulkLoader::finish() batches with default auto_compact_segments(None):
+    //    - MANIFEST_V3 pointer manifest stays tiny (< 1 KiB, 20 B/segment).
+    //    - Built-in 32-segment size-tiered L0->L1 minor compaction bounds segment_count <= 32.
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::None)
+        .open(&db_path)?;
+    db.execute(
+        "TABLE syms {
+            id i64 PRIMARY KEY,
+            file_id i64,
+            name str,
+            body str,
+            INDEX idx_file (file_id),
+            INDEX idx_name (name)
+        };",
+        &params! {},
+    )?;
+
+    let reader = OpenOptions::new()
+        .unencrypted()
+        .read_only(true)
+        .open(&db_path)?;
+
+    let mut next_id = 1_i64;
+    for batch in 0..80_i64 {
+        let mut loader = db.bulk_loader();
+        for j in 0..25_i64 {
+            let id = next_id;
+            next_id += 1;
+            loader.push(
+                "syms",
+                vec![
+                    Value::I64(id),
+                    Value::I64(batch),
+                    Value::Str(format!("sym_{batch}_{j}")),
+                    Value::Str(format!("body_payload_{id:06}_abcdef0123456789")),
+                ],
+            );
+        }
+        loader.finish()?;
+        assert!(
+            db.segment_count()? <= 32,
+            "default minor compaction ceiling must bound segments <= 32, got {}",
+            db.segment_count()?
+        );
+        assert!(
+            db.manifest_len()? < 1024,
+            "MANIFEST_V3 pointer manifest must stay tiny (< 1 KiB), got {} bytes",
+            db.manifest_len()?
+        );
+    }
+
+    assert!(reader.refresh_snapshot()?);
+    assert_eq!(
+        reader.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(2_000)
+    );
+    assert_eq!(
+        reader.query_scalar::<i64>("GET syms WHERE file_id = 79 SELECT COUNT(*);", &params! {},)?,
+        Some(25)
+    );
+
+    // 2. Build a large base segment (S0), then apply 10 small L0 batches including DELETEs and
+    //    UPDATEs shadowing keys in S0 with `auto_compact_segments(Some(6))`.
+    //    Minor compaction must merge ONLY the small L0 batches (keeping S0 untouched, so
+    //    segment_count stays in 2..=6) AND preserve tombstones shadowing S0!
+    let wide_payload = "Z".repeat(512);
+    let base_rows: Vec<Vec<Value>> = (10_000..13_000_i64)
+        .map(|id| {
+            vec![
+                Value::I64(id),
+                Value::I64(id % 100),
+                Value::Str(format!("base_{id}")),
+                Value::Str(format!("{wide_payload}_{id}")),
+            ]
+        })
+        .collect();
+    db.bulk_insert_positional("syms", base_rows)?;
+    let _ = db.compact()?;
+    assert_eq!(db.segment_count()?, 1);
+    assert!(db.manifest_len()? < 128);
+
+    db.set_auto_compact_segments(Some(6))?;
+    // 10 small transactions creating 10 small flushed L0 segments (shadowing & deleting S0 keys).
+    for step in 0..10_i64 {
+        let del_id = 10_000 + step;
+        let upd_id = 11_000 + step;
+        let ins_id = 20_000 + step;
+        db.transaction(|tx| {
+            tx.execute("DELETE syms WHERE id = $id;", &params! { "id" => del_id })?;
+            tx.execute(
+                "UPDATE syms WHERE id = $id SET name = $n;",
+                &params! { "id" => upd_id, "n" => format!("updated_{step}") },
+            )?;
+            tx.execute(
+                "PUT syms { id: $id, file_id: 999, name: $n, body: 'small' };",
+                &params! { "id" => ins_id, "n" => format!("ins_{step}") },
+            )?;
+            Ok(())
+        })?;
+        db.flush()?;
+        let segs = db.segment_count()?;
+        assert!(
+            segs <= 6,
+            "auto_compact_segments(6) should bound segments <= 6, got {segs}"
+        );
+    }
+    // Base S0 was large enough that minor compaction merged only the small L0 tier!
+    assert!(
+        db.segment_count()? >= 2,
+        "minor compaction should preserve large S0 base without rewriting it, got {} segs",
+        db.segment_count()?
+    );
+    assert!(db.manifest_len()? < 512);
+
+    // Verify tombstones and updates shadowing S0 across live handle, read-only refresh, and reopen!
+    assert!(reader.refresh_snapshot()?);
+    for handle in [&db, &reader] {
+        // 2,000 + 3,000 - 10 deleted + 10 inserted = 5,000 rows!
+        assert_eq!(
+            handle.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+            Some(5_000)
+        );
+        for step in 0..10_i64 {
+            assert_eq!(
+                handle.query_scalar::<String>(
+                    "GET syms WHERE id = $id SELECT name;",
+                    &params! { "id" => 10_000 + step },
+                )?,
+                None,
+                "deleted base key {} must stay deleted after minor compaction",
+                10_000 + step
+            );
+            assert_eq!(
+                handle.query_scalar::<String>(
+                    "GET syms WHERE id = $id SELECT name;",
+                    &params! { "id" => 11_000 + step },
+                )?,
+                Some(format!("updated_{step}"))
+            );
+            assert_eq!(
+                handle.query_scalar::<String>(
+                    "GET syms WHERE id = $id SELECT name;",
+                    &params! { "id" => 20_000 + step },
+                )?,
+                Some(format!("ins_{step}"))
+            );
+        }
+    }
+
+    drop(reader);
+    drop(db);
+
+    // Reopen from disk (loading SEG_FOOTER_V1 via MANIFEST_V3 pointers) and verify!
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(5_000)
+    );
+    assert_eq!(
+        reopened.query_scalar::<String>("GET syms WHERE id = 10000 SELECT name;", &params! {},)?,
+        None
+    );
+    assert_eq!(
+        reopened.query_scalar::<String>("GET syms WHERE id = 11005 SELECT name;", &params! {},)?,
+        Some("updated_5".to_owned())
+    );
+    let _ = reopened.compact()?;
+    assert_eq!(reopened.segment_count()?, 1);
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(5_000)
+    );
+    drop(reopened);
+
+    // 3. Encrypted HPQLPKE1 round-trip with SEG_FOOTER_V1 + MANIFEST_V3 + minor compaction!
+    let enc_path = dir.path().join("bug9_enc.hpqldb");
+    let key = EncryptionKey::generate();
+    let enc_db = Database::open_encrypted(&enc_path, &key)?;
+    enc_db.set_durability(StorageDurability::None)?;
+    enc_db.execute(
+        "TABLE kv { id i64 PRIMARY KEY, tag str, INDEX idx_tag (tag) };",
+        &params! {},
+    )?;
+    for b in 0..40_i64 {
+        let mut loader = enc_db.bulk_loader();
+        for j in 0..10_i64 {
+            let id = b * 10 + j;
+            loader.push(
+                "kv",
+                vec![Value::I64(id), Value::Str(format!("t_{}", id % 5))],
+            );
+        }
+        loader.finish()?;
+    }
+    assert!(enc_db.segment_count()? <= 32);
+    assert!(enc_db.manifest_len()? < 1024);
+    drop(enc_db);
+
+    let enc_reopened = Database::open_encrypted(&enc_path, &key)?;
+    assert_eq!(
+        enc_reopened.query_scalar::<i64>("GET kv SCAN SELECT COUNT(*);", &params! {})?,
+        Some(400)
+    );
+    assert_eq!(
+        enc_reopened
+            .query_scalar::<i64>("GET kv WHERE tag = 't_3' SELECT COUNT(*);", &params! {},)?,
+        Some(80)
+    );
+    Ok(())
+}
