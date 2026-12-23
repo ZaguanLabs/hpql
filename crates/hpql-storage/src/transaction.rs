@@ -147,6 +147,9 @@ pub(crate) struct StagedTable {
     pub(crate) delta: BTreeMap<Vec<u8>, Change>,
 }
 
+const FLAT_MIN_BATCH: usize = 64;
+const DELTA_FOLD_THRESHOLD: usize = 8_192;
+
 impl StagedTable {
     #[inline]
     pub(crate) fn approx_bytes(&self) -> usize {
@@ -171,17 +174,50 @@ impl StagedTable {
         self.delta.values().any(|c| c.value.is_some()) || self.flat.has_puts()
     }
 
+    fn insert_delta(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let bytes = value.as_ref().map_or(0, Vec::capacity);
+        if let Some(slot) = self.delta.get_mut(&key) {
+            slot.reserved = slot.reserved.max(bytes);
+            slot.value = value;
+        } else {
+            self.delta.insert(
+                key,
+                Change {
+                    value,
+                    reserved: bytes,
+                },
+            );
+        }
+    }
+
     fn fold_delta_into_flat(&mut self) -> Result<(), HpqlError> {
         if self.delta.is_empty() {
             return Ok(());
         }
         let delta = std::mem::take(&mut self.delta);
-        for (k, ch) in delta {
-            match ch.value {
-                Some(v) => self.flat.push_put(&k, &v)?,
-                None => self.flat.push_delete(&k)?,
+        let delta_bytes: usize = delta
+            .iter()
+            .map(|(k, ch)| k.len() + ch.value.as_ref().map_or(0, Vec::len))
+            .sum();
+        if self.flat.is_empty() {
+            let mut flat = FlatChangeBatch::with_capacity(delta.len(), delta_bytes);
+            for (k, ch) in delta {
+                match ch.value {
+                    Some(v) => flat.push_put(&k, &v)?,
+                    None => flat.push_delete(&k)?,
+                }
             }
+            self.flat = flat;
+            return Ok(());
         }
+        self.flat = FlatChangeBatch::merge_sorted_iter(
+            &self.flat,
+            delta.len(),
+            delta_bytes,
+            delta
+                .iter()
+                .map(|(k, ch)| (k.as_slice(), ch.value.as_deref())),
+        )?;
         Ok(())
     }
 
@@ -194,32 +230,34 @@ impl StagedTable {
             self.flat = batch;
             return Ok(());
         }
+        // Small batches arriving after a large flat batch go straight into `delta` in O(M log D)
+        // instead of rewriting the entire flat arena on every small follow-up mutation.
+        if !self.flat.is_empty()
+            && (batch.len() < FLAT_MIN_BATCH
+                || (batch.len().saturating_mul(8) < self.flat.len()
+                    && self.delta.len().saturating_add(batch.len()) < DELTA_FOLD_THRESHOLD))
+        {
+            for i in 0..batch.len() {
+                let (k, v) = batch.pair(i);
+                self.insert_delta(k.to_vec(), v.map(<[u8]>::to_vec));
+            }
+            if self.delta.len() >= DELTA_FOLD_THRESHOLD {
+                self.fold_delta_into_flat()?;
+            }
+            return Ok(());
+        }
+        batch.sort_and_dedup();
         self.fold_delta_into_flat()?;
-        self.flat.extend_from(&batch)?;
-        self.flat.sort_and_dedup();
+        if self.flat.is_empty() {
+            self.flat = batch;
+        } else {
+            self.flat = FlatChangeBatch::merge_sorted(&self.flat, &batch)?;
+        }
         Ok(())
     }
 
     pub(crate) fn into_flat(mut self) -> Result<FlatChangeBatch, HpqlError> {
-        if self.delta.is_empty() {
-            return Ok(self.flat);
-        }
-        if self.flat.is_empty() {
-            let mut est_bytes = 0usize;
-            for (k, ch) in &self.delta {
-                est_bytes += k.len() + ch.value.as_ref().map_or(0, Vec::len);
-            }
-            let mut flat = FlatChangeBatch::with_capacity(self.delta.len(), est_bytes);
-            for (k, ch) in self.delta {
-                match ch.value {
-                    Some(v) => flat.push_put(&k, &v)?,
-                    None => flat.push_delete(&k)?,
-                }
-            }
-            return Ok(flat);
-        }
         self.fold_delta_into_flat()?;
-        self.flat.sort_and_dedup();
         Ok(self.flat)
     }
 
@@ -342,36 +380,29 @@ impl<'a> Iterator for StagedRangeIter<'a> {
             }
             (None, Some(_)) => self.delta.as_mut().and_then(DeltaIter::next_item),
             (Some(fp), Some(dp)) => {
-                let ord = if self.reverse {
-                    dp.0.cmp(fp.0)
+                if fp.0 == dp.0 {
+                    // `delta` overrides `flat`.
+                    if self.reverse {
+                        self.f_hi -= 1;
+                    } else {
+                        self.f_lo += 1;
+                    }
+                    self.delta.as_mut().and_then(DeltaIter::next_item)
                 } else {
-                    fp.0.cmp(dp.0)
-                };
-                match ord {
-                    std::cmp::Ordering::Equal => {
-                        // `delta` overrides `flat`.
+                    let take_flat = if self.reverse {
+                        fp.0 > dp.0
+                    } else {
+                        fp.0 < dp.0
+                    };
+                    if take_flat {
                         if self.reverse {
                             self.f_hi -= 1;
                         } else {
                             self.f_lo += 1;
                         }
+                        Some(fp)
+                    } else {
                         self.delta.as_mut().and_then(DeltaIter::next_item)
-                    }
-                    std::cmp::Ordering::Less => {
-                        if self.reverse {
-                            self.delta.as_mut().and_then(DeltaIter::next_item)
-                        } else {
-                            self.f_lo += 1;
-                            Some(fp)
-                        }
-                    }
-                    std::cmp::Ordering::Greater => {
-                        if self.reverse {
-                            self.f_hi -= 1;
-                            Some(fp)
-                        } else {
-                            self.delta.as_mut().and_then(DeltaIter::next_item)
-                        }
                     }
                 }
             }
@@ -517,7 +548,7 @@ impl Transaction {
         }
         if !self.track_write_reads && !hpql_core::budget::is_active() {
             let staged = self.changes.entry(table).or_default();
-            if ops.len() >= 64 || !staged.flat.is_empty() {
+            if ops.len() >= FLAT_MIN_BATCH {
                 let est_bytes: usize = ops
                     .iter()
                     .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
@@ -532,19 +563,10 @@ impl Transaction {
                 return staged.stage_flat_batch(flat);
             }
             for (key, value) in ops {
-                let bytes = value.as_ref().map_or(0, Vec::capacity);
-                if let Some(slot) = staged.delta.get_mut(&key) {
-                    slot.reserved = slot.reserved.max(bytes);
-                    slot.value = value;
-                } else {
-                    staged.delta.insert(
-                        key,
-                        Change {
-                            value,
-                            reserved: bytes,
-                        },
-                    );
-                }
+                staged.insert_delta(key, value);
+            }
+            if staged.delta.len() >= DELTA_FOLD_THRESHOLD {
+                staged.fold_delta_into_flat()?;
             }
             return Ok(());
         }

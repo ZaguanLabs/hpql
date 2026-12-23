@@ -1,6 +1,6 @@
 {
   "name": "@hpql/client",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Zero-dependency TypeScript & Next.js client for hpqld over Unix sockets, TLS 1.3, and opt-in TCP",
   "type": "module",
   "main": "./src/index.ts",

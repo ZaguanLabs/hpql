@@ -2,7 +2,6 @@
 
 //! Ergonomic value conversion, row views, and typed `serde` deserialization for `hpql-embedded`.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 use hpql_core::{HpqlError, Row, Value};
@@ -281,24 +280,21 @@ enum RowRefBacking<'a> {
 /// storage block / covering-index byte slices. Use [`Self::str_col`], [`Self::i64_col`],
 /// [`Self::i32_col`], [`Self::f64_col`], [`Self::bool_col`], [`Self::bytes_col`], and
 /// [`Self::is_null_col`] to read columns with zero per-row heap allocations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RowRef<'a> {
     backing: RowRefBacking<'a>,
-    materialized: OnceCell<Vec<Value>>,
 }
 
 impl<'a> RowRef<'a> {
-    pub(crate) fn new(columns: &'a [String], values: &'a [Value]) -> Self {
+    pub(crate) const fn new(columns: &'a [String], values: &'a [Value]) -> Self {
         Self {
             backing: RowRefBacking::Values { columns, values },
-            materialized: OnceCell::new(),
         }
     }
 
-    pub(crate) fn from_stream(stream: &'a StreamRow<'a>) -> Self {
+    pub(crate) const fn from_stream(stream: &'a StreamRow<'a>) -> Self {
         Self {
             backing: RowRefBacking::Stream(stream),
-            materialized: OnceCell::new(),
         }
     }
 
@@ -420,19 +416,16 @@ impl<'a> RowRef<'a> {
 
     /// Raw typed values in column order (lazily materialized if backed by a zero-copy stream).
     #[must_use]
-    pub fn values(&self) -> &[Value] {
+    pub fn values(&self) -> &'a [Value] {
         match self.backing {
             RowRefBacking::Values { values, .. } => values,
-            RowRefBacking::Stream(sr) => self
-                .materialized
-                .get_or_init(|| sr.decode_all().unwrap_or_default())
-                .as_slice(),
+            RowRefBacking::Stream(sr) => sr.values(),
         }
     }
 
     /// Returns the raw [`Value`] for `column`, if present.
     #[must_use]
-    pub fn value(&self, column: &str) -> Option<&Value> {
+    pub fn value(&self, column: &str) -> Option<&'a Value> {
         let idx = self.columns().iter().position(|c| c == column)?;
         self.values().get(idx)
     }
@@ -462,7 +455,7 @@ impl<'a> RowRef<'a> {
                 T::from_value(val)
             }
             RowRefBacking::Stream(sr) => {
-                if let Some(vals) = self.materialized.get() {
+                if let Some(vals) = sr.materialized() {
                     let val = vals.get(index).ok_or_else(|| {
                         HpqlError::Storage(format!(
                             "column index {index} out of bounds (len {})",

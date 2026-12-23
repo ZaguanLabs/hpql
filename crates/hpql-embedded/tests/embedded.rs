@@ -3206,3 +3206,152 @@ fn fr19_index_only_count_prefix_compiled_and_adhoc() -> Result<(), Box<dyn std::
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug7_and_bug8_delta_after_flat_and_rowref_copy() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+    use std::time::Instant;
+
+    // BUG-8 compile-time guarantee: RowRef<'_> must remain Copy + Clone + Send + Sync
+    // with 'a-scoped values()/value() lifetimes (full 0.6.x semver compatibility).
+    fn assert_rowref_traits<T: Copy + Clone + Send + Sync>() {}
+    fn by_value_id(row: hpql_embedded::RowRef<'_>) -> Option<i64> {
+        row.i64_col(0)
+    }
+    fn by_value_str(row: hpql_embedded::RowRef<'_>) -> Option<&str> {
+        row.str_col(1)
+    }
+    fn by_value_slice(row: hpql_embedded::RowRef<'_>) -> &[Value] {
+        row.values()
+    }
+    assert_rowref_traits::<hpql_embedded::RowRef<'_>>();
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("bug7_bug8.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::None)
+        .open(&db_path)?;
+
+    db.execute(
+        "TABLE rels {
+            id i64 PRIMARY KEY,
+            src i64,
+            kind str,
+            resolved_id i64?,
+            INDEX idx_src (src),
+            INDEX idx_resolved (resolved_id) WHERE resolved_id IS NOT NULL
+        };",
+        &params! {},
+    )?;
+
+    let total_rows = 10_000_i64;
+    let seed: Vec<Vec<Value>> = (1..=total_rows)
+        .map(|i| {
+            vec![
+                Value::I64(i),
+                Value::I64(i % 100),
+                Value::Str("calls".into()),
+                Value::Null,
+            ]
+        })
+        .collect();
+    db.bulk_insert_positional("rels", seed)?;
+    let _ = db.compact()?;
+
+    let q_upd = db.prepare("UPDATE rels WHERE id = $id SET resolved_id = $r;")?;
+    let q_scan = db.prepare("GET rels WHERE src = $s SELECT id, kind, resolved_id;")?;
+
+    let t0 = Instant::now();
+    db.write_transaction(|tx| {
+        // 1. Large bulk pass populates `staged.flat` across data + secondary indexes.
+        let bulk_pass: Vec<(Value, Vec<Value>)> = (1..=total_rows)
+            .map(|id| (Value::I64(id), vec![Value::I64(id * 2)]))
+            .collect();
+        assert_eq!(
+            tx.bulk_update_by_pk("rels", &["resolved_id"], bulk_pass)?,
+            10_000
+        );
+
+        // 2. 500 single-row UPDATEs after a 10k-row flat batch MUST stay O(K log D) in `staged.delta`
+        // (never re-sorting `staged.flat` on every 1-row mutation!).
+        for id in 1..=500_i64 {
+            tx.execute_prepared(&q_upd, &params! { "id" => id, "r" => id * 100 })?;
+        }
+
+        // 3. Small follow-up bulk_update_by_pk (< 64 rows) also stays in `staged.delta`.
+        let small_pass: Vec<(Value, Vec<Value>)> = (501..=520_i64)
+            .map(|id| (Value::I64(id), vec![Value::I64(id * 1_000)]))
+            .collect();
+        assert_eq!(
+            tx.bulk_update_by_pk("rels", &["resolved_id"], small_pass)?,
+            20
+        );
+
+        // 4. Substantial overlapping bulk pass exercises linear O(N + M) `FlatChangeBatch::merge_sorted`.
+        let second_large: Vec<(Value, Vec<Value>)> = (1_001..=3_000_i64)
+            .map(|id| (Value::I64(id), vec![Value::I64(id * 3)]))
+            .collect();
+        assert_eq!(
+            tx.bulk_update_by_pk("rels", &["resolved_id"], second_large)?,
+            2_000
+        );
+
+        // Verify BUG-8: pass `row` by value multiple times inside `query_each_1`!
+        let mut matched_rows = 0usize;
+        tx.query_each_1(&q_scan, "s", &Value::I64(1), |row| {
+            let id = by_value_id(row).unwrap();
+            let kind = by_value_str(row).unwrap();
+            assert_eq!(kind, "calls");
+            if id == 1 {
+                let vals = by_value_slice(row);
+                assert_eq!(vals[2], Value::I64(100));
+            }
+            matched_rows += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(matched_rows, 100);
+        Ok(())
+    })?;
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs() < 15,
+        "BUG-7 regression: 500 single-row UPDATEs after 10k flat batch took {elapsed:?}"
+    );
+
+    // Verify all 4 update tiers persisted accurately across reopen.
+    drop(db);
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels WHERE id = 1 SELECT resolved_id;", &params! {})?,
+        Some(100)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels WHERE id = 500 SELECT resolved_id;", &params! {})?,
+        Some(50_000)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels WHERE id = 510 SELECT resolved_id;", &params! {})?,
+        Some(510_000)
+    );
+    assert_eq!(
+        reopened
+            .query_scalar::<i64>("GET rels WHERE id = 2000 SELECT resolved_id;", &params! {})?,
+        Some(6_000)
+    );
+    assert_eq!(
+        reopened
+            .query_scalar::<i64>("GET rels WHERE id = 9000 SELECT resolved_id;", &params! {})?,
+        Some(18_000)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>(
+            "GET rels WHERE resolved_id IS NOT NULL SELECT COUNT(*);",
+            &params! {},
+        )?,
+        Some(10_000)
+    );
+    Ok(())
+}

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, SortOrder, TableDef, Value};
@@ -637,6 +637,7 @@ enum StreamRowBacking<'a> {
 pub struct StreamRow<'a> {
     columns: &'a [String],
     backing: StreamRowBacking<'a>,
+    materialized: OnceLock<Vec<Value>>,
 }
 
 impl<'a> StreamRow<'a> {
@@ -645,6 +646,7 @@ impl<'a> StreamRow<'a> {
         Self {
             columns,
             backing: StreamRowBacking::Values(values),
+            materialized: OnceLock::new(),
         }
     }
 
@@ -653,6 +655,7 @@ impl<'a> StreamRow<'a> {
         Self {
             columns,
             backing: StreamRowBacking::Indexed { view, proj },
+            materialized: OnceLock::new(),
         }
     }
 
@@ -679,6 +682,29 @@ impl<'a> StreamRow<'a> {
                 key_scratch,
                 spec,
             },
+            materialized: OnceLock::new(),
+        }
+    }
+
+    /// Returns the already-materialized values slice if [`Self::values`] was called previously.
+    #[must_use]
+    #[inline]
+    pub fn materialized(&self) -> Option<&[Value]> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => Some(vals),
+            _ => self.materialized.get().map(Vec::as_slice),
+        }
+    }
+
+    /// Returns all projected column values, lazily materializing once on demand.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals,
+            _ => self
+                .materialized
+                .get_or_init(|| self.decode_all().unwrap_or_default())
+                .as_slice(),
         }
     }
 

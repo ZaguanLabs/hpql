@@ -322,6 +322,123 @@ impl FlatChangeBatch {
         Ok(())
     }
 
+    /// Linear O(N + M) two-pointer merge of two strictly sorted [`FlatChangeBatch`]es.
+    /// On equal keys, `newer` overrides `base` (last-write-wins), producing a compact sorted arena.
+    pub fn merge_sorted(base: &Self, newer: &Self) -> Result<Self, HpqlError> {
+        let mut out = Self::with_capacity(
+            base.entries.len() + newer.entries.len(),
+            base.data.len() + newer.data.len(),
+        );
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < base.entries.len() && j < newer.entries.len() {
+            let (bk, bv) = base.pair(i);
+            let (nk, nv) = newer.pair(j);
+            match bk.cmp(nk) {
+                std::cmp::Ordering::Less => {
+                    match bv {
+                        Some(v) => out.push_put(bk, v)?,
+                        None => out.push_delete(bk)?,
+                    }
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    match nv {
+                        Some(v) => out.push_put(nk, v)?,
+                        None => out.push_delete(nk)?,
+                    }
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    match nv {
+                        Some(v) => out.push_put(nk, v)?,
+                        None => out.push_delete(nk)?,
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        while i < base.entries.len() {
+            let (bk, bv) = base.pair(i);
+            match bv {
+                Some(v) => out.push_put(bk, v)?,
+                None => out.push_delete(bk)?,
+            }
+            i += 1;
+        }
+        while j < newer.entries.len() {
+            let (nk, nv) = newer.pair(j);
+            match nv {
+                Some(v) => out.push_put(nk, v)?,
+                None => out.push_delete(nk)?,
+            }
+            j += 1;
+        }
+        Ok(out)
+    }
+
+    /// Linear O(N + D) two-pointer merge of a strictly sorted [`FlatChangeBatch`] with a sorted
+    /// iterator of overriding `(key, Option<value>)` entries (e.g. from a `BTreeMap`).
+    pub fn merge_sorted_iter<'a, I>(
+        base: &Self,
+        newer_len: usize,
+        newer_bytes: usize,
+        newer: I,
+    ) -> Result<Self, HpqlError>
+    where
+        I: IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    {
+        let mut out = Self::with_capacity(
+            base.entries.len() + newer_len,
+            base.data.len() + newer_bytes,
+        );
+        let mut i = 0usize;
+        let mut iter = newer.into_iter().peekable();
+        while i < base.entries.len() {
+            let (bk, bv) = base.pair(i);
+            if let Some(&(nk, nv)) = iter.peek() {
+                match bk.cmp(nk) {
+                    std::cmp::Ordering::Less => {
+                        match bv {
+                            Some(v) => out.push_put(bk, v)?,
+                            None => out.push_delete(bk)?,
+                        }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        match nv {
+                            Some(v) => out.push_put(nk, v)?,
+                            None => out.push_delete(nk)?,
+                        }
+                        iter.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        match nv {
+                            Some(v) => out.push_put(nk, v)?,
+                            None => out.push_delete(nk)?,
+                        }
+                        i += 1;
+                        iter.next();
+                    }
+                }
+            } else {
+                match bv {
+                    Some(v) => out.push_put(bk, v)?,
+                    None => out.push_delete(bk)?,
+                }
+                i += 1;
+            }
+        }
+        for (nk, nv) in iter {
+            match nv {
+                Some(v) => out.push_put(nk, v)?,
+                None => out.push_delete(nk)?,
+            }
+        }
+        Ok(out)
+    }
+
     /// Stably sorts entries by key and deduplicates equal keys keeping the **last** write.
     /// Compacts `data` if more than half of the arena consists of superseded bytes.
     pub fn sort_and_dedup(&mut self) {
