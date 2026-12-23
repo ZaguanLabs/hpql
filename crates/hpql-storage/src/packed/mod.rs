@@ -2661,6 +2661,7 @@ impl PackedInner {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prefix_exists_at(
         &self,
         view: &StorageView,
@@ -2727,6 +2728,53 @@ impl PackedInner {
                 }
                 return Ok(false);
             }
+        }
+        // Fast multi-segment check when memtable is empty and all segments for `table` are
+        // tombstone-free: probe only range-overlapping segments one-by-one without opening a
+        // K-way streaming merge heap!
+        if self.mem_empty.load(Ordering::Acquire)
+            && view
+                .segments
+                .iter()
+                .filter_map(|s| s.tables.get(table))
+                .all(|t| !t.has_tombstones)
+        {
+            for seg in view.segments.iter().rev() {
+                let Some(tbl) = seg.tables.get(table) else {
+                    continue;
+                };
+                if tbl.is_empty() {
+                    continue;
+                }
+                if !prefix.is_empty() {
+                    if tbl.table_last_key() < prefix {
+                        continue;
+                    }
+                    let fk0 = tbl.first_key_0();
+                    if fk0 > prefix && !fk0.starts_with(prefix) {
+                        continue;
+                    }
+                }
+                let (start, end) = tbl.block_range_for_prefix(prefix);
+                for bi in start..end {
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let mut found = false;
+                    let cont = block.visit_prefix(prefix, &mut |_, v| {
+                        if v.is_some() {
+                            found = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
+                    if found {
+                        return Ok(true);
+                    }
+                    if !cont {
+                        break;
+                    }
+                }
+            }
+            return Ok(false);
         }
         let mut found = false;
         self.walk_prefix_raw_at(view, table, prefix, false, &mut |_, _| {
@@ -2939,13 +2987,15 @@ impl PackedInner {
             )
         };
 
-        let skip_bloom = self.defer_manifest.load(Ordering::Acquire);
+        // With MANIFEST_V3 per-segment footers, Bloom filters are stored once per segment
+        // footer rather than repeated in the top-level manifest — always build them so
+        // bulk-load uniqueness probes and post-ingest resolution queries stay fast!
         let (mut segment, seg_total_bytes) = build_segment_direct_flat(
             seg_id,
             tables_input,
             base_offset,
             self.cipher.as_ref(),
-            skip_bloom,
+            false,
             |off, bytes| {
                 store
                     .write_all_at(off, bytes)

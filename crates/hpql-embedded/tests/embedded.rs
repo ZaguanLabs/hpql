@@ -3576,3 +3576,140 @@ fn bug9_pointer_manifest_size_and_minor_compaction_preserves_base_and_tombstones
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug10_scalable_bloom_unique_monotonic_and_non_monotonic_bulk_loads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+
+    // 1. Non-monotonic UNIQUE index exceeding initial 128 KiB Bloom capacity (> 90,000 rows)
+    //    across 30 deferred chunks: ScalableBloom must scale slices without saturating!
+    let db_path = dir.path().join("bug10_nonmono.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::None)
+        .open(&db_path)?;
+    db.execute(
+        "TABLE syms {
+            rowid i64 PRIMARY KEY,
+            id str UNIQUE,
+            file_id i64,
+            INDEX idx_file (file_id)
+        };",
+        &params! {},
+    )?;
+
+    let total: usize = 95_000;
+    let chunk_size: usize = 3_167;
+    // Coprime stride (7919 is prime and coprime to 95_000) produces a permutation of 0..95_000
+    // so `id` strings are thoroughly non-monotonic across chunks while `rowid` is strictly monotonic.
+    {
+        let mut loader = db.bulk_loader();
+        for idx in 0..total {
+            let perm = (idx * 7919) % total;
+            loader.push(
+                "syms",
+                vec![
+                    Value::I64(i64::try_from(idx + 1).unwrap()),
+                    Value::Str(format!("sym_{perm:06}")),
+                    Value::I64(i64::try_from(idx % 500).unwrap()),
+                ],
+            );
+            if (idx + 1) % chunk_size == 0 {
+                loader.flush_chunk()?;
+            }
+        }
+        loader.finish()?;
+    }
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(i64::try_from(total).unwrap())
+    );
+    assert!(
+        db.query_scalar::<i64>(
+            "GET syms WHERE id = 'sym_042000' SELECT rowid;",
+            &params! {},
+        )?
+        .is_some()
+    );
+
+    // Incremental monotonic unique append above max existing key succeeds; duplicate fails closed.
+    {
+        let mut loader = db.bulk_loader();
+        loader.push(
+            "syms",
+            vec![
+                Value::I64(200_001),
+                Value::Str("zzz_above_max".into()),
+                Value::I64(1),
+            ],
+        );
+        loader.finish()?;
+    }
+    let dup_inc = {
+        let mut loader = db.bulk_loader();
+        loader.push(
+            "syms",
+            vec![
+                Value::I64(200_002),
+                Value::Str("sym_042000".into()),
+                Value::I64(1),
+            ],
+        );
+        loader.finish()
+    };
+    assert!(
+        dup_inc.is_err(),
+        "duplicate UNIQUE key on incremental load must fail"
+    );
+
+    // 2. Monotonic chunks 1..3 followed by a non-monotonic duplicate in chunk 4 (tests
+    //    `untracked_up_to` exact verification on BOTH PK and UNIQUE index!).
+    let db2 = Database::in_memory()?;
+    db2.execute(
+        "TABLE uniq_t { pk i64 PRIMARY KEY, code str UNIQUE };",
+        &params! {},
+    )?;
+    {
+        let mut loader = db2.bulk_loader();
+        // Chunk 1: monotonic (in Bloom)
+        loader.push("uniq_t", vec![Value::I64(1), Value::Str("a_01".into())]);
+        loader.push("uniq_t", vec![Value::I64(2), Value::Str("a_02".into())]);
+        loader.flush_chunk()?;
+        // Chunk 2: strictly monotonic (skips Bloom -> sets untracked_up_to = "b_02")
+        loader.push("uniq_t", vec![Value::I64(3), Value::Str("b_01".into())]);
+        loader.push("uniq_t", vec![Value::I64(4), Value::Str("b_02".into())]);
+        loader.flush_chunk()?;
+        // Chunk 3: strictly monotonic (untracked_up_to = "c_02")
+        loader.push("uniq_t", vec![Value::I64(5), Value::Str("c_01".into())]);
+        loader.push("uniq_t", vec![Value::I64(6), Value::Str("c_02".into())]);
+        loader.flush_chunk()?;
+        // Chunk 4: non-monotonic duplicate of chunk 2's UNIQUE key ("b_01") -> MUST fail!
+        loader.push("uniq_t", vec![Value::I64(7), Value::Str("b_01".into())]);
+        assert!(
+            loader.finish().is_err(),
+            "duplicate UNIQUE key from monotonic chunk 2 must be caught by untracked_up_to"
+        );
+    }
+
+    // Also test PK duplicate from monotonic chunk 2 caught by untracked_up_to!
+    let db3 = Database::in_memory()?;
+    db3.execute("TABLE pk_t { pk i64 PRIMARY KEY, v str };", &params! {})?;
+    {
+        let mut loader = db3.bulk_loader();
+        loader.push("pk_t", vec![Value::I64(1), Value::Str("x".into())]);
+        loader.flush_chunk()?;
+        loader.push("pk_t", vec![Value::I64(2), Value::Str("x".into())]);
+        loader.flush_chunk()?;
+        loader.push("pk_t", vec![Value::I64(3), Value::Str("x".into())]);
+        loader.flush_chunk()?;
+        loader.push("pk_t", vec![Value::I64(2), Value::Str("dup".into())]);
+        assert!(
+            loader.finish().is_err(),
+            "duplicate PK from monotonic chunk 2 must be caught by untracked_up_to"
+        );
+    }
+    Ok(())
+}

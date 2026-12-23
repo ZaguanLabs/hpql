@@ -199,68 +199,126 @@ type TableCacheMap = HashMap<String, HashMap<String, (u64, Arc<TableDef>)>>;
 
 struct CommitSeqGuard<'a>(&'a AtomicU64);
 
-/// Compact 256 KiB 4-probe Bloom bitset (>128 KiB so glibc allocates via `mmap` and
-/// returns pages immediately on drop, achieving <0.13% FP rate at 110k keys).
-struct CompactBloom {
+struct BloomSlice {
     words: Vec<u64>,
-    had_prior_chunks: bool,
+    bit_mask: usize,
+    inserted: usize,
+    max_keys: usize,
 }
 
-impl CompactBloom {
-    // 16_384 u64 words = 131_072 bytes (128 KiB) = 1_048_576 bits (2^20).
-    const NUM_WORDS: usize = 16_384;
-    const BIT_MASK: usize = (Self::NUM_WORDS * 64) - 1;
-
-    fn new() -> Self {
+impl BloomSlice {
+    fn new(num_words: usize) -> Self {
+        debug_assert!(num_words.is_power_of_two());
+        let num_bits = num_words * 64;
+        // ~12 bits/key with 5 probes => ~0.16% FP per slice before scaling.
+        let max_keys = (num_bits / 12).max(1);
         Self {
-            words: vec![0u64; Self::NUM_WORDS],
-            had_prior_chunks: false,
+            words: vec![0u64; num_words],
+            bit_mask: num_bits - 1,
+            inserted: 0,
+            max_keys,
         }
     }
 
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn probe_positions(bytes: &[u8]) -> (usize, usize, usize, usize) {
-        let h1 = hash_key_64(bytes);
-        let h2 = h1.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let p0 = (h1 as usize) & Self::BIT_MASK;
-        let p1 = (h2 as usize) & Self::BIT_MASK;
-        let p2 = (h1.wrapping_add(h2) as usize) & Self::BIT_MASK;
-        let p3 = (h1.wrapping_add(h2.wrapping_mul(3)) as usize) & Self::BIT_MASK;
-        (p0, p1, p2, p3)
+    fn probe_positions(&self, h1: u64, h2: u64) -> [usize; 5] {
+        let mask = self.bit_mask;
+        [
+            (h1 as usize) & mask,
+            (h2 as usize) & mask,
+            (h1.wrapping_add(h2) as usize) & mask,
+            (h1.wrapping_add(h2.wrapping_mul(2)) as usize) & mask,
+            (h1.wrapping_add(h2.wrapping_mul(3)) as usize) & mask,
+        ]
     }
 
-    /// Inserts `bytes` into the filter. Returns `true` if ALL 4 bits were already set
+    #[inline]
+    fn may_contain_hash(&self, h1: u64, h2: u64) -> bool {
+        for p in self.probe_positions(h1, h2) {
+            if (self.words[p >> 6] & (1u64 << (p & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn insert_hash(&mut self, h1: u64, h2: u64) {
+        for p in self.probe_positions(h1, h2) {
+            self.words[p >> 6] |= 1u64 << (p & 63);
+        }
+        self.inserted += 1;
+    }
+}
+
+/// Scalable Bloom filter starting at 128 KiB and doubling slices on demand up to 16 MiB/slice
+/// so multi-million-row non-monotonic bulk loads keep a <1% false-positive rate instead of
+/// saturating a fixed bitset.
+struct CompactBloom {
+    slices: Vec<BloomSlice>,
+    had_prior_chunks: bool,
+    /// When monotonic chunks 2..K skipped Bloom insertion to save RAM/CPU, records the highest
+    /// untracked key so any later non-monotonic key `<= untracked_up_to` falls back to exact
+    /// storage verification without false negatives.
+    untracked_up_to: Option<Vec<u8>>,
+}
+
+impl CompactBloom {
+    // 16_384 u64 words = 131_072 bytes (128 KiB) = 1_048_576 bits (2^20).
+    const INITIAL_WORDS: usize = 16_384;
+    // Cap per-slice growth at 16 MiB (2_097_152 u64 words = ~11.1M keys/slice).
+    const MAX_WORDS: usize = 2_097_152;
+
+    fn new() -> Self {
+        Self {
+            slices: vec![BloomSlice::new(Self::INITIAL_WORDS)],
+            had_prior_chunks: false,
+            untracked_up_to: None,
+        }
+    }
+
+    #[inline]
+    fn hashes(bytes: &[u8]) -> (u64, u64) {
+        let h1 = hash_key_64(bytes);
+        let h2 = h1.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h1, h2)
+    }
+
+    #[inline]
+    fn ensure_active_capacity(&mut self) {
+        if let Some(last) = self.slices.last()
+            && last.inserted >= last.max_keys
+        {
+            let next_words = (last.words.len().saturating_mul(2)).min(Self::MAX_WORDS);
+            self.slices.push(BloomSlice::new(next_words));
+        }
+    }
+
+    /// Inserts `bytes` into the scalable filter. Returns `true` if any slice already matched
     /// (indicating a possible cross-chunk duplicate requiring exact storage verification).
     #[inline]
     fn test_and_set(&mut self, bytes: &[u8]) -> bool {
-        let (p0, p1, p2, p3) = Self::probe_positions(bytes);
-        let m0 = 1u64 << (p0 & 63);
-        let m1 = 1u64 << (p1 & 63);
-        let m2 = 1u64 << (p2 & 63);
-        let m3 = 1u64 << (p3 & 63);
-        let w0 = &mut self.words[p0 >> 6];
-        let hit0 = (*w0 & m0) != 0;
-        *w0 |= m0;
-        let w1 = &mut self.words[p1 >> 6];
-        let hit1 = (*w1 & m1) != 0;
-        *w1 |= m1;
-        let w2 = &mut self.words[p2 >> 6];
-        let hit2 = (*w2 & m2) != 0;
-        *w2 |= m2;
-        let w3 = &mut self.words[p3 >> 6];
-        let hit3 = (*w3 & m3) != 0;
-        *w3 |= m3;
-        hit0 && hit1 && hit2 && hit3
+        let (h1, h2) = Self::hashes(bytes);
+        for slice in self.slices.iter().rev() {
+            if slice.may_contain_hash(h1, h2) {
+                return true;
+            }
+        }
+        self.ensure_active_capacity();
+        if let Some(active) = self.slices.last_mut() {
+            active.insert_hash(h1, h2);
+        }
+        false
     }
 
     #[inline]
     fn set(&mut self, bytes: &[u8]) {
-        let (p0, p1, p2, p3) = Self::probe_positions(bytes);
-        self.words[p0 >> 6] |= 1u64 << (p0 & 63);
-        self.words[p1 >> 6] |= 1u64 << (p1 & 63);
-        self.words[p2 >> 6] |= 1u64 << (p2 & 63);
-        self.words[p3 >> 6] |= 1u64 << (p3 & 63);
+        let (h1, h2) = Self::hashes(bytes);
+        self.ensure_active_capacity();
+        if let Some(active) = self.slices.last_mut() {
+            active.insert_hash(h1, h2);
+        }
     }
 }
 
@@ -3746,7 +3804,37 @@ impl Engine {
                         }
                     }
                     for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
-                        if !idx.unique {
+                        if !idx.unique || pairs.is_empty() {
+                            continue;
+                        }
+                        let mut first_non_null: Option<&[u8]> = None;
+                        for i in 0..pairs.len() {
+                            let (k, v) = pairs.pair(i);
+                            let pk_len = hpql_storage::index_value_pk(v).len();
+                            let prefix = &k[..k.len().saturating_sub(pk_len)];
+                            if !idx.all_cols_non_null
+                                && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                    || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                            {
+                                continue;
+                            }
+                            first_non_null = Some(prefix);
+                            break;
+                        }
+                        let Some(first_prefix) = first_non_null else {
+                            continue;
+                        };
+                        let mut existing_max_prefix: Option<Vec<u8>> = None;
+                        existing.walk_prefix_raw(&idx.table, &[], true, &mut |k, v| {
+                            let pk_len = hpql_storage::index_value_pk(v).len();
+                            let prefix = &k[..k.len().saturating_sub(pk_len)];
+                            existing_max_prefix = Some(prefix.to_vec());
+                            Ok(false)
+                        })?;
+                        let strictly_above_existing = existing_max_prefix
+                            .as_deref()
+                            .is_some_and(|max_p| first_prefix > max_p);
+                        if strictly_above_existing {
                             continue;
                         }
                         for i in 0..pairs.len() {
@@ -3785,18 +3873,30 @@ impl Engine {
                             tracker
                                 .monotonic_max
                                 .insert(tb.data_table.clone(), Some(last_pk.to_vec()));
-                            for i in 0..tb.data_pairs.len() {
-                                filter.set(tb.data_pairs.key(i));
+                            if filter.had_prior_chunks {
+                                filter.untracked_up_to = Some(last_pk.to_vec());
+                            } else {
+                                // Populate Bloom on chunk 1 so chunk 2 non-monotonic streams
+                                // have zero untracked keys; skip Bloom growth on monotonic chunk 2+.
+                                for i in 0..tb.data_pairs.len() {
+                                    filter.set(tb.data_pairs.key(i));
+                                }
+                                filter.had_prior_chunks = true;
                             }
-                            filter.had_prior_chunks = true;
                         } else {
                             tracker.monotonic_max.insert(tb.data_table.clone(), None);
                             if filter.had_prior_chunks {
                                 for i in 0..tb.data_pairs.len() {
                                     let pk = tb.data_pairs.key(i);
-                                    if filter.test_and_set(pk)
-                                        && existing.get(&tb.data_table, pk)?.is_some()
-                                    {
+                                    let in_untracked =
+                                        filter.untracked_up_to.as_deref().is_some_and(|u| pk <= u);
+                                    let needs_check = if in_untracked {
+                                        filter.set(pk);
+                                        true
+                                    } else {
+                                        filter.test_and_set(pk)
+                                    };
+                                    if needs_check && existing.get(&tb.data_table, pk)?.is_some() {
                                         return Err(HpqlError::Storage(format!(
                                             "unique or primary key conflict on table `{}`",
                                             tb.tbl.name
@@ -3812,14 +3912,10 @@ impl Engine {
                         }
                     }
                     for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
-                        if !idx.unique {
+                        if !idx.unique || pairs.is_empty() {
                             continue;
                         }
-                        let filter = tracker
-                            .filters
-                            .entry(idx.table.clone())
-                            .or_insert_with(CompactBloom::new);
-                        let check_existing = filter.had_prior_chunks;
+                        let mut first_non_null: Option<&[u8]> = None;
                         for i in 0..pairs.len() {
                             let (k, v) = pairs.pair(i);
                             let pk_len = hpql_storage::index_value_pk(v).len();
@@ -3830,20 +3926,92 @@ impl Engine {
                             {
                                 continue;
                             }
-                            if check_existing {
-                                if filter.test_and_set(prefix)
-                                    && existing.prefix_exists(&idx.table, prefix)?
-                                {
-                                    return Err(HpqlError::Storage(format!(
-                                        "unique or primary key conflict on table `{}`",
-                                        tb.tbl.name
-                                    )));
-                                }
-                            } else {
-                                filter.set(prefix);
-                            }
+                            first_non_null = Some(prefix);
+                            break;
                         }
-                        filter.had_prior_chunks = true;
+                        let Some(first_prefix) = first_non_null else {
+                            continue;
+                        };
+                        let mut last_prefix = first_prefix;
+                        for i in (0..pairs.len()).rev() {
+                            let (k, v) = pairs.pair(i);
+                            let pk_len = hpql_storage::index_value_pk(v).len();
+                            let prefix = &k[..k.len().saturating_sub(pk_len)];
+                            if !idx.all_cols_non_null
+                                && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                    || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                            {
+                                continue;
+                            }
+                            last_prefix = prefix;
+                            break;
+                        }
+                        let is_strictly_monotonic = match tracker.monotonic_max.get(&idx.table) {
+                            None => true,
+                            Some(Some(prev_max)) => first_prefix > prev_max.as_slice(),
+                            Some(None) => false,
+                        };
+                        let filter = tracker
+                            .filters
+                            .entry(idx.table.clone())
+                            .or_insert_with(CompactBloom::new);
+                        if is_strictly_monotonic {
+                            tracker
+                                .monotonic_max
+                                .insert(idx.table.clone(), Some(last_prefix.to_vec()));
+                            if filter.had_prior_chunks {
+                                filter.untracked_up_to = Some(last_prefix.to_vec());
+                            } else {
+                                for i in 0..pairs.len() {
+                                    let (k, v) = pairs.pair(i);
+                                    let pk_len = hpql_storage::index_value_pk(v).len();
+                                    let prefix = &k[..k.len().saturating_sub(pk_len)];
+                                    if !idx.all_cols_non_null
+                                        && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                            || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                                    {
+                                        continue;
+                                    }
+                                    filter.set(prefix);
+                                }
+                                filter.had_prior_chunks = true;
+                            }
+                        } else {
+                            tracker.monotonic_max.insert(idx.table.clone(), None);
+                            let check_existing = filter.had_prior_chunks;
+                            for i in 0..pairs.len() {
+                                let (k, v) = pairs.pair(i);
+                                let pk_len = hpql_storage::index_value_pk(v).len();
+                                let prefix = &k[..k.len().saturating_sub(pk_len)];
+                                if !idx.all_cols_non_null
+                                    && (prefix == [0x00, 0xFF, 0x00, 0x00]
+                                        || prefix == [0xFF, 0x00, 0xFF, 0xFF])
+                                {
+                                    continue;
+                                }
+                                if check_existing {
+                                    let in_untracked = filter
+                                        .untracked_up_to
+                                        .as_deref()
+                                        .is_some_and(|u| prefix <= u);
+                                    let needs_check = if in_untracked {
+                                        filter.set(prefix);
+                                        true
+                                    } else {
+                                        filter.test_and_set(prefix)
+                                    };
+                                    if needs_check && existing.prefix_exists(&idx.table, prefix)? {
+                                        return Err(HpqlError::Storage(format!(
+                                            "unique or primary key conflict on table `{}`",
+                                            tb.tbl.name
+                                        )));
+                                    }
+                                } else {
+                                    filter.set(prefix);
+                                }
+                            }
+                            filter.had_prior_chunks = true;
+                        }
                     }
                 }
 
