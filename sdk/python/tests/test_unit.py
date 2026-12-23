@@ -15,14 +15,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hpql.async_client import AsyncHpqlClient
-from hpql.client import HpqlClient
+from hpql.async_client import AsyncHpqlClient, AsyncHpqlPool
+from hpql.client import HpqlClient, HpqlPool
 from hpql.protocol import (
     FRAME_HEADER_FMT,
     HANDSHAKE_PREAMBLE,
     MAX_PAYLOAD_LEN,
     OP_AUTH_OK,
     OP_AUTH_REQUEST,
+    OP_BULK_INSERT,
+    OP_HEALTH,
+    OP_HEALTH_STATUS,
     OP_QUERY,
     OP_RESULT_SET,
     HpqlError,
@@ -31,6 +34,7 @@ from hpql.protocol import (
     encode_frame,
     encode_json_frame,
     encode_param,
+    encode_search_request,
 )
 
 
@@ -160,6 +164,108 @@ def test_async_client_cancellation_poisons_and_concurrent_queries_serialize() ->
             await client2.query("AFTER")
         await client2.close()
 
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_packed_search_health_bulk_and_pools() -> None:
+    packed = encode_search_request(
+        {"column": "emb", "limit": 2, "inputs": [{"id": "a", "vector": [1.0, 0.0]}]},
+        packed=True,
+    )
+    assert "packed_f32_le" in packed
+    assert "vector" not in packed["inputs"][0]
+
+    async def scenario() -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                assert await reader.readexactly(8) == HANDSHAKE_PREAMBLE
+                hdr = await reader.readexactly(10)
+                plen, _, _, _ = decode_header(hdr)
+                await reader.readexactly(plen)
+                writer.write(
+                    encode_json_frame(
+                        0,
+                        OP_AUTH_OK,
+                        {"server_version": "test", "session_id": 1, "database": "default"},
+                    )
+                )
+                await writer.drain()
+                while True:
+                    hdr = await reader.readexactly(10)
+                    plen, stream_id, opcode, _ = decode_header(hdr)
+                    payload = await reader.readexactly(plen) if plen else b""
+                    if opcode == OP_HEALTH:
+                        want_metrics = payload == b"\x01"
+                        body = {"ready": True, "version": "test"}
+                        if want_metrics:
+                            body["metrics"] = {"uptime_secs": 9}
+                        writer.write(encode_json_frame(0, OP_HEALTH_STATUS, body))
+                    elif opcode == OP_BULK_INSERT:
+                        req = json.loads(payload.decode("utf-8"))
+                        writer.write(
+                            encode_json_frame(
+                                stream_id,
+                                OP_RESULT_SET,
+                                {
+                                    "Rows": {
+                                        "columns": [],
+                                        "rows": [],
+                                        "next_cursor": None,
+                                        "affected": len(req["rows"]),
+                                    }
+                                },
+                            )
+                        )
+                    elif opcode == OP_QUERY:
+                        stmt = json.loads(payload.decode("utf-8"))["statement"]
+                        writer.write(
+                            encode_json_frame(stream_id, OP_RESULT_SET, {"Message": stmt})
+                        )
+                    else:
+                        break
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async with AsyncHpqlPool(
+            max_connections=2,
+            host="127.0.0.1",
+            port=port,
+            insecure=True,
+            username="u",
+            password="p",
+        ) as apool:
+            h = await apool.health(metrics=True)
+            assert h["ready"] is True and h["metrics"]["uptime_secs"] == 9
+            assert await apool.bulk_insert("t", [{"id": 1}, {"id": 2}]) == 2
+            async with apool.transaction() as tx:
+                res = await tx.query("PUT t {id: 3};")
+                assert res == {"kind": "message", "text": "PUT t {id: 3};"}
+
+        # Exercise sync pool against the same event-loop mock server from a worker thread.
+        def run_sync_pool() -> None:
+            with HpqlPool(
+                max_connections=2,
+                host="127.0.0.1",
+                port=port,
+                insecure=True,
+                username="u",
+                password="p",
+            ) as spool:
+                assert spool.health()["ready"] is True
+                assert spool.bulk_insert("t", [{"id": 10}]) == 1
+                with spool.transaction() as tx:
+                    assert tx.query("PUT t {id: 11};")["text"] == "PUT t {id: 11};"
+
+        await asyncio.to_thread(run_sync_pool)
         server.close()
         await server.wait_closed()
 

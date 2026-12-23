@@ -19,7 +19,7 @@ version = "0.6.9"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/zaguan/hpql"
+repository = "https://github.com/ZaguanLabs/hpql"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

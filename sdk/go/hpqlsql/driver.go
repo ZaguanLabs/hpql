@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	hpql "github.com/zaguan/hpql/sdk/go"
+	hpql "github.com/ZaguanLabs/hpql/sdk/go"
 )
 
 func init() {

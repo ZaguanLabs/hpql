@@ -17,3 +17,6 @@
 # Python caches
 __pycache__/
 *.py[cod]
+
+# TypeScript build output
+sdk/ts/dist/

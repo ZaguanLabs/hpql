@@ -36,3 +36,15 @@ func TestDecodeValuePreservesInt64AndDecimalPrecision(t *testing.T) {
 		t.Fatalf("expected exact decimal string, got %T %v", got, got)
 	}
 }
+
+func TestValidateTableIdentifier(t *testing.T) {
+	ident, err := validateTableIdentifier("users_1")
+	if err != nil || ident != "`users_1`" {
+		t.Fatalf("expected valid identifier, got %q err=%v", ident, err)
+	}
+	for _, bad := range []string{"", "1bad", "a; DROP TABLE x", "a b", "foo`bar"} {
+		if _, err := validateTableIdentifier(bad); err == nil {
+			t.Fatalf("expected rejection for %q", bad)
+		}
+	}
+}

@@ -3,13 +3,14 @@ package hpql_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 
-	hpql "github.com/zaguan/hpql/sdk/go"
-	_ "github.com/zaguan/hpql/sdk/go/hpqlsql"
+	hpql "github.com/ZaguanLabs/hpql/sdk/go"
+	_ "github.com/ZaguanLabs/hpql/sdk/go/hpqlsql"
 )
 
 func TestGoSDKAndDatabaseSQLBridgeE2E(t *testing.T) {
@@ -37,6 +38,10 @@ func TestGoSDKAndDatabaseSQLBridgeE2E(t *testing.T) {
 
 	if err := client.Ping(ctx); err != nil {
 		t.Fatalf("ping failed: %v", err)
+	}
+	health, err := client.Health(ctx, true)
+	if err != nil || !health.Ready || health.Metrics == nil || health.Metrics.MaxConnections <= 0 {
+		t.Fatalf("health(metrics=true) failed: status=%+v err=%v", health, err)
 	}
 	if _, err := client.Query(ctx, "CREATE DATABASE gitea_test;", nil); err != nil {
 		t.Fatalf("create db: %v", err)
@@ -135,5 +140,49 @@ func TestGoSDKAndDatabaseSQLBridgeE2E(t *testing.T) {
 	}
 	if name != "hpql-go" {
 		t.Fatalf("expected rollback to preserve 'hpql-go', got %q", name)
+	}
+
+	// 3. Native Client BulkInsert, Transaction, and Vector SEARCH / EstimateSearch
+	if _, err := client.Query(ctx, "TABLE `docs` { id i64 PRIMARY KEY, title str, emb vec<f32, 3>, VECTOR INDEX idx_emb (emb) USING HNSW METRIC cosine };", nil); err != nil {
+		t.Fatalf("create docs table: %v", err)
+	}
+	added, err := client.BulkInsert(ctx, "docs", []map[string]any{
+		{"id": int64(1), "title": "alpha", "emb": []float32{1, 0, 0}},
+		{"id": int64(2), "title": "beta", "emb": []float32{0, 1, 0}},
+	})
+	if err != nil || added != 2 {
+		t.Fatalf("BulkInsert failed: added=%d err=%v", added, err)
+	}
+	txErr := client.Transaction(ctx, func(ctx context.Context, tx *hpql.Client) error {
+		if _, err := tx.Query(ctx, "DELETE `docs` WHERE id = 2;", nil); err != nil {
+			return err
+		}
+		return fmt.Errorf("force rollback")
+	})
+	if txErr == nil {
+		t.Fatalf("expected forced rollback error")
+	}
+	est, err := client.EstimateSearch(ctx, "docs", map[string]any{
+		"column": "emb",
+		"limit":  1,
+		"inputs": []map[string]any{{"id": "q1", "vector": []float32{1, 0, 0}}},
+	})
+	if err != nil {
+		t.Fatalf("EstimateSearch failed: %v", err)
+	}
+	if rowsEst, _ := est["rows"].(json.Number); rowsEst.String() != "2" {
+		t.Fatalf("expected 2 estimated rows, got %#v", est["rows"])
+	}
+	sr, err := client.Search(ctx, "docs", map[string]any{
+		"column": "emb",
+		"limit":  1,
+		"inputs": []map[string]any{{"id": "q1", "vector": []float32{1, 0, 0}}},
+	})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	results, _ := sr["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("expected 1 search result batch, got %#v", sr["results"])
 	}
 }

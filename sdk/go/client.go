@@ -41,6 +41,44 @@ type Result struct {
 	LastInsertID int64
 }
 
+// ServerMetrics holds approximate server-wide gauges and counters returned by Health(ctx, true).
+type ServerMetrics struct {
+	UptimeSecs           uint64  `json:"uptime_secs"`
+	MaxConnections       int     `json:"max_connections"`
+	ActiveConnections    int     `json:"active_connections"`
+	AcceptedConnections  uint64  `json:"accepted_connections"`
+	RejectedConnections  uint64  `json:"rejected_connections"`
+	AuthFailures         uint64  `json:"auth_failures"`
+	SessionTimeouts      uint64  `json:"session_timeouts"`
+	ActiveTransactions   int     `json:"active_transactions"`
+	OldestTransactionSec uint64  `json:"oldest_transaction_secs"`
+	TransactionTimeouts  uint64  `json:"transaction_timeouts"`
+	MaxTransactionSecs   uint64  `json:"max_transaction_secs"`
+	TransactionIdleSecs  uint64  `json:"transaction_idle_secs"`
+	MinFreeDiskBytes     uint64  `json:"min_free_disk_bytes"`
+	AvailableDiskBytes   *uint64 `json:"available_disk_bytes"`
+	DiskRejectedWrites   uint64  `json:"disk_rejected_writes"`
+	MaxConcurrentQueries int     `json:"max_concurrent_queries"`
+	BusySlots            int     `json:"busy_slots"`
+	AdmissionTimeouts    uint64  `json:"admission_timeouts"`
+	Statements           uint64  `json:"statements"`
+	StatementErrors      uint64  `json:"statement_errors"`
+	ResourceLimitErrors  uint64  `json:"resource_limit_errors"`
+	TransactionConflicts uint64  `json:"transaction_conflicts"`
+	SlowQueryMs          uint64  `json:"slow_query_ms"`
+	SlowStatements       uint64  `json:"slow_statements"`
+	SuppressedSlowLogs   uint64  `json:"suppressed_slow_logs"`
+	ResponseWriteErrors  uint64  `json:"response_write_errors"`
+}
+
+// HealthStatus is returned by Client.Health.
+type HealthStatus struct {
+	Ready             bool           `json:"ready"`
+	Version           string         `json:"version,omitempty"`
+	DegradedDatabases []string       `json:"degraded_databases,omitempty"`
+	Metrics           *ServerMetrics `json:"metrics,omitempty"`
+}
+
 // Client is a thread-safe `HPQL/1` binary protocol client for `hpqld`.
 type Client struct {
 	mu            sync.Mutex
@@ -251,6 +289,136 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Health checks server readiness; requesting metrics requires global ADMIN or METRICS grants.
+func (c *Client) Health(ctx context.Context, metrics bool) (*HealthStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.poisoned {
+		return nil, errors.New("hpql connection is closed or poisoned")
+	}
+	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	var payload []byte
+	if metrics {
+		payload = []byte{1}
+	}
+	c.poisoned = true
+	if err := writeFrame(c.conn, 0, opHealth, payload); err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	reply, err := readFrame(c.conn)
+	if err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if reply.streamID != 0 {
+		c.poisonLocked()
+		return nil, fmt.Errorf("unexpected health stream id %d", reply.streamID)
+	}
+	if reply.opcode == opError {
+		c.poisoned = false
+		var herr Error
+		_ = json.Unmarshal(reply.payload, &herr)
+		return nil, &herr
+	}
+	if reply.opcode != opHealthStatus {
+		c.poisonLocked()
+		return nil, fmt.Errorf("unexpected health opcode 0x%02x", reply.opcode)
+	}
+	c.poisoned = false
+	var status HealthStatus
+	if err := json.Unmarshal(reply.payload, &status); err != nil {
+		return nil, err
+	}
+	return &status, nil
+}
+
+// BulkInsert atomically inserts a batch of rows into table in a single transaction (Opcode::BulkInsert).
+func (c *Client) BulkInsert(ctx context.Context, table string, rows []map[string]any) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.poisoned {
+		return 0, errors.New("hpql connection is closed or poisoned")
+	}
+	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+
+	streamID := c.nextStreamID
+	c.nextStreamID++
+	if c.nextStreamID == 0 {
+		c.nextStreamID = 1
+	}
+
+	encodedRows := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		m := make(map[string]any, len(row))
+		for k, v := range row {
+			m[k] = EncodeParam(v)
+		}
+		encodedRows[i] = m
+	}
+	req := map[string]any{
+		"table": table,
+		"rows":  encodedRows,
+	}
+
+	c.poisoned = true
+	if err := writeJSONFrame(c.conn, streamID, opBulkInsert, req); err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, err
+	}
+	reply, err := readFrame(c.conn)
+	if err != nil {
+		c.poisonLocked()
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, err
+	}
+	if reply.streamID != streamID {
+		c.poisonLocked()
+		return 0, fmt.Errorf("stream id mismatch: expected %d, got %d", streamID, reply.streamID)
+	}
+	if reply.opcode == opError {
+		c.poisoned = false
+		var herr Error
+		_ = json.Unmarshal(reply.payload, &herr)
+		return 0, &herr
+	}
+	if reply.opcode != opResultSet {
+		c.poisonLocked()
+		return 0, fmt.Errorf("unexpected bulk insert opcode 0x%02x", reply.opcode)
+	}
+	c.poisoned = false
+	var body map[string]any
+	if err := decodeJSONWithNumbers(reply.payload, &body); err != nil {
+		return 0, err
+	}
+	if rowsObj, ok := body["Rows"].(map[string]any); ok {
+		if aff, ok := asInt64(rowsObj["affected"]); ok {
+			return aff, nil
+		}
+	}
+	return 0, nil
+}
+
 // Query executes a single HPQL statement with optional named `$param` bindings.
 func (c *Client) Query(ctx context.Context, statement string, params map[string]any) (*Result, error) {
 	c.mu.Lock()
@@ -383,6 +551,102 @@ func (c *Client) QueryRows(ctx context.Context, statement string, params map[str
 		out[i] = m
 	}
 	return out, nil
+}
+
+// Search runs one typed SEARCH batch on the current session snapshot.
+func (c *Client) Search(ctx context.Context, table string, request map[string]any) (map[string]any, error) {
+	ident, err := validateTableIdentifier(table)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.QueryRows(ctx, "SEARCH "+ident+" $r;", map[string]any{"r": request})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("empty search response")
+	}
+	return decodeJSONResultField(rows[0]["result"])
+}
+
+// EstimateSearch estimates scope and page size using the first input without scoring.
+func (c *Client) EstimateSearch(ctx context.Context, table string, request map[string]any) (map[string]any, error) {
+	copyReq := make(map[string]any, len(request)+1)
+	for k, v := range request {
+		copyReq[k] = v
+	}
+	switch inputs := request["inputs"].(type) {
+	case []any:
+		if len(inputs) > 1 {
+			copyReq["inputs"] = inputs[:1]
+		}
+	case []map[string]any:
+		if len(inputs) > 1 {
+			copyReq["inputs"] = inputs[:1]
+		}
+	}
+	copyReq["estimate_only"] = true
+	res, err := c.Search(ctx, table, copyReq)
+	if err != nil {
+		return nil, err
+	}
+	est, ok := res["estimate"].(map[string]any)
+	if !ok {
+		return nil, errors.New("search estimate unavailable")
+	}
+	out := make(map[string]any, len(est)+1)
+	for k, v := range est {
+		out[k] = v
+	}
+	out["boundary"] = res["boundary"]
+	return out, nil
+}
+
+// Changes reads one page from a table's ordered change feed (`CHANGES`).
+func (c *Client) Changes(ctx context.Context, table string, request map[string]any) (map[string]any, error) {
+	ident, err := validateTableIdentifier(table)
+	if err != nil {
+		return nil, err
+	}
+	if request == nil {
+		request = map[string]any{}
+	}
+	rows, err := c.QueryRows(ctx, "CHANGES "+ident+" $r;", map[string]any{"r": request})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("empty changes response")
+	}
+	return decodeJSONResultField(rows[0]["result"])
+}
+
+func decodeJSONResultField(raw any) (map[string]any, error) {
+	switch v := raw.(type) {
+	case map[string]any:
+		return v, nil
+	case string:
+		var out map[string]any
+		if err := decodeJSONWithNumbers([]byte(v), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unexpected result payload type %T", raw)
+	}
+}
+
+// Transaction runs fn inside an explicit BEGIN/COMMIT block, automatically issuing ROLLBACK on error.
+func (c *Client) Transaction(ctx context.Context, fn func(context.Context, *Client) error) error {
+	if _, err := c.Query(ctx, "BEGIN;", nil); err != nil {
+		return err
+	}
+	if err := fn(ctx, c); err != nil {
+		_, _ = c.Query(context.Background(), "ROLLBACK;", nil)
+		return err
+	}
+	_, err := c.Query(ctx, "COMMIT;", nil)
+	return err
 }
 
 // Close sends a graceful Close frame and closes the underlying socket.

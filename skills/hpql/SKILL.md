@@ -318,7 +318,7 @@ $rows = $db->queryRows(
 ```go
 import (
     "database/sql"
-    _ "github.com/zaguan/hpql/sdk/go/hpqlsql"
+    _ "github.com/ZaguanLabs/hpql/sdk/go/hpqlsql"
 )
 
 db, _ := sql.Open("hpql", "unix:///run/hpqld/hpql.sock?user=app&password=secret&database=myapp&strict_indexes=false")

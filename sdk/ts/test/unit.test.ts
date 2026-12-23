@@ -68,7 +68,7 @@ assert.throws(() => encodeParam(new Float32Array([NaN])), /Float32Array/);
   const controller = new AbortController();
   const server = net.createServer((sock) => {
     const id = ++connCount;
-    let buf = Buffer.alloc(0);
+    let buf: Buffer = Buffer.alloc(0);
     let handshakeDone = false;
     sock.on("data", (chunk) => {
       buf = Buffer.concat([buf, Buffer.from(chunk)]);
@@ -87,6 +87,25 @@ assert.throws(() => encodeParam(new Float32Array([NaN])), /Float32Array/);
               server_version: "test",
               session_id: id,
               database: "default",
+            }),
+          );
+        } else if (res.frame.opcode === Opcode.Health) {
+          const wantMetrics = res.frame.payload.length === 1 && res.frame.payload[0] === 1;
+          sock.write(
+            encodeJsonFrame(0, Opcode.HealthStatus, {
+              ready: true,
+              version: "test",
+              ...(wantMetrics ? { metrics: { uptime_secs: 42 } } : {}),
+            }),
+          );
+        } else if (res.frame.opcode === Opcode.BulkInsert) {
+          const req = JSON.parse(res.frame.payload.toString("utf8")) as {
+            table: string;
+            rows: unknown[];
+          };
+          sock.write(
+            encodeJsonFrame(res.frame.streamId, Opcode.ResultSet, {
+              Rows: { columns: [], rows: [], next_cursor: null, affected: req.rows.length },
             }),
           );
         } else if (res.frame.opcode === Opcode.Query) {
@@ -135,6 +154,16 @@ assert.throws(() => encodeParam(new Float32Array([NaN])), /Float32Array/);
   await assert.rejects(interrupted, /cancelled/);
   assert.deepEqual(await queued, { kind: "message", text: "RECOVERED" });
   assert.equal(connCount, 3);
+
+  const health = await pool.health(true);
+  assert.equal(health.ready, true);
+  assert.equal(health.version, "test");
+  assert.equal(health.metrics?.uptime_secs, 42);
+  const inserted = await pool.bulkInsert("users", [
+    { id: 1, name: "Alice" },
+    { id: 2, name: "Bob" },
+  ]);
+  assert.equal(inserted, 2);
 
   await pool.close();
   server.close();

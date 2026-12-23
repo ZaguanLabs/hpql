@@ -1,3 +1,3 @@
-module github.com/zaguan/hpql/sdk/go
+module github.com/ZaguanLabs/hpql/sdk/go
 
 go 1.22

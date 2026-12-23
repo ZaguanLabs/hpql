@@ -14,6 +14,9 @@ const config = {
 
 const client = await HpqlClient.connect(config);
 await client.ping();
+const health = await client.health(true);
+assert.equal(health.ready, true);
+assert.ok(health.metrics && health.metrics.max_connections > 0);
 await client.query("CREATE DATABASE giggin;");
 await client.query("USE giggin;");
 
@@ -55,6 +58,11 @@ await client.query(
 await client.query(
   "PUT products { id: 2, name: 'Drum Kit', embedding: [0.0, 1.0, 0.0] };",
 );
+const bulkAdded = await client.bulkInsert("users", [
+  { id: 2, email: "bulk1@giggin.es", name: "Bulk One" },
+  { id: 3, email: "bulk2@giggin.es", name: "Bulk Two" },
+]);
+assert.equal(bulkAdded, 2);
 
 // 1. Parameterized nested FK query
 const users = await client.queryRows<{

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 from decimal import Decimal
 import json
 import math
+import re
 import struct
 from typing import Any
 
@@ -22,9 +24,53 @@ OP_AUTH_OK = 0x02
 OP_PING = 0x03
 OP_PONG = 0x04
 OP_CLOSE = 0x05
+OP_HEALTH = 0x07
+OP_HEALTH_STATUS = 0x08
 OP_QUERY = 0x13
 OP_RESULT_SET = 0x14
+OP_BULK_INSERT = 0x16
 OP_ERROR = 0xFF
+
+_TABLE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]{0,127}$")
+
+
+def validate_table_identifier(table: str) -> str:
+    if not _TABLE_RE.fullmatch(table):
+        raise ValueError("Invalid table name")
+    return f"`{table}`"
+
+
+def encode_search_request(request: dict[str, Any], packed: bool) -> dict[str, Any]:
+    inputs = request.get("inputs")
+    if not isinstance(inputs, list) or not inputs or len(inputs) > 128:
+        return request
+    first_vec = inputs[0].get("vector") if isinstance(inputs[0], dict) else None
+    dim = len(first_vec) if isinstance(first_vec, (list, tuple)) else 0
+    if not packed or dim == 0:
+        return request
+    if dim * len(inputs) * 4 > MAX_PAYLOAD_LEN:
+        raise HpqlError(413, "Vectors exceed HPQL frame limit", "frame")
+    flat: list[float] = []
+    new_inputs: list[dict[str, Any]] = []
+    for item in inputs:
+        if not isinstance(item, dict):
+            return request
+        vec = item.get("vector")
+        if not isinstance(vec, (list, tuple)) or len(vec) != dim:
+            raise ValueError("Mixed vector dimensions")
+        for x in vec:
+            fx = float(x)
+            if not math.isfinite(fx):
+                raise ValueError("Non-finite vector component")
+            flat.append(fx)
+        stripped = {k: v for k, v in item.items() if k != "vector"}
+        new_inputs.append(stripped)
+    encoded = dict(request)
+    encoded["inputs"] = new_inputs
+    encoded["packed_f32_le"] = base64.b64encode(
+        struct.pack(f"<{len(flat)}f", *flat)
+    ).decode("ascii")
+    return encoded
 
 
 class HpqlError(RuntimeError):

@@ -21,25 +21,47 @@ const (
 
 	readChunkSize = 64 * 1024
 
-	opAuthRequest byte = 0x01
-	opAuthOK      byte = 0x02
-	opPing        byte = 0x03
-	opPong        byte = 0x04
-	opClose       byte = 0x05
-	opQuery       byte = 0x13
-	opResultSet   byte = 0x14
-	opTxBegin     byte = 0x20
-	opTxStarted   byte = 0x21
-	opTxCommit    byte = 0x22
-	opTxRollback  byte = 0x23
-	opTxOK        byte = 0x24
-	opError       byte = 0xFF
+	opAuthRequest  byte = 0x01
+	opAuthOK       byte = 0x02
+	opPing         byte = 0x03
+	opPong         byte = 0x04
+	opClose        byte = 0x05
+	opHealth       byte = 0x07
+	opHealthStatus byte = 0x08
+	opQuery        byte = 0x13
+	opResultSet    byte = 0x14
+	opBulkInsert   byte = 0x16
+	opTxBegin      byte = 0x20
+	opTxStarted    byte = 0x21
+	opTxCommit     byte = 0x22
+	opTxRollback   byte = 0x23
+	opTxOK         byte = 0x24
+	opError        byte = 0xFF
 )
 
 // Error represents a structured error returned by `hpqld`.
 type Error struct {
-	Code    uint16 `json:"code"`
-	Message string `json:"message"`
+	Code      uint16 `json:"code"`
+	LimitKind string `json:"limit_kind,omitempty"`
+	Message   string `json:"message"`
+}
+
+func validateTableIdentifier(table string) (string, error) {
+	if len(table) == 0 || len(table) > 128 {
+		return "", fmt.Errorf("invalid table name %q", table)
+	}
+	for i := 0; i < len(table); i++ {
+		ch := table[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return "", fmt.Errorf("invalid table name %q", table)
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return "", fmt.Errorf("invalid table name %q", table)
+		}
+	}
+	return "`" + table + "`", nil
 }
 
 func (e *Error) Error() string {

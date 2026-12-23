@@ -18,14 +18,25 @@ final class Protocol
     public const OP_PING         = 0x03;
     public const OP_PONG         = 0x04;
     public const OP_CLOSE        = 0x05;
+    public const OP_HEALTH       = 0x07;
+    public const OP_HEALTH_STATUS = 0x08;
     public const OP_QUERY        = 0x13;
     public const OP_RESULT_SET   = 0x14;
+    public const OP_BULK_INSERT  = 0x16;
     public const OP_TX_BEGIN     = 0x20;
     public const OP_TX_STARTED   = 0x21;
     public const OP_TX_COMMIT    = 0x22;
     public const OP_TX_ROLLBACK  = 0x23;
     public const OP_TX_OK        = 0x24;
     public const OP_ERROR        = 0xFF;
+
+    public static function validateTableIdentifier(string $table): string
+    {
+        if (preg_match('/^[a-zA-Z_][a-zA-Z_0-9]{0,127}$/', $table) !== 1) {
+            throw new \InvalidArgumentException("Invalid table name: {$table}");
+        }
+        return '`' . $table . '`';
+    }
 
     public static function encodeFrame(int $streamId, int $opcode, string $payload, int $flags = 0): string
     {
@@ -64,6 +75,10 @@ final class Protocol
                 throw new HpqlException(400, 'Non-finite float parameter is not supported');
             }
             return ['F64' => $value];
+        }
+        if ($value instanceof HpqlBytes) {
+            $unpacked = unpack('C*', $value->bytes);
+            return ['Bytes' => $unpacked === false ? [] : array_values($unpacked)];
         }
         if (is_string($value)) {
             return ['Str' => $value];

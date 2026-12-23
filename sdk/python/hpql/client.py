@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 import json
 import socket
 import ssl
@@ -14,8 +16,11 @@ from .protocol import (
     MAX_PAYLOAD_LEN,
     OP_AUTH_OK,
     OP_AUTH_REQUEST,
+    OP_BULK_INSERT,
     OP_CLOSE,
     OP_ERROR,
+    OP_HEALTH,
+    OP_HEALTH_STATUS,
     OP_PING,
     OP_PONG,
     OP_QUERY,
@@ -26,7 +31,9 @@ from .protocol import (
     encode_frame,
     encode_json_frame,
     encode_param,
+    encode_search_request,
     hydrate_response,
+    validate_table_identifier,
 )
 
 
@@ -44,10 +51,19 @@ class HpqlClient:
         self._lock = threading.Lock()
         self._closed = False
         self._poisoned = False
+        self._packed_search = False
         self._next_stream_id = 1
         self.server_version = server_version
         self.session_id = session_id
         self.database = database
+
+    @property
+    def is_broken(self) -> bool:
+        return self._closed or self._poisoned
+
+    @property
+    def supports_packed_search(self) -> bool:
+        return self._packed_search
 
     @classmethod
     def connect(
@@ -145,6 +161,80 @@ class HpqlClient:
                 self._poison_locked()
                 raise
 
+    def health(self, metrics: bool = False) -> dict[str, Any]:
+        """Check server readiness; requesting metrics requires global ADMIN or METRICS."""
+        with self._lock:
+            if self._closed or self._poisoned:
+                raise HpqlError(503, "HPQL connection is closed or poisoned")
+            self._poisoned = True
+            try:
+                self._sock.sendall(
+                    encode_frame(0, OP_HEALTH, b"\x01" if metrics else b"")
+                )
+                stream_id, opcode, payload = self._read_frame(self._sock)
+            except BaseException:
+                self._poison_locked()
+                raise
+            if stream_id != 0:
+                self._poison_locked()
+                raise HpqlError(500, f"Unexpected health stream id: {stream_id}")
+            if opcode == OP_ERROR:
+                self._poisoned = False
+                err = json.loads(payload.decode("utf-8"))
+                raise HpqlError(
+                    err.get("code", 500),
+                    err.get("message", "health failed"),
+                    err.get("limit_kind"),
+                )
+            if opcode != OP_HEALTH_STATUS:
+                self._poison_locked()
+                raise HpqlError(500, f"Unexpected health opcode: {opcode}")
+            self._poisoned = False
+            return json.loads(payload.decode("utf-8"))
+
+    def bulk_insert(self, table: str, rows: Sequence[dict[str, Any]]) -> int:
+        """Atomically bulk-insert rows into `table` in one transaction (`Opcode::BulkInsert`)."""
+        with self._lock:
+            if self._closed or self._poisoned:
+                raise HpqlError(503, "HPQL connection is closed or poisoned")
+            stream_id = self._next_stream_id
+            self._next_stream_id = ((self._next_stream_id + 1) & 0xFFFFFFFF) or 1
+            encoded_rows = [
+                {k: encode_param(v) for k, v in row.items()} for row in rows
+            ]
+            frame = encode_json_frame(
+                stream_id,
+                OP_BULK_INSERT,
+                {"table": table, "rows": encoded_rows},
+            )
+            self._poisoned = True
+            try:
+                self._sock.sendall(frame)
+                resp_stream_id, opcode, payload = self._read_frame(self._sock)
+            except BaseException:
+                self._poison_locked()
+                raise
+            if resp_stream_id != stream_id:
+                self._poison_locked()
+                raise HpqlError(
+                    500,
+                    f"Stream ID mismatch: expected {stream_id}, got {resp_stream_id}",
+                )
+            if opcode == OP_ERROR:
+                self._poisoned = False
+                err = json.loads(payload.decode("utf-8"))
+                raise HpqlError(
+                    err.get("code", 500),
+                    err.get("message", "bulk insert failed"),
+                    err.get("limit_kind"),
+                )
+            if opcode != OP_RESULT_SET:
+                self._poison_locked()
+                raise HpqlError(500, f"Unexpected bulk insert opcode: {opcode}")
+            self._poisoned = False
+            res = hydrate_response(payload)
+            return int(res.get("affected", 0)) if res.get("kind") == "rows" else 0
+
     def query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             if self._closed or self._poisoned:
@@ -182,17 +272,47 @@ class HpqlClient:
             self._poisoned = False
             return hydrate_response(payload)
 
-    def search(self, table: str, request: dict[str, Any]) -> dict[str, Any]:
+    def search(
+        self, table: str, request: dict[str, Any], *, packed: bool | None = None
+    ) -> dict[str, Any]:
         """Run one typed SEARCH batch on the current session snapshot."""
-        if not table.isascii() or not table.isidentifier() or len(table) > 128:
-            raise ValueError("Invalid search table")
-        rows = self.query_rows(f"SEARCH `{table}` $request;", {"request": request})
-        return rows[0]["result"]
+        ident = validate_table_identifier(table)
+        use_packed = self._packed_search if packed is None else packed
+        payload = encode_search_request(request, use_packed)
+        rows = self.query_rows(f"SEARCH {ident} $request;", {"request": payload})
+        result = rows[0]["result"]
+        if isinstance(result, dict) and "packed_supported" in result:
+            self._packed_search = bool(result["packed_supported"])
+        return result
 
     def estimate_search(self, table: str, request: dict[str, Any]) -> dict[str, Any]:
         """Estimate scope and page size from one input without scoring."""
-        result = self.search(table, dict(request, inputs=request["inputs"][:1], estimate_only=True))
+        result = self.search(
+            table, dict(request, inputs=request["inputs"][:1], estimate_only=True)
+        )
         return dict(result["estimate"], boundary=result["boundary"])
+
+    def changes(
+        self, table: str, request: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Read one page from the table's ordered change feed (`CHANGES`)."""
+        ident = validate_table_identifier(table)
+        rows = self.query_rows(f"CHANGES {ident} $request;", {"request": request or {}})
+        return rows[0]["result"]
+
+    @contextmanager
+    def transaction(self) -> Iterator[HpqlClient]:
+        """Execute statements inside an explicit transaction with automatic rollback on error."""
+        self.query("BEGIN;")
+        try:
+            yield self
+        except BaseException:
+            try:
+                self.query("ROLLBACK;")
+            except BaseException:
+                self._poison_locked()
+            raise
+        self.query("COMMIT;")
 
     def query_rows(
         self, statement: str, params: dict[str, Any] | None = None
@@ -236,3 +356,122 @@ class HpqlClient:
             )
         payload = cls._read_exact(sock, payload_len) if payload_len > 0 else b""
         return stream_id, opcode, payload
+
+
+class HpqlPool:
+    """Thread-safe synchronous connection pool for `hpqld`."""
+
+    def __init__(self, *, max_connections: int = 10, **connect_kwargs: Any) -> None:
+        self._connect_kwargs = connect_kwargs
+        self._max_connections = max(1, max_connections)
+        self._cond = threading.Condition()
+        self._idle: list[HpqlClient] = []
+        self._active = 0
+        self._closed = False
+
+    def __enter__(self) -> HpqlPool:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _acquire(self) -> HpqlClient:
+        with self._cond:
+            while True:
+                if self._closed:
+                    raise HpqlError(503, "HPQL pool is closed")
+                while self._idle:
+                    client = self._idle.pop()
+                    if client.is_broken:
+                        self._active = max(0, self._active - 1)
+                        client.close()
+                        continue
+                    return client
+                if self._active < self._max_connections:
+                    self._active += 1
+                    break
+                self._cond.wait()
+        try:
+            client = HpqlClient.connect(**self._connect_kwargs)
+        except BaseException:
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._cond.notify()
+            raise
+        with self._cond:
+            if self._closed:
+                self._active = max(0, self._active - 1)
+                client.close()
+                self._cond.notify_all()
+                raise HpqlError(503, "HPQL pool is closed")
+        return client
+
+    def _release(self, client: HpqlClient, broken: bool = False) -> None:
+        with self._cond:
+            if self._closed or broken or client.is_broken:
+                self._active = max(0, self._active - 1)
+                client.close()
+            else:
+                self._idle.append(client)
+            self._cond.notify()
+
+    def _call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        client = self._acquire()
+        broken = False
+        try:
+            return fn(client, *args, **kwargs)
+        except BaseException as exc:
+            broken = not isinstance(exc, HpqlError) or client.is_broken
+            raise
+        finally:
+            self._release(client, broken)
+
+    def query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._call(HpqlClient.query, statement, params)
+
+    def query_rows(
+        self, statement: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return self._call(HpqlClient.query_rows, statement, params)
+
+    def health(self, metrics: bool = False) -> dict[str, Any]:
+        return self._call(HpqlClient.health, metrics)
+
+    def bulk_insert(self, table: str, rows: Sequence[dict[str, Any]]) -> int:
+        return self._call(HpqlClient.bulk_insert, table, rows)
+
+    def search(
+        self, table: str, request: dict[str, Any], *, packed: bool | None = None
+    ) -> dict[str, Any]:
+        return self._call(HpqlClient.search, table, request, packed=packed)
+
+    def estimate_search(self, table: str, request: dict[str, Any]) -> dict[str, Any]:
+        return self._call(HpqlClient.estimate_search, table, request)
+
+    def changes(
+        self, table: str, request: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return self._call(HpqlClient.changes, table, request)
+
+    @contextmanager
+    def transaction(self) -> Iterator[HpqlClient]:
+        client = self._acquire()
+        broken = False
+        try:
+            with client.transaction():
+                yield client
+        except BaseException:
+            broken = client.is_broken
+            raise
+        finally:
+            self._release(client, broken)
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            idle = list(self._idle)
+            self._idle.clear()
+            self._active = 0
+            self._cond.notify_all()
+        for client in idle:
+            client.close()

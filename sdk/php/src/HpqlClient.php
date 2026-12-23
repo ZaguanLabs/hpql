@@ -154,6 +154,102 @@ final class HpqlClient
     }
 
     /**
+     * Checks server readiness; setting `$metrics = true` requires global ADMIN or METRICS grants.
+     *
+     * @return array<string, mixed>
+     */
+    public function health(bool $metrics = false): array
+    {
+        if ($this->poisoned || !is_resource($this->stream)) {
+            throw new HpqlException(503, 'HPQL connection is closed or poisoned');
+        }
+        $this->poisoned = true;
+        try {
+            self::writeAll($this->stream, Protocol::encodeFrame(0, Protocol::OP_HEALTH, $metrics ? "\x01" : ''));
+            [$streamId, $opcode, $payload] = self::readFrame($this->stream);
+        } catch (\Throwable $e) {
+            $this->poison();
+            throw $e;
+        }
+        if ($streamId !== 0) {
+            $this->poison();
+            throw new HpqlException(500, "Unexpected health stream id: {$streamId}");
+        }
+        if ($opcode === Protocol::OP_ERROR) {
+            $this->poisoned = false;
+            $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+            throw new HpqlException(
+                (int) ($err['code'] ?? 500),
+                (string) ($err['message'] ?? 'health failed'),
+                isset($err['limit_kind']) ? (string) $err['limit_kind'] : null,
+            );
+        }
+        if ($opcode !== Protocol::OP_HEALTH_STATUS) {
+            $this->poison();
+            throw new HpqlException(500, "Unexpected health opcode: {$opcode}");
+        }
+        $this->poisoned = false;
+        return json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * Atomically bulk-inserts a batch of rows into `$table` in one transaction (`Opcode::BulkInsert`).
+     *
+     * @param list<array<string, mixed>> $rows
+     */
+    public function bulkInsert(string $table, array $rows): int
+    {
+        if ($this->poisoned || !is_resource($this->stream)) {
+            throw new HpqlException(503, 'HPQL connection is closed or poisoned');
+        }
+        $streamId = $this->nextStreamId;
+        $this->nextStreamId = ($this->nextStreamId + 1) & 0xFFFFFFFF;
+        if ($this->nextStreamId === 0) {
+            $this->nextStreamId = 1;
+        }
+        $encodedRows = [];
+        foreach ($rows as $row) {
+            $enc = [];
+            foreach ($row as $k => $v) {
+                $enc[$k] = Protocol::encodeParam($v);
+            }
+            $encodedRows[] = (object) $enc;
+        }
+        $frame = Protocol::encodeJsonFrame($streamId, Protocol::OP_BULK_INSERT, [
+            'table' => $table,
+            'rows' => $encodedRows,
+        ]);
+        $this->poisoned = true;
+        try {
+            self::writeAll($this->stream, $frame);
+            [$respStreamId, $opcode, $payload] = self::readFrame($this->stream);
+        } catch (\Throwable $e) {
+            $this->poison();
+            throw $e;
+        }
+        if ($respStreamId !== $streamId) {
+            $this->poison();
+            throw new HpqlException(500, "Stream ID mismatch: expected {$streamId}, got {$respStreamId}");
+        }
+        if ($opcode === Protocol::OP_ERROR) {
+            $this->poisoned = false;
+            $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+            throw new HpqlException(
+                (int) ($err['code'] ?? 500),
+                (string) ($err['message'] ?? 'bulk insert failed'),
+                isset($err['limit_kind']) ? (string) $err['limit_kind'] : null,
+            );
+        }
+        if ($opcode !== Protocol::OP_RESULT_SET) {
+            $this->poison();
+            throw new HpqlException(500, "Unexpected bulk insert opcode: {$opcode}");
+        }
+        $this->poisoned = false;
+        $body = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+        return (int) ($body['Rows']['affected'] ?? 0);
+    }
+
+    /**
      * Executes an HPQL statement with bound `$params`.
      *
      * @param array<string, mixed> $params
@@ -197,7 +293,11 @@ final class HpqlClient
         if ($opcode === Protocol::OP_ERROR) {
             $this->poisoned = false;
             $err = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
-            throw new HpqlException((int) ($err['code'] ?? 500), (string) ($err['message'] ?? 'query failed'));
+            throw new HpqlException(
+                (int) ($err['code'] ?? 500),
+                (string) ($err['message'] ?? 'query failed'),
+                isset($err['limit_kind']) ? (string) $err['limit_kind'] : null,
+            );
         }
         if ($opcode !== Protocol::OP_RESULT_SET) {
             $this->poison();
@@ -250,6 +350,86 @@ final class HpqlClient
             throw new HpqlException(500, 'Expected rows result');
         }
         return $res['rows'];
+    }
+
+    /**
+     * Runs one typed SEARCH batch on the current session snapshot.
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function search(string $table, array $request): array
+    {
+        $ident = Protocol::validateTableIdentifier($table);
+        $rows = $this->queryRows("SEARCH {$ident} \$request;", ['request' => $request]);
+        $result = $rows[0]['result'] ?? null;
+        if (!is_array($result)) {
+            throw new HpqlException(500, 'Invalid search response');
+        }
+        return $result;
+    }
+
+    /**
+     * Estimates SEARCH scope and page size using the first input without scoring.
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function estimateSearch(string $table, array $request): array
+    {
+        $copy = $request;
+        if (isset($copy['inputs']) && is_array($copy['inputs'])) {
+            $copy['inputs'] = array_slice($copy['inputs'], 0, 1);
+        }
+        $copy['estimate_only'] = true;
+        $result = $this->search($table, $copy);
+        if (!isset($result['estimate']) || !is_array($result['estimate'])) {
+            throw new HpqlException(400, 'SEARCH estimate unavailable');
+        }
+        $estimate = $result['estimate'];
+        $estimate['boundary'] = $result['boundary'] ?? null;
+        return $estimate;
+    }
+
+    /**
+     * Reads one page from a table's ordered change feed (`CHANGES`).
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function changes(string $table, array $request = []): array
+    {
+        $ident = Protocol::validateTableIdentifier($table);
+        $rows = $this->queryRows("CHANGES {$ident} \$request;", ['request' => $request === [] ? (object) [] : $request]);
+        $result = $rows[0]['result'] ?? null;
+        if (!is_array($result)) {
+            throw new HpqlException(500, 'Invalid changes response');
+        }
+        return $result;
+    }
+
+    /**
+     * Runs `$fn($this)` inside an explicit BEGIN/COMMIT block, issuing ROLLBACK on error.
+     *
+     * @template T
+     * @param callable(self): T $fn
+     * @return T
+     */
+    public function transaction(callable $fn): mixed
+    {
+        $this->query('BEGIN;');
+        try {
+            $value = $fn($this);
+            $this->query('COMMIT;');
+            return $value;
+        } catch (\Throwable $e) {
+            try {
+                $this->query('ROLLBACK;');
+            } catch (\Throwable) {
+                $this->poison();
+            }
+            throw $e;
+        }
     }
 
     public function close(): void

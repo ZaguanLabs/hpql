@@ -59,6 +59,42 @@ export type HpqlResult<T = Record<string, unknown>> =
   | HpqlRowsResult<T>
   | HpqlMessageResult;
 
+export interface HpqlServerMetrics {
+  uptime_secs: number;
+  max_connections: number;
+  active_connections: number;
+  accepted_connections: number;
+  rejected_connections: number;
+  auth_failures: number;
+  session_timeouts: number;
+  active_transactions: number;
+  oldest_transaction_secs: number;
+  transaction_timeouts: number;
+  max_transaction_secs: number;
+  transaction_idle_secs: number;
+  min_free_disk_bytes: number;
+  available_disk_bytes: number | null;
+  disk_rejected_writes: number;
+  max_concurrent_queries: number;
+  busy_slots: number;
+  admission_timeouts: number;
+  statements: number;
+  statement_errors: number;
+  resource_limit_errors: number;
+  transaction_conflicts: number;
+  slow_query_ms: number;
+  slow_statements: number;
+  suppressed_slow_logs: number;
+  response_write_errors: number;
+}
+
+export interface HpqlHealthStatus {
+  ready: boolean;
+  version?: string;
+  degraded_databases?: string[];
+  metrics?: HpqlServerMetrics;
+}
+
 export type LimitKind = "work" | "memory" | "frame" | "deadline" | "other";
 
 export class HpqlError extends Error {
@@ -289,6 +325,116 @@ export class HpqlClient {
         }
         throw err;
       }
+    });
+  }
+
+  /** Checks server readiness; setting `metrics: true` requires global ADMIN or METRICS grants. */
+  async health(metrics = false): Promise<HpqlHealthStatus> {
+    return this.runSerialized(async () => {
+      if (this.isBroken()) {
+        throw new Error("HPQL connection is closed or poisoned");
+      }
+      const reqPayload = metrics ? Buffer.from([1]) : Buffer.alloc(0);
+      this.poisoned = true;
+      let reply: WireFrame;
+      try {
+        await this.writeRaw(encodeFrame(0, Opcode.Health, reqPayload));
+        reply = await this.nextFrame(this.ioTimeoutMs);
+      } catch (err) {
+        this.poison(err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      }
+      if (reply.streamId !== 0) {
+        const err = new Error(`Unexpected health stream id: ${reply.streamId}`);
+        this.poison(err);
+        throw err;
+      }
+      if (reply.opcode === Opcode.Error) {
+        this.poisoned = false;
+        const err = JSON.parse(reply.payload.toString("utf8")) as {
+          code: number;
+          message: string;
+          limit_kind?: LimitKind;
+        };
+        throw new HpqlError(err.code, err.message, err.limit_kind);
+      }
+      if (reply.opcode !== Opcode.HealthStatus) {
+        const err = new Error(`Unexpected health opcode: ${reply.opcode}`);
+        this.poison(err);
+        throw err;
+      }
+      this.poisoned = false;
+      return JSON.parse(reply.payload.toString("utf8")) as HpqlHealthStatus;
+    });
+  }
+
+  /** Atomically bulk-inserts a batch of rows into `table` in a single transaction (`Opcode::BulkInsert`). */
+  async bulkInsert(
+    table: string,
+    rows: ReadonlyArray<Record<string, unknown>>,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    return this.runSerialized(async () => {
+      if (this.isBroken()) {
+        throw new Error("HPQL connection is closed or poisoned");
+      }
+      const streamId = this.nextStreamId;
+      this.nextStreamId = (this.nextStreamId + 1) >>> 0 || 1;
+      const encodedRows = rows.map((row) => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) {
+          out[k] = encodeParam(v);
+        }
+        return out;
+      });
+      const frame = encodeJsonFrame(streamId, Opcode.BulkInsert, {
+        table,
+        rows: encodedRows,
+      });
+      signal?.throwIfAborted();
+      const cancel = () => this.poison(new Error("Bulk insert cancelled"));
+      signal?.addEventListener("abort", cancel, { once: true });
+      this.poisoned = true;
+      let reply: WireFrame;
+      try {
+        await this.writeRaw(frame);
+        reply = await this.nextFrame(this.ioTimeoutMs);
+      } catch (err) {
+        this.poison(err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+      }
+      if (reply.streamId !== streamId) {
+        const err = new Error(
+          `Stream ID mismatch: expected ${streamId}, got ${reply.streamId}`,
+        );
+        this.poison(err);
+        throw err;
+      }
+      if (reply.opcode === Opcode.Error) {
+        this.poisoned = false;
+        const err = JSON.parse(reply.payload.toString("utf8")) as {
+          code: number;
+          message: string;
+          limit_kind?: LimitKind;
+        };
+        throw new HpqlError(err.code, err.message, err.limit_kind);
+      }
+      if (reply.opcode !== Opcode.ResultSet) {
+        const err = new Error(`Unexpected bulk insert opcode: ${reply.opcode}`);
+        this.poison(err);
+        throw err;
+      }
+      this.poisoned = false;
+      const body = parseJsonPreserveBigInt(
+        reply.payload.toString("utf8"),
+      ) as Record<string, unknown>;
+      if ("Rows" in body && typeof body.Rows === "object" && body.Rows !== null) {
+        const affected = (body.Rows as { affected?: number | bigint }).affected ?? 0;
+        return Number(affected);
+      }
+      return 0;
     });
   }
 
@@ -621,6 +767,52 @@ export class HpqlPool {
       throw new HpqlError(500, `Expected rows result, got ${res.kind}`);
     }
     return res.rows;
+  }
+
+  async health(metrics = false): Promise<HpqlHealthStatus> {
+    const client = await this.acquire();
+    try {
+      const res = await client.health(metrics);
+      this.release(client, false);
+      return res;
+    } catch (err) {
+      const isProtocolErr = !(err instanceof HpqlError) || client.isBroken();
+      this.release(client, isProtocolErr);
+      throw err;
+    }
+  }
+
+  async bulkInsert(
+    table: string,
+    rows: ReadonlyArray<Record<string, unknown>>,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    const client = await this.acquire(signal);
+    try {
+      const affected = await client.bulkInsert(table, rows, signal);
+      this.release(client, false);
+      return affected;
+    } catch (err) {
+      const isProtocolErr = !(err instanceof HpqlError) || client.isBroken();
+      this.release(client, isProtocolErr);
+      throw err;
+    }
+  }
+
+  async changes(
+    table: string,
+    request: { since?: string; through?: string; limit?: number } = {},
+  ): Promise<ChangePage> {
+    const client = await this.acquire();
+    try {
+      const page = await client.changes(table, request);
+      this.release(client, false);
+      return page;
+    } catch (err) {
+      const isProtocolErr = !(err instanceof HpqlError) || client.isBroken();
+      this.release(client, isProtocolErr);
+      throw err;
+    }
   }
 
   async search(table: string, request: SearchRequest, options: SearchOptions = {}): Promise<SearchResult> {
