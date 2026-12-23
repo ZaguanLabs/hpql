@@ -1227,6 +1227,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Starts an exclusive/single-writer transaction with per-read OCC tracking disabled.
+    ///
+    /// Commits still validate the snapshot revision and fail closed with
+    /// [`HpqlError::TransactionConflict`] if any concurrent commit intervened.
+    pub fn begin_write_tx_session(&self, session: &mut Session) -> Result<(), HpqlError> {
+        if session.in_transaction() {
+            return Err(HpqlError::TransactionState("transaction already active"));
+        }
+        let generation = self.quiescent_generation()?;
+        let mut active = self.start_tx(&session.database, generation)?;
+        active.data.disable_read_tracking();
+        session.tx = Some(active);
+        Ok(())
+    }
+
     /// Commits the active transaction on `session` without re-parsing `"COMMIT;"`.
     pub fn commit_tx_session(&self, session: &mut Session) -> Result<(), HpqlError> {
         let tx = session.tx.take().ok_or(HpqlError::TransactionState(
@@ -7328,20 +7343,28 @@ impl Engine {
         let mut cov_val_buf: Vec<u8> = Vec::with_capacity(128);
         let mut affected_count = 0usize;
 
+        let mut encoded_updates: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(updates.len());
+        for (pk_val, vals) in updates {
+            if vals.len() != set_col_indices.len() {
+                return Err(HpqlError::Storage(format!(
+                    "bulk_update_by_pk value count mismatch: got {}, expected {}",
+                    vals.len(),
+                    set_col_indices.len()
+                )));
+            }
+            let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
+            let pk_bytes = encode_key_value(&coerced_pk);
+            encoded_updates.push((pk_bytes, vals));
+        }
+        // Stably sort by encoded PK bytes so clustered updates hit each decompressed block once.
+        encoded_updates.sort_by(|a, b| a.0.cmp(&b.0));
+
         {
             let view = session.view(self);
-            for (pk_val, vals) in updates {
-                if vals.len() != set_col_indices.len() {
-                    return Err(HpqlError::Storage(format!(
-                        "bulk_update_by_pk value count mismatch: got {}, expected {}",
-                        vals.len(),
-                        set_col_indices.len()
-                    )));
-                }
-                let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
-                let pk_bytes = encode_key_value(&coerced_pk);
+            let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
+            for (pk_bytes, vals) in encoded_updates {
                 let mut existing: Option<Vec<Value>> = None;
-                let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                let _ = data_cursor.get_with(&pk_bytes, &mut |raw| {
                     existing = Some(decode_positional_for_table(&tbl, raw)?);
                     Ok(())
                 })?;

@@ -24,7 +24,7 @@ use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hpql_core::HpqlError;
@@ -33,7 +33,8 @@ use hpql_crypto::{MasterKey, PageCipher, random_db_id};
 
 use crate::transaction::Read as TxRead;
 use crate::{
-    BatchOp, Durability, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine, Transaction,
+    BatchOp, Durability, KvPairs, PointLookupCursor, ReadView, RowScan, RowVisitor, StorageEngine,
+    Transaction,
 };
 
 use block::{
@@ -142,12 +143,70 @@ struct StorageView {
     file_epoch: u64,
 }
 
+enum DataSegPlan<'a> {
+    Empty,
+    Single(&'a TableSegment),
+    /// Strictly disjoint, tombstone-free segments sorted by `first_key_0`.
+    DisjointSorted(Vec<&'a TableSegment>),
+    /// Potentially overlapping segments ordered newest-to-oldest.
+    OverlappingRev(Vec<&'a TableSegment>),
+}
+
 struct DataLookupCtx<'a> {
     view: &'a StorageView,
-    data_table: &'a str,
-    single_data_seg: Option<&'a TableSegment>,
+    plan: DataSegPlan<'a>,
     mem_data_tbl: Option<&'a VersionedTable>,
-    last_block: Option<(usize, Arc<BlockData>)>,
+    last_block: Option<(usize, usize, Arc<BlockData>)>,
+}
+
+impl<'a> DataLookupCtx<'a> {
+    fn new(
+        view: &'a StorageView,
+        data_table: &str,
+        is_index: bool,
+        mem_data_tbl: Option<&'a VersionedTable>,
+    ) -> Self {
+        let plan = if is_index {
+            let mut present: Vec<&'a TableSegment> = Vec::new();
+            for seg in view.segments.iter() {
+                if let Some(tbl) = seg.tables.get(data_table)
+                    && !tbl.is_empty()
+                {
+                    present.push(tbl);
+                }
+            }
+            match present.len() {
+                0 => DataSegPlan::Empty,
+                1 => DataSegPlan::Single(present[0]),
+                _ => {
+                    if present.iter().all(|t| !t.has_tombstones) {
+                        let mut sorted = present.clone();
+                        sorted.sort_by(|a, b| a.first_key_0().cmp(b.first_key_0()));
+                        if sorted
+                            .windows(2)
+                            .all(|w| w[0].table_last_key() < w[1].first_key_0())
+                        {
+                            DataSegPlan::DisjointSorted(sorted)
+                        } else {
+                            present.reverse();
+                            DataSegPlan::OverlappingRev(present)
+                        }
+                    } else {
+                        present.reverse();
+                        DataSegPlan::OverlappingRev(present)
+                    }
+                }
+            }
+        } else {
+            DataSegPlan::Empty
+        };
+        Self {
+            view,
+            plan,
+            mem_data_tbl,
+            last_block: None,
+        }
+    }
 }
 
 struct MergeHeapItem {
@@ -836,6 +895,7 @@ struct PackedInner {
     durability: AtomicU8,
     defer_manifest: AtomicBool,
     mem_flush_bytes: usize,
+    auto_compact_segments: AtomicUsize,
     writer_failed: AtomicBool,
 }
 
@@ -933,6 +993,9 @@ impl PackedInner {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
+            if tbl.is_empty() || key < tbl.first_key_0() || key > tbl.table_last_key() {
+                continue;
+            }
             if !tbl.bloom.may_contain(key) {
                 continue;
             }
@@ -976,8 +1039,8 @@ impl PackedInner {
         }
         let top_seg_id = view.segments.last().map_or(0, |s| s.id);
         let cache_seg_id = ((view.file_epoch & 0xFFFF_FFFF) << 32) | (top_seg_id & 0xFFFF_FFFF);
-        if top_seg_id != 0
-            && self.row_cache.is_enabled()
+        let use_row_cache = top_seg_id != 0 && self.row_cache.is_enabled();
+        if use_row_cache
             && let Some(res) = self.row_cache.get_with(cache_seg_id, table, key, |v| {
                 charge(v.len(), 1)?;
                 visitor(v)?;
@@ -990,32 +1053,22 @@ impl PackedInner {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
+            if tbl.is_empty() || key < tbl.first_key_0() || key > tbl.table_last_key() {
+                continue;
+            }
             if !tbl.bloom.may_contain(key) {
                 continue;
             }
             let Some(blk_idx) = tbl.locate_block(key) else {
                 continue;
             };
-            // When RowCache is active, bypass BlockCache on point misses so random PK lookups
-            // never thrash or fragment BlockCache's uniform 4 KiB index-scan working set!
             let handle = tbl.block_ref(blk_idx);
-            if top_seg_id != 0 && self.row_cache.is_enabled() {
-                let uncached = self.load_block_uncached(&view.store, handle)?;
-                match uncached.get(key)? {
-                    BlockHit::Value(v) => {
-                        self.row_cache.insert(cache_seg_id, table, key, v);
-                        charge(v.len(), 1)?;
-                        visitor(v)?;
-                        return Ok(true);
-                    }
-                    BlockHit::Tombstone => return Ok(false),
-                    BlockHit::Missing => {}
-                }
-                continue;
-            }
             let block = self.load_block(&view.store, view.file_epoch, handle)?;
             match block.get(key)? {
                 BlockHit::Value(v) => {
+                    if use_row_cache {
+                        self.row_cache.insert(cache_seg_id, table, key, v);
+                    }
                     charge(v.len(), 1)?;
                     visitor(v)?;
                     return Ok(true);
@@ -1073,6 +1126,9 @@ impl PackedInner {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
+            if tbl.is_empty() || key < tbl.first_key_0() || key > tbl.table_last_key() {
+                continue;
+            }
             if !tbl.bloom.may_contain(key) {
                 continue;
             }
@@ -1162,23 +1218,6 @@ impl PackedInner {
             }
         }
         Some(found)
-    }
-
-    /// Returns the single `TableSegment` for `table` regardless of `mem` overrides.
-    fn single_segment_table<'a>(
-        segments: &'a [Arc<Segment>],
-        table: &str,
-    ) -> Option<&'a TableSegment> {
-        let mut found: Option<&'a TableSegment> = None;
-        for seg in segments {
-            if let Some(tbl) = seg.tables.get(table) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(tbl);
-            }
-        }
-        found
     }
 
     fn single_clean_table<'a>(
@@ -1335,9 +1374,10 @@ impl PackedInner {
         out
     }
 
-    /// Point lookup inside a hoisted `TableSegment` using a 1-slot local block cache so
-    /// consecutive index-scan hits in the same data block skip both `locate_block` binary search
-    /// and `BlockCache` locking, and check hoisted `mem_data_tbl` without re-locking `self.state`.
+    /// Point lookup inside hoisted `TableSegment`s using a 1-slot local block cache and
+    /// O(log K) binary search over disjoint segments so consecutive index-scan hits skip
+    /// `HashMap` lookups, Bloom hashing, `locate_block`, and `BlockCache` locking.
+    #[allow(clippy::too_many_lines)]
     fn get_data_row_cached(
         &self,
         ctx: &mut DataLookupCtx<'_>,
@@ -1357,59 +1397,126 @@ impl PackedInner {
                 BlockHit::Tombstone => return Ok(false),
             }
         }
-        if let Some(tbl) = ctx.single_data_seg {
-            if let Some((cached_idx, ref blk)) = ctx.last_block
-                && tbl.block_contains_key(cached_idx, key)
-            {
-                return match blk.get(key)? {
+        match &ctx.plan {
+            DataSegPlan::Empty => Ok(false),
+            DataSegPlan::Single(tbl) => {
+                if let Some((_, cached_idx, ref blk)) = ctx.last_block
+                    && tbl.block_contains_key(cached_idx, key)
+                {
+                    return match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            Ok(true)
+                        }
+                        BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                    };
+                }
+                if key < tbl.first_key_0()
+                    || key > tbl.table_last_key()
+                    || !tbl.bloom.may_contain(key)
+                {
+                    return Ok(false);
+                }
+                let Some(blk_idx) = tbl.locate_block(key) else {
+                    return Ok(false);
+                };
+                let loaded =
+                    self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
+                ctx.last_block = Some((0, blk_idx, Arc::clone(&loaded)));
+                match loaded.get(key)? {
                     BlockHit::Value(v) => {
                         charge(v.len(), 1)?;
                         visitor(v)?;
                         Ok(true)
                     }
                     BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                }
+            }
+            DataSegPlan::DisjointSorted(sorted) => {
+                if let Some((cached_seg, cached_blk, ref blk)) = ctx.last_block
+                    && sorted[cached_seg].block_contains_key(cached_blk, key)
+                {
+                    return match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            Ok(true)
+                        }
+                        BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                    };
+                }
+                let pos = sorted.partition_point(|t| t.first_key_0() <= key);
+                if pos == 0 {
+                    return Ok(false);
+                }
+                let seg_pos = pos - 1;
+                let tbl = sorted[seg_pos];
+                if key > tbl.table_last_key() || !tbl.bloom.may_contain(key) {
+                    return Ok(false);
+                }
+                let Some(blk_idx) = tbl.locate_block(key) else {
+                    return Ok(false);
                 };
-            }
-            let Some(blk_idx) = tbl.locate_block(key) else {
-                return Ok(false);
-            };
-            let loaded =
-                self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
-            ctx.last_block = Some((blk_idx, Arc::clone(&loaded)));
-            return match loaded.get(key)? {
-                BlockHit::Value(v) => {
-                    charge(v.len(), 1)?;
-                    visitor(v)?;
-                    Ok(true)
+                let loaded =
+                    self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
+                ctx.last_block = Some((seg_pos, blk_idx, Arc::clone(&loaded)));
+                match loaded.get(key)? {
+                    BlockHit::Value(v) => {
+                        charge(v.len(), 1)?;
+                        visitor(v)?;
+                        Ok(true)
+                    }
+                    BlockHit::Tombstone | BlockHit::Missing => Ok(false),
                 }
-                BlockHit::Tombstone | BlockHit::Missing => Ok(false),
-            };
-        }
-        // Fall back to multi-segment lookup (without re-locking `self.state` since `mem_data_tbl`
-        // was already checked above!).
-        for seg in ctx.view.segments.iter().rev() {
-            let Some(tbl) = seg.tables.get(ctx.data_table) else {
-                continue;
-            };
-            if !tbl.bloom.may_contain(key) {
-                continue;
             }
-            let Some(blk_idx) = tbl.locate_block(key) else {
-                continue;
-            };
-            let block =
-                self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
-            match block.get(key)? {
-                BlockHit::Value(v) => {
-                    charge(v.len(), 1)?;
-                    visitor(v)?;
-                    return Ok(true);
+            DataSegPlan::OverlappingRev(rev) => {
+                let mut skip_newest = false;
+                if let Some((0, cached_blk, ref blk)) = ctx.last_block
+                    && rev[0].block_contains_key(cached_blk, key)
+                {
+                    match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            return Ok(true);
+                        }
+                        BlockHit::Tombstone => return Ok(false),
+                        BlockHit::Missing => skip_newest = true,
+                    }
                 }
-                BlockHit::Tombstone => return Ok(false),
-                BlockHit::Missing => {}
+                let start = usize::from(skip_newest);
+                for (pos, &tbl) in rev.iter().enumerate().skip(start) {
+                    if key < tbl.first_key_0()
+                        || key > tbl.table_last_key()
+                        || !tbl.bloom.may_contain(key)
+                    {
+                        continue;
+                    }
+                    let Some(blk_idx) = tbl.locate_block(key) else {
+                        continue;
+                    };
+                    let block = self.load_block(
+                        &ctx.view.store,
+                        ctx.view.file_epoch,
+                        tbl.block_ref(blk_idx),
+                    )?;
+                    if pos == 0 {
+                        ctx.last_block = Some((0, blk_idx, Arc::clone(&block)));
+                    }
+                    match block.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            return Ok(true);
+                        }
+                        BlockHit::Tombstone => return Ok(false),
+                        BlockHit::Missing => {}
+                    }
+                }
+                Ok(false)
             }
         }
-        Ok(false)
     }
 
     #[inline]
@@ -1444,11 +1551,6 @@ impl PackedInner {
     ) -> Result<(), HpqlError> {
         let (source_tbl, prefix) = scan.index.unwrap_or((scan.data, &[]));
         let is_index = scan.index.is_some();
-        let single_data_seg = if is_index {
-            Self::single_segment_table(&view.segments, scan.data)
-        } else {
-            None
-        };
         // Streaming path whenever base segment is clean and at most 4 delta segments overlay it.
         if let Some((seg_tbl, overlay_segs)) =
             Self::base_and_small_overlay(&view.segments, source_tbl)
@@ -1483,13 +1585,7 @@ impl PackedInner {
                 } else {
                     None
                 };
-                let mut ctx = DataLookupCtx {
-                    view,
-                    data_table: scan.data,
-                    single_data_seg,
-                    mem_data_tbl,
-                    last_block: None,
-                };
+                let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
                 if let Some(tbl) = seg_tbl {
                     let (start, end) = tbl.block_range_for_prefix(prefix);
                     if scan.reverse {
@@ -1678,13 +1774,7 @@ impl PackedInner {
         } else {
             None
         };
-        let mut ctx = DataLookupCtx {
-            view,
-            data_table: scan.data,
-            single_data_seg,
-            mem_data_tbl,
-            last_block: None,
-        };
+        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
         self.kway_stream_entries(
             view,
             source_tbl,
@@ -1777,11 +1867,6 @@ impl PackedInner {
         }
         let source_tbl = scan.index.unwrap_or(scan.data);
         let is_index = scan.index.is_some();
-        let single_data_seg = if is_index {
-            Self::single_segment_table(&view.segments, scan.data)
-        } else {
-            None
-        };
         if let Some((seg_tbl, overlay_segs)) =
             Self::base_and_small_overlay(&view.segments, source_tbl)
         {
@@ -1820,13 +1905,7 @@ impl PackedInner {
             } else {
                 None
             };
-            let mut ctx = DataLookupCtx {
-                view,
-                data_table: scan.data,
-                single_data_seg,
-                mem_data_tbl,
-                last_block: None,
-            };
+            let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
             if let Some(tbl) = seg_tbl {
                 let (start, end) = tbl.block_range_for_bounds(scan.start_key, scan.end_key);
                 if scan.reverse {
@@ -2021,13 +2100,7 @@ impl PackedInner {
         } else {
             None
         };
-        let mut ctx = DataLookupCtx {
-            view,
-            data_table: scan.data,
-            single_data_seg,
-            mem_data_tbl,
-            last_block: None,
-        };
+        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
         self.kway_stream_entries(
             view,
             source_tbl,
@@ -3070,7 +3143,12 @@ impl PackedInner {
 
     /// Appends table-grouped incremental ops to WAL (`HPW2`) and `MemTable` without cloning
     /// table names per key or re-looking up the table map on every op.
+    ///
+    /// Large commits (`>= mem_flush_bytes`) flush any pending `MemTable` and write directly
+    /// to an immutable compressed segment via atomic A/B superblock flip, avoiding both a giant
+    /// WAL buffer and redundant `MemTable` insertion + immediate flush copy.
     /// Caller MUST hold `self.write_mu`.
+    #[allow(clippy::too_many_lines)]
     fn commit_grouped_ops_locked(&self, grouped: GroupedWalOps) -> Result<(), HpqlError> {
         if grouped.is_empty() {
             return Ok(());
@@ -3081,6 +3159,28 @@ impl PackedInner {
             ));
         }
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
+
+        let grouped_bytes: usize = grouped
+            .iter()
+            .map(|(t, ops)| {
+                t.len()
+                    + ops
+                        .iter()
+                        .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len) + 32)
+                        .sum::<usize>()
+            })
+            .sum();
+        if grouped_bytes >= self.mem_flush_bytes {
+            if !self.mem_empty.load(Ordering::Acquire) {
+                self.flush_mem_locked()?;
+            }
+            let tables_input: TableEntriesInput = grouped
+                .into_iter()
+                .map(|(table, ops)| (table, TableEntries::Versioned(ops)))
+                .collect();
+            return self.write_segment_locked(tables_input, false, next_seq);
+        }
+
         let (store, wal_offset) = {
             let guard = self
                 .state
@@ -3125,6 +3225,7 @@ impl PackedInner {
             f
         };
 
+        let frame_len = frame.len() as u64;
         let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
             if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
                 store.sync_data()
@@ -3132,6 +3233,7 @@ impl PackedInner {
                 Ok(())
             }
         });
+        drop(frame);
         if let Err(e) = write_res {
             self.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
@@ -3158,7 +3260,7 @@ impl PackedInner {
                 }
             }
             guard.mem_bytes = guard.mem_bytes.saturating_add(added_bytes);
-            guard.wal_end = wal_offset + frame.len() as u64;
+            guard.wal_end = wal_offset + frame_len;
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
             guard.mem_bytes >= self.mem_flush_bytes
@@ -3200,6 +3302,7 @@ impl PackedInner {
         frame.extend_from_slice(&next_seq.to_le_bytes());
         frame.extend_from_slice(&sealed);
 
+        let frame_len = frame.len() as u64;
         let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
             if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
                 store.sync_data()
@@ -3207,6 +3310,7 @@ impl PackedInner {
                 Ok(())
             }
         });
+        drop(frame);
         if let Err(e) = write_res {
             self.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
@@ -3220,7 +3324,7 @@ impl PackedInner {
             for (table, key, val) in ops {
                 guard.apply_mem_op(&table, key, val, next_seq);
             }
-            guard.wal_end = wal_offset + frame.len() as u64;
+            guard.wal_end = wal_offset + frame_len;
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
             guard.mem_bytes >= self.mem_flush_bytes
@@ -3241,6 +3345,10 @@ impl PackedInner {
         {
             return Ok(());
         }
+        // Exclusive/no-read-tracking transactions fail closed whenever another commit intervened.
+        if !tx.track_reads {
+            return Err(HpqlError::TransactionConflict);
+        }
         let view = {
             let guard = self
                 .state
@@ -3257,7 +3365,7 @@ impl PackedInner {
             .reads
             .get_mut()
             .map_err(|_| HpqlError::Storage("transaction read set lock poisoned".into()))?;
-        for read in reads.iter() {
+        for read in &reads.entries {
             match read {
                 TxRead::Key(table, key) => {
                     let current = self.get_at(&view, table, key)?;
@@ -3289,6 +3397,245 @@ impl PackedInner {
     }
 }
 
+enum TableLookupPlan {
+    Empty,
+    Single(usize),
+    /// Strictly disjoint, tombstone-free segments sorted by `first_key_0`.
+    DisjointSorted(Vec<usize>),
+    /// Potentially overlapping segments ordered newest-to-oldest.
+    OverlappingRev(Vec<usize>),
+}
+
+struct PackedPointCursor<'a> {
+    inner: Arc<PackedInner>,
+    view: StorageView,
+    table: &'a str,
+    plan: TableLookupPlan,
+    last_block: Option<(usize, usize, Arc<BlockData>)>,
+}
+
+impl<'a> PackedPointCursor<'a> {
+    fn new(inner: Arc<PackedInner>, view: StorageView, table: &'a str) -> Self {
+        let mut present: Vec<(usize, bool)> = Vec::new();
+        for (si, seg) in view.segments.iter().enumerate() {
+            if let Some(tbl) = seg.tables.get(table)
+                && !tbl.is_empty()
+            {
+                present.push((si, tbl.has_tombstones));
+            }
+        }
+        let plan = match present.len() {
+            0 => TableLookupPlan::Empty,
+            1 => TableLookupPlan::Single(present[0].0),
+            _ => {
+                if present.iter().all(|(_, has_tomb)| !has_tomb) {
+                    let mut sorted: Vec<usize> = present.iter().map(|(si, _)| *si).collect();
+                    sorted.sort_by(|&a, &b| {
+                        let ta = &view.segments[a].tables[table];
+                        let tb = &view.segments[b].tables[table];
+                        ta.first_key_0().cmp(tb.first_key_0())
+                    });
+                    let disjoint = sorted.windows(2).all(|w| {
+                        let t0 = &view.segments[w[0]].tables[table];
+                        let t1 = &view.segments[w[1]].tables[table];
+                        t0.table_last_key() < t1.first_key_0()
+                    });
+                    if disjoint {
+                        TableLookupPlan::DisjointSorted(sorted)
+                    } else {
+                        TableLookupPlan::OverlappingRev(
+                            present.into_iter().rev().map(|(si, _)| si).collect(),
+                        )
+                    }
+                } else {
+                    TableLookupPlan::OverlappingRev(
+                        present.into_iter().rev().map(|(si, _)| si).collect(),
+                    )
+                }
+            }
+        };
+        Self {
+            inner,
+            view,
+            table,
+            plan,
+            last_block: None,
+        }
+    }
+}
+
+impl PointLookupCursor for PackedPointCursor<'_> {
+    #[allow(clippy::too_many_lines)]
+    fn get_with(
+        &mut self,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if !self.inner.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            match guard.mem_get(self.table, key, self.view.read_seq) {
+                BlockHit::Value(v) => {
+                    charge(v.len(), 1)?;
+                    visitor(v)?;
+                    return Ok(true);
+                }
+                BlockHit::Tombstone => return Ok(false),
+                BlockHit::Missing => {}
+            }
+        }
+
+        match &self.plan {
+            TableLookupPlan::Empty => Ok(false),
+            TableLookupPlan::Single(seg_idx) => {
+                let seg_idx = *seg_idx;
+                let Some(tbl) = self.view.segments[seg_idx].tables.get(self.table) else {
+                    return Ok(false);
+                };
+                if let Some((cached_seg, cached_blk, ref blk)) = self.last_block
+                    && cached_seg == seg_idx
+                    && tbl.block_contains_key(cached_blk, key)
+                {
+                    return match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            Ok(true)
+                        }
+                        BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                    };
+                }
+                if key < tbl.first_key_0()
+                    || key > tbl.table_last_key()
+                    || !tbl.bloom.may_contain(key)
+                {
+                    return Ok(false);
+                }
+                let Some(blk_idx) = tbl.locate_block(key) else {
+                    return Ok(false);
+                };
+                let block = self.inner.load_block(
+                    &self.view.store,
+                    self.view.file_epoch,
+                    tbl.block_ref(blk_idx),
+                )?;
+                self.last_block = Some((seg_idx, blk_idx, Arc::clone(&block)));
+                match block.get(key)? {
+                    BlockHit::Value(v) => {
+                        charge(v.len(), 1)?;
+                        visitor(v)?;
+                        Ok(true)
+                    }
+                    BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                }
+            }
+            TableLookupPlan::DisjointSorted(sorted) => {
+                if let Some((cached_seg, cached_blk, ref blk)) = self.last_block
+                    && let Some(tbl) = self.view.segments[cached_seg].tables.get(self.table)
+                    && tbl.block_contains_key(cached_blk, key)
+                {
+                    return match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            Ok(true)
+                        }
+                        BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                    };
+                }
+                let pos = sorted.partition_point(|&si| {
+                    self.view.segments[si]
+                        .tables
+                        .get(self.table)
+                        .is_some_and(|t| t.first_key_0() <= key)
+                });
+                if pos == 0 {
+                    return Ok(false);
+                }
+                let seg_idx = sorted[pos - 1];
+                let Some(tbl) = self.view.segments[seg_idx].tables.get(self.table) else {
+                    return Ok(false);
+                };
+                if key > tbl.table_last_key() || !tbl.bloom.may_contain(key) {
+                    return Ok(false);
+                }
+                let Some(blk_idx) = tbl.locate_block(key) else {
+                    return Ok(false);
+                };
+                let block = self.inner.load_block(
+                    &self.view.store,
+                    self.view.file_epoch,
+                    tbl.block_ref(blk_idx),
+                )?;
+                self.last_block = Some((seg_idx, blk_idx, Arc::clone(&block)));
+                match block.get(key)? {
+                    BlockHit::Value(v) => {
+                        charge(v.len(), 1)?;
+                        visitor(v)?;
+                        Ok(true)
+                    }
+                    BlockHit::Tombstone | BlockHit::Missing => Ok(false),
+                }
+            }
+            TableLookupPlan::OverlappingRev(rev) => {
+                let newest = rev[0];
+                let mut skip_newest = false;
+                if let Some((cached_seg, cached_blk, ref blk)) = self.last_block
+                    && cached_seg == newest
+                    && let Some(tbl) = self.view.segments[newest].tables.get(self.table)
+                    && tbl.block_contains_key(cached_blk, key)
+                {
+                    match blk.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            return Ok(true);
+                        }
+                        BlockHit::Tombstone => return Ok(false),
+                        BlockHit::Missing => skip_newest = true,
+                    }
+                }
+                let slice = if skip_newest { &rev[1..] } else { &rev[..] };
+                for &seg_idx in slice {
+                    let Some(tbl) = self.view.segments[seg_idx].tables.get(self.table) else {
+                        continue;
+                    };
+                    if key < tbl.first_key_0()
+                        || key > tbl.table_last_key()
+                        || !tbl.bloom.may_contain(key)
+                    {
+                        continue;
+                    }
+                    let Some(blk_idx) = tbl.locate_block(key) else {
+                        continue;
+                    };
+                    let block = self.inner.load_block(
+                        &self.view.store,
+                        self.view.file_epoch,
+                        tbl.block_ref(blk_idx),
+                    )?;
+                    if seg_idx == newest {
+                        self.last_block = Some((seg_idx, blk_idx, Arc::clone(&block)));
+                    }
+                    match block.get(key)? {
+                        BlockHit::Value(v) => {
+                            charge(v.len(), 1)?;
+                            visitor(v)?;
+                            return Ok(true);
+                        }
+                        BlockHit::Tombstone => return Ok(false),
+                        BlockHit::Missing => {}
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
 /// Pinned MVCC snapshot view into [`PackedStorage`].
 struct PackedSnapshot {
     inner: Arc<PackedInner>,
@@ -3307,6 +3654,22 @@ impl ReadView for PackedSnapshot {
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
         self.inner.get_with_at(&self.view, table, key, visitor)
+    }
+
+    fn point_cursor_opt<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> Result<Option<Box<dyn PointLookupCursor + 'a>>, HpqlError> {
+        Ok(Some(Box::new(PackedPointCursor::new(
+            Arc::clone(&self.inner),
+            StorageView {
+                store: Arc::clone(&self.view.store),
+                segments: Arc::clone(&self.view.segments),
+                read_seq: self.view.read_seq,
+                file_epoch: self.view.file_epoch,
+            },
+            table,
+        ))))
     }
 
     fn matches_value(
@@ -3813,12 +4176,15 @@ impl PackedStorage {
     /// Flushes any pending in-memory WAL entries into a compressed sorted segment.
     pub fn flush(&self) -> Result<(), HpqlError> {
         self.require_writable()?;
-        let _w = self
-            .inner
-            .write_mu
-            .lock()
-            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-        self.inner.flush_mem_locked()
+        {
+            let _w = self
+                .inner
+                .write_mu
+                .lock()
+                .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+            self.inner.flush_mem_locked()?;
+        }
+        self.maybe_auto_compact()
     }
 
     /// Returns the number of immutable compressed segments currently active in this store.
@@ -3828,6 +4194,37 @@ impl PackedStorage {
             .state
             .read()
             .map_or(0, |guard| guard.segments.len())
+    }
+
+    /// Configures an optional automatic L0 compaction threshold (`Some(n)` compacts in place
+    /// whenever active segments exceed `n` after a flush, bulk publish, or commit; `None` disables).
+    pub fn set_auto_compact_segments(&self, max_segments: Option<usize>) {
+        let val = max_segments.map_or(0, |n| n.max(2));
+        self.inner
+            .auto_compact_segments
+            .store(val, Ordering::Release);
+    }
+
+    /// Returns the currently configured automatic compaction segment threshold, if enabled.
+    #[must_use]
+    pub fn auto_compact_segments(&self) -> Option<usize> {
+        let val = self.inner.auto_compact_segments.load(Ordering::Acquire);
+        (val > 0).then_some(val)
+    }
+
+    fn maybe_auto_compact(&self) -> Result<(), HpqlError> {
+        let threshold = self.inner.auto_compact_segments.load(Ordering::Acquire);
+        if threshold == 0
+            || self.inner.path.is_none()
+            || self.inner.read_only
+            || self.inner.defer_manifest.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if self.segment_count() > threshold {
+            let _ = self.compact_in_place()?;
+        }
+        Ok(())
     }
 
     /// Ensures all previously written data is synced to durable storage.
@@ -3850,7 +4247,7 @@ impl PackedStorage {
     pub fn publish_deferred_manifest(&self) -> Result<(), HpqlError> {
         self.require_writable()?;
         self.inner.defer_manifest.store(false, Ordering::Release);
-        let _w = self
+        let write_guard = self
             .inner
             .write_mu
             .lock()
@@ -3910,18 +4307,21 @@ impl PackedStorage {
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
         }
-        let mut guard = self
-            .inner
-            .state
-            .write()
-            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-        guard.active_slot = next_slot;
-        guard.generation = next_gen;
-        guard.manifest_offset = manifest_offset;
-        guard.manifest_len = manifest_len;
-        guard.data_end = new_data_end;
-        guard.wal_end = new_data_end;
-        Ok(())
+        {
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.active_slot = next_slot;
+            guard.generation = next_gen;
+            guard.manifest_offset = manifest_offset;
+            guard.manifest_len = manifest_len;
+            guard.data_end = new_data_end;
+            guard.wal_end = new_data_end;
+        }
+        drop(write_guard);
+        self.maybe_auto_compact()
     }
 
     /// Offline crash-safe compaction: merges all segments and WAL into one optimal-density
@@ -4694,6 +5094,7 @@ impl PackedStorage {
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
             mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            auto_compact_segments: AtomicUsize::new(0),
             writer_failed: AtomicBool::new(false),
         })
     }
@@ -4970,6 +5371,7 @@ impl PackedStorage {
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
             mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            auto_compact_segments: AtomicUsize::new(0),
             writer_failed: AtomicBool::new(false),
         })
     }
@@ -5263,6 +5665,18 @@ impl ReadView for PackedStorage {
         self.inner.get_with_at(&view, table, key, visitor)
     }
 
+    fn point_cursor_opt<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> Result<Option<Box<dyn PointLookupCursor + 'a>>, HpqlError> {
+        let view = self.current_view()?;
+        Ok(Some(Box::new(PackedPointCursor::new(
+            Arc::clone(&self.inner),
+            view,
+            table,
+        ))))
+    }
+
     fn matches_value(
         &self,
         table: &str,
@@ -5366,23 +5780,26 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
-        let _w = self
-            .inner
-            .write_mu
-            .lock()
-            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-        self.inner.validate_tx_locked(&mut tx)?;
-        let mut grouped = Vec::with_capacity(tx.changes.len());
-        for (table, changes) in tx.changes {
-            let mut ops = Vec::with_capacity(changes.len());
-            for (key, slot) in changes {
-                ops.push((key, slot.value));
+        {
+            let _w = self
+                .inner
+                .write_mu
+                .lock()
+                .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+            self.inner.validate_tx_locked(&mut tx)?;
+            let mut grouped = Vec::with_capacity(tx.changes.len());
+            for (table, changes) in tx.changes {
+                let mut ops = Vec::with_capacity(changes.len());
+                for (key, slot) in changes {
+                    ops.push((key, slot.value));
+                }
+                if !ops.is_empty() {
+                    grouped.push((table, ops));
+                }
             }
-            if !ops.is_empty() {
-                grouped.push((table, ops));
-            }
+            self.inner.commit_grouped_ops_locked(grouped)?;
         }
-        self.inner.commit_grouped_ops_locked(grouped)
+        self.maybe_auto_compact()
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {

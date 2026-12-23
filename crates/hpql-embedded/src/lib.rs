@@ -153,6 +153,7 @@ pub struct OpenOptions {
     database: String,
     create_if_missing: bool,
     read_only: bool,
+    auto_compact_segments: Option<usize>,
 }
 
 impl Default for OpenOptions {
@@ -181,6 +182,7 @@ impl OpenOptions {
             database: "default".to_owned(),
             create_if_missing: true,
             read_only: false,
+            auto_compact_segments: None,
         }
     }
 
@@ -275,6 +277,15 @@ impl OpenOptions {
         self
     }
 
+    /// Configures an optional automatic L0 compaction threshold (`Some(n)` triggers online
+    /// compaction whenever active immutable segments exceed `n` after a flush, bulk publish,
+    /// or commit; `None` disables automatic compaction).
+    #[must_use]
+    pub const fn auto_compact_segments(mut self, max_segments: Option<usize>) -> Self {
+        self.auto_compact_segments = max_segments;
+        self
+    }
+
     /// Opens (or creates, when `create_if_missing` is true) a local database file at `path`.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database, HpqlError> {
         let path = path.as_ref().to_path_buf();
@@ -310,6 +321,7 @@ impl OpenOptions {
             self.database,
             self.create_if_missing,
             self.read_only,
+            self.auto_compact_segments,
         )
     }
 
@@ -324,6 +336,7 @@ impl OpenOptions {
             self.database,
             true,
             false,
+            self.auto_compact_segments,
         )
     }
 }
@@ -690,6 +703,7 @@ pub struct Database {
     search_cache_bytes: usize,
     strict_indexes: bool,
     default_db: String,
+    write_tx_mu: std::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Database {
@@ -813,9 +827,11 @@ impl Database {
         database: String,
         create_if_missing: bool,
         read_only: bool,
+        auto_compact_segments: Option<usize>,
     ) -> Result<Self, HpqlError> {
         let storage =
             Self::open_storage(&mode, cache_bytes, durability, create_if_missing, read_only)?;
+        storage.set_auto_compact_segments(auto_compact_segments);
         let storage_dyn: Arc<dyn StorageEngine> = storage.clone();
         let mut engine = Engine::open(storage_dyn)?;
         engine.set_search_cache_bytes(search_cache_bytes);
@@ -838,6 +854,7 @@ impl Database {
             search_cache_bytes,
             strict_indexes,
             default_db: database,
+            write_tx_mu: std::sync::Mutex::new(()),
         })
     }
 
@@ -1231,6 +1248,19 @@ impl Database {
         Ok(self.storage_ref()?.segment_count())
     }
 
+    /// Configures an optional automatic L0 compaction threshold (`Some(n)` triggers online
+    /// compaction whenever active immutable segments exceed `n` after a flush, bulk publish,
+    /// or commit; `None` disables automatic compaction).
+    pub fn set_auto_compact_segments(&self, max_segments: Option<usize>) -> Result<(), HpqlError> {
+        self.storage_ref()?.set_auto_compact_segments(max_segments);
+        Ok(())
+    }
+
+    /// Returns the currently configured automatic compaction segment threshold, if enabled.
+    pub fn auto_compact_segments(&self) -> Result<Option<usize>, HpqlError> {
+        Ok(self.storage_ref()?.auto_compact_segments())
+    }
+
     /// Executes a pre-parsed query [`PreparedStatement`] and returns its [`Rows`].
     pub fn query_prepared(
         &self,
@@ -1487,6 +1517,70 @@ impl Database {
             Err(err) => {
                 let _ = tx.rollback();
                 Err(err)
+            }
+        }
+    }
+
+    /// Runs `f` inside an exclusive/single-writer ACID transaction with per-read OCC
+    /// dependency tracking disabled.
+    ///
+    /// Ideal for large multi-pass embedded indexing or resolution pipelines reading hundreds of
+    /// thousands of rows before committing: eliminates `BTreeSet` read-set allocations and mutex
+    /// contention while still serializing concurrent `write_transaction` callers and failing
+    /// closed with [`HpqlError::TransactionConflict`] if any external commit intervened.
+    pub fn write_transaction<T, F>(&self, f: F) -> Result<T, HpqlError>
+    where
+        F: FnOnce(&mut EmbeddedTx<'_>) -> Result<T, HpqlError>,
+    {
+        let _guard = self
+            .write_tx_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write transaction lock poisoned".into()))?;
+        let engine = self.engine()?;
+        let mut session = self.new_session();
+        engine.begin_write_tx_session(&mut session)?;
+        let mut tx = EmbeddedTx {
+            engine,
+            session,
+            finished: false,
+        };
+        match f(&mut tx) {
+            Ok(val) => {
+                tx.commit()?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `f` inside an exclusive/single-writer ACID transaction, retrying up to `max_retries`
+    /// times on [`HpqlError::TransactionConflict`].
+    pub fn write_transaction_with_retry<T, F>(
+        &self,
+        max_retries: usize,
+        mut f: F,
+    ) -> Result<T, HpqlError>
+    where
+        F: FnMut(&mut EmbeddedTx<'_>) -> Result<T, HpqlError>,
+    {
+        let mut attempt = 0;
+        loop {
+            match self.write_transaction(&mut f) {
+                Ok(val) => return Ok(val),
+                Err(HpqlError::TransactionConflict) if attempt < max_retries => {
+                    attempt += 1;
+                    if attempt <= 4 {
+                        std::thread::yield_now();
+                    } else {
+                        let shift = (attempt - 4).min(6);
+                        let micros = 100_u64 << shift;
+                        std::thread::sleep(std::time::Duration::from_micros(micros));
+                    }
+                }
+                Err(err) => return Err(err),
             }
         }
     }

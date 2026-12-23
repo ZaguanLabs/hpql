@@ -365,6 +365,7 @@ let db = OpenOptions::new()
     .cache_bytes(4 * 1024 * 1024)       // 0 for write-only build processes; 3–4 MiB for query processes
     .search_cache_bytes(0)              // set > 0 only when using structured `SEARCH` vector+lexical scopes
     .durability(StorageDurability::Normal) // Full (fsync/tx), Normal (OS-buffered WAL + fsync on segment/close), None
+    .auto_compact_segments(Some(8))     // optional: auto-compact in place when segments exceed threshold (None by default)
     .open("index.hpqldb")?;
 
 // 2. Concurrent multi-process read-only reader (no exclusive OS flock; coexists with 0 or 1 writer!)
@@ -411,19 +412,19 @@ if db.segment_count()? > 1 {
 ```
 
 ### Incremental Transactional Updates & Batch PK Updates
-Always prepare `DELETE`/`GET` statements once, wrap mutations in `db.transaction(...)` (or `db.transaction_with_retry(16, ...)` for multi-threaded writers), and prefer `execute_prepared_1`, `bulk_insert_positional`, and `bulk_update_by_pk`:
+Always prepare `DELETE`/`GET` statements once, wrap mutations in `db.transaction(...)` (or `db.write_transaction(...)` / `db.write_transaction_with_retry(16, ...)` for large single-writer multi-pass pipelines to skip per-row OCC read-set tracking while still failing closed on concurrent commits), and prefer `execute_prepared_1`, `bulk_insert_positional`, and `bulk_update_by_pk` (which stably sorts updates by PK and reuses a block-cached point cursor; large commits `>= 8 MiB` stream directly to compressed segments without WAL/MemTable amplification):
 ```rust
 let del_rels = db.prepare("DELETE relationships WHERE source_file_path = $f;")?;
 let del_syms = db.prepare("DELETE symbols WHERE file_path = $f;")?;
 
-db.transaction(|tx| {
+db.write_transaction(|tx| {
     tx.execute_prepared_1(&del_rels, "f", Value::Str(file_path.clone()))?;
     tx.execute_prepared_1(&del_syms, "f", Value::Str(file_path.clone()))?;
     tx.bulk_insert_positional("symbols", new_symbol_rows)?;
     tx.bulk_insert_positional("relationships", new_rel_rows)?;
-    // Batch-update specific columns by PK (zero RowMap, only touches affected indexes/FTS):
+    // Batch-update specific columns by PK (zero RowMap, sorted block-cached lookup, only touches affected indexes/FTS):
     tx.bulk_update_by_pk("files", &["mtime", "content_hash"], file_updates)?;
-    // Transactions also support fast compiled reads & streaming:
+    // Transactions also support fast compiled reads & O(1)-memory streaming:
     // `tx.query_prepared_1(...)`, `tx.query_prepared_args(...)`, `tx.query_each(...)`
     Ok(())
 })?;

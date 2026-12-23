@@ -798,6 +798,7 @@ impl StorageEngine for MultiDbStorage {
         Ok(Transaction::new(Box::new(snap)))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn commit(&self, tx: Transaction) -> Result<(), HpqlError> {
         let (sys_tx_arc, mut db_snaps) = {
             let multi = tx
@@ -832,7 +833,7 @@ impl StorageEngine for MultiDbStorage {
             .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
         let mut sys_reads = BTreeSet::new();
         let mut db_reads: BTreeMap<String, BTreeSet<Read>> = BTreeMap::new();
-        for read in reads {
+        for read in reads.entries {
             let table = match &read {
                 Read::Key(t, _) | Read::Prefix(t, _) => t.as_str(),
             };
@@ -888,20 +889,22 @@ impl StorageEngine for MultiDbStorage {
                 None => store.begin_transaction()?,
             };
             if let Some(rset) = db_reads.remove(&db) {
-                *db_tx
+                db_tx
                     .reads
                     .lock()
-                    .map_err(|_| HpqlError::Storage("db read set poisoned".into()))? = rset;
+                    .map_err(|_| HpqlError::Storage("db read set poisoned".into()))?
+                    .replace_entries(rset);
             }
             db_tx.changes = changes;
             store.commit(db_tx)?;
         }
         // Commit system metadata (catalog, users, grants, schema_generation) last for crash safety.
         if !sys_changes.is_empty() {
-            *sys_tx
+            sys_tx
                 .reads
                 .lock()
-                .map_err(|_| HpqlError::Storage("system read set poisoned".into()))? = sys_reads;
+                .map_err(|_| HpqlError::Storage("system read set poisoned".into()))?
+                .replace_entries(sys_reads);
             sys_tx.changes = sys_changes;
             self.inner.system.commit(sys_tx)?;
         }

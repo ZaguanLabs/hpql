@@ -187,6 +187,64 @@ pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), HpqlError> + 'a;
 /// The visitor receives the primary key and borrowed row. Return false to stop.
 pub type RowVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool, HpqlError> + 'a;
 
+/// Reusable point-lookup cursor caching the active segment and decompressed block across
+/// clustered point lookups (e.g. `bulk_update_by_pk` and transactional secondary-index scans).
+pub trait PointLookupCursor {
+    fn get_with(
+        &mut self,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError>;
+}
+
+/// Dyn-compatible point-lookup cursor handle backed by a storage-specific fast cursor when
+/// available, or falling back directly to [`ReadView::get_with`].
+pub enum PointCursor<'a> {
+    Custom(Box<dyn PointLookupCursor + 'a>),
+    Fallback {
+        view: &'a dyn ReadView,
+        table: &'a str,
+    },
+}
+
+impl std::fmt::Debug for PointCursor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Custom(_) => f.write_str("PointCursor::Custom"),
+            Self::Fallback { table, .. } => f
+                .debug_struct("PointCursor::Fallback")
+                .field("table", table)
+                .finish(),
+        }
+    }
+}
+
+impl PointCursor<'_> {
+    #[inline]
+    pub fn get_with(
+        &mut self,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        match self {
+            Self::Custom(c) => c.get_with(key, visitor),
+            Self::Fallback { view, table } => view.get_with(table, key, visitor),
+        }
+    }
+}
+
+/// Opens a reusable [`PointCursor`] for `table` against any [`ReadView`].
+pub fn open_point_cursor<'a>(
+    view: &'a dyn ReadView,
+    table: &'a str,
+) -> Result<PointCursor<'a>, HpqlError> {
+    if let Some(custom) = view.point_cursor_opt(table)? {
+        Ok(PointCursor::Custom(custom))
+    } else {
+        Ok(PointCursor::Fallback { view, table })
+    }
+}
+
 /// A full primary traversal or an equality prefix on a secondary index.
 #[derive(Debug, Clone, Copy)]
 pub struct RowScan<'a> {
@@ -336,6 +394,14 @@ pub trait ReadView: Send + Sync {
         } else {
             Ok(false)
         }
+    }
+
+    /// Optional storage-specific reusable point-lookup cursor for clustered reads on `table`.
+    fn point_cursor_opt<'a>(
+        &'a self,
+        _table: &'a str,
+    ) -> Result<Option<Box<dyn PointLookupCursor + 'a>>, HpqlError> {
+        Ok(None)
     }
 
     /// Compare a snapshot value without copying its payload when supported.

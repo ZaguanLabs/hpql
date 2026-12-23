@@ -572,9 +572,12 @@ fn validate(
     tables: &mut GroupTables<'_>,
     tx: &mut Transaction,
 ) -> Result<ValidationOutcome, String> {
+    if !tx.track_reads {
+        return Ok(ValidationOutcome::Conflict);
+    }
     let reads = tx.reads.get_mut().map_err(|e| e.to_string())?;
     let mut steps = 0usize;
-    for read in reads.iter() {
+    for read in &reads.entries {
         steps = steps.saturating_add(1);
         if steps > MAX_VALIDATE_STEPS {
             return Ok(ValidationOutcome::LimitExceeded);

@@ -2294,3 +2294,313 @@ fn fr13_kway_streaming_merge_many_segments_monotonic_bulk_and_segment_count()
     assert_eq!(before, after);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug6_and_fr16_cached_point_lookups_sorted_bulk_update_and_auto_compact()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("bug6_fr16.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(4 * 1024 * 1024)
+        .durability(StorageDurability::None)
+        .auto_compact_segments(Some(6))
+        .open(&db_path)?;
+    assert_eq!(db.auto_compact_segments()?, Some(6));
+
+    db.execute(
+        "TABLE items {
+            id i64 PRIMARY KEY,
+            cat str,
+            val i64,
+            payload str,
+            INDEX idx_cat (cat)
+        };",
+        &params! {},
+    )?;
+
+    // 10 sequential BulkLoader batches with auto_compact_segments(Some(6)) stays bounded <= 6!
+    let mut next_id = 1_i64;
+    for b in 0..10_i64 {
+        let mut loader = db.bulk_loader();
+        for _ in 0..50_i64 {
+            loader.push(
+                "items",
+                vec![
+                    Value::I64(next_id),
+                    Value::Str(format!("cat_{}", b % 4)),
+                    Value::I64(next_id),
+                    Value::Str(format!("payload_{next_id:05}")),
+                ],
+            );
+            next_id += 1;
+        }
+        loader.finish()?;
+        assert!(
+            db.segment_count()? <= 6,
+            "auto_compact_segments(6) should bound segments, got {}",
+            db.segment_count()?
+        );
+    }
+
+    // Disable auto-compact and push 8 more disjoint batches to exercise DisjointSorted cursor!
+    db.set_auto_compact_segments(None)?;
+    assert_eq!(db.auto_compact_segments()?, None);
+    for b in 0..8_i64 {
+        let mut loader = db.bulk_loader();
+        for _ in 0..50_i64 {
+            loader.push(
+                "items",
+                vec![
+                    Value::I64(next_id),
+                    Value::Str(format!("cat_{}", b % 4)),
+                    Value::I64(next_id),
+                    Value::Str(format!("payload_{next_id:05}")),
+                ],
+            );
+            next_id += 1;
+        }
+        loader.finish()?;
+    }
+    assert!(db.segment_count()? >= 8);
+
+    // Non-covering secondary index scan across disjoint segments + dirty tx + unsorted bulk_update_by_pk
+    // (including a duplicate PK to verify stable sorting preserves last-write-wins!).
+    let q_cat = db.prepare("GET items WHERE cat = $c SELECT id, val, payload;")?;
+    db.transaction(|tx| {
+        let updates = vec![
+            (Value::I64(750), vec![Value::I64(7500)]),
+            (Value::I64(10), vec![Value::I64(1000)]),
+            (Value::I64(400), vec![Value::I64(4000)]),
+            (Value::I64(10), vec![Value::I64(1001)]), // duplicate PK -> must win!
+            (Value::I64(250), vec![Value::I64(2500)]),
+        ];
+        let affected = tx.bulk_update_by_pk("items", &["val"], updates)?;
+        assert_eq!(affected, 5);
+
+        let mut seen_10 = None;
+        let mut seen_750 = None;
+        let mut count = 0usize;
+        tx.query_each_1(&q_cat, "c", &Value::Str("cat_0".into()), |r| {
+            let id: i64 = r.get_at(0)?;
+            let val: i64 = r.get_at(1)?;
+            if id == 10 {
+                seen_10 = Some(val);
+            } else if id == 750 {
+                seen_750 = Some(val);
+            }
+            count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(seen_10, Some(1001));
+        assert!(count > 100);
+        // cat_0 has batches 0, 4, 8 (first loop) + 0, 4 (second loop); id 750 is in batch 4 -> cat_0
+        assert_eq!(seen_750, Some(7500));
+        Ok(())
+    })?;
+
+    drop(db);
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET items WHERE id = 10 SELECT val;", &params! {})?,
+        Some(1001)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET items WHERE id = 750 SELECT val;", &params! {})?,
+        Some(7500)
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fr14_write_transaction_conflict_fail_closed_and_read_coarsening()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir()?;
+    let db = Arc::new(
+        OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::None)
+            .open(dir.path().join("fr14.hpqldb"))?,
+    );
+    db.execute("TABLE nodes { id i64 PRIMARY KEY, v i64 };", &params! {})?;
+
+    // Seed 4,200 rows (> COARSE_KEY_THRESHOLD = 4,096).
+    let rows: Vec<Vec<Value>> = (1..=4_200_i64)
+        .map(|i| vec![Value::I64(i), Value::I64(i * 2)])
+        .collect();
+    db.bulk_insert_positional("nodes", rows)?;
+    let _ = db.compact()?;
+
+    let q_one = db.prepare("GET nodes WHERE id = $id SELECT v;")?;
+
+    // 1. Normal transaction reading > 4,096 distinct keys coarsens cleanly & commits!
+    db.transaction(|tx| {
+        for id in 1..=4_200_i64 {
+            let r = tx.query_prepared_1(&q_one, "id", &Value::I64(id))?;
+            assert_eq!(r.len(), 1);
+        }
+        tx.bulk_update_by_pk(
+            "nodes",
+            &["v"],
+            vec![(Value::I64(1), vec![Value::I64(999)])],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        db.query_scalar::<i64>("GET nodes WHERE id = 1 SELECT v;", &params! {})?,
+        Some(999)
+    );
+
+    // 2. Exclusive write_transaction reads + writes with track_reads = false.
+    db.write_transaction(|tx| {
+        let r = tx.query_prepared_1(&q_one, "id", &Value::I64(2))?;
+        assert_eq!(r.first().unwrap().get_at::<i64>(0)?, 4);
+        tx.bulk_update_by_pk(
+            "nodes",
+            &["v"],
+            vec![(Value::I64(2), vec![Value::I64(222)])],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        db.query_scalar::<i64>("GET nodes WHERE id = 2 SELECT v;", &params! {})?,
+        Some(222)
+    );
+
+    // 3. Fail-closed conflict detection if an external commit intervenes during write_transaction!
+    let b_started = Arc::new(Barrier::new(2));
+    let b_committed = Arc::new(Barrier::new(2));
+    let db_bg = Arc::clone(&db);
+    let bs = Arc::clone(&b_started);
+    let bc = Arc::clone(&b_committed);
+    let handle = std::thread::spawn(move || -> Result<(), hpql_embedded::Error> {
+        bs.wait();
+        db_bg.execute("UPDATE nodes WHERE id = 3 SET v = 333;", &params! {})?;
+        bc.wait();
+        Ok(())
+    });
+
+    let conflict_res = db.write_transaction(|tx| {
+        b_started.wait();
+        b_committed.wait();
+        tx.bulk_update_by_pk(
+            "nodes",
+            &["v"],
+            vec![(Value::I64(4), vec![Value::I64(444)])],
+        )?;
+        Ok(())
+    });
+    handle.join().expect("bg thread panicked")?;
+    assert!(
+        matches!(conflict_res, Err(hpql_embedded::Error::TransactionConflict)),
+        "expected TransactionConflict on intervening commit, got {conflict_res:?}"
+    );
+    // Neither silent overwrite nor lost update: id=3 has 333, id=4 stays 8!
+    assert_eq!(
+        db.query_scalar::<i64>("GET nodes WHERE id = 3 SELECT v;", &params! {})?,
+        Some(333)
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET nodes WHERE id = 4 SELECT v;", &params! {})?,
+        Some(8)
+    );
+
+    // 4. write_transaction_with_retry succeeds cleanly.
+    db.write_transaction_with_retry(4, |tx| {
+        tx.bulk_update_by_pk(
+            "nodes",
+            &["v"],
+            vec![(Value::I64(4), vec![Value::I64(444)])],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        db.query_scalar::<i64>("GET nodes WHERE id = 4 SELECT v;", &params! {})?,
+        Some(444)
+    );
+    Ok(())
+}
+
+#[test]
+fn fr15_large_transaction_commits_directly_to_segment_and_refreshes_reader()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("fr15_direct_seg.hpqldb");
+
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::Normal)
+        .open(&db_path)?;
+    db.execute(
+        "TABLE blobs {
+            id i64 PRIMARY KEY,
+            tag str,
+            body str,
+            INDEX idx_tag (tag)
+        };",
+        &params! {},
+    )?;
+
+    // Leave a small WAL commit in MemTable BEFORE the large commit to verify ordering!
+    db.execute(
+        "PUT blobs { id: 0, tag: 'small', body: 'from-wal' };",
+        &params! {},
+    )?;
+
+    let reader = OpenOptions::new()
+        .unencrypted()
+        .read_only(true)
+        .open(&db_path)?;
+    assert_eq!(
+        reader.query_scalar::<String>("GET blobs WHERE id = 0 SELECT body;", &params! {})?,
+        Some("from-wal".to_owned())
+    );
+
+    // Stage > 8 MiB of rows in one transaction (10,000 rows x ~1 KiB = ~10 MiB > DEFAULT_MEM_FLUSH_BYTES).
+    let payload = "x".repeat(1_000);
+    let rows: Vec<Vec<Value>> = (1..=10_000_i64)
+        .map(|i| {
+            vec![
+                Value::I64(i),
+                Value::Str(format!("t_{}", i % 10)),
+                Value::Str(format!("{payload}_{i}")),
+            ]
+        })
+        .collect();
+    db.write_transaction(|tx| {
+        tx.bulk_insert_positional("blobs", rows)?;
+        Ok(())
+    })?;
+
+    // Direct-to-segment commit published immutable segments without needing explicit flush!
+    assert!(db.segment_count()? >= 2);
+    assert!(reader.refresh_snapshot()?);
+    assert_eq!(
+        reader.query_scalar::<i64>("GET blobs SCAN SELECT COUNT(*);", &params! {})?,
+        Some(10_001)
+    );
+    assert_eq!(
+        reader.query_scalar::<i64>("GET blobs WHERE tag = 't_7' SELECT COUNT(*);", &params! {})?,
+        Some(1_000)
+    );
+
+    drop(reader);
+    drop(db);
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<String>("GET blobs WHERE id = 0 SELECT body;", &params! {})?,
+        Some("from-wal".to_owned())
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET blobs SCAN SELECT COUNT(*);", &params! {})?,
+        Some(10_001)
+    );
+    Ok(())
+}

@@ -2,19 +2,132 @@
 //! dependencies so the writer can detect changed values and phantoms, including
 //! changes made by earlier requests in the same group commit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use hpql_core::HpqlError;
 use hpql_core::budget::{charge, retain};
 
-use crate::{BatchOp, KvPairs, ReadView, RowScan, RowVisitor};
+use crate::{
+    BatchOp, KvPairs, PointCursor, PointLookupCursor, ReadView, RowScan, RowVisitor,
+    open_point_cursor,
+};
+
+/// Maximum per-table individual `Read::Key` dependencies tracked before automatically
+/// coarsening that table's OCC dependency to `Read::Prefix(table, [])`.
+const COARSE_KEY_THRESHOLD: usize = 4_096;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Read {
     Key(String, Vec<u8>),
     Prefix(String, Vec<u8>),
+}
+
+#[derive(Default)]
+pub(crate) struct ReadSet {
+    pub(crate) entries: BTreeSet<Read>,
+    table_key_counts: HashMap<String, usize>,
+    coarse_tables: HashSet<String>,
+}
+
+impl ReadSet {
+    pub(crate) fn replace_entries(&mut self, entries: BTreeSet<Read>) {
+        self.entries = entries;
+        self.table_key_counts.clear();
+        self.coarse_tables.clear();
+    }
+
+    fn coarsen_table(&mut self, table: &str) {
+        if self.coarse_tables.insert(table.to_owned()) {
+            self.entries
+                .retain(|r| !matches!(r, Read::Key(t, _) if t == table));
+            self.table_key_counts.remove(table);
+            self.entries
+                .insert(Read::Prefix(table.to_owned(), Vec::new()));
+        }
+    }
+
+    fn contains_key(&self, table: &str, key: &[u8]) -> bool {
+        self.coarse_tables.contains(table)
+            || self
+                .entries
+                .contains(&Read::Key(table.to_owned(), key.to_vec()))
+    }
+
+    fn insert_key_unbudgeted(&mut self, table: String, key: Vec<u8>) {
+        if self.coarse_tables.contains(&table) {
+            return;
+        }
+        let read = Read::Key(table.clone(), key);
+        if self.entries.contains(&read) {
+            return;
+        }
+        let count = self.table_key_counts.get(&table).copied().unwrap_or(0);
+        if count >= COARSE_KEY_THRESHOLD {
+            self.coarsen_table(&table);
+            return;
+        }
+        *self.table_key_counts.entry(table).or_insert(0) += 1;
+        self.entries.insert(read);
+    }
+
+    fn insert_prefix_unbudgeted(&mut self, table: String, prefix: Vec<u8>) {
+        if self.coarse_tables.contains(&table) {
+            return;
+        }
+        if prefix.is_empty() {
+            self.coarsen_table(&table);
+            return;
+        }
+        self.entries.insert(Read::Prefix(table, prefix));
+    }
+
+    fn track(&mut self, read: Read) -> Result<(), HpqlError> {
+        match read {
+            Read::Key(table, key) => {
+                if self.coarse_tables.contains(&table) {
+                    return Ok(());
+                }
+                let entry = Read::Key(table.clone(), key);
+                if self.entries.contains(&entry) {
+                    return Ok(());
+                }
+                let count = self.table_key_counts.get(&table).copied().unwrap_or(0);
+                if count >= COARSE_KEY_THRESHOLD {
+                    retain(96 + table.len())?;
+                    self.coarsen_table(&table);
+                    return Ok(());
+                }
+                let key_len = match &entry {
+                    Read::Key(_, k) | Read::Prefix(_, k) => k.len(),
+                };
+                retain(96 + table.len() + key_len)?;
+                *self.table_key_counts.entry(table).or_insert(0) += 1;
+                self.entries.insert(entry);
+                Ok(())
+            }
+            Read::Prefix(table, prefix) => {
+                if self.coarse_tables.contains(&table) {
+                    return Ok(());
+                }
+                if prefix.is_empty() {
+                    retain(96 + table.len())?;
+                    self.coarsen_table(&table);
+                    return Ok(());
+                }
+                let entry = Read::Prefix(table.clone(), prefix);
+                if !self.entries.contains(&entry) {
+                    let prefix_len = match &entry {
+                        Read::Key(_, k) | Read::Prefix(_, k) => k.len(),
+                    };
+                    retain(96 + table.len() + prefix_len)?;
+                    self.entries.insert(entry);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 pub(crate) struct Change {
@@ -27,10 +140,11 @@ type Changes = BTreeMap<String, BTreeMap<Vec<u8>, Change>>;
 
 pub struct Transaction {
     pub(crate) snapshot: Box<dyn ReadView>,
-    pub(crate) reads: Mutex<BTreeSet<Read>>,
+    pub(crate) reads: Mutex<ReadSet>,
     pub(crate) changes: Changes,
     pub(crate) revision: Option<(Arc<AtomicU64>, u64)>,
     pub(crate) track_write_reads: bool,
+    pub(crate) track_reads: bool,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -54,7 +168,22 @@ impl Transaction {
             changes: Changes::default(),
             revision: None,
             track_write_reads: true,
+            track_reads: true,
         }
+    }
+
+    /// Disables per-read OCC dependency tracking for exclusive/single-writer transactions.
+    ///
+    /// Commits still verify the snapshot revision and fail closed with
+    /// [`HpqlError::TransactionConflict`] if any concurrent commit advanced the storage revision.
+    pub const fn disable_read_tracking(&mut self) {
+        self.track_reads = false;
+    }
+
+    /// Returns `true` when per-read OCC dependency tracking is active on this transaction.
+    #[must_use]
+    pub const fn tracks_reads(&self) -> bool {
+        self.track_reads
     }
 
     pub fn is_current(
@@ -84,21 +213,27 @@ impl Transaction {
 
     /// Record an OCC dependency on a single key without reading or budgeting it.
     pub fn watch_key(&self, table: &str, key: &[u8]) -> Result<(), HpqlError> {
+        if !self.track_reads {
+            return Ok(());
+        }
         let mut reads = self
             .reads
             .lock()
             .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
-        reads.insert(Read::Key(table.to_owned(), key.to_vec()));
+        reads.insert_key_unbudgeted(table.to_owned(), key.to_vec());
         Ok(())
     }
 
     /// Record an OCC dependency on a prefix range without materializing rows.
     pub fn watch_prefix(&self, table: &str, prefix: &[u8]) -> Result<(), HpqlError> {
+        if !self.track_reads {
+            return Ok(());
+        }
         let mut reads = self
             .reads
             .lock()
             .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
-        reads.insert(Read::Prefix(table.to_owned(), prefix.to_vec()));
+        reads.insert_prefix_unbudgeted(table.to_owned(), prefix.to_vec());
         Ok(())
     }
 
@@ -207,8 +342,10 @@ impl Transaction {
                     .saturating_add(key.len())
                     .saturating_add(bytes);
                 pending_reserved.insert((table, key), bytes);
-                let read_key = Read::Key(table.to_owned(), key.to_vec());
-                if !reads.contains(&read_key) && new_reads.insert((table, key)) {
+                if self.track_reads
+                    && !reads.contains_key(table, key)
+                    && new_reads.insert((table, key))
+                {
                     total_retain = total_retain
                         .saturating_add(96)
                         .saturating_add(table.len())
@@ -233,7 +370,9 @@ impl Transaction {
                 slot.value = value;
                 continue;
             }
-            reads.insert(Read::Key(table.clone(), key.clone()));
+            if self.track_reads {
+                reads.insert_key_unbudgeted(table.clone(), key.clone());
+            }
             self.changes.entry(table).or_default().insert(
                 key,
                 Change {
@@ -246,16 +385,14 @@ impl Transaction {
     }
 
     fn track(&self, read: Read) -> Result<(), HpqlError> {
-        let (Read::Key(table, key) | Read::Prefix(table, key)) = &read;
+        if !self.track_reads {
+            return Ok(());
+        }
         let mut reads = self
             .reads
             .lock()
             .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
-        if !reads.contains(&read) {
-            retain(96 + table.len() + key.len())?;
-            reads.insert(read);
-        }
-        Ok(())
+        reads.track(read)
     }
 
     /// Checks whether any live key exists under `prefix` in a **UNIQUE** index table.
@@ -295,6 +432,7 @@ impl Transaction {
         &self,
         data_table: &str,
         data_changes: Option<&BTreeMap<Vec<u8>, Change>>,
+        data_cursor: &mut PointCursor<'_>,
         idx_val: &[u8],
         visitor: &mut RowVisitor<'_>,
     ) -> Result<bool, HpqlError> {
@@ -312,7 +450,7 @@ impl Transaction {
         }
         self.track(Read::Key(data_table.into(), pk.to_vec()))?;
         let mut keep = true;
-        let _ = self.snapshot.get_with(data_table, pk, &mut |raw| {
+        let _ = data_cursor.get_with(pk, &mut |raw| {
             keep = visitor(pk, raw)?;
             Ok(())
         })?;
@@ -476,6 +614,37 @@ fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(end)
 }
 
+struct TxPointCursor<'a> {
+    tx: &'a Transaction,
+    table: &'a str,
+    changes: Option<&'a BTreeMap<Vec<u8>, Change>>,
+    snap_cursor: PointCursor<'a>,
+}
+
+impl PointLookupCursor for TxPointCursor<'_> {
+    fn get_with(
+        &mut self,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if let Some(changes) = self.changes
+            && let Some(Change { value, .. }) = changes.get(key)
+        {
+            return match value {
+                Some(raw) => {
+                    charge(raw.len(), 1)?;
+                    visitor(raw)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+        }
+        self.tx
+            .track(Read::Key(self.table.to_owned(), key.to_vec()))?;
+        self.snap_cursor.get_with(key, visitor)
+    }
+}
+
 impl ReadView for Transaction {
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         if let Some(Change { value, .. }) = self.changes.get(table).and_then(|rows| rows.get(key)) {
@@ -484,6 +653,39 @@ impl ReadView for Transaction {
         }
         self.track(Read::Key(table.to_owned(), key.to_vec()))?;
         self.snapshot.get(table, key)
+    }
+
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if let Some(Change { value, .. }) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+            return match value {
+                Some(raw) => {
+                    charge(raw.len(), 1)?;
+                    visitor(raw)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+        }
+        self.track(Read::Key(table.to_owned(), key.to_vec()))?;
+        self.snapshot.get_with(table, key, visitor)
+    }
+
+    fn point_cursor_opt<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> Result<Option<Box<dyn PointLookupCursor + 'a>>, HpqlError> {
+        let snap_cursor = open_point_cursor(self.snapshot.as_ref(), table)?;
+        Ok(Some(Box::new(TxPointCursor {
+            tx: self,
+            table,
+            changes: self.changes.get(table),
+            snap_cursor,
+        })))
     }
 
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
@@ -541,8 +743,9 @@ impl ReadView for Transaction {
             return self.walk_prefix_raw(scan.data, &[], scan.reverse, visitor);
         };
         let data_changes = self.changes.get(scan.data);
+        let mut data_cursor = open_point_cursor(self.snapshot.as_ref(), scan.data)?;
         self.walk_prefix_raw(idx_table, idx_prefix, scan.reverse, &mut |_, idx_val| {
-            self.emit_merged_index_row(scan.data, data_changes, idx_val, visitor)
+            self.emit_merged_index_row(scan.data, data_changes, &mut data_cursor, idx_val, visitor)
         })
     }
 
@@ -576,12 +779,21 @@ impl ReadView for Transaction {
             );
         };
         let data_changes = self.changes.get(scan.data);
+        let mut data_cursor = open_point_cursor(self.snapshot.as_ref(), scan.data)?;
         self.walk_range_raw(
             idx_table,
             scan.start_key,
             scan.end_key,
             scan.reverse,
-            &mut |_, idx_val| self.emit_merged_index_row(scan.data, data_changes, idx_val, visitor),
+            &mut |_, idx_val| {
+                self.emit_merged_index_row(
+                    scan.data,
+                    data_changes,
+                    &mut data_cursor,
+                    idx_val,
+                    visitor,
+                )
+            },
         )
     }
 
