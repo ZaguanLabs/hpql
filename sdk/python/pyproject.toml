@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hpql"
-version = "0.6.8"
+version = "0.6.9"
 description = "Zero-dependency sync and asyncio Python client for hpqld over Unix sockets, TLS 1.3, and opt-in TCP"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

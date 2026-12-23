@@ -68,7 +68,7 @@ const DEFAULT_MEM_FLUSH_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MINOR_COMPACT_SEGMENTS: usize = 32;
 /// Maximum number of segments merged in a single minor-compaction pass.
 const MAX_MINOR_COMPACT_RUN: usize = 32;
-/// Minimum file size before space-amplification (>3x live bytes) triggers full in-place reclamation.
+/// Minimum file size before space-amplification (>1.5x live bytes) triggers full in-place reclamation.
 const FULL_RECLAIM_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 const PAGE_DOMAIN: &[u8] = b"hpql-packed-v1-blocks";
@@ -4344,6 +4344,32 @@ impl PackedStorage {
         } else {
             return Ok(());
         };
+        if self.inner.path.is_some() {
+            let (seg_count, live_bytes, base_bytes) = {
+                let guard = self
+                    .inner
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                let segs = &guard.segments;
+                let live: u64 = segs
+                    .iter()
+                    .map(|s| s.data_bytes)
+                    .fold(0u64, u64::saturating_add);
+                let base = segs.first().map_or(0, |s| s.data_bytes);
+                (segs.len(), live, base)
+            };
+            // When many uncompacted segments accumulate at once (e.g. after a multi-chunk
+            // deferred-manifest BulkLoader::finish()) without a dominant base segment, jump
+            // directly to one full compact_in_place() instead of looping append-only
+            // compact_minor() passes that multiply file size before reclaiming.
+            if seg_count > threshold.saturating_add(MAX_MINOR_COMPACT_RUN)
+                && base_bytes.saturating_mul(2) < live_bytes
+            {
+                let _ = self.compact_in_place()?;
+                return Ok(());
+            }
+        }
         while self.segment_count() > threshold {
             if !self.compact_minor()? {
                 break;
@@ -4354,8 +4380,9 @@ impl PackedStorage {
 
     /// Runs one size-tiered L0→L1 minor compaction pass, merging a contiguous slice of
     /// similarly sized segments into one replacement segment without rewriting huge base
-    /// segments. Falls back to full [`Self::compact_in_place`] only when all segments belong
-    /// to one tier or file space amplification exceeds 3x live data (above 64 MiB).
+    /// segments. Falls back to full [`Self::compact_in_place`] when all segments belong
+    /// to one tier, the chosen run would rewrite >=50% of live bytes, or appending the
+    /// merged run would push file space amplification past 1.5x live data (above 64 MiB).
     #[allow(clippy::too_many_lines)]
     pub fn compact_minor(&self) -> Result<bool, HpqlError> {
         self.require_writable()?;
@@ -4394,15 +4421,20 @@ impl PackedStorage {
             .iter()
             .map(|s| s.data_bytes)
             .fold(0u64, u64::saturating_add);
+        let merged_bytes: u64 = prev_segments[lo..=hi]
+            .iter()
+            .map(|s| s.data_bytes)
+            .fold(0u64, u64::saturating_add);
         let file_len = store
             .len()
             .map_err(|e| HpqlError::Storage(format!("minor compact stat failed: {e}")))?;
+        let max_amp_bytes = live_bytes
+            .saturating_add(live_bytes / 2)
+            .max(FULL_RECLAIM_MIN_FILE_BYTES);
         let need_full_reclaim = self.inner.path.is_some()
             && ((lo == 0 && hi + 1 == prev_segments.len())
-                || file_len
-                    > live_bytes
-                        .saturating_mul(3)
-                        .max(FULL_RECLAIM_MIN_FILE_BYTES));
+                || merged_bytes.saturating_mul(2) >= live_bytes
+                || file_len.saturating_add(merged_bytes) > max_amp_bytes);
         if need_full_reclaim {
             drop(write_guard);
             let _ = self.compact_in_place()?;
@@ -6693,6 +6725,123 @@ mod tests {
             matches!(res, Err(HpqlError::Corrupt(_))),
             "expected Corrupt on tampered segment footer, got {res:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bug12_deferred_bulk_finish_uses_single_in_place_compaction_without_bloat()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Simulate a multi-chunk deferred-manifest cold bulk load (80 equal-sized L0 segments,
+        //    exceeding threshold + MAX_MINOR_COMPACT_RUN = 64).
+        //    publish_deferred_manifest() must jump directly to ONE compact_in_place()
+        //    (generation += 2: 1 manifest publish + 1 compact_in_place), never looping
+        //    append-only compact_minor() passes that inflate file size.
+        let dir = tempfile::tempdir()?;
+        let path80 = dir.path().join("bug12_80_chunks.hpqldb");
+        {
+            let store = PackedStorage::open_unencrypted(&path80, 1 << 20, Durability::None, true)?;
+            let gen_before = store.inner.state.read().unwrap().generation;
+            store.set_bulk_defer_manifest(true);
+            for chunk in 0..80_u32 {
+                let mut rows = Vec::with_capacity(64);
+                for j in 0..64_u32 {
+                    let key = format!("k_{chunk:04}_{j:04}").into_bytes();
+                    let val = format!("payload_{chunk:04}_{j:04}_abcdefghijklmnop").into_bytes();
+                    rows.push((key, val));
+                }
+                store.bulk_put_sorted(vec![("t".to_owned(), rows)])?;
+            }
+            assert_eq!(store.segment_count(), 80);
+            let pre_publish_len = std::fs::metadata(&path80)?.len();
+
+            store.publish_deferred_manifest()?;
+
+            let gen_after = store.inner.state.read().unwrap().generation;
+            let post_len = std::fs::metadata(&path80)?.len();
+            assert_eq!(
+                store.segment_count(),
+                1,
+                "expected 1 segment after single direct compact_in_place"
+            );
+            assert_eq!(
+                gen_after,
+                gen_before + 2,
+                "expected exactly 2 generations (publish + 1 compact_in_place), got {}",
+                gen_after - gen_before
+            );
+            assert!(
+                post_len <= pre_publish_len + 64 * 1024,
+                "file size must not bloat after deferred bulk finish: pre={pre_publish_len}, post={post_len}"
+            );
+            assert_eq!(
+                store.get("t", b"k_0000_0000")?,
+                Some(b"payload_0000_0000_abcdefghijklmnop".to_vec())
+            );
+            assert_eq!(
+                store.get("t", b"k_0079_0063")?,
+                Some(b"payload_0079_0063_abcdefghijklmnop".to_vec())
+            );
+        }
+
+        // 2. Medium deferred bulk load (40 equal-sized chunks: > 32, <= 64).
+        //    compact_minor() must detect merged_bytes >= 50% of live_bytes and jump straight to
+        //    ONE compact_in_place() instead of appending an L1 segment.
+        let path40 = dir.path().join("bug12_40_chunks.hpqldb");
+        {
+            let store = PackedStorage::open_unencrypted(&path40, 1 << 20, Durability::None, true)?;
+            let gen_before = store.inner.state.read().unwrap().generation;
+            store.set_bulk_defer_manifest(true);
+            for chunk in 0..40_u32 {
+                let mut rows = Vec::with_capacity(64);
+                for j in 0..64_u32 {
+                    let key = format!("m_{chunk:04}_{j:04}").into_bytes();
+                    let val = format!("medium_{chunk:04}_{j:04}_0123456789abcdef").into_bytes();
+                    rows.push((key, val));
+                }
+                store.bulk_put_sorted(vec![("t".to_owned(), rows)])?;
+            }
+            assert_eq!(store.segment_count(), 40);
+            store.publish_deferred_manifest()?;
+            let gen_after = store.inner.state.read().unwrap().generation;
+            assert_eq!(store.segment_count(), 1);
+            assert_eq!(gen_after, gen_before + 2);
+            assert_eq!(
+                store.get("t", b"m_0039_0063")?,
+                Some(b"medium_0039_0063_0123456789abcdef".to_vec())
+            );
+        }
+
+        // 3. Dominant base segment (>50% of live bytes) + 40 tiny L0 chunks:
+        //    minor compaction must merge ONLY the small L0 tier and keep the base untouched.
+        let path_base = dir.path().join("bug12_dominant_base.hpqldb");
+        {
+            let store =
+                PackedStorage::open_unencrypted(&path_base, 1 << 20, Durability::None, true)?;
+            let mut base_rows = Vec::with_capacity(4_000);
+            for i in 0..4_000_u32 {
+                let key = format!("base_{i:06}").into_bytes();
+                let val = format!("base_val_{i:06}_{}", i.wrapping_mul(2_654_435_761)).into_bytes();
+                base_rows.push((key, val));
+            }
+            store.bulk_put_sorted(vec![("t".to_owned(), base_rows)])?;
+            assert_eq!(store.segment_count(), 1);
+
+            store.set_bulk_defer_manifest(true);
+            for chunk in 0..40_u32 {
+                let key = format!("z_delta_{chunk:04}").into_bytes();
+                let val = format!("d_{chunk:04}").into_bytes();
+                store.bulk_put_sorted(vec![("t".to_owned(), vec![(key, val)])])?;
+            }
+            assert_eq!(store.segment_count(), 41);
+            store.publish_deferred_manifest()?;
+            let segs = store.segment_count();
+            assert!(
+                (2..=DEFAULT_MINOR_COMPACT_SEGMENTS).contains(&segs),
+                "dominant base segment should remain untouched while L0s compact, got {segs}"
+            );
+            assert_eq!(store.get("t", b"z_delta_0039")?, Some(b"d_0039".to_vec()));
+        }
+
         Ok(())
     }
 }
