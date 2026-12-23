@@ -46,6 +46,9 @@ pub enum HpqlError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    #[error("corrupt database: {0}")]
+    Corrupt(String),
+
     #[error("{0}")]
     ResourceLimit(String),
 

@@ -13,16 +13,66 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hpql_core::{FulltextIndexDef, HpqlError, TableDef, Value};
+use hpql_core::{FulltextIndexDef, HpqlError, Row, TableDef, Value};
 use hpql_storage::BatchOp;
 
-use super::{Engine, RowMap};
+use super::row_codec::IndexedRowView;
+use super::{
+    Engine, Params, RowMap, decode_positional_for_table, decode_row_for_table, encode_key_value,
+    eval_expr, is_truthy,
+};
 
-/// Ranked hit returned by [`Engine::fts_search`].
+/// Ranked hit returned by [`Engine::fts_search`] / [`Engine::fts_search_with_options`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FtsHit {
     pub rowid: i64,
     pub score: f64,
+}
+
+/// Multi-term matching semantics for full-text search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FtsQueryMode {
+    /// Every query term must match (default).
+    #[default]
+    And,
+    /// At least `min_should_match` distinct query terms must match (clamped to `1..=terms`).
+    Or { min_should_match: usize },
+}
+
+/// Options controlling full-text search ranking, matching mode, and posting scan budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FtsSearchOptions {
+    pub limit: usize,
+    pub mode: FtsQueryMode,
+    /// Optional per-term posting scan cap. `None` (default) scans all postings so common terms
+    /// never silently omit later-indexed documents.
+    pub max_postings_per_term: Option<usize>,
+}
+
+impl FtsSearchOptions {
+    /// Creates default search options (`FtsQueryMode::And`, uncapped postings scan).
+    #[must_use]
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            mode: FtsQueryMode::And,
+            max_postings_per_term: None,
+        }
+    }
+
+    /// Sets multi-term matching mode (`And` vs `Or { min_should_match }`).
+    #[must_use]
+    pub const fn mode(mut self, mode: FtsQueryMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets an optional per-term posting scan limit (`None` = uncapped).
+    #[must_use]
+    pub const fn max_postings_per_term(mut self, max: Option<usize>) -> Self {
+        self.max_postings_per_term = max;
+        self
+    }
 }
 
 /// Pre-resolved column positions and weights for one [`FulltextIndexDef`].
@@ -35,8 +85,7 @@ const MAX_TOKENS_PER_DOC: usize = 256;
 const MAX_TOKEN_LEN: usize = 64;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
-const BM25_AVGDL: f64 = 24.0;
-const BM25_EST_N: f64 = 100_000.0;
+const BM25_DEFAULT_AVGDL: f64 = 24.0;
 
 #[inline]
 pub(crate) fn fts_table_name(db: &str, table: &str, idx: &str) -> String {
@@ -66,62 +115,130 @@ pub(crate) fn rowid_from_value(val: &Value) -> Option<i64> {
 }
 
 /// Code-aware tokenizer splitting ASCII/Unicode identifiers on punctuation, `snake_case`,
-/// and `camelCase`/`PascalCase` boundaries while retaining whole lowercase identifiers.
+/// and `camelCase`/`PascalCase` boundaries while retaining whole lowercase identifiers
+/// (including 1-character exact identifiers such as `x`, `T`, `E`, `λ`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn tokenize_code(text: &str, out: &mut Vec<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if i <= start {
-            break;
-        }
-        let raw = &text[start..i];
-        let trimmed = raw.trim_matches('_');
-        if trimmed.len() < 2 {
-            continue;
-        }
-        // Emit whole identifier (lowercased) when bounded.
-        if trimmed.len() <= MAX_TOKEN_LEN {
-            out.push(trimmed.to_ascii_lowercase());
-        }
-        // Split on '_' and camelCase boundaries to emit sub-tokens.
-        let mut emitted_sub = false;
-        for part in trimmed.split('_') {
-            if part.len() < 2 {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i <= start {
+                break;
+            }
+            let raw = &text[start..i];
+            let trimmed = raw.trim_matches('_');
+            if trimmed.is_empty() {
                 continue;
             }
-            let pb = part.as_bytes();
-            let mut seg_start = 0usize;
-            for j in 1..pb.len() {
-                let prev = pb[j - 1];
-                let cur = pb[j];
-                let next_is_lower = pb.get(j + 1).is_some_and(u8::is_ascii_lowercase);
-                let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
-                    || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_is_lower)
-                    || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
-                    || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
-                if boundary {
-                    let sub = &part[seg_start..j];
-                    if sub.len() >= 2 && sub.len() <= MAX_TOKEN_LEN && sub.len() < trimmed.len() {
-                        out.push(sub.to_ascii_lowercase());
-                        emitted_sub = true;
+            // Emit whole identifier (lowercased), including 1-character exact identifiers.
+            if trimmed.len() <= MAX_TOKEN_LEN {
+                out.push(trimmed.to_ascii_lowercase());
+            }
+            if trimmed.len() < 2 {
+                continue;
+            }
+            // Split on '_' and camelCase boundaries to emit sub-tokens (>= 2 chars).
+            for part in trimmed.split('_') {
+                if part.len() < 2 {
+                    continue;
+                }
+                let pb = part.as_bytes();
+                let mut seg_start = 0usize;
+                for j in 1..pb.len() {
+                    let prev = pb[j - 1];
+                    let cur = pb[j];
+                    let next_is_lower = pb.get(j + 1).is_some_and(u8::is_ascii_lowercase);
+                    let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                        || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_is_lower)
+                        || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
+                        || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
+                    if boundary {
+                        let sub = &part[seg_start..j];
+                        if sub.len() >= 2 && sub.len() <= MAX_TOKEN_LEN && sub.len() < trimmed.len()
+                        {
+                            out.push(sub.to_ascii_lowercase());
+                        }
+                        seg_start = j;
                     }
-                    seg_start = j;
+                }
+                let tail = &part[seg_start..];
+                if tail.len() >= 2 && tail.len() <= MAX_TOKEN_LEN && tail.len() < trimmed.len() {
+                    out.push(tail.to_ascii_lowercase());
+                }
+            }
+        }
+        return;
+    }
+
+    // Unicode-aware path for non-ASCII identifiers (Greek, Cyrillic, CJK, accented Latin, etc.).
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if !(c.is_alphanumeric() || c == '_') {
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(idx, ch)) = chars.peek() {
+            if ch.is_alphanumeric() || ch == '_' {
+                end = idx + ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let raw = &text[start..end];
+        let trimmed = raw.trim_matches('_');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower_full = trimmed.to_lowercase();
+        if lower_full.len() <= MAX_TOKEN_LEN {
+            out.push(lower_full);
+        }
+        if trimmed.chars().count() < 2 {
+            continue;
+        }
+        for part in trimmed.split('_') {
+            if part.chars().count() < 2 {
+                continue;
+            }
+            let cvec: Vec<(usize, char)> = part.char_indices().collect();
+            let mut seg_start = 0usize;
+            for j in 1..cvec.len() {
+                let prev = cvec[j - 1].1;
+                let cur = cvec[j].1;
+                let next_is_lower = cvec.get(j + 1).is_some_and(|&(_, ch)| ch.is_lowercase());
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase() && cur.is_uppercase() && next_is_lower)
+                    || (prev.is_alphabetic() && cur.is_numeric())
+                    || (prev.is_numeric() && cur.is_alphabetic());
+                if boundary {
+                    let sub = &part[seg_start..cvec[j].0];
+                    if sub.chars().count() >= 2 && sub.len() < trimmed.len() {
+                        let ls = sub.to_lowercase();
+                        if ls.len() <= MAX_TOKEN_LEN {
+                            out.push(ls);
+                        }
+                    }
+                    seg_start = cvec[j].0;
                 }
             }
             let tail = &part[seg_start..];
-            if tail.len() >= 2 && tail.len() <= MAX_TOKEN_LEN && tail.len() < trimmed.len() {
-                out.push(tail.to_ascii_lowercase());
-                emitted_sub = true;
+            if tail.chars().count() >= 2 && tail.len() < trimmed.len() {
+                let lt = tail.to_lowercase();
+                if lt.len() <= MAX_TOKEN_LEN {
+                    out.push(lt);
+                }
             }
         }
-        let _ = emitted_sub;
     }
 }
 
@@ -178,9 +295,9 @@ pub(crate) struct FtsDocScratch {
 }
 
 impl FtsDocScratch {
-    fn push_lower_token(&mut self, s: &str, field_idx: u16, weight_tenths: u16) {
+    fn push_lower_token_ascii(&mut self, s: &str, field_idx: u16, weight_tenths: u16) {
         let len = s.len();
-        if !(2..=MAX_TOKEN_LEN).contains(&len) {
+        if !(1..=MAX_TOKEN_LEN).contains(&len) {
             return;
         }
         let Ok(start) = u32::try_from(self.tok_bytes.len()) else {
@@ -195,54 +312,132 @@ impl FtsDocScratch {
         self.spans.push((start, len_u16, field_idx, weight_tenths));
     }
 
+    fn push_lower_token_unicode(&mut self, s: &str, field_idx: u16, weight_tenths: u16) {
+        let lower = s.to_lowercase();
+        let len = lower.len();
+        if !(1..=MAX_TOKEN_LEN).contains(&len) {
+            return;
+        }
+        let Ok(start) = u32::try_from(self.tok_bytes.len()) else {
+            return;
+        };
+        let Ok(len_u16) = u16::try_from(len) else {
+            return;
+        };
+        self.tok_bytes.extend_from_slice(lower.as_bytes());
+        self.spans.push((start, len_u16, field_idx, weight_tenths));
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn tokenize_field(&mut self, text: &str, field_idx: u16, weight_tenths: u16) -> u32 {
-        let bytes = text.as_bytes();
         let before = self.spans.len();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if i <= start {
-                break;
-            }
-            let raw = &text[start..i];
-            let trimmed = raw.trim_matches('_');
-            if trimmed.len() < 2 {
-                continue;
-            }
-            if trimmed.len() <= MAX_TOKEN_LEN {
-                self.push_lower_token(trimmed, field_idx, weight_tenths);
-            }
-            for part in trimmed.split('_') {
-                if part.len() < 2 {
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i <= start {
+                    break;
+                }
+                let raw = &text[start..i];
+                let trimmed = raw.trim_matches('_');
+                if trimmed.is_empty() {
                     continue;
                 }
-                let pb = part.as_bytes();
-                let mut seg_start = 0usize;
-                for j in 1..pb.len() {
-                    let prev = pb[j - 1];
-                    let cur = pb[j];
-                    let next_is_lower = pb.get(j + 1).is_some_and(u8::is_ascii_lowercase);
-                    let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
-                        || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_is_lower)
-                        || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
-                        || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
-                    if boundary {
-                        let sub = &part[seg_start..j];
-                        if sub.len() >= 2 && sub.len() < trimmed.len() {
-                            self.push_lower_token(sub, field_idx, weight_tenths);
+                if trimmed.len() <= MAX_TOKEN_LEN {
+                    self.push_lower_token_ascii(trimmed, field_idx, weight_tenths);
+                }
+                if trimmed.len() < 2 {
+                    continue;
+                }
+                for part in trimmed.split('_') {
+                    if part.len() < 2 {
+                        continue;
+                    }
+                    let pb = part.as_bytes();
+                    let mut seg_start = 0usize;
+                    for j in 1..pb.len() {
+                        let prev = pb[j - 1];
+                        let cur = pb[j];
+                        let next_is_lower = pb.get(j + 1).is_some_and(u8::is_ascii_lowercase);
+                        let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                            || (prev.is_ascii_uppercase()
+                                && cur.is_ascii_uppercase()
+                                && next_is_lower)
+                            || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
+                            || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
+                        if boundary {
+                            let sub = &part[seg_start..j];
+                            if sub.len() >= 2 && sub.len() < trimmed.len() {
+                                self.push_lower_token_ascii(sub, field_idx, weight_tenths);
+                            }
+                            seg_start = j;
                         }
-                        seg_start = j;
+                    }
+                    let tail = &part[seg_start..];
+                    if tail.len() >= 2 && tail.len() < trimmed.len() {
+                        self.push_lower_token_ascii(tail, field_idx, weight_tenths);
+                    }
+                }
+            }
+            return u32::try_from(self.spans.len().saturating_sub(before)).unwrap_or(u32::MAX);
+        }
+
+        let mut chars = text.char_indices().peekable();
+        while let Some(&(start, c)) = chars.peek() {
+            if !(c.is_alphanumeric() || c == '_') {
+                chars.next();
+                continue;
+            }
+            let mut end = start;
+            while let Some(&(idx, ch)) = chars.peek() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    end = idx + ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let raw = &text[start..end];
+            let trimmed = raw.trim_matches('_');
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.push_lower_token_unicode(trimmed, field_idx, weight_tenths);
+            if trimmed.chars().count() < 2 {
+                continue;
+            }
+            for part in trimmed.split('_') {
+                if part.chars().count() < 2 {
+                    continue;
+                }
+                let cvec: Vec<(usize, char)> = part.char_indices().collect();
+                let mut seg_start = 0usize;
+                for j in 1..cvec.len() {
+                    let prev = cvec[j - 1].1;
+                    let cur = cvec[j].1;
+                    let next_is_lower = cvec.get(j + 1).is_some_and(|&(_, ch)| ch.is_lowercase());
+                    let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                        || (prev.is_uppercase() && cur.is_uppercase() && next_is_lower)
+                        || (prev.is_alphabetic() && cur.is_numeric())
+                        || (prev.is_numeric() && cur.is_alphabetic());
+                    if boundary {
+                        let sub = &part[seg_start..cvec[j].0];
+                        if sub.chars().count() >= 2 && sub.len() < trimmed.len() {
+                            self.push_lower_token_unicode(sub, field_idx, weight_tenths);
+                        }
+                        seg_start = cvec[j].0;
                     }
                 }
                 let tail = &part[seg_start..];
-                if tail.len() >= 2 && tail.len() < trimmed.len() {
-                    self.push_lower_token(tail, field_idx, weight_tenths);
+                if tail.chars().count() >= 2 && tail.len() < trimmed.len() {
+                    self.push_lower_token_unicode(tail, field_idx, weight_tenths);
                 }
             }
         }
@@ -559,14 +754,14 @@ pub(crate) fn emit_fts_delete_ops_map(
 fn parse_query_terms(query: &str) -> Vec<(String, bool)> {
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
-    for raw in query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '*') {
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '*') {
         let is_prefix = raw.ends_with('*');
         let cleaned = raw.trim_matches('*').trim_matches('_');
-        if cleaned.len() < 2 {
+        if cleaned.is_empty() {
             continue;
         }
         if is_prefix {
-            let lower = cleaned.to_ascii_lowercase();
+            let lower = cleaned.to_lowercase();
             if seen.insert((lower.clone(), true)) {
                 terms.push((lower, true));
             }
@@ -589,7 +784,6 @@ impl Engine {
     ///
     /// Supports multi-term AND queries and trailing `*` prefix queries (e.g., `"parse* json"`),
     /// scoring directly from compressed posting lists with zero data-table reads.
-    #[allow(clippy::too_many_lines)]
     pub fn fts_search(
         &self,
         db: &str,
@@ -598,9 +792,157 @@ impl Engine {
         query: &str,
         limit: usize,
     ) -> Result<Vec<FtsHit>, HpqlError> {
-        if limit == 0 {
+        self.fts_search_with_options(db, table, index_name, query, FtsSearchOptions::new(limit))
+    }
+
+    /// Executes a configurable persistent BM25F full-text search supporting `AND` and
+    /// `OR { min_should_match }` query modes, real corpus statistics (`N` and `avgdl`), and
+    /// uncapped (or explicitly bounded) posting list scans.
+    pub fn fts_search_with_options(
+        &self,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>, HpqlError> {
+        if options.limit == 0 {
             return Ok(Vec::new());
         }
+        let mut scored = self.score_fts_candidates(db, table, index_name, query, options)?;
+        scored.truncate(options.limit);
+        Ok(scored)
+    }
+
+    /// Executes BM25F full-text search, evaluates an optional `filter_sql` predicate in rank order
+    /// via `IndexedRowView`, and returns up to `options.limit` matching `(FtsHit, Row)` pairs
+    /// projected to `select_cols` (or all table columns when `select_cols` is empty).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
+    pub fn fts_search_rows(
+        &self,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        filter_sql: Option<&str>,
+        params: &Params,
+        select_cols: &[&str],
+    ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        let tbl = self.get_table(db, table)?;
+        let pk_col = Self::pk_col(&tbl)?;
+        let (out_cols, proj_indices): (Vec<String>, Vec<usize>) = if select_cols.is_empty() {
+            (
+                tbl.columns.iter().map(|c| c.name.clone()).collect(),
+                (0..tbl.columns.len()).collect(),
+            )
+        } else {
+            let mut cols = Vec::with_capacity(select_cols.len());
+            let mut idxs = Vec::with_capacity(select_cols.len());
+            for &name in select_cols {
+                let idx = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| HpqlError::Storage(format!("unknown column `{name}`")))?;
+                cols.push(name.to_owned());
+                idxs.push(idx);
+            }
+            (cols, idxs)
+        };
+        if options.limit == 0 {
+            return Ok((out_cols, Vec::new()));
+        }
+
+        let filter_expr = filter_sql.map(hpql_lang::parse_expr).transpose()?;
+        let mut fast_preds = Vec::new();
+        let use_fast_preds = match &filter_expr {
+            None => true,
+            Some(expr) => {
+                super::fast_read::compile_delete_filter(&tbl, expr, params, &mut fast_preds)?
+            }
+        };
+
+        let candidates = self.score_fts_candidates(db, table, index_name, query, options)?;
+        if candidates.is_empty() {
+            return Ok((out_cols, Vec::new()));
+        }
+
+        let data_table = Self::data_table_name(db, &tbl.name);
+        let view = self.storage.as_ref();
+        let pk_is_i32 = matches!(pk_col.col_type, hpql_core::ColumnType::I32);
+        let mut out = Vec::with_capacity(options.limit.min(candidates.len()));
+
+        for hit in candidates {
+            if out.len() >= options.limit {
+                break;
+            }
+            let pk_val = if pk_is_i32 {
+                let Ok(n) = i32::try_from(hit.rowid) else {
+                    continue;
+                };
+                Value::I32(n)
+            } else {
+                Value::I64(hit.rowid)
+            };
+            let pk_bytes = encode_key_value(&pk_val);
+            let mut matched_row: Option<Row> = None;
+            let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                if use_fast_preds {
+                    if let Some(iv) = IndexedRowView::parse(raw) {
+                        if !fast_preds.is_empty()
+                            && !super::fast_read::eval_delete_preds_indexed(&fast_preds, &iv)?
+                        {
+                            return Ok(());
+                        }
+                        let values = iv.decode_selected(&proj_indices)?;
+                        matched_row = Some(Row { values });
+                    } else {
+                        let vals = decode_positional_for_table(&tbl, raw)?;
+                        if !fast_preds.is_empty()
+                            && !super::fast_read::eval_delete_preds_slice(&fast_preds, &vals)?
+                        {
+                            return Ok(());
+                        }
+                        let values = proj_indices
+                            .iter()
+                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                            .collect();
+                        matched_row = Some(Row { values });
+                    }
+                } else if let Some(expr) = &filter_expr {
+                    let row_map = decode_row_for_table(&tbl, raw)?;
+                    if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
+                        return Ok(());
+                    }
+                    let values = out_cols
+                        .iter()
+                        .map(|c| row_map.get(c).cloned().unwrap_or(Value::Null))
+                        .collect();
+                    matched_row = Some(Row { values });
+                }
+                Ok(())
+            })?;
+            if let Some(row) = matched_row {
+                out.push((hit, row));
+            }
+        }
+        Ok((out_cols, out))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn score_fts_candidates(
+        &self,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>, HpqlError> {
         let tbl = self.get_table(db, table)?;
         let _fidx = tbl
             .fulltext_indexes
@@ -617,11 +959,21 @@ impl Engine {
         }
 
         let fts_tbl = fts_table_name(db, table, index_name);
+        let data_tbl = Self::data_table_name(db, &tbl.name);
         let view = self.storage.as_ref();
+
+        #[allow(clippy::cast_precision_loss)]
+        let corpus_n = (view.row_count(&data_tbl)?.max(1)) as f64;
+        let is_and = matches!(options.mode, FtsQueryMode::And);
+        let min_should = match options.mode {
+            FtsQueryMode::And => terms.len(),
+            FtsQueryMode::Or { min_should_match } => min_should_match.clamp(1, terms.len()),
+        };
 
         // Collect per-term postings `(doc_id -> (weighted_tf_tenths, doc_len))`.
         let mut term_postings: Vec<Vec<(i64, u16, u16)>> = Vec::with_capacity(terms.len());
-        let cap_per_term = (limit * 256).clamp(2_048, 32_768);
+        let mut dlen_sum: u64 = 0;
+        let mut dlen_cnt: u64 = 0;
         for (term, is_prefix) in &terms {
             let mut prefix = Vec::with_capacity(term.len() + 1);
             prefix.extend_from_slice(term.as_bytes());
@@ -630,7 +982,9 @@ impl Engine {
             }
             let mut hits: Vec<(i64, u16, u16)> = Vec::new();
             view.walk_prefix_raw(&fts_tbl, &prefix, false, &mut |k, v| {
-                if hits.len() >= cap_per_term {
+                if let Some(cap) = options.max_postings_per_term
+                    && hits.len() >= cap
+                {
                     return Ok(false);
                 }
                 if k.len() >= 9 && v.len() >= 4 {
@@ -644,10 +998,11 @@ impl Engine {
                 Ok(true)
             })?;
             if hits.is_empty() {
-                return Ok(Vec::new());
+                if is_and {
+                    return Ok(Vec::new());
+                }
+                continue;
             }
-            // For prefix queries, a document can match multiple tokens with the same prefix;
-            // keep max weighted TF per doc_id.
             if *is_prefix {
                 hits.sort_unstable_by_key(|&(id, _, _)| id);
                 let mut dedup: Vec<(i64, u16, u16)> = Vec::with_capacity(hits.len());
@@ -660,23 +1015,42 @@ impl Engine {
                         dedup.push((id, wtf, dlen));
                     }
                 }
+                for &(_, _, dl) in &dedup {
+                    dlen_sum = dlen_sum.saturating_add(u64::from(dl.max(1)));
+                    dlen_cnt = dlen_cnt.saturating_add(1);
+                }
                 term_postings.push(dedup);
             } else {
+                for &(_, _, dl) in &hits {
+                    dlen_sum = dlen_sum.saturating_add(u64::from(dl.max(1)));
+                    dlen_cnt = dlen_cnt.saturating_add(1);
+                }
                 term_postings.push(hits);
             }
+        }
+
+        if term_postings.len() < min_should {
+            return Ok(Vec::new());
         }
 
         // Order rarest term first for fast AND intersection.
         term_postings.sort_unstable_by_key(Vec::len);
 
+        #[allow(clippy::cast_precision_loss)]
+        let avgdl = if dlen_cnt > 0 {
+            (dlen_sum as f64 / dlen_cnt as f64).max(1.0)
+        } else {
+            BM25_DEFAULT_AVGDL
+        };
+
         let bm25_term = |df: usize, wtf_tenths: u16, dlen: u16| -> f64 {
             #[allow(clippy::cast_precision_loss)]
             let df_f = df as f64;
-            let idf = ((BM25_EST_N - df_f + 0.5).max(0.5) / (df_f + 0.5) + 1.0).ln();
+            let n_eff = corpus_n.max(df_f);
+            let idf = ((n_eff - df_f + 0.5).max(0.5) / (df_f + 0.5) + 1.0).ln();
             let tf = f64::from(wtf_tenths) / 10.0;
             let dl = f64::from(dlen.max(1));
-            idf * (tf * (BM25_K1 + 1.0))
-                / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / BM25_AVGDL)))
+            idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)))
         };
 
         let mut scored: Vec<FtsHit> = if term_postings.len() == 1 {
@@ -688,7 +1062,7 @@ impl Engine {
                     score: bm25_term(df, wtf, dlen),
                 })
                 .collect()
-        } else {
+        } else if is_and {
             let first = &term_postings[0];
             let mut acc: HashMap<i64, (f64, usize)> = HashMap::with_capacity(first.len());
             let df0 = first.len();
@@ -713,6 +1087,26 @@ impl Engine {
                     (count == total_terms).then_some(FtsHit { rowid, score })
                 })
                 .collect()
+        } else {
+            let est: usize = term_postings.iter().map(Vec::len).max().unwrap_or(0);
+            let mut acc: HashMap<i64, (f64, usize)> = HashMap::with_capacity(est);
+            for list in &term_postings {
+                let df = list.len();
+                for &(rowid, wtf, dlen) in list {
+                    let s = bm25_term(df, wtf, dlen);
+                    acc.entry(rowid)
+                        .and_modify(|(score, cnt)| {
+                            *score += s;
+                            *cnt += 1;
+                        })
+                        .or_insert((s, 1));
+                }
+            }
+            acc.into_iter()
+                .filter_map(|(rowid, (score, count))| {
+                    (count >= min_should).then_some(FtsHit { rowid, score })
+                })
+                .collect()
         };
 
         scored.sort_unstable_by(|a, b| {
@@ -721,7 +1115,6 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.rowid.cmp(&b.rowid))
         });
-        scored.truncate(limit);
         Ok(scored)
     }
 }

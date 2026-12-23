@@ -135,9 +135,15 @@ impl KeySource<'_> {
 type MemPrefixEntries = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 type GroupedWalOps = Vec<(String, MemPrefixEntries)>;
 
-struct DataLookupCtx<'a> {
-    segments: &'a [Arc<Segment>],
+struct StorageView {
+    store: Arc<BackingStore>,
+    segments: SegmentList,
     read_seq: u64,
+    file_epoch: u64,
+}
+
+struct DataLookupCtx<'a> {
+    view: &'a StorageView,
     data_table: &'a str,
     single_data_seg: Option<&'a TableSegment>,
     mem_data_tbl: Option<&'a VersionedTable>,
@@ -261,6 +267,17 @@ impl BackingStore {
         match self {
             Self::File { file, .. } => file.sync_all(),
             Self::Memory(_) => Ok(()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_identity(&self) -> io::Result<Option<(u64, u64)>> {
+        match self {
+            Self::File { file, .. } => {
+                let m = file.metadata()?;
+                Ok(Some((m.dev(), m.ino())))
+            }
+            Self::Memory(_) => Ok(None),
         }
     }
 }
@@ -431,6 +448,28 @@ fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
     Ok((file, created))
 }
 
+fn open_read_only_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular database file",
+        ));
+    }
+    let path_meta = path.symlink_metadata()?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "database path must be a regular file, not a symlink",
+        ));
+    }
+    Ok(file)
+}
+
 /// Versioned in-memory write buffer (`table -> key -> [(commit_seq, Option<value>)]`).
 pub(crate) type OptionalEntries = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 pub(crate) type TableEntriesInput = Vec<(String, TableEntries)>;
@@ -510,6 +549,9 @@ type MemTables = HashMap<String, VersionedTable>;
 type WalOp = (String, Vec<u8>, Option<Vec<u8>>);
 
 struct MutableState {
+    store: Arc<BackingStore>,
+    db_id: [u8; 16],
+    file_epoch: u64,
     segments: SegmentList,
     mem: MemTables,
     mem_bytes: usize,
@@ -562,8 +604,8 @@ impl MutableState {
 }
 
 struct PackedInner {
-    store: BackingStore,
-    db_id: [u8; 16],
+    path: Option<PathBuf>,
+    read_only: bool,
     cipher: Option<PageCipher>,
     sb_cipher: Option<PageCipher>,
     cache: BlockCache,
@@ -581,7 +623,8 @@ struct PackedInner {
 impl std::fmt::Debug for PackedInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackedInner")
-            .field("store", &self.store)
+            .field("path", &self.path)
+            .field("read_only", &self.read_only)
             .field("encrypted", &self.cipher.is_some())
             .field("cache", &self.cache)
             .finish_non_exhaustive()
@@ -589,8 +632,17 @@ impl std::fmt::Debug for PackedInner {
 }
 
 impl PackedInner {
+    fn current_store(&self) -> Result<Arc<BackingStore>, HpqlError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        Ok(Arc::clone(&guard.store))
+    }
+
     fn load_block_into_cursor(
         &self,
+        store: &BackingStore,
         handle: BlockRef,
         cursor: &mut ReusableBlockCursor,
     ) -> Result<(), HpqlError> {
@@ -598,15 +650,13 @@ impl PackedInner {
         if len <= 12_288 {
             let mut stack_buf = [0u8; 12_288];
             let sealed = &mut stack_buf[..len];
-            self.store
-                .read_exact_at(handle.offset, sealed)
-                .map_err(|e| {
-                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
-                })?;
+            store.read_exact_at(handle.offset, sealed).map_err(|e| {
+                HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+            })?;
             cursor.load_sealed(sealed, handle.offset, self.cipher.as_ref())
         } else {
             let mut sealed = vec![0u8; len];
-            self.store
+            store
                 .read_exact_at(handle.offset, &mut sealed)
                 .map_err(|e| {
                     HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
@@ -615,20 +665,22 @@ impl PackedInner {
         }
     }
 
-    fn load_block_uncached(&self, handle: BlockRef) -> Result<BlockData, HpqlError> {
+    fn load_block_uncached(
+        &self,
+        store: &BackingStore,
+        handle: BlockRef,
+    ) -> Result<BlockData, HpqlError> {
         let len = handle.len as usize;
         if len <= 12_288 {
             let mut stack_buf = [0u8; 12_288];
             let sealed = &mut stack_buf[..len];
-            self.store
-                .read_exact_at(handle.offset, sealed)
-                .map_err(|e| {
-                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
-                })?;
+            store.read_exact_at(handle.offset, sealed).map_err(|e| {
+                HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
+            })?;
             unseal_block(sealed, handle.offset, self.cipher.as_ref())
         } else {
             let mut sealed = vec![0u8; len];
-            self.store
+            store
                 .read_exact_at(handle.offset, &mut sealed)
                 .map_err(|e| {
                     HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
@@ -637,22 +689,28 @@ impl PackedInner {
         }
     }
 
-    fn load_block(&self, handle: BlockRef) -> Result<Arc<BlockData>, HpqlError> {
-        if let Some(hit) = self.cache.get(handle.offset) {
+    fn load_block(
+        &self,
+        store: &BackingStore,
+        file_epoch: u64,
+        handle: BlockRef,
+    ) -> Result<Arc<BlockData>, HpqlError> {
+        if let Some(hit) = self.cache.get(file_epoch, handle.offset) {
             return Ok(hit);
         }
-        let block = Arc::new(self.load_block_uncached(handle)?);
-        self.cache.insert(handle.offset, Arc::clone(&block));
+        let block = Arc::new(self.load_block_uncached(store, handle)?);
+        self.cache
+            .insert(file_epoch, handle.offset, Arc::clone(&block));
         Ok(block)
     }
 
     fn get_in_segments(
         &self,
-        segments: &[Arc<Segment>],
+        view: &StorageView,
         table: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, HpqlError> {
-        for seg in segments.iter().rev() {
+        for seg in view.segments.iter().rev() {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
@@ -662,7 +720,7 @@ impl PackedInner {
             let Some(blk_idx) = tbl.locate_block(key) else {
                 continue;
             };
-            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(blk_idx))?;
             match block.get(key)? {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
@@ -677,8 +735,7 @@ impl PackedInner {
 
     fn get_with_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         key: &[u8],
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
@@ -688,7 +745,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, read_seq) {
+            match guard.mem_get(table, key, view.read_seq) {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
                     visitor(v)?;
@@ -698,10 +755,11 @@ impl PackedInner {
                 BlockHit::Missing => {}
             }
         }
-        let top_seg_id = segments.last().map_or(0, |s| s.id);
+        let top_seg_id = view.segments.last().map_or(0, |s| s.id);
+        let cache_seg_id = ((view.file_epoch & 0xFFFF_FFFF) << 32) | (top_seg_id & 0xFFFF_FFFF);
         if top_seg_id != 0
             && self.row_cache.is_enabled()
-            && let Some(res) = self.row_cache.get_with(top_seg_id, table, key, |v| {
+            && let Some(res) = self.row_cache.get_with(cache_seg_id, table, key, |v| {
                 charge(v.len(), 1)?;
                 visitor(v)?;
                 Ok::<bool, HpqlError>(true)
@@ -709,7 +767,7 @@ impl PackedInner {
         {
             return res;
         }
-        for seg in segments.iter().rev() {
+        for seg in view.segments.iter().rev() {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
@@ -723,10 +781,10 @@ impl PackedInner {
             // never thrash or fragment BlockCache's uniform 4 KiB index-scan working set!
             let handle = tbl.block_ref(blk_idx);
             if top_seg_id != 0 && self.row_cache.is_enabled() {
-                let uncached = self.load_block_uncached(handle)?;
+                let uncached = self.load_block_uncached(&view.store, handle)?;
                 match uncached.get(key)? {
                     BlockHit::Value(v) => {
-                        self.row_cache.insert(top_seg_id, table, key, v);
+                        self.row_cache.insert(cache_seg_id, table, key, v);
                         charge(v.len(), 1)?;
                         visitor(v)?;
                         return Ok(true);
@@ -736,7 +794,7 @@ impl PackedInner {
                 }
                 continue;
             }
-            let block = self.load_block(handle)?;
+            let block = self.load_block(&view.store, view.file_epoch, handle)?;
             match block.get(key)? {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
@@ -752,8 +810,7 @@ impl PackedInner {
 
     fn get_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, HpqlError> {
@@ -762,7 +819,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, read_seq) {
+            match guard.mem_get(table, key, view.read_seq) {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
                     return Ok(Some(v.to_vec()));
@@ -771,13 +828,12 @@ impl PackedInner {
                 BlockHit::Missing => {}
             }
         }
-        self.get_in_segments(segments, table, key)
+        self.get_in_segments(view, table, key)
     }
 
     fn matches_value_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         key: &[u8],
         expected: Option<&[u8]>,
@@ -788,13 +844,13 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, read_seq) {
+            match guard.mem_get(table, key, view.read_seq) {
                 BlockHit::Value(v) => return Ok(expected == Some(v)),
                 BlockHit::Tombstone => return Ok(expected.is_none()),
                 BlockHit::Missing => {}
             }
         }
-        for seg in segments.iter().rev() {
+        for seg in view.segments.iter().rev() {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
@@ -804,7 +860,7 @@ impl PackedInner {
             let Some(blk_idx) = tbl.locate_block(key) else {
                 continue;
             };
-            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(blk_idx))?;
             match block.get(key)? {
                 BlockHit::Value(v) => return Ok(expected == Some(v)),
                 BlockHit::Tombstone => return Ok(expected.is_none()),
@@ -917,20 +973,19 @@ impl PackedInner {
     /// Collects merged live `(key, value)` entries in `[prefix, prefix_end)` across mem + all segments.
     fn merged_prefix(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, HpqlError> {
         // Walk oldest -> newest so newer entries overwrite older ones and tombstones delete.
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for seg in segments {
+        for seg in view.segments.iter() {
             let Some(tbl) = seg.tables.get(table) else {
                 continue;
             };
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
-                let block = self.load_block(tbl.block_ref(bi))?;
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                 let cont = block.visit_prefix(prefix, &mut |k, v| {
                     charge(32 + k.len() + v.map_or(0, <[u8]>::len), 1)?;
                     if let Some(val) = v {
@@ -959,7 +1014,7 @@ impl PackedInner {
                     if !k.starts_with(prefix) {
                         break;
                     }
-                    match versions.get_at(read_seq) {
+                    match versions.get_at(view.read_seq) {
                         BlockHit::Missing => {}
                         BlockHit::Value(val) => {
                             charge(32 + k.len() + val.len(), 1)?;
@@ -977,16 +1032,15 @@ impl PackedInner {
 
     fn scan_prefix_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
     ) -> Result<KvPairs, HpqlError> {
-        if let Some(tbl) = self.single_clean_table_for_prefix(segments, table, prefix)? {
+        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
             let mut out = Vec::new();
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
-                let block = self.load_block(tbl.block_ref(bi))?;
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                 let cont = block.visit_prefix(prefix, &mut |k, v| {
                     if let Some(val) = v {
                         charge(64 + k.len() + val.len(), 1)?;
@@ -1001,23 +1055,22 @@ impl PackedInner {
             return Ok(out);
         }
         Ok(self
-            .merged_prefix(segments, read_seq, table, prefix)?
+            .merged_prefix(view, table, prefix)?
             .into_iter()
             .collect())
     }
 
     fn visit_prefix_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
         visitor: &mut crate::Visitor<'_>,
     ) -> Result<(), HpqlError> {
-        if let Some(tbl) = self.single_clean_table_for_prefix(segments, table, prefix)? {
+        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
-                let block = self.load_block(tbl.block_ref(bi))?;
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                 let cont = block.visit_prefix(prefix, &mut |k, v| {
                     if let Some(val) = v {
                         visitor(k, val)?;
@@ -1030,7 +1083,7 @@ impl PackedInner {
             }
             return Ok(());
         }
-        for (k, v) in self.merged_prefix(segments, read_seq, table, prefix)? {
+        for (k, v) in self.merged_prefix(view, table, prefix)? {
             visitor(&k, &v)?;
         }
         Ok(())
@@ -1075,7 +1128,7 @@ impl PackedInner {
         if let Some(mem_tbl) = ctx.mem_data_tbl
             && let Some(versions) = mem_tbl.get(key)
         {
-            match versions.get_at(ctx.read_seq) {
+            match versions.get_at(ctx.view.read_seq) {
                 BlockHit::Missing => {}
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
@@ -1101,7 +1154,8 @@ impl PackedInner {
             let Some(blk_idx) = tbl.locate_block(key) else {
                 return Ok(false);
             };
-            let loaded = self.load_block(tbl.block_ref(blk_idx))?;
+            let loaded =
+                self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
             ctx.last_block = Some((blk_idx, Arc::clone(&loaded)));
             return match loaded.get(key)? {
                 BlockHit::Value(v) => {
@@ -1114,7 +1168,7 @@ impl PackedInner {
         }
         // Fall back to multi-segment lookup (without re-locking `self.state` since `mem_data_tbl`
         // was already checked above!).
-        for seg in ctx.segments.iter().rev() {
+        for seg in ctx.view.segments.iter().rev() {
             let Some(tbl) = seg.tables.get(ctx.data_table) else {
                 continue;
             };
@@ -1124,7 +1178,8 @@ impl PackedInner {
             let Some(blk_idx) = tbl.locate_block(key) else {
                 continue;
             };
-            let block = self.load_block(tbl.block_ref(blk_idx))?;
+            let block =
+                self.load_block(&ctx.view.store, ctx.view.file_epoch, tbl.block_ref(blk_idx))?;
             match block.get(key)? {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
@@ -1164,20 +1219,21 @@ impl PackedInner {
     #[allow(clippy::too_many_lines)]
     fn walk_rows_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         scan: RowScan<'_>,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
         let (source_tbl, prefix) = scan.index.unwrap_or((scan.data, &[]));
         let is_index = scan.index.is_some();
         let single_data_seg = if is_index {
-            Self::single_segment_table(segments, scan.data)
+            Self::single_segment_table(&view.segments, scan.data)
         } else {
             None
         };
         // Streaming path whenever base segment is clean and at most 4 delta segments overlay it.
-        if let Some((seg_tbl, overlay_segs)) = Self::base_and_small_overlay(segments, source_tbl) {
+        if let Some((seg_tbl, overlay_segs)) =
+            Self::base_and_small_overlay(&view.segments, source_tbl)
+        {
             {
                 let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
                     None
@@ -1189,12 +1245,19 @@ impl PackedInner {
                     )
                 };
                 let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-                    Self::collect_mem_prefix_from_state(g, read_seq, source_tbl, prefix)
+                    Self::collect_mem_prefix_from_state(g, view.read_seq, source_tbl, prefix)
                 });
                 let mem_entries = if overlay_segs.is_empty() {
                     mem_only
                 } else {
-                    self.collect_overlay_entries(overlay_segs, mem_only, source_tbl, prefix)?
+                    self.collect_overlay_entries(
+                        &view.store,
+                        view.file_epoch,
+                        overlay_segs,
+                        mem_only,
+                        source_tbl,
+                        prefix,
+                    )?
                 };
                 let mem_data_tbl = if is_index {
                     mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
@@ -1202,8 +1265,7 @@ impl PackedInner {
                     None
                 };
                 let mut ctx = DataLookupCtx {
-                    segments,
-                    read_seq,
+                    view,
                     data_table: scan.data,
                     single_data_seg,
                     mem_data_tbl,
@@ -1214,7 +1276,8 @@ impl PackedInner {
                     if scan.reverse {
                         let mut mi = mem_entries.len();
                         for bi in (start..end).rev() {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let entries = block.collect_prefix(prefix)?;
                             for (k, v) in entries.into_iter().rev() {
                                 while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
@@ -1267,7 +1330,8 @@ impl PackedInner {
                         }
                     } else if mem_entries.is_empty() {
                         for bi in start..end {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let mut stopped = false;
                             let cont = block.visit_prefix(prefix, &mut |k, v| {
                                 let Some(val) = v else {
@@ -1287,7 +1351,8 @@ impl PackedInner {
                     } else {
                         let mut mi = 0usize;
                         for bi in start..end {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let mut stopped = false;
                             let cont = block.visit_prefix(prefix, &mut |k, v| {
                                 while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
@@ -1333,8 +1398,11 @@ impl PackedInner {
                                 }
                                 Ok(true)
                             })?;
-                            if stopped || !cont {
+                            if stopped {
                                 return Ok(());
+                            }
+                            if !cont {
+                                break;
                             }
                         }
                         while mi < mem_entries.len() {
@@ -1374,7 +1442,7 @@ impl PackedInner {
         }
 
         // General merged walk across multiple segments + memtable.
-        let merged = self.merged_prefix(segments, read_seq, source_tbl, prefix)?;
+        let merged = self.merged_prefix(view, source_tbl, prefix)?;
         let mem_guard = if is_index && !self.mem_empty.load(Ordering::Acquire) {
             Some(
                 self.state
@@ -1386,8 +1454,402 @@ impl PackedInner {
         };
         let mem_data_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(scan.data));
         let mut ctx = DataLookupCtx {
-            segments,
-            read_seq,
+            view,
+            data_table: scan.data,
+            single_data_seg,
+            mem_data_tbl,
+            last_block: None,
+        };
+        if scan.reverse {
+            for (k, v) in merged.into_iter().rev() {
+                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
+                    break;
+                }
+            }
+        } else {
+            for (k, v) in merged {
+                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_mem_range_from_state(
+        state: &MutableState,
+        read_seq: u64,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+    ) -> MemPrefixEntries {
+        let Some(tbl) = state.mem.get(table) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (k, versions) in tbl.range::<[u8], _>((
+            std::ops::Bound::Included(start_key),
+            std::ops::Bound::Unbounded,
+        )) {
+            if let Some(end) = end_key
+                && k.as_ref() >= end
+            {
+                break;
+            }
+            match versions.get_at(read_seq) {
+                BlockHit::Missing => {}
+                BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
+                BlockHit::Tombstone => out.push((k.to_vec(), None)),
+            }
+        }
+        out
+    }
+
+    fn collect_overlay_range_entries(
+        &self,
+        view: &StorageView,
+        overlay_segs: &[Arc<Segment>],
+        mem_entries: MemPrefixEntries,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+    ) -> Result<MemPrefixEntries, HpqlError> {
+        let mut any_overlay = false;
+        let mut delta: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for seg in overlay_segs {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            let (start, end) = tbl.block_range_for_bounds(start_key, end_key);
+            for bi in start..end {
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                let cont = block.visit_range(start_key, end_key, &mut |k, v| {
+                    any_overlay = true;
+                    delta.insert(k.to_vec(), v.map(<[u8]>::to_vec));
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+        }
+        if !any_overlay {
+            return Ok(mem_entries);
+        }
+        for (k, v) in mem_entries {
+            delta.insert(k, v);
+        }
+        Ok(delta.into_iter().collect())
+    }
+
+    fn merged_range(
+        &self,
+        view: &StorageView,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, HpqlError> {
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for seg in view.segments.iter() {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            let (start, end) = tbl.block_range_for_bounds(start_key, end_key);
+            for bi in start..end {
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                let cont = block.visit_range(start_key, end_key, &mut |k, v| {
+                    charge(32 + k.len() + v.map_or(0, <[u8]>::len), 1)?;
+                    if let Some(val) = v {
+                        merged.insert(k.to_vec(), val.to_vec());
+                    } else {
+                        merged.remove(k);
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    break;
+                }
+            }
+        }
+        if !self.mem_empty.load(Ordering::Acquire) {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if let Some(tbl) = guard.mem.get(table) {
+                for (k, versions) in tbl.range::<[u8], _>((
+                    std::ops::Bound::Included(start_key),
+                    std::ops::Bound::Unbounded,
+                )) {
+                    if let Some(end) = end_key
+                        && k.as_ref() >= end
+                    {
+                        break;
+                    }
+                    match versions.get_at(view.read_seq) {
+                        BlockHit::Missing => {}
+                        BlockHit::Value(val) => {
+                            charge(32 + k.len() + val.len(), 1)?;
+                            merged.insert(k.to_vec(), val.to_vec());
+                        }
+                        BlockHit::Tombstone => {
+                            merged.remove(k.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn walk_rows_range_at(
+        &self,
+        view: &StorageView,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some(end) = scan.end_key
+            && scan.start_key >= end
+        {
+            return Ok(());
+        }
+        let source_tbl = scan.index.unwrap_or(scan.data);
+        let is_index = scan.index.is_some();
+        let single_data_seg = if is_index {
+            Self::single_segment_table(&view.segments, scan.data)
+        } else {
+            None
+        };
+        if let Some((seg_tbl, overlay_segs)) =
+            Self::base_and_small_overlay(&view.segments, source_tbl)
+        {
+            let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(
+                    self.state
+                        .read()
+                        .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+                )
+            };
+            let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
+                Self::collect_mem_range_from_state(
+                    g,
+                    view.read_seq,
+                    source_tbl,
+                    scan.start_key,
+                    scan.end_key,
+                )
+            });
+            let mem_entries = if overlay_segs.is_empty() {
+                mem_only
+            } else {
+                self.collect_overlay_range_entries(
+                    view,
+                    overlay_segs,
+                    mem_only,
+                    source_tbl,
+                    scan.start_key,
+                    scan.end_key,
+                )?
+            };
+            let mem_data_tbl = if is_index {
+                mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
+            } else {
+                None
+            };
+            let mut ctx = DataLookupCtx {
+                view,
+                data_table: scan.data,
+                single_data_seg,
+                mem_data_tbl,
+                last_block: None,
+            };
+            if let Some(tbl) = seg_tbl {
+                let (start, end) = tbl.block_range_for_bounds(scan.start_key, scan.end_key);
+                if scan.reverse {
+                    let mut mi = mem_entries.len();
+                    for bi in (start..end).rev() {
+                        let block =
+                            self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                        let entries = block.collect_range(scan.start_key, scan.end_key)?;
+                        for (k, v) in entries.into_iter().rev() {
+                            while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
+                                mi -= 1;
+                                if let Some(mv) = &mem_entries[mi].1
+                                    && !self.emit_walk_row(
+                                        &mut ctx,
+                                        is_index,
+                                        &mem_entries[mi].0,
+                                        mv,
+                                        visitor,
+                                    )?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            if mi > 0 && mem_entries[mi - 1].0.as_slice() == k.as_slice() {
+                                mi -= 1;
+                                if let Some(mv) = &mem_entries[mi].1
+                                    && !self.emit_walk_row(
+                                        &mut ctx,
+                                        is_index,
+                                        &mem_entries[mi].0,
+                                        mv,
+                                        visitor,
+                                    )?
+                                {
+                                    return Ok(());
+                                }
+                            } else if let Some(val) = v
+                                && !self.emit_walk_row(&mut ctx, is_index, &k, &val, visitor)?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    while mi > 0 {
+                        mi -= 1;
+                        if let Some(mv) = &mem_entries[mi].1
+                            && !self.emit_walk_row(
+                                &mut ctx,
+                                is_index,
+                                &mem_entries[mi].0,
+                                mv,
+                                visitor,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                } else if mem_entries.is_empty() {
+                    for bi in start..end {
+                        let block =
+                            self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                        let mut stopped = false;
+                        let cont =
+                            block.visit_range(scan.start_key, scan.end_key, &mut |k, v| {
+                                let Some(val) = v else {
+                                    return Ok(true);
+                                };
+                                let keep =
+                                    self.emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
+                                if !keep {
+                                    stopped = true;
+                                }
+                                Ok(keep)
+                            })?;
+                        if stopped || !cont {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let mut mi = 0usize;
+                    for bi in start..end {
+                        let block =
+                            self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                        let mut stopped = false;
+                        let cont =
+                            block.visit_range(scan.start_key, scan.end_key, &mut |k, v| {
+                                while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
+                                    if let Some(mv) = &mem_entries[mi].1
+                                        && !self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    {
+                                        stopped = true;
+                                        return Ok(false);
+                                    }
+                                    mi += 1;
+                                }
+                                if mi < mem_entries.len() && mem_entries[mi].0.as_slice() == k {
+                                    let keep = if let Some(mv) = &mem_entries[mi].1 {
+                                        self.emit_walk_row(
+                                            &mut ctx,
+                                            is_index,
+                                            &mem_entries[mi].0,
+                                            mv,
+                                            visitor,
+                                        )?
+                                    } else {
+                                        true
+                                    };
+                                    mi += 1;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                if let Some(val) = v {
+                                    let keep =
+                                        self.emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
+                                    if !keep {
+                                        stopped = true;
+                                    }
+                                    return Ok(keep);
+                                }
+                                Ok(true)
+                            })?;
+                        if stopped {
+                            return Ok(());
+                        }
+                        if !cont {
+                            break;
+                        }
+                    }
+                    while mi < mem_entries.len() {
+                        if let Some(mv) = &mem_entries[mi].1
+                            && !self.emit_walk_row(
+                                &mut ctx,
+                                is_index,
+                                &mem_entries[mi].0,
+                                mv,
+                                visitor,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                        mi += 1;
+                    }
+                }
+            } else if scan.reverse {
+                for (k, v) in mem_entries.iter().rev() {
+                    if let Some(mv) = v
+                        && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                    {
+                        return Ok(());
+                    }
+                }
+            } else {
+                for (k, v) in &mem_entries {
+                    if let Some(mv) = v
+                        && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let merged = self.merged_range(view, source_tbl, scan.start_key, scan.end_key)?;
+        let mem_guard = if is_index && !self.mem_empty.load(Ordering::Acquire) {
+            Some(
+                self.state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
+            )
+        } else {
+            None
+        };
+        let mem_data_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(scan.data));
+        let mut ctx = DataLookupCtx {
+            view,
             data_table: scan.data,
             single_data_seg,
             mem_data_tbl,
@@ -1416,6 +1878,8 @@ impl PackedInner {
     /// in `overlay_segs`, allowing the base segment `segments[0]` to stream with zero allocation!
     fn collect_overlay_entries(
         &self,
+        store: &BackingStore,
+        file_epoch: u64,
         overlay_segs: &[Arc<Segment>],
         mem_entries: MemPrefixEntries,
         table: &str,
@@ -1436,7 +1900,7 @@ impl PackedInner {
             }
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
-                let block = self.load_block(tbl.block_ref(bi))?;
+                let block = self.load_block(store, file_epoch, tbl.block_ref(bi))?;
                 let cont = block.visit_prefix(prefix, &mut |k, v| {
                     any_overlay = true;
                     delta.insert(k.to_vec(), v.map(<[u8]>::to_vec));
@@ -1481,14 +1945,13 @@ impl PackedInner {
     #[allow(clippy::too_many_lines)]
     fn walk_prefix_raw_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
         reverse: bool,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
-        if let Some((seg_tbl, overlay_segs)) = Self::base_and_small_overlay(segments, table) {
+        if let Some((seg_tbl, overlay_segs)) = Self::base_and_small_overlay(&view.segments, table) {
             {
                 let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
                     None
@@ -1500,20 +1963,28 @@ impl PackedInner {
                     )
                 };
                 let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-                    Self::collect_mem_prefix_from_state(g, read_seq, table, prefix)
+                    Self::collect_mem_prefix_from_state(g, view.read_seq, table, prefix)
                 });
                 drop(mem_guard);
                 let mem_entries = if overlay_segs.is_empty() {
                     mem_only
                 } else {
-                    self.collect_overlay_entries(overlay_segs, mem_only, table, prefix)?
+                    self.collect_overlay_entries(
+                        &view.store,
+                        view.file_epoch,
+                        overlay_segs,
+                        mem_only,
+                        table,
+                        prefix,
+                    )?
                 };
                 if let Some(tbl) = seg_tbl {
                     let (start, end) = tbl.block_range_for_prefix(prefix);
                     if reverse {
                         let mut mi = mem_entries.len();
                         for bi in (start..end).rev() {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let entries = block.collect_prefix(prefix)?;
                             for (k, v) in entries.into_iter().rev() {
                                 while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
@@ -1548,7 +2019,8 @@ impl PackedInner {
                         }
                     } else if mem_entries.is_empty() {
                         for bi in start..end {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let mut stopped = false;
                             let cont = block.visit_prefix(prefix, &mut |k, v| {
                                 let Some(val) = v else {
@@ -1568,7 +2040,8 @@ impl PackedInner {
                     } else {
                         let mut mi = 0usize;
                         for bi in start..end {
-                            let block = self.load_block(tbl.block_ref(bi))?;
+                            let block =
+                                self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                             let mut stopped = false;
                             let cont = block.visit_prefix(prefix, &mut |k, v| {
                                 while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
@@ -1602,8 +2075,11 @@ impl PackedInner {
                                 }
                                 Ok(true)
                             })?;
-                            if stopped || !cont {
+                            if stopped {
                                 return Ok(());
+                            }
+                            if !cont {
+                                break;
                             }
                         }
                         while mi < mem_entries.len() {
@@ -1635,7 +2111,7 @@ impl PackedInner {
                 return Ok(());
             }
         }
-        let merged = self.merged_prefix(segments, read_seq, table, prefix)?;
+        let merged = self.merged_prefix(view, table, prefix)?;
         if reverse {
             for (k, v) in merged.into_iter().rev() {
                 if !visitor(&k, &v)? {
@@ -1654,13 +2130,13 @@ impl PackedInner {
 
     fn prefix_exists_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
     ) -> Result<bool, HpqlError> {
         // Fast zero-allocation check against memtable + single segment!
-        if let Some(seg_tbl) = Self::single_clean_or_empty_for_prefix(segments, table, prefix) {
+        if let Some(seg_tbl) = Self::single_clean_or_empty_for_prefix(&view.segments, table, prefix)
+        {
             {
                 let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
                     None
@@ -1681,7 +2157,7 @@ impl PackedInner {
                         if !k.starts_with(prefix) {
                             break;
                         }
-                        match versions.get_at(read_seq) {
+                        match versions.get_at(view.read_seq) {
                             BlockHit::Missing => {}
                             BlockHit::Value(_) => return Ok(true),
                             BlockHit::Tombstone => {
@@ -1693,7 +2169,8 @@ impl PackedInner {
                 if let Some(tbl) = seg_tbl {
                     let (start, end) = tbl.block_range_for_prefix(prefix);
                     for bi in start..end {
-                        let block = self.load_block(tbl.block_ref(bi))?;
+                        let block =
+                            self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                         let mut found = false;
                         let cont = block.visit_prefix(prefix, &mut |k, v| {
                             if v.is_some() {
@@ -1719,41 +2196,35 @@ impl PackedInner {
             }
         }
         let mut found = false;
-        self.walk_prefix_raw_at(segments, read_seq, table, prefix, false, &mut |_, _| {
+        self.walk_prefix_raw_at(view, table, prefix, false, &mut |_, _| {
             found = true;
             Ok(false)
         })?;
         Ok(found)
     }
 
-    fn row_count_at(
-        &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
-        table: &str,
-    ) -> Result<u64, HpqlError> {
+    fn row_count_at(&self, view: &StorageView, table: &str) -> Result<u64, HpqlError> {
         charge(0, 1)?;
-        if let Some(tbl) = self.single_clean_table(segments, table)?
+        if let Some(tbl) = self.single_clean_table(&view.segments, table)?
             && !tbl.has_tombstones
         {
             return Ok(tbl.live_count);
         }
-        Ok(self.merged_prefix(segments, read_seq, table, &[])?.len() as u64)
+        Ok(self.merged_prefix(view, table, &[])?.len() as u64)
     }
 
     fn estimate_prefix_at(
         &self,
-        segments: &[Arc<Segment>],
-        read_seq: u64,
+        view: &StorageView,
         table: &str,
         prefix: &[u8],
         cap: usize,
     ) -> Result<Option<usize>, HpqlError> {
-        if let Some(tbl) = self.single_clean_table(segments, table)? {
+        if let Some(tbl) = self.single_clean_table(&view.segments, table)? {
             let mut count = 0usize;
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
-                let block = self.load_block(tbl.block_ref(bi))?;
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                 let keep_going = block.visit_prefix(prefix, &mut |_, v| {
                     if v.is_some() {
                         charge(0, 1)?;
@@ -1767,7 +2238,7 @@ impl PackedInner {
             }
             return Ok(Some(count));
         }
-        let merged = self.merged_prefix(segments, read_seq, table, prefix)?;
+        let merged = self.merged_prefix(view, table, prefix)?;
         Ok(Some(merged.len().min(cap)))
     }
 
@@ -1821,7 +2292,7 @@ impl PackedInner {
     }
 
     fn decode_wal_ops(mut input: &[u8]) -> Result<Vec<WalOp>, HpqlError> {
-        let err = || HpqlError::Storage("corrupt WAL frame".into());
+        let err = || HpqlError::Corrupt("corrupt WAL frame".into());
         let (count, rest) = decode_varint(input).ok_or_else(err)?;
         input = rest;
         let mut out = Vec::with_capacity(count);
@@ -1865,12 +2336,14 @@ impl PackedInner {
         tables_input: &[(&str, &crate::FlatKvTable)],
         new_seq: u64,
     ) -> Result<(), HpqlError> {
-        let (base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             (
+                Arc::clone(&guard.store),
+                guard.db_id,
                 guard.wal_end,
                 u64::from(guard.next_seg_id),
                 Arc::clone(&guard.segments),
@@ -1887,7 +2360,7 @@ impl PackedInner {
             self.cipher.as_ref(),
             skip_bloom,
             |off, bytes| {
-                self.store
+                store
                     .write_all_at(off, bytes)
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
             },
@@ -1918,14 +2391,14 @@ impl PackedInner {
         let manifest_sealed = seal_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        self.store
+        store
             .write_all_at(manifest_offset, &manifest_sealed)
             .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
         if durability != Durability::None {
-            self.store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
         }
@@ -1943,12 +2416,12 @@ impl PackedInner {
             wal_start: new_data_end,
             commit_seq: new_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &self.db_id, next_slot, self.sb_cipher.as_ref())?;
-        self.store
+        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
+        store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
         if durability == Durability::Full {
-            self.store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
         }
@@ -1978,12 +2451,14 @@ impl PackedInner {
         clear_mem: bool,
         new_seq: u64,
     ) -> Result<(), HpqlError> {
-        let (base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             (
+                Arc::clone(&guard.store),
+                guard.db_id,
                 guard.wal_end,
                 u64::from(guard.next_seg_id),
                 Arc::clone(&guard.segments),
@@ -1997,7 +2472,7 @@ impl PackedInner {
 
         for (chunk_off, chunk_bytes) in sealed_chunks {
             if !chunk_bytes.is_empty() {
-                self.store
+                store
                     .write_all_at(chunk_off, &chunk_bytes)
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))?;
             }
@@ -2036,14 +2511,14 @@ impl PackedInner {
         let manifest_sealed = seal_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        self.store
+        store
             .write_all_at(manifest_offset, &manifest_sealed)
             .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
         if durability != Durability::None {
-            self.store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
         }
@@ -2061,12 +2536,12 @@ impl PackedInner {
             wal_start: new_data_end,
             commit_seq: new_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &self.db_id, next_slot, self.sb_cipher.as_ref())?;
-        self.store
+        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
+        store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
         if durability == Durability::Full {
-            self.store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
         }
@@ -2129,12 +2604,12 @@ impl PackedInner {
             ));
         }
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
-        let wal_offset = {
+        let (store, wal_offset) = {
             let guard = self
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            guard.wal_end
+            (Arc::clone(&guard.store), guard.wal_end)
         };
 
         let frame = if self.cipher.is_none() {
@@ -2173,9 +2648,9 @@ impl PackedInner {
             f
         };
 
-        let write_res = self.store.write_all_at(wal_offset, &frame).and_then(|()| {
+        let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
             if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
-                self.store.sync_data()
+                store.sync_data()
             } else {
                 Ok(())
             }
@@ -2230,12 +2705,12 @@ impl PackedInner {
             ));
         }
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
-        let wal_offset = {
+        let (store, wal_offset) = {
             let guard = self
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            guard.wal_end
+            (Arc::clone(&guard.store), guard.wal_end)
         };
 
         let raw_ops = Self::encode_wal_ops(&ops);
@@ -2248,9 +2723,9 @@ impl PackedInner {
         frame.extend_from_slice(&next_seq.to_le_bytes());
         frame.extend_from_slice(&sealed);
 
-        let write_res = self.store.write_all_at(wal_offset, &frame).and_then(|()| {
+        let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
             if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
-                self.store.sync_data()
+                store.sync_data()
             } else {
                 Ok(())
             }
@@ -2289,12 +2764,17 @@ impl PackedInner {
         {
             return Ok(());
         }
-        let segments = {
+        let view = {
             let guard = self
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            Arc::clone(&guard.segments)
+            StorageView {
+                store: Arc::clone(&guard.store),
+                segments: Arc::clone(&guard.segments),
+                read_seq: cur_seq,
+                file_epoch: guard.file_epoch,
+            }
         };
         let reads = tx
             .reads
@@ -2303,13 +2783,13 @@ impl PackedInner {
         for read in reads.iter() {
             match read {
                 TxRead::Key(table, key) => {
-                    let current = self.get_at(&segments, cur_seq, table, key)?;
+                    let current = self.get_at(&view, table, key)?;
                     if !tx.snapshot.matches_value(table, key, current.as_deref())? {
                         return Err(HpqlError::TransactionConflict);
                     }
                 }
                 TxRead::Prefix(table, prefix) => {
-                    let live = self.scan_prefix_at(&segments, cur_seq, table, prefix)?;
+                    let live = self.scan_prefix_at(&view, table, prefix)?;
                     let snap = tx.snapshot.scan_prefix(table, prefix)?;
                     if live != snap {
                         return Err(HpqlError::TransactionConflict);
@@ -2321,7 +2801,7 @@ impl PackedInner {
         if !tx.track_write_reads {
             for (table, changes) in &tx.changes {
                 for key in changes.keys() {
-                    let current = self.get_at(&segments, cur_seq, table, key)?;
+                    let current = self.get_at(&view, table, key)?;
                     if !tx.snapshot.matches_value(table, key, current.as_deref())? {
                         return Err(HpqlError::TransactionConflict);
                     }
@@ -2335,13 +2815,12 @@ impl PackedInner {
 /// Pinned MVCC snapshot view into [`PackedStorage`].
 struct PackedSnapshot {
     inner: Arc<PackedInner>,
-    segments: Arc<Vec<Arc<Segment>>>,
-    read_seq: u64,
+    view: StorageView,
 }
 
 impl ReadView for PackedSnapshot {
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
-        self.inner.get_at(&self.segments, self.read_seq, table, key)
+        self.inner.get_at(&self.view, table, key)
     }
 
     fn get_with(
@@ -2350,8 +2829,7 @@ impl ReadView for PackedSnapshot {
         key: &[u8],
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
-        self.inner
-            .get_with_at(&self.segments, self.read_seq, table, key, visitor)
+        self.inner.get_with_at(&self.view, table, key, visitor)
     }
 
     fn matches_value(
@@ -2361,12 +2839,11 @@ impl ReadView for PackedSnapshot {
         expected: Option<&[u8]>,
     ) -> Result<bool, HpqlError> {
         self.inner
-            .matches_value_at(&self.segments, self.read_seq, table, key, expected)
+            .matches_value_at(&self.view, table, key, expected)
     }
 
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
-        self.inner
-            .scan_prefix_at(&self.segments, self.read_seq, table, prefix)
+        self.inner.scan_prefix_at(&self.view, table, prefix)
     }
 
     fn estimate_prefix(
@@ -2376,12 +2853,19 @@ impl ReadView for PackedSnapshot {
         cap: usize,
     ) -> Result<Option<usize>, HpqlError> {
         self.inner
-            .estimate_prefix_at(&self.segments, self.read_seq, table, prefix, cap)
+            .estimate_prefix_at(&self.view, table, prefix, cap)
     }
 
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
-        self.inner
-            .walk_rows_at(&self.segments, self.read_seq, scan, visitor)
+        self.inner.walk_rows_at(&self.view, scan, visitor)
+    }
+
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.inner.walk_rows_range_at(&self.view, scan, visitor)
     }
 
     fn walk_prefix_raw(
@@ -2391,24 +2875,16 @@ impl ReadView for PackedSnapshot {
         reverse: bool,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
-        self.inner.walk_prefix_raw_at(
-            &self.segments,
-            self.read_seq,
-            table,
-            prefix,
-            reverse,
-            visitor,
-        )
+        self.inner
+            .walk_prefix_raw_at(&self.view, table, prefix, reverse, visitor)
     }
 
     fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
-        self.inner
-            .prefix_exists_at(&self.segments, self.read_seq, table, prefix)
+        self.inner.prefix_exists_at(&self.view, table, prefix)
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
-        self.inner
-            .row_count_at(&self.segments, self.read_seq, table)
+        self.inner.row_count_at(&self.view, table)
     }
 
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
@@ -2422,7 +2898,7 @@ impl ReadView for PackedSnapshot {
         visitor: &mut crate::Visitor<'_>,
     ) -> Result<(), HpqlError> {
         self.inner
-            .visit_prefix_at(&self.segments, self.read_seq, table, prefix, visitor)
+            .visit_prefix_at(&self.view, table, prefix, visitor)
     }
 
     fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
@@ -2442,6 +2918,9 @@ impl Drop for PackedStorage {
         // with a substantial pending WAL (>= 256 KiB), flush it into a compact compressed
         // segment so the next process opens instantaneously with zero WAL replay RAM.
         const CLEAN_CLOSE_WAL_THRESHOLD: usize = 256 * 1024;
+        if self.inner.read_only {
+            return;
+        }
         if Arc::strong_count(&self.inner) == 1
             && !self.inner.mem_empty.load(Ordering::Acquire)
             && !self.inner.writer_failed.load(Ordering::Acquire)
@@ -2458,8 +2937,11 @@ impl Drop for PackedStorage {
         }
         // Ensure buffered WAL writes are persisted on clean close.
         let dur = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
-        if dur != Durability::None && !self.inner.writer_failed.load(Ordering::Acquire) {
-            let _ = self.inner.store.sync_data();
+        if dur != Durability::None
+            && !self.inner.writer_failed.load(Ordering::Acquire)
+            && let Ok(store) = self.inner.current_store()
+        {
+            let _ = store.sync_data();
         }
     }
 }
@@ -2473,7 +2955,13 @@ impl PackedStorage {
     /// Creates an ephemeral in-memory `PackedStorage` with an explicit block cache byte limit.
     pub fn in_memory_with_cache(cache_bytes: usize) -> Result<Self, HpqlError> {
         let store = BackingStore::Memory(RwLock::new(Vec::new()));
-        let inner = Self::init_new(store, KeySource::None, cache_bytes, Durability::Normal)?;
+        let inner = Self::init_new(
+            None,
+            store,
+            KeySource::None,
+            cache_bytes,
+            Durability::Normal,
+        )?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -2492,6 +2980,23 @@ impl PackedStorage {
             cache_bytes,
             durability,
             create_if_missing,
+            false,
+        )
+    }
+
+    /// Opens an existing **unencrypted** `HPQLPK1` database file in concurrent **read-only** mode
+    /// without acquiring an exclusive OS file lock.
+    pub fn open_unencrypted_read_only(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::None,
+            cache_bytes,
+            Durability::None,
+            false,
+            true,
         )
     }
 
@@ -2509,6 +3014,23 @@ impl PackedStorage {
             cache_bytes,
             durability,
             create_if_missing,
+            false,
+        )
+    }
+
+    /// Opens an existing **encrypted** `HPQLPKE1` database file in concurrent **read-only** mode.
+    pub fn open_encrypted_read_only(
+        path: impl AsRef<Path>,
+        key: &MasterKey,
+        cache_bytes: usize,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::Key(key),
+            cache_bytes,
+            Durability::None,
+            false,
+            true,
         )
     }
 
@@ -2526,7 +3048,267 @@ impl PackedStorage {
             cache_bytes,
             durability,
             create_if_missing,
+            false,
         )
+    }
+
+    /// Opens an existing **passphrase-protected** `HPQLPKE1` database file in concurrent **read-only** mode.
+    pub fn open_with_passphrase_read_only(
+        path: impl AsRef<Path>,
+        passphrase: &[u8],
+        cache_bytes: usize,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal(
+            path.as_ref(),
+            KeySource::Passphrase(passphrase),
+            cache_bytes,
+            Durability::None,
+            false,
+            true,
+        )
+    }
+
+    /// Returns whether this storage handle was opened in read-only mode.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
+    /// Re-checks the on-disk file (including inode replacement after compaction, superblock
+    /// generation advances, and newly appended WAL frames) and refreshes the visible snapshot
+    /// if another process committed new data.
+    ///
+    /// Returns `Ok(true)` if new state was loaded, or `Ok(false)` if already up to date.
+    #[allow(clippy::too_many_lines)]
+    pub fn refresh_snapshot(&self) -> Result<bool, HpqlError> {
+        let Some(path) = self.inner.path.as_deref() else {
+            return Ok(false);
+        };
+        if !self.inner.read_only {
+            return Ok(false);
+        }
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let (cur_store, cur_db_id, cur_gen, cur_wal_end) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                Arc::clone(&guard.store),
+                guard.db_id,
+                guard.generation,
+                guard.wal_end,
+            )
+        };
+
+        // Detect inode replacement (e.g. writer process ran `compact()` and atomically renamed).
+        let mut inode_changed = false;
+        #[cfg(unix)]
+        {
+            if let Ok(path_meta) = path.symlink_metadata()
+                && path_meta.is_file()
+                && let Ok(Some((dev, ino))) = cur_store.file_identity()
+                && (dev, ino) != (path_meta.dev(), path_meta.ino())
+            {
+                inode_changed = true;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+
+        if inode_changed {
+            let file = open_read_only_file(path).map_err(|e| {
+                HpqlError::Storage(format!("failed to reopen `{}`: {e}", path.display()))
+            })?;
+            let new_store = Arc::new(BackingStore::File {
+                file,
+                #[cfg(not(unix))]
+                io_mu: Mutex::new(()),
+            });
+            let file_len = new_store
+                .len()
+                .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
+            if file_len < DATA_START_OFFSET {
+                return Err(HpqlError::Corrupt(
+                    "truncated packed database header or superblock".into(),
+                ));
+            }
+            let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
+            new_store
+                .read_exact_at(0, &mut header)
+                .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
+            let magic = &header[0..8];
+            let is_encrypted_file = if magic == MAGIC_ENC {
+                true
+            } else if magic == MAGIC_PLAIN {
+                false
+            } else {
+                return Err(HpqlError::Corrupt("invalid packed database header".into()));
+            };
+            if is_encrypted_file != self.inner.cipher.is_some() {
+                return Err(HpqlError::Storage(
+                    "database encryption mode changed; reopen required".into(),
+                ));
+            }
+            let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+            if crc32fast::hash(&header[0..24]) != expected_crc
+                || header[28..].iter().any(|&b| b != 0)
+            {
+                return Err(HpqlError::Corrupt(
+                    "corrupt packed database header checksum".into(),
+                ));
+            }
+            let mut new_db_id = [0u8; 16];
+            new_db_id.copy_from_slice(&header[8..24]);
+            if is_encrypted_file && new_db_id != cur_db_id {
+                return Err(HpqlError::Storage(
+                    "encrypted database identity changed; reopen required".into(),
+                ));
+            }
+            let (active_slot, sb) = Self::read_active_superblock(
+                &new_store,
+                &new_db_id,
+                is_encrypted_file,
+                self.inner.sb_cipher.as_ref(),
+            )?;
+            if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
+                return Err(HpqlError::Corrupt(
+                    "packed database truncated below committed data boundary".into(),
+                ));
+            }
+            let segments = Self::load_manifest(&new_store, &sb, self.inner.cipher.as_ref())?;
+            let mut next_state = MutableState {
+                store: new_store,
+                db_id: new_db_id,
+                file_epoch: 0,
+                segments: Arc::new(segments),
+                mem: HashMap::new(),
+                mem_bytes: 0,
+                active_slot,
+                generation: sb.generation,
+                next_seg_id: sb.next_seg_id,
+                manifest_offset: sb.manifest_offset,
+                manifest_len: sb.manifest_len,
+                data_end: sb.data_end,
+                wal_end: sb.wal_start,
+            };
+            let mut commit_seq = sb.commit_seq;
+            Self::replay_wal_into_state(
+                &Arc::clone(&next_state.store),
+                self.inner.cipher.as_ref(),
+                sb.wal_start,
+                file_len,
+                &mut next_state,
+                &mut commit_seq,
+                true,
+            )?;
+            let mem_empty = next_state.mem.is_empty();
+            {
+                let mut guard = self
+                    .inner
+                    .state
+                    .write()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                next_state.file_epoch = guard.file_epoch.wrapping_add(1);
+                *guard = next_state;
+                self.inner.mem_empty.store(mem_empty, Ordering::Release);
+                self.inner.commit_seq.store(commit_seq, Ordering::Release);
+            }
+            self.inner.cache.clear();
+            self.inner.row_cache.clear();
+            return Ok(true);
+        }
+
+        let file_len = cur_store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
+        let (active_slot, sb) = Self::read_active_superblock(
+            &cur_store,
+            &cur_db_id,
+            self.inner.cipher.is_some(),
+            self.inner.sb_cipher.as_ref(),
+        )?;
+        if sb.generation == cur_gen && file_len == cur_wal_end {
+            return Ok(false);
+        }
+        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
+            return Err(HpqlError::Corrupt(
+                "packed database truncated below committed data boundary".into(),
+            ));
+        }
+        if sb.generation == cur_gen && file_len > cur_wal_end {
+            // Incremental WAL tail replay on the same superblock generation.
+            let mut commit_seq = self.inner.commit_seq.load(Ordering::Acquire);
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let start_wal = guard.wal_end;
+            let prev_seq = commit_seq;
+            Self::replay_wal_into_state(
+                &cur_store,
+                self.inner.cipher.as_ref(),
+                start_wal,
+                file_len,
+                &mut guard,
+                &mut commit_seq,
+                true,
+            )?;
+            if guard.wal_end == start_wal && commit_seq == prev_seq {
+                return Ok(false);
+            }
+            let mem_empty = guard.mem.is_empty();
+            self.inner.mem_empty.store(mem_empty, Ordering::Release);
+            self.inner.commit_seq.store(commit_seq, Ordering::Release);
+            return Ok(true);
+        }
+
+        // Superblock generation advanced (or file length shrank after tail truncation): reload manifest + WAL.
+        let segments = Self::load_manifest(&cur_store, &sb, self.inner.cipher.as_ref())?;
+        let mut next_state = MutableState {
+            store: cur_store,
+            db_id: cur_db_id,
+            file_epoch: 0,
+            segments: Arc::new(segments),
+            mem: HashMap::new(),
+            mem_bytes: 0,
+            active_slot,
+            generation: sb.generation,
+            next_seg_id: sb.next_seg_id,
+            manifest_offset: sb.manifest_offset,
+            manifest_len: sb.manifest_len,
+            data_end: sb.data_end,
+            wal_end: sb.wal_start,
+        };
+        let mut commit_seq = sb.commit_seq;
+        Self::replay_wal_into_state(
+            &Arc::clone(&next_state.store),
+            self.inner.cipher.as_ref(),
+            sb.wal_start,
+            file_len,
+            &mut next_state,
+            &mut commit_seq,
+            true,
+        )?;
+        let mem_empty = next_state.mem.is_empty();
+        {
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            next_state.file_epoch = guard.file_epoch;
+            *guard = next_state;
+            self.inner.mem_empty.store(mem_empty, Ordering::Release);
+            self.inner.commit_seq.store(commit_seq, Ordering::Release);
+        }
+        Ok(true)
     }
 
     /// Returns the active commit durability mode.
@@ -2542,8 +3324,18 @@ impl PackedStorage {
             .store(durability.to_u8(), Ordering::Release);
     }
 
+    fn require_writable(&self) -> Result<(), HpqlError> {
+        if self.inner.read_only {
+            return Err(HpqlError::Storage(
+                "database is open in read-only mode".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Flushes any pending in-memory WAL entries into a compressed sorted segment.
     pub fn flush(&self) -> Result<(), HpqlError> {
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -2554,8 +3346,9 @@ impl PackedStorage {
 
     /// Ensures all previously written data is synced to durable storage.
     pub fn sync_durable(&self) -> Result<(), HpqlError> {
+        self.require_writable()?;
         self.inner
-            .store
+            .current_store()?
             .sync_data()
             .map_err(|e| HpqlError::Storage(format!("storage sync failed: {e}")))
     }
@@ -2569,19 +3362,22 @@ impl PackedStorage {
     /// Publishes any segments written while `defer_manifest` was enabled by writing one manifest
     /// and atomically flipping the A/B superblock.
     pub fn publish_deferred_manifest(&self) -> Result<(), HpqlError> {
+        self.require_writable()?;
         self.inner.defer_manifest.store(false, Ordering::Release);
         let _w = self
             .inner
             .write_mu
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-        let (manifest_offset, segments, prev_slot, prev_gen, next_seg_id, cur_seq) = {
+        let (store, db_id, manifest_offset, segments, prev_slot, prev_gen, next_seg_id, cur_seq) = {
             let guard = self
                 .inner
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             (
+                Arc::clone(&guard.store),
+                guard.db_id,
                 guard.wal_end,
                 Arc::clone(&guard.segments),
                 guard.active_slot,
@@ -2595,16 +3391,14 @@ impl PackedStorage {
             seal_block(&manifest_raw, manifest_offset, self.inner.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        self.inner
-            .store
+        store
             .write_all_at(manifest_offset, &manifest_sealed)
             .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
         if durability != Durability::None {
-            self.inner
-                .store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("manifest sync failed: {e}")))?;
         }
@@ -2621,19 +3415,12 @@ impl PackedStorage {
             wal_start: new_data_end,
             commit_seq: cur_seq,
         };
-        let sb_sealed = seal_superblock(
-            &sb,
-            &self.inner.db_id,
-            next_slot,
-            self.inner.sb_cipher.as_ref(),
-        )?;
-        self.inner
-            .store
+        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
         if durability == Durability::Full {
-            self.inner
-                .store
+            store
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
         }
@@ -2672,71 +3459,55 @@ impl PackedStorage {
 
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn compact_file(path: &Path, key_source: KeySource<'_>) -> Result<bool, HpqlError> {
-        let old_len = std::fs::metadata(path)
-            .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?
-            .len();
         // Use 0-byte BlockCache during sequential uncached compaction so peak RSS stays minimal!
-        let src = Self::open_internal(
-            path,
-            match key_source {
-                KeySource::None => KeySource::None,
-                KeySource::Key(k) => KeySource::Key(k),
-                KeySource::Passphrase(p) => KeySource::Passphrase(p),
-            },
-            0,
-            Durability::Normal,
-            false,
-        )?;
+        let src = Self::open_internal(path, key_source, 0, Durability::Normal, false, false)?;
+        src.compact_in_place()
+    }
 
-        // Extract per-table segments so each table's source metadata can be dropped the instant
-        // it finishes compacting (peak RAM = max(src, dst) instead of src + dst!).
-        let (mut per_table_segs, num_segs, cur_seq, all_table_names) = {
-            let mut guard = src
+    /// Online crash-safe in-place compaction (`&self`) with zero exclusive-lock gap.
+    ///
+    /// Acquires `write_mu` (serializing writers while concurrent reads continue against the old
+    /// `Arc<BackingStore>`), streams all segments and WAL into a locked sibling temp file using
+    /// the same `db_id` and ciphers, atomically renames over the original path, and swaps the
+    /// active store and segment manifest. Returns `Ok(false)` for in-memory databases.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    pub fn compact_in_place(&self) -> Result<bool, HpqlError> {
+        self.require_writable()?;
+        let Some(path) = self.inner.path.as_deref() else {
+            return Ok(false);
+        };
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let (
+            old_store,
+            old_db_id,
+            old_slot,
+            old_gen,
+            mut per_table_segs,
+            num_segs,
+            cur_seq,
+            all_table_names,
+        ) = {
+            let guard = self
                 .inner
                 .state
-                .write()
+                .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            let old_segs = std::mem::replace(&mut guard.segments, Arc::new(Vec::new()));
+            let old_segs = Arc::clone(&guard.segments);
             let num_segs = old_segs.len();
             let mut names: BTreeSet<String> = BTreeSet::new();
             let mut by_table: HashMap<String, Vec<(usize, TableSegment)>> = HashMap::new();
-            match Arc::try_unwrap(old_segs) {
-                Ok(vec_segs) => {
-                    for (seg_idx, seg_arc) in vec_segs.into_iter().enumerate() {
-                        match Arc::try_unwrap(seg_arc) {
-                            Ok(seg) => {
-                                for (name, tbl) in seg.tables {
-                                    if !tbl.is_empty() {
-                                        names.insert(name.clone());
-                                        by_table.entry(name).or_default().push((seg_idx, tbl));
-                                    }
-                                }
-                            }
-                            Err(seg_arc) => {
-                                for (name, tbl) in &seg_arc.tables {
-                                    if !tbl.is_empty() {
-                                        names.insert(name.clone());
-                                        by_table
-                                            .entry(name.clone())
-                                            .or_default()
-                                            .push((seg_idx, tbl.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(old_segs) => {
-                    for (seg_idx, seg) in old_segs.iter().enumerate() {
-                        for (name, tbl) in &seg.tables {
-                            if !tbl.is_empty() {
-                                names.insert(name.clone());
-                                by_table
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .push((seg_idx, tbl.clone()));
-                            }
-                        }
+            for (seg_idx, seg) in old_segs.iter().enumerate() {
+                for (name, tbl) in &seg.tables {
+                    if !tbl.is_empty() {
+                        names.insert(name.clone());
+                        by_table
+                            .entry(name.clone())
+                            .or_default()
+                            .push((seg_idx, tbl.clone()));
                     }
                 }
             }
@@ -2744,20 +3515,46 @@ impl PackedStorage {
                 names.insert(name.clone());
             }
             (
+                Arc::clone(&guard.store),
+                guard.db_id,
+                guard.active_slot,
+                guard.generation,
                 by_table,
                 num_segs,
-                src.inner.commit_seq.load(Ordering::Acquire),
+                self.inner.commit_seq.load(Ordering::Acquire),
                 names,
             )
         };
 
+        let prev_file_len = old_store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?;
+
+        // Open and exclusively lock the sibling temp file BEFORE rename so there is zero lock gap.
         let tmp_path = sibling_temp_path(path);
         let _ = std::fs::remove_file(&tmp_path);
-        let dst = Self::open_internal(&tmp_path, key_source, 0, Durability::Normal, true)?;
+        let (tmp_file, _) = open_locked(&tmp_path, true).map_err(|e| {
+            HpqlError::Storage(format!(
+                "failed to create compact temp `{}`: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        let dst_store = BackingStore::File {
+            file: tmp_file,
+            #[cfg(not(unix))]
+            io_mu: Mutex::new(()),
+        };
+        let is_encrypted = self.inner.cipher.is_some();
+        let mut prefix = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(12_288)];
+        let magic = if is_encrypted { MAGIC_ENC } else { MAGIC_PLAIN };
+        prefix[0..8].copy_from_slice(magic);
+        prefix[8..24].copy_from_slice(&old_db_id);
+        let hdr_crc = crc32fast::hash(&prefix[0..24]);
+        prefix[24..28].copy_from_slice(&hdr_crc.to_le_bytes());
+        dst_store
+            .write_all_at(0, &prefix)
+            .map_err(|e| HpqlError::Storage(format!("compact header write failed: {e}")))?;
 
-        // Stream tables on the calling thread with reusable zero-alloc ReusableBlockCursor,
-        // zero-alloc index min-heap, streaming BloomFilter, and 64 KiB batched writes so ZERO
-        // extra allocator thread arenas are created!
         let next_file_off = Mutex::new(DATA_START_OFFSET);
         let table_names: Vec<String> = all_table_names.into_iter().collect();
 
@@ -2766,7 +3563,7 @@ impl PackedStorage {
          -> Result<Option<(String, TableSegment)>, HpqlError> {
             let target_bytes = target_block_bytes_for_table(&name);
             let mem_entries = {
-                let guard = src
+                let guard = self
                     .inner
                     .state
                     .read()
@@ -2806,7 +3603,7 @@ impl PackedStorage {
                     let mut live_count = 0u64;
                     let mut cursor_opt = want_bloom.then(|| ReusableBlockCursor::with_capacity(0));
 
-                    let overhead = if dst.inner.cipher.is_some() {
+                    let overhead = if is_encrypted {
                         hpql_crypto::NONCE_LEN + 1 + 16
                     } else {
                         5
@@ -2845,8 +3642,7 @@ impl PackedStorage {
 
                             let handle = tbl.block_ref(bi);
                             read_buf.resize(handle.len as usize, 0);
-                            src.inner
-                                .store
+                            old_store
                                 .read_exact_at(handle.offset, &mut read_buf)
                                 .map_err(|e| {
                                     HpqlError::Storage(format!(
@@ -2857,16 +3653,16 @@ impl PackedStorage {
 
                             let decrypted;
                             let (flag, body): (u8, &[u8]) = if let Some(c) =
-                                src.inner.cipher.as_ref()
+                                self.inner.cipher.as_ref()
                             {
                                 decrypted = c.decrypt_page(handle.offset, &read_buf)?;
                                 let (&flag, rest) = decrypted.split_first().ok_or_else(|| {
-                                    HpqlError::Storage("empty encrypted block".into())
+                                    HpqlError::Corrupt("empty encrypted block".into())
                                 })?;
                                 (flag, rest)
                             } else {
                                 if read_buf.len() < 5 {
-                                    return Err(HpqlError::Storage("truncated data block".into()));
+                                    return Err(HpqlError::Corrupt("truncated data block".into()));
                                 }
                                 let flag = read_buf[0];
                                 let expected_crc = u32::from_le_bytes([
@@ -2881,7 +3677,7 @@ impl PackedStorage {
                                 hasher.update(&handle.offset.to_le_bytes());
                                 hasher.update(body);
                                 if hasher.finalize() != expected_crc {
-                                    return Err(HpqlError::Storage(format!(
+                                    return Err(HpqlError::Corrupt(format!(
                                         "data block checksum mismatch at offset {} (corruption detected)",
                                         handle.offset
                                     )));
@@ -2901,7 +3697,7 @@ impl PackedStorage {
                             let len_u32 = u32::try_from(sealed_len).map_err(|_| {
                                 HpqlError::Storage("block exceeds 4 GiB limit".into())
                             })?;
-                            if let Some(c) = dst.inner.cipher.as_ref() {
+                            if let Some(c) = self.inner.cipher.as_ref() {
                                 plain_buf.clear();
                                 plain_buf.push(flag);
                                 plain_buf.extend_from_slice(body);
@@ -2921,8 +3717,7 @@ impl PackedStorage {
                             cur_off += u64::from(len_u32);
 
                             if write_buf.len() >= batch_flush_bytes {
-                                dst.inner
-                                    .store
+                                dst_store
                                     .write_all_at(batch_start, &write_buf)
                                     .map_err(|e| {
                                         HpqlError::Storage(format!(
@@ -2936,8 +3731,7 @@ impl PackedStorage {
                         prev_seg_last = tbl.table_last_key();
                     }
                     if !write_buf.is_empty() {
-                        dst.inner
-                            .store
+                        dst_store
                             .write_all_at(batch_start, &write_buf)
                             .map_err(|e| {
                                 HpqlError::Storage(format!("compact passthrough write failed: {e}"))
@@ -2963,7 +3757,7 @@ impl PackedStorage {
             for (seg_idx, tbl) in &tbl_segs {
                 est_live =
                     est_live.saturating_add(usize::try_from(tbl.live_count).unwrap_or(usize::MAX));
-                let c = CompactCursor::from_segment(&src.inner, tbl, *seg_idx, 0)?;
+                let c = CompactCursor::from_segment(&self.inner, &old_store, tbl, *seg_idx, 0)?;
                 if c.peek_key().is_some() {
                     sources.push(c);
                 }
@@ -3004,7 +3798,7 @@ impl PackedStorage {
             }
             let mut winner_key: Vec<u8> = Vec::with_capacity(64);
 
-            let overhead = if dst.inner.cipher.is_some() {
+            let overhead = if is_encrypted {
                 hpql_crypto::NONCE_LEN + 1 + 16
             } else {
                 5
@@ -3040,7 +3834,7 @@ impl PackedStorage {
                     let sealed_len = body.len() + overhead;
                     let len_u32 = u32::try_from(sealed_len)
                         .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
-                    if let Some(c) = dst.inner.cipher.as_ref() {
+                    if let Some(c) = self.inner.cipher.as_ref() {
                         plain_buf.clear();
                         plain_buf.push(flag);
                         plain_buf.extend_from_slice(body);
@@ -3059,8 +3853,7 @@ impl PackedStorage {
                     block_lens.push(len_u32);
                     cur_off += u64::from(len_u32);
                 }
-                dst.inner
-                    .store
+                dst_store
                     .write_all_at(batch_start, write_buf)
                     .map_err(|e| HpqlError::Storage(format!("compact block write failed: {e}")))?;
                 pending_bodies.clear();
@@ -3200,7 +3993,6 @@ impl PackedStorage {
         let cursor = *next_file_off
             .lock()
             .map_err(|_| HpqlError::Storage("compact offset lock poisoned".into()))?;
-        drop(src);
 
         let next_segments: Vec<Arc<Segment>> = if table_map.is_empty() {
             Vec::new()
@@ -3213,44 +4005,41 @@ impl PackedStorage {
         let manifest_offset = cursor;
         let manifest_raw = encode_manifest(&next_segments);
         let manifest_sealed =
-            seal_block(&manifest_raw, manifest_offset, dst.inner.cipher.as_ref())?;
+            seal_block(&manifest_raw, manifest_offset, self.inner.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        dst.inner
-            .store
+        dst_store
             .write_all_at(manifest_offset, &manifest_sealed)
             .map_err(|e| HpqlError::Storage(format!("compact manifest write failed: {e}")))?;
         let new_data_end = manifest_offset + u64::from(manifest_len);
 
-        dst.inner
-            .store
+        dst_store
             .sync_data()
             .map_err(|e| HpqlError::Storage(format!("compact data sync failed: {e}")))?;
 
+        let next_slot = old_slot ^ 1;
+        let next_gen = old_gen.saturating_add(1).max(2);
+        let next_seg_id = if next_segments.is_empty() { 1 } else { 2 };
+        let next_commit_seq = cur_seq.max(1);
         let sb = Superblock {
-            generation: 2,
+            generation: next_gen,
             manifest_offset,
             manifest_len,
-            next_seg_id: if next_segments.is_empty() { 1 } else { 2 },
+            next_seg_id,
             data_end: new_data_end,
             wal_start: new_data_end,
-            commit_seq: cur_seq.max(1),
+            commit_seq: next_commit_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &dst.inner.db_id, 1, dst.inner.sb_cipher.as_ref())?;
-        dst.inner
-            .store
-            .write_all_at(slot_offset(1), &sb_sealed)
+        let sb_sealed = seal_superblock(&sb, &old_db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        dst_store
+            .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("compact superblock write failed: {e}")))?;
-        dst.inner
-            .store
+        dst_store
             .sync_all()
             .map_err(|e| HpqlError::Storage(format!("compact sync failed: {e}")))?;
-        let new_len = dst
-            .inner
-            .store
+        let new_len = dst_store
             .len()
             .map_err(|e| HpqlError::Storage(format!("compact len failed: {e}")))?;
-        drop(dst);
 
         std::fs::rename(&tmp_path, path)
             .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
@@ -3260,7 +4049,34 @@ impl PackedStorage {
         {
             let _ = dir.sync_all();
         }
-        Ok(new_len < old_len)
+
+        {
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.store = Arc::new(dst_store);
+            guard.file_epoch = guard.file_epoch.wrapping_add(1);
+            guard.segments = Arc::new(next_segments);
+            guard.mem.clear();
+            guard.mem_bytes = 0;
+            guard.active_slot = next_slot;
+            guard.generation = next_gen;
+            guard.next_seg_id = next_seg_id;
+            guard.manifest_offset = manifest_offset;
+            guard.manifest_len = manifest_len;
+            guard.data_end = new_data_end;
+            guard.wal_end = new_data_end;
+            self.inner.mem_empty.store(true, Ordering::Release);
+            self.inner
+                .commit_seq
+                .store(next_commit_seq, Ordering::Release);
+        }
+        self.inner.cache.clear();
+        self.inner.row_cache.clear();
+        drop(old_store);
+        Ok(new_len < prev_file_len)
     }
 
     fn open_internal(
@@ -3269,16 +4085,31 @@ impl PackedStorage {
         cache_bytes: usize,
         durability: Durability,
         create_if_missing: bool,
+        read_only: bool,
     ) -> Result<Self, HpqlError> {
-        let (file, created) = open_locked(path, create_if_missing)
-            .map_err(|e| HpqlError::Storage(format!("failed to open `{}`: {e}", path.display())))?;
+        let (file, created) = if read_only {
+            let file = open_read_only_file(path).map_err(|e| {
+                HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
+            })?;
+            (file, false)
+        } else {
+            open_locked(path, create_if_missing).map_err(|e| {
+                HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
+            })?
+        };
         let store = BackingStore::File {
             file,
             #[cfg(not(unix))]
             io_mu: Mutex::new(()),
         };
         let inner = if created {
-            let inner = Self::init_new(store, key_source, cache_bytes, durability)?;
+            let inner = Self::init_new(
+                Some(path.to_path_buf()),
+                store,
+                key_source,
+                cache_bytes,
+                durability,
+            )?;
             #[cfg(unix)]
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
                 && let Ok(dir) = File::open(parent)
@@ -3287,7 +4118,14 @@ impl PackedStorage {
             }
             inner
         } else {
-            Self::open_existing(store, key_source, cache_bytes, durability)?
+            Self::open_existing(
+                Some(path.to_path_buf()),
+                store,
+                key_source,
+                cache_bytes,
+                durability,
+                read_only,
+            )?
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -3295,6 +4133,7 @@ impl PackedStorage {
     }
 
     fn init_new(
+        path: Option<PathBuf>,
         store: BackingStore,
         key_source: KeySource<'_>,
         cache_bytes: usize,
@@ -3342,13 +4181,16 @@ impl PackedStorage {
         let row_cache_bytes = (cache_bytes * 2 / 7).min(1_179_648);
         let block_cache_bytes = cache_bytes.saturating_sub(row_cache_bytes);
         Ok(PackedInner {
-            store,
-            db_id,
+            path,
+            read_only: false,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
             row_cache: RowCache::new(row_cache_bytes),
             state: RwLock::new(MutableState {
+                store: Arc::new(store),
+                db_id,
+                file_epoch: 0,
                 segments: Arc::new(Vec::new()),
                 mem: HashMap::new(),
                 mem_bytes: 0,
@@ -3370,67 +4212,12 @@ impl PackedStorage {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn open_existing(
-        store: BackingStore,
-        key_source: KeySource<'_>,
-        cache_bytes: usize,
-        durability: Durability,
-    ) -> Result<PackedInner, HpqlError> {
-        let file_len = store
-            .len()
-            .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
-        if file_len < DATA_START_OFFSET {
-            return Err(HpqlError::Storage(
-                "truncated packed database header or superblock".into(),
-            ));
-        }
-
-        let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
-        store
-            .read_exact_at(0, &mut header)
-            .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
-        let magic = &header[0..8];
-        let is_encrypted_file = if magic == MAGIC_ENC {
-            true
-        } else if magic == MAGIC_PLAIN {
-            false
-        } else if magic == b"HPQLENC1" || magic == b"HPQLENC2" {
-            return Err(HpqlError::Storage(
-                "database uses legacy HPQLENC format (open with RedbStorage or migrate)".into(),
-            ));
-        } else {
-            return Err(HpqlError::Storage("invalid packed database header".into()));
-        };
-
-        if is_encrypted_file && !key_source.is_encrypted() {
-            return Err(HpqlError::Storage(
-                "database is encrypted; supply a master key or passphrase to open it".into(),
-            ));
-        }
-        if !is_encrypted_file && key_source.is_encrypted() {
-            return Err(HpqlError::Storage(
-                "database is unencrypted; open without an encryption key or passphrase".into(),
-            ));
-        }
-
-        let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-        if crc32fast::hash(&header[0..24]) != expected_crc || header[28..].iter().any(|&b| b != 0) {
-            return Err(HpqlError::Storage(
-                "corrupt packed database header checksum".into(),
-            ));
-        }
-
-        let mut db_id = [0u8; 16];
-        db_id.copy_from_slice(&header[8..24]);
-        let ciphers = key_source
-            .resolve_ciphers(db_id)
-            .map_err(|e| HpqlError::Crypto(e.to_string()))?;
-        let (cipher, sb_cipher) = match ciphers {
-            Some((c, s)) => (Some(c), Some(s)),
-            None => (None, None),
-        };
-
+    fn read_active_superblock(
+        store: &BackingStore,
+        db_id: &[u8; 16],
+        is_encrypted_file: bool,
+        sb_cipher: Option<&PageCipher>,
+    ) -> Result<(u8, Superblock), HpqlError> {
         let sb_len = if is_encrypted_file {
             SB_ENC_SEALED_LEN
         } else {
@@ -3445,61 +4232,55 @@ impl PackedStorage {
             .read_exact_at(SLOT_B_OFFSET, &mut backup_buf)
             .map_err(|e| HpqlError::Storage(format!("failed to read superblock B: {e}")))?;
 
-        let sb_a = unseal_superblock(&primary_buf, &db_id, 0, sb_cipher.as_ref());
-        let sb_b = unseal_superblock(&backup_buf, &db_id, 1, sb_cipher.as_ref());
-        let (active_slot, sb) = match (sb_a, sb_b) {
+        let sb_a = unseal_superblock(&primary_buf, db_id, 0, sb_cipher);
+        let sb_b = unseal_superblock(&backup_buf, db_id, 1, sb_cipher);
+        match (sb_a, sb_b) {
             (Some(a), Some(b)) => {
                 if b.generation > a.generation {
-                    (1u8, b)
+                    Ok((1u8, b))
                 } else {
-                    (0u8, a)
+                    Ok((0u8, a))
                 }
             }
-            (Some(a), None) => (0u8, a),
-            (None, Some(b)) => (1u8, b),
-            (None, None) => {
-                return Err(HpqlError::Storage(
-                    "superblock authentication/checksum failed (wrong key/passphrase or corruption)"
-                        .into(),
-                ));
-            }
-        };
-
-        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
-            return Err(HpqlError::Storage(
-                "packed database truncated below committed data boundary".into(),
-            ));
+            (Some(a), None) => Ok((0u8, a)),
+            (None, Some(b)) => Ok((1u8, b)),
+            (None, None) => Err(if is_encrypted_file {
+                HpqlError::Crypto(
+                    "superblock authentication failed (wrong key/passphrase or corruption)".into(),
+                )
+            } else {
+                HpqlError::Corrupt("superblock checksum failed (corruption detected)".into())
+            }),
         }
+    }
 
-        let segments = if sb.manifest_len > 0 {
-            let m_raw = {
-                let mut m_sealed = vec![0u8; sb.manifest_len as usize];
-                store
-                    .read_exact_at(sb.manifest_offset, &mut m_sealed)
-                    .map_err(|e| HpqlError::Storage(format!("failed to read manifest: {e}")))?;
-                unseal_raw(&m_sealed, sb.manifest_offset, cipher.as_ref())?
-            };
-            decode_manifest(&m_raw)?
-        } else {
-            Vec::new()
-        };
+    fn load_manifest(
+        store: &BackingStore,
+        sb: &Superblock,
+        cipher: Option<&PageCipher>,
+    ) -> Result<Vec<Arc<Segment>>, HpqlError> {
+        if sb.manifest_len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut m_sealed = vec![0u8; sb.manifest_len as usize];
+        store
+            .read_exact_at(sb.manifest_offset, &mut m_sealed)
+            .map_err(|e| HpqlError::Storage(format!("failed to read manifest: {e}")))?;
+        let m_raw = unseal_raw(&m_sealed, sb.manifest_offset, cipher)?;
+        decode_manifest(&m_raw)
+    }
 
-        let mut state = MutableState {
-            segments: Arc::new(segments),
-            mem: HashMap::new(),
-            mem_bytes: 0,
-            active_slot,
-            generation: sb.generation,
-            next_seg_id: sb.next_seg_id,
-            manifest_offset: sb.manifest_offset,
-            manifest_len: sb.manifest_len,
-            data_end: sb.data_end,
-            wal_end: sb.wal_start,
-        };
-        let mut commit_seq = sb.commit_seq;
-
-        // Replay committed WAL frames after `sb.wal_start`; cleanly truncate any torn trailing frame.
-        let mut cursor = sb.wal_start;
+    #[allow(clippy::too_many_lines)]
+    fn replay_wal_into_state(
+        store: &BackingStore,
+        cipher: Option<&PageCipher>,
+        start_cursor: u64,
+        file_len: u64,
+        state: &mut MutableState,
+        commit_seq: &mut u64,
+        read_only: bool,
+    ) -> Result<(), HpqlError> {
+        let mut cursor = start_cursor;
         let mut sealed_buf: Vec<u8> = Vec::new();
         while cursor + 16 <= file_len {
             let mut fhdr = [0u8; 16];
@@ -3513,17 +4294,17 @@ impl PackedStorage {
             let sealed_len = u32::from_le_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]) as usize;
             let frame_seq = u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
             let frame_end = cursor.saturating_add(16).saturating_add(sealed_len as u64);
-            if frame_end > file_len || frame_seq <= commit_seq {
+            if frame_end > file_len || frame_seq <= *commit_seq {
                 break;
             }
             sealed_buf.resize(sealed_len, 0);
             if store.read_exact_at(cursor + 16, &mut sealed_buf).is_err() {
                 break;
             }
-            let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher.as_ref()) else {
+            let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher) else {
                 // If bytes remain after this frame, this is mid-WAL corruption -> fail closed.
                 if frame_end < file_len {
-                    return Err(HpqlError::Storage(
+                    return Err(HpqlError::Corrupt(
                         "WAL frame integrity verification failed (corruption or tampering)".into(),
                     ));
                 }
@@ -3531,7 +4312,7 @@ impl PackedStorage {
             };
             if is_v2 {
                 // Decode WAL2 directly into `state.mem` without allocating an intermediate Vec.
-                let err = || HpqlError::Storage("corrupt WAL v2 frame".into());
+                let err = || HpqlError::Corrupt("corrupt WAL v2 frame".into());
                 let (table_count, mut input) = decode_varint(&raw_ops).ok_or_else(err)?;
                 for _ in 0..table_count {
                     let (tlen, r) = decode_varint(input).ok_or_else(err)?;
@@ -3572,23 +4353,126 @@ impl PackedStorage {
                     state.apply_mem_op_replay(&table, &key, val.as_deref(), frame_seq);
                 }
             }
-            commit_seq = frame_seq;
+            *commit_seq = frame_seq;
             cursor = frame_end;
         }
         state.wal_end = cursor;
-        if cursor < file_len {
+        if !read_only && cursor < file_len {
             // Reclaim uncommitted/torn trailing bytes after crash.
             store
                 .set_len(cursor)
                 .map_err(|e| HpqlError::Storage(format!("WAL tail truncate failed: {e}")))?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_existing(
+        path: Option<PathBuf>,
+        store: BackingStore,
+        key_source: KeySource<'_>,
+        cache_bytes: usize,
+        durability: Durability,
+        read_only: bool,
+    ) -> Result<PackedInner, HpqlError> {
+        let file_len = store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
+        if file_len < DATA_START_OFFSET {
+            return Err(HpqlError::Corrupt(
+                "truncated packed database header or superblock".into(),
+            ));
+        }
+
+        let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
+        store
+            .read_exact_at(0, &mut header)
+            .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
+        let magic = &header[0..8];
+        let is_encrypted_file = if magic == MAGIC_ENC {
+            true
+        } else if magic == MAGIC_PLAIN {
+            false
+        } else if magic == b"HPQLENC1" || magic == b"HPQLENC2" {
+            return Err(HpqlError::Storage(
+                "database uses legacy HPQLENC format (open with RedbStorage or migrate)".into(),
+            ));
+        } else {
+            return Err(HpqlError::Corrupt("invalid packed database header".into()));
+        };
+
+        if is_encrypted_file && !key_source.is_encrypted() {
+            return Err(HpqlError::Storage(
+                "database is encrypted; supply a master key or passphrase to open it".into(),
+            ));
+        }
+        if !is_encrypted_file && key_source.is_encrypted() {
+            return Err(HpqlError::Storage(
+                "database is unencrypted; open without an encryption key or passphrase".into(),
+            ));
+        }
+
+        let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+        if crc32fast::hash(&header[0..24]) != expected_crc || header[28..].iter().any(|&b| b != 0) {
+            return Err(HpqlError::Corrupt(
+                "corrupt packed database header checksum".into(),
+            ));
+        }
+
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&header[8..24]);
+        let ciphers = key_source
+            .resolve_ciphers(db_id)
+            .map_err(|e| HpqlError::Crypto(e.to_string()))?;
+        let (cipher, sb_cipher) = match ciphers {
+            Some((c, s)) => (Some(c), Some(s)),
+            None => (None, None),
+        };
+
+        let (active_slot, sb) =
+            Self::read_active_superblock(&store, &db_id, is_encrypted_file, sb_cipher.as_ref())?;
+
+        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
+            return Err(HpqlError::Corrupt(
+                "packed database truncated below committed data boundary".into(),
+            ));
+        }
+
+        let segments = Self::load_manifest(&store, &sb, cipher.as_ref())?;
+
+        let store = Arc::new(store);
+        let mut state = MutableState {
+            store: Arc::clone(&store),
+            db_id,
+            file_epoch: 0,
+            segments: Arc::new(segments),
+            mem: HashMap::new(),
+            mem_bytes: 0,
+            active_slot,
+            generation: sb.generation,
+            next_seg_id: sb.next_seg_id,
+            manifest_offset: sb.manifest_offset,
+            manifest_len: sb.manifest_len,
+            data_end: sb.data_end,
+            wal_end: sb.wal_start,
+        };
+        let mut commit_seq = sb.commit_seq;
+        Self::replay_wal_into_state(
+            &store,
+            cipher.as_ref(),
+            sb.wal_start,
+            file_len,
+            &mut state,
+            &mut commit_seq,
+            read_only,
+        )?;
         let mem_empty = state.mem.is_empty();
 
         let row_cache_bytes = (cache_bytes * 2 / 7).min(1_179_648);
         let block_cache_bytes = cache_bytes.saturating_sub(row_cache_bytes);
         Ok(PackedInner {
-            store,
-            db_id,
+            path,
+            read_only,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
@@ -3604,17 +4488,19 @@ impl PackedStorage {
         })
     }
 
-    fn current_view(&self) -> Result<(SegmentList, u64), HpqlError> {
-        let seq = self.inner.commit_seq.load(Ordering::Acquire);
-        let segs = {
-            let guard = self
-                .inner
-                .state
-                .read()
-                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            Arc::clone(&guard.segments)
-        };
-        Ok((segs, seq))
+    fn current_view(&self) -> Result<StorageView, HpqlError> {
+        let guard = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        let read_seq = self.inner.commit_seq.load(Ordering::Acquire);
+        Ok(StorageView {
+            store: Arc::clone(&guard.store),
+            segments: Arc::clone(&guard.segments),
+            read_seq,
+            file_epoch: guard.file_epoch,
+        })
     }
 }
 
@@ -3697,6 +4583,7 @@ impl CompactIndexHeap {
 enum CompactSource<'a> {
     Segment {
         inner: &'a PackedInner,
+        store: &'a BackingStore,
         tbl: &'a TableSegment,
         next_block: usize,
         cursor: ReusableBlockCursor,
@@ -3715,6 +4602,7 @@ struct CompactCursor<'a> {
 impl<'a> CompactCursor<'a> {
     fn from_segment(
         inner: &'a PackedInner,
+        store: &'a BackingStore,
         tbl: &'a TableSegment,
         priority: usize,
         raw_cap: usize,
@@ -3722,6 +4610,7 @@ impl<'a> CompactCursor<'a> {
         let mut cursor = Self {
             source: CompactSource::Segment {
                 inner,
+                store,
                 tbl,
                 next_block: 0,
                 cursor: ReusableBlockCursor::with_capacity(raw_cap),
@@ -3742,6 +4631,7 @@ impl<'a> CompactCursor<'a> {
     fn refill(&mut self) -> Result<(), HpqlError> {
         let CompactSource::Segment {
             inner,
+            store,
             tbl,
             next_block,
             cursor,
@@ -3755,7 +4645,7 @@ impl<'a> CompactCursor<'a> {
             }
             let handle = tbl.block_ref(*next_block);
             *next_block += 1;
-            inner.load_block_into_cursor(handle, cursor)?;
+            inner.load_block_into_cursor(store, handle, cursor)?;
         }
         Ok(())
     }
@@ -3835,11 +4725,11 @@ fn unseal_raw(
         decrypted = c.decrypt_page(offset, sealed)?;
         let (&flag, rest) = decrypted
             .split_first()
-            .ok_or_else(|| HpqlError::Storage("empty encrypted record".into()))?;
+            .ok_or_else(|| HpqlError::Corrupt("empty encrypted record".into()))?;
         (flag, rest)
     } else {
         if sealed.len() < 5 {
-            return Err(HpqlError::Storage("truncated record".into()));
+            return Err(HpqlError::Corrupt("truncated record".into()));
         }
         let flag = sealed[0];
         let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
@@ -3849,7 +4739,7 @@ fn unseal_raw(
         hasher.update(&offset.to_le_bytes());
         hasher.update(body);
         if hasher.finalize() != expected_crc {
-            return Err(HpqlError::Storage(format!(
+            return Err(HpqlError::Corrupt(format!(
                 "record checksum mismatch at offset {offset} (corruption detected)"
             )));
         }
@@ -3857,7 +4747,7 @@ fn unseal_raw(
     };
     if (flag & 0x01) != 0 {
         lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Storage(format!("LZ4 decompression failed: {e}")))
+            .map_err(|e| HpqlError::Corrupt(format!("LZ4 decompression failed: {e}")))
     } else {
         Ok(body.to_vec())
     }
@@ -3873,8 +4763,8 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
 
 impl ReadView for PackedStorage {
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.get_at(&segs, seq, table, key)
+        let view = self.current_view()?;
+        self.inner.get_at(&view, table, key)
     }
 
     fn get_with(
@@ -3883,8 +4773,8 @@ impl ReadView for PackedStorage {
         key: &[u8],
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.get_with_at(&segs, seq, table, key, visitor)
+        let view = self.current_view()?;
+        self.inner.get_with_at(&view, table, key, visitor)
     }
 
     fn matches_value(
@@ -3893,14 +4783,13 @@ impl ReadView for PackedStorage {
         key: &[u8],
         expected: Option<&[u8]>,
     ) -> Result<bool, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner
-            .matches_value_at(&segs, seq, table, key, expected)
+        let view = self.current_view()?;
+        self.inner.matches_value_at(&view, table, key, expected)
     }
 
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.scan_prefix_at(&segs, seq, table, prefix)
+        let view = self.current_view()?;
+        self.inner.scan_prefix_at(&view, table, prefix)
     }
 
     fn estimate_prefix(
@@ -3909,14 +4798,22 @@ impl ReadView for PackedStorage {
         prefix: &[u8],
         cap: usize,
     ) -> Result<Option<usize>, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner
-            .estimate_prefix_at(&segs, seq, table, prefix, cap)
+        let view = self.current_view()?;
+        self.inner.estimate_prefix_at(&view, table, prefix, cap)
     }
 
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.walk_rows_at(&segs, seq, scan, visitor)
+        let view = self.current_view()?;
+        self.inner.walk_rows_at(&view, scan, visitor)
+    }
+
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let view = self.current_view()?;
+        self.inner.walk_rows_range_at(&view, scan, visitor)
     }
 
     fn walk_prefix_raw(
@@ -3926,19 +4823,19 @@ impl ReadView for PackedStorage {
         reverse: bool,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
-        let (segs, seq) = self.current_view()?;
+        let view = self.current_view()?;
         self.inner
-            .walk_prefix_raw_at(&segs, seq, table, prefix, reverse, visitor)
+            .walk_prefix_raw_at(&view, table, prefix, reverse, visitor)
     }
 
     fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.prefix_exists_at(&segs, seq, table, prefix)
+        let view = self.current_view()?;
+        self.inner.prefix_exists_at(&view, table, prefix)
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner.row_count_at(&segs, seq, table)
+        let view = self.current_view()?;
+        self.inner.row_count_at(&view, table)
     }
 
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
@@ -3951,9 +4848,8 @@ impl ReadView for PackedStorage {
         prefix: &[u8],
         visitor: &mut crate::Visitor<'_>,
     ) -> Result<(), HpqlError> {
-        let (segs, seq) = self.current_view()?;
-        self.inner
-            .visit_prefix_at(&segs, seq, table, prefix, visitor)
+        let view = self.current_view()?;
+        self.inner.visit_prefix_at(&view, table, prefix, visitor)
     }
 
     fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
@@ -3967,11 +4863,11 @@ impl StorageEngine for PackedStorage {
     }
 
     fn begin_transaction(&self) -> Result<Transaction, HpqlError> {
-        let (segments, read_seq) = self.current_view()?;
+        let view = self.current_view()?;
+        let read_seq = view.read_seq;
         let snap = PackedSnapshot {
             inner: Arc::clone(&self.inner),
-            segments,
-            read_seq,
+            view,
         };
         let mut tx = Transaction::new(Box::new(snap));
         tx.revision = Some((Arc::clone(&self.inner.commit_seq), read_seq));
@@ -3983,6 +4879,7 @@ impl StorageEngine for PackedStorage {
         if !tx.has_writes() {
             return Ok(());
         }
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -4003,6 +4900,7 @@ impl StorageEngine for PackedStorage {
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -4013,13 +4911,14 @@ impl StorageEngine for PackedStorage {
     }
 
     fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError> {
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-        let (segs, seq) = self.current_view()?;
-        let existed = self.inner.get_at(&segs, seq, table, key)?.is_some();
+        let view = self.current_view()?;
+        let existed = self.inner.get_at(&view, table, key)?.is_some();
         if existed {
             self.inner
                 .commit_ops_locked(vec![(table.to_owned(), key.to_vec(), None)])?;
@@ -4031,6 +4930,7 @@ impl StorageEngine for PackedStorage {
         if ops.is_empty() {
             return Ok(());
         }
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -4057,6 +4957,7 @@ impl StorageEngine for PackedStorage {
         if tables.iter().all(|(_, flat)| flat.is_empty()) {
             return Ok(());
         }
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -4078,6 +4979,7 @@ impl StorageEngine for PackedStorage {
         if tables.iter().all(|(_, flat)| flat.is_empty()) {
             return Ok(());
         }
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu
@@ -4093,6 +4995,7 @@ impl StorageEngine for PackedStorage {
         if tables.iter().all(|(_, pairs)| pairs.is_empty()) {
             return Ok(());
         }
+        self.require_writable()?;
         let _w = self
             .inner
             .write_mu

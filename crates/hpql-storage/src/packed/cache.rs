@@ -21,8 +21,8 @@ struct CachedEntry {
 }
 
 struct Shard {
-    entries: HashMap<u64, CachedEntry>,
-    order: VecDeque<u64>,
+    entries: HashMap<(u64, u64), CachedEntry>,
+    order: VecDeque<(u64, u64)>,
     bytes: usize,
     limit: usize,
 }
@@ -37,7 +37,7 @@ impl Shard {
         }
     }
 
-    fn insert(&mut self, offset: u64, block: Arc<BlockData>) {
+    fn insert(&mut self, key: (u64, u64), block: Arc<BlockData>) {
         if self.limit == 0 {
             return;
         }
@@ -46,7 +46,7 @@ impl Shard {
             return;
         }
         if let Some(prev) = self.entries.insert(
-            offset,
+            key,
             CachedEntry {
                 block,
                 referenced: AtomicBool::new(true),
@@ -56,7 +56,7 @@ impl Shard {
                 .bytes
                 .saturating_sub(prev.block.heap_bytes() + ENTRY_OVERHEAD_BYTES);
         } else {
-            self.order.push_back(offset);
+            self.order.push_back(key);
         }
         self.bytes = self.bytes.saturating_add(cost);
         // Second-chance (Clock) eviction: give recently hit blocks one extra pass before evicting.
@@ -114,18 +114,28 @@ impl BlockCache {
     }
 
     #[inline]
-    pub(crate) fn get(&self, offset: u64) -> Option<Arc<BlockData>> {
+    pub(crate) fn get(&self, epoch: u64, offset: u64) -> Option<Arc<BlockData>> {
         let shard = self.shards[Self::shard_idx(offset)].read().ok()?;
-        let entry = shard.entries.get(&offset)?;
+        let entry = shard.entries.get(&(epoch, offset))?;
         if !entry.referenced.load(Ordering::Relaxed) {
             entry.referenced.store(true, Ordering::Relaxed);
         }
         Some(Arc::clone(&entry.block))
     }
 
-    pub(crate) fn insert(&self, offset: u64, block: Arc<BlockData>) {
+    pub(crate) fn insert(&self, epoch: u64, offset: u64, block: Arc<BlockData>) {
         if let Ok(mut shard) = self.shards[Self::shard_idx(offset)].write() {
-            shard.insert(offset, block);
+            shard.insert((epoch, offset), block);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            if let Ok(mut g) = shard.write() {
+                g.entries.clear();
+                g.order.clear();
+                g.bytes = 0;
+            }
         }
     }
 }
@@ -228,6 +238,18 @@ impl RowCache {
     #[inline]
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            if let Ok(mut g) = shard.write() {
+                g.index.clear();
+                g.slots.clear();
+                g.free.clear();
+                g.clock = 0;
+                g.bytes = 0;
+            }
+        }
     }
 
     /// Zero-allocation read-lock probe invoking `visitor` directly on the cached value bytes.

@@ -16,6 +16,7 @@
 mod value;
 
 use std::fs::File;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,8 +35,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use hpql_core::{ColumnDef, ColumnType, HpqlError as Error, Row, TableDef};
 pub use hpql_crypto::MasterKey as EncryptionKey;
 pub use hpql_engine::{
-    FtsHit as FulltextHit, Params as QueryParams, PreparedTraverseI64 as TraversePlan,
-    RowMap as RawRow,
+    FtsHit as FulltextHit, FtsQueryMode, FtsSearchOptions, Params as QueryParams,
+    PreparedTraverseI64 as TraversePlan, RowMap as RawRow,
 };
 pub use hpql_storage::Durability as StorageDurability;
 pub use value::{FromValue, IntoValue, RowRef, Rows, value_to_json};
@@ -84,10 +85,6 @@ impl SecretPassphrase {
 
     fn as_bytes(&self) -> &[u8] {
         &self.0
-    }
-
-    fn duplicate(&self) -> Self {
-        Self(self.0.clone())
     }
 }
 
@@ -143,21 +140,6 @@ impl ResolvedBackendMode {
             }
         }
     }
-
-    fn duplicate_for_reopen(&self) -> Self {
-        match self {
-            Self::InMemory => Self::InMemory,
-            Self::Unencrypted(p) => Self::Unencrypted(p.clone()),
-            Self::Key { path, key } => Self::Key {
-                path: path.clone(),
-                key: key.duplicate(),
-            },
-            Self::Passphrase { path, passphrase } => Self::Passphrase {
-                path: path.clone(),
-                passphrase: passphrase.duplicate(),
-            },
-        }
-    }
 }
 
 /// Builder for opening an embedded [`Database`].
@@ -170,6 +152,7 @@ pub struct OpenOptions {
     strict_indexes: bool,
     database: String,
     create_if_missing: bool,
+    read_only: bool,
 }
 
 impl Default for OpenOptions {
@@ -181,11 +164,12 @@ impl Default for OpenOptions {
 impl OpenOptions {
     /// Creates default embedded open options:
     /// - Unencrypted local file (`Encryption::None`)
-    /// - 16 MiB storage page cache & 16 MiB search cache
+    /// - 4 MiB storage page cache & 4 MiB search cache
     /// - [`Durability::Full`]
     /// - `strict_indexes = true`
     /// - database `"default"`
     /// - `create_if_missing = true`
+    /// - `read_only = false`
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -196,6 +180,7 @@ impl OpenOptions {
             strict_indexes: true,
             database: "default".to_owned(),
             create_if_missing: true,
+            read_only: false,
         }
     }
 
@@ -276,6 +261,20 @@ impl OpenOptions {
         self
     }
 
+    /// Opens the database in concurrent read-only mode without acquiring an exclusive OS file lock.
+    ///
+    /// Multiple read-only processes can open the same database file concurrently, even while a
+    /// single writer process holds the exclusive write lock. Call [`Database::refresh_snapshot`]
+    /// on a read-only handle to pick up subsequent commits or compactions from the writer.
+    #[must_use]
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        if read_only {
+            self.create_if_missing = false;
+        }
+        self
+    }
+
     /// Opens (or creates, when `create_if_missing` is true) a local database file at `path`.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database, HpqlError> {
         let path = path.as_ref().to_path_buf();
@@ -310,6 +309,7 @@ impl OpenOptions {
             self.strict_indexes,
             self.database,
             self.create_if_missing,
+            self.read_only,
         )
     }
 
@@ -323,6 +323,7 @@ impl OpenOptions {
             self.strict_indexes,
             self.database,
             true,
+            false,
         )
     }
 }
@@ -457,6 +458,122 @@ impl BulkLoader<'_> {
             self.committed_rows = self.committed_rows.saturating_add(n);
         }
         // Release all flat arenas and Bloom filters before manifest serialization!
+        self.batch = StreamingBulkBatch::new();
+        self.tracker = BulkUniqueTracker::new();
+        self.defer_active = false;
+        if self.committed_rows > 0 {
+            storage.publish_deferred_manifest()?;
+        } else {
+            storage.set_bulk_defer_manifest(false);
+        }
+        Ok(self.committed_rows)
+    }
+}
+
+/// Owned (`'static + Send`) multi-table streaming bulk loader created by
+/// [`Database::bulk_loader_owned`].
+///
+/// Designed for producer-consumer pipelines where a dedicated writer thread holds one bulk
+/// loader across streaming batches without borrowing `&Database` across channels or threads.
+#[derive(Debug)]
+pub struct OwnedBulkLoader {
+    db: Arc<Database>,
+    batch: StreamingBulkBatch,
+    tracker: BulkUniqueTracker,
+    committed_rows: usize,
+    defer_active: bool,
+}
+
+impl Drop for OwnedBulkLoader {
+    fn drop(&mut self) {
+        if self.defer_active
+            && let Ok(storage) = self.db.storage_ref()
+        {
+            storage.set_bulk_defer_manifest(false);
+        }
+    }
+}
+
+impl OwnedBulkLoader {
+    /// Immediately encodes and stages a single positional row for `table`.
+    pub fn push(&mut self, table: &str, row: Vec<Value>) -> &mut Self {
+        if let Ok(engine) = self.db.engine() {
+            self.batch.push_row(engine, &self.db.default_db, table, row);
+        }
+        self
+    }
+
+    /// Immediately encodes and stages a batch of positional rows for `table`.
+    pub fn extend(&mut self, table: &str, rows: Vec<Vec<Value>>) -> &mut Self {
+        if rows.is_empty() {
+            return self;
+        }
+        if let Ok(engine) = self.db.engine() {
+            self.batch
+                .push_rows(engine, &self.db.default_db, table, rows);
+        }
+        self
+    }
+
+    /// Returns the number of currently buffered (unflushed) rows across all tables.
+    #[must_use]
+    pub const fn buffered_rows(&self) -> usize {
+        self.batch.buffered_rows()
+    }
+
+    /// Returns the approximate resident byte size of currently buffered flat arenas.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        self.batch.buffered_bytes()
+    }
+
+    /// Flushes all currently buffered rows into a compressed sorted segment and releases
+    /// their in-memory buffers immediately, deferring manifest & `fsync` until [`Self::finish`].
+    pub fn flush_chunk(&mut self) -> Result<usize, HpqlError> {
+        if self.batch.is_empty() {
+            return Ok(0);
+        }
+        let storage = self.db.storage_ref()?;
+        let prev_dur = self.db.durability()?;
+        if prev_dur != Durability::None {
+            self.db.set_durability(Durability::None)?;
+        }
+        storage.set_bulk_defer_manifest(true);
+        self.defer_active = true;
+        let res = self.db.engine()?.flush_streaming_bulk(
+            &self.db.default_db,
+            &mut self.batch,
+            &mut self.tracker,
+        );
+        if prev_dur != Durability::None {
+            let _ = self.db.set_durability(prev_dur);
+        }
+        let n = res?;
+        self.committed_rows = self.committed_rows.saturating_add(n);
+        Ok(n)
+    }
+
+    /// Finalizes the bulk load, publishing one manifest and flipping the A/B superblock.
+    pub fn finish(mut self) -> Result<usize, HpqlError> {
+        let storage = self.db.storage_ref()?;
+        if !self.batch.is_empty() {
+            let prev_dur = self.db.durability()?;
+            if prev_dur != Durability::None {
+                self.db.set_durability(Durability::None)?;
+            }
+            storage.set_bulk_defer_manifest(true);
+            self.defer_active = true;
+            let res = self.db.engine()?.flush_streaming_bulk(
+                &self.db.default_db,
+                &mut self.batch,
+                &mut self.tracker,
+            );
+            if prev_dur != Durability::None {
+                let _ = self.db.set_durability(prev_dur);
+            }
+            let n = res?;
+            self.committed_rows = self.committed_rows.saturating_add(n);
+        }
         self.batch = StreamingBulkBatch::new();
         self.tracker = BulkUniqueTracker::new();
         self.defer_active = false;
@@ -623,6 +740,7 @@ impl Database {
         cache_bytes: usize,
         durability: Durability,
         create_if_missing: bool,
+        read_only: bool,
     ) -> Result<Arc<PackedStorage>, HpqlError> {
         let store = match mode {
             ResolvedBackendMode::InMemory => {
@@ -631,28 +749,52 @@ impl Database {
                 s
             }
             ResolvedBackendMode::Unencrypted(path) => {
-                PackedStorage::open_unencrypted(path, cache_bytes, durability, create_if_missing)?
+                if read_only {
+                    PackedStorage::open_unencrypted_read_only(path, cache_bytes)?
+                } else {
+                    PackedStorage::open_unencrypted(
+                        path,
+                        cache_bytes,
+                        durability,
+                        create_if_missing,
+                    )?
+                }
             }
-            ResolvedBackendMode::Key { path, key } => PackedStorage::open_encrypted(
-                path,
-                key,
-                cache_bytes,
-                durability,
-                create_if_missing,
-            )?,
+            ResolvedBackendMode::Key { path, key } => {
+                if read_only {
+                    PackedStorage::open_encrypted_read_only(path, key, cache_bytes)?
+                } else {
+                    PackedStorage::open_encrypted(
+                        path,
+                        key,
+                        cache_bytes,
+                        durability,
+                        create_if_missing,
+                    )?
+                }
+            }
             ResolvedBackendMode::Passphrase { path, passphrase } => {
-                PackedStorage::open_with_passphrase(
-                    path,
-                    passphrase.as_bytes(),
-                    cache_bytes,
-                    durability,
-                    create_if_missing,
-                )?
+                if read_only {
+                    PackedStorage::open_with_passphrase_read_only(
+                        path,
+                        passphrase.as_bytes(),
+                        cache_bytes,
+                    )?
+                } else {
+                    PackedStorage::open_with_passphrase(
+                        path,
+                        passphrase.as_bytes(),
+                        cache_bytes,
+                        durability,
+                        create_if_missing,
+                    )?
+                }
             }
         };
         Ok(Arc::new(store))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_resolved(
         mode: ResolvedBackendMode,
         cache_bytes: usize,
@@ -661,13 +803,15 @@ impl Database {
         strict_indexes: bool,
         database: String,
         create_if_missing: bool,
+        read_only: bool,
     ) -> Result<Self, HpqlError> {
-        let storage = Self::open_storage(&mode, cache_bytes, durability, create_if_missing)?;
+        let storage =
+            Self::open_storage(&mode, cache_bytes, durability, create_if_missing, read_only)?;
         let storage_dyn: Arc<dyn StorageEngine> = storage.clone();
         let mut engine = Engine::open(storage_dyn)?;
         engine.set_search_cache_bytes(search_cache_bytes);
 
-        if database != "default" {
+        if database != "default" && !read_only {
             let mut session = Session::default();
             session.strict_indexes = strict_indexes;
             engine.execute_str(
@@ -757,8 +901,8 @@ impl Database {
         let engine = self.engine()?;
         if let Some(compiled) = &prepared.compiled
             && compiled.database() == self.default_db
-            && let Some((columns, rows, next_cursor)) =
-                engine.execute_compiled_get_fast(compiled, params)?
+            && let Some((columns, rows, next_cursor)) = engine
+                .execute_compiled_get_fast_with_strict(self.strict_indexes, compiled, params)?
         {
             return Ok(ExecOutcome::Rows(Rows::new_shared(
                 columns,
@@ -784,7 +928,7 @@ impl Database {
         if let Some(compiled) = &prepared.compiled
             && compiled.database() == self.default_db
             && let Some((columns, rows, next_cursor)) =
-                engine.execute_compiled_get_fast(compiled, args)?
+                engine.execute_compiled_get_fast_with_strict(self.strict_indexes, compiled, args)?
         {
             return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
         }
@@ -807,14 +951,115 @@ impl Database {
         let slice: [(&str, &Value); 1] = [(name, value)];
         if let Some(compiled) = &prepared.compiled
             && compiled.database() == self.default_db
-            && let Some((columns, rows, next_cursor)) =
-                engine.execute_compiled_get_fast(compiled, slice.as_slice())?
+            && let Some((columns, rows, next_cursor)) = engine
+                .execute_compiled_get_fast_with_strict(
+                    self.strict_indexes,
+                    compiled,
+                    slice.as_slice(),
+                )?
         {
             return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
         }
         let mut map = Params::with_capacity(1);
         map.insert(name.to_owned(), value.clone());
         self.query_prepared(prepared, &map)
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] directly to `f` with O(1) memory
+    /// (zero intermediate `Vec<Row>`, reusable row buffer, and early termination via
+    /// [`ControlFlow::Break`]).
+    pub fn query_each<F>(
+        &self,
+        prepared: &PreparedStatement,
+        params: &Params,
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        let engine = self.engine()?;
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.default_db
+            && engine.execute_compiled_get_each(
+                self.strict_indexes,
+                compiled,
+                params,
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared(prepared, params)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] using borrowed `(name, value)` pairs.
+    pub fn query_each_args<F>(
+        &self,
+        prepared: &PreparedStatement,
+        args: &[(&str, Value)],
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        let engine = self.engine()?;
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.default_db
+            && engine.execute_compiled_get_each(
+                self.strict_indexes,
+                compiled,
+                args,
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared_args(prepared, args)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] using a single borrowed parameter.
+    pub fn query_each_1<F>(
+        &self,
+        prepared: &PreparedStatement,
+        name: &str,
+        value: &Value,
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        let engine = self.engine()?;
+        let slice: [(&str, &Value); 1] = [(name, value)];
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.default_db
+            && engine.execute_compiled_get_each(
+                self.strict_indexes,
+                compiled,
+                slice.as_slice(),
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared_1(prepared, name, value)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Pre-compiles a zero-JSON integer-endpoint BFS traversal plan for repeated low-latency graph queries.
@@ -866,6 +1111,51 @@ impl Database {
             .fts_search(&self.default_db, table, index_name, query, limit)
     }
 
+    /// Executes a configurable BM25F full-text search with [`FtsSearchOptions`]
+    /// (`AND` / `OR { min_should_match }`, uncapped or bounded postings scan, real corpus stats).
+    pub fn fts_search_with_options(
+        &self,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>, HpqlError> {
+        self.engine()?
+            .fts_search_with_options(&self.default_db, table, index_name, query, options)
+    }
+
+    /// Executes BM25F full-text search with single-pass filter pushdown and selective column
+    /// projection, returning paired `(Vec<FtsHit>, Rows)` in descending score order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fts_search_rows(
+        &self,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        filter_sql: Option<&str>,
+        params: &Params,
+        select_cols: &[&str],
+    ) -> Result<(Vec<FtsHit>, Rows), HpqlError> {
+        let (cols, pairs) = self.engine()?.fts_search_rows(
+            &self.default_db,
+            table,
+            index_name,
+            query,
+            options,
+            filter_sql,
+            params,
+            select_cols,
+        )?;
+        let mut hits = Vec::with_capacity(pairs.len());
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (h, r) in pairs {
+            hits.push(h);
+            rows.push(r);
+        }
+        Ok((hits, Rows::new(cols, rows, None, 0, None)))
+    }
+
     /// Zero-JSON native multi-hop BFS over an integer-endpoint edge table.
     #[allow(clippy::too_many_arguments)]
     pub fn traverse_i64(
@@ -894,9 +1184,34 @@ impl Database {
         )
     }
 
+    /// Returns whether this handle was opened in concurrent read-only mode.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.storage.as_ref().is_some_and(|s| s.is_read_only())
+    }
+
+    /// Re-checks the on-disk file for commits or compactions performed by another writer process
+    /// and updates this read-only handle's visible snapshot and catalog metadata.
+    ///
+    /// Returns `Ok(true)` if new state was loaded, or `Ok(false)` if already current.
+    pub fn refresh_snapshot(&self) -> Result<bool, HpqlError> {
+        let changed = self.storage_ref()?.refresh_snapshot()?;
+        if changed {
+            self.engine()?.reload_catalog()?;
+        }
+        Ok(changed)
+    }
+
     /// Flushes any pending in-memory WAL entries into a compressed sorted segment on disk.
     pub fn flush(&self) -> Result<(), HpqlError> {
         self.storage_ref()?.flush()
+    }
+
+    /// Flushes pending WAL entries to a compressed segment and durably syncs the file to disk.
+    pub fn checkpoint(&self) -> Result<(), HpqlError> {
+        let storage = self.storage_ref()?;
+        storage.flush()?;
+        storage.sync_durable()
     }
 
     /// Executes a pre-parsed query [`PreparedStatement`] and returns its [`Rows`].
@@ -941,6 +1256,19 @@ impl Database {
     pub fn bulk_loader(&self) -> BulkLoader<'_> {
         BulkLoader {
             db: self,
+            batch: StreamingBulkBatch::new(),
+            tracker: BulkUniqueTracker::new(),
+            committed_rows: 0,
+            defer_active: false,
+        }
+    }
+
+    /// Creates an owned (`'static + Send`) [`OwnedBulkLoader`] backed by `Arc<Database>` so
+    /// multi-batch streaming ingestion pipelines can keep one bulk loader alive across threads.
+    #[must_use]
+    pub fn bulk_loader_owned(self: &Arc<Self>) -> OwnedBulkLoader {
+        OwnedBulkLoader {
+            db: Arc::clone(self),
             batch: StreamingBulkBatch::new(),
             tracker: BulkUniqueTracker::new(),
             committed_rows: 0,
@@ -1171,44 +1499,13 @@ impl Database {
         }
     }
 
-    /// Compacts the on-disk database file in place to reclaim copy-on-write slack pages.
+    /// Compacts the on-disk database file in place to reclaim copy-on-write slack and tombstones.
     ///
-    /// Requires `&mut self` so no concurrent readers or transactions can be active; cleanly
-    /// flushes and closes the underlying storage handle, compacts the file, and reopens it
-    /// with the exact same configuration. Returns `Ok(false)` for in-memory databases.
-    pub fn compact(&mut self) -> Result<bool, HpqlError> {
-        if matches!(self.mode, ResolvedBackendMode::InMemory) {
-            return Ok(false);
-        }
-        let durability = self.durability()?;
-        // Drop Engine first so its Arc<dyn StorageEngine> ref releases, then drop our Arc<RedbStorage>
-        // so RedbStorage::drop joins the writer thread and releases the OS exclusive lock.
-        self.engine = None;
-        self.storage = None;
-
-        let compact_res = match &self.mode {
-            ResolvedBackendMode::InMemory => Ok(false),
-            ResolvedBackendMode::Unencrypted(path) => PackedStorage::compact_unencrypted(path),
-            ResolvedBackendMode::Key { path, key } => PackedStorage::compact_encrypted(path, key),
-            ResolvedBackendMode::Passphrase { path, passphrase } => {
-                PackedStorage::compact_with_passphrase(path, passphrase.as_bytes())
-            }
-        };
-
-        // Always attempt to reopen so the handle stays usable even if compaction reports an error.
-        let reopen_mode = self.mode.duplicate_for_reopen();
-        let reopened = Self::open_storage(&reopen_mode, self.cache_bytes, durability, false);
-        match reopened {
-            Ok(storage) => {
-                let storage_dyn: Arc<dyn StorageEngine> = storage.clone();
-                let mut engine = Engine::open(storage_dyn)?;
-                engine.set_search_cache_bytes(self.search_cache_bytes);
-                self.storage = Some(storage);
-                self.engine = Some(engine);
-                compact_res
-            }
-            Err(reopen_err) => Err(compact_res.err().unwrap_or(reopen_err)),
-        }
+    /// Takes `&self` so callers holding `Arc<Database>` can compact online without dropping
+    /// prepared statements or reopening the engine. Serializes writes internally while keeping
+    /// the exclusive OS file lock across the atomic rename. Returns `Ok(false)` for in-memory databases.
+    pub fn compact(&self) -> Result<bool, HpqlError> {
+        self.storage_ref()?.compact_in_place()
     }
 }
 
@@ -1248,12 +1545,27 @@ impl EmbeddedTx<'_> {
         Ok(map_query_result(res))
     }
 
-    /// Executes a pre-parsed [`PreparedStatement`] inside this transaction.
+    /// Executes a pre-parsed [`PreparedStatement`] inside this transaction (using the compiled
+    /// fast path when eligible, while reading this transaction's uncommitted writes).
     pub fn execute_prepared(
         &mut self,
         prepared: &PreparedStatement,
         params: &Params,
     ) -> Result<ExecOutcome, HpqlError> {
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && let Some((columns, rows, next_cursor)) = self
+                .engine
+                .execute_compiled_get_in_session(&self.session, compiled, params)?
+        {
+            return Ok(ExecOutcome::Rows(Rows::new_shared(
+                columns,
+                rows,
+                next_cursor,
+                0,
+                None,
+            )));
+        }
         let res = self
             .engine
             .execute(&mut self.session, &prepared.stmt, params)?;
@@ -1267,6 +1579,21 @@ impl EmbeddedTx<'_> {
         name: &str,
         value: Value,
     ) -> Result<ExecOutcome, HpqlError> {
+        let slice: [(&str, &Value); 1] = [(name, &value)];
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && let Some((columns, rows, next_cursor)) = self
+                .engine
+                .execute_compiled_get_in_session(&self.session, compiled, slice.as_slice())?
+        {
+            return Ok(ExecOutcome::Rows(Rows::new_shared(
+                columns,
+                rows,
+                next_cursor,
+                0,
+                None,
+            )));
+        }
         let mut params = Params::with_capacity(1);
         params.insert(name.to_owned(), value);
         let res = self
@@ -1282,6 +1609,142 @@ impl EmbeddedTx<'_> {
         params: &Params,
     ) -> Result<Rows, HpqlError> {
         self.execute_prepared(prepared, params)?.into_rows()
+    }
+
+    /// Executes a pre-compiled [`PreparedStatement`] using borrowed `(name, value)` pairs inside
+    /// this transaction, avoiding `HashMap` allocation on hot lookups.
+    pub fn query_prepared_args(
+        &mut self,
+        prepared: &PreparedStatement,
+        args: &[(&str, Value)],
+    ) -> Result<Rows, HpqlError> {
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && let Some((columns, rows, next_cursor)) = self
+                .engine
+                .execute_compiled_get_in_session(&self.session, compiled, args)?
+        {
+            return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+        }
+        let mut map = Params::with_capacity(args.len());
+        for (k, v) in args {
+            map.insert((*k).to_owned(), v.clone());
+        }
+        self.query_prepared(prepared, &map)
+    }
+
+    /// Executes a pre-compiled [`PreparedStatement`] using a single borrowed parameter inside
+    /// this transaction with zero `HashMap` or `String` key allocation.
+    pub fn query_prepared_1(
+        &mut self,
+        prepared: &PreparedStatement,
+        name: &str,
+        value: &Value,
+    ) -> Result<Rows, HpqlError> {
+        let slice: [(&str, &Value); 1] = [(name, value)];
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && let Some((columns, rows, next_cursor)) = self
+                .engine
+                .execute_compiled_get_in_session(&self.session, compiled, slice.as_slice())?
+        {
+            return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+        }
+        let mut map = Params::with_capacity(1);
+        map.insert(name.to_owned(), value.clone());
+        self.query_prepared(prepared, &map)
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] inside this transaction with O(1) memory.
+    pub fn query_each<F>(
+        &mut self,
+        prepared: &PreparedStatement,
+        params: &Params,
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && self.engine.execute_compiled_get_each_in_session(
+                &self.session,
+                compiled,
+                params,
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared(prepared, params)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] inside this transaction using borrowed pairs.
+    pub fn query_each_args<F>(
+        &mut self,
+        prepared: &PreparedStatement,
+        args: &[(&str, Value)],
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && self.engine.execute_compiled_get_each_in_session(
+                &self.session,
+                compiled,
+                args,
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared_args(prepared, args)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams rows of a pre-compiled [`PreparedStatement`] inside this transaction using one borrowed parameter.
+    pub fn query_each_1<F>(
+        &mut self,
+        prepared: &PreparedStatement,
+        name: &str,
+        value: &Value,
+        mut f: F,
+    ) -> Result<(), HpqlError>
+    where
+        F: FnMut(RowRef<'_>) -> Result<ControlFlow<()>, HpqlError>,
+    {
+        let slice: [(&str, &Value); 1] = [(name, value)];
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && self.engine.execute_compiled_get_each_in_session(
+                &self.session,
+                compiled,
+                slice.as_slice(),
+                &mut |cols, vals| f(RowRef::new(cols, vals)),
+            )?
+        {
+            return Ok(());
+        }
+        let rows = self.query_prepared_1(prepared, name, value)?;
+        for row in rows.iter() {
+            if matches!(f(row)?, ControlFlow::Break(())) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Executes a query statement inside this transaction and returns its [`Rows`].
@@ -1325,6 +1788,21 @@ impl EmbeddedTx<'_> {
     ) -> Result<usize, HpqlError> {
         self.engine
             .bulk_insert_positional_in_session(&mut self.session, table, rows)
+    }
+
+    /// Batch-updates specific columns on multiple rows by primary key inside this transaction.
+    ///
+    /// Resolves affected indexes once, decodes/encodes rows positionally with zero `RowMap`s,
+    /// touches ONLY secondary/covering/partial/FTS indexes overlapping `set_cols`, and stages
+    /// one batch per table. Returns the number of existing rows matched and updated.
+    pub fn bulk_update_by_pk(
+        &mut self,
+        table: &str,
+        set_cols: &[&str],
+        updates: Vec<(Value, Vec<Value>)>,
+    ) -> Result<usize, HpqlError> {
+        self.engine
+            .bulk_update_by_pk_in_session(&mut self.session, table, set_cols, updates)
     }
 
     /// Runs a structured `SEARCH` inside this transaction's pinned snapshot.

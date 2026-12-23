@@ -5,12 +5,13 @@
 //! to achieve sub-microsecond point lookups and low-microsecond index scans.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, SortOrder, TableDef, Value};
 use hpql_lang::ast::{BinOp, Expr, GetQuery, SelectItem};
-use hpql_storage::RowScan;
+use hpql_storage::{ReadView, RowRangeScan, RowScan};
 
 use super::row_codec::{IndexedRowView, decode_selected_columns};
 use super::{
@@ -289,6 +290,10 @@ enum CompiledAccess {
         /// Predicates excluding the PK equality itself (when parameter type matches `pk_type`).
         residual_preds: Vec<PredTemplate>,
     },
+    PkRangeScan {
+        bounds: Vec<(BinOp, ConstOrParam)>,
+        ordered_reverse: Option<bool>,
+    },
     IndexScan {
         idx_table: String,
         prefix_exprs: Vec<(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)>,
@@ -299,6 +304,20 @@ enum CompiledAccess {
         /// `Some(spec)` when the index + `INCLUDE` payload covers every projected & residual column
         /// so execution skips the main data table completely.
         covering: Option<CoveringSpec>,
+    },
+    IndexRangeScan {
+        idx_table: String,
+        prefix_exprs: Vec<(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)>,
+        range_col: usize,
+        range_order: SortOrder,
+        bounds: Vec<(BinOp, ConstOrParam)>,
+        ordered_reverse: Option<bool>,
+    },
+    FullScan {
+        /// `Some(reverse)` when primary-key order already satisfies `ORDER BY` (or no `ORDER BY`).
+        ordered_reverse: Option<bool>,
+        /// `true` when the query omitted explicit `SCAN` and thus requires `strict_indexes == false`.
+        requires_non_strict: bool,
     },
 }
 
@@ -428,6 +447,13 @@ fn parse_const_or_param(expr: &Expr) -> Option<ConstOrParam> {
     }
 }
 
+/// Streaming callback receiving `(column_names, row_values)` during `query_each`.
+pub type RowStreamCallback<'a> =
+    dyn FnMut(&[String], &[Value]) -> Result<ControlFlow<()>, HpqlError> + 'a;
+
+type TrailingRangeSpec = (usize, SortOrder, Vec<(BinOp, ConstOrParam)>);
+
+#[allow(clippy::too_many_lines)]
 fn compile_pred_templates(
     tbl: &TableDef,
     q: &GetQuery,
@@ -521,6 +547,35 @@ fn compile_pred_templates(
             });
             true
         }
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
+            let Expr::Col(col) = &args[0] else {
+                return false;
+            };
+            let Some(idx) = col_pos(tbl, q, col) else {
+                return false;
+            };
+            let (Some(lo), Some(hi)) = (
+                parse_const_or_param(&args[1]),
+                parse_const_or_param(&args[2]),
+            ) else {
+                return false;
+            };
+            out.push(PredTemplate::Bin {
+                col: idx,
+                op: BinOp::GtEq,
+                rhs: lo,
+            });
+            out.push(PredTemplate::Bin {
+                col: idx,
+                op: BinOp::LtEq,
+                rhs: hi,
+            });
+            true
+        }
         _ => false,
     }
 }
@@ -532,6 +587,7 @@ fn col_pos_unaliased(tbl: &TableDef, col: &hpql_lang::ast::ColRef) -> Option<usi
     tbl.columns.iter().position(|c| c.name == col.name)
 }
 
+#[allow(clippy::too_many_lines)]
 fn compile_delete_templates(tbl: &TableDef, expr: &Expr, out: &mut Vec<PredTemplate>) -> bool {
     match expr {
         Expr::Binary {
@@ -611,6 +667,35 @@ fn compile_delete_templates(tbl: &TableDef, expr: &Expr, out: &mut Vec<PredTempl
                 col: idx,
                 negated: *negated,
                 values: vals,
+            });
+            true
+        }
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
+            let Expr::Col(col) = &args[0] else {
+                return false;
+            };
+            let Some(idx) = col_pos_unaliased(tbl, col) else {
+                return false;
+            };
+            let (Some(lo), Some(hi)) = (
+                parse_const_or_param(&args[1]),
+                parse_const_or_param(&args[2]),
+            ) else {
+                return false;
+            };
+            out.push(PredTemplate::Bin {
+                col: idx,
+                op: BinOp::GtEq,
+                rhs: lo,
+            });
+            out.push(PredTemplate::Bin {
+                col: idx,
+                op: BinOp::LtEq,
+                rhs: hi,
             });
             true
         }
@@ -909,16 +994,18 @@ impl Engine {
             return Ok(None);
         };
 
-        // Extract equality predicates on columns to select PK or best secondary index once.
+        // Extract equality and range predicates on columns to select PK or best secondary index once.
         let mut eq_map: Vec<(usize, ConstOrParam)> = Vec::new();
+        let mut range_map: Vec<(usize, BinOp, ConstOrParam)> = Vec::new();
         for p in &preds {
-            if let PredTemplate::Bin {
-                col,
-                op: BinOp::Eq,
-                rhs,
-            } = p
-            {
-                eq_map.push((*col, rhs.clone()));
+            if let PredTemplate::Bin { col, op, rhs } = p {
+                match op {
+                    BinOp::Eq => eq_map.push((*col, rhs.clone())),
+                    BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                        range_map.push((*col, *op, rhs.clone()));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -944,7 +1031,7 @@ impl Engine {
             }
         } else {
             // Find the secondary index with the longest matching leading equality prefix
-            // (preferring covering, partial-matched, unique, or order-satisfying indexes).
+            // (plus optional trailing range or partial-index match).
             let all_indexes = Self::all_indexes(&tbl);
             let pk_is_i64 = tbl.columns[pk_idx].col_type == hpql_core::ColumnType::I64;
             let mut best: Option<(usize, bool, bool, bool, bool, CompiledAccess)> = None;
@@ -955,6 +1042,7 @@ impl Engine {
                 }
                 let mut prefix_exprs = Vec::new();
                 let mut prefix_cols = Vec::new();
+                let mut trailing_range: Option<TrailingRangeSpec> = None;
                 for (cname, ord) in &idx.columns {
                     let Some(cidx) = tbl.columns.iter().position(|c| &c.name == cname) else {
                         break;
@@ -964,13 +1052,57 @@ impl Engine {
                         prefix_exprs.push((cp.clone(), *ord, cdef.col_type.clone(), cdef.nullable));
                         prefix_cols.push(cidx);
                     } else {
+                        let col_bounds: Vec<(BinOp, ConstOrParam)> = range_map
+                            .iter()
+                            .filter(|(c, _, _)| *c == cidx)
+                            .map(|(_, op, cp)| (*op, cp.clone()))
+                            .collect();
+                        if !col_bounds.is_empty()
+                            && super::is_ordered_column_type(&tbl.columns[cidx].col_type)
+                        {
+                            trailing_range = Some((cidx, *ord, col_bounds));
+                        }
                         break;
                     }
                 }
-                if prefix_exprs.is_empty() {
+                let is_partial = idx.where_sql.is_some();
+                if prefix_exprs.is_empty() && trailing_range.is_none() && !is_partial {
                     continue;
                 }
                 let matched_len = prefix_exprs.len();
+
+                if let Some((range_col, range_order, bounds)) = trailing_range {
+                    let ordered_reverse = index_satisfies_order(&tbl, q, &idx.name, matched_len)
+                        .map(|dir| dir == SortOrder::Desc);
+                    let is_ordered = ordered_reverse.is_some();
+                    let rank = matched_len * 2 + 1;
+                    let better = match &best {
+                        None => true,
+                        Some((b_rank, b_cov, b_ord, b_part, b_uniq, _)) => {
+                            (rank, false, is_ordered, is_partial, idx.unique)
+                                > (*b_rank, *b_cov, *b_ord, *b_part, *b_uniq)
+                        }
+                    };
+                    if better {
+                        best = Some((
+                            rank,
+                            false,
+                            is_ordered,
+                            is_partial,
+                            idx.unique,
+                            CompiledAccess::IndexRangeScan {
+                                idx_table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                                prefix_exprs,
+                                range_col,
+                                range_order,
+                                bounds,
+                                ordered_reverse,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
                 let ordered_reverse = index_satisfies_order(&tbl, q, &idx.name, matched_len)
                     .map(|dir| dir == SortOrder::Desc);
                 let is_ordered = ordered_reverse.is_some();
@@ -990,8 +1122,6 @@ impl Engine {
                     .cloned()
                     .collect();
 
-                // Check whether all projected columns and residual predicates are covered by
-                // `(PK i64, equality prefix params, INCLUDE columns)`.
                 let include_col_indices: Vec<usize> = idx
                     .include
                     .iter()
@@ -1046,17 +1176,17 @@ impl Engine {
                 };
 
                 let is_covering = covering.is_some();
-                let is_partial = idx.where_sql.is_some();
+                let rank = matched_len * 2;
                 let better = match &best {
                     None => true,
-                    Some((b_len, b_cov, b_ord, b_part, b_uniq, _)) => {
-                        (matched_len, is_covering, is_ordered, is_partial, idx.unique)
-                            > (*b_len, *b_cov, *b_ord, *b_part, *b_uniq)
+                    Some((b_rank, b_cov, b_ord, b_part, b_uniq, _)) => {
+                        (rank, is_covering, is_ordered, is_partial, idx.unique)
+                            > (*b_rank, *b_cov, *b_ord, *b_part, *b_uniq)
                     }
                 };
                 if better {
                     best = Some((
-                        matched_len,
+                        rank,
                         is_covering,
                         is_ordered,
                         is_partial,
@@ -1071,10 +1201,47 @@ impl Engine {
                     ));
                 }
             }
-            let Some((_, _, _, _, _, chosen)) = best else {
-                return Ok(None);
+
+            let pk_range_bounds: Vec<(BinOp, ConstOrParam)> = range_map
+                .iter()
+                .filter(|(c, _, _)| *c == pk_idx)
+                .map(|(_, op, cp)| (*op, cp.clone()))
+                .collect();
+            let pk_range = if !pk_range_bounds.is_empty()
+                && super::is_ordered_column_type(&tbl.columns[pk_idx].col_type)
+            {
+                let ordered_reverse = scan::traversal(&tbl, &[], q).map(|d| d == SortOrder::Desc);
+                Some(CompiledAccess::PkRangeScan {
+                    bounds: pk_range_bounds,
+                    ordered_reverse,
+                })
+            } else {
+                None
             };
-            chosen
+
+            if let Some((rank, _, _, _, _, chosen)) = best {
+                if rank == 0
+                    && let Some(pkr) = pk_range
+                {
+                    pkr
+                } else {
+                    chosen
+                }
+            } else if let Some(pkr) = pk_range {
+                pkr
+            } else {
+                let ordered_reverse = if order.is_empty() {
+                    Some(false)
+                } else if order.len() == 1 && order[0].0 == pk_idx {
+                    Some(order[0].1 == SortOrder::Desc)
+                } else {
+                    None
+                };
+                CompiledAccess::FullScan {
+                    ordered_reverse,
+                    requires_non_strict: !q.allow_scan,
+                }
+            }
         };
 
         Ok(Some(CompiledGet {
@@ -1095,16 +1262,491 @@ impl Engine {
 
     /// Executes a pre-compiled [`CompiledGet`] returning shared `Arc<[String]>` column headers
     /// so hot embedded queries avoid cloning column name strings on every invocation.
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     pub fn execute_compiled_get_fast(
         &self,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+    ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), true, plan, params)
+    }
+
+    /// Executes a pre-compiled [`CompiledGet`] against `self.storage` with explicit `strict_indexes`.
+    #[allow(clippy::type_complexity)]
+    pub fn execute_compiled_get_fast_with_strict(
+        &self,
+        strict_indexes: bool,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+    ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), strict_indexes, plan, params)
+    }
+
+    /// Executes a pre-compiled [`CompiledGet`] inside an active `Session` (including open ACID
+    /// transactions, reading uncommitted staged writes via `session.view(self)`).
+    #[allow(clippy::type_complexity)]
+    pub fn execute_compiled_get_in_session(
+        &self,
+        session: &Session,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+    ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        self.execute_compiled_get_fast_on_view(
+            session.view(self),
+            session.strict_indexes,
+            plan,
+            params,
+        )
+    }
+
+    /// Streams rows of a pre-compiled [`CompiledGet`] directly into `callback` with O(1) memory
+    /// (zero `RowMap`, zero `Vec<Row>`, reusable row value buffer).
+    ///
+    /// Returns `Ok(true)` if handled by the compiled path, or `Ok(false)` to fall back to the
+    /// general executor.
+    pub fn execute_compiled_get_each(
+        &self,
+        strict_indexes: bool,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+        callback: &mut RowStreamCallback<'_>,
+    ) -> Result<bool, HpqlError> {
+        self.execute_compiled_get_each_on_view(
+            self.storage.as_ref(),
+            strict_indexes,
+            plan,
+            params,
+            callback,
+        )
+    }
+
+    /// Streams rows of a pre-compiled [`CompiledGet`] inside an active `Session` (including
+    /// uncommitted transaction writes) with O(1) memory.
+    pub fn execute_compiled_get_each_in_session(
+        &self,
+        session: &Session,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+        callback: &mut RowStreamCallback<'_>,
+    ) -> Result<bool, HpqlError> {
+        self.execute_compiled_get_each_on_view(
+            session.view(self),
+            session.strict_indexes,
+            plan,
+            params,
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_compiled_get_each_on_view(
+        &self,
+        view: &dyn ReadView,
+        strict_indexes: bool,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+        callback: &mut RowStreamCallback<'_>,
+    ) -> Result<bool, HpqlError> {
+        if self.schema_generation() != plan.schema_generation {
+            return Ok(false);
+        }
+        if let CompiledAccess::FullScan {
+            requires_non_strict: true,
+            ..
+        } = plan.access
+            && strict_indexes
+        {
+            return Ok(false);
+        }
+        let tbl = &plan.table;
+        let offset = plan.offset;
+        let limit = plan.limit;
+        if limit == Some(0) {
+            return Ok(true);
+        }
+        let cols: &[String] = &plan.columns;
+        let mut row_buf: Vec<Value> = Vec::with_capacity(plan.proj_indices.len());
+
+        match &plan.access {
+            CompiledAccess::PkLookup {
+                key,
+                pk_type,
+                residual_preds,
+            } => {
+                if offset == 0 {
+                    let raw_key = key.resolve(params)?;
+                    if !matches!(raw_key, Value::Null) {
+                        let exact_type = value_matches_col_type(raw_key, pk_type);
+                        let active_preds = if exact_type {
+                            residual_preds.as_slice()
+                        } else {
+                            plan.preds.as_slice()
+                        };
+                        let stack_i64;
+                        let heap_key;
+                        let pk_bytes: &[u8] = if let (Value::I64(n), hpql_core::ColumnType::I64) =
+                            (raw_key, pk_type)
+                        {
+                            stack_i64 = encode_i64_key_stack(*n);
+                            &stack_i64
+                        } else {
+                            heap_key = encode_value_for_key(raw_key, pk_type)?;
+                            &heap_key
+                        };
+                        let _ = view.get_with(&plan.data_table, pk_bytes, &mut |raw| {
+                            if let Some(iv) = IndexedRowView::parse(raw) {
+                                if active_preds.is_empty()
+                                    || matches_templates_indexed(active_preds, &iv, params)?
+                                {
+                                    iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                                    let _ = callback(cols, &row_buf)?;
+                                }
+                            } else {
+                                let vals = decode_positional_for_table(tbl, raw)?;
+                                if active_preds.is_empty()
+                                    || matches_templates_slice(active_preds, &vals, params)?
+                                {
+                                    row_buf.clear();
+                                    for &i in &plan.proj_indices {
+                                        row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
+                                    }
+                                    let _ = callback(cols, &row_buf)?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                Ok(true)
+            }
+            CompiledAccess::IndexScan {
+                idx_table,
+                prefix_exprs,
+                residual_preds,
+                ordered_reverse: Some(reverse),
+                covering,
+            } => {
+                let (prefix, all_exact, has_null) =
+                    encode_prefix_from_templates(prefix_exprs, params)?;
+                if has_null {
+                    return Ok(true);
+                }
+                let active_preds = if all_exact {
+                    residual_preds.as_slice()
+                } else {
+                    plan.preds.as_slice()
+                };
+                let mut skip = offset;
+                let mut emitted = 0usize;
+
+                if let (Some(cov), true) = (covering, all_exact) {
+                    let mut prefix_vals: Vec<&Value> = Vec::with_capacity(prefix_exprs.len());
+                    for (cp, _, _, _) in prefix_exprs {
+                        prefix_vals.push(cp.resolve(params)?);
+                    }
+                    view.walk_prefix_raw(idx_table, &prefix, *reverse, &mut |_, idx_val| {
+                        let pk_bytes = hpql_storage::index_value_pk(idx_val);
+                        let iv = hpql_storage::index_value_covering_payload(idx_val)
+                            .and_then(IndexedRowView::parse);
+                        for (src, tmpl) in &cov.residual_preds {
+                            let lhs = src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?;
+                            let matched = eval_covering_pred(&lhs, tmpl, params)?;
+                            if !matched {
+                                return Ok(true);
+                            }
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            return Ok(true);
+                        }
+                        row_buf.clear();
+                        for src in &cov.proj {
+                            row_buf.push(src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?);
+                        }
+                        emitted += 1;
+                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                            return Ok(false);
+                        }
+                        Ok(limit.is_none_or(|lim| emitted < lim))
+                    })?;
+                    return Ok(true);
+                }
+
+                view.walk_rows(
+                    RowScan {
+                        data: &plan.data_table,
+                        index: Some((idx_table, &prefix)),
+                        reverse: *reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !active_preds.is_empty()
+                                && !matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !active_preds.is_empty()
+                                && !matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            row_buf.clear();
+                            for &i in &plan.proj_indices {
+                                row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                        emitted += 1;
+                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                            return Ok(false);
+                        }
+                        Ok(limit.is_none_or(|lim| emitted < lim))
+                    },
+                )?;
+                Ok(true)
+            }
+            CompiledAccess::PkRangeScan {
+                bounds,
+                ordered_reverse: Some(reverse),
+            } => {
+                let mut resolved_bounds = Vec::with_capacity(bounds.len());
+                for (op, cp) in bounds {
+                    let v = cp.resolve(params)?;
+                    if matches!(v, Value::Null) {
+                        return Ok(true);
+                    }
+                    resolved_bounds.push((*op, v.clone()));
+                }
+                let Some((start_key, end_key)) = super::compute_col_range_bounds(
+                    &[],
+                    &tbl.columns[plan.pk_idx],
+                    SortOrder::Asc,
+                    true,
+                    &resolved_bounds,
+                ) else {
+                    return Ok(true);
+                };
+                let active_preds = plan.preds.as_slice();
+                let mut skip = offset;
+                let mut emitted = 0usize;
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &plan.data_table,
+                        index: None,
+                        start_key: &start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: *reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !active_preds.is_empty()
+                                && !matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !active_preds.is_empty()
+                                && !matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            row_buf.clear();
+                            for &i in &plan.proj_indices {
+                                row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                        emitted += 1;
+                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                            return Ok(false);
+                        }
+                        Ok(limit.is_none_or(|lim| emitted < lim))
+                    },
+                )?;
+                Ok(true)
+            }
+            CompiledAccess::IndexRangeScan {
+                idx_table,
+                prefix_exprs,
+                range_col,
+                range_order,
+                bounds,
+                ordered_reverse: Some(reverse),
+            } => {
+                let (prefix, _, has_null) = encode_prefix_from_templates(prefix_exprs, params)?;
+                if has_null {
+                    return Ok(true);
+                }
+                let mut resolved_bounds = Vec::with_capacity(bounds.len());
+                for (op, cp) in bounds {
+                    let v = cp.resolve(params)?;
+                    if matches!(v, Value::Null) {
+                        return Ok(true);
+                    }
+                    resolved_bounds.push((*op, v.clone()));
+                }
+                let Some((start_key, end_key)) = super::compute_col_range_bounds(
+                    &prefix,
+                    &tbl.columns[*range_col],
+                    *range_order,
+                    false,
+                    &resolved_bounds,
+                ) else {
+                    return Ok(true);
+                };
+                let active_preds = plan.preds.as_slice();
+                let mut skip = offset;
+                let mut emitted = 0usize;
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &plan.data_table,
+                        index: Some(idx_table),
+                        start_key: &start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: *reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !active_preds.is_empty()
+                                && !matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !active_preds.is_empty()
+                                && !matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            row_buf.clear();
+                            for &i in &plan.proj_indices {
+                                row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                        emitted += 1;
+                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                            return Ok(false);
+                        }
+                        Ok(limit.is_none_or(|lim| emitted < lim))
+                    },
+                )?;
+                Ok(true)
+            }
+            CompiledAccess::FullScan {
+                ordered_reverse: Some(reverse),
+                ..
+            } => {
+                let active_preds = plan.preds.as_slice();
+                let mut skip = offset;
+                let mut emitted = 0usize;
+                view.walk_rows(
+                    RowScan {
+                        data: &plan.data_table,
+                        index: None,
+                        reverse: *reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !active_preds.is_empty()
+                                && !matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !active_preds.is_empty()
+                                && !matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            row_buf.clear();
+                            for &i in &plan.proj_indices {
+                                row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                        emitted += 1;
+                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                            return Ok(false);
+                        }
+                        Ok(limit.is_none_or(|lim| emitted < lim))
+                    },
+                )?;
+                Ok(true)
+            }
+            // Requires in-memory sort: delegate to `execute_compiled_get_fast_on_view` and stream sorted rows.
+            _ => {
+                let Some((hdrs, rows, _)) =
+                    self.execute_compiled_get_fast_on_view(view, strict_indexes, plan, params)?
+                else {
+                    return Ok(false);
+                };
+                for row in rows {
+                    if matches!(callback(&hdrs, &row.values)?, ControlFlow::Break(())) {
+                        break;
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn execute_compiled_get_fast_on_view(
+        &self,
+        view: &dyn ReadView,
+        strict_indexes: bool,
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
         if self.schema_generation() != plan.schema_generation {
             return Ok(None);
         }
-        let view = self.storage.as_ref();
+        if let CompiledAccess::FullScan {
+            requires_non_strict: true,
+            ..
+        } = plan.access
+            && strict_indexes
+        {
+            return Ok(None);
+        }
         let tbl = &plan.table;
         let offset = plan.offset;
         let limit = plan.limit;
@@ -1387,6 +2029,418 @@ impl Engine {
                     .collect();
                 Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
             }
+            CompiledAccess::PkRangeScan {
+                bounds,
+                ordered_reverse,
+            } => {
+                let mut resolved_bounds = Vec::with_capacity(bounds.len());
+                for (op, cp) in bounds {
+                    let v = cp.resolve(params)?;
+                    if matches!(v, Value::Null) {
+                        return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                    }
+                    resolved_bounds.push((*op, v.clone()));
+                }
+                let Some((start_key, end_key)) = super::compute_col_range_bounds(
+                    &[],
+                    &tbl.columns[plan.pk_idx],
+                    SortOrder::Asc,
+                    true,
+                    &resolved_bounds,
+                ) else {
+                    return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                };
+                let active_preds = plan.preds.as_slice();
+                if let Some(reverse) = ordered_reverse {
+                    let mut skip = offset;
+                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
+                    let mut last_pk_val: Option<Value> = None;
+                    let mut has_more = false;
+                    if limit != Some(0) {
+                        view.walk_rows_range(
+                            RowRangeScan {
+                                data: &plan.data_table,
+                                index: None,
+                                start_key: &start_key,
+                                end_key: end_key.as_deref(),
+                                reverse: *reverse,
+                            },
+                            &mut |_, raw| {
+                                if let Some(iv) = IndexedRowView::parse(raw) {
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_indexed(active_preds, &iv, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = Some(iv.decode_col(plan.pk_idx)?);
+                                        }
+                                    }
+                                    let values = iv.decode_selected(&plan.proj_indices)?;
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                } else {
+                                    let vals = decode_positional_for_table(tbl, raw)?;
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_slice(active_preds, &vals, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = vals.get(plan.pk_idx).cloned();
+                                        }
+                                    }
+                                    let values = plan
+                                        .proj_indices
+                                        .iter()
+                                        .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                                        .collect();
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                }
+                            },
+                        )?;
+                    }
+                    let next_cursor = if has_more {
+                        last_pk_val.as_ref().map(format_cursor_value)
+                    } else {
+                        None
+                    };
+                    return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
+                }
+                let mut matched: Vec<Vec<Value>> = Vec::new();
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &plan.data_table,
+                        index: None,
+                        start_key: &start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if active_preds.is_empty()
+                            || matches_templates_slice(active_preds, &vals, params)?
+                        {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                sort_positional(&mut matched, &plan.order);
+                let start = offset.min(matched.len());
+                let end = limit.map_or(matched.len(), |l| {
+                    start.saturating_add(l).min(matched.len())
+                });
+                let next_cursor = if start < end && end < matched.len() {
+                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                } else {
+                    None
+                };
+                let rows = matched
+                    .into_iter()
+                    .skip(start)
+                    .take(end - start)
+                    .map(|vals| Row {
+                        values: plan
+                            .proj_indices
+                            .iter()
+                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                            .collect(),
+                    })
+                    .collect();
+                Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
+            }
+            CompiledAccess::IndexRangeScan {
+                idx_table,
+                prefix_exprs,
+                range_col,
+                range_order,
+                bounds,
+                ordered_reverse,
+            } => {
+                let (prefix, _, has_null) = encode_prefix_from_templates(prefix_exprs, params)?;
+                if has_null {
+                    return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                }
+                let mut resolved_bounds = Vec::with_capacity(bounds.len());
+                for (op, cp) in bounds {
+                    let v = cp.resolve(params)?;
+                    if matches!(v, Value::Null) {
+                        return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                    }
+                    resolved_bounds.push((*op, v.clone()));
+                }
+                let Some((start_key, end_key)) = super::compute_col_range_bounds(
+                    &prefix,
+                    &tbl.columns[*range_col],
+                    *range_order,
+                    false,
+                    &resolved_bounds,
+                ) else {
+                    return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                };
+                let active_preds = plan.preds.as_slice();
+                if let Some(reverse) = ordered_reverse {
+                    let mut skip = offset;
+                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
+                    let mut last_pk_val: Option<Value> = None;
+                    let mut has_more = false;
+                    if limit != Some(0) {
+                        view.walk_rows_range(
+                            RowRangeScan {
+                                data: &plan.data_table,
+                                index: Some(idx_table),
+                                start_key: &start_key,
+                                end_key: end_key.as_deref(),
+                                reverse: *reverse,
+                            },
+                            &mut |_, raw| {
+                                if let Some(iv) = IndexedRowView::parse(raw) {
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_indexed(active_preds, &iv, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = Some(iv.decode_col(plan.pk_idx)?);
+                                        }
+                                    }
+                                    let values = iv.decode_selected(&plan.proj_indices)?;
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                } else {
+                                    let vals = decode_positional_for_table(tbl, raw)?;
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_slice(active_preds, &vals, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = vals.get(plan.pk_idx).cloned();
+                                        }
+                                    }
+                                    let values = plan
+                                        .proj_indices
+                                        .iter()
+                                        .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                                        .collect();
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                }
+                            },
+                        )?;
+                    }
+                    let next_cursor = if has_more {
+                        last_pk_val.as_ref().map(format_cursor_value)
+                    } else {
+                        None
+                    };
+                    return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
+                }
+                let mut matched: Vec<Vec<Value>> = Vec::new();
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &plan.data_table,
+                        index: Some(idx_table),
+                        start_key: &start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if active_preds.is_empty()
+                            || matches_templates_slice(active_preds, &vals, params)?
+                        {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                sort_positional(&mut matched, &plan.order);
+                let start = offset.min(matched.len());
+                let end = limit.map_or(matched.len(), |l| {
+                    start.saturating_add(l).min(matched.len())
+                });
+                let next_cursor = if start < end && end < matched.len() {
+                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                } else {
+                    None
+                };
+                let rows = matched
+                    .into_iter()
+                    .skip(start)
+                    .take(end - start)
+                    .map(|vals| Row {
+                        values: plan
+                            .proj_indices
+                            .iter()
+                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                            .collect(),
+                    })
+                    .collect();
+                Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
+            }
+            CompiledAccess::FullScan {
+                ordered_reverse, ..
+            } => {
+                let active_preds = plan.preds.as_slice();
+                if let Some(reverse) = ordered_reverse {
+                    let mut skip = offset;
+                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
+                    let mut last_pk_val: Option<Value> = None;
+                    let mut has_more = false;
+                    if limit != Some(0) {
+                        view.walk_rows(
+                            RowScan {
+                                data: &plan.data_table,
+                                index: None,
+                                reverse: *reverse,
+                            },
+                            &mut |_, raw| {
+                                if let Some(iv) = IndexedRowView::parse(raw) {
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_indexed(active_preds, &iv, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = Some(iv.decode_col(plan.pk_idx)?);
+                                        }
+                                    }
+                                    let values = iv.decode_selected(&plan.proj_indices)?;
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                } else {
+                                    let vals = decode_positional_for_table(tbl, raw)?;
+                                    if !active_preds.is_empty()
+                                        && !matches_templates_slice(active_preds, &vals, params)?
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if skip > 0 {
+                                        skip -= 1;
+                                        return Ok(true);
+                                    }
+                                    if let Some(lim) = limit {
+                                        if out_rows.len() == lim {
+                                            has_more = true;
+                                            return Ok(false);
+                                        }
+                                        if out_rows.len() + 1 == lim {
+                                            last_pk_val = vals.get(plan.pk_idx).cloned();
+                                        }
+                                    }
+                                    let values = plan
+                                        .proj_indices
+                                        .iter()
+                                        .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                                        .collect();
+                                    out_rows.push(Row { values });
+                                    Ok(out_rows.len() < want)
+                                }
+                            },
+                        )?;
+                    }
+                    let next_cursor = if has_more {
+                        last_pk_val.as_ref().map(format_cursor_value)
+                    } else {
+                        None
+                    };
+                    return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
+                }
+                let mut matched: Vec<Vec<Value>> = Vec::new();
+                view.walk_rows(
+                    RowScan {
+                        data: &plan.data_table,
+                        index: None,
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if active_preds.is_empty()
+                            || matches_templates_slice(active_preds, &vals, params)?
+                        {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                sort_positional(&mut matched, &plan.order);
+                let start = offset.min(matched.len());
+                let end = limit.map_or(matched.len(), |l| {
+                    start.saturating_add(l).min(matched.len())
+                });
+                let next_cursor = if start < end && end < matched.len() {
+                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                } else {
+                    None
+                };
+                let rows = matched
+                    .into_iter()
+                    .skip(start)
+                    .take(end - start)
+                    .map(|vals| Row {
+                        values: plan
+                            .proj_indices
+                            .iter()
+                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                            .collect(),
+                    })
+                    .collect();
+                Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
+            }
         }
     }
 
@@ -1440,8 +2494,11 @@ impl Engine {
             plan,
             AccessPlan::PkLookup { .. }
                 | AccessPlan::PkMultiLookup { .. }
+                | AccessPlan::PkRangeScan { .. }
                 | AccessPlan::IndexScan { .. }
+                | AccessPlan::IndexRangeScan { .. }
                 | AccessPlan::IndexMultiScan { .. }
+                | AccessPlan::FullScan
         ) {
             return Ok(None);
         }
@@ -1546,6 +2603,7 @@ impl Engine {
                                 last_pk_val = Some(iv.decode_col(pk_idx)?);
                             }
                             let values = iv.decode_selected(&proj.indices)?;
+                            charge_row_mem(&values)?;
                             out_rows.push(Row { values });
                             Ok(out_rows.len() < want)
                         } else {
@@ -1566,7 +2624,9 @@ impl Engine {
                             if limit.is_some() {
                                 last_pk_val = vals.get(pk_idx).cloned();
                             }
-                            out_rows.push(proj.project(vals));
+                            let row = proj.project(vals);
+                            charge_row_mem(&row.values)?;
+                            out_rows.push(row);
                             Ok(out_rows.len() < want)
                         }
                     },
@@ -1587,7 +2647,262 @@ impl Engine {
             }));
         }
 
-        // 3. Collect positional Vec<Value> rows for PkMultiLookup, IndexMultiScan, or sorted IndexScan.
+        // 2a. Zero-RowMap streaming PkRangeScan / IndexRangeScan when order already matches ORDER BY.
+        if let AccessPlan::PkRangeScan {
+            start_key, end_key, ..
+        } = plan
+            && let Some(dir) = scan::traversal(tbl, &[], q)
+        {
+            let reverse = dir == SortOrder::Desc;
+            let mut skip = offset;
+            let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+            let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
+            let mut last_pk_val: Option<Value> = None;
+            let mut has_more = false;
+            if limit != Some(0) {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data_tbl,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !matches_preds_indexed(&preds, &iv)? {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = Some(iv.decode_col(pk_idx)?);
+                            }
+                            let values = iv.decode_selected(&proj.indices)?;
+                            charge_row_mem(&values)?;
+                            out_rows.push(Row { values });
+                            Ok(out_rows.len() < want)
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !matches_preds_slice(&preds, &vals)? {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = vals.get(pk_idx).cloned();
+                            }
+                            let row = proj.project(vals);
+                            charge_row_mem(&row.values)?;
+                            out_rows.push(row);
+                            Ok(out_rows.len() < want)
+                        }
+                    },
+                )?;
+            }
+            let next_cursor = if has_more {
+                last_pk_val.as_ref().map(format_cursor_value)
+            } else {
+                None
+            };
+            return Ok(Some(QueryResult::Rows {
+                columns: proj.columns,
+                rows: out_rows,
+                next_cursor,
+                affected: 0,
+                last_insert_id: None,
+            }));
+        }
+
+        if let AccessPlan::IndexRangeScan {
+            index_name,
+            prefix_len,
+            start_key,
+            end_key,
+            ..
+        } = plan
+            && let Some(dir) = index_satisfies_order(tbl, q, index_name, *prefix_len)
+        {
+            let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+            let reverse = dir == SortOrder::Desc;
+            let mut skip = offset;
+            let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+            let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
+            let mut last_pk_val: Option<Value> = None;
+            let mut has_more = false;
+            if limit != Some(0) {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data_tbl,
+                        index: Some(&idx_tbl),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut |_, raw| {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !matches_preds_indexed(&preds, &iv)? {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = Some(iv.decode_col(pk_idx)?);
+                            }
+                            let values = iv.decode_selected(&proj.indices)?;
+                            charge_row_mem(&values)?;
+                            out_rows.push(Row { values });
+                            Ok(out_rows.len() < want)
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !matches_preds_slice(&preds, &vals)? {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = vals.get(pk_idx).cloned();
+                            }
+                            let row = proj.project(vals);
+                            charge_row_mem(&row.values)?;
+                            out_rows.push(row);
+                            Ok(out_rows.len() < want)
+                        }
+                    },
+                )?;
+            }
+            let next_cursor = if has_more {
+                last_pk_val.as_ref().map(format_cursor_value)
+            } else {
+                None
+            };
+            return Ok(Some(QueryResult::Rows {
+                columns: proj.columns,
+                rows: out_rows,
+                next_cursor,
+                affected: 0,
+                last_insert_id: None,
+            }));
+        }
+
+        // 2b. Zero-RowMap streaming FullScan when no sort or PK order matches ORDER BY.
+        if matches!(plan, AccessPlan::FullScan) {
+            let ordered_reverse = if order.is_empty() {
+                Some(false)
+            } else if order.len() == 1 && order[0].0 == pk_idx {
+                Some(order[0].1 == SortOrder::Desc)
+            } else {
+                None
+            };
+            if let Some(reverse) = ordered_reverse {
+                let mut skip = offset;
+                let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
+                let mut last_pk_val: Option<Value> = None;
+                let mut has_more = false;
+                if limit != Some(0) {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data_tbl,
+                            index: None,
+                            reverse,
+                        },
+                        &mut |_, raw| {
+                            if let Some(iv) = IndexedRowView::parse(raw) {
+                                if !matches_preds_indexed(&preds, &iv)? {
+                                    return Ok(true);
+                                }
+                                if skip > 0 {
+                                    skip -= 1;
+                                    return Ok(true);
+                                }
+                                if let Some(lim) = limit
+                                    && out_rows.len() == lim
+                                {
+                                    has_more = true;
+                                    return Ok(false);
+                                }
+                                if limit.is_some() {
+                                    last_pk_val = Some(iv.decode_col(pk_idx)?);
+                                }
+                                let values = iv.decode_selected(&proj.indices)?;
+                                charge_row_mem(&values)?;
+                                out_rows.push(Row { values });
+                                Ok(out_rows.len() < want)
+                            } else {
+                                let vals = decode_positional_for_table(tbl, raw)?;
+                                if !matches_preds_slice(&preds, &vals)? {
+                                    return Ok(true);
+                                }
+                                if skip > 0 {
+                                    skip -= 1;
+                                    return Ok(true);
+                                }
+                                if let Some(lim) = limit
+                                    && out_rows.len() == lim
+                                {
+                                    has_more = true;
+                                    return Ok(false);
+                                }
+                                if limit.is_some() {
+                                    last_pk_val = vals.get(pk_idx).cloned();
+                                }
+                                let row = proj.project(vals);
+                                charge_row_mem(&row.values)?;
+                                out_rows.push(row);
+                                Ok(out_rows.len() < want)
+                            }
+                        },
+                    )?;
+                }
+                let next_cursor = if has_more {
+                    last_pk_val.as_ref().map(format_cursor_value)
+                } else {
+                    None
+                };
+                return Ok(Some(QueryResult::Rows {
+                    columns: proj.columns,
+                    rows: out_rows,
+                    next_cursor,
+                    affected: 0,
+                    last_insert_id: None,
+                }));
+            }
+        }
+
+        // 3. Collect positional Vec<Value> rows for PkMultiLookup, IndexMultiScan, or sorted scans.
         let mut matched: Vec<Vec<Value>> = Vec::new();
         match plan {
             AccessPlan::PkMultiLookup { key_vals } => {
@@ -1642,6 +2957,69 @@ impl Engine {
                     }
                 }
             }
+            AccessPlan::PkRangeScan {
+                start_key, end_key, ..
+            } => {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data_tbl,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if matches_preds_slice(&preds, &vals)? {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                start_key,
+                end_key,
+                ..
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data_tbl,
+                        index: Some(&idx_tbl),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if matches_preds_slice(&preds, &vals)? {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            AccessPlan::FullScan => {
+                view.walk_rows(
+                    RowScan {
+                        data: &data_tbl,
+                        index: None,
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let vals = decode_positional_for_table(tbl, raw)?;
+                        if matches_preds_slice(&preds, &vals)? {
+                            charge(size_of::<Vec<Value>>(), 0)?;
+                            matched.push(vals);
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
             _ => unreachable!(),
         }
 
@@ -1672,6 +3050,50 @@ impl Engine {
             last_insert_id: None,
         }))
     }
+}
+
+fn eval_covering_pred(
+    lhs: &Value,
+    tmpl: &PredTemplate,
+    params: &(impl ParamLookup + ?Sized),
+) -> Result<bool, HpqlError> {
+    match tmpl {
+        PredTemplate::Bin { op, rhs, .. } => {
+            let r = rhs.resolve(params)?;
+            Ok(is_truthy(&eval_binary_values(lhs, *op, r)?))
+        }
+        PredTemplate::IsNull { negated, .. } => {
+            let is_null = matches!(lhs, Value::Null);
+            Ok(if *negated { !is_null } else { is_null })
+        }
+        PredTemplate::InList {
+            negated, values, ..
+        } => {
+            if matches!(lhs, Value::Null) {
+                return Ok(false);
+            }
+            let mut saw_null = false;
+            for item in values {
+                let v = item.resolve(params)?;
+                if matches!(v, Value::Null) {
+                    saw_null = true;
+                    continue;
+                }
+                if values_equal(lhs, v) {
+                    return Ok(!*negated);
+                }
+            }
+            if *negated { Ok(!saw_null) } else { Ok(false) }
+        }
+    }
+}
+
+#[inline]
+fn charge_row_mem(values: &[Value]) -> Result<(), HpqlError> {
+    let bytes = size_of::<Row>()
+        + values.len().saturating_mul(size_of::<Value>())
+        + values.iter().map(super::heap_bytes).sum::<usize>();
+    charge(bytes, 1)
 }
 
 fn sort_positional(rows: &mut [Vec<Value>], order: &[(usize, SortOrder)]) {

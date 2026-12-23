@@ -433,10 +433,22 @@ impl<'a> IndexedRowView<'a> {
     #[inline]
     pub(crate) fn decode_selected(&self, indices: &[usize]) -> Result<Vec<Value>, HpqlError> {
         let mut out = Vec::with_capacity(indices.len());
+        self.decode_selected_into(indices, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes only the requested column indices into a reusable `Vec<Value>` buffer.
+    #[inline]
+    pub(crate) fn decode_selected_into(
+        &self,
+        indices: &[usize],
+        out: &mut Vec<Value>,
+    ) -> Result<(), HpqlError> {
+        out.clear();
         for &idx in indices {
             out.push(self.decode_col(idx)?);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Decodes every column up to `expected_cols`.

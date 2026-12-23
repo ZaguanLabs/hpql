@@ -223,11 +223,11 @@ pub(crate) fn unseal_block(
         decrypted = c.decrypt_page(offset, sealed)?;
         let (&flag, rest) = decrypted
             .split_first()
-            .ok_or_else(|| HpqlError::Storage("empty encrypted block".into()))?;
+            .ok_or_else(|| HpqlError::Corrupt("empty encrypted block".into()))?;
         (flag, rest)
     } else {
         if sealed.len() < 5 {
-            return Err(HpqlError::Storage("truncated data block".into()));
+            return Err(HpqlError::Corrupt("truncated data block".into()));
         }
         let flag = sealed[0];
         let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
@@ -237,7 +237,7 @@ pub(crate) fn unseal_block(
         hasher.update(&offset.to_le_bytes());
         hasher.update(body);
         if hasher.finalize() != expected_crc {
-            return Err(HpqlError::Storage(format!(
+            return Err(HpqlError::Corrupt(format!(
                 "data block checksum mismatch at offset {offset} (corruption detected)"
             )));
         }
@@ -246,7 +246,7 @@ pub(crate) fn unseal_block(
 
     let raw = if (flag & FLAG_LZ4) != 0 {
         lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Storage(format!("block LZ4 decompression failed: {e}")))?
+            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?
     } else {
         body.to_vec()
     };
@@ -322,7 +322,7 @@ impl KeyBuf {
 impl BlockData {
     pub(crate) fn parse(raw: Vec<u8>) -> Result<Self, HpqlError> {
         if raw.len() < 4 {
-            return Err(HpqlError::Storage(
+            return Err(HpqlError::Corrupt(
                 "corrupt block: missing restart count".into(),
             ));
         }
@@ -335,9 +335,9 @@ impl BlockData {
         ]) as usize;
         let restart_bytes = num_restarts
             .checked_mul(4)
-            .ok_or_else(|| HpqlError::Storage("corrupt block restart table".into()))?;
+            .ok_or_else(|| HpqlError::Corrupt("corrupt block restart table".into()))?;
         if restart_bytes > count_off {
-            return Err(HpqlError::Storage(
+            return Err(HpqlError::Corrupt(
                 "corrupt block: restart table overflow".into(),
             ));
         }
@@ -390,7 +390,7 @@ impl BlockData {
             let mid = lo + (hi - lo) / 2;
             let mid_key = self
                 .restart_key(mid)
-                .ok_or_else(|| HpqlError::Storage("corrupt block restart entry".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
             if mid_key <= target {
                 lo = mid;
             } else {
@@ -403,14 +403,14 @@ impl BlockData {
         while pos < self.data_end {
             let slice = &self.raw[pos..self.data_end];
             let (shared, rest) = decode_varint(slice)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let (unshared, rest) = decode_varint(rest)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let (vtag, rest) = decode_varint(rest)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
             if shared > key_buf.len() || rest.len() < unshared + vlen {
-                return Err(HpqlError::Storage("corrupt block entry bounds".into()));
+                return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
             let val_start = self.data_end - rest.len() + unshared;
@@ -450,7 +450,7 @@ impl BlockData {
                 let mid = lo + (hi - lo) / 2;
                 let mid_key = self
                     .restart_key(mid)
-                    .ok_or_else(|| HpqlError::Storage("corrupt block restart entry".into()))?;
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
                 if mid_key < prefix {
                     lo = mid;
                 } else {
@@ -465,14 +465,14 @@ impl BlockData {
         while pos < self.data_end {
             let slice = &self.raw[pos..self.data_end];
             let (shared, rest) = decode_varint(slice)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let (unshared, rest) = decode_varint(rest)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let (vtag, rest) = decode_varint(rest)
-                .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
             if shared > key_buf.len() || rest.len() < unshared + vlen {
-                return Err(HpqlError::Storage("corrupt block entry bounds".into()));
+                return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
             let val_start = self.data_end - rest.len() + unshared;
@@ -508,6 +508,96 @@ impl BlockData {
     ) -> Result<super::OptionalEntries, HpqlError> {
         let mut out = Vec::new();
         let _ = self.visit_prefix(prefix, &mut |k, v| {
+            out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Visits all entries in this block whose key lies in `[start_key, end_key)`.
+    /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
+    pub(crate) fn visit_range(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if self.num_restarts == 0 {
+            return Ok(true);
+        }
+        if let Some(end) = end_key
+            && start_key >= end
+        {
+            return Ok(false);
+        }
+        let start_restart = if start_key.is_empty() {
+            0
+        } else {
+            let mut lo = 0usize;
+            let mut hi = self.num_restarts;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_key = self
+                    .restart_key(mid)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
+                if mid_key < start_key {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        let mut pos = self.restart_pos(start_restart);
+        let mut key_buf = KeyBuf::new();
+        while pos < self.data_end {
+            let slice = &self.raw[pos..self.data_end];
+            let (shared, rest) = decode_varint(slice)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let (unshared, rest) = decode_varint(rest)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let (vtag, rest) = decode_varint(rest)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let vlen = vtag.saturating_sub(1);
+            if shared > key_buf.len() || rest.len() < unshared + vlen {
+                return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
+            }
+            key_buf.set_delta(shared, &rest[..unshared]);
+            let val_start = self.data_end - rest.len() + unshared;
+            let next_pos = val_start + vlen;
+
+            let cur_key = key_buf.as_slice();
+            if !start_key.is_empty() && cur_key < start_key {
+                pos = next_pos;
+                continue;
+            }
+            if let Some(end) = end_key
+                && cur_key >= end
+            {
+                return Ok(false);
+            }
+            let val = if vtag == 0 {
+                None
+            } else {
+                Some(&self.raw[val_start..next_pos])
+            };
+            if !visitor(cur_key, val)? {
+                return Ok(false);
+            }
+            pos = next_pos;
+        }
+        Ok(true)
+    }
+
+    /// Collects all entries in `[start_key, end_key)` in this block (for reverse iteration).
+    pub(crate) fn collect_range(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+    ) -> Result<super::OptionalEntries, HpqlError> {
+        let mut out = Vec::new();
+        let _ = self.visit_range(start_key, end_key, &mut |k, v| {
             out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
             Ok(true)
         })?;
@@ -549,11 +639,11 @@ impl ReusableBlockCursor {
             decrypted = c.decrypt_page(offset, sealed)?;
             let (&flag, rest) = decrypted
                 .split_first()
-                .ok_or_else(|| HpqlError::Storage("empty encrypted block".into()))?;
+                .ok_or_else(|| HpqlError::Corrupt("empty encrypted block".into()))?;
             (flag, rest)
         } else {
             if sealed.len() < 5 {
-                return Err(HpqlError::Storage("truncated data block".into()));
+                return Err(HpqlError::Corrupt("truncated data block".into()));
             }
             let flag = sealed[0];
             let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
@@ -563,7 +653,7 @@ impl ReusableBlockCursor {
             hasher.update(&offset.to_le_bytes());
             hasher.update(body);
             if hasher.finalize() != expected_crc {
-                return Err(HpqlError::Storage(format!(
+                return Err(HpqlError::Corrupt(format!(
                     "data block checksum mismatch at offset {offset} (corruption detected)"
                 )));
             }
@@ -577,19 +667,19 @@ impl ReusableBlockCursor {
         self.raw.clear();
         if (flag & FLAG_LZ4) != 0 {
             if body.len() < 4 {
-                return Err(HpqlError::Storage("truncated LZ4 block header".into()));
+                return Err(HpqlError::Corrupt("truncated LZ4 block header".into()));
             }
             let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
             self.raw.resize(raw_len, 0);
             let n = lz4_flex::block::decompress_into(&body[4..], &mut self.raw)
-                .map_err(|e| HpqlError::Storage(format!("block LZ4 decompression failed: {e}")))?;
+                .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?;
             self.raw.truncate(n);
         } else {
             self.raw.extend_from_slice(body);
         }
 
         if self.raw.len() < 4 {
-            return Err(HpqlError::Storage("corrupt block: missing trailer".into()));
+            return Err(HpqlError::Corrupt("corrupt block: missing trailer".into()));
         }
         let n = self.raw.len();
         let num_restarts = u32::from_le_bytes([
@@ -600,9 +690,9 @@ impl ReusableBlockCursor {
         ]) as usize;
         let restarts_bytes = num_restarts
             .checked_mul(4)
-            .ok_or_else(|| HpqlError::Storage("corrupt block: restart count overflow".into()))?;
+            .ok_or_else(|| HpqlError::Corrupt("corrupt block: restart count overflow".into()))?;
         if restarts_bytes + 4 > n {
-            return Err(HpqlError::Storage(
+            return Err(HpqlError::Corrupt(
                 "corrupt block: restart table out of bounds".into(),
             ));
         }
@@ -624,9 +714,9 @@ impl ReusableBlockCursor {
         let (shared, rest) = decode_varint(slice)
             .ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
         let (unshared, rest) =
-            decode_varint(rest).ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+            decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
         let (vtag, rest) =
-            decode_varint(rest).ok_or_else(|| HpqlError::Storage("corrupt block varint".into()))?;
+            decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
         let vlen = vtag.saturating_sub(1);
         if shared > self.cur_key.len() || rest.len() < unshared + vlen {
             return Err(HpqlError::Storage("corrupt block entry bounds".into()));

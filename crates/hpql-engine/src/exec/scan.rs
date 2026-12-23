@@ -3,11 +3,13 @@
 use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Row, SortOrder, TableDef, Value};
 use hpql_lang::ast::{BinOp, Expr, GetQuery, SelectItem};
-use hpql_storage::RowScan;
+use hpql_storage::{RowRangeScan, RowScan};
 
+use super::row_codec::IndexedRowView;
 use super::{
-    AccessPlan, Engine, Params, QueryResult, RowMap, Session, decode_row_for_table,
-    expr_has_subquery, has_aggregates, now_micros, qualifier_matches_table, qualify_base_rows,
+    AccessPlan, Engine, Params, QueryResult, RowMap, Session, decode_positional_for_table,
+    decode_row_for_table, expr_has_subquery, has_aggregates, now_micros, qualifier_matches_table,
+    qualify_base_rows,
 };
 
 fn flip_order(order: SortOrder) -> SortOrder {
@@ -112,10 +114,94 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
         return None;
     }
     match plan {
-        AccessPlan::IndexScan { ordered, .. } => *ordered,
+        AccessPlan::IndexScan { ordered, .. }
+        | AccessPlan::PkRangeScan { ordered, .. }
+        | AccessPlan::IndexRangeScan { ordered, .. } => *ordered,
         AccessPlan::FullScan => traversal(table, &[], q),
         _ => None,
     }
+}
+
+pub(super) struct MinMaxSpec {
+    pub(super) column: String,
+    pub(super) col_idx: usize,
+    pub(super) index_name: Option<String>,
+    pub(super) reverse: bool,
+}
+
+/// Detects an unfiltered `SELECT MIN(col)` or `SELECT MAX(col)` that can be answered in O(1)
+/// by reading the first non-null key from the primary key or a non-partial secondary index.
+pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> {
+    let [
+        SelectItem::Expr {
+            expr:
+                Expr::FuncCall {
+                    name,
+                    distinct: false,
+                    args,
+                },
+            alias,
+        },
+    ] = q.select.as_slice()
+    else {
+        return None;
+    };
+    let is_max = if name.eq_ignore_ascii_case("max") {
+        true
+    } else if name.eq_ignore_ascii_case("min") {
+        false
+    } else {
+        return None;
+    };
+    let [Expr::Col(col)] = args.as_slice() else {
+        return None;
+    };
+    if q.filter.is_some()
+        || table.ttl_column.is_some()
+        || q.near.is_some()
+        || q.for_update
+        || !q.joins.is_empty()
+        || !q.group_by.is_empty()
+        || q.having.is_some()
+        || q.after.is_some()
+        || !q.order_by.is_empty()
+        || !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref())
+    {
+        return None;
+    }
+    let col_idx = table.columns.iter().position(|c| c.name == col.name)?;
+    let col_def = &table.columns[col_idx];
+    if !super::is_ordered_column_type(&col_def.col_type) {
+        return None;
+    }
+    let out_col = alias
+        .clone()
+        .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
+    if col_def.primary_key {
+        return Some(MinMaxSpec {
+            column: out_col,
+            col_idx,
+            index_name: None,
+            reverse: is_max,
+        });
+    }
+    for idx in Engine::all_indexes(table) {
+        if idx.where_sql.is_some() {
+            continue;
+        }
+        if let Some((first_col, idx_ord)) = idx.columns.first()
+            && first_col == &col.name
+        {
+            let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
+            return Some(MinMaxSpec {
+                column: out_col,
+                col_idx,
+                index_name: Some(idx.name),
+                reverse,
+            });
+        }
+    }
+    None
 }
 
 pub(super) fn count_column<'a>(
@@ -143,7 +229,11 @@ pub(super) fn count_column<'a>(
         || q.filter.as_ref().is_some_and(expr_has_subquery)
         || !matches!(
             plan,
-            AccessPlan::FullScan | AccessPlan::IndexScan { .. } | AccessPlan::IndexMultiScan { .. }
+            AccessPlan::FullScan
+                | AccessPlan::IndexScan { .. }
+                | AccessPlan::IndexMultiScan { .. }
+                | AccessPlan::PkRangeScan { .. }
+                | AccessPlan::IndexRangeScan { .. }
         )
         || q.near.is_some()
         || q.for_update
@@ -159,6 +249,67 @@ pub(super) fn count_column<'a>(
 }
 
 impl Engine {
+    pub(super) fn table_minmax(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        spec: &MinMaxSpec,
+    ) -> Result<QueryResult, HpqlError> {
+        let mut result = Value::Null;
+        if q.limit != Some(0) && q.offset.unwrap_or_default() == 0 {
+            let view = session.view(self);
+            let data = Self::data_table_name(&session.database, &tbl.name);
+            let idx_name;
+            let index = if let Some(name) = &spec.index_name {
+                idx_name = Self::idx_table_name(&session.database, &tbl.name, name);
+                Some((idx_name.as_str(), &[][..]))
+            } else {
+                None
+            };
+            view.walk_rows(
+                RowScan {
+                    data: &data,
+                    index,
+                    reverse: spec.reverse,
+                },
+                &mut |_, raw| {
+                    let val = if let Some(iv) = IndexedRowView::parse(raw) {
+                        iv.decode_col(spec.col_idx)?
+                    } else {
+                        decode_positional_for_table(tbl, raw)?
+                            .get(spec.col_idx)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    if matches!(val, Value::Null) {
+                        // In `reverse` order for MAX on an ASC index (or MIN on DESC), NULLs sit
+                        // at the opposite end, so seeing NULL on the first entry means all NULLs.
+                        if spec.index_name.is_some() && spec.reverse {
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                    result = val;
+                    Ok(false)
+                },
+            )?;
+        }
+        let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
+            vec![]
+        } else {
+            vec![Row {
+                values: vec![result],
+            }]
+        };
+        Ok(QueryResult::Rows {
+            columns: vec![spec.column.clone()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
     pub(super) fn table_count(
         &self,
         session: &Session,
@@ -266,6 +417,38 @@ impl Engine {
                     walk(Some((&index, prefix)))?;
                 }
             }
+            AccessPlan::PkRangeScan {
+                start_key, end_key, ..
+            } => {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    visit,
+                )?;
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                start_key,
+                end_key,
+                ..
+            } => {
+                let index = Self::idx_table_name(&session.database, &tbl.name, index_name);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: Some(&index),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    visit,
+                )?;
+            }
             _ => unreachable!("expected scan plan"),
         }
         Ok(())
@@ -284,7 +467,11 @@ impl Engine {
     ) -> Result<Option<Vec<RowMap>>, HpqlError> {
         if !matches!(
             plan,
-            AccessPlan::IndexScan { .. } | AccessPlan::IndexMultiScan { .. } | AccessPlan::FullScan
+            AccessPlan::IndexScan { .. }
+                | AccessPlan::IndexMultiScan { .. }
+                | AccessPlan::PkRangeScan { .. }
+                | AccessPlan::IndexRangeScan { .. }
+                | AccessPlan::FullScan
         ) || q.for_update
             || (q.joins.is_empty() && q.group_by.is_empty() && !has_aggregates(&q.select))
         {
@@ -357,6 +544,7 @@ impl Engine {
         Ok(Some(rows))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn read_page(
         &self,
         session: &Session,
@@ -375,69 +563,108 @@ impl Engine {
             return Self::scan_table_rows_window(view, db, tbl, skip, take);
         }
         let data = Self::data_table_name(db, &tbl.name);
-        let index_name;
-        let prefix;
-        let index = if let AccessPlan::IndexScan {
-            index_name: name,
-            prefix_vals,
-            ..
-        } = plan
-        {
-            index_name = Self::idx_table_name(db, &tbl.name, name);
-            let idx_orders = Self::index_column_orders(tbl, name);
-            prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
-            Some((index_name.as_str(), prefix.as_slice()))
-        } else {
-            None
-        };
         let now = now_micros();
         let mut rows = Vec::with_capacity(take.min(32));
         let mut sub_cache = super::subquery::SubqueryCache::default();
-        view.walk_rows(
-            RowScan {
-                data: &data,
-                index,
-                reverse,
-            },
-            &mut |_, raw| {
-                if skip > 0 && q.filter.is_none() && tbl.ttl_column.is_none() {
-                    skip -= 1;
-                    return Ok(true);
-                }
-                let mut row = decode_row_for_table(tbl, raw)?;
-                if Self::is_expired(tbl, &row, now) {
-                    return Ok(true);
-                }
-                if q.alias.is_some() {
-                    qualify_base_rows(
-                        std::slice::from_mut(&mut row),
-                        &tbl.name,
-                        q.alias.as_deref(),
-                        None,
-                    )?;
-                }
-                if let Some(filter) = &q.filter
-                    && !self.eval_filter(
-                        session,
-                        tbl,
-                        filter,
-                        &row,
-                        params,
-                        q.allow_scan,
-                        Some(&mut sub_cache),
-                    )?
-                {
-                    return Ok(true);
-                }
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    charge(size_of::<RowMap>(), 0)?;
-                    rows.push(row);
-                }
-                Ok(rows.len() < take)
-            },
-        )?;
+        let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+            if skip > 0 && q.filter.is_none() && tbl.ttl_column.is_none() {
+                skip -= 1;
+                return Ok(true);
+            }
+            let mut row = decode_row_for_table(tbl, raw)?;
+            if Self::is_expired(tbl, &row, now) {
+                return Ok(true);
+            }
+            if q.alias.is_some() {
+                qualify_base_rows(
+                    std::slice::from_mut(&mut row),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                )?;
+            }
+            if let Some(filter) = &q.filter
+                && !self.eval_filter(
+                    session,
+                    tbl,
+                    filter,
+                    &row,
+                    params,
+                    q.allow_scan,
+                    Some(&mut sub_cache),
+                )?
+            {
+                return Ok(true);
+            }
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                charge(size_of::<RowMap>(), 0)?;
+                rows.push(row);
+            }
+            Ok(rows.len() < take)
+        };
+        match plan {
+            AccessPlan::PkRangeScan {
+                start_key, end_key, ..
+            } => {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                start_key,
+                end_key,
+                ..
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: Some(&idx_tbl),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::IndexScan {
+                index_name: name,
+                prefix_vals,
+                ..
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, name);
+                let idx_orders = Self::index_column_orders(tbl, name);
+                let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
+                view.walk_rows(
+                    RowScan {
+                        data: &data,
+                        index: Some((&idx_tbl, &prefix)),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            _ => {
+                view.walk_rows(
+                    RowScan {
+                        data: &data,
+                        index: None,
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+        }
         Ok(rows)
     }
 }

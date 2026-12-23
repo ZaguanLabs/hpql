@@ -12,8 +12,8 @@ mod transaction;
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
 pub use eval::{Params, RowMap};
 pub use exec::{
-    BulkUniqueTracker, CompiledGet, Engine, FtsHit, ParamLookup, PreparedTraverseI64, QueryResult,
-    Session, StreamingBulkBatch, statement_has_for_update,
+    BulkUniqueTracker, CompiledGet, Engine, FtsHit, FtsQueryMode, FtsSearchOptions, ParamLookup,
+    PreparedTraverseI64, QueryResult, Session, StreamingBulkBatch, statement_has_for_update,
 };
 
 #[cfg(test)]

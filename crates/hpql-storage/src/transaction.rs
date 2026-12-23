@@ -356,6 +356,24 @@ impl ReadView for Transaction {
         })
     }
 
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let source = scan.index.unwrap_or(scan.data);
+        if self.changes.contains_key(source) || self.changes.contains_key(scan.data) {
+            return scan.materialized(self, visitor);
+        }
+        self.track(Read::Prefix(source.into(), Vec::new()))?;
+        self.snapshot.walk_rows_range(scan, &mut |key, raw| {
+            if scan.index.is_some() {
+                self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+            }
+            visitor(key, raw)
+        })
+    }
+
     fn walk_prefix_raw(
         &self,
         table: &str,

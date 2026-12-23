@@ -119,8 +119,8 @@ type_spec       = "bool" | "i16" | "i32" | "u32" | "i64" | "f64" | "bytes" | "uu
 col_constraint  = "PRIMARY" "KEY"
                 | "UNIQUE"
                 | "DEFAULT" default_literal
-                | "CHECK" "(" expr ")"
                 | "REFERENCES" ident "(" ident ")" { fk_action } ;
+(* Note: CHECK constraints are not supported; enforce invariants in application code or column types/enums. *)
 
 default_literal = "NULL" | "TRUE" | "FALSE" | [ "-" ] int_lit | string_lit ;
 

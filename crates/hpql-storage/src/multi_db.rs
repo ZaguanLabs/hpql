@@ -541,6 +541,14 @@ impl ReadView for MultiSnapshot {
         self.with_view(scan.data, |v| v.walk_rows(scan, visitor))
     }
 
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.with_view(scan.data, |v| v.walk_rows_range(scan, visitor))
+    }
+
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
         self.with_view(table, |v| v.row_count(table))
     }
@@ -637,6 +645,16 @@ impl ReadView for MultiDbStorage {
         self.inner
             .store_for_table(scan.data, true)?
             .walk_rows(scan, visitor)
+    }
+
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.inner
+            .store_for_table(scan.data, true)?
+            .walk_rows_range(scan, visitor)
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {

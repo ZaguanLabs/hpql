@@ -283,10 +283,10 @@ impl KeyIndex {
             return if data.is_empty() {
                 Ok(Self::empty())
             } else {
-                Err(HpqlError::Storage("corrupt empty key index".into()))
+                Err(HpqlError::Corrupt("corrupt empty key index".into()))
             };
         }
-        let err = || HpqlError::Storage("corrupt packed key index stream".into());
+        let err = || HpqlError::Corrupt("corrupt packed key index stream".into());
         let mut restarts = Vec::with_capacity(num_blocks.div_ceil(KEY_INDEX_STRIDE));
         let mut pos = 0usize;
         let mut prev_len = 0usize;
@@ -668,6 +668,28 @@ impl TableSegment {
             heap_buf.as_slice()
         };
         self.keys.block_range_for_prefix(prefix, Some(end_slice))
+    }
+
+    /// Returns `(start_block, end_block)` covering all keys in `[start_key, end_key)`.
+    #[inline]
+    pub(crate) fn block_range_for_bounds(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+    ) -> (usize, usize) {
+        if self.keys.num_blocks == 0 {
+            return (0, 0);
+        }
+        if let Some(end) = end_key
+            && start_key >= end
+        {
+            return (0, 0);
+        }
+        if start_key.is_empty() {
+            let end = end_key.map_or(self.keys.num_blocks, |e| self.keys.lower_bound(e));
+            return (0, end);
+        }
+        self.keys.block_range_for_prefix(start_key, end_key)
     }
 }
 
@@ -1424,7 +1446,7 @@ pub(crate) fn decode_manifest(input: &[u8]) -> Result<Vec<std::sync::Arc<Segment
 
 #[allow(clippy::too_many_lines)]
 fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
-    let err = || HpqlError::Storage("corrupt packed database manifest".into());
+    let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
     let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
     input = rest;
     let mut segments = Vec::with_capacity(seg_count);
@@ -1518,7 +1540,7 @@ fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
 
 #[allow(clippy::too_many_lines)]
 fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, HpqlError> {
-    let err = || HpqlError::Storage("corrupt packed database manifest".into());
+    let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
     let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
     input = rest;
     let mut segments = Vec::with_capacity(seg_count);

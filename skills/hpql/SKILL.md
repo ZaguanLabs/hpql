@@ -27,7 +27,7 @@ license: Apache-2.0
 
 ## 1. Core Rules (Never Violate)
 
-1. **Index-First by Default:** `GET`, `UPDATE`, and `DELETE` MUST filter on a `PRIMARY KEY`, `UNIQUE`, `INDEX` leading column (supports composite prefixes & `IN (...)` multi-lookups), or `VECTOR INDEX` (`NEAR`). Unindexed queries fail fast in `strict` mode unless you explicitly opt in with `SCAN` (or disable per session with `SET strict_indexes = false;` for ORM workloads).
+1. **Index-First by Default:** `GET`, `UPDATE`, and `DELETE` MUST filter on a `PRIMARY KEY` (exact, `IN`, or range `<`/`<=`/`>`/`>=`/`BETWEEN`), `UNIQUE`, `INDEX` leading column (supports composite prefixes, trailing `IN (...)` multi-lookups, trailing range scans `<`/`<=`/`>`/`>=`/`BETWEEN`, and partial-index `WHERE col IS NOT NULL` scans), or `VECTOR INDEX` (`NEAR`). Unindexed queries fail fast in `strict` mode unless you explicitly opt in with `SCAN` (or disable per session with `SET strict_indexes = false;` for ORM workloads). Unfiltered `SELECT MIN(col)` / `SELECT MAX(col)` on PK or leading index columns execute in O(1) (`TABLE_MIN_MAX`).
 2. **Non-Null by Default:** Columns are `NOT NULL` unless suffixed with `?` (e.g., `bio str?`).
 3. **Always Bind `$params`:** Never interpolate untrusted user input into HPQL strings—always use `$param` bindings in SDK calls.
 4. **Encryption at Rest & Checksums:** For `hpqld` servers, encryption is mandatory — generate a 256-bit key (`hpql keygen master.key`), pass `--key-file`, never commit key files, and supply daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`). For local `hpql-embedded` databases, choose **unencrypted (`HPQLPK1`)** for disposable caches/code indexers (still protected by per-block/manifest/superblock/WAL CRC32C checksums + A/B superblocks) or **encrypted (`HPQLPKE1`)** (`XChaCha20-Poly1305` + raw key or per-file salted `Argon2id` passphrase) for sensitive local stores. Both modes fail closed on corruption, wrong keys, or cross-mode opens.
@@ -353,36 +353,45 @@ Use `hpql-embedded` when an application wants a fast, single-file local database
 ### Dependency & Architecture Guarantees
 - Add `hpql-embedded` to `Cargo.toml` (100% `#![forbid(unsafe_code)]`, zero C dependencies, no `tokio`/`rustls`/`clap`).
 - Storage engine: single-file block-compressed LSM (`PackedStorage`) with LZ4 blocks (8 KiB data/FTS, 4 KiB secondary indexes), prefix-compressed `KeyIndex` + 4 B/block contiguous `BlockDirectory`, compact `MANIFEST_V2`, 4-shard Clock `RowCache` + `BlockCache`, and clean-close WAL checkpointing.
-- Integrity & recovery: per-block, per-WAL-frame, manifest, and A/B ping-pong superblock **CRC32C** even in unencrypted `HPQLPK1` mode; optional **`XChaCha20-Poly1305` AEAD** + per-file salted **`Argon2id`** in `HPQLPKE1` mode. Fails closed on 1-bit corruption, mid-WAL tampering, wrong keys/passphrases, or unencrypted/encrypted mode mismatches, while automatically truncating torn trailing WAL bytes and falling back across A/B superblocks on crash.
+- Integrity & recovery: per-block, per-WAL-frame, manifest, and A/B ping-pong superblock **CRC32C** even in unencrypted `HPQLPK1` mode; optional **`XChaCha20-Poly1305` AEAD** + per-file salted **`Argon2id`** in `HPQLPKE1` mode. Physical corruption, checksum mismatch, truncation, and decompression failures return typed **`Error::Corrupt(String)`** (distinct from transient I/O or lock errors in `Error::Storage`), while automatically truncating torn trailing WAL bytes and falling back across A/B superblocks on crash.
 
 ### Opening a Local Database
 ```rust
 use hpql_embedded::{Database, EncryptionKey, OpenOptions, StorageDurability};
 
 // 1. Unencrypted local file (fastest for disposable local caches / code indexes; still CRC32C-checked)
-let mut db = OpenOptions::new()
+let db = OpenOptions::new()
     .unencrypted()
     .cache_bytes(4 * 1024 * 1024)       // 0 for write-only build processes; 3–4 MiB for query processes
     .search_cache_bytes(0)              // set > 0 only when using structured `SEARCH` vector+lexical scopes
     .durability(StorageDurability::Normal) // Full (fsync/tx), Normal (OS-buffered WAL + fsync on segment/close), None
     .open("index.hpqldb")?;
 
-// 2. Authenticated encrypted file (`HPQLPKE1`) via 256-bit key, key file, or Argon2id passphrase
+// 2. Concurrent multi-process read-only reader (no exclusive OS flock; coexists with 0 or 1 writer!)
+let reader = OpenOptions::new()
+    .unencrypted()
+    .read_only(true)
+    .cache_bytes(4 * 1024 * 1024)
+    .open("index.hpqldb")?;
+// Pick up new writer WAL commits, flushed segments, or post-compaction inode replacements:
+if reader.refresh_snapshot()? { /* catalog & snapshot refreshed */ }
+
+// 3. Authenticated encrypted file (`HPQLPKE1`) via 256-bit key, key file, or Argon2id passphrase
 let key = EncryptionKey::generate();
 let enc_db = Database::open_encrypted("vault.hpqldb", &key)?;
 let keyfile_db = Database::open_with_key_file("vault.hpqldb", "master.key")?;
 let pass_db = Database::open_with_passphrase("vault.hpqldb", "strong-passphrase")?;
 
-// 3. Ephemeral in-memory database (tests / scratch)
+// 4. Ephemeral in-memory database (tests / scratch)
 let mem_db = Database::in_memory()?;
 ```
 
-### Cold Bulk Indexing (`BulkLoader` + `compact`)
-For large initial builds, open with `.cache_bytes(0).search_cache_bytes(0)` and stream positional rows into `db.bulk_loader()` with bounded chunks (~1.2 MiB) so peak RSS stays ~11–14 MiB even on 800k+ row corpora:
+### Cold Bulk Indexing (`BulkLoader`, `OwnedBulkLoader`, `checkpoint` & Online `compact`)
+For large initial builds, open with `.cache_bytes(0).search_cache_bytes(0)` and stream positional rows into `db.bulk_loader()` (or `arc_db.bulk_loader_owned()` for `'static + Send` producer-consumer writer threads) with bounded chunks (~1.2 MiB) so peak RSS stays ~11–14 MiB even on 800k+ row corpora:
 ```rust
 use hpql_core::Value;
 
-let mut loader = db.bulk_loader();
+let mut loader = db.bulk_loader(); // or `arc_db.bulk_loader_owned()` across threads
 for sym in stream_symbols() {
     loader.push("symbols", vec![
         Value::I64(sym.rowid),
@@ -395,11 +404,12 @@ for sym in stream_symbols() {
     }
 }
 loader.finish()?;   // releases bulk arenas, publishes one atomic manifest + A/B superblock flip
-db.compact()?;      // merges chunks into 1 optimal single-segment file via atomic rename
+db.checkpoint()?;   // flushes any pending WAL and fsyncs durably
+db.compact()?;      // online interior-mutable `&self` compaction (works on `Arc<Database>`; preserves PreparedStatements & exclusive lock!)
 ```
 
-### Incremental Transactional Updates (e.g., 1-File Re-Index)
-Always prepare `DELETE` statements once, wrap delete + re-insert in `db.transaction(...)` (or `db.transaction_with_retry(16, ...)` for multi-threaded writers), and prefer `execute_prepared_1` + `bulk_insert_positional`:
+### Incremental Transactional Updates & Batch PK Updates
+Always prepare `DELETE`/`GET` statements once, wrap mutations in `db.transaction(...)` (or `db.transaction_with_retry(16, ...)` for multi-threaded writers), and prefer `execute_prepared_1`, `bulk_insert_positional`, and `bulk_update_by_pk`:
 ```rust
 let del_rels = db.prepare("DELETE relationships WHERE source_file_path = $f;")?;
 let del_syms = db.prepare("DELETE symbols WHERE file_path = $f;")?;
@@ -409,14 +419,22 @@ db.transaction(|tx| {
     tx.execute_prepared_1(&del_syms, "f", Value::Str(file_path.clone()))?;
     tx.bulk_insert_positional("symbols", new_symbol_rows)?;
     tx.bulk_insert_positional("relationships", new_rel_rows)?;
+    // Batch-update specific columns by PK (zero RowMap, only touches affected indexes/FTS):
+    tx.bulk_update_by_pk("files", &["mtime", "content_hash"], file_updates)?;
+    // Transactions also support fast compiled reads & streaming:
+    // `tx.query_prepared_1(...)`, `tx.query_prepared_args(...)`, `tx.query_each(...)`
     Ok(())
 })?;
 ```
 
-### Low-Latency Queries, Persistent Full-Text Search & Native Graph Traversal
-- **Pre-compiled single-table `GET`s**: `db.prepare(...)` compiles eligible PK and covering/secondary index queries into zero-parse `CompiledGet` plans. Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` to avoid `HashMap` parameter allocations.
-- **Covering + Partial Indexes**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add `WHERE col IS NOT NULL` on sparse nullable indexes to shrink index size and speed up writes.
-- **Persistent Code-Aware BM25F Full-Text Search**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...)` in DDL and query with `db.fts_search("symbols", "idx", "parse tree*", 25)?`. Splits `camelCase`/`PascalCase`/`snake_case`, supports multi-term AND + `prefix*` queries, stays incrementally updated on DML, and persists directly in the `.hpqldb` file with zero rebuild on reopen.
-- **Zero-JSON Integer Graph BFS**: Pre-compile with `db.prepare_traverse_i64("relationships", "source_symbol_id", "target_rowid", Some("relationship_type"))?` and execute via `db.execute_traverse_i64(&plan, start_rowid, Some("calls"), 2, 8, 32)?`.
+### Low-Latency Queries, Streaming Scans, Persistent Full-Text Search & Native Graph Traversal
+- **Pre-compiled single-table `GET`s & Range Scans**: `db.prepare(...)` compiles eligible PK lookups, PK/index range scans (`<`, `<=`, `>`, `>=`, `BETWEEN`), covering/partial/secondary index scans, and zero-`RowMap` `FullScan`s into `CompiledGet` plans. Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` (or inside `tx`) to avoid `HashMap` parameter allocations.
+- **O(1)-Memory Streaming `query_each`**: Use `db.query_each(&stmt, &params, |row| { ... Ok(ControlFlow::Continue(())) })` (plus `query_each_1`, `query_each_args`, and `tx.query_each*`) to stream large full/range/index scans with zero intermediate `Vec<Row>` allocation and early termination via `ControlFlow::Break(())`.
+- **Covering + Partial Indexes & O(1) `MIN`/`MAX`**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add `WHERE col IS NOT NULL` on sparse nullable indexes (also usable for 0-equality `WHERE col IS NOT NULL` scans and `TRAVERSE`/`prepare_traverse_i64`!). Unfiltered `SELECT MIN(id)` / `SELECT MAX(id)` execute in O(1) (`TABLE_MIN_MAX`).
+- **Persistent Code-Aware BM25F Full-Text Search**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...)` on `i32`/`i64` PK tables (validated at DDL time). Splits ASCII & Unicode `camelCase`/`PascalCase`/`snake_case` + indexes 1-char exact identifiers, uses real corpus stats (`N`, `avgdl`) with uncapped postings by default, and supports:
+  - `db.fts_search("symbols", "idx", "parse tree*", 25)?` (multi-term AND + `prefix*`)
+  - `db.fts_search_with_options("symbols", "idx", "http json", FtsSearchOptions::new(25).mode(FtsQueryMode::Or { min_should_match: 1 }))?`
+  - `db.fts_search_rows("symbols", "idx", "parse", FtsSearchOptions::new(20), Some("lang = $l"), &params! { "l" => "rust" }, &["id", "name"])?` (single-pass rank-order filter pushdown + selective column projection!)
+- **Zero-JSON Integer Graph BFS**: Pre-compile with `db.prepare_traverse_i64("relationships", "source_symbol_id", "target_rowid", Some("relationship_type"))?` (supports covering and `WHERE <endpoint> IS NOT NULL` partial indexes!) and execute via `db.execute_traverse_i64(&plan, start_rowid, Some("calls"), 2, 8, 32)?`.
 - **Typed Deserialization & Scalar Lookups**: Use `db.query_as::<T>(...)`, `db.query_one::<T>(...)`, `db.query_scalar::<T>(...)`, and `db.query_prepared_as::<T>(...)` / `query_prepared_scalar::<T>(...)` (plus `params! { "k" => v }`).
-- **Concurrency**: `Database` is `Send + Sync`; share `Arc<Database>` across threads for concurrent lock-free snapshot reads and serialized MVCC writes with `transaction_with_retry`.
+- **Concurrency**: `Database` is `Send + Sync`; share `Arc<Database>` across threads for concurrent lock-free snapshot reads, online `compact(&self)`, and serialized MVCC writes with `transaction_with_retry`, or open multiple OS processes with `OpenOptions::read_only(true)` + `refresh_snapshot()`.

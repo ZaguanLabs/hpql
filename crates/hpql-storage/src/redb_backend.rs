@@ -934,6 +934,65 @@ impl ReadView for redb::ReadTransaction {
         Ok(())
     }
 
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        if let Some(end) = scan.end_key
+            && scan.start_key >= end
+        {
+            return Ok(());
+        }
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(scan.data);
+        let data = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let index;
+        let source = if let Some(table) = scan.index {
+            let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+            index = match self.open_table(def) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(e) => return Err(HpqlError::Storage(e.to_string())),
+            };
+            &index
+        } else {
+            &data
+        };
+        let bounds = (
+            Included(scan.start_key),
+            scan.end_key.map_or(Unbounded, Excluded),
+        );
+        let mut entries = source
+            .range::<&[u8]>(bounds)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        while let Some(entry) = if scan.reverse {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
+            charge(0, 1)?;
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if scan.index.is_some() {
+                let pk_bytes = crate::index_value_pk(v.value());
+                if let Some(raw) = data
+                    .get(pk_bytes)
+                    .map_err(|e| HpqlError::Storage(e.to_string()))?
+                    && !visitor(pk_bytes, raw.value())?
+                {
+                    break;
+                }
+            } else if !visitor(k.value(), v.value())? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn scan_index_lookup(
         &self,
         index_table: &str,
@@ -1114,6 +1173,14 @@ impl ReadView for RedbStorage {
 
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
         self.read()?.walk_rows(scan, visitor)
+    }
+
+    fn walk_rows_range(
+        &self,
+        scan: crate::RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.read()?.walk_rows_range(scan, visitor)
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {

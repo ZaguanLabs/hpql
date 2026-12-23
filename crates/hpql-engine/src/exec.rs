@@ -17,11 +17,11 @@ mod subquery;
 mod traverse;
 pub(crate) mod vector;
 pub use fast_read::{CompiledGet, ParamLookup};
-pub use fts::FtsHit;
+pub use fts::{FtsHit, FtsQueryMode, FtsSearchOptions};
 pub use snapshot::Snapshot;
 pub use traverse::PreparedTraverseI64;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -160,10 +160,22 @@ enum AccessPlan {
     PkMultiLookup {
         key_vals: Vec<Value>,
     },
+    PkRangeScan {
+        start_key: Vec<u8>,
+        end_key: Option<Vec<u8>>,
+        ordered: Option<SortOrder>,
+    },
     IndexScan {
         index_name: String,
         ordered: Option<SortOrder>,
         prefix_vals: Vec<Value>,
+    },
+    IndexRangeScan {
+        index_name: String,
+        prefix_len: usize,
+        start_key: Vec<u8>,
+        end_key: Option<Vec<u8>>,
+        ordered: Option<SortOrder>,
     },
     IndexMultiScan {
         index_name: String,
@@ -753,6 +765,43 @@ impl Engine {
     /// Returns `(database_name, reason)` for any quarantined/degraded databases.
     pub fn degraded_databases(&self) -> Vec<(String, String)> {
         self.storage.degraded_databases()
+    }
+
+    /// Reloads catalog metadata and clears cached table definitions after an external
+    /// storage snapshot refresh (e.g. a concurrent read-only reader refreshing after DDL).
+    pub fn reload_catalog(&self) -> Result<(), HpqlError> {
+        let catalog = Catalog::load(self.storage.as_ref())?;
+        let generation = Catalog::load_schema_generation(self.storage.as_ref())?;
+        let mut any_fk = false;
+        let mut any_tracked = false;
+        for (db_name, db_meta) in &catalog.databases {
+            for (tbl_name, tbl_def) in &db_meta.tables {
+                if !any_fk && tbl_def.columns.iter().any(|c| c.foreign_key.is_some()) {
+                    any_fk = true;
+                }
+                if !any_tracked && changes::is_tracked(self.storage.as_ref(), db_name, tbl_name)? {
+                    any_tracked = true;
+                }
+            }
+        }
+        {
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            *cat = catalog;
+        }
+        if let Ok(mut cache) = self.table_cache.write() {
+            cache.clear();
+        }
+        self.any_foreign_keys.store(any_fk, Ordering::Release);
+        self.any_change_tracked
+            .store(any_tracked, Ordering::Release);
+        let prev = self.schema_generation.load(Ordering::Acquire);
+        self.schema_generation
+            .store(generation.max(prev.saturating_add(1)), Ordering::Release);
+        self.rebuild_vector_indexes()?;
+        Ok(())
     }
 
     /// One-time automatic migration for legacy v0 catalogs: rebuilds all secondary indexes
@@ -1804,6 +1853,7 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn validate_table_indexes(
         table: &TableDef,
         columns: &HashMap<&str, &ColumnDef>,
@@ -1877,6 +1927,51 @@ impl Engine {
                     "duplicate vector index on column `{}` of `{}`",
                     vidx.column, table.name
                 )));
+            }
+        }
+        if !table.fulltext_indexes.is_empty() {
+            let pk = Self::pk_col(table)?;
+            if !matches!(pk.col_type, ColumnType::I32 | ColumnType::I64) {
+                return Err(HpqlError::Storage(format!(
+                    "FULLTEXT INDEX on `{}` requires an i32 or i64 primary key",
+                    table.name
+                )));
+            }
+            for fidx in &table.fulltext_indexes {
+                Self::validate_storage_name(&fidx.name)?;
+                if fidx.name.starts_with("__uq_") {
+                    return Err(HpqlError::Storage(format!(
+                        "fulltext index name `{}` uses reserved `__uq_` prefix",
+                        fidx.name
+                    )));
+                }
+                if !names.insert(fidx.name.as_str()) {
+                    return Err(HpqlError::Storage(format!(
+                        "duplicate index `{}` on `{}`",
+                        fidx.name, table.name
+                    )));
+                }
+                if fidx.columns.is_empty() {
+                    return Err(HpqlError::Storage(format!(
+                        "FULLTEXT INDEX `{}` on `{}` must list at least one column",
+                        fidx.name, table.name
+                    )));
+                }
+                let mut fts_cols = BTreeSet::new();
+                for (name, _) in &fidx.columns {
+                    if !columns.contains_key(name.as_str()) {
+                        return Err(HpqlError::Storage(format!(
+                            "unknown column `{name}` in FULLTEXT INDEX `{}`",
+                            fidx.name
+                        )));
+                    }
+                    if !fts_cols.insert(name.as_str()) {
+                        return Err(HpqlError::Storage(format!(
+                            "duplicate column `{name}` in FULLTEXT INDEX `{}`",
+                            fidx.name
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -3272,6 +3367,9 @@ impl Engine {
         let in_preds = filter.map_or_else(Vec::new, |f| {
             collect_in_predicates(f, &table.name, alias, outer, params)
         });
+        let range_preds = filter.map_or_else(Vec::new, |f| {
+            collect_range_predicates(f, &table.name, alias, outer, params)
+        });
 
         charge(0, 0)?;
         // 1. Primary key exact or IN-list lookup
@@ -3286,10 +3384,31 @@ impl Engine {
             });
         }
 
-        // 2. Best secondary or unique index (multi-column composite prefix + trailing IN-list + selectivity scoring)
+        // 2. Best secondary or unique index (multi-column composite prefix + trailing IN/range + partial index)
         let page = get.filter(|q| outer.is_none() && scan::can_stream(q));
-        if let Some(best) = select_best_index_plan(table, filter, &eq_preds, &in_preds, page)? {
+        let idx_best =
+            select_best_index_plan(table, filter, &eq_preds, &in_preds, &range_preds, page)?;
+        let pk_range = compute_pk_range_bounds(pk_col, &range_preds).map(|(start_key, end_key)| {
+            let ordered = page.and_then(|q| scan::traversal(table, &[], q));
+            AccessPlan::PkRangeScan {
+                start_key,
+                end_key,
+                ordered,
+            }
+        });
+        if let Some(best) = idx_best {
+            // Prefer PK range over a 0-equality partial scan when PK has explicit range bounds.
+            let is_zero_eq_partial = matches!(
+                &best,
+                AccessPlan::IndexScan { prefix_vals, .. } if prefix_vals.is_empty()
+            );
+            if is_zero_eq_partial && let Some(pkr) = pk_range {
+                return Ok(pkr);
+            }
             return Ok(best);
+        }
+        if let Some(pkr) = pk_range {
+            return Ok(pkr);
         }
 
         // 3. Explicit full scan or non-strict mode
@@ -3299,13 +3418,16 @@ impl Engine {
 
         let hint_col = eq_preds
             .first()
-            .map_or_else(|| "<column>".to_owned(), |(c, _)| c.clone());
+            .map(|(c, _)| c.clone())
+            .or_else(|| range_preds.first().map(|(c, _, _)| c.clone()))
+            .unwrap_or_else(|| "<column>".to_owned());
         Err(HpqlError::UnindexedQuery {
             table: table.name.clone(),
             hint: format!("add `INDEX idx_{hint_col} ({hint_col})` or use explicit `SCAN`"),
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exec_explain(
         &self,
         session: &Session,
@@ -3331,12 +3453,20 @@ impl Engine {
                     AccessPlan::PkMultiLookup { key_vals } => {
                         format!("PK_MULTI_LOOKUP (keys={})", key_vals.len())
                     }
+                    AccessPlan::PkRangeScan { .. } => "PK_RANGE_SCAN".to_owned(),
                     AccessPlan::IndexScan {
                         index_name,
                         prefix_vals,
                         ..
                     } => {
                         format!("INDEX_SCAN USING {index_name} (cols={})", prefix_vals.len())
+                    }
+                    AccessPlan::IndexRangeScan {
+                        index_name,
+                        prefix_len,
+                        ..
+                    } => {
+                        format!("INDEX_RANGE_SCAN USING {index_name} (prefix={prefix_len})")
                     }
                     AccessPlan::IndexMultiScan {
                         index_name,
@@ -3373,6 +3503,8 @@ impl Engine {
                     } else {
                         lines[0] = format!("ACCESS {}: TABLE_COUNT", tbl.name);
                     }
+                } else if scan::minmax_spec(q, &tbl).is_some() {
+                    lines[0] = format!("ACCESS {}: TABLE_MIN_MAX", tbl.name);
                 } else if let Some(order) = scan::page_order(q, &tbl, &plan) {
                     lines.push(format!("STREAM PAGE {order:?}"));
                 } else if !q.order_by.is_empty() {
@@ -5524,6 +5656,11 @@ impl Engine {
         {
             return self.table_count(session, &tbl, q, column, &plan, params);
         }
+        if outer_row.is_none()
+            && let Some(spec) = scan::minmax_spec(q, &tbl)
+        {
+            return self.table_minmax(session, &tbl, q, &spec);
+        }
         let page = if outer_row.is_none() {
             scan::page_order(q, &tbl, &plan)
         } else {
@@ -5686,6 +5823,7 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn fetch_candidates(
         &self,
         session: &Session,
@@ -5725,6 +5863,31 @@ impl Engine {
                 let raw_rows = view.get_many(&Self::data_table_name(db, &tbl.name), &keys)?;
                 decode_live_rows(tbl, &raw_rows)
             }
+            AccessPlan::PkRangeScan {
+                start_key, end_key, ..
+            } => {
+                let data_tbl = Self::data_table_name(db, &tbl.name);
+                let now = now_micros();
+                let mut rows = Vec::new();
+                view.walk_rows_range(
+                    hpql_storage::RowRangeScan {
+                        data: &data_tbl,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let row = decode_row_for_table(tbl, raw)?;
+                        if !Self::is_expired(tbl, &row, now) {
+                            charge(row_bytes(&row), 0)?;
+                            rows.push(row);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                Ok(rows)
+            }
             AccessPlan::IndexScan {
                 index_name,
                 prefix_vals,
@@ -5734,6 +5897,35 @@ impl Engine {
                 let prefix = Self::encode_index_prefix_vals(prefix_vals, &orders);
                 let name = Self::idx_table_name(db, &tbl.name, index_name);
                 Self::scan_live_rows(view, db, tbl, Some((&name, &prefix)))
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                start_key,
+                end_key,
+                ..
+            } => {
+                let data_tbl = Self::data_table_name(db, &tbl.name);
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                let now = now_micros();
+                let mut rows = Vec::new();
+                view.walk_rows_range(
+                    hpql_storage::RowRangeScan {
+                        data: &data_tbl,
+                        index: Some(&idx_tbl),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    &mut |_, raw| {
+                        let row = decode_row_for_table(tbl, raw)?;
+                        if !Self::is_expired(tbl, &row, now) {
+                            charge(row_bytes(&row), 0)?;
+                            rows.push(row);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                Ok(rows)
             }
             AccessPlan::IndexMultiScan {
                 index_name,
@@ -6555,6 +6747,9 @@ impl Engine {
             session.strict_indexes,
             params,
         )?;
+        if let Some(fast) = self.try_exec_fast_update(session, &tbl, q, &plan, params)? {
+            return Ok(fast);
+        }
         let candidates = self.fetch_candidates(session, &tbl, &plan, None, true, params)?;
 
         let mut updated_rows = Vec::new();
@@ -6684,6 +6879,588 @@ impl Engine {
             new_row.insert(col_name.clone(), coerced);
         }
         Ok((new_row, last_insert_id))
+    }
+
+    fn index_affected_by_cols(idx: &ResolvedPositionalIndex, set_cols: &[usize]) -> bool {
+        if idx.cols.iter().any(|(c, _)| set_cols.contains(c)) {
+            return true;
+        }
+        if idx.include_cols.iter().any(|c| set_cols.contains(c)) {
+            return true;
+        }
+        if let Some(wpreds) = &idx.where_preds
+            && wpreds.iter().any(|p| set_cols.contains(&p.col()))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn eval_simple_assignment_expr(
+        expr: &Expr,
+        params: &Params,
+    ) -> Result<Option<Value>, HpqlError> {
+        match expr {
+            Expr::Null => Ok(Some(Value::Null)),
+            Expr::Bool(b) => Ok(Some(Value::Bool(*b))),
+            Expr::Int(i) => Ok(Some(Value::I64(*i))),
+            Expr::Float(f) => Ok(Some(Value::F64(*f))),
+            Expr::Str(s) => Ok(Some(Value::Str(s.clone()))),
+            Expr::Param(name) => Ok(Some(eval_expr(&Expr::Param(name.clone()), None, params)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Zero-`RowMap` positional fast-path `UPDATE` for tables without foreign keys, TTL, vector
+    /// indexes, change tracking, or `RETURN` projections.
+    ///
+    /// Decodes rows directly via positional codec, updates ONLY secondary/covering/partial/FTS
+    /// indexes whose columns overlap `SET`, and stages one batch per affected table.
+    #[allow(clippy::too_many_lines)]
+    fn try_exec_fast_update(
+        &self,
+        session: &mut Session,
+        tbl: &TableDef,
+        q: &UpdateQuery,
+        plan: &AccessPlan,
+        params: &Params,
+    ) -> Result<Option<QueryResult>, HpqlError> {
+        if !q.returning.is_empty()
+            || tbl.ttl_column.is_some()
+            || !tbl.vector_indexes.is_empty()
+            || expr_has_subquery(&q.filter)
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            plan,
+            AccessPlan::PkLookup { .. } | AccessPlan::IndexScan { .. }
+        ) {
+            return Ok(None);
+        }
+        let db = session.database.clone();
+        if self.any_foreign_keys.load(Ordering::Acquire)
+            && (tbl.columns.iter().any(|c| c.foreign_key.is_some())
+                || self.has_incoming_fk(&db, &tbl.name)?)
+        {
+            return Ok(None);
+        }
+        if self.any_change_tracked.load(Ordering::Acquire)
+            && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?
+        {
+            return Ok(None);
+        }
+
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+
+        // Compile simple constant/param assignments (fall back if PK is modified or expr is complex).
+        let mut set_pairs: Vec<(usize, Value)> = Vec::with_capacity(q.assignments.len());
+        let mut set_col_indices: Vec<usize> = Vec::with_capacity(q.assignments.len());
+        for (col_name, expr) in &q.assignments {
+            let Some(col_idx) = tbl.columns.iter().position(|c| &c.name == col_name) else {
+                return Err(HpqlError::Storage(format!("unknown column `{col_name}`")));
+            };
+            if col_idx == pk_idx {
+                return Ok(None);
+            }
+            let Some(raw_val) = Self::eval_simple_assignment_expr(expr, params)? else {
+                return Ok(None);
+            };
+            let cdef = &tbl.columns[col_idx];
+            let coerced = coerce_value(raw_val, &cdef.col_type, cdef.nullable, &cdef.name)?;
+            set_pairs.push((col_idx, coerced));
+            if !set_col_indices.contains(&col_idx) {
+                set_col_indices.push(col_idx);
+            }
+        }
+
+        let mut preds = Vec::new();
+        if !fast_read::compile_delete_filter(tbl, &q.filter, params, &mut preds)? {
+            return Ok(None);
+        }
+
+        // Resolve ONLY indexes and FTS indexes overlapping `SET` columns!
+        let affected_indexes: Vec<ResolvedPositionalIndex> =
+            Self::resolve_positional_indexes(&db, tbl)?
+                .into_iter()
+                .filter(|idx| Self::index_affected_by_cols(idx, &set_col_indices))
+                .collect();
+        let affected_fts: Vec<fts::ResolvedFulltextIndex> =
+            fts::resolve_fulltext_indexes(&db, tbl)?
+                .into_iter()
+                .filter(|fidx| fidx.cols.iter().any(|(c, _)| set_col_indices.contains(c)))
+                .collect();
+
+        let data_table = Self::data_table_name(&db, &tbl.name);
+        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut idx_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_indexes.len()];
+        let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
+        let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
+            affected_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut pks_to_lock: Vec<Vec<u8>> = Vec::new();
+        let mut val_buf: Vec<u8> = Vec::with_capacity(256);
+        let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut new_key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut cov_val_buf: Vec<u8> = Vec::with_capacity(128);
+        let mut affected = 0u64;
+
+        {
+            let view = session.view(self);
+            let mut process_row = |pk_bytes: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+                if let Some(iv) = row_codec::IndexedRowView::parse(raw)
+                    && !fast_read::eval_delete_preds_indexed(&preds, &iv)?
+                {
+                    return Ok(true);
+                }
+                let old_vals = decode_positional_for_table(tbl, raw)?;
+                if row_codec::IndexedRowView::parse(raw).is_none()
+                    && !fast_read::eval_delete_preds_slice(&preds, &old_vals)?
+                {
+                    return Ok(true);
+                }
+
+                let mut new_vals = old_vals.clone();
+                let mut any_changed = false;
+                for (col_idx, new_v) in &set_pairs {
+                    if new_vals[*col_idx] != *new_v {
+                        new_vals[*col_idx] = new_v.clone();
+                        any_changed = true;
+                    }
+                }
+                affected += 1;
+                if !any_changed {
+                    return Ok(true);
+                }
+
+                for (i_pos, idx) in affected_indexes.iter().enumerate() {
+                    let old_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
+                        fast_read::eval_delete_preds_slice(wp, &old_vals)
+                    })?;
+                    let new_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
+                        fast_read::eval_delete_preds_slice(wp, &new_vals)
+                    })?;
+
+                    old_key_buf.clear();
+                    if old_matched {
+                        for &(col_i, order) in &idx.cols {
+                            encode_index_component(&old_vals[col_i], order, &mut old_key_buf);
+                        }
+                        old_key_buf.extend_from_slice(pk_bytes);
+                    }
+
+                    new_key_buf.clear();
+                    let mut new_has_null = false;
+                    if new_matched {
+                        for &(col_i, order) in &idx.cols {
+                            let v = &new_vals[col_i];
+                            if matches!(v, Value::Null) {
+                                new_has_null = true;
+                            }
+                            encode_index_component(v, order, &mut new_key_buf);
+                        }
+                        let new_prefix_len = new_key_buf.len();
+                        new_key_buf.extend_from_slice(pk_bytes);
+
+                        let key_changed = !old_matched || old_key_buf != new_key_buf;
+                        if idx.unique && !new_has_null && key_changed {
+                            let new_prefix = &new_key_buf[..new_prefix_len];
+                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec())
+                                || view.prefix_exists(&idx.table, new_prefix)?
+                            {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique constraint violation on `{}`",
+                                    idx.table
+                                )));
+                            }
+                        }
+                    }
+
+                    if old_matched && (!new_matched || old_key_buf != new_key_buf) {
+                        idx_ops[i_pos].push((old_key_buf.clone(), None));
+                    }
+                    if new_matched {
+                        let iv = if idx.include_cols.is_empty() {
+                            pk_bytes.to_vec()
+                        } else {
+                            row_codec::encode_covering_index_value_into(
+                                pk_bytes,
+                                &new_vals,
+                                &idx.include_cols,
+                                &mut cov_val_buf,
+                            )?;
+                            cov_val_buf.clone()
+                        };
+                        idx_ops[i_pos].push((new_key_buf.clone(), Some(iv)));
+                    }
+                }
+
+                if !affected_fts.is_empty()
+                    && let Some(rowid) = old_vals.get(pk_idx).and_then(fts::rowid_from_value)
+                {
+                    let mut old_texts: Vec<&str> = Vec::with_capacity(4);
+                    for (f_pos, fidx) in affected_fts.iter().enumerate() {
+                        old_texts.clear();
+                        for &(c, _) in &fidx.cols {
+                            if let Some(Value::Str(s)) = old_vals.get(c) {
+                                old_texts.push(s.as_str());
+                            }
+                        }
+                        fts_scratch.extract_delete_ops_texts(
+                            &old_texts,
+                            rowid,
+                            &mut fts_ops[f_pos],
+                        );
+                        fts_scratch.extract_into_ops(
+                            &fidx.cols,
+                            &new_vals,
+                            rowid,
+                            &mut fts_ops[f_pos],
+                        );
+                    }
+                }
+
+                row_codec::encode_indexed_values_into(&new_vals, &mut val_buf)?;
+                let pk_owned = pk_bytes.to_vec();
+                data_ops.push((pk_owned.clone(), Some(val_buf.clone())));
+                pks_to_lock.push(pk_owned);
+                Ok(true)
+            };
+
+            match plan {
+                AccessPlan::PkLookup { key_val } => {
+                    let pk_bytes = encode_key_value(key_val);
+                    let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                        let _ = process_row(&pk_bytes, raw)?;
+                        Ok(())
+                    })?;
+                }
+                AccessPlan::IndexScan {
+                    index_name,
+                    prefix_vals,
+                    ..
+                } => {
+                    let idx_tbl = Self::idx_table_name(&db, &tbl.name, index_name);
+                    let idx_orders = Self::index_column_orders(tbl, index_name);
+                    let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
+                    view.walk_rows(
+                        RowScan {
+                            data: &data_table,
+                            index: Some((&idx_tbl, &prefix)),
+                            reverse: false,
+                        },
+                        &mut process_row,
+                    )?;
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if !data_ops.is_empty() {
+            let tx = session.writer()?;
+            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
+            tx.data.stage_table(data_table, data_ops)?;
+            for (idx, ops) in affected_indexes.into_iter().zip(idx_ops) {
+                if !ops.is_empty() {
+                    tx.data.stage_table(idx.table, ops)?;
+                }
+            }
+            for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
+                if !ops.is_empty() {
+                    tx.data.stage_table(fidx.table, ops)?;
+                }
+            }
+        }
+
+        Ok(Some(QueryResult::Rows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            next_cursor: None,
+            affected,
+            last_insert_id: None,
+        }))
+    }
+
+    /// Batch positional update by primary key inside an active transaction session.
+    ///
+    /// Resolves schema and affected indexes once for the entire batch, decodes/encodes rows
+    /// positionally with zero `RowMap`s, updates only indexes overlapping `set_cols`, and
+    /// stages all operations in one `stage_table` call per affected table.
+    #[allow(clippy::too_many_lines)]
+    pub fn bulk_update_by_pk_in_session(
+        &self,
+        session: &mut Session,
+        table: &str,
+        set_cols: &[&str],
+        updates: Vec<(Value, Vec<Value>)>,
+    ) -> Result<usize, HpqlError> {
+        if set_cols.is_empty() || updates.is_empty() {
+            return Ok(0);
+        }
+        let db = session.database.clone();
+        let tbl = self.get_table(&db, table)?;
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
+            })?;
+        let pk_col = &tbl.columns[pk_idx];
+
+        let mut set_col_indices: Vec<usize> = Vec::with_capacity(set_cols.len());
+        for &col_name in set_cols {
+            let col_idx = tbl
+                .columns
+                .iter()
+                .position(|c| c.name == col_name)
+                .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+            if col_idx == pk_idx {
+                return Err(HpqlError::Storage(
+                    "bulk_update_by_pk cannot modify the primary key column".into(),
+                ));
+            }
+            if set_col_indices.contains(&col_idx) {
+                return Err(HpqlError::Storage(format!(
+                    "duplicate column `{col_name}` in bulk_update_by_pk"
+                )));
+            }
+            set_col_indices.push(col_idx);
+        }
+
+        let needs_fallback = tbl.ttl_column.is_some()
+            || !tbl.vector_indexes.is_empty()
+            || (self.any_foreign_keys.load(Ordering::Acquire)
+                && (tbl.columns.iter().any(|c| c.foreign_key.is_some())
+                    || self.has_incoming_fk(&db, &tbl.name)?))
+            || (self.any_change_tracked.load(Ordering::Acquire)
+                && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?);
+
+        if needs_fallback {
+            let caller = self.session_user_snapshot(session)?;
+            let incoming_fks = self.incoming_fks_map(&db)?;
+            let data_table = Self::data_table_name(&db, &tbl.name);
+            let mut affected_count = 0usize;
+            for (pk_val, vals) in updates {
+                if vals.len() != set_col_indices.len() {
+                    return Err(HpqlError::Storage(format!(
+                        "bulk_update_by_pk value count mismatch: got {}, expected {}",
+                        vals.len(),
+                        set_col_indices.len()
+                    )));
+                }
+                let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
+                let pk_bytes = encode_key_value(&coerced_pk);
+                let Some(raw) = session.view(self).get(&data_table, &pk_bytes)? else {
+                    continue;
+                };
+                let old_row = decode_row_for_table(&tbl, &raw)?;
+                let mut new_row = old_row.clone();
+                for (&col_idx, v) in set_col_indices.iter().zip(vals) {
+                    let cdef = &tbl.columns[col_idx];
+                    let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
+                    new_row.insert(cdef.name.clone(), coerced);
+                }
+                self.verify_foreign_keys(session.view(self), &db, &tbl, &new_row)?;
+                Self::write_row_with_indexes(
+                    &db,
+                    &tbl,
+                    &pk_bytes,
+                    &new_row,
+                    Some(&old_row),
+                    session.writer()?,
+                )?;
+                Self::propagate_fk_updates(
+                    &db,
+                    &tbl,
+                    &old_row,
+                    &new_row,
+                    session.writer()?,
+                    caller.as_ref(),
+                    &incoming_fks,
+                    0,
+                )?;
+                affected_count += 1;
+            }
+            return Ok(affected_count);
+        }
+
+        let affected_indexes: Vec<ResolvedPositionalIndex> =
+            Self::resolve_positional_indexes(&db, &tbl)?
+                .into_iter()
+                .filter(|idx| Self::index_affected_by_cols(idx, &set_col_indices))
+                .collect();
+        let affected_fts: Vec<fts::ResolvedFulltextIndex> =
+            fts::resolve_fulltext_indexes(&db, &tbl)?
+                .into_iter()
+                .filter(|fidx| fidx.cols.iter().any(|(c, _)| set_col_indices.contains(c)))
+                .collect();
+
+        let data_table = Self::data_table_name(&db, &tbl.name);
+        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(updates.len());
+        let mut idx_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_indexes.len()];
+        let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
+        let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
+            affected_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut pks_to_lock: Vec<Vec<u8>> = Vec::with_capacity(updates.len());
+        let mut val_buf: Vec<u8> = Vec::with_capacity(256);
+        let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut new_key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut cov_val_buf: Vec<u8> = Vec::with_capacity(128);
+        let mut affected_count = 0usize;
+
+        {
+            let view = session.view(self);
+            for (pk_val, vals) in updates {
+                if vals.len() != set_col_indices.len() {
+                    return Err(HpqlError::Storage(format!(
+                        "bulk_update_by_pk value count mismatch: got {}, expected {}",
+                        vals.len(),
+                        set_col_indices.len()
+                    )));
+                }
+                let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
+                let pk_bytes = encode_key_value(&coerced_pk);
+                let mut existing: Option<Vec<Value>> = None;
+                let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                    existing = Some(decode_positional_for_table(&tbl, raw)?);
+                    Ok(())
+                })?;
+                let Some(old_vals) = existing else {
+                    continue;
+                };
+                let mut new_vals = old_vals.clone();
+                let mut any_changed = false;
+                for (&col_idx, v) in set_col_indices.iter().zip(vals) {
+                    let cdef = &tbl.columns[col_idx];
+                    let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
+                    if new_vals[col_idx] != coerced {
+                        new_vals[col_idx] = coerced;
+                        any_changed = true;
+                    }
+                }
+                affected_count += 1;
+                if !any_changed {
+                    continue;
+                }
+
+                for (i_pos, idx) in affected_indexes.iter().enumerate() {
+                    let old_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
+                        fast_read::eval_delete_preds_slice(wp, &old_vals)
+                    })?;
+                    let new_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
+                        fast_read::eval_delete_preds_slice(wp, &new_vals)
+                    })?;
+
+                    old_key_buf.clear();
+                    if old_matched {
+                        for &(col_i, order) in &idx.cols {
+                            encode_index_component(&old_vals[col_i], order, &mut old_key_buf);
+                        }
+                        old_key_buf.extend_from_slice(&pk_bytes);
+                    }
+
+                    new_key_buf.clear();
+                    let mut new_has_null = false;
+                    if new_matched {
+                        for &(col_i, order) in &idx.cols {
+                            let v = &new_vals[col_i];
+                            if matches!(v, Value::Null) {
+                                new_has_null = true;
+                            }
+                            encode_index_component(v, order, &mut new_key_buf);
+                        }
+                        let new_prefix_len = new_key_buf.len();
+                        new_key_buf.extend_from_slice(&pk_bytes);
+
+                        let key_changed = !old_matched || old_key_buf != new_key_buf;
+                        if idx.unique && !new_has_null && key_changed {
+                            let new_prefix = &new_key_buf[..new_prefix_len];
+                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec())
+                                || view.prefix_exists(&idx.table, new_prefix)?
+                            {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique constraint violation on `{}`",
+                                    idx.table
+                                )));
+                            }
+                        }
+                    }
+
+                    if old_matched && (!new_matched || old_key_buf != new_key_buf) {
+                        idx_ops[i_pos].push((old_key_buf.clone(), None));
+                    }
+                    if new_matched {
+                        let iv = if idx.include_cols.is_empty() {
+                            pk_bytes.clone()
+                        } else {
+                            row_codec::encode_covering_index_value_into(
+                                &pk_bytes,
+                                &new_vals,
+                                &idx.include_cols,
+                                &mut cov_val_buf,
+                            )?;
+                            cov_val_buf.clone()
+                        };
+                        idx_ops[i_pos].push((new_key_buf.clone(), Some(iv)));
+                    }
+                }
+
+                if !affected_fts.is_empty()
+                    && let Some(rowid) = old_vals.get(pk_idx).and_then(fts::rowid_from_value)
+                {
+                    let mut old_texts: Vec<&str> = Vec::with_capacity(4);
+                    for (f_pos, fidx) in affected_fts.iter().enumerate() {
+                        old_texts.clear();
+                        for &(c, _) in &fidx.cols {
+                            if let Some(Value::Str(s)) = old_vals.get(c) {
+                                old_texts.push(s.as_str());
+                            }
+                        }
+                        fts_scratch.extract_delete_ops_texts(
+                            &old_texts,
+                            rowid,
+                            &mut fts_ops[f_pos],
+                        );
+                        fts_scratch.extract_into_ops(
+                            &fidx.cols,
+                            &new_vals,
+                            rowid,
+                            &mut fts_ops[f_pos],
+                        );
+                    }
+                }
+
+                row_codec::encode_indexed_values_into(&new_vals, &mut val_buf)?;
+                data_ops.push((pk_bytes.clone(), Some(val_buf.clone())));
+                pks_to_lock.push(pk_bytes);
+            }
+        }
+
+        if !data_ops.is_empty() {
+            let tx = session.writer()?;
+            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
+            tx.data.stage_table(data_table, data_ops)?;
+            for (idx, ops) in affected_indexes.into_iter().zip(idx_ops) {
+                if !ops.is_empty() {
+                    tx.data.stage_table(idx.table, ops)?;
+                }
+            }
+            for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
+                if !ops.is_empty() {
+                    tx.data.stage_table(fidx.table, ops)?;
+                }
+            }
+        }
+
+        Ok(affected_count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8692,11 +9469,237 @@ pub(crate) fn filter_implies_partial_index(filter: Option<&Expr>, where_sql: Opt
                     op: BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq,
                     right,
                 } => left.as_ref() == need_expr.as_ref() || right.as_ref() == need_expr.as_ref(),
+                Expr::FuncCall {
+                    name,
+                    distinct: false,
+                    args,
+                } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
+                    &args[0] == need_expr.as_ref()
+                }
                 _ => false,
             });
         }
         false
     })
+}
+
+pub(super) fn is_ordered_column_type(ct: &ColumnType) -> bool {
+    matches!(
+        ct,
+        ColumnType::I16
+            | ColumnType::U32
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::F64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Date
+            | ColumnType::Timestamp
+            | ColumnType::Bool
+            | ColumnType::Uuid
+            | ColumnType::Uuid7
+            | ColumnType::Str { .. }
+            | ColumnType::Char(_)
+            | ColumnType::MediumText
+            | ColumnType::LongText
+            | ColumnType::Enum(_)
+            | ColumnType::Bytes
+            | ColumnType::Blob
+            | ColumnType::VarBinary(_)
+    )
+}
+
+pub(super) fn next_key_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+fn collect_range_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Vec<(String, BinOp, Value)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_range_predicates(
+                left, table_name, alias, outer, params,
+            ));
+            out.extend(collect_range_predicates(
+                right, table_name, alias, outer, params,
+            ));
+        }
+        Expr::Binary { left, op, right }
+            if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) =>
+        {
+            if let Expr::Col(col) = left.as_ref()
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && !matches!(val, Value::Null)
+            {
+                out.push((col.name.clone(), *op, val));
+            } else if let Expr::Col(col) = right.as_ref()
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && !matches!(val, Value::Null)
+            {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::LtEq => BinOp::GtEq,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::GtEq => BinOp::LtEq,
+                    other => *other,
+                };
+                out.push((col.name.clone(), flipped, val));
+            }
+        }
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
+            if let Expr::Col(col) = &args[0]
+                && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+            {
+                if let Some(lo) = probe_value(&args[1], table_name, alias, outer, params)
+                    && !matches!(lo, Value::Null)
+                {
+                    out.push((col.name.clone(), BinOp::GtEq, lo));
+                }
+                if let Some(hi) = probe_value(&args[2], table_name, alias, outer, params)
+                    && !matches!(hi, Value::Null)
+                {
+                    out.push((col.name.clone(), BinOp::LtEq, hi));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Computes `(start_key_inclusive, end_key_exclusive)` for range predicates on a single
+/// primary-key or trailing index column. Returns `None` if no valid range bound exists.
+pub(super) fn compute_col_range_bounds(
+    prefix: &[u8],
+    col_def: &ColumnDef,
+    order: SortOrder,
+    is_pk: bool,
+    bounds: &[(BinOp, Value)],
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if bounds.is_empty() || !is_ordered_column_type(&col_def.col_type) {
+        return None;
+    }
+    let mut start: Vec<u8> = prefix.to_vec();
+    let mut end: Option<Vec<u8>> = if prefix.is_empty() {
+        None
+    } else {
+        next_key_prefix(prefix)
+    };
+    let mut has_start = false;
+    let mut has_end = false;
+    let mut any_valid = false;
+
+    for (op, raw_val) in bounds {
+        if matches!(raw_val, Value::Null) {
+            continue;
+        }
+        let Ok(coerced) = coerce_value(
+            raw_val.clone(),
+            &col_def.col_type,
+            col_def.nullable,
+            &col_def.name,
+        ) else {
+            continue;
+        };
+        if matches!(coerced, Value::Null) {
+            continue;
+        }
+        any_valid = true;
+        let mut full = Vec::with_capacity(prefix.len() + 16);
+        full.extend_from_slice(prefix);
+        if is_pk {
+            encode_key_value_into(&coerced, &mut full);
+        } else {
+            encode_index_component(&coerced, order, &mut full);
+        }
+        // Map SQL inequality to byte-order `[start, end)` depending on column sort direction.
+        let (is_lower, inclusive) = match (order, op) {
+            (SortOrder::Asc, BinOp::GtEq) | (SortOrder::Desc, BinOp::LtEq) => (true, true),
+            (SortOrder::Asc, BinOp::Gt) | (SortOrder::Desc, BinOp::Lt) => (true, false),
+            (SortOrder::Asc, BinOp::Lt) | (SortOrder::Desc, BinOp::Gt) => (false, false),
+            (SortOrder::Asc, BinOp::LtEq) | (SortOrder::Desc, BinOp::GtEq) => (false, true),
+            _ => continue,
+        };
+        if is_lower {
+            let candidate = if inclusive {
+                full
+            } else {
+                match next_key_prefix(&full) {
+                    Some(k) => k,
+                    None => {
+                        // Overflow past all possible keys -> empty range.
+                        return Some((vec![0xFF], Some(vec![0x00])));
+                    }
+                }
+            };
+            if !has_start || candidate > start {
+                start = candidate;
+                has_start = true;
+            }
+        } else {
+            let candidate = if inclusive {
+                next_key_prefix(&full)
+            } else {
+                Some(full)
+            };
+            if let Some(cand) = candidate
+                && (!has_end || end.as_ref().is_none_or(|cur| cand < *cur))
+            {
+                end = Some(cand);
+                has_end = true;
+            }
+        }
+    }
+    if !any_valid {
+        return None;
+    }
+    // Skip leading/trailing NULLs in secondary indexes when only one side of the range is bounded.
+    if !is_pk && col_def.nullable {
+        if order == SortOrder::Asc && !has_start {
+            let mut non_null_start = Vec::with_capacity(prefix.len() + 1);
+            non_null_start.extend_from_slice(prefix);
+            non_null_start.push(0x01);
+            start = non_null_start;
+        } else if order == SortOrder::Desc && !has_end {
+            let mut non_null_end = Vec::with_capacity(prefix.len() + 1);
+            non_null_end.extend_from_slice(prefix);
+            non_null_end.push(0xFF);
+            if end.as_ref().is_none_or(|cur| non_null_end < *cur) {
+                end = Some(non_null_end);
+            }
+        }
+    }
+    Some((start, end))
+}
+
+fn compute_pk_range_bounds(
+    pk_col: &ColumnDef,
+    range_preds: &[(String, BinOp, Value)],
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let pk_bounds: Vec<(BinOp, Value)> = range_preds
+        .iter()
+        .filter(|(c, _, _)| c == &pk_col.name)
+        .map(|(_, op, v)| (*op, v.clone()))
+        .collect();
+    compute_col_range_bounds(&[], pk_col, SortOrder::Asc, true, &pk_bounds)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -8705,15 +9708,25 @@ fn select_best_index_plan(
     filter: Option<&Expr>,
     eq_preds: &[(String, Value)],
     in_preds: &[(String, Vec<Value>)],
+    range_preds: &[(String, BinOp, Value)],
     page: Option<&GetQuery>,
 ) -> Result<Option<AccessPlan>, HpqlError> {
     // Defer cloning/coercion and IN expansion until we know the winning index.
+    enum Trailing<'a> {
+        None,
+        In(&'a (String, Vec<Value>)),
+        Range {
+            col_name: String,
+            col_order: SortOrder,
+            bounds: Vec<(BinOp, Value)>,
+        },
+    }
     struct Candidate<'a> {
         score: i32,
         name: String,
         orders: Vec<SortOrder>,
         eq: Vec<&'a (String, Value)>,
-        trailing: Option<&'a (String, Vec<Value>)>,
+        trailing: Trailing<'a>,
         ordered: Option<SortOrder>,
     }
     let mut best: Option<Candidate<'_>> = None;
@@ -8722,39 +9735,69 @@ fn select_best_index_plan(
             continue;
         }
         let mut eq = Vec::new();
-        let mut trailing = None;
-        for (col, _) in &idx.columns {
+        let mut trailing = Trailing::None;
+        for (col, ord) in &idx.columns {
             if let Some(predicate) = eq_preds.iter().find(|(c, _)| c == col) {
                 eq.push(predicate);
+            } else if let Some(in_pred) = in_preds.iter().find(|(c, _)| c == col) {
+                trailing = Trailing::In(in_pred);
+                break;
             } else {
-                trailing = in_preds.iter().find(|(c, _)| c == col);
+                let col_bounds: Vec<(BinOp, Value)> = range_preds
+                    .iter()
+                    .filter(|(c, _, _)| c == col)
+                    .map(|(_, op, v)| (*op, v.clone()))
+                    .collect();
+                if !col_bounds.is_empty()
+                    && table
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == col)
+                        .is_some_and(|cd| is_ordered_column_type(&cd.col_type))
+                {
+                    trailing = Trailing::Range {
+                        col_name: col.clone(),
+                        col_order: *ord,
+                        bounds: col_bounds,
+                    };
+                }
                 break;
             }
         }
-        let count = eq.len() + usize::from(trailing.is_some());
-        if count == 0 {
+        let is_partial = idx.where_sql.is_some();
+        let has_trailing_in = matches!(trailing, Trailing::In(_));
+        let has_trailing_range = matches!(trailing, Trailing::Range { .. });
+        let count = eq.len() + usize::from(has_trailing_in || has_trailing_range);
+        if count == 0 && !is_partial {
             continue;
         }
+        let order_suffix_start = if has_trailing_range { eq.len() } else { count };
         let ordered = page
-            .filter(|_| trailing.is_none())
-            .and_then(|q| scan::traversal(table, &idx.columns[count..], q));
-        let mut score = i32::try_from(count).unwrap_or(1) * 100;
-        if idx.where_sql.is_some() {
+            .filter(|_| !has_trailing_in)
+            .and_then(|q| scan::traversal(table, &idx.columns[order_suffix_start..], q));
+        let mut score = if count == 0 {
+            50
+        } else if has_trailing_range {
+            i32::try_from(eq.len()).unwrap_or(0) * 100 + 60
+        } else {
+            i32::try_from(count).unwrap_or(1) * 100
+        };
+        if is_partial {
             score += 25;
         }
         if !idx.include.is_empty() {
             score += 15;
         }
         if ordered.is_some() && page.is_some_and(|q| !q.order_by.is_empty()) {
-            score += 40;
+            score += 80;
         }
-        if idx.unique && count == idx.columns.len() {
+        if idx.unique && !has_trailing_range && count == idx.columns.len() {
             score += 50;
         }
         for (col, _) in &idx.columns[..count] {
             score += column_selectivity_bonus(col);
         }
-        if trailing.is_some() {
+        if has_trailing_in {
             score -= 10;
         }
         if best.as_ref().is_none_or(|b| score > b.score) {
@@ -8778,41 +9821,75 @@ fn select_best_index_plan(
         charge(size_of::<Value>() + heap_bytes(val), 1)?;
         prefix_vals.push(coerce_for_table_col(table, col, val));
     }
-    let Some((col, values)) = choice.trailing else {
-        return Ok(Some(AccessPlan::IndexScan {
+    match choice.trailing {
+        Trailing::None => Ok(Some(AccessPlan::IndexScan {
             index_name: choice.name,
             ordered: choice.ordered,
             prefix_vals,
-        }));
-    };
-    let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
-    let trailing_order = choice
-        .orders
-        .get(prefix_vals.len())
-        .copied()
-        .unwrap_or(SortOrder::Asc);
-    let mut seen = std::collections::HashSet::new();
-    let mut prefixes = Vec::new();
-    for val in values {
-        charge(80 + heap_bytes(val), 1)?;
-        let coerced = coerce_for_table_col(table, col, val);
-        let mut comp = Vec::new();
-        encode_index_component(&coerced, trailing_order, &mut comp);
-        if seen.contains(&comp) {
-            continue;
+        })),
+        Trailing::Range {
+            col_name,
+            col_order,
+            bounds,
+        } => {
+            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
+            let col_def = table
+                .columns
+                .iter()
+                .find(|c| c.name == col_name)
+                .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+            let Some((start_key, end_key)) =
+                compute_col_range_bounds(&base, col_def, col_order, false, &bounds)
+            else {
+                return if prefix_vals.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(AccessPlan::IndexScan {
+                        index_name: choice.name,
+                        ordered: choice.ordered,
+                        prefix_vals,
+                    }))
+                };
+            };
+            Ok(Some(AccessPlan::IndexRangeScan {
+                index_name: choice.name,
+                prefix_len: prefix_vals.len(),
+                start_key,
+                end_key,
+                ordered: choice.ordered,
+            }))
         }
-        let len = base.len() + comp.len();
-        charge(32 + len, 1)?;
-        let mut bytes = Vec::with_capacity(len);
-        bytes.extend_from_slice(&base);
-        bytes.extend_from_slice(&comp);
-        prefixes.push(bytes);
-        seen.insert(comp);
+        Trailing::In((col, values)) => {
+            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
+            let trailing_order = choice
+                .orders
+                .get(prefix_vals.len())
+                .copied()
+                .unwrap_or(SortOrder::Asc);
+            let mut seen = std::collections::HashSet::new();
+            let mut prefixes = Vec::new();
+            for val in values {
+                charge(80 + heap_bytes(val), 1)?;
+                let coerced = coerce_for_table_col(table, col, val);
+                let mut comp = Vec::new();
+                encode_index_component(&coerced, trailing_order, &mut comp);
+                if seen.contains(&comp) {
+                    continue;
+                }
+                let len = base.len() + comp.len();
+                charge(32 + len, 1)?;
+                let mut bytes = Vec::with_capacity(len);
+                bytes.extend_from_slice(&base);
+                bytes.extend_from_slice(&comp);
+                prefixes.push(bytes);
+                seen.insert(comp);
+            }
+            Ok(Some(AccessPlan::IndexMultiScan {
+                index_name: choice.name,
+                prefixes,
+            }))
+        }
     }
-    Ok(Some(AccessPlan::IndexMultiScan {
-        index_name: choice.name,
-        prefixes,
-    }))
 }
 
 fn column_selectivity_bonus(col_name: &str) -> i32 {

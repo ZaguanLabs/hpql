@@ -195,6 +195,58 @@ pub struct RowScan<'a> {
     pub reverse: bool,
 }
 
+/// Bounded key-range traversal (`[start_key, end_key)`) over a primary data table or
+/// secondary index table.
+#[derive(Debug, Clone, Copy)]
+pub struct RowRangeScan<'a> {
+    pub data: &'a str,
+    /// Secondary index table name, or `None` to range-scan `data` directly by PK.
+    pub index: Option<&'a str>,
+    /// Inclusive lower key bound (`&[]` = start from the first key).
+    pub start_key: &'a [u8],
+    /// Exclusive upper key bound (`None` = scan to the last key).
+    pub end_key: Option<&'a [u8]>,
+    pub reverse: bool,
+}
+
+impl RowRangeScan<'_> {
+    pub(crate) fn materialized(
+        self,
+        view: &(impl ReadView + ?Sized),
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some(end) = self.end_key
+            && self.start_key >= end
+        {
+            return Ok(());
+        }
+        let table = self.index.unwrap_or(self.data);
+        let mut entries: KvPairs = view
+            .scan_all(table)?
+            .into_iter()
+            .filter(|(k, _)| {
+                k.as_slice() >= self.start_key && self.end_key.is_none_or(|end| k.as_slice() < end)
+            })
+            .collect();
+        if self.reverse {
+            entries.reverse();
+        }
+        for (key, value) in entries {
+            if self.index.is_some() {
+                let pk = index_value_pk(&value);
+                if let Some(raw) = view.get(self.data, pk)?
+                    && !visitor(pk, &raw)?
+                {
+                    break;
+                }
+            } else if !visitor(&key, &value)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RowScan<'_> {
     fn materialized(
         self,
@@ -324,6 +376,16 @@ pub trait ReadView: Send + Sync {
     /// Stop as soon as the visitor has enough matching rows. The secondary
     /// index and data rows must come from the same snapshot.
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
+        scan.materialized(self, visitor)
+    }
+
+    /// Streams rows whose source key lies in `[scan.start_key, scan.end_key)` in storage order
+    /// (or reverse order when `scan.reverse` is true) and stops when `visitor` returns `false`.
+    fn walk_rows_range(
+        &self,
+        scan: RowRangeScan<'_>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
         scan.materialized(self, visitor)
     }
 

@@ -37,10 +37,42 @@ enum Direction {
     Both,
 }
 
+fn check_non_null_subset(e: &hpql_lang::ast::Expr, allowed: &[&str]) -> bool {
+    match e {
+        hpql_lang::ast::Expr::Binary {
+            left,
+            op: hpql_lang::ast::BinOp::And,
+            right,
+        } => check_non_null_subset(left, allowed) && check_non_null_subset(right, allowed),
+        hpql_lang::ast::Expr::IsNull {
+            expr: inner,
+            negated: true,
+        } => matches!(
+            inner.as_ref(),
+            hpql_lang::ast::Expr::Col(c) if allowed.iter().any(|&a| a == c.name)
+        ),
+        _ => false,
+    }
+}
+
+fn where_is_non_null_subset(where_sql: Option<&str>, allowed_cols: &[&str]) -> bool {
+    let Some(sql) = where_sql else {
+        return true;
+    };
+    let Ok(expr) = hpql_lang::parse_expr(sql) else {
+        return false;
+    };
+    check_non_null_subset(&expr, allowed_cols)
+}
+
 fn endpoint(d: &TableDef, key: &str) -> Result<String, HpqlError> {
     Engine::all_indexes(d)
         .into_iter()
-        .find(|idx| idx.where_sql.is_none() && idx.columns.first().is_some_and(|(k, _)| k == key))
+        .filter(|idx| {
+            where_is_non_null_subset(idx.where_sql.as_deref(), &[key])
+                && idx.columns.first().is_some_and(|(k, _)| k == key)
+        })
+        .max_by_key(|idx| idx.where_sql.is_some())
         .map(|idx| idx.name)
         .ok_or_else(|| HpqlError::UnindexedQuery {
             table: d.name.clone(),
@@ -180,12 +212,13 @@ impl Engine {
         let chosen_idx = all_idx
             .iter()
             .filter(|idx| {
-                idx.where_sql.is_none() && idx.columns.first().is_some_and(|(k, _)| k == source_col)
+                where_is_non_null_subset(idx.where_sql.as_deref(), &[source_col, target_col])
+                    && idx.columns.first().is_some_and(|(k, _)| k == source_col)
             })
             .max_by_key(|idx| {
                 let has_tgt = idx.include.iter().any(|c| c == target_col);
                 let has_kind = kind_col.is_none_or(|kc| idx.include.iter().any(|c| c == kc));
-                (has_tgt && has_kind, has_tgt)
+                (has_tgt && has_kind, has_tgt, idx.where_sql.is_some())
             })
             .ok_or_else(|| HpqlError::UnindexedQuery {
                 table: tbl.name.clone(),

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::thread;
 
 use hpql_core::Value;
-use hpql_embedded::{Database, EncryptionKey, Error, OpenOptions, StorageDurability, params};
+use hpql_embedded::{
+    Database, EncryptionKey, Error, FtsQueryMode, FtsSearchOptions, OpenOptions, StorageDurability,
+    params,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,7 +27,7 @@ fn unencrypted_lifecycle_reopen_durability_and_compact() -> Result<(), Box<dyn s
     let db_path = dir.path().join("bitlantern.hpqldb");
 
     {
-        let mut db = OpenOptions::new()
+        let db = OpenOptions::new()
             .unencrypted()
             .cache_bytes(8 * 1024 * 1024)
             .durability(StorageDurability::Normal)
@@ -111,7 +114,7 @@ fn passphrase_encryption_hides_plaintext_and_fails_closed() -> Result<(), Box<dy
     let secret_note = "top-secret-embedded-payload-987654321";
 
     {
-        let mut db = Database::open_with_passphrase(&db_path, "correct-horse-battery-staple")?;
+        let db = Database::open_with_passphrase(&db_path, "correct-horse-battery-staple")?;
         db.execute("TABLE notes { id i64 PRIMARY KEY, body str };", &params! {})?;
         db.execute(
             "PUT notes { id: 1, body: $body };",
@@ -468,7 +471,7 @@ fn covering_and_partial_indexes_stay_consistent_across_dml_bulk_reopen_and_compa
     let db_path = dir.path().join("cov_partial.hpqldb");
 
     {
-        let mut db = OpenOptions::new()
+        let db = OpenOptions::new()
             .unencrypted()
             .durability(StorageDurability::Normal)
             .open(&db_path)?;
@@ -607,7 +610,7 @@ fn persistent_fulltext_index_code_aware_ranking_dml_and_reopen()
     let db_path = dir.path().join("fts.hpqldb");
 
     {
-        let mut db = OpenOptions::new()
+        let db = OpenOptions::new()
             .unencrypted()
             .durability(StorageDurability::Normal)
             .open(&db_path)?;
@@ -699,7 +702,7 @@ fn unencrypted_hpqlpk1_detects_bit_flips_and_recovers_torn_writes()
     let base_path = dir.path().join("integrity.hpqldb");
 
     {
-        let mut db = OpenOptions::new()
+        let db = OpenOptions::new()
             .unencrypted()
             .durability(StorageDurability::Full)
             .open(&base_path)?;
@@ -868,7 +871,7 @@ fn encrypted_hpqlpke1_detects_bit_flip_and_wrong_key() -> Result<(), Box<dyn std
     let wrong_key = EncryptionKey::generate();
 
     {
-        let mut db = Database::open_encrypted(&db_path, &key)?;
+        let db = Database::open_encrypted(&db_path, &key)?;
         db.execute(
             "TABLE secrets { id i64 PRIMARY KEY, val str };",
             &params! {},
@@ -904,5 +907,806 @@ fn encrypted_hpqlpke1_detects_bit_flip_and_wrong_key() -> Result<(), Box<dyn std
         failed,
         "encrypted HPQLPKE1 must reject 1-bit ciphertext tampering"
     );
+    Ok(())
+}
+
+#[test]
+fn bug1_walk_rows_and_walk_prefix_raw_drain_memtable_past_segment_max()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("bug1.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .durability(StorageDurability::Normal)
+        .open(&db_path)?;
+
+    db.execute(
+        "TABLE items {
+            id i64 PRIMARY KEY,
+            group_id i64,
+            name str,
+            INDEX idx_group (group_id) INCLUDE (name),
+            FULLTEXT INDEX fts_name (name WEIGHT 1)
+        };",
+        &params! {},
+    )?;
+
+    // 1. Bulk-load and flush a clean base segment with ids 1..=10 (max PK = 10, group_id = 1).
+    let mut loader = db.bulk_loader();
+    for i in 1..=10_i64 {
+        loader.push(
+            "items",
+            vec![
+                Value::I64(i),
+                Value::I64(1),
+                Value::Str(format!("alpha_item_{i}")),
+            ],
+        );
+    }
+    loader.finish()?;
+
+    // 2. Insert new rows into WAL memtable with keys strictly greater than segment max!
+    db.transaction(|tx| {
+        for i in 11..=15_i64 {
+            tx.execute(
+                "PUT items { id: $id, group_id: $g, name: $n };",
+                &params! {
+                    "id" => i,
+                    "g" => if i <= 13 { 1_i64 } else { 2_i64 },
+                    "n" => format!("alpha_item_{i}"),
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // Full scan MUST include memtable rows 11..=15 (previously truncated at segment max 10!).
+    let all = db.query("GET items SCAN ORDER BY id ASC SELECT id;", &params! {})?;
+    let ids: Vec<i64> = all
+        .iter()
+        .map(|r| r.get_at::<i64>(0))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(ids, (1..=15_i64).collect::<Vec<_>>());
+
+    // Secondary covering index scan for group_id = 1 MUST include memtable rows 11..=13!
+    let prep_cov = db.prepare("GET items WHERE group_id = $g SELECT id, name;")?;
+    let g1 = db.query_prepared_1(&prep_cov, "g", &Value::I64(1))?;
+    assert_eq!(g1.len(), 13);
+
+    // Secondary index scan for group_id = 2 (entirely in memtable, past segment max!) MUST return 14..=15!
+    let g2 = db.query_prepared_1(&prep_cov, "g", &Value::I64(2))?;
+    let g2_ids: Vec<i64> = g2
+        .iter()
+        .map(|r| r.get_at::<i64>(0))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(g2_ids, vec![14, 15]);
+
+    // FTS walk_prefix_raw MUST also drain memtable postings past segment max doc_id!
+    let fts_hits = db.fts_search("items", "fts_name", "alpha", 20)?;
+    assert_eq!(fts_hits.len(), 15);
+    Ok(())
+}
+
+#[test]
+fn bug2_fulltext_index_validates_primary_key_type() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+    let err = db
+        .execute(
+            "TABLE bad_fts { id str PRIMARY KEY, body str, FULLTEXT INDEX fts_body (body WEIGHT 1) };",
+            &params! {},
+        )
+        .expect_err("FULLTEXT INDEX on str PK must be rejected at DDL time");
+    assert!(
+        err.to_string().contains("i32 or i64 primary key"),
+        "unexpected error: {err}"
+    );
+
+    // i32 PK must succeed and work.
+    db.execute(
+        "TABLE good_fts { id i32 PRIMARY KEY, body str, FULLTEXT INDEX fts_body (body WEIGHT 1) };",
+        &params! {},
+    )?;
+    db.execute(
+        "PUT good_fts { id: 7, body: 'parse_json_stream' };",
+        &params! {},
+    )?;
+    let hits = db.fts_search("good_fts", "fts_body", "parse", 5)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rowid, 7);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug3_bug4_and_fr6_fts_unicode_single_char_or_mode_and_filter_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE symbols {
+            id i64 PRIMARY KEY,
+            name str,
+            lang str,
+            kind str,
+            FULLTEXT INDEX fts_sym (name WEIGHT 8, kind WEIGHT 1)
+        };",
+        &params! {},
+    )?;
+
+    db.bulk_insert_positional(
+        "symbols",
+        vec![
+            vec![
+                Value::I64(1),
+                Value::Str("x".into()),
+                Value::Str("rust".into()),
+                Value::Str("var".into()),
+            ],
+            vec![
+                Value::I64(2),
+                Value::Str("λ".into()),
+                Value::Str("haskell".into()),
+                Value::Str("func".into()),
+            ],
+            vec![
+                Value::I64(3),
+                Value::Str("café_handler".into()),
+                Value::Str("rust".into()),
+                Value::Str("func".into()),
+            ],
+            vec![
+                Value::I64(4),
+                Value::Str("関数テスト".into()),
+                Value::Str("go".into()),
+                Value::Str("func".into()),
+            ],
+            vec![
+                Value::I64(5),
+                Value::Str("parseHttpRequest".into()),
+                Value::Str("rust".into()),
+                Value::Str("func".into()),
+            ],
+            vec![
+                Value::I64(6),
+                Value::Str("parseJsonPayload".into()),
+                Value::Str("python".into()),
+                Value::Str("func".into()),
+            ],
+            vec![
+                Value::I64(7),
+                Value::Str("httpResponseWriter".into()),
+                Value::Str("rust".into()),
+                Value::Str("struct".into()),
+            ],
+        ],
+    )?;
+
+    // BUG-3: 1-char exact ASCII + Unicode + accented + CJK tokens all searchable!
+    assert_eq!(
+        db.fts_search("symbols", "fts_sym", "x", 5)?
+            .first()
+            .map(|h| h.rowid),
+        Some(1)
+    );
+    assert_eq!(
+        db.fts_search("symbols", "fts_sym", "λ", 5)?
+            .first()
+            .map(|h| h.rowid),
+        Some(2)
+    );
+    assert_eq!(
+        db.fts_search("symbols", "fts_sym", "café", 5)?
+            .first()
+            .map(|h| h.rowid),
+        Some(3)
+    );
+    assert_eq!(
+        db.fts_search("symbols", "fts_sym", "関数テスト", 5)?
+            .first()
+            .map(|h| h.rowid),
+        Some(4)
+    );
+
+    // FR-6: OR mode with min_should_match.
+    let or1 = db.fts_search_with_options(
+        "symbols",
+        "fts_sym",
+        "http json",
+        FtsSearchOptions::new(10).mode(FtsQueryMode::Or {
+            min_should_match: 1,
+        }),
+    )?;
+    let or1_ids: Vec<i64> = or1.iter().map(|h| h.rowid).collect();
+    assert!(or1_ids.contains(&5) && or1_ids.contains(&6) && or1_ids.contains(&7));
+
+    let or2 = db.fts_search_with_options(
+        "symbols",
+        "fts_sym",
+        "parse http json",
+        FtsSearchOptions::new(10).mode(FtsQueryMode::Or {
+            min_should_match: 2,
+        }),
+    )?;
+    let or2_ids: Vec<i64> = or2.iter().map(|h| h.rowid).collect();
+    assert!(or2_ids.contains(&5) && or2_ids.contains(&6));
+    assert!(!or2_ids.contains(&7));
+
+    // FR-6: fts_search_rows with filter pushdown + column projection!
+    let (hits, rows) = db.fts_search_rows(
+        "symbols",
+        "fts_sym",
+        "parse",
+        FtsSearchOptions::new(10),
+        Some("lang = $lang AND kind = $kind"),
+        &params! { "lang" => "rust", "kind" => "func" },
+        &["id", "name", "lang"],
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().unwrap().get::<i64>("id")?, 5);
+    assert_eq!(
+        rows.first().unwrap().get::<String>("name")?,
+        "parseHttpRequest"
+    );
+    assert_eq!(rows.first().unwrap().get::<String>("lang")?, "rust");
+
+    // BUG-4: explicit posting cap option works when requested, default is uncapped.
+    let capped = db.fts_search_with_options(
+        "symbols",
+        "fts_sym",
+        "func",
+        FtsSearchOptions::new(10).max_postings_per_term(Some(2)),
+    )?;
+    assert_eq!(capped.len(), 2);
+    let uncapped =
+        db.fts_search_with_options("symbols", "fts_sym", "func", FtsSearchOptions::new(10))?;
+    assert_eq!(uncapped.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn fr1_and_fr9_concurrent_read_only_readers_refresh_and_online_compact()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("concurrent_ro.hpqldb");
+
+    let writer = Arc::new(
+        OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::Normal)
+            .open(&db_path)?,
+    );
+    writer.execute(
+        "TABLE files { id i64 PRIMARY KEY, path str, INDEX idx_path (path) };",
+        &params! {},
+    )?;
+    writer.execute("PUT files { id: 1, path: 'src/main.rs' };", &params! {})?;
+    writer.flush()?;
+
+    // Open TWO concurrent read-only handles while writer holds exclusive lock!
+    let reader1 = OpenOptions::new().read_only(true).open(&db_path)?;
+    let reader2 = OpenOptions::new().read_only(true).open(&db_path)?;
+    assert!(reader1.is_read_only());
+    assert!(!writer.is_read_only());
+
+    // Second writer MUST still fail with lock error (not Corrupt!).
+    let second_writer = OpenOptions::new().open(&db_path);
+    assert!(matches!(
+        second_writer,
+        Err(hpql_embedded::Error::Storage(_))
+    ));
+
+    // Writes on read-only handles must be rejected cleanly.
+    let ro_write = reader1.execute("PUT files { id: 99, path: 'bad.rs' };", &params! {});
+    assert!(ro_write.is_err());
+
+    // Readers see initial committed data.
+    let p1: Option<String> =
+        reader1.query_scalar("GET files WHERE id = 1 SELECT path;", &params! {})?;
+    assert_eq!(p1.as_deref(), Some("src/main.rs"));
+
+    // Writer commits WAL update (not yet flushed) -> reader1 refreshes incrementally!
+    writer.execute("PUT files { id: 2, path: 'src/lib.rs' };", &params! {})?;
+    assert!(reader1.refresh_snapshot()?);
+    assert!(!reader1.refresh_snapshot()?); // idempotent when nothing changed
+    let p2: Option<String> =
+        reader1.query_scalar("GET files WHERE id = 2 SELECT path;", &params! {})?;
+    assert_eq!(p2.as_deref(), Some("src/lib.rs"));
+
+    // Prepare statement on writer BEFORE online compact(&self)!
+    let prep = writer.prepare("GET files WHERE id = $id SELECT path;")?;
+
+    // Writer deletes + inserts + runs ONLINE compact(&self) via Arc<Database>!
+    writer.execute("DELETE files WHERE id = 1;", &params! {})?;
+    writer.execute("PUT files { id: 3, path: 'src/db.rs' };", &params! {})?;
+    let _ = writer.compact()?;
+
+    // Pre-existing PreparedStatement on writer continues working after online compact!
+    let p3 = writer.query_prepared_1(&prep, "id", &Value::I64(3))?;
+    assert_eq!(p3.first().unwrap().get_at::<String>(0)?, "src/db.rs");
+
+    // Both read-only handles detect inode replacement on refresh_snapshot()!
+    assert!(reader1.refresh_snapshot()?);
+    assert!(reader2.refresh_snapshot()?);
+    assert_eq!(
+        reader1.query_scalar::<i64>("GET files SCAN SELECT COUNT(*);", &params! {})?,
+        Some(2)
+    );
+    assert_eq!(
+        reader2.query_scalar::<String>("GET files WHERE id = 3 SELECT path;", &params! {})?,
+        Some("src/db.rs".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn fr2_and_fr5_zero_rowmap_fullscan_query_each_and_tx_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE entries { id i64 PRIMARY KEY, grp i64, val str, INDEX idx_grp (grp) };",
+        &params! {},
+    )?;
+    db.bulk_insert_positional(
+        "entries",
+        (1..=50_i64)
+            .map(|i| {
+                vec![
+                    Value::I64(i),
+                    Value::I64(i % 5),
+                    Value::Str(format!("v{i}")),
+                ]
+            })
+            .collect(),
+    )?;
+
+    // Streaming FullScan with early stop via ControlFlow::Break!
+    let prep_scan = db.prepare("GET entries SCAN ORDER BY id ASC SELECT id, val;")?;
+    let mut collected = Vec::new();
+    db.query_each(&prep_scan, &params! {}, |row| {
+        let id = row.get_at::<i64>(0)?;
+        collected.push(id);
+        if collected.len() == 10 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
+    assert_eq!(collected, (1..=10_i64).collect::<Vec<_>>());
+
+    // Streaming index scan via query_each_1!
+    let prep_grp = db.prepare("GET entries WHERE grp = $g SELECT id, val;")?;
+    let mut grp_ids = Vec::new();
+    db.query_each_1(&prep_grp, "g", &Value::I64(2), |row| {
+        grp_ids.push(row.get_at::<i64>(0)?);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(grp_ids.len(), 10);
+
+    // FR-5: EmbeddedTx parity (query_prepared_1, query_prepared_args, query_each seeing uncommitted writes).
+    let prep_pk = db.prepare("GET entries WHERE id = $id SELECT val;")?;
+    db.transaction(|tx| {
+        tx.execute(
+            "PUT entries { id: 51, grp: 2, val: 'uncommitted_51' };",
+            &params! {},
+        )?;
+        let r1 = tx.query_prepared_1(&prep_pk, "id", &Value::I64(51))?;
+        assert_eq!(r1.first().unwrap().get_at::<String>(0)?, "uncommitted_51");
+
+        let r_args = tx.query_prepared_args(&prep_grp, &[("g", Value::I64(2))])?;
+        assert_eq!(r_args.len(), 11);
+
+        let mut tx_count = 0usize;
+        tx.query_each_1(&prep_grp, "g", &Value::I64(2), |_| {
+            tx_count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(tx_count, 11);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn fr3_fast_positional_update_and_bulk_update_by_pk() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE files {
+            id i64 PRIMARY KEY,
+            path str UNIQUE,
+            mtime i64,
+            tag str?,
+            INDEX idx_tag (tag) INCLUDE (mtime) WHERE tag IS NOT NULL,
+            FULLTEXT INDEX fts_path (path WEIGHT 1, tag WEIGHT 1)
+        };",
+        &params! {},
+    )?;
+    db.bulk_insert_positional(
+        "files",
+        vec![
+            vec![
+                Value::I64(1),
+                Value::Str("a.rs".into()),
+                Value::I64(100),
+                Value::Null,
+            ],
+            vec![
+                Value::I64(2),
+                Value::Str("b.rs".into()),
+                Value::I64(200),
+                Value::Str("core".into()),
+            ],
+            vec![
+                Value::I64(3),
+                Value::Str("c.rs".into()),
+                Value::I64(300),
+                Value::Str("util".into()),
+            ],
+        ],
+    )?;
+
+    // Fast positional UPDATE touching only unindexed column `mtime`!
+    db.execute(
+        "UPDATE files WHERE id = $id SET mtime = $m;",
+        &params! { "m" => 150_i64, "id" => 1_i64 },
+    )?;
+    assert_eq!(
+        db.query_scalar::<i64>("GET files WHERE id = 1 SELECT mtime;", &params! {})?,
+        Some(150)
+    );
+
+    // Fast positional UPDATE toggling partial index + covering index + FTS!
+    db.execute(
+        "UPDATE files WHERE id = 1 SET tag = 'core', mtime = 999;",
+        &params! {},
+    )?;
+    let core_rows = db.query(
+        "GET files WHERE tag = 'core' ORDER BY id ASC SELECT id, mtime;",
+        &params! {},
+    )?;
+    assert_eq!(core_rows.len(), 2);
+    assert_eq!(core_rows.get(0).unwrap().get_at::<i64>(1)?, 999);
+
+    // tx.bulk_update_by_pk updating multiple rows (including skipping missing PK 999)!
+    let updated = db.transaction(|tx| {
+        tx.bulk_update_by_pk(
+            "files",
+            &["mtime", "tag"],
+            vec![
+                (Value::I64(1), vec![Value::I64(1001), Value::Null]),
+                (
+                    Value::I64(2),
+                    vec![Value::I64(2002), Value::Str("engine".into())],
+                ),
+                (Value::I64(999), vec![Value::I64(0), Value::Null]),
+            ],
+        )
+    })?;
+    assert_eq!(updated, 2);
+
+    // Row 1 exited partial index `idx_tag`; row 2 moved to 'engine' in both idx_tag and FTS!
+    let core_after = db.query("GET files WHERE tag = 'core' SELECT id;", &params! {})?;
+    assert_eq!(core_after.len(), 0);
+    let eng_after = db.query(
+        "GET files WHERE tag = 'engine' SELECT id, mtime;",
+        &params! {},
+    )?;
+    assert_eq!(eng_after.len(), 1);
+    assert_eq!(eng_after.first().unwrap().get_at::<i64>(1)?, 2002);
+    let fts_eng = db.fts_search("files", "fts_path", "engine", 5)?;
+    assert_eq!(fts_eng.len(), 1);
+    assert_eq!(fts_eng[0].rowid, 2);
+
+    // Unique constraint violation in bulk_update_by_pk must fail atomically!
+    let dup_err = db.transaction(|tx| {
+        tx.bulk_update_by_pk(
+            "files",
+            &["path"],
+            vec![(Value::I64(2), vec![Value::Str("a.rs".into())])],
+        )
+    });
+    assert!(dup_err.is_err());
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fr4_range_scans_partial_is_not_null_and_o1_min_max() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE syms {
+            id i64 PRIMARY KEY,
+            file_id i64,
+            start_line i64,
+            scope_path str?,
+            score i64?,
+            INDEX idx_file_line (file_id, start_line),
+            INDEX idx_scope (scope_path) WHERE scope_path IS NOT NULL,
+            INDEX idx_score (score)
+        };",
+        &params! {},
+    )?;
+
+    // Empty table MIN/MAX returns NULL.
+    assert_eq!(
+        db.query_scalar::<Option<i64>>("GET syms SCAN SELECT MAX(id);", &params! {})?,
+        Some(None)
+    );
+
+    let mut rows = Vec::new();
+    for i in 1..=100_i64 {
+        let fid = if i <= 50 { 1 } else { 2 };
+        let line = i * 10;
+        let scope = if i % 10 == 0 {
+            Value::Str(format!("mod_{i}"))
+        } else {
+            Value::Null
+        };
+        let rank_val = if i % 2 == 0 {
+            Value::I64(i * 3)
+        } else {
+            Value::Null
+        };
+        rows.push(vec![
+            Value::I64(i),
+            Value::I64(fid),
+            Value::I64(line),
+            scope,
+            rank_val,
+        ]);
+    }
+    db.bulk_insert_positional("syms", rows)?;
+
+    // 1. O(1) MIN/MAX on PK and secondary index (with NULLs!).
+    let exp_max = db.explain("GET syms SCAN SELECT MAX(id);", &params! {})?;
+    assert!(
+        exp_max.contains("TABLE_MIN_MAX"),
+        "expected TABLE_MIN_MAX: {exp_max}"
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT MAX(id);", &params! {})?,
+        Some(100)
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT MIN(id);", &params! {})?,
+        Some(1)
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT MIN(score);", &params! {})?,
+        Some(6)
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT MAX(score);", &params! {})?,
+        Some(300)
+    );
+
+    // 2. Partial-index IS NOT NULL scan in strict mode (without SCAN!).
+    let exp_partial = db.explain(
+        "GET syms WHERE scope_path IS NOT NULL SELECT id, scope_path;",
+        &params! {},
+    )?;
+    assert!(
+        exp_partial.contains("INDEX_SCAN USING idx_scope"),
+        "unexpected plan: {exp_partial}"
+    );
+    let scoped = db.query(
+        "GET syms WHERE scope_path IS NOT NULL SELECT id, scope_path;",
+        &params! {},
+    )?;
+    assert_eq!(scoped.len(), 10);
+
+    // 3. PK range scan in strict mode!
+    let exp_pk_range = db.explain(
+        "GET syms WHERE id >= 20 AND id <= 25 ORDER BY id ASC SELECT id;",
+        &params! {},
+    )?;
+    assert!(
+        exp_pk_range.contains("PK_RANGE_SCAN"),
+        "unexpected plan: {exp_pk_range}"
+    );
+    let pk_rows = db.query(
+        "GET syms WHERE id >= 20 AND id <= 25 ORDER BY id ASC SELECT id;",
+        &params! {},
+    )?;
+    let pk_ids: Vec<i64> = pk_rows
+        .iter()
+        .map(|r| r.get_at::<i64>(0))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(pk_ids, vec![20, 21, 22, 23, 24, 25]);
+
+    // 4. Composite prefix + trailing range scan (BETWEEN & prepared)!
+    let exp_idx_range = db.explain(
+        "GET syms WHERE file_id = 1 AND start_line BETWEEN 100 AND 150 ORDER BY start_line ASC SELECT id, start_line;",
+        &params! {},
+    )?;
+    assert!(
+        exp_idx_range.contains("INDEX_RANGE_SCAN USING idx_file_line"),
+        "unexpected plan: {exp_idx_range}"
+    );
+    let prep_range = db.prepare(
+        "GET syms WHERE file_id = $fid AND start_line >= $lo AND start_line <= $hi ORDER BY start_line ASC SELECT id, start_line;",
+    )?;
+    let r = db.query_prepared_args(
+        &prep_range,
+        &[
+            ("fid", Value::I64(1)),
+            ("lo", Value::I64(100)),
+            ("hi", Value::I64(150)),
+        ],
+    )?;
+    let got_lines: Vec<i64> = r
+        .iter()
+        .map(|row| row.get_at::<i64>(1))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(got_lines, vec![100, 110, 120, 130, 140, 150]);
+    Ok(())
+}
+
+#[test]
+fn fr7_traverse_supports_partial_non_null_endpoint_index() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE edges {
+            id i64 PRIMARY KEY,
+            source_id i64,
+            target_id i64?,
+            kind str,
+            INDEX idx_src (source_id) INCLUDE (target_id, kind),
+            INDEX idx_tgt (target_id) INCLUDE (source_id, kind) WHERE target_id IS NOT NULL
+        };",
+        &params! {},
+    )?;
+    db.bulk_insert_positional(
+        "edges",
+        vec![
+            vec![
+                Value::I64(1),
+                Value::I64(10),
+                Value::I64(20),
+                Value::Str("calls".into()),
+            ],
+            vec![
+                Value::I64(2),
+                Value::I64(20),
+                Value::I64(30),
+                Value::Str("calls".into()),
+            ],
+            vec![
+                Value::I64(3),
+                Value::I64(30),
+                Value::Null,
+                Value::Str("unresolved".into()),
+            ],
+        ],
+    )?;
+
+    // Reverse traversal using partial index `idx_tgt` (WHERE target_id IS NOT NULL)!
+    let rev_plan = db.prepare_traverse_i64("edges", "target_id", "source_id", Some("kind"))?;
+    let callers = db.execute_traverse_i64(&rev_plan, 30, Some("calls"), 3, 64, 100)?;
+    assert_eq!(callers, vec![(20, 1), (10, 2)]);
+
+    // Structured TRAVERSE with direction: "in" using partial `idx_tgt`!
+    let res = db.traverse(
+        "edges",
+        &serde_json::json!({
+            "start": 30,
+            "source": "source_id",
+            "target": "target_id",
+            "direction": "in",
+            "filter": {},
+            "kind": "kind",
+            "types": ["calls"],
+            "max_hops": 3,
+            "fan_out": 16,
+            "max_visited": 100
+        }),
+    )?;
+    assert_eq!(res["paths"].as_array().map(Vec::len), Some(2));
+    Ok(())
+}
+
+#[test]
+fn fr8_corrupt_error_is_typed_distinct_from_transient_storage_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("typed_corrupt.hpqldb");
+
+    {
+        let db = OpenOptions::new().unencrypted().open(&db_path)?;
+        db.execute("TABLE t { id i64 PRIMARY KEY, body str };", &params! {})?;
+        db.execute("PUT t { id: 1, body: 'integrity-payload' };", &params! {})?;
+        let _ = db.compact()?;
+    }
+
+    // 1. Truncated file (< 12 KiB) returns HpqlError::Corrupt!
+    let trunc_path = dir.path().join("truncated.hpqldb");
+    std::fs::write(&trunc_path, b"HPQLPK1\0short")?;
+    assert!(matches!(
+        OpenOptions::new().unencrypted().open(&trunc_path),
+        Err(hpql_embedded::Error::Corrupt(_))
+    ));
+
+    // 2. Corrupted header checksum returns HpqlError::Corrupt!
+    let mut hdr_bad = std::fs::read(&db_path)?;
+    hdr_bad[24] ^= 0xFF;
+    let hdr_path = dir.path().join("bad_hdr.hpqldb");
+    std::fs::write(&hdr_path, &hdr_bad)?;
+    assert!(matches!(
+        OpenOptions::new().unencrypted().open(&hdr_path),
+        Err(hpql_embedded::Error::Corrupt(_))
+    ));
+
+    // 3. Corrupted both superblocks returns HpqlError::Corrupt!
+    let mut sb_bad = std::fs::read(&db_path)?;
+    sb_bad[4096] ^= 0xFF;
+    sb_bad[8192] ^= 0xFF;
+    let sb_path = dir.path().join("bad_sb.hpqldb");
+    std::fs::write(&sb_path, &sb_bad)?;
+    assert!(matches!(
+        OpenOptions::new().unencrypted().open(&sb_path),
+        Err(hpql_embedded::Error::Corrupt(_))
+    ));
+
+    // 4. Corrupted data/manifest region returns HpqlError::Corrupt!
+    let mut blk_bad = std::fs::read(&db_path)?;
+    let mid = blk_bad.len().saturating_sub(16);
+    blk_bad[mid] ^= 0x01;
+    let blk_path = dir.path().join("bad_blk.hpqldb");
+    std::fs::write(&blk_path, &blk_bad)?;
+    let res = OpenOptions::new()
+        .unencrypted()
+        .open(&blk_path)
+        .and_then(|db| db.query("GET t WHERE id = 1 SELECT body;", &params! {}));
+    assert!(
+        matches!(res, Err(hpql_embedded::Error::Corrupt(_))),
+        "expected Error::Corrupt, got {res:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fr10_owned_bulk_loader_across_thread_and_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("owned_bulk.hpqldb");
+    let db = Arc::new(
+        OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::Normal)
+            .open(&db_path)?,
+    );
+    db.execute(
+        "TABLE docs { id i64 PRIMARY KEY, title str, INDEX idx_title (title) };",
+        &params! {},
+    )?;
+
+    let mut loader = db.bulk_loader_owned();
+    let handle = std::thread::spawn(move || -> Result<usize, hpql_embedded::Error> {
+        for chunk in 0..3_i64 {
+            for i in 1..=25_i64 {
+                let id = chunk * 25 + i;
+                loader.push(
+                    "docs",
+                    vec![Value::I64(id), Value::Str(format!("doc_{id:03}"))],
+                );
+            }
+            loader.flush_chunk()?;
+        }
+        loader.finish()
+    });
+    let total = handle.join().expect("writer thread panicked")?;
+    assert_eq!(total, 75);
+    db.checkpoint()?;
+
+    let count: Option<i64> = db.query_scalar("GET docs SCAN SELECT COUNT(*);", &params! {})?;
+    assert_eq!(count, Some(75));
+    let hit: Option<i64> =
+        db.query_scalar("GET docs WHERE title = 'doc_042' SELECT id;", &params! {})?;
+    assert_eq!(hit, Some(42));
     Ok(())
 }
