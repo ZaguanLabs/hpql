@@ -316,7 +316,69 @@ pub(crate) fn encode_indexed_refs(values: &[&Value]) -> Result<Vec<u8>, HpqlErro
     Ok(out)
 }
 
+/// Rebuilds an offset-indexed row (`0x05` u16 or `0x04` u32) by raw-copying untouched
+/// columns directly from `iv` and encoding only the columns in `set_cols` (avoiding
+/// decoding/cloning/re-encoding untouched strings or blobs during `bulk_update_by_pk`).
+pub(crate) fn patch_indexed_row_into(
+    iv: &IndexedRowView<'_>,
+    total_cols: usize,
+    set_cols: &[usize],
+    new_vals: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<(), HpqlError> {
+    out.clear();
+    let ncols = u16::try_from(total_cols)
+        .map_err(|_| HpqlError::Storage("table exceeds 65535 columns".into()))?;
+    let header_len = 1 + 2 + total_cols * 2;
+    out.resize(header_len, 0);
+    out[0] = ROW_CODEC_INDEXED_U16;
+    out[1..3].copy_from_slice(&ncols.to_le_bytes());
+
+    let mut overflow = false;
+    for col_idx in 0..total_cols {
+        if let Some(pos) = set_cols.iter().position(|&sc| sc == col_idx) {
+            encode_one_value(&new_vals[pos], out)?;
+        } else if let Some(raw_col) = iv.col_slice(col_idx)? {
+            out.extend_from_slice(raw_col);
+        } else {
+            out.push(TAG_NULL);
+        }
+        let rel = out.len() - header_len;
+        if let Ok(end_u16) = u16::try_from(rel) {
+            let off_pos = 3 + col_idx * 2;
+            out[off_pos..off_pos + 2].copy_from_slice(&end_u16.to_le_bytes());
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        return Ok(());
+    }
+    // Rare row > 64 KiB: re-encode with u32 offsets (`0x04`).
+    out.clear();
+    let header_len_32 = 1 + 2 + total_cols * 4;
+    out.resize(header_len_32, 0);
+    out[0] = ROW_CODEC_INDEXED;
+    out[1..3].copy_from_slice(&ncols.to_le_bytes());
+    for col_idx in 0..total_cols {
+        if let Some(pos) = set_cols.iter().position(|&sc| sc == col_idx) {
+            encode_one_value(&new_vals[pos], out)?;
+        } else if let Some(raw_col) = iv.col_slice(col_idx)? {
+            out.extend_from_slice(raw_col);
+        } else {
+            out.push(TAG_NULL);
+        }
+        let end_rel = u32::try_from(out.len() - header_len_32)
+            .map_err(|_| HpqlError::Storage("row payload exceeds 4 GiB".into()))?;
+        let off_pos = 3 + col_idx * 4;
+        out[off_pos..off_pos + 4].copy_from_slice(&end_rel.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Zero-allocation view over an offset-indexed (`0x04` u32 or `0x05` u16) encoded row.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedRowView<'a> {
     bytes: &'a [u8],
     ncols: usize,
@@ -401,6 +463,75 @@ impl<'a> IndexedRowView<'a> {
             return Ok(false);
         };
         Ok(slice.first() == Some(&TAG_STR) && &slice[1..] == want.as_bytes())
+    }
+
+    /// Zero-copy borrowed string access directly over the row payload slice.
+    #[inline]
+    pub(crate) fn col_str(&self, col_idx: usize) -> Option<&'a str> {
+        let slice = self.col_slice(col_idx).ok()??;
+        let (&tag, rest) = slice.split_first()?;
+        if tag == TAG_STR || tag == TAG_JSON {
+            std::str::from_utf8(rest).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Zero-copy borrowed byte-slice access directly over the row payload slice.
+    #[inline]
+    pub(crate) fn col_bytes(&self, col_idx: usize) -> Option<&'a [u8]> {
+        let slice = self.col_slice(col_idx).ok()??;
+        let (&tag, rest) = slice.split_first()?;
+        (tag == TAG_BYTES).then_some(rest)
+    }
+
+    /// Zero-allocation `i32` extraction from a column at `col_idx`.
+    #[inline]
+    pub(crate) fn col_i32(&self, col_idx: usize) -> Option<i32> {
+        let slice = self.col_slice(col_idx).ok()??;
+        let (&tag, rest) = slice.split_first()?;
+        match tag {
+            TAG_I32 | TAG_DATE => Some(i32::from_le_bytes(rest.try_into().ok()?)),
+            TAG_I64 | TAG_TIMESTAMP => {
+                i32::try_from(i64::from_le_bytes(rest.try_into().ok()?)).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-allocation `f64` extraction from a column at `col_idx`.
+    #[inline]
+    pub(crate) fn col_f64(&self, col_idx: usize) -> Option<f64> {
+        let slice = self.col_slice(col_idx).ok()??;
+        let (&tag, rest) = slice.split_first()?;
+        match tag {
+            TAG_F64 => Some(f64::from_le_bytes(rest.try_into().ok()?)),
+            TAG_I32 => Some(f64::from(i32::from_le_bytes(rest.try_into().ok()?))),
+            #[allow(clippy::cast_precision_loss)]
+            TAG_I64 => Some(i64::from_le_bytes(rest.try_into().ok()?) as f64),
+            _ => None,
+        }
+    }
+
+    /// Zero-allocation `bool` extraction from a column at `col_idx`.
+    #[inline]
+    pub(crate) fn col_bool(&self, col_idx: usize) -> Option<bool> {
+        let slice = self.col_slice(col_idx).ok()??;
+        match slice.first().copied()? {
+            TAG_FALSE => Some(false),
+            TAG_TRUE => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Zero-allocation NULL check for a column at `col_idx`.
+    #[inline]
+    pub(crate) fn col_is_null(&self, col_idx: usize) -> bool {
+        match self.col_slice(col_idx) {
+            Ok(Some(slice)) => slice.first() == Some(&TAG_NULL),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// Zero-allocation `i64` extraction from a column at `col_idx`.

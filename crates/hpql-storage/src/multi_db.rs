@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use hpql_core::HpqlError;
 use hpql_crypto::MasterKey;
 
-use crate::transaction::{Change, Read};
+use crate::transaction::{Read, StagedTable};
 use crate::{
     BatchOp, DiskReserve, KvPairs, ReadView, RedbStorage, RowScan, RowVisitor, StorageEngine,
     Transaction,
@@ -847,9 +847,8 @@ impl StorageEngine for MultiDbStorage {
             }
         }
 
-        let mut sys_changes: BTreeMap<String, BTreeMap<Vec<u8>, Change>> = BTreeMap::new();
-        let mut db_changes: BTreeMap<String, BTreeMap<String, BTreeMap<Vec<u8>, Change>>> =
-            BTreeMap::new();
+        let mut sys_changes: BTreeMap<String, StagedTable> = BTreeMap::new();
+        let mut db_changes: BTreeMap<String, BTreeMap<String, StagedTable>> = BTreeMap::new();
         for (table, rows) in tx.changes {
             match storage_table_db(&table) {
                 None => {

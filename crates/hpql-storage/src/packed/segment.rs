@@ -712,6 +712,8 @@ pub(crate) struct Segment {
 pub(crate) enum TableEntries {
     /// All entries are live `(key, value)` pairs in a flat arena (zero per-entry `Vec` allocs).
     Flat(crate::FlatKvTable),
+    /// Staged Put/Delete pairs in a compact flat arena (zero per-entry `Vec` allocs on commit).
+    FlatChanges(crate::FlatChangeBatch),
     /// All entries are live `(key, value)` pairs (zero-copy from `bulk_put_sorted`).
     Live(crate::KvPairs),
     /// Entries may include `None` tombstones (from memtable flush).
@@ -722,6 +724,7 @@ impl TableEntries {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Flat(f) => f.len(),
+            Self::FlatChanges(f) => f.len(),
             Self::Live(v) => v.len(),
             Self::Versioned(v) => v.len(),
         }
@@ -734,6 +737,13 @@ impl TableEntries {
     pub(crate) fn last_key(&self) -> &[u8] {
         match self {
             Self::Flat(f) => {
+                if f.is_empty() {
+                    &[]
+                } else {
+                    f.key(f.len() - 1)
+                }
+            }
+            Self::FlatChanges(f) => {
                 if f.is_empty() {
                     &[]
                 } else {
@@ -898,6 +908,35 @@ fn build_chunk_flat(
     (blocks, (end - start) as u64, false)
 }
 
+fn build_chunk_flat_changes(
+    flat: &crate::FlatChangeBatch,
+    start: usize,
+    end: usize,
+    target_block_bytes: usize,
+) -> (FlatBlocks, u64, bool) {
+    let mut builder = BlockBuilder::new();
+    let mut comp_buf = Vec::new();
+    let mut blocks = FlatBlocks::default();
+    let mut live_count = 0_u64;
+    let mut has_tombstones = false;
+    for i in start..end {
+        let (k, v) = flat.pair(i);
+        if v.is_some() {
+            live_count += 1;
+        } else {
+            has_tombstones = true;
+        }
+        builder.add(k, v);
+        if builder.estimated_size() >= target_block_bytes {
+            finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+        }
+    }
+    if !builder.is_empty() {
+        finish_raw_block_into(&mut builder, &mut comp_buf, &mut blocks);
+    }
+    (blocks, live_count, has_tombstones)
+}
+
 fn build_table_chunk(
     table_name: &str,
     entries: &TableEntries,
@@ -907,6 +946,7 @@ fn build_table_chunk(
     let target = target_block_bytes_for_table(table_name);
     match entries {
         TableEntries::Flat(f) => build_chunk_flat(f, start, end, target),
+        TableEntries::FlatChanges(f) => build_chunk_flat_changes(f, start, end, target),
         TableEntries::Live(v) => build_chunk_live(&v[start..end], target),
         TableEntries::Versioned(v) => build_chunk_versioned(&v[start..end], target),
     }
@@ -918,6 +958,7 @@ fn build_table_bloom(name: &str, entries: &TableEntries) -> BloomFilter {
     }
     match entries {
         TableEntries::Flat(f) => BloomFilter::build((0..f.len()).map(|i| f.key(i))),
+        TableEntries::FlatChanges(f) => BloomFilter::build((0..f.len()).map(|i| f.key(i))),
         TableEntries::Live(v) => BloomFilter::build(v.iter().map(|(k, _)| k.as_slice())),
         TableEntries::Versioned(v) => BloomFilter::build(v.iter().map(|(k, _)| k.as_slice())),
     }

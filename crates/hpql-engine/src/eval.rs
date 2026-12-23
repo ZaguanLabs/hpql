@@ -1682,6 +1682,256 @@ pub(crate) fn decode_index_component<'a>(
     Some((val, &input[pos..]))
 }
 
+/// Zero-copy decoded slot for a secondary-index key component, borrowing strings/bytes
+/// directly from `idx_key` (fast path) or from a reusable per-scan `scratch` buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DecodedKeySlot {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    Timestamp(i64),
+    Date(i32),
+    F64(f64),
+    Uuid(uuid::Uuid),
+    /// Slice directly inside the borrowed `idx_key` (`start..end`).
+    DirectStr(usize, usize),
+    /// Slice directly inside the reusable `scratch` buffer (`start..end`).
+    ScratchStr(usize, usize),
+    /// Slice directly inside the borrowed `idx_key` (`start..end`).
+    DirectBytes(usize, usize),
+    /// Slice directly inside the reusable `scratch` buffer (`start..end`).
+    ScratchBytes(usize, usize),
+}
+
+impl DecodedKeySlot {
+    #[inline]
+    pub(crate) fn as_str<'a>(&self, idx_key: &'a [u8], scratch: &'a [u8]) -> Option<&'a str> {
+        match *self {
+            Self::DirectStr(s, e) => std::str::from_utf8(idx_key.get(s..e)?).ok(),
+            Self::ScratchStr(s, e) => std::str::from_utf8(scratch.get(s..e)?).ok(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes<'a>(&self, idx_key: &'a [u8], scratch: &'a [u8]) -> Option<&'a [u8]> {
+        match *self {
+            Self::DirectBytes(s, e) => idx_key.get(s..e),
+            Self::ScratchBytes(s, e) => scratch.get(s..e),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Self::I64(v) | Self::Timestamp(v) => Some(v),
+            Self::I32(v) | Self::Date(v) => Some(i64::from(v)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_i32(&self) -> Option<i32> {
+        match *self {
+            Self::I32(v) | Self::Date(v) => Some(v),
+            Self::I64(v) | Self::Timestamp(v) => i32::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::F64(f) => Some(f),
+            Self::I32(v) => Some(f64::from(v)),
+            #[allow(clippy::cast_precision_loss)]
+            Self::I64(v) => Some(v as f64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub(crate) fn to_value(self, idx_key: &[u8], scratch: &[u8]) -> Result<Value, HpqlError> {
+        let err = || HpqlError::Storage("corrupt decoded index key slot".into());
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Bool(b) => Ok(Value::Bool(b)),
+            Self::I32(v) => Ok(Value::I32(v)),
+            Self::I64(v) => Ok(Value::I64(v)),
+            Self::Timestamp(v) => Ok(Value::Timestamp(v)),
+            Self::Date(v) => Ok(Value::Date(v)),
+            Self::F64(f) => Ok(Value::F64(f)),
+            Self::Uuid(u) => Ok(Value::Uuid(u)),
+            Self::DirectStr(s, e) => {
+                let bytes = idx_key.get(s..e).ok_or_else(err)?;
+                let st = std::str::from_utf8(bytes).map_err(|_| err())?;
+                Ok(Value::Str(st.to_owned()))
+            }
+            Self::ScratchStr(s, e) => {
+                let bytes = scratch.get(s..e).ok_or_else(err)?;
+                let st = std::str::from_utf8(bytes).map_err(|_| err())?;
+                Ok(Value::Str(st.to_owned()))
+            }
+            Self::DirectBytes(s, e) => {
+                Ok(Value::Bytes(idx_key.get(s..e).ok_or_else(err)?.to_vec()))
+            }
+            Self::ScratchBytes(s, e) => {
+                Ok(Value::Bytes(scratch.get(s..e).ok_or_else(err)?.to_vec()))
+            }
+        }
+    }
+}
+
+/// Decodes one secondary-index key component at `base_offset` inside `idx_key` with ZERO
+/// per-row heap allocation (borrowing directly from `idx_key` for ASC strings/bytes without
+/// NUL escapes, or appending into the reusable `scratch` buffer otherwise).
+/// Returns `(slot, next_offset)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn decode_index_component_slot(
+    idx_key: &[u8],
+    base_offset: usize,
+    col_type: &hpql_core::ColumnType,
+    order: hpql_core::SortOrder,
+    scratch: &mut Vec<u8>,
+) -> Option<(DecodedKeySlot, usize)> {
+    let input = idx_key.get(base_offset..)?;
+    let xor = if order == hpql_core::SortOrder::Desc {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    let tag = (*input.first()?) ^ xor;
+    if tag == 0x00 {
+        if input.len() >= 4
+            && (input[1] ^ xor) == 0xFF
+            && (input[2] ^ xor) == 0x00
+            && (input[3] ^ xor) == 0x00
+        {
+            return Some((DecodedKeySlot::Null, base_offset + 4));
+        }
+        return None;
+    }
+
+    // Zero-copy fast path for ASC strings & bytes containing no NUL byte (99.9%+ case).
+    if (tag == 0x06 || tag == 0x07)
+        && xor == 0x00
+        && let Some(zero_rel) = input[1..].iter().position(|&b| b == 0x00)
+    {
+        let term = 1 + zero_rel;
+        if input.get(term + 1) == Some(&0x00) {
+            let start = base_offset + 1;
+            let end = base_offset + term;
+            if tag == 0x06 {
+                let _ = std::str::from_utf8(&idx_key[start..end]).ok()?;
+                return Some((
+                    DecodedKeySlot::DirectStr(start, end),
+                    base_offset + term + 2,
+                ));
+            }
+            return Some((
+                DecodedKeySlot::DirectBytes(start, end),
+                base_offset + term + 2,
+            ));
+        }
+    }
+
+    let scratch_start = scratch.len();
+    let mut pos = 1usize;
+    let mut terminated = false;
+    while pos < input.len() {
+        let b = input[pos] ^ xor;
+        if b == 0x00 {
+            let next = (*input.get(pos + 1)?) ^ xor;
+            if next == 0x00 {
+                pos += 2;
+                terminated = true;
+                break;
+            }
+            if next == 0xFF {
+                scratch.push(0x00);
+                pos += 2;
+                continue;
+            }
+            scratch.truncate(scratch_start);
+            return None;
+        }
+        scratch.push(b);
+        pos += 1;
+    }
+    if !terminated {
+        scratch.truncate(scratch_start);
+        return None;
+    }
+    let payload = &scratch[scratch_start..];
+    let next_off = base_offset + pos;
+    let slot = match tag {
+        0x01 if payload.len() == 1 => {
+            let b = payload[0] != 0;
+            scratch.truncate(scratch_start);
+            DecodedKeySlot::Bool(b)
+        }
+        0x02 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            scratch.truncate(scratch_start);
+            DecodedKeySlot::I32(i32::from_be_bytes(bits.to_be_bytes()))
+        }
+        0x03 if payload.len() == 8 => {
+            let bits = u64::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000_0000_0000;
+            let v = i64::from_be_bytes(bits.to_be_bytes());
+            scratch.truncate(scratch_start);
+            if matches!(col_type, hpql_core::ColumnType::Timestamp) {
+                DecodedKeySlot::Timestamp(v)
+            } else {
+                DecodedKeySlot::I64(v)
+            }
+        }
+        0x04 if payload.len() == 8 => {
+            let ordered = u64::from_be_bytes(payload.try_into().ok()?);
+            let bits = if ordered & (1_u64 << 63) != 0 {
+                ordered ^ (1_u64 << 63)
+            } else {
+                !ordered
+            };
+            scratch.truncate(scratch_start);
+            DecodedKeySlot::F64(f64::from_bits(bits))
+        }
+        0x05 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            scratch.truncate(scratch_start);
+            DecodedKeySlot::Date(i32::from_be_bytes(bits.to_be_bytes()))
+        }
+        0x06 => {
+            let _ = std::str::from_utf8(payload).ok()?;
+            DecodedKeySlot::ScratchStr(scratch_start, scratch.len())
+        }
+        0x07 => DecodedKeySlot::ScratchBytes(scratch_start, scratch.len()),
+        0x08 if payload.len() == 16 => {
+            let arr: [u8; 16] = payload.try_into().ok()?;
+            scratch.truncate(scratch_start);
+            DecodedKeySlot::Uuid(uuid::Uuid::from_bytes(arr))
+        }
+        _ => {
+            scratch.truncate(scratch_start);
+            return None;
+        }
+    };
+    Some((slot, next_off))
+}
+
 fn checked_pow10_i128(exp: u8) -> Option<i128> {
     if exp > 38 {
         return None;

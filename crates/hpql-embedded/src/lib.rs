@@ -365,6 +365,15 @@ impl PreparedStatement {
             .as_ref()
             .is_some_and(CompiledGet::uses_covering_index)
     }
+
+    /// Returns `true` when this prepared statement compiled to an index-only or metadata-only
+    /// `COUNT(*)` fast path that avoids fetching data rows.
+    #[must_use]
+    pub fn uses_index_count(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(CompiledGet::uses_index_count)
+    }
 }
 
 /// Multi-table streaming sorted bulk loader created by [`Database::bulk_loader`].
@@ -1010,7 +1019,7 @@ impl Database {
                 self.strict_indexes,
                 compiled,
                 params,
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
+                &mut |sr| f(RowRef::from_stream(sr)),
             )?
         {
             return Ok(());
@@ -1037,12 +1046,9 @@ impl Database {
         let engine = self.engine()?;
         if let Some(compiled) = &prepared.compiled
             && compiled.database() == self.default_db
-            && engine.execute_compiled_get_each(
-                self.strict_indexes,
-                compiled,
-                args,
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
-            )?
+            && engine.execute_compiled_get_each(self.strict_indexes, compiled, args, &mut |sr| {
+                f(RowRef::from_stream(sr))
+            })?
         {
             return Ok(());
         }
@@ -1074,7 +1080,7 @@ impl Database {
                 self.strict_indexes,
                 compiled,
                 slice.as_slice(),
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
+                &mut |sr| f(RowRef::from_stream(sr)),
             )?
         {
             return Ok(());
@@ -1782,7 +1788,7 @@ impl EmbeddedTx<'_> {
                 &self.session,
                 compiled,
                 params,
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
+                &mut |sr| f(RowRef::from_stream(sr)),
             )?
         {
             return Ok(());
@@ -1812,7 +1818,7 @@ impl EmbeddedTx<'_> {
                 &self.session,
                 compiled,
                 args,
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
+                &mut |sr| f(RowRef::from_stream(sr)),
             )?
         {
             return Ok(());
@@ -1844,7 +1850,7 @@ impl EmbeddedTx<'_> {
                 &self.session,
                 compiled,
                 slice.as_slice(),
-                &mut |cols, vals| f(RowRef::new(cols, vals)),
+                &mut |sr| f(RowRef::from_stream(sr)),
             )?
         {
             return Ok(());

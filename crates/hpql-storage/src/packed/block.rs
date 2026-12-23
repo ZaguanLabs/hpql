@@ -515,6 +515,68 @@ impl BlockData {
         Ok(out)
     }
 
+    /// Counts live (non-tombstone) entries in this block matching `prefix` purely over key
+    /// headers, skipping value payloads entirely. Returns `(count, continue_to_next_block)`.
+    pub(crate) fn count_prefix(&self, prefix: &[u8]) -> Result<(u64, bool), HpqlError> {
+        if self.num_restarts == 0 {
+            return Ok((0, true));
+        }
+        let start_restart = if prefix.is_empty() {
+            0
+        } else {
+            let mut lo = 0usize;
+            let mut hi = self.num_restarts;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_key = self
+                    .restart_key(mid)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
+                if mid_key < prefix {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        let mut pos = self.restart_pos(start_restart);
+        let mut key_buf = KeyBuf::new();
+        let mut count = 0_u64;
+        while pos < self.data_end {
+            let slice = &self.raw[pos..self.data_end];
+            let (shared, rest) = decode_varint(slice)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let (unshared, rest) = decode_varint(rest)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let (vtag, rest) = decode_varint(rest)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+            let vlen = vtag.saturating_sub(1);
+            if shared > key_buf.len() || rest.len() < unshared + vlen {
+                return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
+            }
+            key_buf.set_delta(shared, &rest[..unshared]);
+            let val_start = self.data_end - rest.len() + unshared;
+            let next_pos = val_start + vlen;
+
+            let cur_key = key_buf.as_slice();
+            if !prefix.is_empty() {
+                if cur_key < prefix {
+                    pos = next_pos;
+                    continue;
+                }
+                if !cur_key.starts_with(prefix) {
+                    return Ok((count, false));
+                }
+            }
+            if vtag != 0 {
+                count += 1;
+            }
+            pos = next_pos;
+        }
+        Ok((count, true))
+    }
+
     /// Visits all entries in this block whose key lies in `[start_key, end_key)`.
     /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
     pub(crate) fn visit_range(

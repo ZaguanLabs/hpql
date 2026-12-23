@@ -722,15 +722,12 @@ fn apply_group_tx(
                         }
                     }
                 }
-                for (table, changes) in tx.changes {
-                    let has_puts = changes.values().any(|slot| slot.value.is_some());
+                for (table, staged) in tx.changes {
+                    let has_puts = staged.has_puts();
                     if has_puts {
-                        apply_changes(
-                            tables.table(&table)?,
-                            changes.into_iter().map(|(key, slot)| (key, slot.value)),
-                        )?;
+                        apply_changes(tables.table(&table)?, staged.into_vec_ops())?;
                     } else if let Some(t) = tables.open_existing(&table)? {
-                        apply_changes(t, changes.into_iter().map(|(key, slot)| (key, slot.value)))?;
+                        apply_changes(t, staged.into_vec_ops())?;
                     }
                 }
             }

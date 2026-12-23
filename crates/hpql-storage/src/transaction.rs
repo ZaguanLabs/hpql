@@ -10,8 +10,8 @@ use hpql_core::HpqlError;
 use hpql_core::budget::{charge, retain};
 
 use crate::{
-    BatchOp, KvPairs, PointCursor, PointLookupCursor, ReadView, RowScan, RowVisitor,
-    open_point_cursor,
+    BatchOp, FlatChangeBatch, KvPairs, PointCursor, PointLookupCursor, ReadView, RowScan,
+    RowVisitor, open_point_cursor,
 };
 
 /// Maximum per-table individual `Read::Key` dependencies tracked before automatically
@@ -136,7 +136,250 @@ pub(crate) struct Change {
     reserved: usize,
 }
 
-type Changes = BTreeMap<String, BTreeMap<Vec<u8>, Change>>;
+/// Compact per-table transaction staging container.
+///
+/// Large bulk updates/inserts are stored in `flat` (`FlatChangeBatch`: 16 B/entry + contiguous
+/// raw byte arena, zero per-entry `Vec<u8>` allocations), while small point mutations use
+/// `delta` (`BTreeMap`), with `delta` logically overriding `flat`.
+#[derive(Default)]
+pub(crate) struct StagedTable {
+    pub(crate) flat: FlatChangeBatch,
+    pub(crate) delta: BTreeMap<Vec<u8>, Change>,
+}
+
+impl StagedTable {
+    #[inline]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let delta_bytes: usize = self
+            .delta
+            .iter()
+            .map(|(k, c)| k.len() + c.value.as_ref().map_or(0, Vec::len) + 64)
+            .sum();
+        self.flat.approx_bytes().saturating_add(delta_bytes)
+    }
+
+    #[inline]
+    #[allow(clippy::option_option)]
+    pub(crate) fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        if let Some(ch) = self.delta.get(key) {
+            return Some(ch.value.as_deref());
+        }
+        self.flat.get(key)
+    }
+
+    pub(crate) fn has_puts(&self) -> bool {
+        self.delta.values().any(|c| c.value.is_some()) || self.flat.has_puts()
+    }
+
+    fn fold_delta_into_flat(&mut self) -> Result<(), HpqlError> {
+        if self.delta.is_empty() {
+            return Ok(());
+        }
+        let delta = std::mem::take(&mut self.delta);
+        for (k, ch) in delta {
+            match ch.value {
+                Some(v) => self.flat.push_put(&k, &v)?,
+                None => self.flat.push_delete(&k)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_flat_batch(&mut self, mut batch: FlatChangeBatch) -> Result<(), HpqlError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if self.flat.is_empty() && self.delta.is_empty() {
+            batch.sort_and_dedup();
+            self.flat = batch;
+            return Ok(());
+        }
+        self.fold_delta_into_flat()?;
+        self.flat.extend_from(&batch)?;
+        self.flat.sort_and_dedup();
+        Ok(())
+    }
+
+    pub(crate) fn into_flat(mut self) -> Result<FlatChangeBatch, HpqlError> {
+        if self.delta.is_empty() {
+            return Ok(self.flat);
+        }
+        if self.flat.is_empty() {
+            let mut est_bytes = 0usize;
+            for (k, ch) in &self.delta {
+                est_bytes += k.len() + ch.value.as_ref().map_or(0, Vec::len);
+            }
+            let mut flat = FlatChangeBatch::with_capacity(self.delta.len(), est_bytes);
+            for (k, ch) in self.delta {
+                match ch.value {
+                    Some(v) => flat.push_put(&k, &v)?,
+                    None => flat.push_delete(&k)?,
+                }
+            }
+            return Ok(flat);
+        }
+        self.fold_delta_into_flat()?;
+        self.flat.sort_and_dedup();
+        Ok(self.flat)
+    }
+
+    pub(crate) fn into_vec_ops(self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        if self.flat.is_empty() {
+            return self
+                .delta
+                .into_iter()
+                .map(|(k, ch)| (k, ch.value))
+                .collect();
+        }
+        if self.delta.is_empty() {
+            let mut out = Vec::with_capacity(self.flat.len());
+            for i in 0..self.flat.len() {
+                let (k, v) = self.flat.pair(i);
+                out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(self.flat.len() + self.delta.len());
+        for (k, v) in self.iter_range(&[], None, false) {
+            out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+        }
+        out
+    }
+
+    pub(crate) fn iter_range<'a>(
+        &'a self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        reverse: bool,
+    ) -> StagedRangeIter<'a> {
+        let (f_lo, f_hi) = if self.flat.is_empty() {
+            (0, 0)
+        } else {
+            self.flat.range_bounds(start_key, end_key)
+        };
+        let end_bound = end_key.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        let d_iter = if self.delta.is_empty() {
+            None
+        } else {
+            let range = self
+                .delta
+                .range::<[u8], _>((std::ops::Bound::Included(start_key), end_bound));
+            if reverse {
+                Some(DeltaIter::Rev(range.rev().peekable()))
+            } else {
+                Some(DeltaIter::Fwd(range.peekable()))
+            }
+        };
+        StagedRangeIter {
+            flat: &self.flat,
+            f_lo,
+            f_hi,
+            reverse,
+            delta: d_iter,
+        }
+    }
+}
+
+enum DeltaIter<'a> {
+    Fwd(std::iter::Peekable<std::collections::btree_map::Range<'a, Vec<u8>, Change>>),
+    Rev(
+        std::iter::Peekable<
+            std::iter::Rev<std::collections::btree_map::Range<'a, Vec<u8>, Change>>,
+        >,
+    ),
+}
+
+impl<'a> DeltaIter<'a> {
+    #[inline]
+    fn peek(&mut self) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+        match self {
+            Self::Fwd(it) => it.peek().map(|(k, c)| (k.as_slice(), c.value.as_deref())),
+            Self::Rev(it) => it.peek().map(|(k, c)| (k.as_slice(), c.value.as_deref())),
+        }
+    }
+
+    #[inline]
+    fn next_item(&mut self) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+        match self {
+            Self::Fwd(it) => it.next().map(|(k, c)| (k.as_slice(), c.value.as_deref())),
+            Self::Rev(it) => it.next().map(|(k, c)| (k.as_slice(), c.value.as_deref())),
+        }
+    }
+}
+
+pub(crate) struct StagedRangeIter<'a> {
+    flat: &'a FlatChangeBatch,
+    f_lo: usize,
+    f_hi: usize,
+    reverse: bool,
+    delta: Option<DeltaIter<'a>>,
+}
+
+impl<'a> Iterator for StagedRangeIter<'a> {
+    type Item = (&'a [u8], Option<&'a [u8]>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let flat_peek = if self.f_lo < self.f_hi {
+            let idx = if self.reverse {
+                self.f_hi - 1
+            } else {
+                self.f_lo
+            };
+            Some(self.flat.pair(idx))
+        } else {
+            None
+        };
+        let delta_peek = self.delta.as_mut().and_then(DeltaIter::peek);
+        match (flat_peek, delta_peek) {
+            (None, None) => None,
+            (Some(fp), None) => {
+                if self.reverse {
+                    self.f_hi -= 1;
+                } else {
+                    self.f_lo += 1;
+                }
+                Some(fp)
+            }
+            (None, Some(_)) => self.delta.as_mut().and_then(DeltaIter::next_item),
+            (Some(fp), Some(dp)) => {
+                let ord = if self.reverse {
+                    dp.0.cmp(fp.0)
+                } else {
+                    fp.0.cmp(dp.0)
+                };
+                match ord {
+                    std::cmp::Ordering::Equal => {
+                        // `delta` overrides `flat`.
+                        if self.reverse {
+                            self.f_hi -= 1;
+                        } else {
+                            self.f_lo += 1;
+                        }
+                        self.delta.as_mut().and_then(DeltaIter::next_item)
+                    }
+                    std::cmp::Ordering::Less => {
+                        if self.reverse {
+                            self.delta.as_mut().and_then(DeltaIter::next_item)
+                        } else {
+                            self.f_lo += 1;
+                            Some(fp)
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if self.reverse {
+                            self.f_hi -= 1;
+                            Some(fp)
+                        } else {
+                            self.delta.as_mut().and_then(DeltaIter::next_item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+type Changes = BTreeMap<String, StagedTable>;
 
 pub struct Transaction {
     pub(crate) snapshot: Box<dyn ReadView>,
@@ -204,7 +447,7 @@ impl Transaction {
         self.changes
             .get(table)
             .into_iter()
-            .flat_map(|rows| rows.keys().map(Vec::as_slice))
+            .flat_map(|rows| rows.iter_range(&[], None, false).map(|(k, _)| k))
     }
 
     pub fn has_writes(&self) -> bool {
@@ -237,6 +480,31 @@ impl Transaction {
         Ok(())
     }
 
+    /// Stages a compact [`FlatChangeBatch`] directly into this transaction with zero per-entry
+    /// `Vec<u8>` allocations when running in embedded/unbudgeted mode.
+    pub fn stage_table_flat(
+        &mut self,
+        table: String,
+        batch: FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if !self.track_write_reads && !hpql_core::budget::is_active() {
+            return self
+                .changes
+                .entry(table)
+                .or_default()
+                .stage_flat_batch(batch);
+        }
+        let mut ops = Vec::with_capacity(batch.len());
+        for i in 0..batch.len() {
+            let (k, v) = batch.pair(i);
+            ops.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+        }
+        self.stage_table(table, ops)
+    }
+
     /// Fast table-grouped staging avoiding per-op `String` table name clones and repeated
     /// outer `BTreeMap` lookups on hot incremental transactions.
     pub fn stage_table(
@@ -248,14 +516,28 @@ impl Transaction {
             return Ok(());
         }
         if !self.track_write_reads && !hpql_core::budget::is_active() {
-            let tbl_map = self.changes.entry(table).or_default();
+            let staged = self.changes.entry(table).or_default();
+            if ops.len() >= 64 || !staged.flat.is_empty() {
+                let est_bytes: usize = ops
+                    .iter()
+                    .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+                    .sum();
+                let mut flat = FlatChangeBatch::with_capacity(ops.len(), est_bytes);
+                for (key, value) in ops {
+                    match value {
+                        Some(v) => flat.push_put(&key, &v)?,
+                        None => flat.push_delete(&key)?,
+                    }
+                }
+                return staged.stage_flat_batch(flat);
+            }
             for (key, value) in ops {
                 let bytes = value.as_ref().map_or(0, Vec::capacity);
-                if let Some(slot) = tbl_map.get_mut(&key) {
+                if let Some(slot) = staged.delta.get_mut(&key) {
                     slot.reserved = slot.reserved.max(bytes);
                     slot.value = value;
                 } else {
-                    tbl_map.insert(
+                    staged.delta.insert(
                         key,
                         Change {
                             value,
@@ -293,7 +575,7 @@ impl Transaction {
                     BatchOp::Delete { table, key } => (table, key, None),
                 };
                 let bytes = value.as_ref().map_or(0, Vec::capacity);
-                let tbl_map = self.changes.entry(table).or_default();
+                let tbl_map = &mut self.changes.entry(table).or_default().delta;
                 if let Some(slot) = tbl_map.get_mut(&key) {
                     slot.reserved = slot.reserved.max(bytes);
                     slot.value = value;
@@ -332,7 +614,7 @@ impl Transaction {
                 *prev = (*prev).max(bytes);
                 continue;
             }
-            if let Some(slot) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+            if let Some(slot) = self.changes.get(table).and_then(|rows| rows.delta.get(key)) {
                 total_retain = total_retain.saturating_add(bytes.saturating_sub(slot.reserved));
                 pending_reserved.insert((table, key), slot.reserved.max(bytes));
             } else {
@@ -364,7 +646,7 @@ impl Transaction {
             if let Some(slot) = self
                 .changes
                 .get_mut(&table)
-                .and_then(|rows| rows.get_mut(&key))
+                .and_then(|rows| rows.delta.get_mut(&key))
             {
                 slot.reserved = slot.reserved.max(bytes);
                 slot.value = value;
@@ -373,7 +655,7 @@ impl Transaction {
             if self.track_reads {
                 reads.insert_key_unbudgeted(table.clone(), key.clone());
             }
-            self.changes.entry(table).or_default().insert(
+            self.changes.entry(table).or_default().delta.insert(
                 key,
                 Change {
                     value,
@@ -408,13 +690,8 @@ impl Transaction {
         }
         let mut deleted_in_tx = false;
         if let Some(changes) = self.changes.get(table) {
-            for (key, Change { value, .. }) in changes.range::<[u8], _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            )) {
-                if !key.starts_with(prefix) {
-                    break;
-                }
+            let end_owned = next_prefix_bytes(prefix);
+            for (_, value) in changes.iter_range(prefix, end_owned.as_deref(), false) {
                 if value.is_some() {
                     return Ok(true);
                 }
@@ -431,14 +708,14 @@ impl Transaction {
     fn emit_merged_index_row(
         &self,
         data_table: &str,
-        data_changes: Option<&BTreeMap<Vec<u8>, Change>>,
+        data_changes: Option<&StagedTable>,
         data_cursor: &mut PointCursor<'_>,
         idx_val: &[u8],
         visitor: &mut RowVisitor<'_>,
     ) -> Result<bool, HpqlError> {
         let pk = crate::index_value_pk(idx_val);
         if let Some(changes) = data_changes
-            && let Some(Change { value, .. }) = changes.get(pk)
+            && let Some(value) = changes.get(pk)
         {
             return match value {
                 Some(raw) => {
@@ -480,123 +757,57 @@ impl Transaction {
             };
         };
 
-        let end_bound = end_key.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        let bounds = (std::ops::Bound::Included(start_key), end_bound);
-
-        if reverse {
-            let mut iter = changes.range::<[u8], _>(bounds).rev().peekable();
-            let mut stopped = false;
-            let mut on_snap = |snap_k: &[u8], snap_v: &[u8]| -> Result<bool, HpqlError> {
-                while let Some(&(ck, _)) = iter.peek() {
-                    if ck.as_slice() > snap_k {
-                        if let Some((ck, ch)) = iter.next()
-                            && let Some(cv) = &ch.value
-                        {
-                            charge(cv.len(), 1)?;
-                            if !visitor(ck, cv)? {
-                                stopped = true;
-                                return Ok(false);
-                            }
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(&(ck, _)) = iter.peek()
-                    && ck.as_slice() == snap_k
-                {
-                    if let Some((ck, ch)) = iter.next()
-                        && let Some(cv) = &ch.value
-                    {
+        let mut iter = changes.iter_range(start_key, end_key, reverse).peekable();
+        let mut stopped = false;
+        let mut on_snap = |snap_k: &[u8], snap_v: &[u8]| -> Result<bool, HpqlError> {
+            while let Some(&(ck, _)) = iter.peek() {
+                let before_snap = if reverse { ck > snap_k } else { ck < snap_k };
+                if before_snap {
+                    if let Some((ck, Some(cv))) = iter.next() {
                         charge(cv.len(), 1)?;
                         if !visitor(ck, cv)? {
                             stopped = true;
                             return Ok(false);
                         }
                     }
-                    return Ok(true);
-                }
-                if !visitor(snap_k, snap_v)? {
-                    stopped = true;
-                    return Ok(false);
-                }
-                Ok(true)
-            };
-            match prefix_snap {
-                Some(prefix) => self
-                    .snapshot
-                    .walk_prefix_raw(table, prefix, true, &mut on_snap)?,
-                None => {
-                    self.snapshot
-                        .walk_range_raw(table, start_key, end_key, true, &mut on_snap)?;
+                } else {
+                    break;
                 }
             }
-            if !stopped {
-                for (ck, ch) in iter {
-                    if let Some(cv) = &ch.value {
-                        charge(cv.len(), 1)?;
-                        if !visitor(ck, cv)? {
-                            break;
-                        }
+            if let Some(&(ck, _)) = iter.peek()
+                && ck == snap_k
+            {
+                if let Some((ck, Some(cv))) = iter.next() {
+                    charge(cv.len(), 1)?;
+                    if !visitor(ck, cv)? {
+                        stopped = true;
+                        return Ok(false);
                     }
                 }
+                return Ok(true);
             }
-        } else {
-            let mut iter = changes.range::<[u8], _>(bounds).peekable();
-            let mut stopped = false;
-            let mut on_snap = |snap_k: &[u8], snap_v: &[u8]| -> Result<bool, HpqlError> {
-                while let Some(&(ck, _)) = iter.peek() {
-                    if ck.as_slice() < snap_k {
-                        if let Some((ck, ch)) = iter.next()
-                            && let Some(cv) = &ch.value
-                        {
-                            charge(cv.len(), 1)?;
-                            if !visitor(ck, cv)? {
-                                stopped = true;
-                                return Ok(false);
-                            }
-                        }
-                    } else {
+            if !visitor(snap_k, snap_v)? {
+                stopped = true;
+                return Ok(false);
+            }
+            Ok(true)
+        };
+        match prefix_snap {
+            Some(prefix) => {
+                self.snapshot
+                    .walk_prefix_raw(table, prefix, reverse, &mut on_snap)?;
+            }
+            None => {
+                self.snapshot
+                    .walk_range_raw(table, start_key, end_key, reverse, &mut on_snap)?;
+            }
+        }
+        if !stopped {
+            for (ck, cv_opt) in iter {
+                if let Some(cv) = cv_opt {
+                    charge(cv.len(), 1)?;
+                    if !visitor(ck, cv)? {
                         break;
-                    }
-                }
-                if let Some(&(ck, _)) = iter.peek()
-                    && ck.as_slice() == snap_k
-                {
-                    if let Some((ck, ch)) = iter.next()
-                        && let Some(cv) = &ch.value
-                    {
-                        charge(cv.len(), 1)?;
-                        if !visitor(ck, cv)? {
-                            stopped = true;
-                            return Ok(false);
-                        }
-                    }
-                    return Ok(true);
-                }
-                if !visitor(snap_k, snap_v)? {
-                    stopped = true;
-                    return Ok(false);
-                }
-                Ok(true)
-            };
-            match prefix_snap {
-                Some(prefix) => {
-                    self.snapshot
-                        .walk_prefix_raw(table, prefix, false, &mut on_snap)?;
-                }
-                None => {
-                    self.snapshot
-                        .walk_range_raw(table, start_key, end_key, false, &mut on_snap)?;
-                }
-            }
-            if !stopped {
-                for (ck, ch) in iter {
-                    if let Some(cv) = &ch.value {
-                        charge(cv.len(), 1)?;
-                        if !visitor(ck, cv)? {
-                            break;
-                        }
                     }
                 }
             }
@@ -617,7 +828,7 @@ fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
 struct TxPointCursor<'a> {
     tx: &'a Transaction,
     table: &'a str,
-    changes: Option<&'a BTreeMap<Vec<u8>, Change>>,
+    changes: Option<&'a StagedTable>,
     snap_cursor: PointCursor<'a>,
 }
 
@@ -628,7 +839,7 @@ impl PointLookupCursor for TxPointCursor<'_> {
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
         if let Some(changes) = self.changes
-            && let Some(Change { value, .. }) = changes.get(key)
+            && let Some(value) = changes.get(key)
         {
             return match value {
                 Some(raw) => {
@@ -647,9 +858,9 @@ impl PointLookupCursor for TxPointCursor<'_> {
 
 impl ReadView for Transaction {
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
-        if let Some(Change { value, .. }) = self.changes.get(table).and_then(|rows| rows.get(key)) {
-            charge(value.as_ref().map_or(0, Vec::len), 1)?;
-            return Ok(value.clone());
+        if let Some(value) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+            charge(value.map_or(0, <[u8]>::len), 1)?;
+            return Ok(value.map(<[u8]>::to_vec));
         }
         self.track(Read::Key(table.to_owned(), key.to_vec()))?;
         self.snapshot.get(table, key)
@@ -661,7 +872,7 @@ impl ReadView for Transaction {
         key: &[u8],
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
-        if let Some(Change { value, .. }) = self.changes.get(table).and_then(|rows| rows.get(key)) {
+        if let Some(value) = self.changes.get(table).and_then(|rows| rows.get(key)) {
             return match value {
                 Some(raw) => {
                     charge(raw.len(), 1)?;
@@ -695,16 +906,11 @@ impl ReadView for Transaction {
             return Ok(rows);
         };
         let mut merged: BTreeMap<_, _> = rows.into_iter().collect();
-        for (key, Change { value, .. }) in changes.range::<[u8], _>((
-            std::ops::Bound::Included(prefix),
-            std::ops::Bound::Unbounded,
-        )) {
-            if !key.starts_with(prefix) {
-                break;
-            }
+        let end_owned = next_prefix_bytes(prefix);
+        for (key, value) in changes.iter_range(prefix, end_owned.as_deref(), false) {
             if let Some(value) = value {
                 charge(96 + key.len() + value.len(), 1)?;
-                merged.insert(key.clone(), value.clone());
+                merged.insert(key.to_vec(), value.to_vec());
             } else {
                 merged.remove(key);
             }
@@ -716,14 +922,29 @@ impl ReadView for Transaction {
         self.track(Read::Prefix(table.into(), Vec::new()))?;
         let mut count = self.snapshot.row_count(table)?;
         if let Some(changes) = self.changes.get(table) {
-            for (key, Change { value, .. }) in changes {
-                match (self.snapshot.get(table, key)?.is_some(), value.is_some()) {
+            let mut snap_cursor = open_point_cursor(self.snapshot.as_ref(), table)?;
+            for (key, value) in changes.iter_range(&[], None, false) {
+                let existed = snap_cursor.get_with(key, &mut |_| Ok(()))?;
+                match (existed, value.is_some()) {
                     (true, false) => count -= 1,
                     (false, true) => count += 1,
                     _ => {}
                 }
             }
         }
+        Ok(count)
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        if !self.changes.contains_key(table) {
+            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            return self.snapshot.count_prefix(table, prefix);
+        }
+        let mut count = 0_u64;
+        self.walk_prefix_raw(table, prefix, false, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
         Ok(count)
     }
 
@@ -844,13 +1065,8 @@ impl ReadView for Transaction {
             return self.snapshot.prefix_exists(table, prefix);
         }
         if let Some(changes) = self.changes.get(table) {
-            for (key, Change { value, .. }) in changes.range::<[u8], _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            )) {
-                if !key.starts_with(prefix) {
-                    break;
-                }
+            let end_owned = next_prefix_bytes(prefix);
+            for (_, value) in changes.iter_range(prefix, end_owned.as_deref(), false) {
                 if value.is_some() {
                     return Ok(true);
                 }
@@ -862,7 +1078,7 @@ impl ReadView for Transaction {
         self.snapshot
             .walk_prefix_raw(table, prefix, false, &mut |k, _| {
                 if let Some(c) = changes
-                    && let Some(Change { value: None, .. }) = c.get(k)
+                    && let Some(None) = c.get(k)
                 {
                     return Ok(true);
                 }

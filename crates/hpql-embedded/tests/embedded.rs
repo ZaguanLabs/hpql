@@ -2604,3 +2604,605 @@ fn fr15_large_transaction_commits_directly_to_segment_and_refreshes_reader()
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn fr17_zero_copy_rowref_borrowed_column_access() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+
+    let db = Database::in_memory()?;
+    db.execute(
+        "TABLE items {
+            id i64 PRIMARY KEY,
+            name str,
+            opt_note str?,
+            score f64,
+            cnt i32,
+            flag bool,
+            raw bytes,
+            desc_tag str,
+            INDEX idx_cov (name) INCLUDE (opt_note, score, cnt, flag, raw),
+            INDEX idx_desc (desc_tag DESC) INCLUDE (name)
+        };",
+        &params! {},
+    )?;
+
+    let nul_str = "alpha\0beta".to_owned();
+    db.bulk_insert_positional(
+        "items",
+        vec![
+            vec![
+                Value::I64(1),
+                Value::Str("alpha".into()),
+                Value::Str("note_1".into()),
+                Value::F64(1.25),
+                Value::I32(10),
+                Value::Bool(true),
+                Value::Bytes(vec![1, 2, 3]),
+                Value::Str("z_tag".into()),
+            ],
+            vec![
+                Value::I64(2),
+                Value::Str(nul_str.clone()),
+                Value::Null,
+                Value::F64(-3.5),
+                Value::I32(-42),
+                Value::Bool(false),
+                Value::Bytes(vec![0xDE, 0xAD]),
+                Value::Str("a_tag".into()),
+            ],
+            vec![
+                Value::I64(3),
+                Value::Str("gamma".into()),
+                Value::Str("note_3".into()),
+                Value::F64(9.0),
+                Value::I32(99),
+                Value::Bool(true),
+                Value::Bytes(Vec::new()),
+                Value::Str("m_tag".into()),
+            ],
+        ],
+    )?;
+
+    // 1. Data-table FullScan via query_each (StreamRowBacking::Indexed).
+    let q_full = db.prepare(
+        "GET items SCAN ORDER BY id ASC SELECT id, name, opt_note, score, cnt, flag, raw;",
+    )?;
+    let mut seen_full = Vec::new();
+    db.query_each(&q_full, &params! {}, |row| {
+        assert_eq!(row.len(), 7);
+        assert!(!row.is_empty());
+        let id = row.i64_col(0).expect("id i64");
+        let name = row.str_col(1).expect("name str").to_owned();
+        let note = row.str_col(2).map(str::to_owned);
+        let note_null = row.is_null_col(2);
+        let score = row.f64_col(3).expect("score f64");
+        let cnt = row.i32_col(4).expect("cnt i32");
+        let flag = row.bool_col(5).expect("flag bool");
+        let raw = row.bytes_col(6).expect("raw bytes").to_vec();
+        assert_eq!(note.is_none(), note_null);
+        // Lazy get_at & lazy values()/to_json() still work seamlessly on the same RowRef!
+        assert_eq!(row.get_at::<i64>(0)?, id);
+        if id == 2 {
+            assert_eq!(row.values().len(), 7);
+            assert_eq!(row.to_json()["id"], serde_json::json!(2));
+        }
+        seen_full.push((id, name, note, score, cnt, flag, raw));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(seen_full.len(), 3);
+    assert_eq!(seen_full[0].1, "alpha");
+    assert_eq!(seen_full[0].2.as_deref(), Some("note_1"));
+    assert_eq!(seen_full[0].3, 1.25);
+    assert_eq!(seen_full[0].4, 10);
+    assert!(seen_full[0].5);
+    assert_eq!(seen_full[0].6, vec![1, 2, 3]);
+    assert_eq!(seen_full[1].1, nul_str);
+    assert_eq!(seen_full[1].2, None);
+    assert_eq!(seen_full[1].3, -3.5);
+    assert_eq!(seen_full[1].4, -42);
+    assert!(!seen_full[1].5);
+    assert_eq!(seen_full[1].6, vec![0xDE, 0xAD]);
+
+    // 2. Covering FullScan over idx_cov (tests DirectStr, ScratchStr with embedded NUL, Pk, IncludeCol).
+    let q_cov_full =
+        db.prepare("GET items SCAN SELECT id, name, opt_note, score, cnt, flag, raw;")?;
+    assert!(q_cov_full.uses_covering_index());
+    let mut cov_rows = Vec::new();
+    db.query_each(&q_cov_full, &params! {}, |row| {
+        cov_rows.push((
+            row.i64_col(0).unwrap(),
+            row.str_col(1).unwrap().to_owned(),
+            row.is_null_col(2),
+            row.f64_col(3).unwrap(),
+            row.i32_col(4).unwrap(),
+            row.bool_col(5).unwrap(),
+            row.bytes_col(6).unwrap().to_vec(),
+        ));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(cov_rows.len(), 3);
+    assert!(cov_rows.iter().any(|r| r.0 == 2
+        && r.1 == nul_str
+        && r.2
+        && r.4 == -42
+        && r.6 == vec![0xDE, 0xAD]));
+
+    // 3. Covering IndexScan with PrefixParam (`WHERE name = $n`).
+    let q_cov_idx =
+        db.prepare("GET items WHERE name = $n SELECT id, name, opt_note, score, cnt, flag, raw;")?;
+    assert!(q_cov_idx.uses_covering_index());
+    let mut hits = 0usize;
+    db.query_each_1(&q_cov_idx, "n", &Value::Str(nul_str.clone()), |row| {
+        assert_eq!(row.i64_col(0), Some(2));
+        assert_eq!(row.str_col(1), Some(nul_str.as_str()));
+        assert!(row.is_null_col(2));
+        assert_eq!(row.f64_col(3), Some(-3.5));
+        assert_eq!(row.i32_col(4), Some(-42));
+        assert_eq!(row.bool_col(5), Some(false));
+        assert_eq!(row.bytes_col(6), Some(&[0xDE, 0xAD][..]));
+        hits += 1;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(hits, 1);
+
+    // 4. Covering DESC key scan (tests XOR-inverted ScratchStr decoding in zero-copy stream).
+    let q_desc =
+        db.prepare("GET items SCAN ORDER BY desc_tag DESC, id ASC SELECT id, desc_tag, name;")?;
+    assert!(q_desc.uses_covering_index());
+    let mut desc_tags = Vec::new();
+    db.query_each(&q_desc, &params! {}, |row| {
+        desc_tags.push((
+            row.i64_col(0).unwrap(),
+            row.str_col(1).unwrap().to_owned(),
+            row.str_col(2).unwrap().to_owned(),
+        ));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(
+        desc_tags,
+        vec![
+            (1, "z_tag".to_owned(), "alpha".to_owned()),
+            (3, "m_tag".to_owned(), "gamma".to_owned()),
+            (2, "a_tag".to_owned(), nul_str),
+        ]
+    );
+
+    // 5. PkLookup & PkRangeScan via query_each + tx.query_each + materialized Rows::iter().
+    let q_pk = db.prepare("GET items WHERE id = $id SELECT id, name, score;")?;
+    let mut pk_ok = false;
+    db.query_each_1(&q_pk, "id", &Value::I64(3), |row| {
+        assert_eq!(row.i64_col(0), Some(3));
+        assert_eq!(row.str_col(1), Some("gamma"));
+        assert_eq!(row.f64_col(2), Some(9.0));
+        pk_ok = true;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert!(pk_ok);
+
+    let q_range = db.prepare("GET items WHERE id >= $lo AND id <= $hi SELECT id, name;")?;
+    db.transaction(|tx| {
+        tx.execute(
+            "PUT items { id: 4, name: 'delta', opt_note: 'tx', score: 4.0, cnt: 4, flag: true, raw: $b, desc_tag: 'd_tag' };",
+            &params! { "b" => vec![4u8] },
+        )?;
+        let mut range_names = Vec::new();
+        tx.query_each_args(
+            &q_range,
+            &[("lo", Value::I64(3)), ("hi", Value::I64(4))],
+            |row| {
+                range_names.push((row.i64_col(0).unwrap(), row.str_col(1).unwrap().to_owned()));
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        assert_eq!(
+            range_names,
+            vec![(3, "gamma".to_owned()), (4, "delta".to_owned())]
+        );
+        Ok(())
+    })?;
+
+    let rows = db.query_prepared_1(&q_pk, "id", &Value::I64(1))?;
+    let first = rows.first().expect("row 1");
+    assert_eq!(first.i64_col(0), Some(1));
+    assert_eq!(first.str_col(1), Some("alpha"));
+    assert_eq!(first.f64_col(2), Some(1.25));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fr18_flat_staged_bulk_update_partial_patch_and_tx_merge()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("fr18_flat.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::Normal)
+        .open(&db_path)?;
+
+    db.execute(
+        "TABLE rels {
+            id i64 PRIMARY KEY,
+            src i64,
+            kind str,
+            payload str,
+            resolved_id i64?,
+            INDEX idx_src_cov (src) INCLUDE (kind, resolved_id),
+            INDEX idx_resolved (resolved_id) WHERE resolved_id IS NOT NULL,
+            INDEX idx_kind (kind)
+        };",
+        &params! {},
+    )?;
+
+    let seed: Vec<Vec<Value>> = (1..=300_i64)
+        .map(|i| {
+            vec![
+                Value::I64(i),
+                Value::I64(i % 10),
+                Value::Str(format!("kind_{}", i % 3)),
+                Value::Str(format!("untouched_payload_{i:04}_wide_string")),
+                Value::Null,
+            ]
+        })
+        .collect();
+    db.bulk_insert_positional("rels", seed)?;
+    let _ = db.compact()?;
+
+    let q_cov = db.prepare("GET rels WHERE src = $s SELECT id, kind, resolved_id;")?;
+    assert!(q_cov.uses_covering_index());
+    let q_scan_asc =
+        db.prepare("GET rels SCAN ORDER BY id ASC SELECT id, payload, resolved_id;")?;
+    let q_scan_desc =
+        db.prepare("GET rels SCAN ORDER BY id DESC SELECT id, payload, resolved_id;")?;
+
+    db.write_transaction(|tx| {
+        // Pass 1: 200 updates (>= 64 -> stages via FlatChangeBatch, partial-patch data rows,
+        // INCLUDE-only shortcut on idx_src_cov, partial-index insert on idx_resolved).
+        let pass1: Vec<(Value, Vec<Value>)> = (1..=200_i64)
+            .map(|id| (Value::I64(id), vec![Value::I64(id * 10)]))
+            .collect();
+        assert_eq!(tx.bulk_update_by_pk("rels", &["resolved_id"], pass1)?, 200);
+
+        // Pass 2: 100 overlapping updates (flat-on-flat merge + last-write-wins + dedup).
+        let pass2: Vec<(Value, Vec<Value>)> = (101..=200_i64)
+            .map(|id| (Value::I64(id), vec![Value::I64(id * 100)]))
+            .collect();
+        assert_eq!(tx.bulk_update_by_pk("rels", &["resolved_id"], pass2)?, 100);
+
+        // Point delta mutations on top of flat staged batch!
+        tx.execute(
+            "UPDATE rels WHERE id = 5 SET resolved_id = 9999;",
+            &params! {},
+        )?;
+        tx.execute("DELETE rels WHERE id = 6;", &params! {})?;
+
+        // Verify point read, covering index scan, and ASC/DESC streaming merge inside tx!
+        assert_eq!(
+            tx.query_scalar::<i64>("GET rels WHERE id = 5 SELECT resolved_id;", &params! {})?,
+            Some(9999)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET rels WHERE id = 6 SELECT resolved_id;", &params! {})?,
+            None
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET rels WHERE id = 150 SELECT resolved_id;", &params! {})?,
+            Some(15_000)
+        );
+        assert_eq!(
+            tx.query_scalar::<String>("GET rels WHERE id = 150 SELECT payload;", &params! {})?,
+            Some("untouched_payload_0150_wide_string".to_owned())
+        );
+
+        let mut cov_5 = None;
+        let mut cov_count = 0usize;
+        tx.query_each_1(&q_cov, "s", &Value::I64(5), |row| {
+            if row.i64_col(0) == Some(5) {
+                cov_5 = row.i64_col(2);
+            }
+            cov_count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(cov_5, Some(9999));
+        assert_eq!(cov_count, 30);
+
+        let mut asc_ids = Vec::new();
+        tx.query_each(&q_scan_asc, &params! {}, |row| {
+            let id = row.i64_col(0).unwrap();
+            let payload = row.str_col(1).unwrap();
+            assert_eq!(payload, format!("untouched_payload_{id:04}_wide_string"));
+            asc_ids.push((id, row.i64_col(2)));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert_eq!(asc_ids.len(), 299);
+        assert!(!asc_ids.iter().any(|(id, _)| *id == 6));
+        assert!(asc_ids.iter().any(|&(id, r)| id == 5 && r == Some(9999)));
+        assert!(asc_ids.iter().any(|&(id, r)| id == 50 && r == Some(500)));
+        assert!(
+            asc_ids
+                .iter()
+                .any(|&(id, r)| id == 150 && r == Some(15_000))
+        );
+        assert!(asc_ids.iter().any(|&(id, r)| id == 250 && r.is_none()));
+
+        let mut desc_ids = Vec::new();
+        tx.query_each(&q_scan_desc, &params! {}, |row| {
+            desc_ids.push((row.i64_col(0).unwrap(), row.i64_col(2)));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        desc_ids.reverse();
+        assert_eq!(desc_ids, asc_ids);
+
+        // Partial index count inside tx: 1..=200 minus deleted id=6 => 199 non-null resolved_id!
+        assert_eq!(
+            tx.query_scalar::<i64>(
+                "GET rels WHERE resolved_id IS NOT NULL SELECT COUNT(*);",
+                &params! {},
+            )?,
+            Some(199)
+        );
+        Ok(())
+    })?;
+
+    // Reopen from disk and verify full durability + index consistency.
+    drop(db);
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels SCAN SELECT COUNT(*);", &params! {})?,
+        Some(299)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>(
+            "GET rels WHERE resolved_id IS NOT NULL SELECT COUNT(*);",
+            &params! {},
+        )?,
+        Some(199)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels WHERE id = 5 SELECT resolved_id;", &params! {})?,
+        Some(9999)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET rels WHERE id = 150 SELECT resolved_id;", &params! {})?,
+        Some(15_000)
+    );
+    assert_eq!(
+        reopened.query_scalar::<String>("GET rels WHERE id = 150 SELECT payload;", &params! {})?,
+        Some("untouched_payload_0150_wide_string".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fr19_index_only_count_prefix_compiled_and_adhoc() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::ControlFlow;
+
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .unencrypted()
+        .durability(StorageDurability::None)
+        .open(dir.path().join("fr19_count.hpqldb"))?;
+
+    db.execute(
+        "TABLE edges {
+            id i64 PRIMARY KEY,
+            src i64,
+            dst i64,
+            kind str,
+            weight i64,
+            opt_target i64?,
+            INDEX idx_src (src),
+            INDEX idx_src_cov (src) INCLUDE (dst, kind, weight),
+            INDEX idx_src_kind (src, kind),
+            INDEX idx_opt (opt_target) WHERE opt_target IS NOT NULL
+        };",
+        &params! {},
+    )?;
+
+    let seed: Vec<Vec<Value>> = (1..=500_i64)
+        .map(|i| {
+            let src = i % 20;
+            let kind = if i % 2 == 0 { "calls" } else { "imports" };
+            let opt = if i % 5 == 0 {
+                Value::I64(i % 10)
+            } else {
+                Value::Null
+            };
+            vec![
+                Value::I64(i),
+                Value::I64(src),
+                Value::I64(i * 3),
+                Value::Str(kind.into()),
+                Value::I64(i % 100),
+                opt,
+            ]
+        })
+        .collect();
+    db.bulk_insert_positional("edges", seed)?;
+    let _ = db.compact()?;
+
+    let q_total = db.prepare("GET edges SCAN SELECT COUNT(*);")?;
+    let q_src = db.prepare("GET edges WHERE src = $s SELECT COUNT(*);")?;
+    let q_src_kind =
+        db.prepare("GET edges WHERE src = $s AND kind = $k SELECT COUNT(*) AS total;")?;
+    let q_partial_all = db.prepare("GET edges WHERE opt_target IS NOT NULL SELECT COUNT(*);")?;
+    let q_partial_eq =
+        db.prepare("GET edges WHERE opt_target = $t AND opt_target IS NOT NULL SELECT COUNT(*);")?;
+    let q_residual = db.prepare("GET edges WHERE src = $s AND weight > 50 SELECT COUNT(*);")?;
+    let q_dup_eq = db.prepare("GET edges WHERE src = $a AND src = $b SELECT COUNT(*);")?;
+
+    assert!(q_total.uses_index_count());
+    assert!(q_src.uses_index_count());
+    assert!(q_src_kind.uses_index_count());
+    assert!(q_partial_all.uses_index_count());
+    assert!(q_partial_eq.uses_index_count());
+    assert!(!q_residual.uses_index_count());
+    assert!(!q_dup_eq.uses_index_count());
+
+    // 1. Clean single-segment block-header COUNT(*) fast path (compiled + streaming + ad-hoc).
+    assert_eq!(
+        db.query_prepared_scalar::<i64>(&q_total, &params! {})?,
+        Some(500)
+    );
+    let r_src = db.query_prepared_1(&q_src, "s", &Value::I64(4))?;
+    assert_eq!(r_src.first().unwrap().i64_col(0), Some(25));
+    let mut streamed_count = None;
+    db.query_each_1(&q_src, "s", &Value::I64(4), |row| {
+        streamed_count = row.i64_col(0);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(streamed_count, Some(25));
+
+    // Composite prefix (src = 4 has only even i => all 25 are "calls", 0 are "imports").
+    let r_calls = db.query_prepared_args(
+        &q_src_kind,
+        &[("s", Value::I64(4)), ("k", Value::Str("calls".into()))],
+    )?;
+    assert_eq!(r_calls.columns(), &["total".to_owned()]);
+    assert_eq!(r_calls.first().unwrap().i64_col(0), Some(25));
+    let r_imports = db.query_prepared_args(
+        &q_src_kind,
+        &[("s", Value::I64(4)), ("k", Value::Str("imports".into()))],
+    )?;
+    assert_eq!(r_imports.first().unwrap().i64_col(0), Some(0));
+
+    // Partial index counts: 100 rows have i % 5 == 0 (50 with i % 10 == 0, 50 with i % 10 == 5).
+    assert_eq!(
+        db.query_prepared_scalar::<i64>(&q_partial_all, &params! {})?,
+        Some(100)
+    );
+    assert_eq!(
+        db.query_prepared_1(&q_partial_eq, "t", &Value::I64(5))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(50)
+    );
+
+    // NULL param returns 0, missing key returns 0, cross-type param falls back accurately.
+    assert_eq!(
+        db.query_prepared_1(&q_src, "s", &Value::Null)?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(0)
+    );
+    assert_eq!(
+        db.query_prepared_1(&q_src, "s", &Value::I64(999))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(0)
+    );
+    // Cross-type params fall back cleanly to the general executor with exact parity.
+    assert_eq!(
+        db.query_prepared_1(&q_src, "s", &Value::I32(4))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(25)
+    );
+    let adhoc_f64 = db.query_scalar::<i64>(
+        "GET edges WHERE src = $s SELECT COUNT(*);",
+        &params! { "s" => 4.0_f64 },
+    )?;
+    assert_eq!(
+        db.query_prepared_1(&q_src, "s", &Value::F64(4.0))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        adhoc_f64
+    );
+
+    // Residual filter and duplicate equality fall back accurately.
+    assert_eq!(
+        db.query_prepared_1(&q_residual, "s", &Value::I64(4))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(10)
+    );
+    assert_eq!(
+        db.query_prepared_args(&q_dup_eq, &[("a", Value::I64(4)), ("b", Value::I64(5))])?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(0)
+    );
+
+    // Ad-hoc index-only COUNT(*) parity.
+    assert_eq!(
+        db.query_scalar::<i64>(
+            "GET edges WHERE src = $s SELECT COUNT(*);",
+            &params! { "s" => 4_i64 },
+        )?,
+        Some(25)
+    );
+
+    // 2. Dirty transaction & multi-segment COUNT(*) parity!
+    db.transaction(|tx| {
+        tx.execute(
+            "PUT edges { id: 501, src: 4, dst: 1, kind: 'calls', weight: 1, opt_target: 5 };",
+            &params! {},
+        )?;
+        tx.execute("DELETE edges WHERE id = 4;", &params! {})?;
+        // src=4: +1 (id=501) -1 (id=4) => still 25; opt_target=5: +1 => 51!
+        assert_eq!(
+            tx.query_prepared_1(&q_src, "s", &Value::I64(4))?
+                .first()
+                .unwrap()
+                .i64_col(0),
+            Some(25)
+        );
+        assert_eq!(
+            tx.query_prepared_1(&q_partial_eq, "t", &Value::I64(5))?
+                .first()
+                .unwrap()
+                .i64_col(0),
+            Some(51)
+        );
+        tx.execute(
+            "PUT edges { id: 502, src: 4, dst: 2, kind: 'imports', weight: 1, opt_target: 5 };",
+            &params! {},
+        )?;
+        assert_eq!(
+            tx.query_prepared_1(&q_src, "s", &Value::I64(4))?
+                .first()
+                .unwrap()
+                .i64_col(0),
+            Some(26)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>(
+                "GET edges WHERE src = 4 AND kind = 'imports' SELECT COUNT(*);",
+                &params! {},
+            )?,
+            Some(1)
+        );
+        Ok(())
+    })?;
+
+    // Flush to create a second segment (multi-segment merge path) and verify counts remain exact!
+    db.flush()?;
+    assert!(db.segment_count()? >= 2);
+    assert_eq!(
+        db.query_prepared_1(&q_src, "s", &Value::I64(4))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(26)
+    );
+    assert_eq!(
+        db.query_prepared_1(&q_partial_eq, "t", &Value::I64(5))?
+            .first()
+            .unwrap()
+            .i64_col(0),
+        Some(52)
+    );
+    Ok(())
+}

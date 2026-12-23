@@ -15,10 +15,11 @@ use hpql_storage::{ReadView, RowRangeScan, RowScan};
 
 use super::row_codec::{IndexedRowView, decode_selected_columns};
 use super::{
-    AccessPlan, Engine, Params, QueryResult, Session, compare_values, decode_index_component,
-    decode_key_value_typed, decode_positional_for_table, encode_index_component, encode_key_value,
-    eval_binary_values, eval_expr, expr_has_subquery, format_cursor_value, has_aggregates,
-    is_decodable_index_type, is_truthy, qualifier_matches_table, scan, values_equal,
+    AccessPlan, DecodedKeySlot, Engine, Params, QueryResult, Session, compare_values,
+    decode_index_component, decode_index_component_slot, decode_key_value_typed,
+    decode_positional_for_table, encode_index_component, encode_key_value, eval_binary_values,
+    eval_expr, expr_has_subquery, format_cursor_value, has_aggregates, is_decodable_index_type,
+    is_truthy, qualifier_matches_table, scan, values_equal,
 };
 
 /// Parameter lookup abstraction avoiding `HashMap` allocation on hot embedded queries.
@@ -275,6 +276,168 @@ impl CoveringSpec {
         }
         Ok(())
     }
+
+    #[inline]
+    fn decode_key_slots_into(
+        &self,
+        idx_key: &[u8],
+        slots: &mut Vec<DecodedKeySlot>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        if self.key_cols.is_empty() {
+            return Ok(());
+        }
+        slots.clear();
+        scratch.clear();
+        let mut off = 0usize;
+        for (col_type, order) in &self.key_cols {
+            let (slot, next_off) =
+                decode_index_component_slot(idx_key, off, col_type, *order, scratch).ok_or_else(
+                    || HpqlError::Storage("corrupt index key component in covering scan".into()),
+                )?;
+            slots.push(slot);
+            off = next_off;
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn pk_as_str(pk_bytes: &[u8]) -> Option<&str> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    if tag == 0x06 {
+        std::str::from_utf8(payload).ok()
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn pk_as_bytes(pk_bytes: &[u8]) -> Option<&[u8]> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    (tag == 0x07).then_some(payload)
+}
+
+#[inline]
+fn pk_as_i64(pk_bytes: &[u8]) -> Option<i64> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    match tag {
+        0x03 if payload.len() == 8 => {
+            let bits = u64::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000_0000_0000;
+            Some(i64::from_be_bytes(bits.to_be_bytes()))
+        }
+        0x02 | 0x05 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            Some(i64::from(i32::from_be_bytes(bits.to_be_bytes())))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn pk_as_i32(pk_bytes: &[u8]) -> Option<i32> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    match tag {
+        0x02 | 0x05 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            Some(i32::from_be_bytes(bits.to_be_bytes()))
+        }
+        0x03 if payload.len() == 8 => {
+            let bits = u64::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000_0000_0000;
+            i32::try_from(i64::from_be_bytes(bits.to_be_bytes())).ok()
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn pk_as_f64(pk_bytes: &[u8]) -> Option<f64> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    match tag {
+        0x04 if payload.len() == 8 => {
+            let ordered = u64::from_be_bytes(payload.try_into().ok()?);
+            let bits = if ordered & (1_u64 << 63) != 0 {
+                ordered ^ (1_u64 << 63)
+            } else {
+                !ordered
+            };
+            Some(f64::from_bits(bits))
+        }
+        0x02 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            Some(f64::from(i32::from_be_bytes(bits.to_be_bytes())))
+        }
+        0x03 if payload.len() == 8 => {
+            let bits = u64::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000_0000_0000;
+            #[allow(clippy::cast_precision_loss)]
+            Some(i64::from_be_bytes(bits.to_be_bytes()) as f64)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn pk_as_bool(pk_bytes: &[u8]) -> Option<bool> {
+    let (&tag, payload) = pk_bytes.split_first()?;
+    (tag == 0x01 && payload.len() == 1).then(|| payload[0] != 0)
+}
+
+#[inline]
+fn pk_is_null(pk_bytes: &[u8]) -> bool {
+    pk_bytes == [0x00]
+}
+
+#[inline]
+fn val_as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::Str(s) | Value::Json(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_as_bytes(v: &Value) -> Option<&[u8]> {
+    match v {
+        Value::Bytes(b) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::I64(n) | Value::Timestamp(n) => Some(*n),
+        Value::I32(n) | Value::Date(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_as_i32(v: &Value) -> Option<i32> {
+    match v {
+        Value::I32(n) | Value::Date(n) => Some(*n),
+        Value::I64(n) | Value::Timestamp(n) => i32::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::F64(f) => Some(*f),
+        Value::I32(n) => Some(f64::from(*n)),
+        #[allow(clippy::cast_precision_loss)]
+        Value::I64(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_as_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
 }
 
 impl CoveringSource {
@@ -296,6 +459,472 @@ impl CoveringSource {
                 Some(view) => view.decode_col(*i),
                 None => Ok(Value::Null),
             },
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_from_slots(
+        &self,
+        pk_bytes: &[u8],
+        pk_type: &hpql_core::ColumnType,
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        idx_key: &[u8],
+        key_slots: &[DecodedKeySlot],
+        key_scratch: &[u8],
+    ) -> Result<Value, HpqlError> {
+        match self {
+            Self::Pk => decode_key_value_typed(pk_bytes, pk_type)
+                .ok_or_else(|| HpqlError::Storage("corrupt primary key in covering index".into())),
+            Self::PrefixParam(i) => Ok(prefix_vals[*i].clone()),
+            Self::KeyCol(i) => match key_slots.get(*i) {
+                Some(slot) => slot.to_value(idx_key, key_scratch),
+                None => Ok(Value::Null),
+            },
+            Self::IncludeCol(i) => match iv {
+                Some(view) => view.decode_col(*i),
+                None => Ok(Value::Null),
+            },
+        }
+    }
+
+    #[inline]
+    fn str_col<'a>(
+        &self,
+        pk_bytes: &'a [u8],
+        iv: Option<&IndexedRowView<'a>>,
+        prefix_vals: &'a [&'a Value],
+        idx_key: &'a [u8],
+        key_slots: &'a [DecodedKeySlot],
+        key_scratch: &'a [u8],
+    ) -> Option<&'a str> {
+        match self {
+            Self::Pk => pk_as_str(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_str(v)),
+            Self::KeyCol(i) => key_slots
+                .get(*i)
+                .and_then(|s| s.as_str(idx_key, key_scratch)),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_str(*i)),
+        }
+    }
+
+    #[inline]
+    fn bytes_col<'a>(
+        &self,
+        pk_bytes: &'a [u8],
+        iv: Option<&IndexedRowView<'a>>,
+        prefix_vals: &'a [&'a Value],
+        idx_key: &'a [u8],
+        key_slots: &'a [DecodedKeySlot],
+        key_scratch: &'a [u8],
+    ) -> Option<&'a [u8]> {
+        match self {
+            Self::Pk => pk_as_bytes(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_bytes(v)),
+            Self::KeyCol(i) => key_slots
+                .get(*i)
+                .and_then(|s| s.as_bytes(idx_key, key_scratch)),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_bytes(*i)),
+        }
+    }
+
+    #[inline]
+    fn i64_col(
+        &self,
+        pk_bytes: &[u8],
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        key_slots: &[DecodedKeySlot],
+    ) -> Option<i64> {
+        match self {
+            Self::Pk => pk_as_i64(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_i64(v)),
+            Self::KeyCol(i) => key_slots.get(*i).and_then(DecodedKeySlot::as_i64),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_i64(*i).ok().flatten()),
+        }
+    }
+
+    #[inline]
+    fn i32_col(
+        &self,
+        pk_bytes: &[u8],
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        key_slots: &[DecodedKeySlot],
+    ) -> Option<i32> {
+        match self {
+            Self::Pk => pk_as_i32(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_i32(v)),
+            Self::KeyCol(i) => key_slots.get(*i).and_then(DecodedKeySlot::as_i32),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_i32(*i)),
+        }
+    }
+
+    #[inline]
+    fn f64_col(
+        &self,
+        pk_bytes: &[u8],
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        key_slots: &[DecodedKeySlot],
+    ) -> Option<f64> {
+        match self {
+            Self::Pk => pk_as_f64(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_f64(v)),
+            Self::KeyCol(i) => key_slots.get(*i).and_then(DecodedKeySlot::as_f64),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_f64(*i)),
+        }
+    }
+
+    #[inline]
+    fn bool_col(
+        &self,
+        pk_bytes: &[u8],
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        key_slots: &[DecodedKeySlot],
+    ) -> Option<bool> {
+        match self {
+            Self::Pk => pk_as_bool(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).and_then(|v| val_as_bool(v)),
+            Self::KeyCol(i) => key_slots.get(*i).and_then(DecodedKeySlot::as_bool),
+            Self::IncludeCol(i) => iv.and_then(|v| v.col_bool(*i)),
+        }
+    }
+
+    #[inline]
+    fn is_null(
+        &self,
+        pk_bytes: &[u8],
+        iv: Option<&IndexedRowView<'_>>,
+        prefix_vals: &[&Value],
+        key_slots: &[DecodedKeySlot],
+    ) -> bool {
+        match self {
+            Self::Pk => pk_is_null(pk_bytes),
+            Self::PrefixParam(i) => prefix_vals.get(*i).is_none_or(|v| matches!(v, Value::Null)),
+            Self::KeyCol(i) => key_slots.get(*i).is_none_or(DecodedKeySlot::is_null),
+            Self::IncludeCol(i) => iv.is_none_or(|v| v.col_is_null(*i)),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StreamRowBacking<'a> {
+    Values(&'a [Value]),
+    Indexed {
+        view: IndexedRowView<'a>,
+        proj: &'a [usize],
+    },
+    Covering {
+        pk_bytes: &'a [u8],
+        iv: Option<IndexedRowView<'a>>,
+        prefix_vals: &'a [&'a Value],
+        idx_key: &'a [u8],
+        key_slots: &'a [DecodedKeySlot],
+        key_scratch: &'a [u8],
+        spec: &'a CoveringSpec,
+    },
+}
+
+/// Zero-copy borrowed row view yielded by streaming `execute_compiled_get_each*` scans.
+///
+/// Directly borrows UTF-8 string and byte columns from storage block slices (or a per-scan
+/// scratch buffer for escaped/descending index keys) without materializing `Vec<Value>` or
+/// allocating heap `String`s per row.
+#[derive(Debug)]
+pub struct StreamRow<'a> {
+    columns: &'a [String],
+    backing: StreamRowBacking<'a>,
+}
+
+impl<'a> StreamRow<'a> {
+    #[inline]
+    fn from_values(columns: &'a [String], values: &'a [Value]) -> Self {
+        Self {
+            columns,
+            backing: StreamRowBacking::Values(values),
+        }
+    }
+
+    #[inline]
+    fn from_indexed(columns: &'a [String], view: IndexedRowView<'a>, proj: &'a [usize]) -> Self {
+        Self {
+            columns,
+            backing: StreamRowBacking::Indexed { view, proj },
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn from_covering(
+        columns: &'a [String],
+        pk_bytes: &'a [u8],
+        iv: Option<IndexedRowView<'a>>,
+        prefix_vals: &'a [&'a Value],
+        idx_key: &'a [u8],
+        key_slots: &'a [DecodedKeySlot],
+        key_scratch: &'a [u8],
+        spec: &'a CoveringSpec,
+    ) -> Self {
+        Self {
+            columns,
+            backing: StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+                spec,
+            },
+        }
+    }
+
+    /// Column names for this streaming row.
+    #[must_use]
+    #[inline]
+    pub const fn columns(&self) -> &'a [String] {
+        self.columns
+    }
+
+    /// Number of projected columns in this row.
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Returns `true` when this row has zero projected columns.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    /// Zero-copy borrowed UTF-8 string access for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn str_col(&self, index: usize) -> Option<&'a str> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_str),
+            StreamRowBacking::Indexed { view, proj } => view.col_str(*proj.get(index)?),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+                spec,
+            } => spec.proj.get(index)?.str_col(
+                pk_bytes,
+                iv.as_ref(),
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+            ),
+        }
+    }
+
+    /// Zero-copy borrowed byte-slice access for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn bytes_col(&self, index: usize) -> Option<&'a [u8]> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_bytes),
+            StreamRowBacking::Indexed { view, proj } => view.col_bytes(*proj.get(index)?),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+                spec,
+            } => spec.proj.get(index)?.bytes_col(
+                pk_bytes,
+                iv.as_ref(),
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+            ),
+        }
+    }
+
+    /// Zero-allocation `i64` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn i64_col(&self, index: usize) -> Option<i64> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_i64),
+            StreamRowBacking::Indexed { view, proj } => {
+                view.col_i64(*proj.get(index)?).ok().flatten()
+            }
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                key_slots,
+                spec,
+                ..
+            } => spec
+                .proj
+                .get(index)?
+                .i64_col(pk_bytes, iv.as_ref(), prefix_vals, key_slots),
+        }
+    }
+
+    /// Zero-allocation `i32` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn i32_col(&self, index: usize) -> Option<i32> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_i32),
+            StreamRowBacking::Indexed { view, proj } => view.col_i32(*proj.get(index)?),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                key_slots,
+                spec,
+                ..
+            } => spec
+                .proj
+                .get(index)?
+                .i32_col(pk_bytes, iv.as_ref(), prefix_vals, key_slots),
+        }
+    }
+
+    /// Zero-allocation `f64` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn f64_col(&self, index: usize) -> Option<f64> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_f64),
+            StreamRowBacking::Indexed { view, proj } => view.col_f64(*proj.get(index)?),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                key_slots,
+                spec,
+                ..
+            } => spec
+                .proj
+                .get(index)?
+                .f64_col(pk_bytes, iv.as_ref(), prefix_vals, key_slots),
+        }
+    }
+
+    /// Zero-allocation `bool` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn bool_col(&self, index: usize) -> Option<bool> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => vals.get(index).and_then(val_as_bool),
+            StreamRowBacking::Indexed { view, proj } => view.col_bool(*proj.get(index)?),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                key_slots,
+                spec,
+                ..
+            } => spec
+                .proj
+                .get(index)?
+                .bool_col(pk_bytes, iv.as_ref(), prefix_vals, key_slots),
+        }
+    }
+
+    /// Zero-allocation `NULL` check for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn is_null_col(&self, index: usize) -> bool {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => {
+                vals.get(index).is_none_or(|v| matches!(v, Value::Null))
+            }
+            StreamRowBacking::Indexed { view, proj } => proj
+                .get(index)
+                .is_none_or(|&col_idx| view.col_is_null(col_idx)),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                key_slots,
+                spec,
+                ..
+            } => spec
+                .proj
+                .get(index)
+                .is_none_or(|src| src.is_null(pk_bytes, iv.as_ref(), prefix_vals, key_slots)),
+        }
+    }
+
+    /// Lazily decodes a single column at `index` into an owned [`Value`].
+    pub fn decode_col(&self, index: usize) -> Result<Value, HpqlError> {
+        if index >= self.columns.len() {
+            return Err(HpqlError::Storage(format!(
+                "column index {index} out of bounds (len {})",
+                self.columns.len()
+            )));
+        }
+        match &self.backing {
+            StreamRowBacking::Values(vals) => Ok(vals.get(index).cloned().unwrap_or(Value::Null)),
+            StreamRowBacking::Indexed { view, proj } => view.decode_col(proj[index]),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+                spec,
+            } => spec.proj[index].resolve_from_slots(
+                pk_bytes,
+                &spec.pk_type,
+                iv.as_ref(),
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+            ),
+        }
+    }
+
+    /// Materializes every projected column into an owned `Vec<Value>`.
+    pub fn decode_all(&self) -> Result<Vec<Value>, HpqlError> {
+        match &self.backing {
+            StreamRowBacking::Values(vals) => Ok(vals.to_vec()),
+            StreamRowBacking::Indexed { view, proj } => view.decode_selected(proj),
+            StreamRowBacking::Covering {
+                pk_bytes,
+                iv,
+                prefix_vals,
+                idx_key,
+                key_slots,
+                key_scratch,
+                spec,
+            } => {
+                let mut out = Vec::with_capacity(spec.proj.len());
+                for src in &spec.proj {
+                    out.push(src.resolve_from_slots(
+                        pk_bytes,
+                        &spec.pk_type,
+                        iv.as_ref(),
+                        prefix_vals,
+                        idx_key,
+                        key_slots,
+                        key_scratch,
+                    )?);
+                }
+                Ok(out)
+            }
         }
     }
 }
@@ -502,6 +1131,17 @@ enum CompiledAccess {
         /// `Some((idx_table, spec))` when a narrower non-partial index covers the full scan.
         covering: Option<(String, CoveringSpec)>,
     },
+    /// Unfiltered `SELECT COUNT(*)` answered directly from table metadata (`ReadView::row_count`).
+    TableCount {
+        /// `true` when the query omitted explicit `SCAN` and thus requires `strict_indexes == false`.
+        requires_non_strict: bool,
+    },
+    /// Index-only `SELECT COUNT(*)` answered directly from block key headers (`ReadView::count_prefix`)
+    /// with zero data-table reads and zero row decoding.
+    IndexPrefixCount {
+        idx_table: String,
+        prefix_exprs: Vec<(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)>,
+    },
 }
 
 /// Pre-compiled, schema-generation-pinned execution plan for simple single-table `GET` queries.
@@ -543,6 +1183,15 @@ impl CompiledGet {
                 covering: Some(_),
                 ..
             }
+        )
+    }
+
+    /// Returns `true` when this plan executes as an index-only or metadata-only `COUNT(*)`.
+    #[must_use]
+    pub const fn uses_index_count(&self) -> bool {
+        matches!(
+            self.access,
+            CompiledAccess::TableCount { .. } | CompiledAccess::IndexPrefixCount { .. }
         )
     }
 }
@@ -645,11 +1294,53 @@ fn parse_const_or_param(expr: &Expr) -> Option<ConstOrParam> {
     }
 }
 
-/// Streaming callback receiving `(column_names, row_values)` during `query_each`.
+/// Streaming callback receiving a zero-copy [`StreamRow`] during `query_each`.
 pub type RowStreamCallback<'a> =
-    dyn FnMut(&[String], &[Value]) -> Result<ControlFlow<()>, HpqlError> + 'a;
+    dyn FnMut(&StreamRow<'_>) -> Result<ControlFlow<()>, HpqlError> + 'a;
+
+fn compile_count_star_column(q: &GetQuery) -> Option<String> {
+    let [
+        SelectItem::Expr {
+            expr:
+                Expr::FuncCall {
+                    name,
+                    distinct: false,
+                    args,
+                },
+            alias,
+        },
+    ] = q.select.as_slice()
+    else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("count")
+        || !matches!(args.as_slice(), [Expr::Str(s)] if s == "*")
+        || !q.order_by.is_empty()
+    {
+        return None;
+    }
+    Some(alias.clone().unwrap_or_else(|| "count".to_owned()))
+}
+
+fn partial_index_non_null_col(tbl: &TableDef, where_sql: &str) -> Option<usize> {
+    let trimmed = where_sql.trim();
+    let rest = trimmed
+        .strip_suffix("IS NOT NULL")
+        .or_else(|| trimmed.strip_suffix("is not null"))?;
+    let cname = rest.trim().trim_matches('`');
+    tbl.columns.iter().position(|c| c.name == cname)
+}
 
 type TrailingRangeSpec = (usize, SortOrder, Vec<(BinOp, ConstOrParam)>);
+type CountCandidate = (
+    (
+        usize,
+        bool,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+    ),
+    CompiledAccess,
+);
 
 #[allow(clippy::too_many_lines)]
 fn compile_pred_templates(
@@ -1113,6 +1804,27 @@ fn encode_value_for_key(
     Ok(encode_key_value(&coerced))
 }
 
+/// Encodes an index prefix only when every non-null parameter matches the exact schema type.
+/// Returns `Ok(Some((prefix, has_null)))` when exact (or null), or `Ok(None)` to fall back to
+/// the general executor for cross-type SQL comparisons (e.g. `i64 = f64`).
+fn encode_exact_prefix_from_templates(
+    exprs: &[(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)],
+    params: &(impl ParamLookup + ?Sized),
+) -> Result<Option<(Vec<u8>, bool)>, HpqlError> {
+    let mut out = Vec::with_capacity(32);
+    for (cp, order, col_type, _) in exprs {
+        let raw = cp.resolve(params)?;
+        if matches!(raw, Value::Null) {
+            return Ok(Some((out, true)));
+        }
+        if !value_matches_col_type(raw, col_type) {
+            return Ok(None);
+        }
+        encode_index_component(raw, *order, &mut out);
+    }
+    Ok(Some((out, false)))
+}
+
 /// Returns `(prefix_bytes, all_exact_types, has_null)`.
 fn encode_prefix_from_templates(
     exprs: &[(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)],
@@ -1163,7 +1875,6 @@ impl Engine {
             || q.for_update
             || q.after.is_some()
             || q.near.is_some()
-            || has_aggregates(&q.select)
             || q.filter.as_ref().is_some_and(expr_has_subquery)
         {
             return Ok(None);
@@ -1176,6 +1887,150 @@ impl Engine {
         if tbl.ttl_column.is_some() {
             return Ok(None);
         }
+
+        // Pre-compiled COUNT(*) fast path (unfiltered table count or index-only prefix count).
+        if has_aggregates(&q.select) {
+            let Some(count_col) = compile_count_star_column(q) else {
+                return Ok(None);
+            };
+            let Some(pk_idx) = tbl.columns.iter().position(|c| c.primary_key) else {
+                return Ok(None);
+            };
+            if q.filter.is_none() {
+                return Ok(Some(CompiledGet {
+                    schema_generation: schema_gen,
+                    database: db.to_owned(),
+                    data_table: Self::data_table_name(db, &tbl.name),
+                    table: tbl,
+                    access: CompiledAccess::TableCount {
+                        requires_non_strict: !q.allow_scan,
+                    },
+                    columns: Arc::from(vec![count_col]),
+                    proj_indices: Vec::new(),
+                    preds: Vec::new(),
+                    order: Vec::new(),
+                    pk_idx,
+                    offset: q.offset.unwrap_or_default(),
+                    limit: q.limit,
+                }));
+            }
+            let mut preds = Vec::new();
+            if let Some(filter) = &q.filter
+                && !compile_pred_templates(&tbl, q, filter, &mut preds)
+            {
+                return Ok(None);
+            }
+            let mut eq_map: Vec<(usize, ConstOrParam)> = Vec::new();
+            for p in &preds {
+                if let PredTemplate::Bin {
+                    col,
+                    op: BinOp::Eq,
+                    rhs,
+                } = p
+                {
+                    eq_map.push((*col, rhs.clone()));
+                }
+            }
+            let mut best: Option<CountCandidate> = None;
+            for idx in Self::all_indexes(&tbl) {
+                if !super::filter_implies_partial_index(q.filter.as_ref(), idx.where_sql.as_deref())
+                {
+                    continue;
+                }
+                let partial_col = match idx.where_sql.as_deref() {
+                    Some(w) => {
+                        let Some(c) = partial_index_non_null_col(&tbl, w) else {
+                            continue;
+                        };
+                        Some(c)
+                    }
+                    None => None,
+                };
+                let mut prefix_exprs = Vec::new();
+                let mut prefix_cols = Vec::new();
+                for (cname, ord) in &idx.columns {
+                    let Some(cidx) = tbl.columns.iter().position(|c| &c.name == cname) else {
+                        break;
+                    };
+                    if let Some((_, cp)) = eq_map.iter().find(|(c, _)| *c == cidx) {
+                        let cdef = &tbl.columns[cidx];
+                        prefix_exprs.push((cp.clone(), *ord, cdef.col_type.clone(), cdef.nullable));
+                        prefix_cols.push(cidx);
+                    } else {
+                        break;
+                    }
+                }
+                if prefix_exprs.is_empty() && partial_col.is_none() {
+                    continue;
+                }
+                // Verify 100% of WHERE conjuncts are covered by `(prefix_cols, partial_col)`
+                // and no prefix column is constrained by conflicting duplicate equalities.
+                let mut eq_hits = vec![0usize; prefix_cols.len()];
+                let mut all_covered = true;
+                for p in &preds {
+                    match p {
+                        PredTemplate::Bin {
+                            col, op: BinOp::Eq, ..
+                        } => {
+                            if let Some(pos) = prefix_cols.iter().position(|c| c == col) {
+                                eq_hits[pos] += 1;
+                                if eq_hits[pos] > 1 {
+                                    all_covered = false;
+                                    break;
+                                }
+                            } else {
+                                all_covered = false;
+                                break;
+                            }
+                        }
+                        PredTemplate::IsNull { col, negated: true }
+                            if Some(*col) == partial_col => {}
+                        _ => {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_covered {
+                    continue;
+                }
+                // Prefer longest matched prefix, then partial index, then narrowest index
+                // (fewest INCLUDE and key columns = more keys packed per 16 KiB block).
+                let rank = (
+                    prefix_exprs.len(),
+                    partial_col.is_some(),
+                    std::cmp::Reverse(idx.include.len()),
+                    std::cmp::Reverse(idx.columns.len()),
+                );
+                if best.as_ref().is_none_or(|(b_rank, _)| rank > *b_rank) {
+                    best = Some((
+                        rank,
+                        CompiledAccess::IndexPrefixCount {
+                            idx_table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                            prefix_exprs,
+                        },
+                    ));
+                }
+            }
+            let Some((_, access)) = best else {
+                return Ok(None);
+            };
+            return Ok(Some(CompiledGet {
+                schema_generation: schema_gen,
+                database: db.to_owned(),
+                data_table: Self::data_table_name(db, &tbl.name),
+                table: tbl,
+                access,
+                columns: Arc::from(vec![count_col]),
+                proj_indices: Vec::new(),
+                preds,
+                order: Vec::new(),
+                pk_idx,
+                offset: q.offset.unwrap_or_default(),
+                limit: q.limit,
+            }));
+        }
+
         let Some(proj) = compile_projection(&tbl, q) else {
             return Ok(None);
         };
@@ -1516,11 +2371,15 @@ impl Engine {
         if self.schema_generation() != plan.schema_generation {
             return Ok(false);
         }
-        if let CompiledAccess::FullScan {
-            requires_non_strict: true,
-            ..
-        } = plan.access
-            && strict_indexes
+        if matches!(
+            plan.access,
+            CompiledAccess::FullScan {
+                requires_non_strict: true,
+                ..
+            } | CompiledAccess::TableCount {
+                requires_non_strict: true
+            }
+        ) && strict_indexes
         {
             return Ok(false);
         }
@@ -1531,9 +2390,39 @@ impl Engine {
             return Ok(true);
         }
         let cols: &[String] = &plan.columns;
-        let mut row_buf: Vec<Value> = Vec::with_capacity(plan.proj_indices.len());
+        let mut row_buf: Vec<Value> = Vec::new();
 
         match &plan.access {
+            CompiledAccess::TableCount { .. } => {
+                if offset == 0 {
+                    let count = view.row_count(&plan.data_table)?;
+                    let val = [Value::I64(i64::try_from(count).unwrap_or(i64::MAX))];
+                    let sr = StreamRow::from_values(cols, &val);
+                    let _ = callback(&sr)?;
+                }
+                Ok(true)
+            }
+            CompiledAccess::IndexPrefixCount {
+                idx_table,
+                prefix_exprs,
+            } => {
+                let Some((prefix, has_null)) =
+                    encode_exact_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(false);
+                };
+                if offset == 0 {
+                    let count = if has_null {
+                        0_u64
+                    } else {
+                        view.count_prefix(idx_table, &prefix)?
+                    };
+                    let val = [Value::I64(i64::try_from(count).unwrap_or(i64::MAX))];
+                    let sr = StreamRow::from_values(cols, &val);
+                    let _ = callback(&sr)?;
+                }
+                Ok(true)
+            }
             CompiledAccess::PkLookup {
                 key,
                 pk_type,
@@ -1564,8 +2453,8 @@ impl Engine {
                                 if active_preds.is_empty()
                                     || matches_templates_indexed(active_preds, &iv, params)?
                                 {
-                                    iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
-                                    let _ = callback(cols, &row_buf)?;
+                                    let sr = StreamRow::from_indexed(cols, iv, &plan.proj_indices);
+                                    let _ = callback(&sr)?;
                                 }
                             } else {
                                 let vals = decode_positional_for_table(tbl, raw)?;
@@ -1576,7 +2465,8 @@ impl Engine {
                                     for &i in &plan.proj_indices {
                                         row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
                                     }
-                                    let _ = callback(cols, &row_buf)?;
+                                    let sr = StreamRow::from_values(cols, &row_buf);
+                                    let _ = callback(&sr)?;
                                 }
                             }
                             Ok(())
@@ -1610,22 +2500,24 @@ impl Engine {
                     for (cp, _, _, _) in prefix_exprs {
                         prefix_vals.push(cp.resolve(params)?);
                     }
-                    let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                    let mut key_slots: Vec<DecodedKeySlot> = Vec::with_capacity(cov.key_cols.len());
+                    let mut key_scratch: Vec<u8> = Vec::new();
                     view.walk_prefix_raw(idx_table, &prefix, *reverse, &mut |idx_k, idx_val| {
-                        cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                        cov.decode_key_slots_into(idx_k, &mut key_slots, &mut key_scratch)?;
                         let pk_bytes = hpql_storage::index_value_pk(idx_val);
                         let iv = hpql_storage::index_value_covering_payload(idx_val)
                             .and_then(IndexedRowView::parse);
                         for (src, tmpl) in &cov.residual_preds {
-                            let lhs = src.resolve(
+                            let lhs = src.resolve_from_slots(
                                 pk_bytes,
                                 &cov.pk_type,
                                 iv.as_ref(),
                                 &prefix_vals,
-                                &key_vals_buf,
+                                idx_k,
+                                &key_slots,
+                                &key_scratch,
                             )?;
-                            let matched = eval_covering_pred(&lhs, tmpl, params)?;
-                            if !matched {
+                            if !eval_covering_pred(&lhs, tmpl, params)? {
                                 return Ok(true);
                             }
                         }
@@ -1633,18 +2525,18 @@ impl Engine {
                             skip -= 1;
                             return Ok(true);
                         }
-                        row_buf.clear();
-                        for src in &cov.proj {
-                            row_buf.push(src.resolve(
-                                pk_bytes,
-                                &cov.pk_type,
-                                iv.as_ref(),
-                                &prefix_vals,
-                                &key_vals_buf,
-                            )?);
-                        }
+                        let sr = StreamRow::from_covering(
+                            cols,
+                            pk_bytes,
+                            iv,
+                            &prefix_vals,
+                            idx_k,
+                            &key_slots,
+                            &key_scratch,
+                            cov,
+                        );
                         emitted += 1;
-                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                        if matches!(callback(&sr)?, ControlFlow::Break(())) {
                             return Ok(false);
                         }
                         Ok(limit.is_none_or(|lim| emitted < lim))
@@ -1669,7 +2561,11 @@ impl Engine {
                                 skip -= 1;
                                 return Ok(true);
                             }
-                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                            let sr = StreamRow::from_indexed(cols, iv, &plan.proj_indices);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         } else {
                             let vals = decode_positional_for_table(tbl, raw)?;
                             if !active_preds.is_empty()
@@ -1685,10 +2581,11 @@ impl Engine {
                             for &i in &plan.proj_indices {
                                 row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
                             }
-                        }
-                        emitted += 1;
-                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
-                            return Ok(false);
+                            let sr = StreamRow::from_values(cols, &row_buf);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         }
                         Ok(limit.is_none_or(|lim| emitted < lim))
                     },
@@ -1738,7 +2635,11 @@ impl Engine {
                                 skip -= 1;
                                 return Ok(true);
                             }
-                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                            let sr = StreamRow::from_indexed(cols, iv, &plan.proj_indices);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         } else {
                             let vals = decode_positional_for_table(tbl, raw)?;
                             if !active_preds.is_empty()
@@ -1754,10 +2655,11 @@ impl Engine {
                             for &i in &plan.proj_indices {
                                 row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
                             }
-                        }
-                        emitted += 1;
-                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
-                            return Ok(false);
+                            let sr = StreamRow::from_values(cols, &row_buf);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         }
                         Ok(limit.is_none_or(|lim| emitted < lim))
                     },
@@ -1815,7 +2717,11 @@ impl Engine {
                                 skip -= 1;
                                 return Ok(true);
                             }
-                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                            let sr = StreamRow::from_indexed(cols, iv, &plan.proj_indices);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         } else {
                             let vals = decode_positional_for_table(tbl, raw)?;
                             if !active_preds.is_empty()
@@ -1831,10 +2737,11 @@ impl Engine {
                             for &i in &plan.proj_indices {
                                 row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
                             }
-                        }
-                        emitted += 1;
-                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
-                            return Ok(false);
+                            let sr = StreamRow::from_values(cols, &row_buf);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         }
                         Ok(limit.is_none_or(|lim| emitted < lim))
                     },
@@ -1848,15 +2755,23 @@ impl Engine {
             } => {
                 let mut skip = offset;
                 let mut emitted = 0usize;
-                let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                let mut key_slots: Vec<DecodedKeySlot> = Vec::with_capacity(cov.key_cols.len());
+                let mut key_scratch: Vec<u8> = Vec::new();
                 view.walk_prefix_raw(cov_idx_tbl, &[], *reverse, &mut |idx_k, idx_val| {
-                    cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                    cov.decode_key_slots_into(idx_k, &mut key_slots, &mut key_scratch)?;
                     let pk_bytes = hpql_storage::index_value_pk(idx_val);
                     let iv = hpql_storage::index_value_covering_payload(idx_val)
                         .and_then(IndexedRowView::parse);
                     for (src, tmpl) in &cov.residual_preds {
-                        let lhs =
-                            src.resolve(pk_bytes, &cov.pk_type, iv.as_ref(), &[], &key_vals_buf)?;
+                        let lhs = src.resolve_from_slots(
+                            pk_bytes,
+                            &cov.pk_type,
+                            iv.as_ref(),
+                            &[],
+                            idx_k,
+                            &key_slots,
+                            &key_scratch,
+                        )?;
                         if !eval_covering_pred(&lhs, tmpl, params)? {
                             return Ok(true);
                         }
@@ -1865,18 +2780,18 @@ impl Engine {
                         skip -= 1;
                         return Ok(true);
                     }
-                    row_buf.clear();
-                    for src in &cov.proj {
-                        row_buf.push(src.resolve(
-                            pk_bytes,
-                            &cov.pk_type,
-                            iv.as_ref(),
-                            &[],
-                            &key_vals_buf,
-                        )?);
-                    }
+                    let sr = StreamRow::from_covering(
+                        cols,
+                        pk_bytes,
+                        iv,
+                        &[],
+                        idx_k,
+                        &key_slots,
+                        &key_scratch,
+                        cov,
+                    );
                     emitted += 1;
-                    if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                    if matches!(callback(&sr)?, ControlFlow::Break(())) {
                         return Ok(false);
                     }
                     Ok(limit.is_none_or(|lim| emitted < lim))
@@ -1907,7 +2822,11 @@ impl Engine {
                                 skip -= 1;
                                 return Ok(true);
                             }
-                            iv.decode_selected_into(&plan.proj_indices, &mut row_buf)?;
+                            let sr = StreamRow::from_indexed(cols, iv, &plan.proj_indices);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         } else {
                             let vals = decode_positional_for_table(tbl, raw)?;
                             if !active_preds.is_empty()
@@ -1923,10 +2842,11 @@ impl Engine {
                             for &i in &plan.proj_indices {
                                 row_buf.push(vals.get(i).cloned().unwrap_or(Value::Null));
                             }
-                        }
-                        emitted += 1;
-                        if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
-                            return Ok(false);
+                            let sr = StreamRow::from_values(cols, &row_buf);
+                            emitted += 1;
+                            if matches!(callback(&sr)?, ControlFlow::Break(())) {
+                                return Ok(false);
+                            }
                         }
                         Ok(limit.is_none_or(|lim| emitted < lim))
                     },
@@ -1941,7 +2861,8 @@ impl Engine {
                     return Ok(false);
                 };
                 for row in rows {
-                    if matches!(callback(&hdrs, &row.values)?, ControlFlow::Break(())) {
+                    let sr = StreamRow::from_values(&hdrs, &row.values);
+                    if matches!(callback(&sr)?, ControlFlow::Break(())) {
                         break;
                     }
                 }
@@ -1961,11 +2882,15 @@ impl Engine {
         if self.schema_generation() != plan.schema_generation {
             return Ok(None);
         }
-        if let CompiledAccess::FullScan {
-            requires_non_strict: true,
-            ..
-        } = plan.access
-            && strict_indexes
+        if matches!(
+            plan.access,
+            CompiledAccess::FullScan {
+                requires_non_strict: true,
+                ..
+            } | CompiledAccess::TableCount {
+                requires_non_strict: true
+            }
+        ) && strict_indexes
         {
             return Ok(None);
         }
@@ -1974,6 +2899,40 @@ impl Engine {
         let limit = plan.limit;
 
         match &plan.access {
+            CompiledAccess::TableCount { .. } => {
+                let rows = if limit != Some(0) && offset == 0 {
+                    let count = view.row_count(&plan.data_table)?;
+                    vec![Row {
+                        values: vec![Value::I64(i64::try_from(count).unwrap_or(i64::MAX))],
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((Arc::clone(&plan.columns), rows, None)))
+            }
+            CompiledAccess::IndexPrefixCount {
+                idx_table,
+                prefix_exprs,
+            } => {
+                let Some((prefix, has_null)) =
+                    encode_exact_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(None);
+                };
+                let rows = if limit != Some(0) && offset == 0 {
+                    let count = if has_null {
+                        0_u64
+                    } else {
+                        view.count_prefix(idx_table, &prefix)?
+                    };
+                    vec![Row {
+                        values: vec![Value::I64(i64::try_from(count).unwrap_or(i64::MAX))],
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((Arc::clone(&plan.columns), rows, None)))
+            }
             CompiledAccess::PkLookup {
                 key,
                 pk_type,

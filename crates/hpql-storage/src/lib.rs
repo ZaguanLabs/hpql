@@ -187,6 +187,239 @@ pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), HpqlError> + 'a;
 /// The visitor receives the primary key and borrowed row. Return false to stop.
 pub type RowVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool, HpqlError> + 'a;
 
+/// Compact flat arena holding staged Put (`Some`) and Delete (`None`) key-value mutations
+/// for a single table (16 B/entry + contiguous raw bytes, zero per-entry `Vec<u8>` allocs).
+#[derive(Debug, Default)]
+pub struct FlatChangeBatch {
+    data: Vec<u8>,
+    entries: Vec<FlatChangeEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlatChangeEntry {
+    offset: u64,
+    key_len: u32,
+    /// `0` = delete tombstone; `len + 1` = live value of `len` bytes at `offset + key_len`.
+    val_tag: u32,
+}
+
+impl FlatChangeBatch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(entries: usize, bytes: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bytes),
+            entries: Vec::with_capacity(entries),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.data.len()
+            + self
+                .entries
+                .len()
+                .saturating_mul(size_of::<FlatChangeEntry>())
+    }
+
+    pub fn push_put(&mut self, key: &[u8], val: &[u8]) -> Result<(), HpqlError> {
+        let offset = self.data.len() as u64;
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| HpqlError::Storage("staged key too large".into()))?;
+        let val_tag = u32::try_from(val.len())
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| HpqlError::Storage("staged value too large".into()))?;
+        self.data.extend_from_slice(key);
+        self.data.extend_from_slice(val);
+        self.entries.push(FlatChangeEntry {
+            offset,
+            key_len,
+            val_tag,
+        });
+        Ok(())
+    }
+
+    pub fn push_delete(&mut self, key: &[u8]) -> Result<(), HpqlError> {
+        let offset = self.data.len() as u64;
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| HpqlError::Storage("staged key too large".into()))?;
+        self.data.extend_from_slice(key);
+        self.entries.push(FlatChangeEntry {
+            offset,
+            key_len,
+            val_tag: 0,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn key(&self, idx: usize) -> &[u8] {
+        let e = self.entries[idx];
+        let start = usize::try_from(e.offset).unwrap_or(usize::MAX);
+        &self.data[start..start + e.key_len as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn val(&self, idx: usize) -> Option<&[u8]> {
+        let e = self.entries[idx];
+        if e.val_tag == 0 {
+            return None;
+        }
+        let start = usize::try_from(e.offset).unwrap_or(usize::MAX) + e.key_len as usize;
+        let vlen = (e.val_tag - 1) as usize;
+        Some(&self.data[start..start + vlen])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pair(&self, idx: usize) -> (&[u8], Option<&[u8]>) {
+        let e = self.entries[idx];
+        let k_start = usize::try_from(e.offset).unwrap_or(usize::MAX);
+        let k_end = k_start + e.key_len as usize;
+        let key = &self.data[k_start..k_end];
+        let val = if e.val_tag == 0 {
+            None
+        } else {
+            Some(&self.data[k_end..k_end + (e.val_tag - 1) as usize])
+        };
+        (key, val)
+    }
+
+    pub fn extend_from(&mut self, other: &Self) -> Result<(), HpqlError> {
+        if other.entries.is_empty() {
+            return Ok(());
+        }
+        let base_off = self.data.len() as u64;
+        self.data.extend_from_slice(&other.data);
+        self.entries.reserve(other.entries.len());
+        for &e in &other.entries {
+            let offset = base_off
+                .checked_add(e.offset)
+                .ok_or_else(|| HpqlError::Storage("staged arena offset overflow".into()))?;
+            self.entries.push(FlatChangeEntry {
+                offset,
+                key_len: e.key_len,
+                val_tag: e.val_tag,
+            });
+        }
+        Ok(())
+    }
+
+    /// Stably sorts entries by key and deduplicates equal keys keeping the **last** write.
+    /// Compacts `data` if more than half of the arena consists of superseded bytes.
+    pub fn sort_and_dedup(&mut self) {
+        if self.entries.len() <= 1 {
+            return;
+        }
+        let data = self.data.as_slice();
+        let already_strict = self.entries.windows(2).all(|w| {
+            let s0 = usize::try_from(w[0].offset).unwrap_or(0);
+            let s1 = usize::try_from(w[1].offset).unwrap_or(0);
+            data[s0..s0 + w[0].key_len as usize] < data[s1..s1 + w[1].key_len as usize]
+        });
+        if already_strict {
+            return;
+        }
+        // Stable sort preserves insertion order so later writes to the same key come last.
+        self.entries.sort_by(|a, b| {
+            let sa = usize::try_from(a.offset).unwrap_or(0);
+            let sb = usize::try_from(b.offset).unwrap_or(0);
+            data[sa..sa + a.key_len as usize].cmp(&data[sb..sb + b.key_len as usize])
+        });
+        // Keep the last entry of every equal-key run.
+        let mut write = 0usize;
+        let len = self.entries.len();
+        let mut live_bytes = 0usize;
+        for read in 0..len {
+            let is_last_of_key = if read + 1 == len {
+                true
+            } else {
+                let sa = usize::try_from(self.entries[read].offset).unwrap_or(0);
+                let sb = usize::try_from(self.entries[read + 1].offset).unwrap_or(0);
+                data[sa..sa + self.entries[read].key_len as usize]
+                    != data[sb..sb + self.entries[read + 1].key_len as usize]
+            };
+            if is_last_of_key {
+                let e = self.entries[read];
+                live_bytes += e.key_len as usize + e.val_tag.saturating_sub(1) as usize;
+                self.entries[write] = e;
+                write += 1;
+            }
+        }
+        self.entries.truncate(write);
+        if write < len && self.data.len() > 64 * 1024 && live_bytes * 2 < self.data.len() {
+            let mut compact = Vec::with_capacity(live_bytes);
+            for e in &mut self.entries {
+                let start = usize::try_from(e.offset).unwrap_or(0);
+                let total = e.key_len as usize + e.val_tag.saturating_sub(1) as usize;
+                let new_off = compact.len() as u64;
+                compact.extend_from_slice(&self.data[start..start + total]);
+                e.offset = new_off;
+            }
+            self.data = compact;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        let idx = self
+            .entries
+            .binary_search_by(|e| {
+                let s = usize::try_from(e.offset).unwrap_or(0);
+                self.data[s..s + e.key_len as usize].cmp(key)
+            })
+            .ok()?;
+        Some(self.val(idx))
+    }
+
+    /// Returns `(start_idx, end_idx)` for all sorted entries in `[start_key, end_key)`.
+    #[inline]
+    #[must_use]
+    pub fn range_bounds(&self, start_key: &[u8], end_key: Option<&[u8]>) -> (usize, usize) {
+        let lo = if start_key.is_empty() {
+            0
+        } else {
+            self.entries.partition_point(|e| {
+                let s = usize::try_from(e.offset).unwrap_or(0);
+                &self.data[s..s + e.key_len as usize] < start_key
+            })
+        };
+        let hi = match end_key {
+            None => self.entries.len(),
+            Some(end) => {
+                lo + self.entries[lo..].partition_point(|e| {
+                    let s = usize::try_from(e.offset).unwrap_or(0);
+                    &self.data[s..s + e.key_len as usize] < end
+                })
+            }
+        };
+        (lo, hi)
+    }
+
+    #[must_use]
+    pub fn has_puts(&self) -> bool {
+        self.entries.iter().any(|e| e.val_tag != 0)
+    }
+}
+
 /// Reusable point-lookup cursor caching the active segment and decompressed block across
 /// clustered point lookups (e.g. `bulk_update_by_pk` and transactional secondary-index scans).
 pub trait PointLookupCursor {
@@ -511,6 +744,20 @@ pub trait ReadView: Send + Sync {
             Ok(false)
         })?;
         Ok(found)
+    }
+
+    /// Counts live keys in `table` whose key starts with `prefix` without decoding values or
+    /// fetching secondary data rows.
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        if prefix.is_empty() {
+            return self.row_count(table);
+        }
+        let mut count = 0_u64;
+        self.walk_prefix_raw(table, prefix, false, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(count)
     }
 
     /// Physical row count. The caller must handle TTL and logical filters.

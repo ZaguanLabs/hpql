@@ -355,6 +355,27 @@ impl Engine {
         plan: &AccessPlan,
         params: &Params,
     ) -> Result<u64, HpqlError> {
+        // Index-only COUNT(*) fast path: when all WHERE conjuncts are fully satisfied by the
+        // index equality prefix (plus optional partial-index predicate), count directly over
+        // index block key headers with zero data-table reads and zero row decoding!
+        if let AccessPlan::IndexScan {
+            index_name,
+            prefix_vals,
+            ..
+        } = plan
+            && let Some(idx) = Self::all_indexes(tbl)
+                .into_iter()
+                .find(|i| &i.name == index_name)
+            && Self::filter_fully_covered_by_index(tbl, alias, filter, &idx, prefix_vals, params)
+        {
+            let idx_tbl = Self::idx_table_name(&session.database, &tbl.name, index_name);
+            let prefix = Self::encode_index_prefix_vals(
+                prefix_vals,
+                &Self::index_column_orders(tbl, index_name),
+            );
+            return session.view(self).count_prefix(&idx_tbl, &prefix);
+        }
+
         let mut count = 0_u64;
         let mut visit = |_: &[u8], raw: &[u8]| {
             hpql_core::budget::temporary(|| {
@@ -372,6 +393,87 @@ impl Engine {
         };
         self.walk_candidates(session, tbl, plan, &mut visit)?;
         Ok(count)
+    }
+
+    fn filter_fully_covered_by_index(
+        tbl: &TableDef,
+        alias: Option<&str>,
+        filter: &Expr,
+        idx: &hpql_core::IndexDef,
+        prefix_vals: &[Value],
+        params: &Params,
+    ) -> bool {
+        let partial_non_null_col = idx.where_sql.as_deref().and_then(|sql| {
+            let trimmed = sql.trim();
+            let rest = trimmed
+                .strip_suffix("IS NOT NULL")
+                .or_else(|| trimmed.strip_suffix("is not null"))?;
+            Some(rest.trim().trim_matches('`'))
+        });
+        let prefix_cols: Vec<&str> = idx
+            .columns
+            .iter()
+            .take(prefix_vals.len())
+            .map(|(c, _)| c.as_str())
+            .collect();
+
+        let mut stack = vec![filter];
+        while let Some(expr) = stack.pop() {
+            match expr {
+                Expr::Binary {
+                    left,
+                    op: BinOp::And,
+                    right,
+                } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                Expr::Binary {
+                    left,
+                    op: BinOp::Eq,
+                    right,
+                } => {
+                    let ((Expr::Col(col), rhs) | (rhs, Expr::Col(col))) =
+                        (left.as_ref(), right.as_ref())
+                    else {
+                        return false;
+                    };
+                    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
+                        return false;
+                    }
+                    let Some(p_idx) = prefix_cols.iter().position(|&c| c == col.name) else {
+                        return false;
+                    };
+                    let Ok(raw_val) = super::eval_expr(rhs, None, params) else {
+                        return false;
+                    };
+                    let Some(cdef) = tbl.columns.iter().find(|c| c.name == col.name) else {
+                        return false;
+                    };
+                    if !super::fast_read::value_matches_col_type(&raw_val, &cdef.col_type)
+                        || raw_val != prefix_vals[p_idx]
+                    {
+                        return false;
+                    }
+                }
+                Expr::IsNull {
+                    expr,
+                    negated: true,
+                } => {
+                    let Expr::Col(col) = expr.as_ref() else {
+                        return false;
+                    };
+                    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
+                        return false;
+                    }
+                    if partial_non_null_col != Some(col.name.as_str()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn walk_candidates(

@@ -16,7 +16,7 @@ mod snapshot;
 mod subquery;
 mod traverse;
 pub(crate) mod vector;
-pub use fast_read::{CompiledGet, ParamLookup};
+pub use fast_read::{CompiledGet, ParamLookup, StreamRow};
 pub use fts::{FtsHit, FtsQueryMode, FtsSearchOptions};
 pub use snapshot::Snapshot;
 pub use traverse::PreparedTraverseI64;
@@ -45,9 +45,10 @@ use uuid::Uuid;
 use crate::access::{Access, Identity};
 use crate::catalog::{Catalog, DatabaseMeta, GrantRecord, Privilege, UserRecord};
 use crate::eval::{
-    Params, RowMap, as_tribool, coerce_value, compare_values, decode_index_component,
-    decode_key_value_typed, encode_index_component, encode_key_value, encode_key_value_into,
-    eval_binary_values, eval_binary_with, eval_expr, eval_in_list_with, first_non_null, heap_bytes,
+    DecodedKeySlot, Params, RowMap, as_tribool, coerce_value, compare_values,
+    decode_index_component, decode_index_component_slot, decode_key_value_typed,
+    encode_index_component, encode_key_value, encode_key_value_into, eval_binary_values,
+    eval_binary_with, eval_expr, eval_in_list_with, first_non_null, heap_bytes,
     is_decodable_index_type, is_truthy, now_micros, rescale_decimal_checked, resolve_col,
     values_equal,
 };
@@ -7329,9 +7330,64 @@ impl Engine {
                 .filter(|fidx| fidx.cols.iter().any(|(c, _)| set_col_indices.contains(c)))
                 .collect();
 
+        // Precompute minimal column mask needed for reading + index/FTS maintenance so
+        // untouched columns are raw-copied without decoding or allocating strings.
+        let ncols = tbl.columns.len();
+        let mut needed_cols = vec![false; ncols];
+        for &c in &set_col_indices {
+            needed_cols[c] = true;
+        }
+        let mut index_include_only = Vec::with_capacity(affected_indexes.len());
+        for idx in &affected_indexes {
+            let mut key_or_where_touched = false;
+            for &(c, _) in &idx.cols {
+                needed_cols[c] = true;
+                if set_col_indices.contains(&c) {
+                    key_or_where_touched = true;
+                }
+            }
+            for &c in &idx.include_cols {
+                needed_cols[c] = true;
+            }
+            if let Some(preds) = &idx.where_preds {
+                for p in preds {
+                    let c = p.col();
+                    needed_cols[c] = true;
+                    if set_col_indices.contains(&c) {
+                        key_or_where_touched = true;
+                    }
+                }
+            }
+            index_include_only.push(!key_or_where_touched);
+        }
+        if !affected_fts.is_empty() {
+            needed_cols[pk_idx] = true;
+            for fidx in &affected_fts {
+                for &(c, _) in &fidx.cols {
+                    needed_cols[c] = true;
+                }
+            }
+        }
+        let needed_col_list: Vec<usize> = needed_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| b.then_some(i))
+            .collect();
+
         let data_table = Self::data_table_name(&db, &tbl.name);
-        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(updates.len());
-        let mut idx_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_indexes.len()];
+        let mut data_ops = hpql_storage::FlatChangeBatch::with_capacity(
+            updates.len(),
+            updates.len().saturating_mul(64),
+        );
+        let mut idx_ops: Vec<hpql_storage::FlatChangeBatch> = affected_indexes
+            .iter()
+            .map(|_| {
+                hpql_storage::FlatChangeBatch::with_capacity(
+                    updates.len(),
+                    updates.len().saturating_mul(48),
+                )
+            })
+            .collect();
         let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
         let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
             affected_indexes.iter().map(|_| HashSet::new()).collect();
@@ -7341,6 +7397,9 @@ impl Engine {
         let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
         let mut new_key_buf: Vec<u8> = Vec::with_capacity(64);
         let mut cov_val_buf: Vec<u8> = Vec::with_capacity(128);
+        let mut old_vals_buf: Vec<Value> = vec![Value::Null; ncols];
+        let mut new_vals_buf: Vec<Value> = vec![Value::Null; ncols];
+        let mut coerced_set_vals: Vec<Value> = Vec::with_capacity(set_col_indices.len());
         let mut affected_count = 0usize;
 
         let mut encoded_updates: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(updates.len());
@@ -7363,41 +7422,117 @@ impl Engine {
             let view = session.view(self);
             let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
             for (pk_bytes, vals) in encoded_updates {
-                let mut existing: Option<Vec<Value>> = None;
-                let _ = data_cursor.get_with(&pk_bytes, &mut |raw| {
-                    existing = Some(decode_positional_for_table(&tbl, raw)?);
-                    Ok(())
-                })?;
-                let Some(old_vals) = existing else {
-                    continue;
-                };
-                let mut new_vals = old_vals.clone();
+                let mut found_row = false;
                 let mut any_changed = false;
+                let mut patched_encoded = false;
+                coerced_set_vals.clear();
                 for (&col_idx, v) in set_col_indices.iter().zip(vals) {
                     let cdef = &tbl.columns[col_idx];
-                    let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
-                    if new_vals[col_idx] != coerced {
-                        new_vals[col_idx] = coerced;
-                        any_changed = true;
+                    coerced_set_vals.push(coerce_value(
+                        v,
+                        &cdef.col_type,
+                        cdef.nullable,
+                        &cdef.name,
+                    )?);
+                }
+
+                let _ = data_cursor.get_with(&pk_bytes, &mut |raw| {
+                    found_row = true;
+                    if let Some(iv) = row_codec::IndexedRowView::parse(raw) {
+                        for &c in &needed_col_list {
+                            old_vals_buf[c] = iv.decode_col(c)?;
+                        }
+                        for (pos, &col_idx) in set_col_indices.iter().enumerate() {
+                            if old_vals_buf[col_idx] != coerced_set_vals[pos] {
+                                any_changed = true;
+                            }
+                        }
+                        if any_changed {
+                            for &c in &needed_col_list {
+                                new_vals_buf[c] = old_vals_buf[c].clone();
+                            }
+                            for (pos, &col_idx) in set_col_indices.iter().enumerate() {
+                                new_vals_buf[col_idx] = coerced_set_vals[pos].clone();
+                            }
+                            row_codec::patch_indexed_row_into(
+                                &iv,
+                                ncols,
+                                &set_col_indices,
+                                &coerced_set_vals,
+                                &mut val_buf,
+                            )?;
+                            patched_encoded = true;
+                        }
+                    } else {
+                        let decoded = decode_positional_for_table(&tbl, raw)?;
+                        old_vals_buf.clone_from(&decoded);
+                        new_vals_buf.clone_from(&decoded);
+                        for (pos, &col_idx) in set_col_indices.iter().enumerate() {
+                            if new_vals_buf[col_idx] != coerced_set_vals[pos] {
+                                new_vals_buf[col_idx] = coerced_set_vals[pos].clone();
+                                any_changed = true;
+                            }
+                        }
+                        if any_changed {
+                            row_codec::encode_indexed_values_into(&new_vals_buf, &mut val_buf)?;
+                            patched_encoded = true;
+                        }
                     }
+                    Ok(())
+                })?;
+
+                if !found_row {
+                    continue;
                 }
                 affected_count += 1;
                 if !any_changed {
                     continue;
                 }
+                debug_assert!(patched_encoded);
 
                 for (i_pos, idx) in affected_indexes.iter().enumerate() {
+                    if index_include_only[i_pos] {
+                        // Key columns and WHERE predicate columns were untouched: at most one
+                        // in-place covering payload overwrite, zero delete tombstones, zero unique check!
+                        let matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
+                            fast_read::eval_delete_preds_slice(wp, &new_vals_buf)
+                        })?;
+                        if matched {
+                            new_key_buf.clear();
+                            for &(col_i, order) in &idx.cols {
+                                encode_index_component(
+                                    &new_vals_buf[col_i],
+                                    order,
+                                    &mut new_key_buf,
+                                );
+                            }
+                            new_key_buf.extend_from_slice(&pk_bytes);
+                            if idx.include_cols.is_empty() {
+                                idx_ops[i_pos].push_put(&new_key_buf, &pk_bytes)?;
+                            } else {
+                                row_codec::encode_covering_index_value_into(
+                                    &pk_bytes,
+                                    &new_vals_buf,
+                                    &idx.include_cols,
+                                    &mut cov_val_buf,
+                                )?;
+                                idx_ops[i_pos].push_put(&new_key_buf, &cov_val_buf)?;
+                            }
+                        }
+                        continue;
+                    }
+
                     let old_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
-                        fast_read::eval_delete_preds_slice(wp, &old_vals)
+                        fast_read::eval_delete_preds_slice(wp, &old_vals_buf)
                     })?;
                     let new_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
-                        fast_read::eval_delete_preds_slice(wp, &new_vals)
+                        fast_read::eval_delete_preds_slice(wp, &new_vals_buf)
                     })?;
 
                     old_key_buf.clear();
                     if old_matched {
                         for &(col_i, order) in &idx.cols {
-                            encode_index_component(&old_vals[col_i], order, &mut old_key_buf);
+                            encode_index_component(&old_vals_buf[col_i], order, &mut old_key_buf);
                         }
                         old_key_buf.extend_from_slice(&pk_bytes);
                     }
@@ -7406,7 +7541,7 @@ impl Engine {
                     let mut new_has_null = false;
                     if new_matched {
                         for &(col_i, order) in &idx.cols {
-                            let v = &new_vals[col_i];
+                            let v = &new_vals_buf[col_i];
                             if matches!(v, Value::Null) {
                                 new_has_null = true;
                             }
@@ -7430,32 +7565,31 @@ impl Engine {
                     }
 
                     if old_matched && (!new_matched || old_key_buf != new_key_buf) {
-                        idx_ops[i_pos].push((old_key_buf.clone(), None));
+                        idx_ops[i_pos].push_delete(&old_key_buf)?;
                     }
                     if new_matched {
-                        let iv = if idx.include_cols.is_empty() {
-                            pk_bytes.clone()
+                        if idx.include_cols.is_empty() {
+                            idx_ops[i_pos].push_put(&new_key_buf, &pk_bytes)?;
                         } else {
                             row_codec::encode_covering_index_value_into(
                                 &pk_bytes,
-                                &new_vals,
+                                &new_vals_buf,
                                 &idx.include_cols,
                                 &mut cov_val_buf,
                             )?;
-                            cov_val_buf.clone()
-                        };
-                        idx_ops[i_pos].push((new_key_buf.clone(), Some(iv)));
+                            idx_ops[i_pos].push_put(&new_key_buf, &cov_val_buf)?;
+                        }
                     }
                 }
 
                 if !affected_fts.is_empty()
-                    && let Some(rowid) = old_vals.get(pk_idx).and_then(fts::rowid_from_value)
+                    && let Some(rowid) = old_vals_buf.get(pk_idx).and_then(fts::rowid_from_value)
                 {
                     let mut old_texts: Vec<&str> = Vec::with_capacity(4);
                     for (f_pos, fidx) in affected_fts.iter().enumerate() {
                         old_texts.clear();
                         for &(c, _) in &fidx.cols {
-                            if let Some(Value::Str(s)) = old_vals.get(c) {
+                            if let Some(Value::Str(s)) = old_vals_buf.get(c) {
                                 old_texts.push(s.as_str());
                             }
                         }
@@ -7466,15 +7600,14 @@ impl Engine {
                         );
                         fts_scratch.extract_into_ops(
                             &fidx.cols,
-                            &new_vals,
+                            &new_vals_buf,
                             rowid,
                             &mut fts_ops[f_pos],
                         );
                     }
                 }
 
-                row_codec::encode_indexed_values_into(&new_vals, &mut val_buf)?;
-                data_ops.push((pk_bytes.clone(), Some(val_buf.clone())));
+                data_ops.push_put(&pk_bytes, &val_buf)?;
                 pks_to_lock.push(pk_bytes);
             }
         }
@@ -7482,10 +7615,10 @@ impl Engine {
         if !data_ops.is_empty() {
             let tx = session.writer()?;
             tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
-            tx.data.stage_table(data_table, data_ops)?;
+            tx.data.stage_table_flat(data_table, data_ops)?;
             for (idx, ops) in affected_indexes.into_iter().zip(idx_ops) {
                 if !ops.is_empty() {
-                    tx.data.stage_table(idx.table, ops)?;
+                    tx.data.stage_table_flat(idx.table, ops)?;
                 }
             }
             for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {

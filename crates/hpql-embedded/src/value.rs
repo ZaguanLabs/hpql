@@ -2,9 +2,11 @@
 
 //! Ergonomic value conversion, row views, and typed `serde` deserialization for `hpql-embedded`.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use hpql_core::{HpqlError, Row, Value};
+use hpql_engine::StreamRow;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value as JsonValue};
 use uuid::Uuid;
@@ -264,61 +266,224 @@ pub fn value_to_json(value: &Value) -> JsonValue {
     }
 }
 
-/// Borrowed view of a single row paired with its column names.
 #[derive(Debug, Clone, Copy)]
+enum RowRefBacking<'a> {
+    Values {
+        columns: &'a [String],
+        values: &'a [Value],
+    },
+    Stream(&'a StreamRow<'a>),
+}
+
+/// Borrowed view of a single row paired with its column names.
+///
+/// Inside `query_each*`, `RowRef` is backed directly by a zero-copy [`StreamRow`] over
+/// storage block / covering-index byte slices. Use [`Self::str_col`], [`Self::i64_col`],
+/// [`Self::i32_col`], [`Self::f64_col`], [`Self::bool_col`], [`Self::bytes_col`], and
+/// [`Self::is_null_col`] to read columns with zero per-row heap allocations.
+#[derive(Debug, Clone)]
 pub struct RowRef<'a> {
-    columns: &'a [String],
-    values: &'a [Value],
+    backing: RowRefBacking<'a>,
+    materialized: OnceCell<Vec<Value>>,
 }
 
 impl<'a> RowRef<'a> {
     pub(crate) fn new(columns: &'a [String], values: &'a [Value]) -> Self {
-        Self { columns, values }
+        Self {
+            backing: RowRefBacking::Values { columns, values },
+            materialized: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn from_stream(stream: &'a StreamRow<'a>) -> Self {
+        Self {
+            backing: RowRefBacking::Stream(stream),
+            materialized: OnceCell::new(),
+        }
     }
 
     /// Column names for this result set.
     #[must_use]
-    pub fn columns(&self) -> &'a [String] {
-        self.columns
+    pub const fn columns(&self) -> &'a [String] {
+        match self.backing {
+            RowRefBacking::Values { columns, .. } => columns,
+            RowRefBacking::Stream(sr) => sr.columns(),
+        }
     }
 
-    /// Raw typed values in column order.
+    /// Number of projected columns in this row.
     #[must_use]
-    pub fn values(&self) -> &'a [Value] {
-        self.values
+    pub const fn len(&self) -> usize {
+        self.columns().len()
+    }
+
+    /// Returns `true` when this row has zero projected columns.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.columns().is_empty()
+    }
+
+    /// Zero-copy borrowed UTF-8 string access for column `index` (returns `None` if `NULL` or not a string/JSON column).
+    #[must_use]
+    #[inline]
+    pub fn str_col(&self, index: usize) -> Option<&'a str> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::Str(s) | Value::Json(s) => Some(s.as_str()),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.str_col(index),
+        }
+    }
+
+    /// Zero-copy borrowed byte-slice access for column `index` (returns `None` if `NULL` or not a bytes column).
+    #[must_use]
+    #[inline]
+    pub fn bytes_col(&self, index: usize) -> Option<&'a [u8]> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::Bytes(b) => Some(b.as_slice()),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.bytes_col(index),
+        }
+    }
+
+    /// Zero-allocation `i64` extraction for column `index` (coerces `i32`/`Date`/`Timestamp` to `i64`).
+    #[must_use]
+    #[inline]
+    pub fn i64_col(&self, index: usize) -> Option<i64> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::I64(n) | Value::Timestamp(n) => Some(*n),
+                Value::I32(n) | Value::Date(n) => Some(i64::from(*n)),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.i64_col(index),
+        }
+    }
+
+    /// Zero-allocation `i32` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn i32_col(&self, index: usize) -> Option<i32> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::I32(n) | Value::Date(n) => Some(*n),
+                Value::I64(n) | Value::Timestamp(n) => i32::try_from(*n).ok(),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.i32_col(index),
+        }
+    }
+
+    /// Zero-allocation `f64` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn f64_col(&self, index: usize) -> Option<f64> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::F64(f) => Some(*f),
+                Value::I32(n) => Some(f64::from(*n)),
+                #[allow(clippy::cast_precision_loss)]
+                Value::I64(n) => Some(*n as f64),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.f64_col(index),
+        }
+    }
+
+    /// Zero-allocation `bool` extraction for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn bool_col(&self, index: usize) -> Option<bool> {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => match values.get(index)? {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            },
+            RowRefBacking::Stream(sr) => sr.bool_col(index),
+        }
+    }
+
+    /// Zero-allocation `NULL` check for column `index`.
+    #[must_use]
+    #[inline]
+    pub fn is_null_col(&self, index: usize) -> bool {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => {
+                values.get(index).is_none_or(|v| matches!(v, Value::Null))
+            }
+            RowRefBacking::Stream(sr) => sr.is_null_col(index),
+        }
+    }
+
+    /// Raw typed values in column order (lazily materialized if backed by a zero-copy stream).
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        match self.backing {
+            RowRefBacking::Values { values, .. } => values,
+            RowRefBacking::Stream(sr) => self
+                .materialized
+                .get_or_init(|| sr.decode_all().unwrap_or_default())
+                .as_slice(),
+        }
     }
 
     /// Returns the raw [`Value`] for `column`, if present.
     #[must_use]
-    pub fn value(&self, column: &str) -> Option<&'a Value> {
-        let idx = self.columns.iter().position(|c| c == column)?;
-        self.values.get(idx)
+    pub fn value(&self, column: &str) -> Option<&Value> {
+        let idx = self.columns().iter().position(|c| c == column)?;
+        self.values().get(idx)
     }
 
     /// Extracts a typed value by column name.
     pub fn get<T: FromValue>(&self, column: &str) -> Result<T, HpqlError> {
-        let val = self.value(column).ok_or_else(|| {
-            HpqlError::Storage(format!("column `{column}` not found in result set"))
-        })?;
-        T::from_value(val)
+        let idx = self
+            .columns()
+            .iter()
+            .position(|c| c == column)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!("column `{column}` not found in result set"))
+            })?;
+        self.get_at(idx)
     }
 
     /// Extracts a typed value by 0-based column index.
     pub fn get_at<T: FromValue>(&self, index: usize) -> Result<T, HpqlError> {
-        let val = self.values.get(index).ok_or_else(|| {
-            HpqlError::Storage(format!(
-                "column index {index} out of bounds (len {})",
-                self.values.len()
-            ))
-        })?;
-        T::from_value(val)
+        match self.backing {
+            RowRefBacking::Values { values, .. } => {
+                let val = values.get(index).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "column index {index} out of bounds (len {})",
+                        values.len()
+                    ))
+                })?;
+                T::from_value(val)
+            }
+            RowRefBacking::Stream(sr) => {
+                if let Some(vals) = self.materialized.get() {
+                    let val = vals.get(index).ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "column index {index} out of bounds (len {})",
+                            vals.len()
+                        ))
+                    })?;
+                    return T::from_value(val);
+                }
+                let val = sr.decode_col(index)?;
+                T::from_value(&val)
+            }
+        }
     }
 
     /// Converts this row into a JSON object keyed by column name.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
-        let mut obj = Map::with_capacity(self.columns.len());
-        for (col, val) in self.columns.iter().zip(self.values.iter()) {
+        let cols = self.columns();
+        let vals = self.values();
+        let mut obj = Map::with_capacity(cols.len());
+        for (col, val) in cols.iter().zip(vals.iter()) {
             obj.insert(col.clone(), value_to_json(val));
         }
         JsonValue::Object(obj)

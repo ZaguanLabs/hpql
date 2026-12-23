@@ -2730,6 +2730,37 @@ impl PackedInner {
         Ok(found)
     }
 
+    fn count_prefix_at(
+        &self,
+        view: &StorageView,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<u64, HpqlError> {
+        if prefix.is_empty() {
+            return self.row_count_at(view, table);
+        }
+        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
+            let mut count = 0_u64;
+            let (start, end) = tbl.block_range_for_prefix(prefix);
+            for bi in start..end {
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                let (blk_count, keep_going) = block.count_prefix(prefix)?;
+                count += blk_count;
+                if !keep_going {
+                    break;
+                }
+            }
+            charge(0, usize::try_from(count).unwrap_or(usize::MAX).max(1))?;
+            return Ok(count);
+        }
+        let mut count = 0_u64;
+        self.walk_prefix_raw_at(view, table, prefix, false, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(count)
+    }
+
     fn row_count_at(&self, view: &StorageView, table: &str) -> Result<u64, HpqlError> {
         charge(0, 1)?;
         if let Some(tbl) = self.single_clean_table(&view.segments, table)?
@@ -3385,7 +3416,7 @@ impl PackedInner {
         // When `track_write_reads` is disabled, validate every written key directly on conflict.
         if !tx.track_write_reads {
             for (table, changes) in &tx.changes {
-                for key in changes.keys() {
+                for (key, _) in changes.iter_range(&[], None, false) {
                     let current = self.get_at(&view, table, key)?;
                     if !tx.snapshot.matches_value(table, key, current.as_deref())? {
                         return Err(HpqlError::TransactionConflict);
@@ -3721,6 +3752,10 @@ impl ReadView for PackedSnapshot {
 
     fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
         self.inner.prefix_exists_at(&self.view, table, prefix)
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        self.inner.count_prefix_at(&self.view, table, prefix)
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
@@ -5733,6 +5768,11 @@ impl ReadView for PackedStorage {
         self.inner.prefix_exists_at(&view, table, prefix)
     }
 
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        let view = self.current_view()?;
+        self.inner.count_prefix_at(&view, table, prefix)
+    }
+
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
         let view = self.current_view()?;
         self.inner.row_count_at(&view, table)
@@ -5787,17 +5827,42 @@ impl StorageEngine for PackedStorage {
                 .lock()
                 .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
             self.inner.validate_tx_locked(&mut tx)?;
-            let mut grouped = Vec::with_capacity(tx.changes.len());
-            for (table, changes) in tx.changes {
-                let mut ops = Vec::with_capacity(changes.len());
-                for (key, slot) in changes {
-                    ops.push((key, slot.value));
+            let total_bytes: usize = tx
+                .changes
+                .iter()
+                .map(|(t, st)| t.len() + st.approx_bytes())
+                .sum();
+            if total_bytes >= self.inner.mem_flush_bytes {
+                if self.inner.writer_failed.load(Ordering::Acquire) {
+                    return Err(HpqlError::Storage(
+                        "storage writer halted after previous I/O failure; reopen required".into(),
+                    ));
                 }
-                if !ops.is_empty() {
-                    grouped.push((table, ops));
+                let next_seq = self.inner.commit_seq.load(Ordering::Acquire) + 1;
+                if !self.inner.mem_empty.load(Ordering::Acquire) {
+                    self.inner.flush_mem_locked()?;
                 }
+                let mut tables_input: TableEntriesInput = Vec::with_capacity(tx.changes.len());
+                for (table, staged) in tx.changes {
+                    let flat = staged.into_flat()?;
+                    if !flat.is_empty() {
+                        tables_input.push((table, TableEntries::FlatChanges(flat)));
+                    }
+                }
+                if !tables_input.is_empty() {
+                    self.inner
+                        .write_segment_locked(tables_input, false, next_seq)?;
+                }
+            } else {
+                let mut grouped = Vec::with_capacity(tx.changes.len());
+                for (table, staged) in tx.changes {
+                    let ops = staged.into_vec_ops();
+                    if !ops.is_empty() {
+                        grouped.push((table, ops));
+                    }
+                }
+                self.inner.commit_grouped_ops_locked(grouped)?;
             }
-            self.inner.commit_grouped_ops_locked(grouped)?;
         }
         self.maybe_auto_compact()
     }
