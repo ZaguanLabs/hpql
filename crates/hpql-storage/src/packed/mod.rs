@@ -16,7 +16,7 @@ mod bloom;
 mod cache;
 mod segment;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(not(unix))]
@@ -37,8 +37,8 @@ use crate::{
 };
 
 use block::{
-    BlockBuilder, BlockData, BlockHit, ReusableBlockCursor, compress_block_into, decode_varint,
-    encode_varint, seal_block, unseal_block,
+    BlockBuilder, BlockData, BlockHit, BlockStreamCursor, ReusableBlockCursor, compress_block_into,
+    decode_varint, encode_varint, seal_block, unseal_block,
 };
 use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
@@ -148,6 +148,225 @@ struct DataLookupCtx<'a> {
     single_data_seg: Option<&'a TableSegment>,
     mem_data_tbl: Option<&'a VersionedTable>,
     last_block: Option<(usize, Arc<BlockData>)>,
+}
+
+struct MergeHeapItem {
+    key: Vec<u8>,
+    rank: usize,
+    source_idx: usize,
+    reverse: bool,
+}
+
+impl PartialEq for MergeHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.rank == other.rank
+    }
+}
+
+impl Eq for MergeHeapItem {}
+
+impl PartialOrd for MergeHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MergeHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let key_ord = if self.reverse {
+            self.key.cmp(&other.key)
+        } else {
+            other.key.cmp(&self.key)
+        };
+        key_ord.then_with(|| self.rank.cmp(&other.rank))
+    }
+}
+
+enum KWaySource<'a> {
+    SegForward {
+        tbl: &'a TableSegment,
+        next_block: usize,
+        end_block: usize,
+        cursor: Option<BlockStreamCursor>,
+        rank: usize,
+    },
+    SegReverse {
+        tbl: &'a TableSegment,
+        next_block: usize,
+        start_block: usize,
+        entries: MemPrefixEntries,
+        rank: usize,
+    },
+    MemForward {
+        entries: MemPrefixEntries,
+        idx: usize,
+    },
+    MemReverse {
+        entries: MemPrefixEntries,
+    },
+}
+
+impl KWaySource<'_> {
+    #[inline]
+    fn rank(&self) -> usize {
+        match self {
+            Self::SegForward { rank, .. } | Self::SegReverse { rank, .. } => *rank,
+            Self::MemForward { .. } | Self::MemReverse { .. } => usize::MAX,
+        }
+    }
+
+    #[inline]
+    fn current_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::SegForward { cursor, .. } => cursor
+                .as_ref()
+                .filter(|c| c.is_valid())
+                .map(BlockStreamCursor::key),
+            Self::SegReverse { entries, .. } | Self::MemReverse { entries } => {
+                entries.last().map(|(k, _)| k.as_slice())
+            }
+            Self::MemForward { entries, idx } => entries.get(*idx).map(|(k, _)| k.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn current_val(&self) -> Option<&[u8]> {
+        match self {
+            Self::SegForward { cursor, .. } => cursor.as_ref().and_then(BlockStreamCursor::val),
+            Self::SegReverse { entries, .. } | Self::MemReverse { entries } => {
+                entries.last().and_then(|(_, v)| v.as_deref())
+            }
+            Self::MemForward { entries, idx } => entries.get(*idx).and_then(|(_, v)| v.as_deref()),
+        }
+    }
+
+    fn init(
+        &mut self,
+        inner: &PackedInner,
+        view: &StorageView,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        match self {
+            Self::SegForward {
+                tbl,
+                next_block,
+                end_block,
+                cursor,
+                ..
+            } => {
+                while *next_block < *end_block {
+                    let block = inner.load_block(
+                        &view.store,
+                        view.file_epoch,
+                        tbl.block_ref(*next_block),
+                    )?;
+                    *next_block += 1;
+                    let c = BlockStreamCursor::seek(block, start_key, end_key, prefix)?;
+                    if c.is_valid() {
+                        *cursor = Some(c);
+                        return Ok(true);
+                    }
+                }
+                *cursor = None;
+                Ok(false)
+            }
+            Self::SegReverse {
+                tbl,
+                next_block,
+                start_block,
+                entries,
+                ..
+            } => {
+                while entries.is_empty() && *next_block > *start_block {
+                    *next_block -= 1;
+                    let block = inner.load_block(
+                        &view.store,
+                        view.file_epoch,
+                        tbl.block_ref(*next_block),
+                    )?;
+                    *entries = match prefix {
+                        Some(p) => block.collect_prefix(p)?,
+                        None => block.collect_range(start_key, end_key)?,
+                    };
+                }
+                Ok(!entries.is_empty())
+            }
+            Self::MemForward { entries, idx } => Ok(*idx < entries.len()),
+            Self::MemReverse { entries } => Ok(!entries.is_empty()),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        inner: &PackedInner,
+        view: &StorageView,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        match self {
+            Self::SegForward {
+                tbl,
+                next_block,
+                end_block,
+                cursor,
+                ..
+            } => {
+                if let Some(c) = cursor
+                    && c.advance(end_key, prefix)?
+                {
+                    return Ok(true);
+                }
+                while *next_block < *end_block {
+                    let block = inner.load_block(
+                        &view.store,
+                        view.file_epoch,
+                        tbl.block_ref(*next_block),
+                    )?;
+                    *next_block += 1;
+                    let c = BlockStreamCursor::seek(block, start_key, end_key, prefix)?;
+                    if c.is_valid() {
+                        *cursor = Some(c);
+                        return Ok(true);
+                    }
+                }
+                *cursor = None;
+                Ok(false)
+            }
+            Self::SegReverse {
+                tbl,
+                next_block,
+                start_block,
+                entries,
+                ..
+            } => {
+                entries.pop();
+                while entries.is_empty() && *next_block > *start_block {
+                    *next_block -= 1;
+                    let block = inner.load_block(
+                        &view.store,
+                        view.file_epoch,
+                        tbl.block_ref(*next_block),
+                    )?;
+                    *entries = match prefix {
+                        Some(p) => block.collect_prefix(p)?,
+                        None => block.collect_range(start_key, end_key)?,
+                    };
+                }
+                Ok(!entries.is_empty())
+            }
+            Self::MemForward { entries, idx } => {
+                *idx += 1;
+                Ok(*idx < entries.len())
+            }
+            Self::MemReverse { entries } => {
+                entries.pop();
+                Ok(!entries.is_empty())
+            }
+        }
+    }
 }
 
 enum BackingStore {
@@ -1441,18 +1660,24 @@ impl PackedInner {
             }
         }
 
-        // General merged walk across multiple segments + memtable.
-        let merged = self.merged_prefix(view, source_tbl, prefix)?;
-        let mem_guard = if is_index && !self.mem_empty.load(Ordering::Acquire) {
+        // General streaming k-way merge across arbitrary segments + memtable (O(K) memory).
+        let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+            None
+        } else {
             Some(
                 self.state
                     .read()
                     .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
             )
+        };
+        let mem_entries = mem_guard.as_ref().map_or_else(Vec::new, |g| {
+            Self::collect_mem_prefix_from_state(g, view.read_seq, source_tbl, prefix)
+        });
+        let mem_data_tbl = if is_index {
+            mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
         } else {
             None
         };
-        let mem_data_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(scan.data));
         let mut ctx = DataLookupCtx {
             view,
             data_table: scan.data,
@@ -1460,20 +1685,16 @@ impl PackedInner {
             mem_data_tbl,
             last_block: None,
         };
-        if scan.reverse {
-            for (k, v) in merged.into_iter().rev() {
-                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
-                    break;
-                }
-            }
-        } else {
-            for (k, v) in merged {
-                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        self.kway_stream_entries(
+            view,
+            source_tbl,
+            prefix,
+            None,
+            Some(prefix),
+            scan.reverse,
+            mem_entries,
+            &mut |k, v| self.emit_walk_row(&mut ctx, is_index, k, v, visitor),
+        )
     }
 
     fn collect_mem_range_from_state(
@@ -1540,66 +1761,6 @@ impl PackedInner {
             delta.insert(k, v);
         }
         Ok(delta.into_iter().collect())
-    }
-
-    fn merged_range(
-        &self,
-        view: &StorageView,
-        table: &str,
-        start_key: &[u8],
-        end_key: Option<&[u8]>,
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, HpqlError> {
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for seg in view.segments.iter() {
-            let Some(tbl) = seg.tables.get(table) else {
-                continue;
-            };
-            let (start, end) = tbl.block_range_for_bounds(start_key, end_key);
-            for bi in start..end {
-                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
-                let cont = block.visit_range(start_key, end_key, &mut |k, v| {
-                    charge(32 + k.len() + v.map_or(0, <[u8]>::len), 1)?;
-                    if let Some(val) = v {
-                        merged.insert(k.to_vec(), val.to_vec());
-                    } else {
-                        merged.remove(k);
-                    }
-                    Ok(true)
-                })?;
-                if !cont {
-                    break;
-                }
-            }
-        }
-        if !self.mem_empty.load(Ordering::Acquire) {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            if let Some(tbl) = guard.mem.get(table) {
-                for (k, versions) in tbl.range::<[u8], _>((
-                    std::ops::Bound::Included(start_key),
-                    std::ops::Bound::Unbounded,
-                )) {
-                    if let Some(end) = end_key
-                        && k.as_ref() >= end
-                    {
-                        break;
-                    }
-                    match versions.get_at(view.read_seq) {
-                        BlockHit::Missing => {}
-                        BlockHit::Value(val) => {
-                            charge(32 + k.len() + val.len(), 1)?;
-                            merged.insert(k.to_vec(), val.to_vec());
-                        }
-                        BlockHit::Tombstone => {
-                            merged.remove(k.as_ref());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(merged)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1837,17 +1998,29 @@ impl PackedInner {
             return Ok(());
         }
 
-        let merged = self.merged_range(view, source_tbl, scan.start_key, scan.end_key)?;
-        let mem_guard = if is_index && !self.mem_empty.load(Ordering::Acquire) {
+        let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
+            None
+        } else {
             Some(
                 self.state
                     .read()
                     .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
             )
+        };
+        let mem_entries = mem_guard.as_ref().map_or_else(Vec::new, |g| {
+            Self::collect_mem_range_from_state(
+                g,
+                view.read_seq,
+                source_tbl,
+                scan.start_key,
+                scan.end_key,
+            )
+        });
+        let mem_data_tbl = if is_index {
+            mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
         } else {
             None
         };
-        let mem_data_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(scan.data));
         let mut ctx = DataLookupCtx {
             view,
             data_table: scan.data,
@@ -1855,17 +2028,291 @@ impl PackedInner {
             mem_data_tbl,
             last_block: None,
         };
-        if scan.reverse {
-            for (k, v) in merged.into_iter().rev() {
-                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
-                    break;
+        self.kway_stream_entries(
+            view,
+            source_tbl,
+            scan.start_key,
+            scan.end_key,
+            None,
+            scan.reverse,
+            mem_entries,
+            &mut |k, v| self.emit_walk_row(&mut ctx, is_index, k, v, visitor),
+        )
+    }
+
+    /// Streams live `(key, value)` entries in `[start_key, end_key)` (or matching `prefix`)
+    /// across arbitrary numbers of segments + `mem_entries` using per-segment key-range pruning
+    /// and an O(K)-memory streaming k-way merge (never materializing a full-table `BTreeMap`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn kway_stream_entries(
+        &self,
+        view: &StorageView,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+        reverse: bool,
+        mem_entries: MemPrefixEntries,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some(end) = end_key
+            && start_key >= end
+        {
+            return Ok(());
+        }
+
+        // Per-segment key-range pruning: skip segments whose key range cannot overlap.
+        let mut matching: Vec<(usize, &TableSegment, usize, usize)> = Vec::new();
+        for (seg_idx, seg) in view.segments.iter().enumerate() {
+            let Some(tbl) = seg.tables.get(table) else {
+                continue;
+            };
+            let (b_start, b_end) = match prefix {
+                Some(p) => tbl.block_range_for_prefix(p),
+                None => tbl.block_range_for_bounds(start_key, end_key),
+            };
+            if b_start < b_end {
+                matching.push((seg_idx, tbl, b_start, b_end));
+            }
+        }
+
+        // 0 matching segments -> stream memtable entries directly.
+        if matching.is_empty() {
+            if reverse {
+                for (k, v) in mem_entries.iter().rev() {
+                    if let Some(mv) = v
+                        && !visitor(k, mv)?
+                    {
+                        break;
+                    }
+                }
+            } else {
+                for (k, v) in &mem_entries {
+                    if let Some(mv) = v
+                        && !visitor(k, mv)?
+                    {
+                        break;
+                    }
                 }
             }
-        } else {
-            for (k, v) in merged {
-                if !self.emit_walk_row(&mut ctx, is_index, &k, &v, visitor)? {
-                    break;
+            return Ok(());
+        }
+
+        // 1 matching segment -> zero-heap single-segment + memtable streaming merge!
+        if matching.len() == 1 {
+            let (_, tbl, b_start, b_end) = matching[0];
+            if reverse {
+                let mut mi = mem_entries.len();
+                for bi in (b_start..b_end).rev() {
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let entries = match prefix {
+                        Some(p) => block.collect_prefix(p)?,
+                        None => block.collect_range(start_key, end_key)?,
+                    };
+                    for (k, v) in entries.into_iter().rev() {
+                        while mi > 0 && mem_entries[mi - 1].0.as_slice() > k.as_slice() {
+                            mi -= 1;
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !visitor(&mem_entries[mi].0, mv)?
+                            {
+                                return Ok(());
+                            }
+                        }
+                        if mi > 0 && mem_entries[mi - 1].0.as_slice() == k.as_slice() {
+                            mi -= 1;
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !visitor(&mem_entries[mi].0, mv)?
+                            {
+                                return Ok(());
+                            }
+                        } else if let Some(val) = v
+                            && !visitor(&k, &val)?
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
+                while mi > 0 {
+                    mi -= 1;
+                    if let Some(mv) = &mem_entries[mi].1
+                        && !visitor(&mem_entries[mi].0, mv)?
+                    {
+                        return Ok(());
+                    }
+                }
+            } else if mem_entries.is_empty() {
+                for bi in b_start..b_end {
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let mut stopped = false;
+                    let mut on_entry = |k: &[u8], v: Option<&[u8]>| -> Result<bool, HpqlError> {
+                        let Some(val) = v else {
+                            return Ok(true);
+                        };
+                        let keep = visitor(k, val)?;
+                        if !keep {
+                            stopped = true;
+                        }
+                        Ok(keep)
+                    };
+                    let cont = match prefix {
+                        Some(p) => block.visit_prefix(p, &mut on_entry)?,
+                        None => block.visit_range(start_key, end_key, &mut on_entry)?,
+                    };
+                    if stopped || !cont {
+                        return Ok(());
+                    }
+                }
+            } else {
+                let mut mi = 0usize;
+                for bi in b_start..b_end {
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let mut stopped = false;
+                    let mut on_entry = |k: &[u8], v: Option<&[u8]>| -> Result<bool, HpqlError> {
+                        while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k {
+                            if let Some(mv) = &mem_entries[mi].1
+                                && !visitor(&mem_entries[mi].0, mv)?
+                            {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                            mi += 1;
+                        }
+                        if mi < mem_entries.len() && mem_entries[mi].0.as_slice() == k {
+                            let keep = if let Some(mv) = &mem_entries[mi].1 {
+                                visitor(&mem_entries[mi].0, mv)?
+                            } else {
+                                true
+                            };
+                            mi += 1;
+                            if !keep {
+                                stopped = true;
+                            }
+                            return Ok(keep);
+                        }
+                        if let Some(val) = v {
+                            let keep = visitor(k, val)?;
+                            if !keep {
+                                stopped = true;
+                            }
+                            return Ok(keep);
+                        }
+                        Ok(true)
+                    };
+                    let cont = match prefix {
+                        Some(p) => block.visit_prefix(p, &mut on_entry)?,
+                        None => block.visit_range(start_key, end_key, &mut on_entry)?,
+                    };
+                    if stopped {
+                        return Ok(());
+                    }
+                    if !cont {
+                        break;
+                    }
+                }
+                while mi < mem_entries.len() {
+                    if let Some(mv) = &mem_entries[mi].1
+                        && !visitor(&mem_entries[mi].0, mv)?
+                    {
+                        return Ok(());
+                    }
+                    mi += 1;
+                }
+            }
+            return Ok(());
+        }
+
+        // K >= 2 matching segments -> O(K)-memory streaming k-way merge with BinaryHeap.
+        let mut sources: Vec<KWaySource<'_>> = Vec::with_capacity(matching.len() + 1);
+        let mut heap: BinaryHeap<MergeHeapItem> = BinaryHeap::with_capacity(matching.len() + 1);
+        for (rank, tbl, b_start, b_end) in matching {
+            let mut src = if reverse {
+                KWaySource::SegReverse {
+                    tbl,
+                    next_block: b_end,
+                    start_block: b_start,
+                    entries: Vec::new(),
+                    rank,
+                }
+            } else {
+                KWaySource::SegForward {
+                    tbl,
+                    next_block: b_start,
+                    end_block: b_end,
+                    cursor: None,
+                    rank,
+                }
+            };
+            if src.init(self, view, start_key, end_key, prefix)?
+                && let Some(k) = src.current_key()
+            {
+                let source_idx = sources.len();
+                heap.push(MergeHeapItem {
+                    key: k.to_vec(),
+                    rank,
+                    source_idx,
+                    reverse,
+                });
+                sources.push(src);
+            }
+        }
+        if !mem_entries.is_empty() {
+            let src = if reverse {
+                KWaySource::MemReverse {
+                    entries: mem_entries,
+                }
+            } else {
+                KWaySource::MemForward {
+                    entries: mem_entries,
+                    idx: 0,
+                }
+            };
+            if let Some(k) = src.current_key() {
+                let source_idx = sources.len();
+                heap.push(MergeHeapItem {
+                    key: k.to_vec(),
+                    rank: usize::MAX,
+                    source_idx,
+                    reverse,
+                });
+                sources.push(src);
+            }
+        }
+
+        let mut val_buf: Vec<u8> = Vec::with_capacity(256);
+        while let Some(top) = heap.pop() {
+            let is_live = match sources[top.source_idx].current_val() {
+                Some(v) => {
+                    val_buf.clear();
+                    val_buf.extend_from_slice(v);
+                    true
+                }
+                None => false,
+            };
+            if sources[top.source_idx].advance(self, view, start_key, end_key, prefix)?
+                && let Some(next_k) = sources[top.source_idx].current_key()
+            {
+                heap.push(MergeHeapItem {
+                    key: next_k.to_vec(),
+                    rank: sources[top.source_idx].rank(),
+                    source_idx: top.source_idx,
+                    reverse,
+                });
+            }
+            while heap.peek().is_some_and(|p| p.key == top.key) {
+                if let Some(dup) = heap.pop()
+                    && sources[dup.source_idx].advance(self, view, start_key, end_key, prefix)?
+                    && let Some(next_k) = sources[dup.source_idx].current_key()
+                {
+                    heap.push(MergeHeapItem {
+                        key: next_k.to_vec(),
+                        rank: sources[dup.source_idx].rank(),
+                        source_idx: dup.source_idx,
+                        reverse,
+                    });
+                }
+            }
+            if is_live && !visitor(&top.key, &val_buf)? {
+                break;
             }
         }
         Ok(())
@@ -2111,21 +2558,28 @@ impl PackedInner {
                 return Ok(());
             }
         }
-        let merged = self.merged_prefix(view, table, prefix)?;
-        if reverse {
-            for (k, v) in merged.into_iter().rev() {
-                if !visitor(&k, &v)? {
-                    break;
-                }
-            }
+        let mem_entries = if self.mem_empty.load(Ordering::Acquire) {
+            Vec::new()
         } else {
-            for (k, v) in merged {
-                if !visitor(&k, &v)? {
-                    break;
-                }
-            }
-        }
-        Ok(())
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            Self::collect_mem_prefix_from_state(&guard, view.read_seq, table, prefix)
+        };
+        self.kway_stream_entries(
+            view,
+            table,
+            prefix,
+            None,
+            Some(prefix),
+            reverse,
+            mem_entries,
+            &mut |k, v| {
+                charge(0, 1)?;
+                visitor(k, v)
+            },
+        )
     }
 
     fn prefix_exists_at(
@@ -2210,7 +2664,41 @@ impl PackedInner {
         {
             return Ok(tbl.live_count);
         }
-        Ok(self.merged_prefix(view, table, &[])?.len() as u64)
+        // O(K) fast path for multi-segment cold builds with clean, strictly disjoint segments.
+        let mem_empty_for_table = if self.mem_empty.load(Ordering::Acquire) {
+            true
+        } else {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            guard.mem.get(table).is_none_or(BTreeMap::is_empty)
+        };
+        if mem_empty_for_table {
+            let mut segs: Vec<&TableSegment> = view
+                .segments
+                .iter()
+                .filter_map(|s| s.tables.get(table).filter(|t| !t.is_empty()))
+                .collect();
+            if segs.is_empty() {
+                return Ok(0);
+            }
+            if segs.iter().all(|t| !t.has_tombstones) {
+                segs.sort_by(|a, b| a.first_key_0().cmp(b.first_key_0()));
+                if segs
+                    .windows(2)
+                    .all(|w| w[0].table_last_key() < w[1].first_key_0())
+                {
+                    return Ok(segs.iter().map(|t| t.live_count).sum());
+                }
+            }
+        }
+        let mut count = 0u64;
+        self.walk_prefix_raw_at(view, table, &[], false, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(count)
     }
 
     fn estimate_prefix_at(
@@ -2220,26 +2708,15 @@ impl PackedInner {
         prefix: &[u8],
         cap: usize,
     ) -> Result<Option<usize>, HpqlError> {
-        if let Some(tbl) = self.single_clean_table(&view.segments, table)? {
-            let mut count = 0usize;
-            let (start, end) = tbl.block_range_for_prefix(prefix);
-            for bi in start..end {
-                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
-                let keep_going = block.visit_prefix(prefix, &mut |_, v| {
-                    if v.is_some() {
-                        charge(0, 1)?;
-                        count += 1;
-                    }
-                    Ok(count < cap)
-                })?;
-                if count >= cap || !keep_going {
-                    break;
-                }
-            }
-            return Ok(Some(count));
+        if cap == 0 {
+            return Ok(Some(0));
         }
-        let merged = self.merged_prefix(view, table, prefix)?;
-        Ok(Some(merged.len().min(cap)))
+        let mut count = 0usize;
+        self.walk_prefix_raw_at(view, table, prefix, false, &mut |_, _| {
+            count += 1;
+            Ok(count < cap)
+        })?;
+        Ok(Some(count))
     }
 
     fn encode_wal_grouped_into(grouped: &[(String, MemPrefixEntries)], out: &mut Vec<u8>) {
@@ -3342,6 +3819,15 @@ impl PackedStorage {
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
         self.inner.flush_mem_locked()
+    }
+
+    /// Returns the number of immutable compressed segments currently active in this store.
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.inner
+            .state
+            .read()
+            .map_or(0, |guard| guard.segments.len())
     }
 
     /// Ensures all previously written data is synced to durable storage.

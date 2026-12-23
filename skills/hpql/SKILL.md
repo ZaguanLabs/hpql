@@ -405,7 +405,9 @@ for sym in stream_symbols() {
 }
 loader.finish()?;   // releases bulk arenas, publishes one atomic manifest + A/B superblock flip
 db.checkpoint()?;   // flushes any pending WAL and fsyncs durably
-db.compact()?;      // online interior-mutable `&self` compaction (works on `Arc<Database>`; preserves PreparedStatements & exclusive lock!)
+if db.segment_count()? > 1 {
+    db.compact()?;  // online interior-mutable `&self` compaction (works on `Arc<Database>`; preserves PreparedStatements & exclusive lock!)
+}
 ```
 
 ### Incremental Transactional Updates & Batch PK Updates
@@ -428,8 +430,8 @@ db.transaction(|tx| {
 ```
 
 ### Low-Latency Queries, Streaming Scans, Persistent Full-Text Search & Native Graph Traversal
-- **Pre-compiled single-table `GET`s & Range Scans**: `db.prepare(...)` compiles eligible PK lookups, PK/index range scans (`<`, `<=`, `>`, `>=`, `BETWEEN`), covering/partial/secondary index scans, and zero-`RowMap` `FullScan`s into `CompiledGet` plans. Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` (or inside `tx`) to avoid `HashMap` parameter allocations.
-- **O(1)-Memory Streaming `query_each`**: Use `db.query_each(&stmt, &params, |row| { ... Ok(ControlFlow::Continue(())) })` (plus `query_each_1`, `query_each_args`, and `tx.query_each*`) to stream large full/range/index scans with zero intermediate `Vec<Row>` allocation and early termination via `ControlFlow::Break(())`.
+- **Pre-compiled single-table `GET`s, Covering `FullScan`, & Range Scans**: `db.prepare(...)` compiles eligible PK lookups, PK/index range scans (`<`, `<=`, `>`, `>=`, `BETWEEN`), covering/partial/secondary index scans, and zero-`RowMap` `FullScan`s into `CompiledGet` plans. When a `FullScan` (with or without `WHERE` / compatible `ORDER BY`) only references columns present in a narrower non-partial index (`key_cols ∪ include_cols ∪ pk_col`, including `UNIQUE` indexes), HPQL automatically streams that covering index without decompressing the main data table (check `stmt.uses_covering_index()`). Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` (or inside `tx`) to avoid `HashMap` parameter allocations.
+- **O(1)-Memory Streaming `query_each` (Even Across Dirty Transactions & Many Segments)**: Use `db.query_each(&stmt, &params, |row| { ... Ok(ControlFlow::Continue(())) })` (plus `query_each_1`, `query_each_args`, and `tx.query_each*`) to stream large full/range/index scans with zero intermediate `Vec<Row>` allocation and early termination via `ControlFlow::Break(())`. Open transactions with staged writes use an O(1)-memory streaming two-cursor merge (`snapshot` ∪ `tx.changes`), and `PackedStorage` uses per-segment key-range pruning + an O(K)-memory streaming k-way merge across arbitrary numbers of uncompacted segments (inspectable via `db.segment_count()?`).
 - **Covering + Partial Indexes & O(1) `MIN`/`MAX`**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add `WHERE col IS NOT NULL` on sparse nullable indexes (also usable for 0-equality `WHERE col IS NOT NULL` scans and `TRAVERSE`/`prepare_traverse_i64`!). Unfiltered `SELECT MIN(id)` / `SELECT MAX(id)` execute in O(1) (`TABLE_MIN_MAX`).
 - **Persistent Code-Aware BM25F Full-Text Search**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...)` on `i32`/`i64` PK tables (validated at DDL time). Splits ASCII & Unicode `camelCase`/`PascalCase`/`snake_case` + indexes 1-char exact identifiers, uses real corpus stats (`N`, `avgdl`) with uncapped postings by default, and supports:
   - `db.fts_search("symbols", "idx", "parse tree*", 25)?` (multi-term AND + `prefix*`)

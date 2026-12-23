@@ -389,6 +389,28 @@ pub trait ReadView: Send + Sync {
         scan.materialized(self, visitor)
     }
 
+    /// Streams raw `(key, value)` pairs whose key lies in `[start_key, end_key)` (optionally
+    /// reversed) with early stop when `visitor` returns `Ok(false)`.
+    fn walk_range_raw(
+        &self,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.walk_rows_range(
+            RowRangeScan {
+                data: table,
+                index: None,
+                start_key,
+                end_key,
+                reverse,
+            },
+            visitor,
+        )
+    }
+
     /// Streams raw `(key, value)` pairs for `prefix` in `table` (optionally reversed) with
     /// early stop when `visitor` returns `Ok(false)`. Ideal for covering index scans and FTS.
     fn walk_prefix_raw(

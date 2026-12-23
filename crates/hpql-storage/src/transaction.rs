@@ -290,6 +290,190 @@ impl Transaction {
         }
         self.snapshot.prefix_exists(table, prefix)
     }
+
+    fn emit_merged_index_row(
+        &self,
+        data_table: &str,
+        data_changes: Option<&BTreeMap<Vec<u8>, Change>>,
+        idx_val: &[u8],
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<bool, HpqlError> {
+        let pk = crate::index_value_pk(idx_val);
+        if let Some(changes) = data_changes
+            && let Some(Change { value, .. }) = changes.get(pk)
+        {
+            return match value {
+                Some(raw) => {
+                    charge(raw.len(), 1)?;
+                    visitor(pk, raw)
+                }
+                None => Ok(true),
+            };
+        }
+        self.track(Read::Key(data_table.into(), pk.to_vec()))?;
+        let mut keep = true;
+        let _ = self.snapshot.get_with(data_table, pk, &mut |raw| {
+            keep = visitor(pk, raw)?;
+            Ok(())
+        })?;
+        Ok(keep)
+    }
+
+    /// Streams merged live `(key, value)` pairs for `table` in `[start_key, end_key)` using
+    /// an O(1)-memory two-cursor merge between `self.snapshot` and `self.changes`.
+    #[allow(clippy::too_many_lines)]
+    fn merge_stream_range(
+        &self,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        reverse: bool,
+        prefix_snap: Option<&[u8]>,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        let Some(changes) = self.changes.get(table) else {
+            return match prefix_snap {
+                Some(prefix) => self
+                    .snapshot
+                    .walk_prefix_raw(table, prefix, reverse, visitor),
+                None => self
+                    .snapshot
+                    .walk_range_raw(table, start_key, end_key, reverse, visitor),
+            };
+        };
+
+        let end_bound = end_key.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        let bounds = (std::ops::Bound::Included(start_key), end_bound);
+
+        if reverse {
+            let mut iter = changes.range::<[u8], _>(bounds).rev().peekable();
+            let mut stopped = false;
+            let mut on_snap = |snap_k: &[u8], snap_v: &[u8]| -> Result<bool, HpqlError> {
+                while let Some(&(ck, _)) = iter.peek() {
+                    if ck.as_slice() > snap_k {
+                        if let Some((ck, ch)) = iter.next()
+                            && let Some(cv) = &ch.value
+                        {
+                            charge(cv.len(), 1)?;
+                            if !visitor(ck, cv)? {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(ck, _)) = iter.peek()
+                    && ck.as_slice() == snap_k
+                {
+                    if let Some((ck, ch)) = iter.next()
+                        && let Some(cv) = &ch.value
+                    {
+                        charge(cv.len(), 1)?;
+                        if !visitor(ck, cv)? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                if !visitor(snap_k, snap_v)? {
+                    stopped = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+            match prefix_snap {
+                Some(prefix) => self
+                    .snapshot
+                    .walk_prefix_raw(table, prefix, true, &mut on_snap)?,
+                None => {
+                    self.snapshot
+                        .walk_range_raw(table, start_key, end_key, true, &mut on_snap)?;
+                }
+            }
+            if !stopped {
+                for (ck, ch) in iter {
+                    if let Some(cv) = &ch.value {
+                        charge(cv.len(), 1)?;
+                        if !visitor(ck, cv)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut iter = changes.range::<[u8], _>(bounds).peekable();
+            let mut stopped = false;
+            let mut on_snap = |snap_k: &[u8], snap_v: &[u8]| -> Result<bool, HpqlError> {
+                while let Some(&(ck, _)) = iter.peek() {
+                    if ck.as_slice() < snap_k {
+                        if let Some((ck, ch)) = iter.next()
+                            && let Some(cv) = &ch.value
+                        {
+                            charge(cv.len(), 1)?;
+                            if !visitor(ck, cv)? {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(ck, _)) = iter.peek()
+                    && ck.as_slice() == snap_k
+                {
+                    if let Some((ck, ch)) = iter.next()
+                        && let Some(cv) = &ch.value
+                    {
+                        charge(cv.len(), 1)?;
+                        if !visitor(ck, cv)? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                if !visitor(snap_k, snap_v)? {
+                    stopped = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+            match prefix_snap {
+                Some(prefix) => {
+                    self.snapshot
+                        .walk_prefix_raw(table, prefix, false, &mut on_snap)?;
+                }
+                None => {
+                    self.snapshot
+                        .walk_range_raw(table, start_key, end_key, false, &mut on_snap)?;
+                }
+            }
+            if !stopped {
+                for (ck, ch) in iter {
+                    if let Some(cv) = &ch.value {
+                        charge(cv.len(), 1)?;
+                        if !visitor(ck, cv)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes the exclusive lexicographic upper bound for all keys starting with `prefix`.
+/// Returns `None` when `prefix` is empty or consists solely of `0xFF` bytes.
+fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
+    let pos = prefix.iter().rposition(|&b| b < 0xFF)?;
+    let mut end = prefix[..=pos].to_vec();
+    end[pos] += 1;
+    Some(end)
 }
 
 impl ReadView for Transaction {
@@ -343,16 +527,22 @@ impl ReadView for Transaction {
 
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
         let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
-        if self.changes.contains_key(source) || self.changes.contains_key(scan.data) {
-            return scan.materialized(self, visitor);
+        if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
+            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            return self.snapshot.walk_rows(scan, &mut |key, raw| {
+                if scan.index.is_some() {
+                    // A concurrent update can leave the secondary key unchanged.
+                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                }
+                visitor(key, raw)
+            });
         }
-        self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
-        self.snapshot.walk_rows(scan, &mut |key, raw| {
-            if scan.index.is_some() {
-                // A concurrent update can leave the secondary key unchanged.
-                self.track(Read::Key(scan.data.into(), key.to_vec()))?;
-            }
-            visitor(key, raw)
+        let Some((idx_table, idx_prefix)) = scan.index else {
+            return self.walk_prefix_raw(scan.data, &[], scan.reverse, visitor);
+        };
+        let data_changes = self.changes.get(scan.data);
+        self.walk_prefix_raw(idx_table, idx_prefix, scan.reverse, &mut |_, idx_val| {
+            self.emit_merged_index_row(scan.data, data_changes, idx_val, visitor)
         })
     }
 
@@ -361,17 +551,55 @@ impl ReadView for Transaction {
         scan: crate::RowRangeScan<'_>,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
-        let source = scan.index.unwrap_or(scan.data);
-        if self.changes.contains_key(source) || self.changes.contains_key(scan.data) {
-            return scan.materialized(self, visitor);
+        if let Some(end) = scan.end_key
+            && scan.start_key >= end
+        {
+            return Ok(());
         }
-        self.track(Read::Prefix(source.into(), Vec::new()))?;
-        self.snapshot.walk_rows_range(scan, &mut |key, raw| {
-            if scan.index.is_some() {
-                self.track(Read::Key(scan.data.into(), key.to_vec()))?;
-            }
-            visitor(key, raw)
-        })
+        let source = scan.index.unwrap_or(scan.data);
+        if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
+            self.track(Read::Prefix(source.into(), Vec::new()))?;
+            return self.snapshot.walk_rows_range(scan, &mut |key, raw| {
+                if scan.index.is_some() {
+                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                }
+                visitor(key, raw)
+            });
+        }
+        let Some(idx_table) = scan.index else {
+            return self.walk_range_raw(
+                scan.data,
+                scan.start_key,
+                scan.end_key,
+                scan.reverse,
+                visitor,
+            );
+        };
+        let data_changes = self.changes.get(scan.data);
+        self.walk_range_raw(
+            idx_table,
+            scan.start_key,
+            scan.end_key,
+            scan.reverse,
+            &mut |_, idx_val| self.emit_merged_index_row(scan.data, data_changes, idx_val, visitor),
+        )
+    }
+
+    fn walk_range_raw(
+        &self,
+        table: &str,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        if let Some(end) = end_key
+            && start_key >= end
+        {
+            return Ok(());
+        }
+        self.track(Read::Prefix(table.into(), Vec::new()))?;
+        self.merge_stream_range(table, start_key, end_key, reverse, None, visitor)
     }
 
     fn walk_prefix_raw(
@@ -381,27 +609,21 @@ impl ReadView for Transaction {
         reverse: bool,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
+        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
         if !self.changes.contains_key(table) {
-            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
             return self
                 .snapshot
                 .walk_prefix_raw(table, prefix, reverse, visitor);
         }
-        let pairs = self.scan_prefix(table, prefix)?;
-        if reverse {
-            for (k, v) in pairs.into_iter().rev() {
-                if !visitor(&k, &v)? {
-                    break;
-                }
-            }
-        } else {
-            for (k, v) in pairs {
-                if !visitor(&k, &v)? {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        let end_owned = next_prefix_bytes(prefix);
+        self.merge_stream_range(
+            table,
+            prefix,
+            end_owned.as_deref(),
+            reverse,
+            Some(prefix),
+            visitor,
+        )
     }
 
     fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {

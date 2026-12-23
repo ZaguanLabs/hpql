@@ -17,6 +17,7 @@
 //! - Encrypted (`HPQLPKE1`): `XChaCha20-Poly1305(aad = db_id || domain || offset, [flags: 1B][payload])`
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use hpql_core::HpqlError;
 use hpql_crypto::PageCipher;
@@ -748,5 +749,153 @@ impl ReusableBlockCursor {
     #[inline]
     pub(crate) fn val(&self) -> Option<&[u8]> {
         self.cur_val_range.map(|(s, e)| &self.raw[s..e])
+    }
+}
+
+/// Streaming forward cursor over an [`Arc<BlockData>`] for O(K)-memory k-way merges.
+///
+/// Borrows values directly from the cached block buffer with zero per-entry value allocation.
+pub(crate) struct BlockStreamCursor {
+    block: Arc<BlockData>,
+    pos: usize,
+    cur_key: Vec<u8>,
+    cur_val_range: Option<(usize, usize)>,
+    valid: bool,
+}
+
+impl BlockStreamCursor {
+    /// Positions a new forward cursor at the first entry in `block` whose key is
+    /// `>= start_key` and `< end_key` (and starts with `prefix` when `Some`).
+    pub(crate) fn seek(
+        block: Arc<BlockData>,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+    ) -> Result<Self, HpqlError> {
+        if block.num_restarts == 0 || end_key.is_some_and(|e| start_key >= e) {
+            return Ok(Self {
+                block,
+                pos: 0,
+                cur_key: Vec::new(),
+                cur_val_range: None,
+                valid: false,
+            });
+        }
+        let seek_target = prefix.filter(|p| !p.is_empty()).unwrap_or(start_key);
+        let start_restart = if seek_target.is_empty() {
+            0
+        } else {
+            let mut lo = 0usize;
+            let mut hi = block.num_restarts;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_key = block
+                    .restart_key(mid)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
+                if mid_key < seek_target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let pos = block.restart_pos(start_restart);
+        let mut cursor = Self {
+            block,
+            pos,
+            cur_key: Vec::with_capacity(64),
+            cur_val_range: None,
+            valid: false,
+        };
+        while cursor.step_raw()? {
+            if !seek_target.is_empty() && cursor.cur_key.as_slice() < seek_target {
+                continue;
+            }
+            if let Some(p) = prefix
+                && !p.is_empty()
+                && !cursor.cur_key.starts_with(p)
+            {
+                cursor.valid = false;
+                return Ok(cursor);
+            }
+            if let Some(end) = end_key
+                && cursor.cur_key.as_slice() >= end
+            {
+                cursor.valid = false;
+                return Ok(cursor);
+            }
+            return Ok(cursor);
+        }
+        Ok(cursor)
+    }
+
+    fn step_raw(&mut self) -> Result<bool, HpqlError> {
+        if self.pos >= self.block.data_end {
+            self.valid = false;
+            return Ok(false);
+        }
+        let slice = &self.block.raw[self.pos..self.block.data_end];
+        let (shared, rest) = decode_varint(slice)
+            .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+        let (unshared, rest) =
+            decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+        let (vtag, rest) =
+            decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+        let vlen = vtag.saturating_sub(1);
+        if shared > self.cur_key.len() || rest.len() < unshared + vlen {
+            return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
+        }
+        self.cur_key.truncate(shared);
+        self.cur_key.extend_from_slice(&rest[..unshared]);
+        let val_start = self.block.data_end - rest.len() + unshared;
+        let next_pos = val_start + vlen;
+        self.cur_val_range = if vtag == 0 {
+            None
+        } else {
+            Some((val_start, next_pos))
+        };
+        self.pos = next_pos;
+        self.valid = true;
+        Ok(true)
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        end_key: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        if !self.step_raw()? {
+            return Ok(false);
+        }
+        if let Some(p) = prefix
+            && !p.is_empty()
+            && !self.cur_key.starts_with(p)
+        {
+            self.valid = false;
+            return Ok(false);
+        }
+        if let Some(end) = end_key
+            && self.cur_key.as_slice() >= end
+        {
+            self.valid = false;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &[u8] {
+        &self.cur_key
+    }
+
+    #[inline]
+    pub(crate) fn val(&self) -> Option<&[u8]> {
+        self.cur_val_range.map(|(s, e)| &self.block.raw[s..e])
     }
 }

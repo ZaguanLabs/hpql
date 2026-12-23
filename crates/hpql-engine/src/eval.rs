@@ -1510,6 +1510,178 @@ pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, o
     }
 }
 
+/// Returns `true` when `col_type` has a lossless, self-delimiting key encoding supported by
+/// [`decode_key_value_typed`] and [`decode_index_component`].
+#[inline]
+pub(crate) fn is_decodable_index_type(col_type: &hpql_core::ColumnType) -> bool {
+    use hpql_core::ColumnType;
+    matches!(
+        col_type,
+        ColumnType::Bool
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::U32
+            | ColumnType::I64
+            | ColumnType::F64
+            | ColumnType::Date
+            | ColumnType::Timestamp
+            | ColumnType::Str { .. }
+            | ColumnType::Char(_)
+            | ColumnType::MediumText
+            | ColumnType::LongText
+            | ColumnType::Bytes
+            | ColumnType::VarBinary(_)
+            | ColumnType::Blob
+            | ColumnType::Uuid
+            | ColumnType::Uuid7
+    )
+}
+
+/// Decodes a key encoded by [`encode_key_value_into`] using the column's schema type.
+pub(crate) fn decode_key_value_typed(
+    raw: &[u8],
+    col_type: &hpql_core::ColumnType,
+) -> Option<Value> {
+    let (&tag, payload) = raw.split_first()?;
+    decode_typed_key_payload(tag, payload, col_type)
+}
+
+#[inline]
+fn decode_typed_key_payload(
+    tag: u8,
+    payload: &[u8],
+    col_type: &hpql_core::ColumnType,
+) -> Option<Value> {
+    match tag {
+        0x00 if payload.is_empty() => Some(Value::Null),
+        0x01 if payload.len() == 1 => Some(Value::Bool(payload[0] != 0)),
+        0x02 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            Some(Value::I32(i32::from_be_bytes(bits.to_be_bytes())))
+        }
+        0x03 if payload.len() == 8 => {
+            let bits = u64::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000_0000_0000;
+            let v = i64::from_be_bytes(bits.to_be_bytes());
+            if matches!(col_type, hpql_core::ColumnType::Timestamp) {
+                Some(Value::Timestamp(v))
+            } else {
+                Some(Value::I64(v))
+            }
+        }
+        0x04 if payload.len() == 8 => {
+            let ordered = u64::from_be_bytes(payload.try_into().ok()?);
+            let bits = if ordered & (1_u64 << 63) != 0 {
+                ordered ^ (1_u64 << 63)
+            } else {
+                !ordered
+            };
+            Some(Value::F64(f64::from_bits(bits)))
+        }
+        0x05 if payload.len() == 4 => {
+            let bits = u32::from_be_bytes(payload.try_into().ok()?) ^ 0x8000_0000;
+            Some(Value::Date(i32::from_be_bytes(bits.to_be_bytes())))
+        }
+        0x06 => std::str::from_utf8(payload)
+            .ok()
+            .map(|s| Value::Str(s.to_owned())),
+        0x07 => Some(Value::Bytes(payload.to_vec())),
+        0x08 if payload.len() == 16 => {
+            let bytes: [u8; 16] = payload.try_into().ok()?;
+            Some(Value::Uuid(uuid::Uuid::from_bytes(bytes)))
+        }
+        _ => None,
+    }
+}
+
+/// Decodes one secondary-index key component encoded by [`encode_index_component`],
+/// returning `(decoded_value, remaining_bytes)`.
+pub(crate) fn decode_index_component<'a>(
+    input: &'a [u8],
+    col_type: &hpql_core::ColumnType,
+    order: hpql_core::SortOrder,
+) -> Option<(Value, &'a [u8])> {
+    let xor = if order == hpql_core::SortOrder::Desc {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    let tag = (*input.first()?) ^ xor;
+    if tag == 0x00 {
+        if input.len() >= 4
+            && (input[1] ^ xor) == 0xFF
+            && (input[2] ^ xor) == 0x00
+            && (input[3] ^ xor) == 0x00
+        {
+            return Some((Value::Null, &input[4..]));
+        }
+        return None;
+    }
+
+    // Zero-scratch fast path for ASC UTF-8 strings containing no NUL byte (99.9%+ case).
+    if tag == 0x06
+        && xor == 0x00
+        && let Some(zero_rel) = input[1..].iter().position(|&b| b == 0x00)
+    {
+        let term = 1 + zero_rel;
+        if input.get(term + 1) == Some(&0x00) {
+            let s = std::str::from_utf8(&input[1..term]).ok()?;
+            return Some((Value::Str(s.to_owned()), &input[term + 2..]));
+        }
+    }
+
+    // Stack-first unescaping avoids heap allocations for fixed-width types and short strings.
+    let mut stack = [0u8; 64];
+    let mut stack_len = 0usize;
+    let mut heap: Option<Vec<u8>> = None;
+    let mut pos = 1usize;
+    let mut terminated = false;
+    while pos < input.len() {
+        let b = input[pos] ^ xor;
+        if b == 0x00 {
+            let next = (*input.get(pos + 1)?) ^ xor;
+            if next == 0x00 {
+                pos += 2;
+                terminated = true;
+                break;
+            }
+            if next == 0xFF {
+                if let Some(ref mut v) = heap {
+                    v.push(0x00);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = 0x00;
+                    stack_len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(96);
+                    v.extend_from_slice(&stack);
+                    v.push(0x00);
+                    heap = Some(v);
+                }
+                pos += 2;
+                continue;
+            }
+            return None;
+        }
+        if let Some(ref mut v) = heap {
+            v.push(b);
+        } else if stack_len < stack.len() {
+            stack[stack_len] = b;
+            stack_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(96);
+            v.extend_from_slice(&stack);
+            v.push(b);
+            heap = Some(v);
+        }
+        pos += 1;
+    }
+    if !terminated {
+        return None;
+    }
+    let payload: &[u8] = heap.as_deref().unwrap_or(&stack[..stack_len]);
+    let val = decode_typed_key_payload(tag, payload, col_type)?;
+    Some((val, &input[pos..]))
+}
+
 fn checked_pow10_i128(exp: u8) -> Option<i128> {
     if exp > 38 {
         return None;

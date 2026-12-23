@@ -15,9 +15,10 @@ use hpql_storage::{ReadView, RowRangeScan, RowScan};
 
 use super::row_codec::{IndexedRowView, decode_selected_columns};
 use super::{
-    AccessPlan, Engine, Params, QueryResult, Session, compare_values, decode_positional_for_table,
-    encode_index_component, encode_key_value, eval_binary_values, eval_expr, expr_has_subquery,
-    format_cursor_value, has_aggregates, is_truthy, qualifier_matches_table, scan, values_equal,
+    AccessPlan, Engine, Params, QueryResult, Session, compare_values, decode_index_component,
+    decode_key_value_typed, decode_positional_for_table, encode_index_component, encode_key_value,
+    eval_binary_values, eval_expr, expr_has_subquery, format_cursor_value, has_aggregates,
+    is_decodable_index_type, is_truthy, qualifier_matches_table, scan, values_equal,
 };
 
 /// Parameter lookup abstraction avoiding `HashMap` allocation on hot embedded queries.
@@ -240,25 +241,40 @@ impl PredTemplate {
 
 #[derive(Debug, Clone)]
 enum CoveringSource {
-    PkI64,
+    Pk,
     PrefixParam(usize),
+    KeyCol(usize),
     IncludeCol(usize),
 }
 
 #[derive(Debug, Clone)]
 struct CoveringSpec {
+    pk_type: hpql_core::ColumnType,
+    /// Leading index key columns (`0..=max_key_col`) to decode from `idx_key` when any
+    /// `CoveringSource::KeyCol` is referenced; empty when no key decoding is needed.
+    key_cols: Vec<(hpql_core::ColumnType, SortOrder)>,
     proj: Vec<CoveringSource>,
-    /// Residual predicates remapped to covering column indices (empty when all preds are covered by prefix/partial).
+    /// Residual predicates remapped to covering column sources (empty when all preds are covered by prefix/partial).
     residual_preds: Vec<(CoveringSource, PredTemplate)>,
 }
 
-#[inline]
-fn decode_i64_pk_bytes(pk_bytes: &[u8]) -> Option<Value> {
-    if pk_bytes.len() == 9 && pk_bytes[0] == 0x03 {
-        let bits = u64::from_be_bytes(pk_bytes[1..9].try_into().ok()?) ^ 0x8000_0000_0000_0000;
-        return Some(Value::I64(i64::from_be_bytes(bits.to_be_bytes())));
+impl CoveringSpec {
+    #[inline]
+    fn decode_key_cols_into(&self, idx_key: &[u8], out: &mut Vec<Value>) -> Result<(), HpqlError> {
+        if self.key_cols.is_empty() {
+            return Ok(());
+        }
+        out.clear();
+        let mut rest = idx_key;
+        for (col_type, order) in &self.key_cols {
+            let (val, tail) = decode_index_component(rest, col_type, *order).ok_or_else(|| {
+                HpqlError::Storage("corrupt index key component in covering scan".into())
+            })?;
+            out.push(val);
+            rest = tail;
+        }
+        Ok(())
     }
-    None
 }
 
 impl CoveringSource {
@@ -266,20 +282,185 @@ impl CoveringSource {
     fn resolve(
         &self,
         pk_bytes: &[u8],
+        pk_type: &hpql_core::ColumnType,
         iv: Option<&IndexedRowView<'_>>,
         prefix_vals: &[&Value],
+        key_vals: &[Value],
     ) -> Result<Value, HpqlError> {
         match self {
-            Self::PkI64 => decode_i64_pk_bytes(pk_bytes).ok_or_else(|| {
-                HpqlError::Storage("corrupt i64 primary key in covering index".into())
-            }),
+            Self::Pk => decode_key_value_typed(pk_bytes, pk_type)
+                .ok_or_else(|| HpqlError::Storage("corrupt primary key in covering index".into())),
             Self::PrefixParam(i) => Ok(prefix_vals[*i].clone()),
+            Self::KeyCol(i) => Ok(key_vals.get(*i).cloned().unwrap_or(Value::Null)),
             Self::IncludeCol(i) => match iv {
                 Some(view) => view.decode_col(*i),
                 None => Ok(Value::Null),
             },
         }
     }
+}
+
+#[inline]
+fn est_col_width(col_type: &hpql_core::ColumnType) -> usize {
+    use hpql_core::ColumnType;
+    match col_type {
+        ColumnType::Bool => 1,
+        ColumnType::I16 => 2,
+        ColumnType::I32 | ColumnType::U32 | ColumnType::Date => 4,
+        ColumnType::I64 | ColumnType::F64 | ColumnType::Timestamp => 8,
+        ColumnType::Uuid | ColumnType::Uuid7 | ColumnType::Decimal { .. } => 16,
+        ColumnType::Enum(_) => 12,
+        ColumnType::Char(n) => usize::from(*n),
+        ColumnType::VarBinary(n) => usize::from(*n).min(48),
+        ColumnType::Str { max_len: Some(n) } => usize::try_from(*n).unwrap_or(32).min(48),
+        ColumnType::MediumText | ColumnType::LongText | ColumnType::Blob | ColumnType::Json => 64,
+        ColumnType::VecF32(dims) => usize::try_from(*dims)
+            .unwrap_or(64)
+            .saturating_mul(4)
+            .max(64),
+        ColumnType::VecF16(dims) => usize::try_from(*dims)
+            .unwrap_or(64)
+            .saturating_mul(2)
+            .max(64),
+        _ => 32,
+    }
+}
+
+fn build_covering_spec_for_index(
+    tbl: &TableDef,
+    idx: &hpql_core::IndexDef,
+    pk_idx: usize,
+    prefix_cols: &[usize],
+    proj_indices: &[usize],
+    residual_preds: &[PredTemplate],
+) -> Option<CoveringSpec> {
+    let pk_type = tbl.columns[pk_idx].col_type.clone();
+    let pk_decodable = is_decodable_index_type(&pk_type);
+    let include_col_indices: Vec<usize> = idx
+        .include
+        .iter()
+        .filter_map(|cname| tbl.columns.iter().position(|c| &c.name == cname))
+        .collect();
+    let key_col_indices: Vec<(usize, hpql_core::ColumnType, SortOrder)> = idx
+        .columns
+        .iter()
+        .filter_map(|(cname, ord)| {
+            let ci = tbl.columns.iter().position(|c| &c.name == cname)?;
+            Some((ci, tbl.columns[ci].col_type.clone(), *ord))
+        })
+        .collect();
+    if key_col_indices.len() != idx.columns.len() {
+        return None;
+    }
+
+    let mut max_key_needed: Option<usize> = None;
+    let mut map_col = |col_idx: usize| -> Option<CoveringSource> {
+        if let Some(inc_pos) = include_col_indices.iter().position(|&c| c == col_idx) {
+            return Some(CoveringSource::IncludeCol(inc_pos));
+        }
+        if col_idx == pk_idx && pk_decodable {
+            return Some(CoveringSource::Pk);
+        }
+        if let Some(p_pos) = prefix_cols.iter().position(|&c| c == col_idx) {
+            return Some(CoveringSource::PrefixParam(p_pos));
+        }
+        if let Some(k_pos) = key_col_indices.iter().position(|(c, _, _)| *c == col_idx)
+            && key_col_indices[..=k_pos]
+                .iter()
+                .all(|(_, ty, _)| is_decodable_index_type(ty))
+        {
+            max_key_needed = Some(max_key_needed.map_or(k_pos, |m| m.max(k_pos)));
+            return Some(CoveringSource::KeyCol(k_pos));
+        }
+        None
+    };
+
+    let mut cov_proj = Vec::with_capacity(proj_indices.len());
+    for &c in proj_indices {
+        cov_proj.push(map_col(c)?);
+    }
+    let mut cov_res = Vec::with_capacity(residual_preds.len());
+    for rp in residual_preds {
+        let c = match rp {
+            PredTemplate::Bin { col, .. }
+            | PredTemplate::IsNull { col, .. }
+            | PredTemplate::InList { col, .. } => *col,
+        };
+        cov_res.push((map_col(c)?, rp.clone()));
+    }
+    let key_cols = match max_key_needed {
+        Some(max_k) => key_col_indices[..=max_k]
+            .iter()
+            .map(|(_, ty, ord)| (ty.clone(), *ord))
+            .collect(),
+        None => Vec::new(),
+    };
+    Some(CoveringSpec {
+        pk_type,
+        key_cols,
+        proj: cov_proj,
+        residual_preds: cov_res,
+    })
+}
+
+/// Picks the narrowest non-partial covering index capable of serving a `FullScan` without
+/// touching the main data table, preserving any requested `ORDER BY`.
+fn select_covering_full_scan_index(
+    db: &str,
+    tbl: &TableDef,
+    q: &GetQuery,
+    proj_indices: &[usize],
+    preds: &[PredTemplate],
+    order: &[(usize, SortOrder)],
+    pk_idx: usize,
+) -> Option<(String, bool, CoveringSpec)> {
+    type CoveringCandidate = ((usize, usize, usize), String, bool, CoveringSpec);
+    let table_width: usize = tbl
+        .columns
+        .iter()
+        .map(|c| est_col_width(&c.col_type) + 4)
+        .sum();
+    let mut best: Option<CoveringCandidate> = None;
+    for idx in Engine::all_indexes(tbl) {
+        if idx.where_sql.is_some() {
+            continue;
+        }
+        let reverse = if order.is_empty() {
+            false
+        } else if let Some(dir) = scan::traversal(tbl, &idx.columns, q) {
+            dir == SortOrder::Desc
+        } else {
+            continue;
+        };
+        let mut idx_width = est_col_width(&tbl.columns[pk_idx].col_type) + 4;
+        for (cname, _) in &idx.columns {
+            if let Some(c) = tbl.columns.iter().find(|c| &c.name == cname) {
+                idx_width += est_col_width(&c.col_type) + 4;
+            }
+        }
+        for cname in &idx.include {
+            if let Some(c) = tbl.columns.iter().find(|c| &c.name == cname) {
+                idx_width += est_col_width(&c.col_type) + 4;
+            }
+        }
+        if idx_width >= table_width {
+            continue;
+        }
+        let Some(spec) = build_covering_spec_for_index(tbl, &idx, pk_idx, &[], proj_indices, preds)
+        else {
+            continue;
+        };
+        let rank = (idx_width, idx.include.len(), idx.columns.len());
+        if best.as_ref().is_none_or(|(b_rank, _, _, _)| rank < *b_rank) {
+            best = Some((
+                rank,
+                Engine::idx_table_name(db, &tbl.name, &idx.name),
+                reverse,
+                spec,
+            ));
+        }
+    }
+    best.map(|(_, idx_table, reverse, spec)| (idx_table, reverse, spec))
 }
 
 #[derive(Debug, Clone)]
@@ -314,10 +495,12 @@ enum CompiledAccess {
         ordered_reverse: Option<bool>,
     },
     FullScan {
-        /// `Some(reverse)` when primary-key order already satisfies `ORDER BY` (or no `ORDER BY`).
+        /// `Some(reverse)` when primary-key (or covering-index) order already satisfies `ORDER BY`.
         ordered_reverse: Option<bool>,
         /// `true` when the query omitted explicit `SCAN` and thus requires `strict_indexes == false`.
         requires_non_strict: bool,
+        /// `Some((idx_table, spec))` when a narrower non-partial index covers the full scan.
+        covering: Option<(String, CoveringSpec)>,
     },
 }
 
@@ -346,6 +529,21 @@ impl CompiledGet {
     #[must_use]
     pub fn database(&self) -> &str {
         &self.database
+    }
+
+    /// Returns `true` when this plan executes as a zero-data-table covering index scan.
+    #[must_use]
+    pub const fn uses_covering_index(&self) -> bool {
+        matches!(
+            &self.access,
+            CompiledAccess::IndexScan {
+                covering: Some(_),
+                ..
+            } | CompiledAccess::FullScan {
+                covering: Some(_),
+                ..
+            }
+        )
     }
 }
 
@@ -1033,7 +1231,6 @@ impl Engine {
             // Find the secondary index with the longest matching leading equality prefix
             // (plus optional trailing range or partial-index match).
             let all_indexes = Self::all_indexes(&tbl);
-            let pk_is_i64 = tbl.columns[pk_idx].col_type == hpql_core::ColumnType::I64;
             let mut best: Option<(usize, bool, bool, bool, bool, CompiledAccess)> = None;
             for idx in &all_indexes {
                 if !super::filter_implies_partial_index(q.filter.as_ref(), idx.where_sql.as_deref())
@@ -1122,55 +1319,15 @@ impl Engine {
                     .cloned()
                     .collect();
 
-                let include_col_indices: Vec<usize> = idx
-                    .include
-                    .iter()
-                    .filter_map(|cname| tbl.columns.iter().position(|c| &c.name == cname))
-                    .collect();
-                let map_covering_col = |col_idx: usize| -> Option<CoveringSource> {
-                    if let Some(inc_pos) = include_col_indices.iter().position(|&c| c == col_idx) {
-                        return Some(CoveringSource::IncludeCol(inc_pos));
-                    }
-                    if col_idx == pk_idx && pk_is_i64 {
-                        return Some(CoveringSource::PkI64);
-                    }
-                    if let Some(p_pos) = prefix_cols.iter().position(|&c| c == col_idx) {
-                        return Some(CoveringSource::PrefixParam(p_pos));
-                    }
-                    None
-                };
-
                 let covering = if ordered_reverse.is_some() {
-                    let mut cov_proj = Vec::with_capacity(proj.indices.len());
-                    let mut all_ok = true;
-                    for &c in &proj.indices {
-                        if let Some(src) = map_covering_col(c) {
-                            cov_proj.push(src);
-                        } else {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    let mut cov_res = Vec::with_capacity(residual_preds.len());
-                    if all_ok {
-                        for rp in &residual_preds {
-                            let c = match rp {
-                                PredTemplate::Bin { col, .. }
-                                | PredTemplate::IsNull { col, .. }
-                                | PredTemplate::InList { col, .. } => *col,
-                            };
-                            if let Some(src) = map_covering_col(c) {
-                                cov_res.push((src, rp.clone()));
-                            } else {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    all_ok.then_some(CoveringSpec {
-                        proj: cov_proj,
-                        residual_preds: cov_res,
-                    })
+                    build_covering_spec_for_index(
+                        &tbl,
+                        idx,
+                        pk_idx,
+                        &prefix_cols,
+                        &proj.indices,
+                        &residual_preds,
+                    )
                 } else {
                     None
                 };
@@ -1229,6 +1386,14 @@ impl Engine {
                 }
             } else if let Some(pkr) = pk_range {
                 pkr
+            } else if let Some((cov_idx_tbl, cov_rev, cov_spec)) =
+                select_covering_full_scan_index(db, &tbl, q, &proj.indices, &preds, &order, pk_idx)
+            {
+                CompiledAccess::FullScan {
+                    ordered_reverse: Some(cov_rev),
+                    requires_non_strict: !q.allow_scan,
+                    covering: Some((cov_idx_tbl, cov_spec)),
+                }
             } else {
                 let ordered_reverse = if order.is_empty() {
                     Some(false)
@@ -1240,6 +1405,7 @@ impl Engine {
                 CompiledAccess::FullScan {
                     ordered_reverse,
                     requires_non_strict: !q.allow_scan,
+                    covering: None,
                 }
             }
         };
@@ -1444,12 +1610,20 @@ impl Engine {
                     for (cp, _, _, _) in prefix_exprs {
                         prefix_vals.push(cp.resolve(params)?);
                     }
-                    view.walk_prefix_raw(idx_table, &prefix, *reverse, &mut |_, idx_val| {
+                    let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                    view.walk_prefix_raw(idx_table, &prefix, *reverse, &mut |idx_k, idx_val| {
+                        cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
                         let pk_bytes = hpql_storage::index_value_pk(idx_val);
                         let iv = hpql_storage::index_value_covering_payload(idx_val)
                             .and_then(IndexedRowView::parse);
                         for (src, tmpl) in &cov.residual_preds {
-                            let lhs = src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?;
+                            let lhs = src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &prefix_vals,
+                                &key_vals_buf,
+                            )?;
                             let matched = eval_covering_pred(&lhs, tmpl, params)?;
                             if !matched {
                                 return Ok(true);
@@ -1461,7 +1635,13 @@ impl Engine {
                         }
                         row_buf.clear();
                         for src in &cov.proj {
-                            row_buf.push(src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?);
+                            row_buf.push(src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &prefix_vals,
+                                &key_vals_buf,
+                            )?);
                         }
                         emitted += 1;
                         if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
@@ -1663,6 +1843,48 @@ impl Engine {
             }
             CompiledAccess::FullScan {
                 ordered_reverse: Some(reverse),
+                covering: Some((cov_idx_tbl, cov)),
+                ..
+            } => {
+                let mut skip = offset;
+                let mut emitted = 0usize;
+                let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                view.walk_prefix_raw(cov_idx_tbl, &[], *reverse, &mut |idx_k, idx_val| {
+                    cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                    let pk_bytes = hpql_storage::index_value_pk(idx_val);
+                    let iv = hpql_storage::index_value_covering_payload(idx_val)
+                        .and_then(IndexedRowView::parse);
+                    for (src, tmpl) in &cov.residual_preds {
+                        let lhs =
+                            src.resolve(pk_bytes, &cov.pk_type, iv.as_ref(), &[], &key_vals_buf)?;
+                        if !eval_covering_pred(&lhs, tmpl, params)? {
+                            return Ok(true);
+                        }
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        return Ok(true);
+                    }
+                    row_buf.clear();
+                    for src in &cov.proj {
+                        row_buf.push(src.resolve(
+                            pk_bytes,
+                            &cov.pk_type,
+                            iv.as_ref(),
+                            &[],
+                            &key_vals_buf,
+                        )?);
+                    }
+                    emitted += 1;
+                    if matches!(callback(cols, &row_buf)?, ControlFlow::Break(())) {
+                        return Ok(false);
+                    }
+                    Ok(limit.is_none_or(|lim| emitted < lim))
+                })?;
+                Ok(true)
+            }
+            CompiledAccess::FullScan {
+                ordered_reverse: Some(reverse),
                 ..
             } => {
                 let active_preds = plan.preds.as_slice();
@@ -1834,74 +2056,58 @@ impl Engine {
                     let mut out_rows = Vec::with_capacity(limit.map_or(16, |l| l.min(64)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;
+                    let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
 
                     if limit != Some(0) {
-                        view.walk_prefix_raw(idx_table, &prefix, *reverse, &mut |_, idx_val| {
-                            let pk_bytes = hpql_storage::index_value_pk(idx_val);
-                            let iv = hpql_storage::index_value_covering_payload(idx_val)
-                                .and_then(IndexedRowView::parse);
-                            for (src, tmpl) in &cov.residual_preds {
-                                let lhs = src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?;
-                                let matched = match tmpl {
-                                    PredTemplate::Bin { op, rhs, .. } => {
-                                        let r = rhs.resolve(params)?;
-                                        is_truthy(&eval_binary_values(&lhs, *op, r)?)
+                        view.walk_prefix_raw(
+                            idx_table,
+                            &prefix,
+                            *reverse,
+                            &mut |idx_k, idx_val| {
+                                cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                                let pk_bytes = hpql_storage::index_value_pk(idx_val);
+                                let iv = hpql_storage::index_value_covering_payload(idx_val)
+                                    .and_then(IndexedRowView::parse);
+                                for (src, tmpl) in &cov.residual_preds {
+                                    let lhs = src.resolve(
+                                        pk_bytes,
+                                        &cov.pk_type,
+                                        iv.as_ref(),
+                                        &prefix_vals,
+                                        &key_vals_buf,
+                                    )?;
+                                    if !eval_covering_pred(&lhs, tmpl, params)? {
+                                        return Ok(true);
                                     }
-                                    PredTemplate::IsNull { negated, .. } => {
-                                        let is_null = matches!(lhs, Value::Null);
-                                        if *negated { !is_null } else { is_null }
-                                    }
-                                    PredTemplate::InList {
-                                        negated, values, ..
-                                    } => {
-                                        if matches!(lhs, Value::Null) {
-                                            false
-                                        } else {
-                                            let mut saw_null = false;
-                                            let mut hit = false;
-                                            for item in values {
-                                                let v = item.resolve(params)?;
-                                                if matches!(v, Value::Null) {
-                                                    saw_null = true;
-                                                } else if values_equal(&lhs, v) {
-                                                    hit = true;
-                                                    break;
-                                                }
-                                            }
-                                            if hit {
-                                                !*negated
-                                            } else if *negated {
-                                                !saw_null
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                    }
-                                };
-                                if !matched {
+                                }
+                                if skip > 0 {
+                                    skip -= 1;
                                     return Ok(true);
                                 }
-                            }
-                            if skip > 0 {
-                                skip -= 1;
-                                return Ok(true);
-                            }
-                            if let Some(lim) = limit {
-                                if out_rows.len() == lim {
-                                    has_more = true;
-                                    return Ok(false);
+                                if let Some(lim) = limit {
+                                    if out_rows.len() == lim {
+                                        has_more = true;
+                                        return Ok(false);
+                                    }
+                                    if out_rows.len() + 1 == lim {
+                                        last_pk_val =
+                                            decode_key_value_typed(pk_bytes, &cov.pk_type);
+                                    }
                                 }
-                                if out_rows.len() + 1 == lim {
-                                    last_pk_val = decode_i64_pk_bytes(pk_bytes);
+                                let mut values = Vec::with_capacity(cov.proj.len());
+                                for src in &cov.proj {
+                                    values.push(src.resolve(
+                                        pk_bytes,
+                                        &cov.pk_type,
+                                        iv.as_ref(),
+                                        &prefix_vals,
+                                        &key_vals_buf,
+                                    )?);
                                 }
-                            }
-                            let mut values = Vec::with_capacity(cov.proj.len());
-                            for src in &cov.proj {
-                                values.push(src.resolve(pk_bytes, iv.as_ref(), &prefix_vals)?);
-                            }
-                            out_rows.push(Row { values });
-                            Ok(out_rows.len() < want)
-                        })?;
+                                out_rows.push(Row { values });
+                                Ok(out_rows.len() < want)
+                            },
+                        )?;
                     }
                     let next_cursor = if has_more {
                         last_pk_val.as_ref().map(format_cursor_value)
@@ -2320,6 +2526,70 @@ impl Engine {
                     })
                     .collect();
                 Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
+            }
+            CompiledAccess::FullScan {
+                ordered_reverse: Some(reverse),
+                covering: Some((cov_idx_tbl, cov)),
+                ..
+            } => {
+                let mut skip = offset;
+                let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
+                let mut last_pk_val: Option<Value> = None;
+                let mut has_more = false;
+                let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                if limit != Some(0) {
+                    view.walk_prefix_raw(cov_idx_tbl, &[], *reverse, &mut |idx_k, idx_val| {
+                        cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                        let pk_bytes = hpql_storage::index_value_pk(idx_val);
+                        let iv = hpql_storage::index_value_covering_payload(idx_val)
+                            .and_then(IndexedRowView::parse);
+                        for (src, tmpl) in &cov.residual_preds {
+                            let lhs = src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &[],
+                                &key_vals_buf,
+                            )?;
+                            if !eval_covering_pred(&lhs, tmpl, params)? {
+                                return Ok(true);
+                            }
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            return Ok(true);
+                        }
+                        if let Some(lim) = limit {
+                            if out_rows.len() == lim {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if out_rows.len() + 1 == lim {
+                                last_pk_val = decode_key_value_typed(pk_bytes, &cov.pk_type);
+                            }
+                        }
+                        let mut values = Vec::with_capacity(cov.proj.len());
+                        for src in &cov.proj {
+                            values.push(src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &[],
+                                &key_vals_buf,
+                            )?);
+                        }
+                        charge_row_mem(&values)?;
+                        out_rows.push(Row { values });
+                        Ok(out_rows.len() < want)
+                    })?;
+                }
+                let next_cursor = if has_more {
+                    last_pk_val.as_ref().map(format_cursor_value)
+                } else {
+                    None
+                };
+                Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)))
             }
             CompiledAccess::FullScan {
                 ordered_reverse, ..
@@ -2817,8 +3087,90 @@ impl Engine {
             }));
         }
 
-        // 2b. Zero-RowMap streaming FullScan when no sort or PK order matches ORDER BY.
+        // 2b. Zero-RowMap streaming FullScan (preferring a narrower covering index when available).
         if matches!(plan, AccessPlan::FullScan) {
+            let mut pred_templates = Vec::new();
+            let templates_ok = q
+                .filter
+                .as_ref()
+                .is_none_or(|f| compile_pred_templates(tbl, q, f, &mut pred_templates));
+            if templates_ok
+                && let Some((cov_idx_tbl, reverse, cov)) = select_covering_full_scan_index(
+                    db,
+                    tbl,
+                    q,
+                    &proj.indices,
+                    &pred_templates,
+                    &order,
+                    pk_idx,
+                )
+            {
+                let mut skip = offset;
+                let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
+                let mut last_pk_val: Option<Value> = None;
+                let mut has_more = false;
+                let mut key_vals_buf: Vec<Value> = Vec::with_capacity(cov.key_cols.len());
+                if limit != Some(0) {
+                    view.walk_prefix_raw(&cov_idx_tbl, &[], reverse, &mut |idx_k, idx_val| {
+                        cov.decode_key_cols_into(idx_k, &mut key_vals_buf)?;
+                        let pk_bytes = hpql_storage::index_value_pk(idx_val);
+                        let iv = hpql_storage::index_value_covering_payload(idx_val)
+                            .and_then(IndexedRowView::parse);
+                        for (src, tmpl) in &cov.residual_preds {
+                            let lhs = src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &[],
+                                &key_vals_buf,
+                            )?;
+                            if !eval_covering_pred(&lhs, tmpl, params)? {
+                                return Ok(true);
+                            }
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            return Ok(true);
+                        }
+                        if let Some(lim) = limit
+                            && out_rows.len() == lim
+                        {
+                            has_more = true;
+                            return Ok(false);
+                        }
+                        if limit.is_some() {
+                            last_pk_val = decode_key_value_typed(pk_bytes, &cov.pk_type);
+                        }
+                        let mut values = Vec::with_capacity(cov.proj.len());
+                        for src in &cov.proj {
+                            values.push(src.resolve(
+                                pk_bytes,
+                                &cov.pk_type,
+                                iv.as_ref(),
+                                &[],
+                                &key_vals_buf,
+                            )?);
+                        }
+                        charge_row_mem(&values)?;
+                        out_rows.push(Row { values });
+                        Ok(out_rows.len() < want)
+                    })?;
+                }
+                let next_cursor = if has_more {
+                    last_pk_val.as_ref().map(format_cursor_value)
+                } else {
+                    None
+                };
+                return Ok(Some(QueryResult::Rows {
+                    columns: proj.columns,
+                    rows: out_rows,
+                    next_cursor,
+                    affected: 0,
+                    last_insert_id: None,
+                }));
+            }
+
             let ordered_reverse = if order.is_empty() {
                 Some(false)
             } else if order.len() == 1 && order[0].0 == pk_idx {

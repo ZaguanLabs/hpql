@@ -343,6 +343,15 @@ impl PreparedStatement {
             compiled: None,
         })
     }
+
+    /// Returns `true` when this prepared statement compiled to a zero-data-table covering
+    /// index scan (either for an indexed predicate or a narrow covering full-table `SCAN`).
+    #[must_use]
+    pub fn uses_covering_index(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(CompiledGet::uses_covering_index)
+    }
 }
 
 /// Multi-table streaming sorted bulk loader created by [`Database::bulk_loader`].
@@ -1212,6 +1221,14 @@ impl Database {
         let storage = self.storage_ref()?;
         storage.flush()?;
         storage.sync_durable()
+    }
+
+    /// Returns the number of immutable LSM segments currently active in this database.
+    ///
+    /// Callers running multi-batch cold builds can inspect this count and invoke
+    /// [`Self::compact`] when desired.
+    pub fn segment_count(&self) -> Result<usize, HpqlError> {
+        Ok(self.storage_ref()?.segment_count())
     }
 
     /// Executes a pre-parsed query [`PreparedStatement`] and returns its [`Rows`].

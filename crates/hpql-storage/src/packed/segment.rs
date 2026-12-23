@@ -448,8 +448,8 @@ impl KeyIndex {
         if self.num_blocks == 0 || prefix.is_empty() {
             return (0, self.num_blocks);
         }
-        if prefix > &self.last_key {
-            return (self.num_blocks, self.num_blocks);
+        if prefix > &self.last_key || end_slice.is_some_and(|es| es <= self.first_key_0()) {
+            return (0, 0);
         }
         let nr = self.restarts.len();
         let mut lo = 0usize;

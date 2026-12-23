@@ -45,10 +45,11 @@ use uuid::Uuid;
 use crate::access::{Access, Identity};
 use crate::catalog::{Catalog, DatabaseMeta, GrantRecord, Privilege, UserRecord};
 use crate::eval::{
-    Params, RowMap, as_tribool, coerce_value, compare_values, encode_index_component,
-    encode_key_value, encode_key_value_into, eval_binary_values, eval_binary_with, eval_expr,
-    eval_in_list_with, first_non_null, heap_bytes, is_truthy, now_micros, rescale_decimal_checked,
-    resolve_col, values_equal,
+    Params, RowMap, as_tribool, coerce_value, compare_values, decode_index_component,
+    decode_key_value_typed, encode_index_component, encode_key_value, encode_key_value_into,
+    eval_binary_values, eval_binary_with, eval_expr, eval_in_list_with, first_non_null, heap_bytes,
+    is_decodable_index_type, is_truthy, now_micros, rescale_decimal_checked, resolve_col,
+    values_equal,
 };
 use crate::locks::RowLockManager;
 use crate::transaction::{ActiveTx, Locks};
@@ -3706,15 +3707,26 @@ impl Engine {
 
                 // Exact cross-chunk / pre-existing PK & UNIQUE enforcement.
                 if table_has_existing {
-                    for i in 0..tb.data_pairs.len() {
-                        if existing
-                            .get(&tb.data_table, tb.data_pairs.key(i))?
-                            .is_some()
-                        {
-                            return Err(HpqlError::Storage(format!(
-                                "unique or primary key conflict on table `{}`",
-                                tb.tbl.name
-                            )));
+                    let mut existing_max_pk: Option<Vec<u8>> = None;
+                    existing.walk_prefix_raw(&tb.data_table, &[], true, &mut |k, _| {
+                        existing_max_pk = Some(k.to_vec());
+                        Ok(false)
+                    })?;
+                    let strictly_above_existing =
+                        existing_max_pk.as_deref().is_some_and(|max_pk| {
+                            !tb.data_pairs.is_empty() && tb.data_pairs.key(0) > max_pk
+                        });
+                    if !strictly_above_existing {
+                        for i in 0..tb.data_pairs.len() {
+                            if existing
+                                .get(&tb.data_table, tb.data_pairs.key(i))?
+                                .is_some()
+                            {
+                                return Err(HpqlError::Storage(format!(
+                                    "unique or primary key conflict on table `{}`",
+                                    tb.tbl.name
+                                )));
+                            }
                         }
                     }
                     for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
