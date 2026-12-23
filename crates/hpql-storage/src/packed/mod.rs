@@ -45,7 +45,7 @@ use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
 use segment::{
     BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, build_segment_direct_flat,
-    build_segment_parallel, decode_manifest_with_footers, encode_manifest, encode_segment_footer,
+    build_segment_streaming, decode_manifest_with_footers, encode_manifest, encode_segment_footer,
     shortest_separator, table_uses_bloom, target_block_bytes_for_table,
 };
 
@@ -3108,16 +3108,17 @@ impl PackedInner {
             )
         };
 
-        let (mut segment, seg_total_bytes, sealed_chunks) =
-            build_segment_parallel(seg_id, tables_input, base_offset, self.cipher.as_ref())?;
-
-        for (chunk_off, chunk_bytes) in sealed_chunks {
-            if !chunk_bytes.is_empty() {
+        let (mut segment, seg_total_bytes) = build_segment_streaming(
+            seg_id,
+            tables_input,
+            base_offset,
+            self.cipher.as_ref(),
+            |chunk_off, chunk_bytes| {
                 store
-                    .write_all_at(chunk_off, &chunk_bytes)
-                    .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))?;
-            }
-        }
+                    .write_all_at(chunk_off, chunk_bytes)
+                    .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
+            },
+        )?;
         let mut cursor = base_offset + seg_total_bytes;
         if !segment.tables.is_empty() {
             cursor = write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment)?;

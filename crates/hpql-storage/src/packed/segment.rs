@@ -7,15 +7,13 @@ use std::collections::HashMap;
 use std::thread;
 
 use hpql_core::HpqlError;
-use hpql_crypto::{NONCE_LEN, PageCipher};
+use hpql_crypto::PageCipher;
 
 use super::block::{
     BlockBuilder, TARGET_BLOCK_BYTES, compress_block_into, decode_varint, encode_varint,
 };
 use super::bloom::BloomFilter;
 
-const AEAD_OVERHEAD: usize = NONCE_LEN + 1 + 16; // nonce + flags + poly1305 tag
-const PLAIN_OVERHEAD: usize = 5; // flags + crc32c
 const DATA_TABLE_BLOCK_BYTES: usize = 8 * 1024;
 const FTS_TABLE_BLOCK_BYTES: usize = 8 * 1024;
 const CHUNK_ENTRIES: usize = 8_192;
@@ -844,35 +842,12 @@ impl FlatBlocks {
         self.meta.push((fk_off, fk_len, body_off, body_len, flag));
     }
 
-    fn append_from(&mut self, other: &Self) {
-        if other.meta.is_empty() {
-            return;
-        }
-        let fk_base = u32::try_from(self.first_keys.len()).unwrap_or(u32::MAX);
-        let body_base = u32::try_from(self.bodies.len()).unwrap_or(u32::MAX);
-        self.first_keys.extend_from_slice(&other.first_keys);
-        self.bodies.extend_from_slice(&other.bodies);
-        self.meta.reserve(other.meta.len());
-        for &(fo, fl, bo, bl, flag) in &other.meta {
-            self.meta.push((fk_base + fo, fl, body_base + bo, bl, flag));
-        }
-    }
-
     #[inline]
     fn block(&self, idx: usize) -> (u8, &[u8]) {
         let (_, _, bo, bl, flag) = self.meta[idx];
         let s = bo as usize;
         (flag, &self.bodies[s..s + bl as usize])
     }
-}
-
-struct BuiltTableBlocks {
-    name: String,
-    blocks: FlatBlocks,
-    table_last_key: Vec<u8>,
-    bloom: BloomFilter,
-    live_count: u64,
-    has_tombstones: bool,
 }
 
 fn finish_raw_block_into(builder: &mut BlockBuilder, comp_buf: &mut Vec<u8>, out: &mut FlatBlocks) {
@@ -1036,289 +1011,168 @@ pub(crate) fn seal_precompressed_into(
 
 type ChunkBuildOutput = (FlatBlocks, u64, bool);
 
-enum BuildTask {
-    Bloom(usize),
-    Chunk {
-        table_idx: usize,
-        chunk_idx: usize,
-        start: usize,
-        end: usize,
-    },
-}
-
-/// Builds a compressed, checksummed/encrypted segment from sorted per-table entries,
-/// parallelizing block building, Bloom construction, LZ4 compression, and sealing across
-/// a bounded worker pool (at most 4 threads to minimize allocator arena overhead).
-#[allow(clippy::too_many_lines, clippy::type_complexity)]
-pub(crate) fn build_segment_parallel(
+/// Streams a compressed, checksummed/encrypted segment table-by-table directly to `write_chunk`,
+/// parallelizing chunk compression + Bloom construction in bounded waves of up to 4 threads
+/// and dropping each table's raw [`TableEntries`] (e.g. `FlatChangeBatch`) immediately after its
+/// blocks are written to disk so huge commits never double-buffer in RAM (FR-20).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_segment_streaming(
     segment_id: u64,
     tables_input: super::TableEntriesInput,
     base_offset: u64,
     cipher: Option<&PageCipher>,
-) -> Result<(Segment, u64, Vec<(u64, Vec<u8>)>), HpqlError> {
-    let non_empty: super::TableEntriesInput = tables_input
+    mut write_chunk: impl FnMut(u64, &[u8]) -> Result<(), HpqlError>,
+) -> Result<(Segment, u64), HpqlError> {
+    const STREAM_FLUSH_BYTES: usize = 64 * 1024;
+    let mut non_empty: super::TableEntriesInput = tables_input
         .into_iter()
         .filter(|(_, entries)| !entries.is_empty())
         .collect();
     if non_empty.is_empty() {
-        return Ok((Segment::new(segment_id, HashMap::new()), 0, Vec::new()));
+        return Ok((Segment::new(segment_id, HashMap::new()), 0));
     }
+    // Stream largest tables first so the biggest `FlatChangeBatch` arenas are freed earliest.
+    non_empty.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
 
-    let total_entries: usize = non_empty.iter().map(|(_, e)| e.len()).sum();
-    let workers = if total_entries >= 65_536 {
-        thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(4)
-    } else {
-        1
-    };
+    let max_workers = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(4);
+    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
+    let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
+    let mut sealed_out = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
+    let mut cursor = base_offset;
 
-    let mut tasks = Vec::new();
-    let mut table_chunk_counts = Vec::with_capacity(non_empty.len());
-    let mut table_last_keys: Vec<Vec<u8>> = Vec::with_capacity(non_empty.len());
-    for (t_idx, (name, entries)) in non_empty.iter().enumerate() {
-        table_last_keys.push(entries.last_key().to_vec());
-        if table_uses_bloom(name) {
-            tasks.push(BuildTask::Bloom(t_idx));
-        }
+    for (name, entries) in non_empty {
         let len = entries.len();
+        let table_last_key = entries.last_key().to_vec();
+        let want_bloom = table_uses_bloom(&name);
+
         let n_chunks = if len >= CHUNK_ENTRIES * 2 {
             len.div_ceil(CHUNK_ENTRIES)
         } else {
             1
         };
-        table_chunk_counts.push(n_chunks);
         let step = len.div_ceil(n_chunks);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
         for c_idx in 0..n_chunks {
             let start = c_idx * step;
             let end = (start + step).min(len);
             if start < end {
-                tasks.push(BuildTask::Chunk {
-                    table_idx: t_idx,
-                    chunk_idx: c_idx,
-                    start,
-                    end,
-                });
+                ranges.push((start, end));
             }
         }
-    }
 
-    let mut blooms: Vec<Option<BloomFilter>> = (0..non_empty.len()).map(|_| None).collect();
-    let mut chunk_outputs: Vec<Vec<Option<ChunkBuildOutput>>> = table_chunk_counts
-        .iter()
-        .map(|&n| (0..n).map(|_| None).collect())
-        .collect();
+        let mut key_builder = KeyIndexBuilder::new();
+        let mut block_offsets: Vec<u64> = Vec::new();
+        let mut block_lens: Vec<u32> = Vec::new();
+        let mut live_count = 0u64;
+        let mut has_tombstones = false;
+        let mut bloom: Option<BloomFilter> = None;
 
-    if tasks.len() > 2 && workers > 1 {
-        let next_task = std::sync::atomic::AtomicUsize::new(0);
-        let tasks_ref = &tasks;
-        let tables_ref = &non_empty;
-        let thread_count = workers.min(tasks.len());
-        let results = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(thread_count);
-            for _ in 0..thread_count {
-                handles.push(scope.spawn(|| {
-                    let mut local_blooms = Vec::new();
-                    let mut local_chunks = Vec::new();
-                    loop {
-                        let idx = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= tasks_ref.len() {
-                            break;
-                        }
-                        match tasks_ref[idx] {
-                            BuildTask::Bloom(t_idx) => {
-                                local_blooms.push((
-                                    t_idx,
-                                    build_table_bloom(&tables_ref[t_idx].0, &tables_ref[t_idx].1),
-                                ));
-                            }
-                            BuildTask::Chunk {
-                                table_idx,
-                                chunk_idx,
-                                start,
-                                end,
-                            } => {
-                                local_chunks.push((
-                                    table_idx,
-                                    chunk_idx,
-                                    build_table_chunk(
-                                        &tables_ref[table_idx].0,
-                                        &tables_ref[table_idx].1,
-                                        start,
-                                        end,
-                                    ),
-                                ));
-                            }
-                        }
+        sealed_out.clear();
+        let mut batch_start_off = cursor;
+        let wave_size = max_workers.max(1);
+
+        for (wave_idx, wave) in ranges.chunks(wave_size).enumerate() {
+            let build_bloom_now = want_bloom && wave_idx == 0;
+            let run_parallel = (wave.len() + usize::from(build_bloom_now)) > 1 && max_workers > 1;
+            let (wave_bloom, wave_chunks): (Option<BloomFilter>, Vec<ChunkBuildOutput>) =
+                if run_parallel {
+                    let name_ref = name.as_str();
+                    let entries_ref = &entries;
+                    thread::scope(|scope| {
+                        let bloom_handle = build_bloom_now
+                            .then(|| scope.spawn(move || build_table_bloom(name_ref, entries_ref)));
+                        let chunk_handles: Vec<_> = wave
+                            .iter()
+                            .map(|&(start, end)| {
+                                scope.spawn(move || {
+                                    build_table_chunk(name_ref, entries_ref, start, end)
+                                })
+                            })
+                            .collect();
+                        let b = bloom_handle
+                            .map(|h| h.join().expect("bloom worker thread should not panic"));
+                        let chunks = chunk_handles
+                            .into_iter()
+                            .map(|h| h.join().expect("chunk worker thread should not panic"))
+                            .collect();
+                        (b, chunks)
+                    })
+                } else {
+                    let b = build_bloom_now.then(|| build_table_bloom(&name, &entries));
+                    let chunks = wave
+                        .iter()
+                        .map(|&(start, end)| build_table_chunk(&name, &entries, start, end))
+                        .collect();
+                    (b, chunks)
+                };
+            if let Some(b) = wave_bloom {
+                bloom = Some(b);
+            }
+
+            for (blocks, live, tomb) in wave_chunks {
+                live_count += live;
+                has_tombstones |= tomb;
+                for b_idx in 0..blocks.len() {
+                    let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
+                    let fk = &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
+                    let (flag, body) = blocks.block(b_idx);
+                    key_builder.push(fk);
+                    let before = sealed_out.len();
+                    seal_precompressed_into(
+                        flag,
+                        body,
+                        cursor,
+                        cipher,
+                        &mut plain_scratch,
+                        &mut sealed_out,
+                    )?;
+                    let sealed_len = sealed_out.len() - before;
+                    let len_u32 = u32::try_from(sealed_len)
+                        .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+                    block_offsets.push(cursor);
+                    block_lens.push(len_u32);
+                    cursor = cursor
+                        .checked_add(u64::from(len_u32))
+                        .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
+                    if sealed_out.len() >= STREAM_FLUSH_BYTES {
+                        write_chunk(batch_start_off, &sealed_out)?;
+                        sealed_out.clear();
+                        batch_start_off = cursor;
                     }
-                    (local_blooms, local_chunks)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("segment worker thread should not panic"))
-                .collect::<Vec<_>>()
-        });
-        for (lb, lc) in results {
-            for (t_idx, bloom) in lb {
-                blooms[t_idx] = Some(bloom);
-            }
-            for (t_idx, c_idx, chunk) in lc {
-                chunk_outputs[t_idx][c_idx] = Some(chunk);
-            }
-        }
-    } else {
-        for task in &tasks {
-            match *task {
-                BuildTask::Bloom(t_idx) => {
-                    blooms[t_idx] =
-                        Some(build_table_bloom(&non_empty[t_idx].0, &non_empty[t_idx].1));
-                }
-                BuildTask::Chunk {
-                    table_idx,
-                    chunk_idx,
-                    start,
-                    end,
-                } => {
-                    chunk_outputs[table_idx][chunk_idx] = Some(build_table_chunk(
-                        &non_empty[table_idx].0,
-                        &non_empty[table_idx].1,
-                        start,
-                        end,
-                    ));
                 }
             }
         }
-    }
 
-    // Drop raw entry buffers immediately before sealing so peak RAM stays minimal!
-    let table_names: Vec<String> = non_empty.into_iter().map(|(name, _)| name).collect();
-    let mut built_tables = Vec::with_capacity(table_names.len());
-    for (((name, table_last_key), bloom_opt), chunks) in table_names
-        .into_iter()
-        .zip(table_last_keys)
-        .zip(blooms)
-        .zip(chunk_outputs)
-    {
-        let mut iter = chunks.into_iter().flatten();
-        let (mut blocks, mut live_count, mut has_tombstones) = iter
-            .next()
-            .unwrap_or_else(|| (FlatBlocks::default(), 0, false));
-        for (b, live, tomb) in iter {
-            blocks.append_from(&b);
-            live_count += live;
-            has_tombstones |= tomb;
+        if !sealed_out.is_empty() {
+            write_chunk(batch_start_off, &sealed_out)?;
+            sealed_out.clear();
         }
-        built_tables.push(BuiltTableBlocks {
-            name,
-            blocks,
-            table_last_key,
-            bloom: bloom_opt.unwrap_or_else(|| BloomFilter::build(std::iter::empty::<&[u8]>())),
-            live_count,
-            has_tombstones,
-        });
-    }
+        // Drop this table's raw staged arena immediately before advancing to the next table!
+        drop(entries);
 
-    // 2. Assign deterministic sequential file offsets to every block so sealing can run in parallel.
-    let overhead = if cipher.is_some() {
-        AEAD_OVERHEAD
-    } else {
-        PLAIN_OVERHEAD
-    };
-    let mut cursor = base_offset;
-    let mut jobs: Vec<(usize, usize, u64, usize)> = Vec::new();
-    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(built_tables.len());
-
-    for (t_idx, bt) in built_tables.iter().enumerate() {
-        let n = bt.blocks.len();
-        let mut key_builder = KeyIndexBuilder::with_capacity(n);
-        let mut block_offsets = Vec::with_capacity(n);
-        let mut block_lens = Vec::with_capacity(n);
-        for b_idx in 0..n {
-            let (fk_off, fk_len, _, body_len, _) = bt.blocks.meta[b_idx];
-            let sealed_len = body_len as usize + overhead;
-            let len_u32 = u32::try_from(sealed_len)
-                .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
-            let fk = &bt.blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
-            key_builder.push(fk);
-            block_offsets.push(cursor);
-            block_lens.push(len_u32);
-            jobs.push((t_idx, b_idx, cursor, sealed_len));
-            cursor = cursor
-                .checked_add(sealed_len as u64)
-                .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
-        }
         table_map.insert(
-            bt.name.clone(),
+            name,
             TableSegment::from_key_index(
-                key_builder.finish(&bt.table_last_key),
+                key_builder.finish(&table_last_key),
                 block_offsets,
                 block_lens,
-                bt.bloom.clone(),
-                bt.live_count,
-                bt.has_tombstones,
+                bloom.unwrap_or_else(|| BloomFilter::with_capacity(0)),
+                live_count,
+                has_tombstones,
             ),
         );
     }
 
-    let total_bytes = cursor - base_offset;
-
-    // 3. Seal (CRC32C or XChaCha20-Poly1305) blocks into large contiguous chunks (zero per-block
-    //    allocations, so buffers are mmap-backed and immediately released on drop).
-    let sealed_chunks: Vec<(u64, Vec<u8>)> = if jobs.len() >= 32 && workers > 1 {
-        let chunk_size = jobs.len().div_ceil(workers);
-        let built_ref = &built_tables;
-        thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in jobs.chunks(chunk_size) {
-                handles.push(scope.spawn(move || -> Result<(u64, Vec<u8>), HpqlError> {
-                    let start_off = chunk[0].2;
-                    let cap: usize = chunk.iter().map(|&(_, _, _, len)| len).sum();
-                    let mut out = Vec::with_capacity(cap);
-                    let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 256);
-                    for &(t_idx, b_idx, off, _) in chunk {
-                        let (flag, body) = built_ref[t_idx].blocks.block(b_idx);
-                        seal_precompressed_into(
-                            flag,
-                            body,
-                            off,
-                            cipher,
-                            &mut plain_scratch,
-                            &mut out,
-                        )?;
-                    }
-                    Ok((start_off, out))
-                }));
-            }
-            let mut results = Vec::with_capacity(handles.len());
-            for h in handles {
-                results.push(h.join().expect("seal worker thread should not panic")?);
-            }
-            Ok::<_, HpqlError>(results)
-        })?
-    } else {
-        let total_usize = usize::try_from(total_bytes)
-            .map_err(|_| HpqlError::Storage("segment size exceeds address space".into()))?;
-        let mut out = Vec::with_capacity(total_usize);
-        let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 256);
-        for &(t_idx, b_idx, off, _) in &jobs {
-            let (flag, body) = built_tables[t_idx].blocks.block(b_idx);
-            seal_precompressed_into(flag, body, off, cipher, &mut plain_scratch, &mut out)?;
-        }
-        vec![(base_offset, out)]
-    };
-
-    Ok((
-        Segment::new(segment_id, table_map),
-        total_bytes,
-        sealed_chunks,
-    ))
+    Ok((Segment::new(segment_id, table_map), cursor - base_offset))
 }
 
-/// Direct single-thread streaming segment builder for borrowed [`crate::FlatKvTable`]s.
+/// Streaming segment builder for borrowed [`crate::FlatKvTable`]s with bounded-wave parallel
+/// per-table LZ4 compression and Bloom construction (FR-21).
 ///
-/// Compresses, seals, and streams each block to disk in 64 KiB batches without buffering
-/// an entire segment in RAM, keeping transient segment-build memory under ~100 KiB.
+/// Streams compressed blocks to disk in 64 KiB batches after each wave so transient memory
+/// remains bounded while saturating multi-core CPUs across wide-index bulk chunks.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn build_segment_direct_flat(
     segment_id: u64,
@@ -1329,7 +1183,119 @@ pub(crate) fn build_segment_direct_flat(
     mut write_chunk: impl FnMut(u64, &[u8]) -> Result<(), HpqlError>,
 ) -> Result<(Segment, u64), HpqlError> {
     const STREAM_FLUSH_BYTES: usize = 64 * 1024;
-    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(tables_input.len());
+    let non_empty: Vec<(&str, &crate::FlatKvTable)> = tables_input
+        .iter()
+        .copied()
+        .filter(|(_, flat)| !flat.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Ok((Segment::new(segment_id, HashMap::new()), 0));
+    }
+
+    let total_entries: usize = non_empty.iter().map(|(_, f)| f.len()).sum();
+    let workers = if total_entries >= 4_096 {
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(6)
+    } else {
+        1
+    };
+
+    if workers > 1 && (non_empty.len() >= 2 || total_entries >= CHUNK_ENTRIES * 2) {
+        // Schedule largest tables first in bounded parallel waves so big FTS / index tables
+        // compress concurrently alongside smaller tables with bounded transient memory.
+        let mut order: Vec<usize> = (0..non_empty.len()).collect();
+        order.sort_by(|&a, &b| non_empty[b].1.len().cmp(&non_empty[a].1.len()));
+
+        let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
+        let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
+        let mut sealed_out: Vec<u8> =
+            Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
+        let mut cursor = base_offset;
+
+        for wave in order.chunks(workers) {
+            let built_wave: Vec<(&str, &crate::FlatKvTable, FlatBlocks, BloomFilter)> =
+                thread::scope(|scope| {
+                    let handles: Vec<_> = wave
+                        .iter()
+                        .map(|&idx| {
+                            let (name, flat) = non_empty[idx];
+                            scope.spawn(move || {
+                                let target = target_block_bytes_for_table(name);
+                                let want_bloom = !skip_bloom && table_uses_bloom(name);
+                                let bloom = if want_bloom {
+                                    BloomFilter::build((0..flat.len()).map(|i| flat.key(i)))
+                                } else {
+                                    BloomFilter::with_capacity(0)
+                                };
+                                let (blocks, _, _) = build_chunk_flat(flat, 0, flat.len(), target);
+                                (name, flat, blocks, bloom)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("flat segment worker should not panic"))
+                        .collect()
+                });
+
+            sealed_out.clear();
+            let mut batch_start_off = cursor;
+            for (name, flat, blocks, bloom) in built_wave {
+                let n = blocks.len();
+                let mut key_builder = KeyIndexBuilder::with_capacity(n);
+                let mut block_offsets: Vec<u64> = Vec::with_capacity(n);
+                let mut block_lens: Vec<u32> = Vec::with_capacity(n);
+                for b_idx in 0..n {
+                    let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
+                    let fk = &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
+                    let (flag, body) = blocks.block(b_idx);
+                    key_builder.push(fk);
+                    let before = sealed_out.len();
+                    seal_precompressed_into(
+                        flag,
+                        body,
+                        cursor,
+                        cipher,
+                        &mut plain_scratch,
+                        &mut sealed_out,
+                    )?;
+                    let sealed_len = sealed_out.len() - before;
+                    let len_u32 = u32::try_from(sealed_len)
+                        .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+                    block_offsets.push(cursor);
+                    block_lens.push(len_u32);
+                    cursor = cursor
+                        .checked_add(u64::from(len_u32))
+                        .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
+                    if sealed_out.len() >= STREAM_FLUSH_BYTES {
+                        write_chunk(batch_start_off, &sealed_out)?;
+                        sealed_out.clear();
+                        batch_start_off = cursor;
+                    }
+                }
+                let table_last_key = flat.key(flat.len() - 1);
+                table_map.insert(
+                    name.to_owned(),
+                    TableSegment::from_key_index(
+                        key_builder.finish(table_last_key),
+                        block_offsets,
+                        block_lens,
+                        bloom,
+                        flat.len() as u64,
+                        false,
+                    ),
+                );
+            }
+            if !sealed_out.is_empty() {
+                write_chunk(batch_start_off, &sealed_out)?;
+                sealed_out.clear();
+            }
+        }
+        return Ok((Segment::new(segment_id, table_map), cursor - base_offset));
+    }
+
+    let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
     let mut builder = BlockBuilder::new();
     let mut comp_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
@@ -1337,10 +1303,7 @@ pub(crate) fn build_segment_direct_flat(
     let mut batch_start_off = base_offset;
     let mut cursor = base_offset;
 
-    for &(name, flat) in tables_input {
-        if flat.is_empty() {
-            continue;
-        }
+    for (name, flat) in non_empty {
         let target = target_block_bytes_for_table(name);
         let want_bloom = !skip_bloom && table_uses_bloom(name);
         let mut bloom = if want_bloom {

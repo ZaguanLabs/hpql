@@ -3713,3 +3713,206 @@ fn bug10_scalable_bloom_unique_monotonic_and_non_monotonic_bulk_loads()
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bug11_fr20_fr21_boundary_recovery_streaming_commit_and_parallel_bulk()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("bug11_fr20_fr21.hpqldb");
+    let db = OpenOptions::new()
+        .unencrypted()
+        .cache_bytes(2 * 1024 * 1024)
+        .durability(StorageDurability::None)
+        .open(&db_path)?;
+
+    db.execute(
+        "TABLE syms {
+            rowid i64 PRIMARY KEY,
+            id str UNIQUE,
+            file_path str,
+            kind str,
+            name str,
+            body str,
+            INDEX idx_file (file_path),
+            INDEX idx_kind_cov (kind) INCLUDE (file_path, name),
+            INDEX idx_name (name),
+            FULLTEXT INDEX idx_fts (name WEIGHT 8, body WEIGHT 2)
+        };",
+        &params! {},
+    )?;
+
+    // 1. BUG-11 + FR-21: Multi-chunk bulk load with a `foo.h` -> `foo.h.in` boundary inversion
+    //    followed by monotonic chunks, exercising parallel sort + parallel direct-flat compression!
+    let mut next_rowid = 1_i64;
+    let wide = "payload_segment_text_".repeat(40);
+    {
+        let mut loader = db.bulk_loader();
+        // Chunk 1: foo.h::... (500 rows)
+        for i in 0..500_i64 {
+            let rid = next_rowid;
+            next_rowid += 1;
+            loader.push(
+                "syms",
+                vec![
+                    Value::I64(rid),
+                    Value::Str(format!("foo.h::sym_{i:04}#fn")),
+                    Value::Str("foo.h".into()),
+                    Value::Str("fn".into()),
+                    Value::Str(format!("parseFooHeader_{i}")),
+                    Value::Str(format!("{wide}_{rid}")),
+                ],
+            );
+        }
+        loader.flush_chunk()?;
+
+        // Chunk 2: boundary inversion (`foo.h.in::...` < `foo.h::...` because '.' < ':'), then `foo.z::...`
+        for i in 0..50_i64 {
+            let rid = next_rowid;
+            next_rowid += 1;
+            loader.push(
+                "syms",
+                vec![
+                    Value::I64(rid),
+                    Value::Str(format!("foo.h.in::sym_{i:04}#fn")),
+                    Value::Str("foo.h.in".into()),
+                    Value::Str("macro".into()),
+                    Value::Str(format!("templateMacro_{i}")),
+                    Value::Str(format!("{wide}_{rid}")),
+                ],
+            );
+        }
+        for i in 0..1_500_i64 {
+            let rid = next_rowid;
+            next_rowid += 1;
+            loader.push(
+                "syms",
+                vec![
+                    Value::I64(rid),
+                    Value::Str(format!("foo.z::sym_{i:04}#fn")),
+                    Value::Str("foo.z".into()),
+                    Value::Str("fn".into()),
+                    Value::Str(format!("compileUnit_{i}")),
+                    Value::Str(format!("{wide}_{rid}")),
+                ],
+            );
+        }
+        loader.flush_chunk()?;
+
+        // Chunks 3..=6: strictly monotonic after recovery (2,000 rows each = 8,000 rows;
+        // total > 10,000 rows across 5 tables/indexes + FTS -> triggers parallel sort & compress!).
+        for chunk in 0..4_i64 {
+            let prefix = char::from_u32(u32::try_from(i64::from(b'g') + chunk).unwrap()).unwrap();
+            for i in 0..2_000_i64 {
+                let rid = next_rowid;
+                next_rowid += 1;
+                loader.push(
+                    "syms",
+                    vec![
+                        Value::I64(rid),
+                        Value::Str(format!("{prefix}_mod.rs::item_{i:04}#struct")),
+                        Value::Str(format!("{prefix}_mod.rs")),
+                        Value::Str("struct".into()),
+                        Value::Str(format!("WidgetBuilder_{prefix}_{i}")),
+                        Value::Str(format!("{wide}_{rid}")),
+                    ],
+                );
+            }
+            loader.flush_chunk()?;
+        }
+        loader.finish()?;
+    }
+    let expected_rows = next_rowid - 1;
+    assert_eq!(expected_rows, 10_050);
+    assert_eq!(
+        db.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(expected_rows)
+    );
+    assert_eq!(
+        db.query_scalar::<i64>(
+            "GET syms WHERE kind = 'macro' SELECT COUNT(*);",
+            &params! {},
+        )?,
+        Some(50)
+    );
+    let fts_hits = db.fts_search("syms", "idx_fts", "template macro", 10)?;
+    assert_eq!(fts_hits.len(), 10);
+
+    // Exact duplicate rejection across ALL 3 regimes (pre-inversion, inverted, post-recovery)!
+    for dup_id in [
+        "foo.h::sym_0250#fn",
+        "foo.h.in::sym_0025#fn",
+        "i_mod.rs::item_1000#struct",
+    ] {
+        let mut loader = db.bulk_loader();
+        loader.push(
+            "syms",
+            vec![
+                Value::I64(999_999),
+                Value::Str(dup_id.into()),
+                Value::Str("dup.rs".into()),
+                Value::Str("fn".into()),
+                Value::Str("dup".into()),
+                Value::Str("dup".into()),
+            ],
+        );
+        assert!(
+            loader.finish().is_err(),
+            "duplicate `{dup_id}` must be rejected"
+        );
+    }
+
+    // 2. FR-20: Large > 8 MiB transactional commit streamed table-by-table via build_segment_streaming!
+    let updated_body = "Y".repeat(900);
+    let updates: Vec<(Value, Vec<Value>)> = (1..=expected_rows)
+        .map(|rid| {
+            (
+                Value::I64(rid),
+                vec![
+                    Value::Str(if rid % 2 == 0 {
+                        "resolved_fn".into()
+                    } else {
+                        "resolved_other".into()
+                    }),
+                    Value::Str(format!("{updated_body}_{rid}")),
+                ],
+            )
+        })
+        .collect();
+    db.write_transaction(|tx| {
+        let affected = tx.bulk_update_by_pk("syms", &["kind", "body"], updates)?;
+        assert_eq!(affected, usize::try_from(expected_rows).unwrap());
+        Ok(())
+    })?;
+
+    assert_eq!(
+        db.query_scalar::<i64>(
+            "GET syms WHERE kind = 'resolved_fn' SELECT COUNT(*);",
+            &params! {},
+        )?,
+        Some(expected_rows / 2)
+    );
+    drop(db);
+
+    // Reopen from disk and verify full durability of both FR-21 parallel bulk & FR-20 streaming commit!
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened.query_scalar::<i64>("GET syms SCAN SELECT COUNT(*);", &params! {})?,
+        Some(expected_rows)
+    );
+    assert_eq!(
+        reopened.query_scalar::<i64>(
+            "GET syms WHERE kind = 'resolved_fn' SELECT COUNT(*);",
+            &params! {},
+        )?,
+        Some(expected_rows / 2)
+    );
+    assert_eq!(
+        reopened.query_scalar::<String>(
+            "GET syms WHERE id = 'foo.h.in::sym_0025#fn' SELECT kind;",
+            &params! {},
+        )?,
+        Some("resolved_fn".to_owned())
+    );
+    Ok(())
+}

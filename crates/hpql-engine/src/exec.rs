@@ -324,9 +324,10 @@ impl CompactBloom {
 
 pub struct BulkUniqueTracker {
     empty_at_start: std::collections::HashSet<String>,
-    /// Tracks the highest committed key per table when chunks arrive strictly monotonically
-    /// (`chunk.first_key > prev_max_key`), avoiding Bloom allocation and disk probes entirely!
-    monotonic_max: HashMap<String, Option<Vec<u8>>>,
+    /// Tracks the highest committed key/prefix seen across all prior chunks for each table or
+    /// unique index (never latched to `None`), so boundary inversions only check keys `<= prev_max`
+    /// and subsequent chunks immediately resume the zero-probe monotonic fast path.
+    monotonic_max: HashMap<String, Vec<u8>>,
     filters: HashMap<String, CompactBloom>,
 }
 
@@ -3695,7 +3696,11 @@ impl Engine {
             let existing = view.snapshot();
             let cur_gen = self.schema_generation.load(Ordering::Acquire);
 
-            for (tb_idx, tb) in batch.tables.iter_mut().enumerate() {
+            // Validate schemas and parallelize in-place sorting across all unsorted flat arenas
+            // (data, secondary indexes, nullable unique prefixes, and FTS postings) before checking
+            // uniqueness, saturating multiple CPU cores on wide-index monorepo bulk loads (FR-21).
+            let mut sortable_table_flags: Vec<(usize, bool)> = Vec::new();
+            for (tb_idx, tb) in batch.tables.iter().enumerate() {
                 if tb.row_count == 0 {
                     continue;
                 }
@@ -3705,6 +3710,89 @@ impl Engine {
                         tb.table_name
                     )));
                 }
+                if !tb.use_fallback {
+                    sortable_table_flags.push((tb_idx, !tb.data_pairs.is_strictly_sorted()));
+                }
+            }
+            {
+                let mut unsorted: Vec<&mut FlatKvTable> = Vec::new();
+                let mut total_unsorted_entries = 0usize;
+                for tb in &mut batch.tables {
+                    if tb.row_count == 0 || tb.use_fallback {
+                        continue;
+                    }
+                    if !tb.data_pairs.is_strictly_sorted() {
+                        total_unsorted_entries += tb.data_pairs.len();
+                        unsorted.push(&mut tb.data_pairs);
+                    }
+                    for ((idx, pairs), uq) in tb
+                        .resolved_indexes
+                        .iter()
+                        .zip(tb.idx_pairs.iter_mut())
+                        .zip(tb.unique_prefixes.iter_mut())
+                    {
+                        if !pairs.is_sorted() {
+                            total_unsorted_entries += pairs.len();
+                            unsorted.push(pairs);
+                        }
+                        if idx.unique && !idx.all_cols_non_null && !uq.is_strictly_sorted() {
+                            total_unsorted_entries += uq.len();
+                            unsorted.push(uq);
+                        }
+                    }
+                    for pairs in &mut tb.fts_pairs {
+                        if !pairs.is_sorted() {
+                            total_unsorted_entries += pairs.len();
+                            unsorted.push(pairs);
+                        }
+                    }
+                }
+                let sort_workers = if unsorted.len() >= 2 && total_unsorted_entries >= 4_096 {
+                    std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZeroUsize::get)
+                        .min(6)
+                        .min(unsorted.len())
+                } else {
+                    1
+                };
+                if sort_workers > 1 {
+                    // Ascending by len so `.pop()` dispatches the largest arenas first (LPT).
+                    unsorted.sort_by_key(|a| a.len());
+                    let queue = Mutex::new(unsorted);
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(sort_workers);
+                        for _ in 0..sort_workers {
+                            handles.push(scope.spawn(|| {
+                                loop {
+                                    let next = {
+                                        let Ok(mut guard) = queue.lock() else {
+                                            break;
+                                        };
+                                        guard.pop()
+                                    };
+                                    let Some(arena) = next else {
+                                        break;
+                                    };
+                                    arena.sort_by_key();
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    });
+                } else {
+                    for arena in unsorted {
+                        arena.sort_by_key();
+                    }
+                }
+            }
+
+            let mut sorted_data_idx = 0usize;
+            for (tb_idx, tb) in batch.tables.iter_mut().enumerate() {
+                if tb.row_count == 0 {
+                    continue;
+                }
                 let row_count = tb.row_count;
                 tb.row_count = 0;
                 if tb.use_fallback {
@@ -3712,6 +3800,10 @@ impl Engine {
                     fallback.push((tb.table_name.clone(), rows));
                     continue;
                 }
+                let data_needed_sort = sortable_table_flags
+                    .get(sorted_data_idx)
+                    .is_some_and(|&(idx, flag)| idx == tb_idx && flag);
+                sorted_data_idx += 1;
 
                 let max_auto_pk = tb.max_auto_pk.take();
                 let tracked_empty_start = tracker.empty_at_start.contains(&tb.data_table);
@@ -3725,16 +3817,11 @@ impl Engine {
                     has
                 };
 
-                // Sort all flat arenas in-place (reusing arena buffers across chunks -> ZERO
-                // allocator churn and ZERO glibc M_MMAP_THRESHOLD escalation!).
-                if !tb.data_pairs.is_strictly_sorted() {
-                    tb.data_pairs.sort_by_key();
-                    if tb.data_pairs.has_duplicate_keys() {
-                        return Err(HpqlError::Storage(format!(
-                            "unique or primary key conflict on table `{}`",
-                            tb.tbl.name
-                        )));
-                    }
+                if data_needed_sort && tb.data_pairs.has_duplicate_keys() {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tb.tbl.name
+                    )));
                 }
                 for ((idx, pairs), uq) in tb
                     .resolved_indexes
@@ -3742,9 +3829,6 @@ impl Engine {
                     .zip(tb.idx_pairs.iter_mut())
                     .zip(tb.unique_prefixes.iter_mut())
                 {
-                    if !pairs.is_sorted() {
-                        pairs.sort_by_key();
-                    }
                     if idx.unique {
                         if idx.all_cols_non_null {
                             for i in 1..pairs.len() {
@@ -3763,20 +3847,14 @@ impl Engine {
                                     )));
                                 }
                             }
-                        } else if !uq.is_strictly_sorted() {
-                            uq.sort_by_key();
-                            if uq.has_duplicate_keys() {
-                                return Err(HpqlError::Storage(format!(
-                                    "unique or primary key conflict on table `{}`",
-                                    tb.tbl.name
-                                )));
-                            }
+                        } else if uq.has_duplicate_keys() {
+                            return Err(HpqlError::Storage(format!(
+                                "unique or primary key conflict on table `{}`",
+                                tb.tbl.name
+                            )));
                         }
                     }
                     uq.clear();
-                }
-                for pairs in &mut tb.fts_pairs {
-                    pairs.sort_by_key();
                 }
 
                 // Exact cross-chunk / pre-existing PK & UNIQUE enforcement.
@@ -3859,12 +3937,9 @@ impl Engine {
                     if !tb.data_pairs.is_empty() {
                         let first_pk = tb.data_pairs.key(0);
                         let last_pk = tb.data_pairs.key(tb.data_pairs.len() - 1);
-                        let is_strictly_monotonic = match tracker.monotonic_max.get(&tb.data_table)
-                        {
-                            None => true,
-                            Some(Some(prev_max)) => first_pk > prev_max.as_slice(),
-                            Some(None) => false,
-                        };
+                        let prev_max = tracker.monotonic_max.get(&tb.data_table).cloned();
+                        let is_strictly_monotonic =
+                            prev_max.as_deref().is_none_or(|prev| first_pk > prev);
                         let filter = tracker
                             .filters
                             .entry(tb.data_table.clone())
@@ -3872,9 +3947,15 @@ impl Engine {
                         if is_strictly_monotonic {
                             tracker
                                 .monotonic_max
-                                .insert(tb.data_table.clone(), Some(last_pk.to_vec()));
+                                .insert(tb.data_table.clone(), last_pk.to_vec());
                             if filter.had_prior_chunks {
-                                filter.untracked_up_to = Some(last_pk.to_vec());
+                                if filter
+                                    .untracked_up_to
+                                    .as_deref()
+                                    .is_none_or(|u| last_pk > u)
+                                {
+                                    filter.untracked_up_to = Some(last_pk.to_vec());
+                                }
                             } else {
                                 // Populate Bloom on chunk 1 so chunk 2 non-monotonic streams
                                 // have zero untracked keys; skip Bloom growth on monotonic chunk 2+.
@@ -3884,10 +3965,15 @@ impl Engine {
                                 filter.had_prior_chunks = true;
                             }
                         } else {
-                            tracker.monotonic_max.insert(tb.data_table.clone(), None);
+                            let prev_bound = prev_max.as_deref().unwrap_or(&[]);
                             if filter.had_prior_chunks {
                                 for i in 0..tb.data_pairs.len() {
                                     let pk = tb.data_pairs.key(i);
+                                    if pk > prev_bound {
+                                        // Guaranteed above all previously committed keys: zero probes!
+                                        filter.set(pk);
+                                        continue;
+                                    }
                                     let in_untracked =
                                         filter.untracked_up_to.as_deref().is_some_and(|u| pk <= u);
                                     let needs_check = if in_untracked {
@@ -3908,6 +3994,11 @@ impl Engine {
                                     filter.set(tb.data_pairs.key(i));
                                 }
                                 filter.had_prior_chunks = true;
+                            }
+                            if last_pk > prev_bound {
+                                tracker
+                                    .monotonic_max
+                                    .insert(tb.data_table.clone(), last_pk.to_vec());
                             }
                         }
                     }
@@ -3946,11 +4037,9 @@ impl Engine {
                             last_prefix = prefix;
                             break;
                         }
-                        let is_strictly_monotonic = match tracker.monotonic_max.get(&idx.table) {
-                            None => true,
-                            Some(Some(prev_max)) => first_prefix > prev_max.as_slice(),
-                            Some(None) => false,
-                        };
+                        let prev_max = tracker.monotonic_max.get(&idx.table).cloned();
+                        let is_strictly_monotonic =
+                            prev_max.as_deref().is_none_or(|prev| first_prefix > prev);
                         let filter = tracker
                             .filters
                             .entry(idx.table.clone())
@@ -3958,9 +4047,15 @@ impl Engine {
                         if is_strictly_monotonic {
                             tracker
                                 .monotonic_max
-                                .insert(idx.table.clone(), Some(last_prefix.to_vec()));
+                                .insert(idx.table.clone(), last_prefix.to_vec());
                             if filter.had_prior_chunks {
-                                filter.untracked_up_to = Some(last_prefix.to_vec());
+                                if filter
+                                    .untracked_up_to
+                                    .as_deref()
+                                    .is_none_or(|u| last_prefix > u)
+                                {
+                                    filter.untracked_up_to = Some(last_prefix.to_vec());
+                                }
                             } else {
                                 for i in 0..pairs.len() {
                                     let (k, v) = pairs.pair(i);
@@ -3977,7 +4072,7 @@ impl Engine {
                                 filter.had_prior_chunks = true;
                             }
                         } else {
-                            tracker.monotonic_max.insert(idx.table.clone(), None);
+                            let prev_bound = prev_max.as_deref().unwrap_or(&[]);
                             let check_existing = filter.had_prior_chunks;
                             for i in 0..pairs.len() {
                                 let (k, v) = pairs.pair(i);
@@ -3990,6 +4085,11 @@ impl Engine {
                                     continue;
                                 }
                                 if check_existing {
+                                    if prefix > prev_bound {
+                                        // Guaranteed above all previously committed keys: zero probes!
+                                        filter.set(prefix);
+                                        continue;
+                                    }
                                     let in_untracked = filter
                                         .untracked_up_to
                                         .as_deref()
@@ -4011,6 +4111,11 @@ impl Engine {
                                 }
                             }
                             filter.had_prior_chunks = true;
+                            if last_prefix > prev_bound {
+                                tracker
+                                    .monotonic_max
+                                    .insert(idx.table.clone(), last_prefix.to_vec());
+                            }
                         }
                     }
                 }
