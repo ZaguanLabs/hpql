@@ -23,6 +23,8 @@ use std::io::{self, Read};
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -678,13 +680,62 @@ fn slot_offset(slot: u8) -> u64 {
     }
 }
 
-fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
+/// Windows sharing mask (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`)
+/// so concurrent lock-free readers and `compact_in_place` renames never hit sharing violations.
+#[cfg(windows)]
+const WINDOWS_SHARE_ALL: u32 = 0x7;
+
+fn map_lock_error(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock || matches!(e.raw_os_error(), Some(32 | 33)) {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "database is already open in another process",
+        )
+    } else {
+        e
+    }
+}
+
+#[cfg(windows)]
+fn sibling_lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(|| "db".into(), std::ffi::OsStr::to_os_string);
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool, Option<File>)> {
+    #[cfg(windows)]
+    let lock_file = {
+        if !create && !path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "database file does not exist",
+            ));
+        }
+        let lock_path = sibling_lock_path(path);
+        let lf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .share_mode(WINDOWS_SHARE_ALL)
+            .open(&lock_path)
+            .map_err(map_lock_error)?;
+        fs2::FileExt::try_lock_exclusive(&lf).map_err(map_lock_error)?;
+        Some(lf)
+    };
+    #[cfg(not(windows))]
+    let lock_file: Option<File> = None;
+
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(unix)]
     options
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.share_mode(WINDOWS_SHARE_ALL);
     let (file, created) = if create {
         match options.create_new(true).open(path) {
             Ok(file) => (file, true),
@@ -702,16 +753,11 @@ fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
             "expected a regular database file",
         ));
     }
-    fs2::FileExt::try_lock_exclusive(&file).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "database is already open in another process",
-            )
-        } else {
-            e
-        }
-    })?;
+    // On Unix, flock() is advisory so locking the DB file itself never blocks lock-free
+    // read-only readers. On Windows, LockFileEx is mandatory so the exclusive lock is
+    // held on the sibling `<path>.lock` file above instead of the DB data file.
+    #[cfg(not(windows))]
+    fs2::FileExt::try_lock_exclusive(&file).map_err(map_lock_error)?;
     let path_meta = path.symlink_metadata()?;
     if !path_meta.is_file() {
         return Err(io::Error::new(
@@ -729,7 +775,23 @@ fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
             ));
         }
     }
-    Ok((file, created))
+    Ok((file, created, lock_file))
+}
+
+fn open_compact_temp(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(WINDOWS_SHARE_ALL)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        open_locked(path, true).map(|(file, _, _)| file)
+    }
 }
 
 fn open_read_only_file(path: &Path) -> io::Result<File> {
@@ -737,6 +799,8 @@ fn open_read_only_file(path: &Path) -> io::Result<File> {
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.share_mode(WINDOWS_SHARE_ALL);
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -890,6 +954,9 @@ impl MutableState {
 struct PackedInner {
     path: Option<PathBuf>,
     read_only: bool,
+    /// Holds the sibling `<path>.lock` exclusive lock on Windows for the lifetime of
+    /// a writable `PackedStorage` (`None` on Unix and for read-only / in-memory stores).
+    _lock_file: Option<File>,
     cipher: Option<PageCipher>,
     sb_cipher: Option<PageCipher>,
     cache: BlockCache,
@@ -3897,6 +3964,7 @@ impl PackedStorage {
         let store = BackingStore::Memory(RwLock::new(Vec::new()));
         let inner = Self::init_new(
             None,
+            None,
             store,
             KeySource::None,
             cache_bytes,
@@ -4907,7 +4975,7 @@ impl PackedStorage {
         // Open and exclusively lock the sibling temp file BEFORE rename so there is zero lock gap.
         let tmp_path = sibling_temp_path(path);
         let _ = std::fs::remove_file(&tmp_path);
-        let (tmp_file, _) = open_locked(&tmp_path, true).map_err(|e| {
+        let tmp_file = open_compact_temp(&tmp_path).map_err(|e| {
             HpqlError::Storage(format!(
                 "failed to create compact temp `{}`: {e}",
                 tmp_path.display()
@@ -5461,11 +5529,11 @@ impl PackedStorage {
         create_if_missing: bool,
         read_only: bool,
     ) -> Result<Self, HpqlError> {
-        let (file, created) = if read_only {
+        let (file, created, lock_file) = if read_only {
             let file = open_read_only_file(path).map_err(|e| {
                 HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
             })?;
-            (file, false)
+            (file, false, None)
         } else {
             open_locked(path, create_if_missing).map_err(|e| {
                 HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
@@ -5479,6 +5547,7 @@ impl PackedStorage {
         let inner = if created {
             let inner = Self::init_new(
                 Some(path.to_path_buf()),
+                lock_file,
                 store,
                 key_source,
                 cache_bytes,
@@ -5494,6 +5563,7 @@ impl PackedStorage {
         } else {
             Self::open_existing(
                 Some(path.to_path_buf()),
+                lock_file,
                 store,
                 key_source,
                 cache_bytes,
@@ -5508,6 +5578,7 @@ impl PackedStorage {
 
     fn init_new(
         path: Option<PathBuf>,
+        lock_file: Option<File>,
         store: BackingStore,
         key_source: KeySource<'_>,
         cache_bytes: usize,
@@ -5557,6 +5628,7 @@ impl PackedStorage {
         Ok(PackedInner {
             path,
             read_only: false,
+            _lock_file: lock_file,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
@@ -5760,6 +5832,7 @@ impl PackedStorage {
     #[allow(clippy::too_many_lines)]
     fn open_existing(
         path: Option<PathBuf>,
+        lock_file: Option<File>,
         store: BackingStore,
         key_source: KeySource<'_>,
         cache_bytes: usize,
@@ -5864,6 +5937,7 @@ impl PackedStorage {
         Ok(PackedInner {
             path,
             read_only,
+            _lock_file: lock_file,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
@@ -6843,6 +6917,48 @@ mod tests {
             assert_eq!(store.get("t", b"z_delta_0039")?, Some(b"d_0039".to_vec()));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn bug15_lock_error_mapping_and_concurrent_reader_with_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Verify Windows sharing/lock error codes (32, 33) and WouldBlock normalize cleanly.
+        for code in [32_i32, 33_i32] {
+            let mapped = map_lock_error(io::Error::from_raw_os_error(code));
+            assert_eq!(mapped.kind(), io::ErrorKind::WouldBlock);
+            assert!(
+                mapped
+                    .to_string()
+                    .contains("database is already open in another process"),
+                "unexpected message: {mapped}"
+            );
+        }
+        let wb = map_lock_error(io::Error::new(io::ErrorKind::WouldBlock, "busy"));
+        assert_eq!(wb.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            wb.to_string()
+                .contains("database is already open in another process")
+        );
+
+        // Concurrent read-only reader must succeed while a writer holds the exclusive lock,
+        // while a second writable open is rejected with "already open in another process".
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bug15_lock.hpqldb");
+        let writer = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, true)?;
+        writer.bulk_put_sorted(vec![(
+            "t".to_owned(),
+            vec![(b"k1".to_vec(), b"v1".to_vec())],
+        )])?;
+
+        let reader = PackedStorage::open_unencrypted_read_only(&path, 1 << 20)?;
+        assert_eq!(reader.get("t", b"k1")?, Some(b"v1".to_vec()));
+
+        let dup = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, false);
+        assert!(
+            matches!(dup, Err(HpqlError::Storage(ref m)) if m.contains("database is already open in another process")),
+            "expected exclusive writer conflict, got {dup:?}"
+        );
         Ok(())
     }
 }

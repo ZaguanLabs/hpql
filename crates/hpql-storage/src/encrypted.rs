@@ -210,7 +210,9 @@ fn lock(file: &File) -> io::Result<()> {
         return Err(invalid("expected a regular database file"));
     }
     fs2::FileExt::try_lock_exclusive(file).map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock {
+        if error.kind() == io::ErrorKind::WouldBlock
+            || matches!(error.raw_os_error(), Some(32 | 33))
+        {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "database is already open (stop hpqld before offline maintenance)",
