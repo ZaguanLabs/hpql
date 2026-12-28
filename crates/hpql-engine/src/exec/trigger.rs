@@ -16,11 +16,7 @@ use super::{
     expr_has_subquery, is_truthy,
 };
 
-fn is_rowid_alias(name: &str) -> bool {
-    name.eq_ignore_ascii_case("rowid")
-        || name.eq_ignore_ascii_case("_rowid_")
-        || name.eq_ignore_ascii_case("oid")
-}
+use hpql_core::is_rowid_alias;
 
 /// Resolves a column reference on `OLD` or `NEW` during trigger execution, including
 /// `SQLite`'s implicit `rowid` / `_rowid_` / `oid` pseudo-column on non-`WITHOUT ROWID` tables.
@@ -36,6 +32,11 @@ fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<V
         return Ok(row.get(&real.name).cloned().unwrap_or(Value::Null));
     }
     if is_rowid_alias(col_name) {
+        if let Some(h) = tbl.hidden_rowid_col()
+            && let Some(v) = row.get(&h.name)
+        {
+            return Ok(v.clone());
+        }
         if !tbl.is_composite_pk()
             && let Ok(pk_col) = Engine::pk_col(tbl)
             && matches!(

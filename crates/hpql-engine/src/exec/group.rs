@@ -8,8 +8,8 @@ use hpql_core::{HpqlError, Row, Value};
 use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
 
 use super::{
-    Engine, Params, QueryResult, RowMap, compare_keys, eval_aggregate_expr, eval_having_expr,
-    heap_bytes, values_equal,
+    AggCtx, CteEnv, Engine, Params, QueryResult, RowMap, Session, compare_keys,
+    eval_aggregate_expr, eval_having_expr, heap_bytes, subquery, values_equal,
 };
 
 /// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
@@ -206,7 +206,7 @@ fn order_key(
     select: &[SelectItem],
     values: &[Value],
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
     // Reuse an aggregate already computed for the SELECT list, including aliases.
     for (i, item) in select.iter().enumerate() {
@@ -222,7 +222,7 @@ fn order_key(
             return Ok(values[i].clone());
         }
     }
-    eval_aggregate_expr(expr, bucket, params)
+    eval_aggregate_expr(expr, bucket, ctx)
 }
 
 // A GROUP BY name may refer to a computed projection, e.g. HOUR(ts) AS label.
@@ -271,10 +271,15 @@ fn grouping_sets<'a>(
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn exec_grouped(
+        &self,
+        session: &Session,
         rows: &[RowMap],
         q: &GetQuery,
         params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
     ) -> Result<QueryResult, HpqlError> {
         let terms = group_terms(rows, q);
         let groups = grouping_sets(
@@ -313,11 +318,20 @@ impl Engine {
                 _ => format!("col_{idx}"),
             })
             .collect();
+        let mut sub_cache = subquery::SubqueryCache::default();
+        let mut ctx = AggCtx {
+            engine: self,
+            session,
+            params,
+            allow_scan,
+            ctes,
+            cache: &mut sub_cache,
+        };
         let mut keyed = Vec::new();
         let mut out_rows = Vec::with_capacity(groups.len());
         for (depth, bucket) in groups {
             if let Some(having_expr) = &q.having
-                && !eval_having_expr(having_expr, &bucket, params)?
+                && !eval_having_expr(having_expr, &bucket, &mut ctx)?
             {
                 continue;
             }
@@ -331,7 +345,7 @@ impl Engine {
                     if terms[depth..].contains(&expr) {
                         Value::Null
                     } else {
-                        eval_aggregate_expr(expr, &bucket, params)?
+                        eval_aggregate_expr(expr, &bucket, &mut ctx)?
                     }
                 } else {
                     Value::Null
@@ -343,7 +357,7 @@ impl Engine {
                 let key = q
                     .order_by
                     .iter()
-                    .map(|term| order_key(&term.expr, &q.select, &values, &bucket, params))
+                    .map(|term| order_key(&term.expr, &q.select, &values, &bucket, &mut ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 keyed.push((key, Row { values }));
             }
@@ -381,9 +395,9 @@ impl Engine {
 pub(super) fn concatenate(
     group: &hpql_lang::ast::GroupConcat,
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
-    let Value::Str(separator) = super::eval_expr(&group.separator, None, params)? else {
+    let Value::Str(separator) = super::eval_expr(&group.separator, None, ctx.params)? else {
         return Err(HpqlError::TypeMismatch {
             expected: "string separator".into(),
             actual: "non-string separator".into(),
@@ -398,12 +412,12 @@ pub(super) fn concatenate(
     )?;
     let mut parts = Vec::with_capacity(n);
     for row in bucket {
-        let Value::Str(part) = super::eval_expr(&group.value, Some(row), params)? else {
+        let Value::Str(part) = ctx.eval_row(&group.value, row)? else {
             continue;
         };
         let keys = order
             .iter()
-            .map(|item| super::eval_expr(&item.expr, Some(row), params))
+            .map(|item| ctx.eval_row(&item.expr, row))
             .collect::<Result<Vec<_>, _>>()?;
         parts.push((keys, part));
     }

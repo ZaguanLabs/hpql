@@ -681,14 +681,7 @@ impl StreamingBulkBatch {
             self.buffered_rows += 1;
             return Ok(());
         }
-        let expected_cols = tb.tbl.columns.len();
-        if vals.len() != expected_cols {
-            return Err(HpqlError::Storage(format!(
-                "positional row for `{}` has {} values, expected {expected_cols}",
-                tb.tbl.name,
-                vals.len()
-            )));
-        }
+        Engine::normalize_positional_row(&tb.tbl, &mut vals)?;
         engine.coerce_positional_row(
             db,
             &tb.tbl,
@@ -2437,7 +2430,11 @@ impl Engine {
                     )));
                 }
             }
-            if table.primary_key_columns.len() > 1 && table.columns.iter().any(|c| c.auto_increment)
+            if table.primary_key_columns.len() > 1
+                && table
+                    .columns
+                    .iter()
+                    .any(|c| c.auto_increment && !Self::is_hidden_rowid_col(c))
             {
                 return Err(HpqlError::Storage(format!(
                     "AUTO_INCREMENT is only supported on a single-column integer PRIMARY KEY on `{}`",
@@ -2515,7 +2512,8 @@ impl Engine {
             )));
         }
         if col.auto_increment {
-            if !col.primary_key {
+            let is_hidden_rowid = Self::is_hidden_rowid_col(col);
+            if !col.primary_key && !is_hidden_rowid {
                 return Err(HpqlError::Storage(format!(
                     "AUTO_INCREMENT column `{}.{}` must be the PRIMARY KEY",
                     table.name, col.name
@@ -3418,6 +3416,7 @@ impl Engine {
         let rows = tbl
             .columns
             .iter()
+            .filter(|c| !c.hidden)
             .map(|c| Row {
                 values: vec![
                     Value::Str(c.name.clone()),
@@ -4945,15 +4944,31 @@ impl Engine {
                 key_val: eval_expr(right, None, params)?,
             });
         }
-        let eq_preds = filter.map_or_else(Vec::new, |f| {
+        let mut eq_preds = filter.map_or_else(Vec::new, |f| {
             collect_eq_predicates(f, &table.name, alias, outer, params)
         });
-        let in_preds = filter.map_or_else(Vec::new, |f| {
+        let mut in_preds = filter.map_or_else(Vec::new, |f| {
             collect_in_predicates(f, &table.name, alias, outer, params)
         });
-        let range_preds = filter.map_or_else(Vec::new, |f| {
+        let mut range_preds = filter.map_or_else(Vec::new, |f| {
             collect_range_predicates(f, &table.name, alias, outer, params)
         });
+        if let Some(rowid_col) = table.rowid_column_name() {
+            let normalize_col = |c: &mut String| {
+                if !table.columns.iter().any(|col| col.name == *c) && hpql_core::is_rowid_alias(c) {
+                    rowid_col.clone_into(c);
+                }
+            };
+            for (c, _) in &mut eq_preds {
+                normalize_col(c);
+            }
+            for (c, _) in &mut in_preds {
+                normalize_col(c);
+            }
+            for (c, _, _) in &mut range_preds {
+                normalize_col(c);
+            }
+        }
         let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys);
         let eq_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
@@ -5914,7 +5929,6 @@ impl Engine {
         ),
         HpqlError,
     > {
-        let expected_cols = tbl.columns.len();
         let count = rows.len();
         let mut data_pairs = FlatKvTable::with_capacity(count, count.saturating_mul(160));
         let mut idx_pairs: Vec<FlatKvTable> = resolved_indexes
@@ -5947,13 +5961,7 @@ impl Engine {
         let mut fts_scratch = fts::FtsDocScratch::default();
 
         for mut vals in rows {
-            if vals.len() != expected_cols {
-                return Err(HpqlError::Storage(format!(
-                    "positional row for `{}` has {} values, expected {expected_cols}",
-                    tbl.name,
-                    vals.len()
-                )));
-            }
+            Self::normalize_positional_row(tbl, &mut vals)?;
             self.coerce_positional_row(db, tbl, pk_indices, &mut vals, &mut max_auto_pk)?;
             pk_buf.clear();
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_buf);
@@ -6446,18 +6454,13 @@ impl Engine {
         let count = rows.len();
         let mut max_auto_pk: Option<i64> = None;
 
-        for vals in rows {
-            if vals.len() != expected_cols {
-                return Err(HpqlError::Storage(format!(
-                    "positional row for `{}` has {} values, expected {expected_cols}",
-                    tbl.name,
-                    vals.len()
-                )));
-            }
+        for mut vals in rows {
+            Self::normalize_positional_row(tbl, &mut vals)?;
             charge(0, expected_cols)?;
             let mut row = RowMap::new();
             let mut pk_inputs: Vec<(&ColumnDef, Option<Value>)> =
                 Vec::with_capacity(pk_indices.len());
+            let mut hidden_rowid_in: Option<(&ColumnDef, Option<Value>)> = None;
             for (i, (col, val)) in tbl.columns.iter().zip(vals).enumerate() {
                 if pk_indices.contains(&i) {
                     let pk_in = if matches!(val, Value::Null)
@@ -6470,13 +6473,30 @@ impl Engine {
                     pk_inputs.push((col, pk_in));
                     continue;
                 }
+                if Self::is_hidden_rowid_col(col) {
+                    let hr_in = if matches!(val, Value::Null) {
+                        None
+                    } else {
+                        Some(val)
+                    };
+                    hidden_rowid_in = Some((col, hr_in));
+                    continue;
+                }
                 let coerced = coerce_value(val, &col.col_type, col.nullable, &col.name)?;
                 row.insert(col.name.clone(), coerced);
             }
             for (pk_col, pk_input) in pk_inputs {
-                if let Some(n) = self.populate_pk(db, tbl, pk_col, pk_input, &mut row)? {
+                if let Some(n) =
+                    self.populate_pk(db, tbl, pk_col, pk_input, &mut row, Some(&mut tx.data))?
+                {
                     max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
                 }
+            }
+            if let Some((hcol, h_in)) = hidden_rowid_in
+                && let Some(n) =
+                    self.populate_pk(db, tbl, hcol, h_in, &mut row, Some(&mut tx.data))?
+            {
+                max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
             }
             let pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
             if has_fk {
@@ -6504,6 +6524,28 @@ impl Engine {
         Ok(count)
     }
 
+    fn is_hidden_rowid_col(col: &ColumnDef) -> bool {
+        col.hidden && col.auto_increment && col.name == hpql_core::HIDDEN_ROWID_COLUMN
+    }
+
+    fn normalize_positional_row(tbl: &TableDef, vals: &mut Vec<Value>) -> Result<(), HpqlError> {
+        let expected_cols = tbl.columns.len();
+        if vals.len() == expected_cols {
+            return Ok(());
+        }
+        if let Some(hidden_idx) = tbl.hidden_rowid_col_index()
+            && vals.len() + 1 == expected_cols
+        {
+            vals.insert(hidden_idx, Value::Null);
+            return Ok(());
+        }
+        Err(HpqlError::Storage(format!(
+            "positional row for `{}` has {} values, expected {expected_cols}",
+            tbl.name,
+            vals.len()
+        )))
+    }
+
     fn coerce_positional_row(
         &self,
         db: &str,
@@ -6513,7 +6555,7 @@ impl Engine {
         max_auto_pk: &mut Option<i64>,
     ) -> Result<(), HpqlError> {
         for (i, col) in tbl.columns.iter().enumerate() {
-            if !pk_indices.contains(&i) {
+            if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {
                 let v = &vals[i];
                 if (col.nullable && matches!(v, Value::Null))
                     || (fast_read::value_matches_col_type(v, &col.col_type)
@@ -6535,7 +6577,7 @@ impl Engine {
                 if col.col_type == ColumnType::Uuid7 {
                     Value::Uuid(Uuid::now_v7())
                 } else {
-                    Value::I64(self.next_sequence_val(db, tbl, None)?)
+                    Value::I64(self.next_sequence_val(db, tbl, None, None)?)
                 }
             } else {
                 let coerced = if fast_read::value_matches_col_type(&raw, &col.col_type)
@@ -6607,13 +6649,7 @@ impl Engine {
 
         let mut pks_to_lock: Vec<Vec<u8>> = Vec::with_capacity(count);
         for mut vals in rows {
-            if vals.len() != expected_cols {
-                return Err(HpqlError::Storage(format!(
-                    "positional row for `{}` has {} values, expected {expected_cols}",
-                    tbl.name,
-                    vals.len()
-                )));
-            }
+            Self::normalize_positional_row(tbl, &mut vals)?;
             charge(0, expected_cols)?;
             self.coerce_positional_row(db, tbl, pk_indices, &mut vals, &mut max_auto_pk)?;
 
@@ -6831,8 +6867,13 @@ impl Engine {
         for mut incoming in raw_rows {
             charge(0, tbl.columns.len())?;
             let mut row = RowMap::new();
+            let mut hidden_rowid_col: Option<&ColumnDef> = None;
             for col in &tbl.columns {
                 if col.primary_key {
+                    continue;
+                }
+                if Self::is_hidden_rowid_col(col) {
+                    hidden_rowid_col = Some(col);
                     continue;
                 }
                 let coerced = input_value(col, incoming.remove(&col.name))?;
@@ -6842,13 +6883,35 @@ impl Engine {
             for &pk_col in &pk_cols {
                 pk_inputs.push((pk_col, incoming.remove(&pk_col.name)));
             }
+            let hidden_rowid_in = hidden_rowid_col.and_then(|hcol| {
+                incoming.remove(&hcol.name).or_else(|| {
+                    let alias = incoming
+                        .keys()
+                        .find(|k| hpql_core::is_rowid_alias(k))
+                        .cloned();
+                    alias.and_then(|k| incoming.remove(&k))
+                })
+            });
             if let Some((unknown, _)) = incoming.into_iter().next() {
                 return Err(HpqlError::Storage(format!(
                     "unknown column `{unknown}` on table `{table_name}`"
                 )));
             }
             for (pk_col, pk_input) in pk_inputs {
-                if let Some(n) = self.populate_pk(db, &tbl, pk_col, pk_input, &mut row)? {
+                if let Some(n) =
+                    self.populate_pk(db, &tbl, pk_col, pk_input, &mut row, Some(&mut tx.data))?
+                {
+                    max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
+                }
+            }
+            if let Some(hcol) = hidden_rowid_col {
+                let h_in = match hidden_rowid_in {
+                    Some(Value::Null) | None => None,
+                    Some(v) => Some(v),
+                };
+                if let Some(n) =
+                    self.populate_pk(db, &tbl, hcol, h_in, &mut row, Some(&mut tx.data))?
+                {
                     max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
                 }
             }
@@ -7066,7 +7129,7 @@ impl Engine {
             if targets.len() != columns.len()
                 || targets
                     .iter()
-                    .any(|name| !seen.insert(name) || !tbl.columns.iter().any(|c| &c.name == name))
+                    .any(|name| !seen.insert(name) || tbl.resolve_column_index(name).is_none())
             {
                 return Err(HpqlError::Storage("invalid PUT source column list".into()));
             }
@@ -7102,16 +7165,28 @@ impl Engine {
             })
         });
         for incoming in literals.into_iter().map(Ok).chain(projected) {
-            if let Some(row) = self.put_row(session, &tbl, q, incoming?, params)? {
-                if affected == 0 && !tbl.is_composite_pk() {
-                    last_insert_id = match row.get(&pk_col.name) {
-                        Some(Value::I64(n)) => Some(*n),
-                        Some(Value::I32(n)) => Some(i64::from(*n)),
-                        _ => None,
+            if let Some(mut row) = self.put_row(session, &tbl, q, incoming?, params)? {
+                if affected == 0 {
+                    let pk_id = if tbl.is_composite_pk() {
+                        None
+                    } else {
+                        match row.get(&pk_col.name) {
+                            Some(Value::I64(n)) => Some(*n),
+                            Some(Value::I32(n)) => Some(i64::from(*n)),
+                            _ => None,
+                        }
                     };
+                    last_insert_id = pk_id.or_else(|| {
+                        tbl.hidden_rowid_col().and_then(|h| match row.get(&h.name) {
+                            Some(Value::I64(n)) => Some(*n),
+                            Some(Value::I32(n)) => Some(i64::from(*n)),
+                            _ => None,
+                        })
+                    });
                 }
                 affected += 1;
                 if !q.returning.is_empty() {
+                    attach_rowid_alias(&tbl, &mut row);
                     charge(row_bytes(&row), 1)?;
                     returned.push(row);
                 }
@@ -7152,6 +7227,7 @@ impl Engine {
         tbl: &TableDef,
         q: &PutQuery,
         mut incoming: RowMap,
+        mut tx_data: Option<&mut hpql_storage::Transaction>,
     ) -> Result<(RowMap, Option<i64>), HpqlError> {
         let pk_cols = Self::pk_cols(tbl)?;
         if let Some(oc) = &q.on_conflict {
@@ -7167,8 +7243,13 @@ impl Engine {
         // Validate and coerce non-PK columns first so malformed rows never consume
         // or advance AUTO_INCREMENT sequences.
         let mut row = RowMap::new();
+        let mut hidden_rowid_col: Option<&ColumnDef> = None;
         for col in &tbl.columns {
             if col.primary_key {
+                continue;
+            }
+            if Self::is_hidden_rowid_col(col) {
+                hidden_rowid_col = Some(col);
                 continue;
             }
             let coerced = input_value(col, incoming.remove(&col.name))?;
@@ -7178,6 +7259,15 @@ impl Engine {
         for &pk_col in &pk_cols {
             pk_inputs.push((pk_col, incoming.remove(&pk_col.name)));
         }
+        let hidden_rowid_in = hidden_rowid_col.and_then(|hcol| {
+            incoming.remove(&hcol.name).or_else(|| {
+                let alias = incoming
+                    .keys()
+                    .find(|k| hpql_core::is_rowid_alias(k))
+                    .cloned();
+                alias.and_then(|k| incoming.remove(&k))
+            })
+        });
         if let Some((unknown, _)) = incoming.into_iter().next() {
             return Err(HpqlError::Storage(format!(
                 "unknown column `{unknown}` on table `{}`",
@@ -7187,7 +7277,18 @@ impl Engine {
 
         let mut explicit_auto_id = None;
         for (pk_col, pk_input) in pk_inputs {
-            if let Some(id) = self.populate_pk(db, tbl, pk_col, pk_input, &mut row)? {
+            if let Some(id) =
+                self.populate_pk(db, tbl, pk_col, pk_input, &mut row, tx_data.as_deref_mut())?
+            {
+                explicit_auto_id = Some(id);
+            }
+        }
+        if let Some(hcol) = hidden_rowid_col {
+            let h_in = match hidden_rowid_in {
+                Some(Value::Null) | None => None,
+                Some(v) => Some(v),
+            };
+            if let Some(id) = self.populate_pk(db, tbl, hcol, h_in, &mut row, tx_data)? {
                 explicit_auto_id = Some(id);
             }
         }
@@ -7203,9 +7304,15 @@ impl Engine {
         incoming: RowMap,
         params: &Params,
     ) -> Result<Option<RowMap>, HpqlError> {
-        let (row, explicit_auto_id) = self.build_put_row(&session.database, tbl, q, incoming)?;
-        let pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
         let db = session.database.clone();
+        let (row, explicit_auto_id) = self.build_put_row(
+            &db,
+            tbl,
+            q,
+            incoming,
+            session.tx.as_mut().map(|t| &mut t.data),
+        )?;
+        let pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
         // A single-row upsert can be the first locking operation of a
         // transaction (e.g. allocating an issue number). Wait before reading
         // the counter. Never replace a snapshot containing reads or writes.
@@ -7418,13 +7525,14 @@ impl Engine {
         pk_col: &ColumnDef,
         pk_input: Option<Value>,
         row: &mut RowMap,
+        tx_data: Option<&mut hpql_storage::Transaction>,
     ) -> Result<Option<i64>, HpqlError> {
         let (coerced, explicit_auto_id) = match pk_input {
             None => {
                 let generated = if pk_col.col_type == ColumnType::Uuid7 {
                     Some(Value::Uuid(Uuid::now_v7()))
                 } else if pk_col.auto_increment {
-                    let next_id = self.next_sequence_val(db, tbl, None)?;
+                    let next_id = self.next_sequence_val(db, tbl, None, tx_data)?;
                     Some(Value::I64(next_id))
                 } else {
                     None
@@ -7751,16 +7859,56 @@ impl Engine {
         if let Some(source) = &q.derived {
             let top_n = extract_top_n_window_hint(q.filter.as_ref(), &source.query.select, params);
             let hint_ref = top_n.as_ref().map(|(a, k)| (a.as_str(), *k));
+            let derived_outer = if source.counters.is_empty() {
+                outer_row
+            } else {
+                None
+            };
             let input = self.exec_get_with_context(
                 session,
                 &source.query,
-                None,
+                derived_outer,
                 params,
                 effective_scan,
                 ctes,
                 hint_ref,
             )?;
-            return derived::execute(input, q, &source.counters, params);
+            let needs_general_cte = source.counters.is_empty()
+                && (!q.joins.is_empty()
+                    || q.filter.as_ref().is_some_and(expr_has_subquery)
+                    || q.select.iter().any(|item| {
+                        matches!(item, SelectItem::TableStar(_))
+                            || matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr))
+                    }));
+            if needs_general_cte {
+                let QueryResult::Rows { columns, rows, .. } = input else {
+                    return Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: "expected derived rows".to_owned(),
+                    });
+                };
+                let cte = compose::MaterializedCte::new(columns, rows);
+                return self.exec_cte_query(
+                    session,
+                    q,
+                    &cte,
+                    outer_row,
+                    params,
+                    effective_scan,
+                    ctes,
+                    top_n_hint,
+                );
+            }
+            return derived::execute(
+                self,
+                session,
+                input,
+                q,
+                &source.counters,
+                params,
+                effective_scan,
+                ctes,
+            );
         }
         if let Some(tf) = &q.table_func {
             let cte = if tf.name.eq_ignore_ascii_case("fts_match") {
@@ -7838,6 +7986,11 @@ impl Engine {
         } else {
             self.fetch_candidates(session, &tbl, &plan, Some(q), outer_row.is_none(), params)?
         };
+        if tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
+            for r in &mut rows {
+                attach_rowid_alias(&tbl, r);
+            }
+        }
 
         if let Some(outer) = outer_row {
             join::restrict_links(q, outer, &mut rows)?;
@@ -7906,7 +8059,7 @@ impl Engine {
             if q.for_update {
                 self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
             }
-            return Self::exec_grouped(&rows, q, params);
+            return self.exec_grouped(session, &rows, q, params, effective_scan, ctes);
         }
 
         let win_select = if has_window_functions(&q.select) {
@@ -8217,12 +8370,24 @@ impl Engine {
             Ok((cte.columns.clone(), maps))
         } else {
             let right_tbl = self.session_table(session, &session.database, &join.table)?;
-            let cols = right_tbl.columns.iter().map(|c| c.name.clone()).collect();
+            let cols = right_tbl
+                .columns
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| c.name.clone())
+                .collect();
             let view = session.view(self);
             if let Some((left, right)) = equality {
-                if let Some(rows) =
+                if let Some(mut rows) =
                     join::candidates(view, &session.database, &right_tbl, left_rows, left, right)?
                 {
+                    if right_tbl.hidden_rowid_col().is_none()
+                        && right_tbl.rowid_column_name().is_some()
+                    {
+                        for r in &mut rows {
+                            attach_rowid_alias(&right_tbl, r);
+                        }
+                    }
                     return Ok((cols, rows));
                 }
                 if !allow_scan
@@ -8243,7 +8408,12 @@ impl Engine {
                     hint: "add an indexed equijoin predicate or use explicit `SCAN`".to_owned(),
                 });
             }
-            let r = Self::scan_table_rows(view, &session.database, &right_tbl)?;
+            let mut r = Self::scan_table_rows(view, &session.database, &right_tbl)?;
+            if right_tbl.hidden_rowid_col().is_none() && right_tbl.rowid_column_name().is_some() {
+                for row in &mut r {
+                    attach_rowid_alias(&right_tbl, row);
+                }
+            }
             Ok((cols, r))
         }
     }
@@ -9013,7 +9183,7 @@ impl Engine {
             for (idx, item) in select.iter().enumerate() {
                 match item {
                     SelectItem::Star => {
-                        for col in &tbl.columns {
+                        for col in tbl.columns.iter().filter(|c| !c.hidden) {
                             let v = r
                                 .get(&format!("{base_qual}.{}", col.name))
                                 .or_else(|| r.get(&col.name))
@@ -9046,7 +9216,7 @@ impl Engine {
                                 vals.push(v);
                             }
                         } else if qual == base_qual || (alias.is_none() && qual == &tbl.name) {
-                            for col in &tbl.columns {
+                            for col in tbl.columns.iter().filter(|c| !c.hidden) {
                                 let v = r
                                     .get(&format!("{base_qual}.{}", col.name))
                                     .or_else(|| r.get(&col.name))
@@ -9271,17 +9441,41 @@ impl Engine {
         } else {
             self.incoming_fks_map_for_session(session, &session.database)?
         };
+        let filter_has_subq = expr_has_subquery(&q.filter);
+        let need_int_pk_rowid =
+            tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some();
         for old in candidates {
-            if !self.eval_filter_with_ctes(
-                session,
-                &tbl,
-                &q.filter,
-                &old,
-                params,
-                q.allow_scan,
-                None,
-                &ctes,
-            )? {
+            let matched = if filter_has_subq || need_int_pk_rowid {
+                let mut eval_row = old.clone();
+                if need_int_pk_rowid {
+                    attach_rowid_alias(&tbl, &mut eval_row);
+                }
+                if filter_has_subq {
+                    qualify_base_rows(std::slice::from_mut(&mut eval_row), &tbl.name, None, None)?;
+                }
+                self.eval_filter_with_ctes(
+                    session,
+                    &tbl,
+                    &q.filter,
+                    &eval_row,
+                    params,
+                    q.allow_scan,
+                    None,
+                    &ctes,
+                )?
+            } else {
+                self.eval_filter_with_ctes(
+                    session,
+                    &tbl,
+                    &q.filter,
+                    &old,
+                    params,
+                    q.allow_scan,
+                    None,
+                    &ctes,
+                )?
+            };
+            if !matched {
                 continue;
             }
             let pk_bytes = Self::encode_pk_from_row(&tbl, &old)?;
@@ -9361,6 +9555,11 @@ impl Engine {
                 last_insert_id,
             })
         } else {
+            if need_int_pk_rowid {
+                for r in &mut updated_rows {
+                    attach_rowid_alias(&tbl, r);
+                }
+            }
             if q.returning.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             ) {
@@ -10310,17 +10509,41 @@ impl Engine {
             self.incoming_fks_map_for_session(session, &session.database)?
         };
         let db = session.database.clone();
+        let filter_has_subq = expr_has_subquery(&q.filter);
+        let need_int_pk_rowid =
+            tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some();
         for row in candidates {
-            if !self.eval_filter_with_ctes(
-                session,
-                &tbl,
-                &q.filter,
-                &row,
-                params,
-                q.allow_scan,
-                None,
-                &ctes,
-            )? {
+            let matched = if filter_has_subq || need_int_pk_rowid {
+                let mut eval_row = row.clone();
+                if need_int_pk_rowid {
+                    attach_rowid_alias(&tbl, &mut eval_row);
+                }
+                if filter_has_subq {
+                    qualify_base_rows(std::slice::from_mut(&mut eval_row), &tbl.name, None, None)?;
+                }
+                self.eval_filter_with_ctes(
+                    session,
+                    &tbl,
+                    &q.filter,
+                    &eval_row,
+                    params,
+                    q.allow_scan,
+                    None,
+                    &ctes,
+                )?
+            } else {
+                self.eval_filter_with_ctes(
+                    session,
+                    &tbl,
+                    &q.filter,
+                    &row,
+                    params,
+                    q.allow_scan,
+                    None,
+                    &ctes,
+                )?
+            };
+            if !matched {
                 continue;
             }
             if !tbl.triggers.is_empty()
@@ -10369,6 +10592,11 @@ impl Engine {
                 last_insert_id: None,
             })
         } else {
+            if need_int_pk_rowid {
+                for r in &mut deleted {
+                    attach_rowid_alias(&tbl, r);
+                }
+            }
             if q.returning.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             ) {
@@ -11042,6 +11270,16 @@ fn charge_decompression(bytes: &[u8]) -> Result<(), HpqlError> {
     Ok(())
 }
 
+pub(super) fn attach_rowid_alias(tbl: &TableDef, map: &mut RowMap) {
+    if tbl.hidden_rowid_col().is_none()
+        && let Some(real_col) = tbl.rowid_column_name()
+        && !map.contains_key("rowid")
+        && let Some(v) = map.get(real_col).cloned()
+    {
+        map.insert("rowid".to_owned(), v);
+    }
+}
+
 fn hydrate_positional_row(tbl: &TableDef, vals: Vec<Value>) -> RowMap {
     let mut map = RowMap::new();
     let mut iter = vals.into_iter();
@@ -11614,7 +11852,7 @@ fn select_column_names(
     for (i, item) in select.iter().enumerate() {
         match item {
             SelectItem::Star => {
-                for c in &tbl.columns {
+                for c in tbl.columns.iter().filter(|c| !c.hidden) {
                     charge(24 + c.name.len(), 1)?;
                     cols.push(c.name.clone());
                 }
@@ -11635,7 +11873,7 @@ fn select_column_names(
                         cols.push(c.clone());
                     }
                 } else if qual == base_qual || (alias.is_none() && qual == &tbl.name) {
-                    for c in &tbl.columns {
+                    for c in tbl.columns.iter().filter(|c| !c.hidden) {
                         charge(24 + c.name.len(), 1)?;
                         cols.push(c.name.clone());
                     }
@@ -11665,7 +11903,7 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
             Expr::GroupConcat(_) => true,
             // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
             Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
-                "COUNT" | "SUM" | "AVG" => true,
+                "COUNT" | "SUM" | "AVG" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => true,
                 "MIN" | "MAX" if args.len() <= 1 => true,
                 _ => args.iter().any(aggregate),
             },
@@ -11689,14 +11927,62 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
         .any(|item| matches!(item, SelectItem::Expr { expr, .. } if aggregate(expr)))
 }
 
-fn eval_having_expr(expr: &Expr, bucket: &[&RowMap], params: &Params) -> Result<bool, HpqlError> {
-    Ok(is_truthy(&eval_aggregate_expr(expr, bucket, params)?))
+struct AggCtx<'a> {
+    engine: &'a Engine,
+    session: &'a Session,
+    params: &'a Params,
+    allow_scan: bool,
+    ctes: &'a CteEnv,
+    cache: &'a mut subquery::SubqueryCache,
+}
+
+impl AggCtx<'_> {
+    fn eval_row(&mut self, expr: &Expr, row: &RowMap) -> Result<Value, HpqlError> {
+        if expr_has_subquery(expr) {
+            self.engine.eval_expr_with_subquery_and_ctes(
+                self.session,
+                expr,
+                row,
+                self.params,
+                self.allow_scan,
+                Some(&mut *self.cache),
+                self.ctes,
+            )
+        } else {
+            eval_expr(expr, Some(row), self.params)
+        }
+    }
+
+    fn eval_opt_row(&mut self, expr: &Expr, row: Option<&RowMap>) -> Result<Value, HpqlError> {
+        if expr_has_subquery(expr) {
+            let empty = RowMap::new();
+            self.engine.eval_expr_with_subquery_and_ctes(
+                self.session,
+                expr,
+                row.unwrap_or(&empty),
+                self.params,
+                self.allow_scan,
+                Some(&mut *self.cache),
+                self.ctes,
+            )
+        } else {
+            eval_expr(expr, row, self.params)
+        }
+    }
+}
+
+fn eval_having_expr(
+    expr: &Expr,
+    bucket: &[&RowMap],
+    ctx: &mut AggCtx<'_>,
+) -> Result<bool, HpqlError> {
+    Ok(is_truthy(&eval_aggregate_expr(expr, bucket, ctx)?))
 }
 
 fn eval_aggregate_expr(
     expr: &Expr,
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
     charge(0, 1)?;
     match expr {
@@ -11704,18 +11990,14 @@ fn eval_aggregate_expr(
             .first()
             .map_or(Value::Null, |r| resolve_col(c, Some(r)))),
         Expr::Binary { left, op, right } => eval_binary_with(left, *op, right, &mut |e| {
-            eval_aggregate_expr(e, bucket, params)
+            eval_aggregate_expr(e, bucket, ctx)
         }),
-        Expr::Not(inner) => match eval_aggregate_expr(inner, bucket, params)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            other => Err(HpqlError::TypeMismatch {
-                expected: "bool".to_owned(),
-                actual: format!("{other:?}"),
-            }),
+        Expr::Not(inner) => match as_tribool(&eval_aggregate_expr(inner, bucket, ctx)?) {
+            Some(b) => Ok(Value::Bool(!b)),
+            None => Ok(Value::Null),
         },
         Expr::IsNull { expr, negated } => {
-            let is_null = matches!(eval_aggregate_expr(expr, bucket, params)?, Value::Null);
+            let is_null = matches!(eval_aggregate_expr(expr, bucket, ctx)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::InList {
@@ -11723,9 +12005,9 @@ fn eval_aggregate_expr(
             list,
             negated,
         } => {
-            let lhs = eval_aggregate_expr(expr, bucket, params)?;
+            let lhs = eval_aggregate_expr(expr, bucket, ctx)?;
             eval_in_list_with(&lhs, list, *negated, &mut |item| {
-                eval_aggregate_expr(item, bucket, params)
+                eval_aggregate_expr(item, bucket, ctx)
             })
         }
         Expr::Case {
@@ -11733,47 +12015,48 @@ fn eval_aggregate_expr(
             else_expr,
         } => {
             for (cond, result) in branches {
-                if is_truthy(&eval_aggregate_expr(cond, bucket, params)?) {
-                    return eval_aggregate_expr(result, bucket, params);
+                if is_truthy(&eval_aggregate_expr(cond, bucket, ctx)?) {
+                    return eval_aggregate_expr(result, bucket, ctx);
                 }
             }
             match else_expr {
-                Some(fallback) => eval_aggregate_expr(fallback, bucket, params),
+                Some(fallback) => eval_aggregate_expr(fallback, bucket, ctx),
                 None => Ok(Value::Null),
             }
         }
-        Expr::GroupConcat(group) => group::concatenate(group, bucket, params),
+        Expr::GroupConcat(group) => group::concatenate(group, bucket, ctx),
         Expr::FuncCall {
             name,
             distinct,
             args,
-        } => eval_aggregate_func(expr, name, *distinct, args, bucket, params),
+        } => eval_aggregate_func(expr, name, *distinct, args, bucket, ctx),
         _ => {
             let first = bucket.first().copied();
-            eval_expr(expr, first, params)
+            ctx.eval_opt_row(expr, first)
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_aggregate_func(
     expr: &Expr,
     name: &str,
     distinct: bool,
     args: &[Expr],
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
     match name.to_ascii_uppercase().as_str() {
-        "COALESCE" | "IFNULL" => {
-            first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, params))
-        }
-        "ROUND" => crate::eval::eval_round(args, |arg| eval_aggregate_expr(arg, bucket, params)),
-        "COUNT" => eval_count_aggregate(distinct, args, bucket, params),
-        "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, params),
+        "COALESCE" | "IFNULL" => first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, ctx)),
+        "ROUND" => crate::eval::eval_round(args, |arg| eval_aggregate_expr(arg, bucket, ctx)),
+        "COUNT" => eval_count_aggregate(distinct, args, bucket, ctx),
+        "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, ctx),
+        "JSON_GROUP_ARRAY" => eval_json_group_array_aggregate(distinct, args, bucket, ctx),
+        "JSON_GROUP_OBJECT" => eval_json_group_object_aggregate(args, bucket, ctx),
         "MIN" | "MAX" if args.len() >= 2 => {
             let mut best: Option<Value> = None;
             for arg in args {
-                let v = eval_aggregate_expr(arg, bucket, params)?;
+                let v = eval_aggregate_expr(arg, bucket, ctx)?;
                 if matches!(v, Value::Null) {
                     return Ok(Value::Null);
                 }
@@ -11799,7 +12082,7 @@ fn eval_aggregate_func(
             })?;
             let mut best: Option<Value> = None;
             for r in bucket {
-                let v = eval_expr(arg, Some(r), params)?;
+                let v = ctx.eval_row(arg, r)?;
                 if matches!(v, Value::Null) {
                     continue;
                 }
@@ -11823,7 +12106,7 @@ fn eval_aggregate_func(
                 offset: 0,
                 message: format!("{name}() expects 1 argument"),
             })?;
-            match eval_aggregate_expr(arg, bucket, params)? {
+            match eval_aggregate_expr(arg, bucket, ctx)? {
                 Value::Str(s) => {
                     charge(s.len().saturating_mul(3), 1)?;
                     if name.eq_ignore_ascii_case("LOWER") {
@@ -11840,16 +12123,85 @@ fn eval_aggregate_func(
         }
         _ => {
             let first = bucket.first().copied();
-            eval_expr(expr, first, params)
+            ctx.eval_opt_row(expr, first)
         }
     }
+}
+
+fn eval_json_group_array_aggregate(
+    distinct: bool,
+    args: &[Expr],
+    bucket: &[&RowMap],
+    ctx: &mut AggCtx<'_>,
+) -> Result<Value, HpqlError> {
+    let [arg] = args else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "json_group_array() expects 1 argument".to_owned(),
+        });
+    };
+    let mut seen = distinct.then(std::collections::HashSet::new);
+    let mut seen_null = false;
+    let mut arr = Vec::with_capacity(bucket.len());
+    for r in bucket {
+        let v = ctx.eval_row(arg, r)?;
+        if let Some(ref mut set) = seen {
+            if matches!(v, Value::Null) {
+                if seen_null {
+                    continue;
+                }
+                seen_null = true;
+            } else {
+                charge(64, 1)?;
+                if let Some(key) = group::DistinctValue::new(v.clone())
+                    && !set.insert(key)
+                {
+                    continue;
+                }
+            }
+        }
+        charge(32, 1)?;
+        arr.push(crate::eval::hpql_to_json_value(&v)?);
+    }
+    crate::eval::serialize_json_value(&serde_json::Value::Array(arr))
+}
+
+fn eval_json_group_object_aggregate(
+    args: &[Expr],
+    bucket: &[&RowMap],
+    ctx: &mut AggCtx<'_>,
+) -> Result<Value, HpqlError> {
+    let [key_expr, val_expr] = args else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "json_group_object() expects 2 arguments".to_owned(),
+        });
+    };
+    let mut map = serde_json::Map::with_capacity(bucket.len());
+    for r in bucket {
+        let k = ctx.eval_row(key_expr, r)?;
+        let key_str = match k {
+            Value::Null => continue,
+            Value::Str(s) | Value::Json(s) => s,
+            Value::I32(n) => n.to_string(),
+            Value::I64(n) | Value::Timestamp(n) => n.to_string(),
+            Value::F64(f) => f.to_string(),
+            Value::Bool(b) => if b { "1" } else { "0" }.to_owned(),
+            Value::Uuid(u) => u.to_string(),
+            other => format!("{other:?}"),
+        };
+        let v = ctx.eval_row(val_expr, r)?;
+        charge(key_str.len() + 32, 1)?;
+        map.insert(key_str, crate::eval::hpql_to_json_value(&v)?);
+    }
+    crate::eval::serialize_json_value(&serde_json::Value::Object(map))
 }
 
 fn eval_count_aggregate(
     distinct: bool,
     args: &[Expr],
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
     let Some(arg) = args.first() else {
         return Ok(Value::I64(i64::try_from(bucket.len()).unwrap_or(0)));
@@ -11861,7 +12213,7 @@ fn eval_count_aggregate(
         let mut seen = std::collections::HashSet::with_capacity(bucket.len().min(1024));
         let mut count = 0_i64;
         for r in bucket {
-            let v = eval_expr(arg, Some(r), params)?;
+            let v = ctx.eval_row(arg, r)?;
             if matches!(v, Value::Null) {
                 continue;
             }
@@ -11879,7 +12231,7 @@ fn eval_count_aggregate(
     }
     let mut count = 0_i64;
     for r in bucket {
-        if !matches!(eval_expr(arg, Some(r), params)?, Value::Null) {
+        if !matches!(ctx.eval_row(arg, r)?, Value::Null) {
             count += 1;
         }
     }
@@ -11891,7 +12243,7 @@ fn eval_sum_avg_aggregate(
     distinct: bool,
     args: &[Expr],
     bucket: &[&RowMap],
-    params: &Params,
+    ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
     let arg = args.first().ok_or_else(|| HpqlError::Syntax {
         offset: 0,
@@ -11904,7 +12256,7 @@ fn eval_sum_avg_aggregate(
     let mut floating = None;
     let mut count = 0_u64;
     for r in bucket {
-        let val = match eval_expr(arg, Some(r), params)? {
+        let val = match ctx.eval_row(arg, r)? {
             Value::Bool(v) => Value::I64(i64::from(v)),
             other => other,
         };
@@ -12583,8 +12935,8 @@ pub(crate) fn validate_deterministic_row_expr(
                         tbl.name
                     )));
                 }
-                "count" | "sum" | "avg" | "group_concat" | "row_number" | "rank" | "dense_rank"
-                | "lag" | "lead" => {
+                "count" | "sum" | "avg" | "group_concat" | "json_group_array"
+                | "json_group_object" | "row_number" | "rank" | "dense_rank" | "lag" | "lead" => {
                     return Err(HpqlError::Storage(format!(
                         "aggregate/window function `{name}()` is not allowed in {context} on `{}`",
                         tbl.name

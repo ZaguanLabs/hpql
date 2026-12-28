@@ -160,6 +160,7 @@ fn check_query(engine: &Engine, db: &str, q: &GetQuery, scopes: &mut Vec<LocalSc
                     primary_key: false,
                     auto_increment: false,
                     unique: false,
+                    hidden: false,
                     default_value: None,
                     foreign_key: None,
                 })

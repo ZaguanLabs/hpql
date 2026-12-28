@@ -1448,7 +1448,7 @@ fn col_pos(tbl: &TableDef, q: &GetQuery, col: &hpql_lang::ast::ColRef) -> Option
     if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, q.alias.as_deref()) {
         return None;
     }
-    tbl.columns.iter().position(|c| c.name == col.name)
+    tbl.resolve_column_index(&col.name)
 }
 
 fn compile_projection(tbl: &TableDef, q: &GetQuery) -> Option<ProjectionSpec> {
@@ -1461,6 +1461,9 @@ fn compile_projection(tbl: &TableDef, q: &GetQuery) -> Option<ProjectionSpec> {
         match item {
             SelectItem::Star => {
                 for (i, c) in tbl.columns.iter().enumerate() {
+                    if c.hidden {
+                        continue;
+                    }
                     columns.push(c.name.clone());
                     indices.push(i);
                     if !seen.insert(i) {
@@ -1473,6 +1476,9 @@ fn compile_projection(tbl: &TableDef, q: &GetQuery) -> Option<ProjectionSpec> {
                     return None;
                 }
                 for (i, c) in tbl.columns.iter().enumerate() {
+                    if c.hidden {
+                        continue;
+                    }
                     columns.push(c.name.clone());
                     indices.push(i);
                     if !seen.insert(i) {
@@ -1947,7 +1953,7 @@ fn col_pos_unaliased(tbl: &TableDef, col: &hpql_lang::ast::ColRef) -> Option<usi
     if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, None) {
         return None;
     }
-    tbl.columns.iter().position(|c| c.name == col.name)
+    tbl.resolve_column_index(&col.name)
 }
 
 #[allow(clippy::too_many_lines)]

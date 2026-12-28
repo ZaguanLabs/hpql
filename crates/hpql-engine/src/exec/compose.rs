@@ -22,7 +22,7 @@ use super::{
 
 /// Hard maximum recursion depth for `WITH RECURSIVE` CTEs so runaway cycles fail closed
 /// deterministically even under generous memory budgets.
-const MAX_RECURSIVE_CTE_DEPTH: usize = 1_000;
+const MAX_RECURSIVE_CTE_DEPTH: usize = 100_000;
 
 /// Materialized result of a single CTE binding.
 #[derive(Clone, Debug)]
@@ -1144,7 +1144,14 @@ impl Engine {
                 continue;
             }
 
-            if cte.query.set_ops.len() != 1 {
+            let mut base_check = cte.query.clone();
+            base_check.set_ops.clear();
+            let rec_start = cte
+                .query
+                .set_ops
+                .iter()
+                .position(|b| query_references_table(&b.query, &cte.name));
+            let Some(rec_start) = rec_start else {
                 return Err(HpqlError::Syntax {
                     offset: 0,
                     message: format!(
@@ -1152,9 +1159,18 @@ impl Engine {
                         cte.name
                     ),
                 });
+            };
+            if query_references_table(&base_check, &cte.name) {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!(
+                        "recursive CTE `{}` anchor term cannot reference `{}`",
+                        cte.name, cte.name
+                    ),
+                });
             }
             let mut anchor_q = cte.query.clone();
-            let rec_branch = anchor_q.set_ops.remove(0);
+            let rec_branches: Vec<_> = anchor_q.set_ops.drain(rec_start..).collect();
             anchor_q.set_order_by.clear();
             anchor_q.set_limit = None;
             anchor_q.set_limit_expr = None;
@@ -1174,7 +1190,7 @@ impl Engine {
                 ));
             };
             let columns = rename_cte_columns(cte, anchor_cols)?;
-            let dedup = rec_branch.op == SetOpKind::Union;
+            let dedup = rec_branches.iter().any(|b| b.op == SetOpKind::Union);
             let mut seen: HashSet<PartitionKey> = HashSet::new();
             let mut all_rows: Vec<Row> = Vec::new();
             let mut working: Vec<Row> = Vec::new();
@@ -1204,46 +1220,48 @@ impl Engine {
                         std::mem::take(&mut working),
                     )),
                 );
-                let QueryResult::Rows {
-                    columns: rec_cols,
-                    rows: rec_rows,
-                    ..
-                } = self.exec_get_with_context(
-                    session,
-                    &rec_branch.query,
-                    outer_row,
-                    params,
-                    allow_scan,
-                    &iter_env,
-                    None,
-                )?
-                else {
-                    return Err(HpqlError::Storage(
-                        "recursive CTE term did not return rows".into(),
-                    ));
-                };
-                if rec_cols.len() != columns.len() {
-                    return Err(HpqlError::Syntax {
-                        offset: 0,
-                        message: format!(
-                            "recursive CTE `{}` branch column count mismatch: anchor has {}, recursive term has {}",
-                            cte.name,
-                            columns.len(),
-                            rec_cols.len()
-                        ),
-                    });
-                }
-                for row in rec_rows {
-                    charge_row_values(&row)?;
-                    if dedup {
-                        let key = PartitionKey(row.values.clone());
-                        charge(64 + row.values.len() * 32, 1)?;
-                        if !seen.insert(key) {
-                            continue;
-                        }
+                for rec_branch in &rec_branches {
+                    let QueryResult::Rows {
+                        columns: rec_cols,
+                        rows: rec_rows,
+                        ..
+                    } = self.exec_get_with_context(
+                        session,
+                        &rec_branch.query,
+                        outer_row,
+                        params,
+                        allow_scan,
+                        &iter_env,
+                        None,
+                    )?
+                    else {
+                        return Err(HpqlError::Storage(
+                            "recursive CTE term did not return rows".into(),
+                        ));
+                    };
+                    if rec_cols.len() != columns.len() {
+                        return Err(HpqlError::Syntax {
+                            offset: 0,
+                            message: format!(
+                                "recursive CTE `{}` branch column count mismatch: anchor has {}, recursive term has {}",
+                                cte.name,
+                                columns.len(),
+                                rec_cols.len()
+                            ),
+                        });
                     }
-                    working.push(row.clone());
-                    all_rows.push(row);
+                    for row in rec_rows {
+                        charge_row_values(&row)?;
+                        if dedup {
+                            let key = PartitionKey(row.values.clone());
+                            charge(64 + row.values.len() * 32, 1)?;
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                        }
+                        working.push(row.clone());
+                        all_rows.push(row);
+                    }
                 }
             }
             if !working.is_empty() {
@@ -1455,7 +1473,7 @@ impl Engine {
         }
 
         if !q.group_by.is_empty() || has_aggregates(&q.select) {
-            return Self::exec_grouped(&rows, q, params);
+            return self.exec_grouped(session, &rows, q, params, allow_scan, ctes);
         }
 
         let effective_select = if has_window_functions(&q.select) {

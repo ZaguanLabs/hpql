@@ -814,6 +814,7 @@ impl<'a> Parser<'a> {
         let mut primary_key = false;
         let mut auto_increment = false;
         let mut unique = false;
+        let mut hidden = false;
         let mut foreign_key = None;
         let mut default_value = None;
 
@@ -825,6 +826,8 @@ impl<'a> Parser<'a> {
                 auto_increment = true;
             } else if self.eat_kw("UNIQUE") {
                 unique = true;
+            } else if self.eat_kw("HIDDEN") {
+                hidden = true;
             } else if self.eat_kw("DEFAULT") {
                 if default_value.is_some() {
                     return Err(self.err("duplicate DEFAULT"));
@@ -846,6 +849,7 @@ impl<'a> Parser<'a> {
             primary_key,
             auto_increment,
             unique,
+            hidden,
             foreign_key,
             default_value,
         })

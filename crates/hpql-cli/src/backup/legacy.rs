@@ -57,6 +57,7 @@ impl From<OldCatalog> for Catalog {
                         primary_key: c.primary_key,
                         auto_increment: c.auto_increment,
                         unique: c.unique,
+                        hidden: false,
                         foreign_key: c.foreign_key,
                         default_value: None,
                     })

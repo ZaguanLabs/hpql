@@ -12,6 +12,9 @@ use super::{Catalog, Engine};
 const RESERVATION: i64 = 64;
 
 fn pk_max_for_table(table: &TableDef) -> Result<i64, HpqlError> {
+    if table.hidden_rowid_col().is_some() {
+        return Ok(i64::MAX);
+    }
     match Engine::pk_col(table)?.col_type {
         ColumnType::I16 => Ok(i64::from(i16::MAX)),
         ColumnType::U32 => Ok(i64::from(u32::MAX)),
@@ -97,6 +100,7 @@ impl Engine {
         db: &str,
         table: &TableDef,
         advance_to: Option<i64>,
+        tx_data: Option<&mut hpql_storage::Transaction>,
     ) -> Result<i64, HpqlError> {
         let max = pk_max_for_table(table)?;
         let key = (db.to_owned(), table.name.clone());
@@ -159,7 +163,16 @@ impl Engine {
             .expect("database checked above")
             .sequences
             .insert(table.name.clone(), ceiling);
+        let rev_before = tx_data
+            .as_deref()
+            .and_then(hpql_storage::Transaction::live_revision);
         next.save(self.storage.as_ref())?;
+        if let (Some(tx), Some(before)) = (tx_data, rev_before)
+            && let Some(after) = tx.live_revision()
+            && after == before.saturating_add(1)
+        {
+            tx.advance_pinned_revision(before, after);
+        }
         *catalog = next;
         ranges.0.insert(key, Range { issued, ceiling });
         Ok(issued)

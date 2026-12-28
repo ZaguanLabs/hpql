@@ -208,6 +208,18 @@ impl ColumnDefault {
     }
 }
 
+/// Name of the internal hidden monotonic rowid column synthesized for non-integer PK tables.
+pub const HIDDEN_ROWID_COLUMN: &str = "__hpql_rowid";
+
+/// Returns `true` when `name` is one of `SQLite`'s implicit rowid aliases
+/// (`rowid`, `_rowid_`, or `oid`, ASCII case-insensitive).
+#[must_use]
+pub fn is_rowid_alias(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
 /// Column definition within a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -219,6 +231,11 @@ pub struct ColumnDef {
     #[serde(default)]
     pub auto_increment: bool,
     pub unique: bool,
+    /// When `true`, the column is hidden from `SELECT *`, `PRAGMA table_info`,
+    /// `SHOW COLUMNS`, and positional `INSERT` column expansion (used for `SQLite`'s
+    /// internal monotonic `rowid` on non-integer primary key tables).
+    #[serde(default)]
+    pub hidden: bool,
     pub foreign_key: Option<ForeignKeyDef>,
     #[serde(default)]
     pub default_value: Option<ColumnDefault>,
@@ -386,6 +403,74 @@ impl TableDef {
         } else {
             self.primary_key_columns.len() > 1
         }
+    }
+
+    /// Returns the internal hidden monotonic `rowid` column if this table defines one.
+    #[must_use]
+    pub fn hidden_rowid_col(&self) -> Option<&ColumnDef> {
+        self.columns
+            .iter()
+            .find(|c| c.hidden && c.name == HIDDEN_ROWID_COLUMN)
+    }
+
+    /// Returns the positional index of the internal hidden monotonic `rowid` column, if present.
+    #[must_use]
+    pub fn hidden_rowid_col_index(&self) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.hidden && c.name == HIDDEN_ROWID_COLUMN)
+    }
+
+    /// Returns the backing column name for `SQLite`'s implicit `rowid` pseudo-column
+    /// (either `__hpql_rowid` or a single-column integer primary key), or `None` when
+    /// the table has no integer rowid backing (e.g. `WITHOUT ROWID` or legacy table).
+    #[must_use]
+    pub fn rowid_column_name(&self) -> Option<&str> {
+        if let Some(h) = self.hidden_rowid_col() {
+            return Some(h.name.as_str());
+        }
+        if !self.is_composite_pk() {
+            let pk_idx = self.pk_col_indices();
+            if let [idx] = pk_idx.as_slice()
+                && let Some(pk) = self.columns.get(*idx)
+                && matches!(
+                    pk.col_type,
+                    ColumnType::I16 | ColumnType::I32 | ColumnType::I64 | ColumnType::U32
+                )
+            {
+                return Some(pk.name.as_str());
+            }
+        }
+        None
+    }
+
+    /// Resolves a column name to its canonical backing column name in `self.columns`,
+    /// mapping `SQLite` rowid aliases (`rowid`, `_rowid_`, `oid`) to the backing column
+    /// when not shadowed by a user-defined column.
+    #[must_use]
+    pub fn resolve_column_name(&self, name: &str) -> Option<&str> {
+        if let Some(c) = self.columns.iter().find(|c| c.name == name) {
+            return Some(c.name.as_str());
+        }
+        if is_rowid_alias(name) {
+            return self.rowid_column_name();
+        }
+        None
+    }
+
+    /// Resolves a column name to its positional index in `self.columns`, mapping
+    /// `SQLite` rowid aliases (`rowid`, `_rowid_`, `oid`) when not shadowed.
+    #[must_use]
+    pub fn resolve_column_index(&self, name: &str) -> Option<usize> {
+        if let Some(idx) = self.columns.iter().position(|c| c.name == name) {
+            return Some(idx);
+        }
+        if is_rowid_alias(name)
+            && let Some(real) = self.rowid_column_name()
+        {
+            return self.columns.iter().position(|c| c.name == real);
+        }
+        None
     }
 }
 

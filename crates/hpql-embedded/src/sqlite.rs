@@ -149,6 +149,7 @@ fn format_sqlite_table_sql(tbl: &TableDef) -> String {
     let cols: Vec<String> = tbl
         .columns
         .iter()
+        .filter(|c| !c.hidden)
         .map(|c| {
             let mut s = format!("{} {}", c.name, sqlite_type_name(&c.col_type));
             if c.primary_key && !tbl.is_composite_pk() {
@@ -249,7 +250,13 @@ impl Database {
         let cat = self.engine().ok()?.catalog_snapshot().ok()?;
         let db = cat.databases.get(&self.default_db)?;
         let tbl = db.tables.get(table)?;
-        Some(tbl.columns.iter().map(|c| c.name.clone()).collect())
+        Some(
+            tbl.columns
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| c.name.clone())
+                .collect(),
+        )
     }
 
     fn new_sqlite_session(&self) -> Session {
@@ -736,7 +743,7 @@ impl Database {
                 };
                 let pk_names = tbl.pk_column_names();
                 let mut rows = Vec::with_capacity(tbl.columns.len());
-                for (cid, col) in tbl.columns.iter().enumerate() {
+                for (cid, col) in tbl.columns.iter().filter(|c| !c.hidden).enumerate() {
                     let pk_pos = pk_names
                         .iter()
                         .position(|&p| p == col.name)
@@ -1115,7 +1122,13 @@ impl EmbeddedTx<'_> {
             cat.databases
                 .get(&db_name)
                 .and_then(|d| d.tables.get(tbl))
-                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                .map(|t| {
+                    t.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.clone())
+                        .collect()
+                })
         })?;
         match plan {
             SqlitePlan::NoOp => Ok(empty_rows_outcome()),
@@ -1261,7 +1274,13 @@ impl OwnedEmbeddedTx {
             cat.databases
                 .get(&db_name)
                 .and_then(|d| d.tables.get(tbl))
-                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                .map(|t| {
+                    t.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.clone())
+                        .collect()
+                })
         })?;
         self.db
             .exec_sqlite_plan(&plan, params, Some(&mut self.session))

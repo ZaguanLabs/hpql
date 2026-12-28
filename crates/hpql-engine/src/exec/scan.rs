@@ -86,7 +86,10 @@ pub(super) fn traversal(
                     | ColumnType::Blob
                     | ColumnType::VarBinary(_)
             );
-            if !ordered || col.name != definition.name || item.order != effective {
+            if !ordered
+                || table.resolve_column_name(&col.name) != Some(definition.name.as_str())
+                || item.order != effective
+            {
                 matched = false;
                 break;
             }
@@ -286,7 +289,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
     {
         return None;
     }
-    let col_idx = table.columns.iter().position(|c| c.name == col.name)?;
+    let col_idx = table.resolve_column_index(&col.name)?;
     let col_def = &table.columns[col_idx];
     if !super::is_ordered_column_type(&col_def.col_type) {
         return None;
@@ -312,7 +315,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         }
         if idx.key_expr_at(0).is_none()
             && let Some((first_col, idx_ord)) = idx.columns.first()
-            && first_col == &col.name
+            && first_col == &col_def.name
         {
             let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
             return Some(MinMaxSpec {
@@ -503,6 +506,7 @@ impl Engine {
         let mut visit = |_: &[u8], raw: &[u8]| {
             hpql_core::budget::temporary(|| {
                 let mut row = decode_row_for_table(tbl, raw)?;
+                super::attach_rowid_alias(tbl, &mut row);
                 if alias.is_some() {
                     qualify_base_rows(std::slice::from_mut(&mut row), &tbl.name, alias, None)?;
                 }
@@ -790,6 +794,7 @@ impl Engine {
             if Self::is_expired(tbl, &row, now) {
                 return Ok(true);
             }
+            super::attach_rowid_alias(tbl, &mut row);
             if q.alias.is_some() {
                 qualify_base_rows(
                     std::slice::from_mut(&mut row),

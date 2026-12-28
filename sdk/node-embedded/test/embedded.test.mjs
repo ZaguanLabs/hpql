@@ -941,4 +941,101 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #29-#32: writeOnly AUTOINCREMENT tx, unary NOT on 0/1, multi-anchor/deep recursive CTEs, JSON1 aggregates, correlated json_each in UPDATE, aggregate subqueries, derived JOINs, and hidden rowid on TEXT PK', () => {
+    const db = Database.inMemory({ strictIndexes: true });
+
+    // #29: beginTransaction({ writeOnly: true }) + AUTOINCREMENT commit + NOT json_valid()
+    db.executeSql('CREATE TABLE auto_t (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)');
+    const tx = db.beginTransaction({ writeOnly: true });
+    tx.executeSql("INSERT INTO auto_t (body) VALUES ('{\"ok\":1}')");
+    tx.executeSql("INSERT INTO auto_t (body) VALUES ('bad')");
+    tx.commit();
+    assert.deepEqual(
+      db.querySql('SELECT id, NOT json_valid(body) AS bad FROM auto_t ORDER BY id'),
+      [
+        { id: 1, bad: 0 },
+        { id: 2, bad: 1 },
+      ]
+    );
+
+    // #30: multi-anchor recursive CTE, >1000 depth, json_group_array / json_group_object
+    const multi = db.querySql(
+      'WITH RECURSIVE r(x) AS (SELECT 1 UNION SELECT 2 UNION SELECT x + 2 FROM r WHERE x < 5) SELECT x FROM r ORDER BY x'
+    );
+    assert.deepEqual(
+      multi.map((r) => r.x),
+      [1, 2, 3, 4, 5, 6]
+    );
+    assert.equal(
+      db.queryOneSql(
+        'WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1200) SELECT COUNT(*) AS c FROM n'
+      ).c,
+      1200
+    );
+    db.executeSql('CREATE TABLE j (k TEXT, v INTEGER)');
+    assert.deepEqual(
+      db.queryOneSql('SELECT json_group_array(v) AS a, json_group_object(k, v) AS o FROM j'),
+      { a: '[]', o: '{}' }
+    );
+    db.executeSql("INSERT INTO j VALUES ('a', 1), ('b', 2)");
+    assert.deepEqual(
+      db.queryOneSql('SELECT json_group_array(v) AS a, json_group_object(k, v) AS o FROM j'),
+      { a: '[1,2]', o: '{"a":1,"b":2}' }
+    );
+
+    // #31: correlated json_each in UPDATE, subquery in aggregate, derived table CROSS JOIN
+    db.executeSqlBatch(`
+      CREATE TABLE links (id TEXT PRIMARY KEY, scopes TEXT, consumed_at TEXT);
+      INSERT INTO links VALUES ('l1', '["read","write"]', NULL);
+    `);
+    const upd = db.queryOneSql(
+      `UPDATE links SET consumed_at = 'now'
+       WHERE id = 'l1' AND (0 OR EXISTS (
+         SELECT 1 FROM json_each('["read"]') AS req
+         WHERE req.value IN (SELECT value FROM json_each(links.scopes))
+       ))
+       RETURNING id, consumed_at`
+    );
+    assert.deepEqual(upd, { id: 'l1', consumed_at: 'now' });
+
+    assert.equal(
+      db.queryOneSql(
+        'SELECT SUM(CASE WHEN id = 1 THEN (SELECT id FROM auto_t WHERE id = 1) ELSE 0 END) AS s FROM auto_t'
+      ).s,
+      1
+    );
+    const derived = db.querySql(
+      'SELECT visible.* FROM (SELECT 1 WHERE (SELECT count(*) FROM auto_t) > 0) CROSS JOIN (SELECT id FROM auto_t ORDER BY id) AS visible'
+    );
+    assert.deepEqual(derived, [{ id: 1 }, { id: 2 }]);
+
+    // #32: hidden monotonic rowid on TEXT PRIMARY KEY + FTS5 join
+    db.executeSqlBatch(`
+      CREATE TABLE m (name TEXT PRIMARY KEY, seq INTEGER);
+      INSERT INTO m VALUES ('zzz', 1), ('aaa', 2);
+      CREATE VIRTUAL TABLE m_fts USING fts5(name, content='m', content_rowid='rowid', tokenize='trigram');
+      CREATE TRIGGER m_ai AFTER INSERT ON m BEGIN
+        INSERT INTO m_fts(rowid, name) VALUES (NEW.rowid, NEW.name);
+      END;
+      INSERT INTO m VALUES ('trigram_first', 3), ('trigram_second', 4);
+    `);
+    assert.deepEqual(db.querySql('SELECT rowid, name, seq FROM m ORDER BY rowid'), [
+      { rowid: 1, name: 'zzz', seq: 1 },
+      { rowid: 2, name: 'aaa', seq: 2 },
+      { rowid: 3, name: 'trigram_first', seq: 3 },
+      { rowid: 4, name: 'trigram_second', seq: 4 },
+    ]);
+    assert.deepEqual(
+      Object.keys(db.queryOneSql("SELECT * FROM m WHERE name = 'zzz'")),
+      ['name', 'seq']
+    );
+    const ftsHits = db.querySql(
+      'SELECT m.name FROM m INNER JOIN (SELECT rowid FROM m_fts WHERE m_fts MATCH ?) h ON m.rowid = h.rowid ORDER BY m.rowid DESC',
+      ['trigram']
+    );
+    assert.deepEqual(ftsHits, [{ name: 'trigram_second' }, { name: 'trigram_first' }]);
+
+    db.close();
+  });
 });

@@ -2466,6 +2466,16 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     }
 
     let has_any_pk = !table_pk.is_empty() || cols.iter().any(|c| c.primary_key);
+    let has_int_single_pk = if table_pk.is_empty() {
+        let pk_cols: Vec<&ParsedSqliteCol> = cols.iter().filter(|c| c.primary_key).collect();
+        pk_cols.len() == 1 && pk_cols[0].hpql_type == "i64"
+    } else {
+        table_pk.len() == 1
+            && cols
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&table_pk[0]))
+                .is_some_and(|c| c.hpql_type == "i64")
+    };
     let mut hpql_items: Vec<String> = Vec::new();
     if !has_any_pk && !without_rowid {
         hpql_items.push("rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned());
@@ -2495,6 +2505,13 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             let _ = write!(line, " {fk}");
         }
         hpql_items.push(line);
+    }
+
+    if !without_rowid && has_any_pk && !has_int_single_pk {
+        hpql_items.push(format!(
+            "{} i64 UNIQUE AUTO_INCREMENT HIDDEN",
+            quote_hpql_ident(hpql_core::HIDDEN_ROWID_COLUMN)
+        ));
     }
 
     if !table_pk.is_empty() {

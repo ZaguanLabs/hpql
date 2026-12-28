@@ -579,6 +579,25 @@ impl Transaction {
         self.track_reads
     }
 
+    /// Returns the current live storage revision counter if tracked by this transaction's backend.
+    #[must_use]
+    pub fn live_revision(&self) -> Option<u64> {
+        self.revision
+            .as_ref()
+            .map(|(src, _)| src.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Advances the pinned storage revision from `expected_prev` to `new_seq` when an internal
+    /// engine metadata write (such as an `AUTO_INCREMENT` sequence lease) was performed on behalf
+    /// of this transaction with no intervening external commits.
+    pub fn advance_pinned_revision(&mut self, expected_prev: u64, new_seq: u64) {
+        if let Some((_, pinned)) = &mut self.revision
+            && *pinned == expected_prev
+        {
+            *pinned = new_seq;
+        }
+    }
+
     pub fn is_current(
         &self,
         live: &dyn ReadView,

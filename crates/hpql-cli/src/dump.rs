@@ -506,6 +506,9 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
         if col.unique && (!col.primary_key || is_composite_pk) {
             line.push_str(" UNIQUE");
         }
+        if col.hidden {
+            line.push_str(" HIDDEN");
+        }
         if let Some(fk) = &col.foreign_key {
             validate_dump_ident(&fk.target_table)?;
             validate_dump_ident(&fk.target_column)?;

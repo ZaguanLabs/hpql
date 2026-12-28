@@ -744,7 +744,7 @@ fn json_to_hpql_value(v: &JsonValue) -> Result<Value, HpqlError> {
     }
 }
 
-fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
+pub(crate) fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
     match v {
         Value::Null => Ok(JsonValue::Null),
         Value::Bool(b) => Ok(JsonValue::Bool(*b)),
@@ -798,7 +798,7 @@ fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
     }
 }
 
-fn serialize_json_value(v: &JsonValue) -> Result<Value, HpqlError> {
+pub(crate) fn serialize_json_value(v: &JsonValue) -> Result<Value, HpqlError> {
     let serialized = serde_json::to_string(v)
         .map_err(|e| HpqlError::Storage(format!("JSON serialization failed: {e}")))?;
     charge(serialized.len(), 1)?;

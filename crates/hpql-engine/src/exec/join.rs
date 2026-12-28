@@ -22,14 +22,15 @@ enum Lookup {
 }
 
 fn lookup<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType)> {
-    let col = tbl.columns.iter().find(|c| c.name == column)?;
+    let resolved = tbl.resolve_column_name(column)?;
+    let col = tbl.columns.iter().find(|c| c.name == resolved)?;
     if Engine::pk_col(tbl).ok()?.name == col.name {
         return Some((Lookup::Primary, &col.col_type));
     }
     // A one-column index preserves primary key order within each bucket.
     Engine::all_indexes(tbl)
         .into_iter()
-        .find(|idx| idx.columns.len() == 1 && idx.columns[0].0 == column)
+        .find(|idx| idx.columns.len() == 1 && idx.columns[0].0 == resolved)
         .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
 }
 
@@ -37,11 +38,12 @@ fn lookup_any<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a Column
     if let Some(found) = lookup(tbl, column) {
         return Some(found);
     }
-    let col = tbl.columns.iter().find(|c| c.name == column)?;
+    let resolved = tbl.resolve_column_name(column)?;
+    let col = tbl.columns.iter().find(|c| c.name == resolved)?;
     // Any index whose leading column matches supports exact prefix probes when PK order is not required.
     Engine::all_indexes(tbl)
         .into_iter()
-        .find(|idx| idx.columns.first().is_some_and(|(c, _)| c == column))
+        .find(|idx| idx.columns.first().is_some_and(|(c, _)| c == resolved))
         .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
 }
 

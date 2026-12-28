@@ -7,6 +7,7 @@ mod json1;
 mod strings;
 
 pub use json1::{JSON_EACH_COLUMNS, eval_json_each};
+pub(crate) use json1::{hpql_to_json_value, serialize_json_value};
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -111,13 +112,9 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             charge(heap_bytes(&value), 0)?;
             Ok(value)
         }
-        Expr::Not(inner) => match eval_expr(inner, row, params)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            other => Err(HpqlError::TypeMismatch {
-                expected: "bool".to_owned(),
-                actual: format!("{other:?}"),
-            }),
+        Expr::Not(inner) => match as_tribool(&eval_expr(inner, row, params)?) {
+            Some(b) => Ok(Value::Bool(!b)),
+            None => Ok(Value::Null),
         },
         Expr::Collate { expr, .. } => eval_expr(expr, row, params),
         Expr::IsNull { expr, negated } => {
@@ -176,13 +173,32 @@ pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
         if let Some(v) = map.get(&qualified) {
             return v.clone();
         }
+        if hpql_core::is_rowid_alias(&col.name) {
+            if let Some(v) = map.get(&format!("{q}.{}", hpql_core::HIDDEN_ROWID_COLUMN)) {
+                return v.clone();
+            }
+            if let Some(v) = map.get(&format!("{q}.rowid")) {
+                return v.clone();
+            }
+        }
         // Never silently resolve a wrong qualifier against another table's unqualified
         // column once rows have been qualified (e.g. aliases, JOINs, or subqueries).
         if map.keys().any(|k| k.contains('.')) {
             return Value::Null;
         }
     }
-    map.get(&col.name).cloned().unwrap_or(Value::Null)
+    if let Some(v) = map.get(&col.name) {
+        return v.clone();
+    }
+    if hpql_core::is_rowid_alias(&col.name) {
+        if let Some(v) = map.get(hpql_core::HIDDEN_ROWID_COLUMN) {
+            return v.clone();
+        }
+        if let Some(v) = map.get("rowid") {
+            return v.clone();
+        }
+    }
+    Value::Null
 }
 
 fn eval_binary(

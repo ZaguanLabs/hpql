@@ -1,7 +1,7 @@
 //! SELECT over a materialized, ordered query result.
 use super::{
-    Engine, Expr, GetQuery, HpqlError, Params, QueryResult, Row, RowMap, SelectItem, Value, charge,
-    eval_expr, has_aggregates, heap_bytes, is_truthy, sort_rows,
+    CteEnv, Engine, Expr, GetQuery, HpqlError, Params, QueryResult, Row, RowMap, SelectItem,
+    Session, Value, charge, eval_expr, has_aggregates, heap_bytes, is_truthy, sort_rows,
 };
 
 fn invalid(reason: &str) -> HpqlError {
@@ -78,11 +78,16 @@ fn materialize(
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
+    engine: &Engine,
+    session: &Session,
     input: QueryResult,
     q: &GetQuery,
     names: &[String],
     params: &Params,
+    allow_scan: bool,
+    ctes: &CteEnv,
 ) -> Result<QueryResult, HpqlError> {
     if !q.joins.is_empty() || q.for_update || q.near.is_some() || q.after.is_some() {
         return Err(invalid("unsupported clause on derived table"));
@@ -95,7 +100,7 @@ pub(super) fn execute(
         if !names.is_empty() {
             return Err(invalid("cannot increment counters in an aggregate"));
         }
-        return Engine::exec_grouped(&rows, q, params);
+        return engine.exec_grouped(session, &rows, q, params, allow_scan, ctes);
     }
     if q.having.is_some() {
         return Err(invalid("HAVING requires grouping"));

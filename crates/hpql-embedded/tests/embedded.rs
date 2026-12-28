@@ -7545,3 +7545,520 @@ fn issues_25_26_27_sqlite_builtins_projection_subqueries_fts_cte_explain_and_bef
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_29_30_31_32_writeonly_not_recursive_json_agg_correlated_derived_and_rowid()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #29: writeOnly tx AUTOINCREMENT lease self-conflict + unary NOT on 0/1 ---
+    {
+        let db = Arc::new(Database::in_memory()?);
+        db.execute_sql(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);",
+            &params! {},
+        )?;
+
+        // First insert in a write-only transaction triggers the initial sequence lease; must NOT self-conflict!
+        let mut wtx = db.begin_write_transaction_owned()?;
+        wtx.execute_sql("INSERT INTO t (body) VALUES ('a');", &params! {})?;
+        wtx.commit()?;
+
+        // Spanning multiple sequence leases (>64 rows) in a single write-only transaction also commits cleanly.
+        db.write_transaction(|tx| {
+            for i in 0..70 {
+                tx.execute_sql(
+                    "INSERT INTO t (body) VALUES (?);",
+                    &params! { "1" => format!("row_{i}") },
+                )?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM t", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            71
+        );
+
+        // External concurrent commit while a write-only tx is open MUST still conflict.
+        let mut wtx1 = db.begin_write_transaction_owned()?;
+        db.execute_sql("INSERT INTO t (body) VALUES ('concurrent');", &params! {})?;
+        wtx1.execute_sql("INSERT INTO t (body) VALUES ('stale');", &params! {})?;
+        let conflict = wtx1.commit().unwrap_err();
+        assert!(
+            matches!(conflict, Error::TransactionConflict),
+            "expected TransactionConflict, got: {conflict:?}"
+        );
+
+        // Unary NOT on SQLite integer 0/1 (and NULL) results from json_valid() etc.
+        db.execute_sql_batch(
+            "
+            CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+            INSERT INTO docs VALUES (1, '{\"ok\":true}'), (2, 'not-json'), (3, NULL);
+            ",
+        )?;
+        let rows = db.query_sql(
+            "SELECT id,
+                    NOT json_valid(body) AS bad,
+                    CASE WHEN NOT json_valid(body) THEN 1 ELSE 0 END AS bad_case,
+                    NOT 0 AS n0,
+                    NOT 1 AS n1,
+                    NOT NULL AS nn
+             FROM docs
+             ORDER BY id ASC",
+            &params! {},
+        )?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.get(0).unwrap().get::<i64>("bad")?, 0);
+        assert_eq!(rows.get(0).unwrap().get::<i64>("bad_case")?, 0);
+        assert_eq!(rows.get(0).unwrap().get::<i64>("n0")?, 1);
+        assert_eq!(rows.get(0).unwrap().get::<i64>("n1")?, 0);
+        assert_eq!(rows.get(0).unwrap().get::<Option<i64>>("nn")?, None);
+
+        assert_eq!(rows.get(1).unwrap().get::<i64>("bad")?, 1);
+        assert_eq!(rows.get(1).unwrap().get::<i64>("bad_case")?, 1);
+
+        assert_eq!(rows.get(2).unwrap().get::<Option<i64>>("bad")?, None);
+        assert_eq!(rows.get(2).unwrap().get::<i64>("bad_case")?, 0);
+
+        // NOT inside aggregate expression
+        let bad_cnt = db
+            .query_sql(
+                "SELECT SUM(CASE WHEN NOT json_valid(body) THEN 1 ELSE 0 END) AS s FROM docs",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("s")?;
+        assert_eq!(bad_cnt, 1);
+    }
+
+    // --- Issue #30: multi-anchor recursive CTEs, >1,000 depth, json_group_array/object ---
+    {
+        let db = Database::in_memory()?;
+
+        // 1. Multi-anchor recursive CTE (UNION)
+        let multi: Vec<i64> = db
+            .query_sql(
+                "WITH RECURSIVE r(x) AS (
+                   SELECT 1
+                   UNION
+                   SELECT 2
+                   UNION
+                   SELECT x + 2 FROM r WHERE x < 5
+                 )
+                 SELECT x FROM r ORDER BY x",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("x").unwrap())
+            .collect();
+        assert_eq!(multi, vec![1, 2, 3, 4, 5, 6]);
+
+        // Multi-anchor with UNION ALL
+        let multi_all: Vec<i64> = db
+            .query_sql(
+                "WITH RECURSIVE r(x) AS (
+                   SELECT 1
+                   UNION ALL
+                   SELECT 10
+                   UNION ALL
+                   SELECT x + 1 FROM r WHERE x < 3 OR (x >= 10 AND x < 12)
+                 )
+                 SELECT x FROM r ORDER BY x",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("x").unwrap())
+            .collect();
+        assert_eq!(multi_all, vec![1, 2, 3, 10, 11, 12]);
+
+        // 2. Recursive CTE > 1,000 iterations
+        let cnt = db
+            .query_sql(
+                "WITH RECURSIVE n(x) AS (
+                   SELECT 1
+                   UNION ALL
+                   SELECT x + 1 FROM n WHERE x < 1200
+                 )
+                 SELECT COUNT(*) AS c FROM n",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?;
+        assert_eq!(cnt, 1200);
+
+        // 3. json_group_array & json_group_object
+        db.execute_sql(
+            "CREATE TABLE j (grp TEXT, k TEXT, v INTEGER, obj TEXT);",
+            &params! {},
+        )?;
+        // Empty table returns "[]" and "{}"
+        let empty_agg = db.query_sql(
+            "SELECT json_group_array(v) AS arr, json_group_object(k, v) AS obj FROM j",
+            &params! {},
+        )?;
+        assert_eq!(empty_agg.first().unwrap().get::<String>("arr")?, "[]");
+        assert_eq!(empty_agg.first().unwrap().get::<String>("obj")?, "{}");
+
+        db.execute_sql_batch(
+            "
+            INSERT INTO j VALUES ('g1', 'a', 1, '{\"x\":1}');
+            INSERT INTO j VALUES ('g1', 'b', 2, '{\"x\":2}');
+            INSERT INTO j VALUES ('g1', NULL, NULL, NULL);
+            INSERT INTO j VALUES ('g1', 'c', 2, NULL);
+            INSERT INTO j VALUES ('g2', 'k', 9, NULL);
+            ",
+        )?;
+        let grouped = db.query_sql(
+            "SELECT grp,
+                    json_group_array(v) AS arr,
+                    json_group_array(DISTINCT v) AS darr,
+                    json_group_object(k, v) AS obj
+             FROM j
+             GROUP BY grp
+             ORDER BY grp ASC",
+            &params! {},
+        )?;
+        assert_eq!(grouped.len(), 2);
+        let g1_arr: serde_json::Value =
+            serde_json::from_str(&grouped.get(0).unwrap().get::<String>("arr")?)?;
+        assert_eq!(g1_arr, serde_json::json!([1, 2, null, 2]));
+        let g1_distinct_arr: serde_json::Value =
+            serde_json::from_str(&grouped.get(0).unwrap().get::<String>("darr")?)?;
+        assert_eq!(g1_distinct_arr, serde_json::json!([1, 2, null]));
+        let g1_obj: serde_json::Value =
+            serde_json::from_str(&grouped.get(0).unwrap().get::<String>("obj")?)?;
+        assert_eq!(g1_obj, serde_json::json!({"a": 1, "b": 2, "c": 2}));
+        assert_eq!(grouped.get(1).unwrap().get::<String>("obj")?, "{\"k\":9}");
+
+        // json(...) values embed as JSON rather than double-encoded strings
+        let nested_arr = db
+            .query_sql(
+                "SELECT json_group_array(json(obj)) AS arr FROM j WHERE obj IS NOT NULL",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<String>("arr")?;
+        let parsed: serde_json::Value = serde_json::from_str(&nested_arr)?;
+        assert_eq!(parsed, serde_json::json!([{"x": 1}, {"x": 2}]));
+    }
+
+    // --- Issue #31: correlated json_each in UPDATE/DELETE, aggregate subqueries, derived JOINs ---
+    {
+        let db = Database::in_memory()?;
+
+        // 1. Correlated json_each(outer_table.col) inside nested subquery in UPDATE / DELETE
+        db.execute_sql_batch(
+            "
+            CREATE TABLE links (id TEXT PRIMARY KEY, scopes TEXT, consumed_at TEXT);
+            INSERT INTO links VALUES ('l1', '[\"read\",\"write\"]', NULL);
+            INSERT INTO links VALUES ('l2', '[\"admin\"]', NULL);
+            ",
+        )?;
+        let upd = db.query_sql(
+            "UPDATE links SET consumed_at = 'now'
+             WHERE id = 'l1' AND (0 OR EXISTS (
+               SELECT 1 FROM json_each('[\"read\"]') AS req
+               WHERE req.value IN (SELECT value FROM json_each(links.scopes))
+             ))
+             RETURNING id, consumed_at",
+            &params! {},
+        )?;
+        assert_eq!(upd.len(), 1);
+        assert_eq!(upd.first().unwrap().get::<String>("id")?, "l1");
+        assert_eq!(upd.first().unwrap().get::<String>("consumed_at")?, "now");
+
+        // Non-matching scope does NOT update
+        let no_upd = db.query_sql(
+            "UPDATE links SET consumed_at = 'wrong'
+             WHERE id = 'l2' AND EXISTS (
+               SELECT 1 FROM json_each('[\"read\"]') AS req
+               WHERE req.value IN (SELECT value FROM json_each(links.scopes))
+             )
+             RETURNING id",
+            &params! {},
+        )?;
+        assert!(no_upd.is_empty());
+
+        // Correlated json_each in DELETE WHERE
+        db.execute_sql(
+            "DELETE FROM links
+             WHERE EXISTS (
+               SELECT 1 FROM json_each('[\"admin\"]') AS req
+               WHERE req.value IN (SELECT value FROM json_each(links.scopes))
+             )",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM links", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            1
+        );
+
+        // 2. Subquery inside aggregate function argument (scalar & correlated)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (id INTEGER PRIMARY KEY, weight INTEGER);
+            INSERT INTO t VALUES (1, 10), (2, 20);
+            CREATE TABLE bonus (k INTEGER PRIMARY KEY, val INTEGER);
+            INSERT INTO bonus VALUES (1, 5), (2, 15);
+            ",
+        )?;
+        let agg_s = db
+            .query_sql(
+                "SELECT SUM(CASE WHEN id = 1 THEN (SELECT id FROM t WHERE id = 1) ELSE 0 END) AS s FROM t",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("s")?;
+        assert_eq!(agg_s, 1);
+
+        let corr_agg = db
+            .query_sql(
+                "SELECT SUM((SELECT b.val FROM bonus b WHERE b.k = t.id)) AS total FROM t",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("total")?;
+        assert_eq!(corr_agg, 20);
+
+        // 3. Derived table CROSS JOIN / INNER JOIN / LEFT JOIN
+        db.execute_sql_batch(
+            "
+            CREATE TABLE few_hits (id INTEGER PRIMARY KEY);
+            INSERT INTO few_hits VALUES (1);
+            ",
+        )?;
+        let cross_ids: Vec<i64> = db
+            .query_sql(
+                "SELECT visible.*
+                 FROM (SELECT 1 WHERE (SELECT count(*) FROM few_hits) > 0)
+                 CROSS JOIN (SELECT id FROM t ORDER BY id) AS visible",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("id").unwrap())
+            .collect();
+        assert_eq!(cross_ids, vec![1, 2]);
+
+        // Empty gate produces 0 rows
+        let empty_cross = db.query_sql(
+            "SELECT visible.*
+             FROM (SELECT 1 WHERE (SELECT count(*) FROM few_hits) > 99)
+             CROSS JOIN (SELECT id FROM t) AS visible",
+            &params! {},
+        )?;
+        assert!(empty_cross.is_empty());
+
+        // Derived table INNER JOIN base table + LEFT JOIN base table
+        let inner_join = db.query_sql(
+            "SELECT sub.id, t.weight
+             FROM (SELECT id FROM t WHERE id > 1) AS sub
+             INNER JOIN t ON t.id = sub.id",
+            &params! {},
+        )?;
+        assert_eq!(inner_join.len(), 1);
+        assert_eq!(inner_join.first().unwrap().get::<i64>("weight")?, 20);
+
+        let left_join = db.query_sql(
+            "SELECT sub.id, t.weight
+             FROM (SELECT 1 AS id UNION ALL SELECT 99 AS id) AS sub
+             LEFT JOIN t ON t.id = sub.id
+             ORDER BY sub.id ASC",
+            &params! {},
+        )?;
+        assert_eq!(left_join.len(), 2);
+        assert_eq!(
+            left_join.get(0).unwrap().get::<Option<i64>>("weight")?,
+            Some(10)
+        );
+        assert_eq!(
+            left_join.get(1).unwrap().get::<Option<i64>>("weight")?,
+            None
+        );
+    }
+
+    // --- Issue #32: hidden monotonic 64-bit rowid on non-integer PK tables ---
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("issue32_rowid.hpqldb");
+        {
+            let db = OpenOptions::new().unencrypted().open(&path)?;
+            db.execute_sql(
+                "CREATE TABLE m (name TEXT PRIMARY KEY, seq INTEGER);",
+                &params! {},
+            )?;
+            // Insert inside a write-only tx to also verify #29 + #32 together!
+            db.write_transaction(|tx| {
+                tx.execute_sql("INSERT INTO m VALUES ('zzz', 1);", &params! {})?;
+                tx.execute_sql("INSERT INTO m VALUES ('aaa', 2);", &params! {})?;
+                Ok(())
+            })?;
+
+            // rowid / _rowid_ / oid return monotonic 1, 2 in insertion order (NOT PK lexicographical order)
+            let rows = db.query_sql(
+                "SELECT rowid, _rowid_, oid, name, seq FROM m ORDER BY rowid ASC",
+                &params! {},
+            )?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.get(0).unwrap().get::<i64>("rowid")?, 1);
+            assert_eq!(rows.get(0).unwrap().get::<i64>("_rowid_")?, 1);
+            assert_eq!(rows.get(0).unwrap().get::<i64>("oid")?, 1);
+            assert_eq!(rows.get(0).unwrap().get::<String>("name")?, "zzz");
+            assert_eq!(rows.get(1).unwrap().get::<i64>("rowid")?, 2);
+            assert_eq!(rows.get(1).unwrap().get::<String>("name")?, "aaa");
+
+            // SELECT * and PRAGMA table_info must NOT expose __hpql_rowid
+            let star = db.query_sql("SELECT * FROM m ORDER BY name ASC", &params! {})?;
+            assert_eq!(star.columns(), &["name", "seq"]);
+            let pragma_cols: Vec<String> = db
+                .query_sql("PRAGMA table_info(m)", &params! {})?
+                .iter()
+                .map(|r| r.get::<String>("name").unwrap())
+                .collect();
+            assert_eq!(pragma_cols, vec!["name", "seq"]);
+
+            // Positional VALUES + RETURNING rowid + last_insert_rowid()
+            let ret = db.query_sql(
+                "INSERT INTO m VALUES ('mmm', 3) RETURNING rowid, name",
+                &params! {},
+            )?;
+            assert_eq!(ret.first().unwrap().get::<i64>("rowid")?, 3);
+            assert_eq!(ret.first().unwrap().get::<String>("name")?, "mmm");
+            assert_eq!(
+                db.query_sql("SELECT last_insert_rowid() AS id", &params! {})?
+                    .first()
+                    .unwrap()
+                    .get::<i64>("id")?,
+                3
+            );
+
+            // ON CONFLICT DO UPDATE preserves existing rowid!
+            db.execute_sql(
+                "INSERT INTO m (name, seq) VALUES ('zzz', 99) ON CONFLICT (name) DO UPDATE SET seq = excluded.seq",
+                &params! {},
+            )?;
+            let zzz = db.query_sql("SELECT rowid, seq FROM m WHERE name = 'zzz'", &params! {})?;
+            assert_eq!(zzz.first().unwrap().get::<i64>("rowid")?, 1);
+            assert_eq!(zzz.first().unwrap().get::<i64>("seq")?, 99);
+
+            // DELETE WHERE rowid IN (...) (StepRetention pattern)
+            db.execute_sql("DELETE FROM m WHERE rowid IN (2);", &params! {})?;
+            let rem: Vec<i64> = db
+                .query_sql("SELECT rowid FROM m ORDER BY rowid ASC", &params! {})?
+                .iter()
+                .map(|r| r.get::<i64>("rowid").unwrap())
+                .collect();
+            assert_eq!(rem, vec![1, 3]);
+
+            // Composite PK table also gets monotonic rowid
+            db.execute_sql_batch(
+                "
+                CREATE TABLE cp (a TEXT, b TEXT, v INTEGER, PRIMARY KEY (a, b));
+                INSERT INTO cp VALUES ('z', '1', 10), ('a', '2', 20);
+                ",
+            )?;
+            let cp_rows =
+                db.query_sql("SELECT rowid, a, b FROM cp ORDER BY rowid ASC", &params! {})?;
+            assert_eq!(cp_rows.get(0).unwrap().get::<i64>("rowid")?, 1);
+            assert_eq!(cp_rows.get(0).unwrap().get::<String>("a")?, "z");
+            assert_eq!(cp_rows.get(1).unwrap().get::<i64>("rowid")?, 2);
+            assert_eq!(cp_rows.get(1).unwrap().get::<String>("a")?, "a");
+
+            // Self-join FIFO (EffectOutbox pattern: active.rowid < candidate.rowid)
+            db.execute_sql_batch(
+                "
+                CREATE TABLE outbox (id TEXT PRIMARY KEY, grp TEXT);
+                INSERT INTO outbox VALUES ('z_first', 'g1'), ('a_second', 'g1');
+                ",
+            )?;
+            let fifo = db.query_sql(
+                "SELECT a.id AS first_id, b.id AS second_id
+                 FROM outbox a
+                 JOIN outbox b ON a.grp = b.grp
+                 WHERE a.rowid < b.rowid",
+                &params! {},
+            )?;
+            assert_eq!(fifo.len(), 1);
+            assert_eq!(fifo.first().unwrap().get::<String>("first_id")?, "z_first");
+            assert_eq!(
+                fifo.first().unwrap().get::<String>("second_id")?,
+                "a_second"
+            );
+
+            // External-content FTS5 sync via AFTER INSERT trigger using NEW.rowid (ThreadSearch pattern)
+            db.execute_sql_batch(
+                "
+                CREATE TABLE msgs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE VIRTUAL TABLE msgs_fts USING fts5(body, content='msgs', content_rowid='rowid', tokenize='trigram');
+                CREATE TRIGGER msgs_ai AFTER INSERT ON msgs BEGIN
+                  INSERT INTO msgs_fts(rowid, body) VALUES (NEW.rowid, NEW.body);
+                END;
+                INSERT INTO msgs VALUES ('m_z', 'alpha trigram match');
+                INSERT INTO msgs VALUES ('m_a', 'beta trigram match');
+                ",
+            )?;
+            let hits: Vec<String> = db
+                .query_sql(
+                    "SELECT m.id
+                     FROM msgs m
+                     INNER JOIN (SELECT rowid FROM msgs_fts WHERE msgs_fts MATCH ?) hits
+                       ON m.rowid = hits.rowid
+                     ORDER BY m.rowid DESC",
+                    &params! { "1" => "trigram" },
+                )?
+                .iter()
+                .map(|r| r.get::<String>("id").unwrap())
+                .collect();
+            assert_eq!(hits, vec!["m_a", "m_z"]);
+
+            // WITHOUT ROWID table has no hidden rowid
+            db.execute_sql_batch(
+                "
+                CREATE TABLE no_rid (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
+                INSERT INTO no_rid VALUES ('x', 1);
+                ",
+            )?;
+            assert_eq!(
+                db.query_sql("SELECT rowid FROM no_rid", &params! {})?
+                    .first()
+                    .unwrap()
+                    .get::<Option<i64>>("rowid")?,
+                None
+            );
+        }
+
+        // Reopen from disk: hidden rowids and sequence continue monotonically!
+        let db = OpenOptions::new().unencrypted().open(&path)?;
+        db.execute_sql("INSERT INTO m VALUES ('after_reopen', 4);", &params! {})?;
+        let after: Vec<(i64, String)> = db
+            .query_sql("SELECT rowid, name FROM m ORDER BY rowid ASC", &params! {})?
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<i64>("rowid").unwrap(),
+                    r.get::<String>("name").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0], (1, "zzz".to_owned()));
+        assert_eq!(after[1], (3, "mmm".to_owned()));
+        assert!(
+            after[2].0 > 3,
+            "expected rowid > 3 after reopen, got {:?}",
+            after[2]
+        );
+        assert_eq!(after[2].1, "after_reopen");
+    }
+
+    Ok(())
+}
