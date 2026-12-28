@@ -301,6 +301,7 @@ pub enum SortOrder {
 #[non_exhaustive]
 pub enum TriggerTiming {
     After,
+    Before,
 }
 
 /// Trigger DML event kind.

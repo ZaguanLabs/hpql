@@ -14,12 +14,17 @@ use crate::ast::{
 };
 use crate::{Token, TokenKind};
 
+/// Maximum UTF-8 byte length accepted by [`parse_statement`].
+pub const MAX_STATEMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum lexical tokens accepted by [`parse_statement`].
+pub const MAX_STATEMENT_TOKENS: usize = 524_288;
+
 /// Parses a single HPQL statement from source text.
 pub fn parse_statement(input: &str) -> Result<Statement, HpqlError> {
-    if input.len() > 1024 * 1024 {
-        return Err(HpqlError::ResourceLimit("statement exceeds 1 MiB".into()));
+    if input.len() > MAX_STATEMENT_BYTES {
+        return Err(HpqlError::ResourceLimit("statement exceeds 8 MiB".into()));
     }
-    let tokens = crate::tokenize_limited(input, 32_768)?;
+    let tokens = crate::tokenize_limited(input, MAX_STATEMENT_TOKENS)?;
     let mut parser = Parser::new(input, &tokens);
     let stmt = parser.parse_stmt()?;
     parser.eat_kind(&TokenKind::Semicolon);
@@ -346,6 +351,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create(&mut self) -> Result<Statement, HpqlError> {
+        let _ = self.eat_kw("TEMPORARY") || self.eat_kw("TEMP");
         if self.eat_kw("DATABASE") {
             let if_not_exists = self.eat_if_not_exists()?;
             let name = self.expect_ident()?;
@@ -377,8 +383,12 @@ impl<'a> Parser<'a> {
     fn parse_create_trigger(&mut self) -> Result<Statement, HpqlError> {
         let if_not_exists = self.eat_if_not_exists()?;
         let name = self.expect_ident()?;
-        self.expect_kw("AFTER")?;
-        let timing = hpql_core::TriggerTiming::After;
+        let timing = if self.eat_kw("BEFORE") {
+            hpql_core::TriggerTiming::Before
+        } else {
+            self.expect_kw("AFTER")?;
+            hpql_core::TriggerTiming::After
+        };
         let event = if self.eat_kw("INSERT") {
             hpql_core::TriggerEvent::Insert
         } else if self.eat_kw("DELETE") {
@@ -425,9 +435,9 @@ impl<'a> Parser<'a> {
             let body_stmt = self.nested(Self::parse_stmt)?;
             if !matches!(
                 body_stmt,
-                Statement::Put(_) | Statement::Update(_) | Statement::Delete(_)
+                Statement::Put(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Get(_)
             ) {
-                return Err(self.err("trigger body statements must be PUT, UPDATE, or DELETE"));
+                return Err(self.err("trigger body statements must be PUT, UPDATE, DELETE, or GET"));
             }
             let stmt_end = self
                 .pos
@@ -2923,7 +2933,10 @@ mod limit_tests {
 
     #[test]
     fn large_single_statements_are_rejected_during_tokenization() {
-        for text in [" ".repeat(1_048_577), "a ".repeat(32_769)] {
+        for text in [
+            " ".repeat(MAX_STATEMENT_BYTES + 1),
+            "a ".repeat(MAX_STATEMENT_TOKENS + 1),
+        ] {
             assert!(matches!(
                 parse_statement(&text),
                 Err(HpqlError::ResourceLimit(_))

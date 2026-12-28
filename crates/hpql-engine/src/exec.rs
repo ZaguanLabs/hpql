@@ -101,6 +101,12 @@ pub struct Session {
     pub id: u64,
     pub database: String,
     pub strict_indexes: bool,
+    /// Number of rows modified by the most recent top-level `PUT`, `UPDATE`, or `DELETE`
+    /// statement in this session (backing `SQLite`'s `changes()`).
+    pub last_changes: u64,
+    /// Last inserted integer primary key / rowid in this session (backing `SQLite`'s
+    /// `last_insert_rowid()`).
+    pub last_insert_rowid: Option<i64>,
     tx: Option<ActiveTx>,
     snapshot: Option<hpql_storage::Transaction>,
     pinned: Option<vector::Pinned>,
@@ -115,6 +121,8 @@ impl Default for Session {
             id: NEXT_LOCAL_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             database: "default".to_owned(),
             strict_indexes: true,
+            last_changes: 0,
+            last_insert_rowid: None,
             tx: None,
             snapshot: None,
             pinned: None,
@@ -1652,6 +1660,11 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         use Statement::{Begin, Commit, Delete, Get, Put, Rollback, Update};
 
+        let _dml_guard = crate::eval::SessionDmlGuard::enter(
+            session.last_changes,
+            session.last_insert_rowid.unwrap_or(0),
+        );
+
         if let Some(tx) = &session.tx
             && !Arc::ptr_eq(&tx.locks.manager, &self.locks)
         {
@@ -1709,7 +1722,9 @@ impl Engine {
         let locking = statement_has_for_update(stmt);
         let write = matches!(stmt, Put(_) | Update(_) | Delete(_));
         if session.tx.is_some() {
-            return self.execute_in_tx(session, stmt, params, write, locking);
+            return Self::map_stray_raise_ignore(
+                self.execute_in_tx(session, stmt, params, write, locking),
+            );
         }
 
         // A simple read already runs inside one redb read transaction.
@@ -1721,22 +1736,41 @@ impl Engine {
                 | Statement::History { .. }
                 | Statement::Traverse { .. }
         ) || matches!(stmt, Get(q) if q.derived.is_some()
-            || q.table_func.is_some()
-            || !q.ctes.is_empty()
-            || !q.set_ops.is_empty()
-            || !q.joins.is_empty()
-            || q.near.is_some()
-            || has_window_functions(&q.select)
-            || q.filter.as_ref().is_some_and(expr_has_subquery)
-            || q.select.iter().any(|item| matches!(item, SelectItem::Nested(_))));
-        if !write && !locking {
-            return if complex {
+        || q.table_func.is_some()
+        || !q.ctes.is_empty()
+        || !q.set_ops.is_empty()
+        || !q.joins.is_empty()
+        || q.near.is_some()
+        || has_window_functions(&q.select)
+        || q.filter.as_ref().is_some_and(expr_has_subquery)
+        || q.select.iter().any(|item| {
+            matches!(item, SelectItem::Nested(_))
+                || matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr))
+        }));
+        let res = if !write && !locking {
+            if complex {
                 self.execute_snapshot_read(session, stmt, params)
             } else {
                 self.execute_simple_read(session, stmt, params)
-            };
+            }
+        } else {
+            self.autocommit(session, stmt, params)
+        };
+        Self::map_stray_raise_ignore(res)
+    }
+
+    fn map_stray_raise_ignore(
+        res: Result<QueryResult, HpqlError>,
+    ) -> Result<QueryResult, HpqlError> {
+        match res {
+            Err(HpqlError::Storage(ref msg)) if msg == crate::eval::RAISE_IGNORE_SENTINEL => {
+                Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "RAISE() may only be used within a trigger-program".to_owned(),
+                })
+            }
+            other => other,
         }
-        self.autocommit(session, stmt, params)
     }
 
     fn execute_ddl(
@@ -2205,15 +2239,27 @@ impl Engine {
                 self.search(session, table, search::request(params, request)?)
             }
             Statement::Analyze(q) => self.analyze(session, q, params),
-            Statement::Put(q) => self
-                .exec_put(session, q, params)
-                .and_then(QueryResult::check_returning),
-            Statement::Update(q) => self
-                .exec_update(session, q, params)
-                .and_then(QueryResult::check_returning),
-            Statement::Delete(q) => self
-                .exec_delete(session, q, params)
-                .and_then(QueryResult::check_returning),
+            Statement::Put(q) => {
+                let res = self
+                    .exec_put(session, q, params)
+                    .and_then(QueryResult::check_returning)?;
+                Self::record_session_dml(session, &res);
+                Ok(res)
+            }
+            Statement::Update(q) => {
+                let res = self
+                    .exec_update(session, q, params)
+                    .and_then(QueryResult::check_returning)?;
+                Self::record_session_dml(session, &res);
+                Ok(res)
+            }
+            Statement::Delete(q) => {
+                let res = self
+                    .exec_delete(session, q, params)
+                    .and_then(QueryResult::check_returning)?;
+                Self::record_session_dml(session, &res);
+                Ok(res)
+            }
             Statement::Explain(inner) => self.exec_explain(session, inner, params),
             Statement::SetOption { key, value } => {
                 let val = eval_expr(value, None, params)?;
@@ -2238,6 +2284,93 @@ impl Engine {
                 message: "unsupported statement".to_owned(),
             }),
         }
+    }
+
+    fn record_session_dml(session: &mut Session, res: &QueryResult) {
+        if session.trigger_depth == 0
+            && let QueryResult::Rows {
+                affected,
+                last_insert_id,
+                ..
+            } = res
+        {
+            session.last_changes = *affected;
+            if let Some(id) = *last_insert_id {
+                session.last_insert_rowid = Some(id);
+            }
+            crate::eval::update_session_dml_state(
+                session.last_changes,
+                session.last_insert_rowid.unwrap_or(0),
+            );
+        }
+    }
+
+    fn eval_fts_match_table_func(
+        &self,
+        session: &Session,
+        tf: &hpql_lang::ast::TableFunc,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+    ) -> Result<compose::MaterializedCte, HpqlError> {
+        if tf.args.len() < 2 || tf.args.len() > 3 {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "fts_match() expects 2 or 3 arguments (table, query[, limit])".to_owned(),
+            });
+        }
+        let table_name = match eval_expr(&tf.args[0], outer_row, params)? {
+            Value::Str(s) => s,
+            other => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "table name str".to_owned(),
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+        let query_str = match eval_expr(&tf.args[1], outer_row, params)? {
+            Value::Str(s) => s,
+            Value::Null => String::new(),
+            other => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "query str".to_owned(),
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+        let limit = if let Some(lim_expr) = tf.args.get(2) {
+            match eval_expr(lim_expr, outer_row, params)? {
+                Value::I64(n) if n >= 0 => usize::try_from(n).unwrap_or(10_000),
+                Value::I32(n) if n >= 0 => usize::try_from(n).unwrap_or(10_000),
+                Value::I64(_) | Value::I32(_) | Value::Null => 10_000,
+                other => {
+                    return Err(HpqlError::TypeMismatch {
+                        expected: "integer limit".to_owned(),
+                        actual: format!("{other:?}"),
+                    });
+                }
+            }
+        } else {
+            10_000
+        };
+        let (mut cols, hits) = self.fts_search_rows_in_session(
+            session,
+            &table_name,
+            &query_str,
+            FtsSearchOptions::new(limit),
+            params,
+        )?;
+        let visible_cols = cols.len();
+        cols.push("rank".to_owned());
+        let mut rows = Vec::with_capacity(hits.len());
+        for (hit, mut row) in hits {
+            row.values.push(Value::F64(-hit.score));
+            rows.push(row);
+        }
+        Ok(compose::MaterializedCte {
+            columns: cols,
+            visible_cols,
+            rows,
+        })
     }
 
     /// Validates that a table definition is well-formed.
@@ -6887,6 +7020,7 @@ impl Engine {
 
     // --- PUT (Insert / Upsert) ---
 
+    #[allow(clippy::too_many_lines)]
     fn exec_put(
         &self,
         session: &mut Session,
@@ -6986,7 +7120,22 @@ impl Engine {
         let (columns, rows) = if returned.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            self.project_rows(session, &tbl, None, &[], &returned, &q.returning, params)?
+            if q.returning.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            ) {
+                qualify_base_rows(&mut returned, &tbl.name, None, None)?;
+            }
+            self.project_rows(
+                session,
+                &tbl,
+                None,
+                &[],
+                &returned,
+                &q.returning,
+                params,
+                !session.strict_indexes,
+                &ctes,
+            )?
         };
         Ok(QueryResult::Rows {
             columns,
@@ -7074,6 +7223,19 @@ impl Engine {
             }
         }
 
+        if !tbl.triggers.is_empty()
+            && self.fire_triggers(
+                session,
+                tbl,
+                hpql_core::TriggerTiming::Before,
+                &trigger::FiredEvent::Insert,
+                None,
+                Some(&row),
+            )? == trigger::TriggerOutcome::Ignore
+        {
+            return Ok(None);
+        }
+
         self.verify_foreign_keys_in_cat(
             session.view(self),
             session.pending_catalog(),
@@ -7119,6 +7281,20 @@ impl Engine {
                         )?;
                         let updated_cols: Vec<String> =
                             updates.iter().map(|(c, _)| c.clone()).collect();
+                        if !tbl.triggers.is_empty()
+                            && self.fire_triggers(
+                                session,
+                                tbl,
+                                hpql_core::TriggerTiming::Before,
+                                &trigger::FiredEvent::Update {
+                                    updated_cols: &updated_cols,
+                                },
+                                Some(&conflict.row),
+                                Some(&merged),
+                            )? == trigger::TriggerOutcome::Ignore
+                        {
+                            return Ok(None);
+                        }
                         (
                             merged,
                             Some(conflict.row),
@@ -7156,9 +7332,10 @@ impl Engine {
         }
 
         if let Some(updated_cols) = conflict_update_cols {
-            self.fire_triggers(
+            let _ = self.fire_triggers(
                 session,
                 tbl,
+                hpql_core::TriggerTiming::After,
                 &trigger::FiredEvent::Update {
                     updated_cols: &updated_cols,
                 },
@@ -7166,9 +7343,10 @@ impl Engine {
                 Some(&final_row),
             )?;
         } else {
-            self.fire_triggers(
+            let _ = self.fire_triggers(
                 session,
                 tbl,
+                hpql_core::TriggerTiming::After,
                 &trigger::FiredEvent::Insert,
                 None,
                 Some(&final_row),
@@ -7585,8 +7763,12 @@ impl Engine {
             return derived::execute(input, q, &source.counters, params);
         }
         if let Some(tf) = &q.table_func {
-            let (columns, rows) = eval_table_func(tf, outer_row, params)?;
-            let cte = compose::MaterializedCte { columns, rows };
+            let cte = if tf.name.eq_ignore_ascii_case("fts_match") {
+                self.eval_fts_match_table_func(session, tf, outer_row, params)?
+            } else {
+                let (columns, rows) = eval_table_func(tf, outer_row, params)?;
+                compose::MaterializedCte::new(columns, rows)
+            };
             return self.exec_cte_query(
                 session,
                 q,
@@ -7667,7 +7849,7 @@ impl Engine {
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             )
             || outer_row.is_some();
-        if page.is_none() && (q.alias.is_some() || need_table_qual) {
+        if q.alias.is_some() || need_table_qual {
             qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row)?;
         }
 
@@ -7746,6 +7928,8 @@ impl Engine {
             rows,
             page.is_some(),
             params,
+            effective_scan,
+            ctes,
         )
     }
 
@@ -7761,6 +7945,8 @@ impl Engine {
         mut rows: Vec<RowMap>,
         offset_applied: bool,
         params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
     ) -> Result<QueryResult, HpqlError> {
         let select_items = select_override.unwrap_or(&q.select);
         let project = |input: &[RowMap]| {
@@ -7772,6 +7958,8 @@ impl Engine {
                 input,
                 select_items,
                 params,
+                allow_scan,
+                ctes,
             )
         };
         let (columns, projected, next_cursor) = if q.distinct {
@@ -8060,7 +8248,7 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn apply_join(
         &self,
         session: &Session,
@@ -8073,7 +8261,13 @@ impl Engine {
     ) -> Result<(Vec<RowMap>, JoinedSchema), HpqlError> {
         let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
         if let Some(tf) = &join.table_func {
-            let right_cols = table_func_columns(&tf.name)?;
+            let (right_cols, tf_rows_fixed): (Vec<String>, Option<Vec<Row>>) =
+                if tf.name.eq_ignore_ascii_case("fts_match") {
+                    let cte = self.eval_fts_match_table_func(session, tf, None, params)?;
+                    (cte.columns, Some(cte.rows))
+                } else {
+                    (table_func_columns(&tf.name)?, None)
+                };
             let schema = JoinedSchema {
                 qualifier: right_prefix.to_owned(),
                 unaliased_table: join.alias.is_none().then(|| join.table.clone()),
@@ -8081,7 +8275,11 @@ impl Engine {
             };
             let mut out = Vec::new();
             for lrow in left_rows {
-                let (_, tf_rows) = eval_table_func(tf, Some(lrow), params)?;
+                let tf_rows = if let Some(ref fixed) = tf_rows_fixed {
+                    fixed.clone()
+                } else {
+                    eval_table_func(tf, Some(lrow), params)?.1
+                };
                 let mut matched = false;
                 for tf_row in tf_rows {
                     let mut rrow = RowMap::new();
@@ -8774,7 +8972,7 @@ impl Engine {
         Ok((table, rows))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn project_rows(
         &self,
         session: &Session,
@@ -8784,6 +8982,8 @@ impl Engine {
         rows: &[RowMap],
         select: &[SelectItem],
         params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
     ) -> Result<(Vec<String>, Vec<Row>), HpqlError> {
         let base_qual = alias.unwrap_or(&tbl.name);
         let columns = select_column_names(tbl, alias, joined_schemas, select)?;
@@ -8805,6 +9005,7 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let mut sub_cache = subquery::SubqueryCache::default();
         let mut out_rows = Vec::with_capacity(rows.len());
 
         for r in rows {
@@ -8861,7 +9062,20 @@ impl Engine {
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
-                        vals.push(eval_expr(expr, Some(r), params)?);
+                        let val = if expr_has_subquery(expr) {
+                            self.eval_expr_with_subquery_and_ctes(
+                                session,
+                                expr,
+                                r,
+                                params,
+                                allow_scan,
+                                Some(&mut sub_cache),
+                                ctes,
+                            )?
+                        } else {
+                            eval_expr(expr, Some(r), params)?
+                        };
+                        vals.push(val);
                     }
                     SelectItem::Nested(nested) => {
                         let nested_rows = if let Some(Some(pref)) = prefetched_nested.get_mut(idx) {
@@ -9001,6 +9215,8 @@ impl Engine {
             &children,
             &nested.items,
             params,
+            !session.strict_indexes,
+            &CteEnv::new(),
         )?;
         Ok(projected)
     }
@@ -9071,6 +9287,25 @@ impl Engine {
             let pk_bytes = Self::encode_pk_from_row(&tbl, &old)?;
             let (new_row, assigned_id) =
                 self.apply_update_assignments(session, &tbl, &old, q, params, &ctes)?;
+            let updated_cols: Vec<String> = if tbl.triggers.is_empty() {
+                Vec::new()
+            } else {
+                q.assignments.iter().map(|(c, _)| c.clone()).collect()
+            };
+            if !tbl.triggers.is_empty()
+                && self.fire_triggers(
+                    session,
+                    &tbl,
+                    hpql_core::TriggerTiming::Before,
+                    &trigger::FiredEvent::Update {
+                        updated_cols: &updated_cols,
+                    },
+                    Some(&old),
+                    Some(&new_row),
+                )? == trigger::TriggerOutcome::Ignore
+            {
+                continue;
+            }
             last_insert_id = assigned_id.or(last_insert_id);
             self.verify_foreign_keys_in_cat(
                 session.view(self),
@@ -9099,11 +9334,10 @@ impl Engine {
                 0,
             )?;
             if !tbl.triggers.is_empty() {
-                let updated_cols: Vec<String> =
-                    q.assignments.iter().map(|(c, _)| c.clone()).collect();
-                self.fire_triggers(
+                let _ = self.fire_triggers(
                     session,
                     &tbl,
+                    hpql_core::TriggerTiming::After,
                     &trigger::FiredEvent::Update {
                         updated_cols: &updated_cols,
                     },
@@ -9127,6 +9361,11 @@ impl Engine {
                 last_insert_id,
             })
         } else {
+            if q.returning.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            ) {
+                qualify_base_rows(&mut updated_rows, &tbl.name, None, None)?;
+            }
             let (columns, projected) = self.project_rows(
                 session,
                 &tbl,
@@ -9135,6 +9374,8 @@ impl Engine {
                 &updated_rows,
                 &q.returning,
                 params,
+                q.allow_scan || !session.strict_indexes,
+                &ctes,
             )?;
             Ok(QueryResult::Rows {
                 columns,
@@ -10020,6 +10261,7 @@ impl Engine {
 
     // --- DELETE (with FK RESTRICT / CASCADE / SET NULL) ---
 
+    #[allow(clippy::too_many_lines)]
     fn exec_delete(
         &self,
         session: &mut Session,
@@ -10081,6 +10323,18 @@ impl Engine {
             )? {
                 continue;
             }
+            if !tbl.triggers.is_empty()
+                && self.fire_triggers(
+                    session,
+                    &tbl,
+                    hpql_core::TriggerTiming::Before,
+                    &trigger::FiredEvent::Delete,
+                    Some(&row),
+                    None,
+                )? == trigger::TriggerOutcome::Ignore
+            {
+                continue;
+            }
             Self::delete_row_with_fk(
                 &db,
                 &tbl,
@@ -10091,9 +10345,10 @@ impl Engine {
                 0,
             )?;
             if !tbl.triggers.is_empty() {
-                self.fire_triggers(
+                let _ = self.fire_triggers(
                     session,
                     &tbl,
+                    hpql_core::TriggerTiming::After,
                     &trigger::FiredEvent::Delete,
                     Some(&row),
                     None,
@@ -10114,8 +10369,22 @@ impl Engine {
                 last_insert_id: None,
             })
         } else {
-            let (columns, projected) =
-                self.project_rows(session, &tbl, None, &[], &deleted, &q.returning, params)?;
+            if q.returning.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            ) {
+                qualify_base_rows(&mut deleted, &tbl.name, None, None)?;
+            }
+            let (columns, projected) = self.project_rows(
+                session,
+                &tbl,
+                None,
+                &[],
+                &deleted,
+                &q.returning,
+                params,
+                q.allow_scan || !session.strict_indexes,
+                &ctes,
+            )?;
             Ok(QueryResult::Rows {
                 columns,
                 rows: projected,
@@ -11396,7 +11665,8 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
             Expr::GroupConcat(_) => true,
             // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
             Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
-                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => true,
+                "COUNT" | "SUM" | "AVG" => true,
+                "MIN" | "MAX" if args.len() <= 1 => true,
                 _ => args.iter().any(aggregate),
             },
             Expr::Binary { left, right, .. } => aggregate(left) || aggregate(right),
@@ -11500,6 +11770,28 @@ fn eval_aggregate_func(
         "ROUND" => crate::eval::eval_round(args, |arg| eval_aggregate_expr(arg, bucket, params)),
         "COUNT" => eval_count_aggregate(distinct, args, bucket, params),
         "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, params),
+        "MIN" | "MAX" if args.len() >= 2 => {
+            let mut best: Option<Value> = None;
+            for arg in args {
+                let v = eval_aggregate_expr(arg, bucket, params)?;
+                if matches!(v, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                best = Some(match best {
+                    None => v,
+                    Some(curr) => {
+                        let ord = compare_values(&v, &curr);
+                        let take_new = if name.eq_ignore_ascii_case("MIN") {
+                            ord == std::cmp::Ordering::Less
+                        } else {
+                            ord == std::cmp::Ordering::Greater
+                        };
+                        if take_new { v } else { curr }
+                    }
+                });
+            }
+            Ok(best.unwrap_or(Value::Null))
+        }
         "MIN" | "MAX" => {
             let arg = args.first().ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
@@ -12278,7 +12570,8 @@ pub(crate) fn validate_deterministic_row_expr(
         Expr::FuncCall { name, args, .. } => {
             let low = name.to_ascii_lowercase();
             match low.as_str() {
-                "now" | "uuid" | "uuid7" | "randomblob" => {
+                "now" | "uuid" | "uuid7" | "randomblob" | "changes" | "last_insert_rowid"
+                | "raise" => {
                     return Err(HpqlError::Storage(format!(
                         "non-deterministic function `{name}()` is not allowed in {context} on `{}`",
                         tbl.name
@@ -12290,8 +12583,14 @@ pub(crate) fn validate_deterministic_row_expr(
                         tbl.name
                     )));
                 }
-                "count" | "sum" | "avg" | "min" | "max" | "group_concat" | "row_number"
-                | "rank" | "dense_rank" | "lag" | "lead" => {
+                "count" | "sum" | "avg" | "group_concat" | "row_number" | "rank" | "dense_rank"
+                | "lag" | "lead" => {
+                    return Err(HpqlError::Storage(format!(
+                        "aggregate/window function `{name}()` is not allowed in {context} on `{}`",
+                        tbl.name
+                    )));
+                }
+                "min" | "max" if args.len() <= 1 => {
                     return Err(HpqlError::Storage(format!(
                         "aggregate/window function `{name}()` is not allowed in {context} on `{}`",
                         tbl.name

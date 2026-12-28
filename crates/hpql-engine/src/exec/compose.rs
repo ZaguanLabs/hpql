@@ -28,7 +28,19 @@ const MAX_RECURSIVE_CTE_DEPTH: usize = 1_000;
 #[derive(Clone, Debug)]
 pub(super) struct MaterializedCte {
     pub(super) columns: Vec<String>,
+    pub(super) visible_cols: usize,
     pub(super) rows: Vec<Row>,
+}
+
+impl MaterializedCte {
+    pub(super) fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+        let visible_cols = columns.len();
+        Self {
+            columns,
+            visible_cols,
+            rows,
+        }
+    }
 }
 
 /// Active CTE bindings in scope for a query and its joins/subqueries.
@@ -488,6 +500,10 @@ impl RunningSum {
     fn add(&mut self, v: &Value) -> Result<(), HpqlError> {
         match v {
             Value::Null => Ok(()),
+            Value::Bool(b) => {
+                self.add_i64(i64::from(*b));
+                Ok(())
+            }
             Value::I32(n) => {
                 self.add_i64(i64::from(*n));
                 Ok(())
@@ -1123,7 +1139,7 @@ impl Engine {
                 }
                 local.insert(
                     cte.name.clone(),
-                    Arc::new(MaterializedCte { columns, rows }),
+                    Arc::new(MaterializedCte::new(columns, rows)),
                 );
                 continue;
             }
@@ -1183,10 +1199,10 @@ impl Engine {
                 let mut iter_env = local.clone();
                 iter_env.insert(
                     cte.name.clone(),
-                    Arc::new(MaterializedCte {
-                        columns: columns.clone(),
-                        rows: std::mem::take(&mut working),
-                    }),
+                    Arc::new(MaterializedCte::new(
+                        columns.clone(),
+                        std::mem::take(&mut working),
+                    )),
                 );
                 let QueryResult::Rows {
                     columns: rec_cols,
@@ -1262,10 +1278,7 @@ impl Engine {
 
             local.insert(
                 cte.name.clone(),
-                Arc::new(MaterializedCte {
-                    columns,
-                    rows: all_rows,
-                }),
+                Arc::new(MaterializedCte::new(columns, all_rows)),
             );
         }
         Ok(local)
@@ -1395,6 +1408,9 @@ impl Engine {
         }
         let need_table_qual = !q.joins.is_empty()
             || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || q.select.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            )
             || outer_row.is_some()
             || q.alias.is_some();
         if need_table_qual {
@@ -1451,11 +1467,12 @@ impl Engine {
         sort_rows(&mut rows, &q.order_by, params)?;
 
         let base_qual = q.alias.as_deref().unwrap_or(&q.table);
+        let visible_cte_cols = &cte.columns[..cte.visible_cols.min(cte.columns.len())];
         let mut out_cols = Vec::new();
         for (i, item) in effective_select.iter().enumerate() {
             match item {
                 SelectItem::Star => {
-                    for c in &cte.columns {
+                    for c in visible_cte_cols {
                         out_cols.push(c.clone());
                     }
                     for js in &joined_schemas {
@@ -1466,7 +1483,7 @@ impl Engine {
                 }
                 SelectItem::TableStar(qual) => {
                     if qual == base_qual || qual == &q.table {
-                        for c in &cte.columns {
+                        for c in visible_cte_cols {
                             out_cols.push(c.clone());
                         }
                     } else if let Some(js) = joined_schemas.iter().find(|js| {
@@ -1503,7 +1520,7 @@ impl Engine {
             for item in &effective_select {
                 match item {
                     SelectItem::Star => {
-                        for c in &cte.columns {
+                        for c in visible_cte_cols {
                             let qualified = format!("{base_qual}.{c}");
                             vals.push(
                                 row.get(&qualified)
@@ -1526,7 +1543,7 @@ impl Engine {
                     }
                     SelectItem::TableStar(qual) => {
                         if qual == base_qual || qual == &q.table {
-                            for c in &cte.columns {
+                            for c in visible_cte_cols {
                                 let qualified = format!("{base_qual}.{c}");
                                 vals.push(
                                     row.get(&qualified)

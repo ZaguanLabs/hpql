@@ -816,4 +816,129 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #25-#28: immediate reopen after db.close() with live prepared statements, SQLite built-ins/0-1 bools/JSON-to-TEXT, projection subqueries, CTE FTS5 MATCH, EXPLAIN QUERY PLAN rows, BEFORE triggers + RAISE, and large batch INSERTs', () => {
+    // #28: PreparedStatement / PreparedSql / TraversePlan hold Weak<Database>, so db.close()
+    // immediately drops the OS file lock even while wrappers remain strongly referenced in JS!
+    withTempDir((dir) => {
+      const dbPath = join(dir, 'repro-close.hpqldb');
+      const db1 = Database.open(dbPath, { encryption: { mode: 'none' } });
+      db1.execute('TABLE edges { id i64 PRIMARY KEY, src i64, dst i64, INDEX idx_src (src) };');
+      const sqlStmt = db1.prepareSql('SELECT 1 AS one');
+      const hpqlStmt = db1.prepare('GET edges WHERE src = $1 SELECT dst;');
+      const travPlan = db1.prepareTraverseI64('edges', 'src', 'dst');
+      assert.deepEqual(sqlStmt.query(), [{ one: 1 }]);
+      assert.deepEqual(hpqlStmt.query([1]), []);
+      assert.deepEqual(travPlan.execute(1, { maxHops: 2, fanOut: 10, maxVisited: 100 }), []);
+
+      db1.close();
+
+      // Reopening immediately MUST succeed while sqlStmt, hpqlStmt, travPlan are still in scope!
+      const db2 = Database.open(dbPath, { encryption: { mode: 'none' } });
+      assert.deepEqual(db2.querySql('SELECT 2 AS two'), [{ two: 2 }]);
+      db2.close();
+
+      // Using stale wrappers after db1.close() fails cleanly with STORAGE error
+      assert.throws(() => sqlStmt.query(), (err) => err.code === 'STORAGE');
+      assert.throws(() => hpqlStmt.query([1]), (err) => err.code === 'STORAGE');
+      assert.throws(() => travPlan.execute(1, { maxHops: 2, fanOut: 10, maxVisited: 100 }), (err) => err.code === 'STORAGE');
+    });
+
+    // #25-#27 in SQLite mode via @hpql/embedded
+    const db = Database.inMemory({ strictIndexes: true });
+
+    // #27: char(), multi-arg MAX/MIN, changes(), strict 0/1 booleans, JSON1-to-TEXT
+    const builtins = db.queryOneSql(
+      "SELECT char() AS c0, char(65, 66) AS ab, char(10) AS lf, max(1, 5) AS mx, max(1, NULL) AS mxn, min('b', 'a') AS mn"
+    );
+    assert.deepEqual(builtins, { c0: '', ab: 'AB', lf: '\n', mx: 5, mxn: null, mn: 'a' });
+
+    db.executeSqlBatch(`
+      CREATE TABLE kv (id TEXT PRIMARY KEY, v TEXT NOT NULL);
+      INSERT INTO kv (id, v) SELECT 'a', json_set('{"x":1}', '$.y', 2);
+    `);
+    const boolRow = db.queryOneSql(
+      "SELECT v, (v = 'nope') AS eq0, (v IS NOT NULL) AS nn, MAX(v = 'nope') AS max_eq0 FROM kv"
+    );
+    assert.equal(typeof boolRow.v, 'string');
+    assert.deepEqual(JSON.parse(boolRow.v), { x: 1, y: 2 });
+    assert.strictEqual(boolRow.eq0, 0);
+    assert.strictEqual(boolRow.nn, 1);
+    assert.strictEqual(boolRow.max_eq0, 0);
+
+    db.executeSql("UPDATE kv SET v = 'z' WHERE id = 'missing'");
+    db.executeSql("INSERT INTO kv (id, v) SELECT 'b', 'created' WHERE changes() = 0");
+    assert.equal(db.queryOneSql("SELECT v FROM kv WHERE id = 'b'").v, 'created');
+
+    // #26: projection subqueries in SELECT/RETURNING, FTS5 MATCH inside MATERIALIZED CTE, EXPLAIN QUERY PLAN rows
+    const proj = db.queryOneSql(
+      "SELECT id, EXISTS (SELECT 1 FROM kv WHERE v = 'nope') AS ex0, EXISTS (SELECT 1 FROM kv WHERE id = 'b') AS ex1 FROM kv WHERE id = 'a'"
+    );
+    assert.strictEqual(proj.ex0, 0);
+    assert.strictEqual(proj.ex1, 1);
+    const ret = db.queryOneSql(
+      "UPDATE kv SET v = 'updated' WHERE id = 'b' RETURNING id, EXISTS (SELECT 1 FROM kv) AS has_any"
+    );
+    assert.deepEqual(ret, { id: 'b', has_any: 1 });
+
+    db.executeSqlBatch(`
+      CREATE TABLE m (id INTEGER PRIMARY KEY, body TEXT);
+      CREATE VIRTUAL TABLE ms USING fts5(body, content='m', content_rowid='rowid', tokenize='trigram');
+      INSERT INTO m (id, body) VALUES (1, 'hello trigram cte');
+      INSERT INTO ms (rowid, body) VALUES (1, 'hello trigram cte');
+    `);
+    const cteHits = db.querySql(
+      'WITH few_hits AS MATERIALIZED (SELECT ms.rowid AS rowid FROM ms WHERE ms MATCH ? LIMIT ?) SELECT * FROM few_hits',
+      ['trigram', 5]
+    );
+    assert.deepEqual(cteHits, [{ rowid: 1 }]);
+
+    const eqp = db.querySql('EXPLAIN QUERY PLAN SELECT * FROM kv WHERE id = ?', ['a']);
+    assert.ok(eqp.length >= 1);
+    assert.equal(eqp[0].id, 1);
+    assert.equal(eqp[0].parent, 0);
+    assert.equal(eqp[0].notused, 0);
+    assert.equal(typeof eqp[0].detail, 'string');
+
+    // #25: CREATE TEMP TRIGGER ... BEFORE INSERT/DELETE + RAISE(ABORT, ...) + 1,560-row batch INSERT
+    db.executeSqlBatch(`
+      CREATE TABLE guarded (id TEXT PRIMARY KEY, val INTEGER NOT NULL);
+      CREATE TEMP TRIGGER reject_insert
+      BEFORE INSERT ON guarded
+      WHEN EXISTS (SELECT 1 FROM guarded WHERE id = NEW.id)
+      BEGIN
+        SELECT RAISE(ABORT, 'Existing item must be reused');
+      END;
+      CREATE TRIGGER reject_delete BEFORE DELETE ON guarded
+      BEGIN
+        SELECT RAISE(ABORT, 'delete failed');
+      END;
+    `);
+    db.executeSql("INSERT INTO guarded (id, val) VALUES ('g1', 1)");
+    assert.throws(
+      () => db.executeSql("INSERT INTO guarded (id, val) VALUES ('g1', 2)"),
+      /Existing item must be reused/
+    );
+    assert.throws(
+      () => db.executeSql("DELETE FROM guarded WHERE id = 'g1'"),
+      /delete failed/
+    );
+
+    db.executeSql(
+      'CREATE TABLE batch_t (c1 INTEGER PRIMARY KEY, c2 INTEGER, c3 INTEGER, c4 INTEGER, c5 INTEGER, c6 INTEGER, c7 INTEGER, c8 INTEGER, c9 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 TEXT)'
+    );
+    const placeholders = [];
+    const bindParams = [];
+    for (let i = 1; i <= 1560; i++) {
+      placeholders.push('(?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+      bindParams.push(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, `r_${i}`);
+    }
+    db.executeSql(
+      `INSERT INTO batch_t (c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14) VALUES ${placeholders.join(',')}`,
+      bindParams
+    );
+    assert.equal(db.queryOneSql('SELECT COUNT(*) AS c FROM batch_t').c, 1560);
+
+    db.close();
+  });
 });

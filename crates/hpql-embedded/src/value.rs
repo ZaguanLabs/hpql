@@ -559,6 +559,20 @@ impl Rows {
         self.affected
     }
 
+    /// Normalizes row values for `SQLite`-SQL mode: converts `Bool` to `0`/`1` and `Json`
+    /// strings to plain `Str` values.
+    pub(crate) fn normalize_sqlite_values(&mut self) {
+        for row in &mut self.items {
+            for val in &mut row.values {
+                match val {
+                    Value::Bool(b) => *val = Value::I64(i64::from(*b)),
+                    Value::Json(s) => *val = Value::Str(std::mem::take(s)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub const fn last_insert_id(&self) -> Option<i64> {
         self.last_insert_id

@@ -988,10 +988,6 @@ fn translate_select_or_with(
     if let Some(scalar) = try_match_session_scalar(sql) {
         return Ok(scalar);
     }
-    // Check FTS5 MATCH query (`SELECT ... FROM <tbl> WHERE <tbl> MATCH <expr> ...`)
-    if let Some(fts_plan) = try_match_fts5_select(sql) {
-        return Ok(fts_plan);
-    }
 
     let (rewritten_sql, pragmas) = extract_pragma_table_funcs(sql);
     let is_sqlite_schema = references_sqlite_schema(&rewritten_sql);
@@ -1197,80 +1193,138 @@ fn references_sqlite_schema(sql: &str) -> bool {
     lower.contains("sqlite_master") || lower.contains("sqlite_schema")
 }
 
-#[allow(clippy::too_many_lines)]
-fn try_match_fts5_select(sql: &str) -> Option<SqlitePlan> {
-    let after_sel = strip_kw_prefix(sql, "SELECT")?;
-    let from_pos = find_top_level_kw(after_sel, "FROM")?;
-    let select_list = after_sel[..from_pos].trim();
-    let after_from = after_sel[from_pos + 4..].trim();
-    let where_pos = find_top_level_kw(after_from, "WHERE")?;
-    let table_spec = after_from[..where_pos].trim();
-    if table_spec.contains(',') || find_top_level_kw(table_spec, "JOIN").is_some() {
-        return None;
+/// Rewrites `bm25(...)` calls (outside quoted literals) into the hidden `rank` column produced
+/// by `fts_match(...)`.
+fn rewrite_bm25_to_rank(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let end = scan_quoted_end(bytes, i);
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if word.eq_ignore_ascii_case("bm25") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'('
+                    && let Some(close) = find_matching_paren(s, j)
+                {
+                    out.push_str("rank");
+                    i = close + 1;
+                    continue;
+                }
+            }
+            out.push_str(word);
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    let table_tok = table_spec.split_whitespace().next().unwrap_or("");
-    let table = unquote_ident(table_tok);
-    let after_where = after_from[where_pos + 5..].trim();
+    out
+}
 
-    let order_pos = find_top_level_kw(after_where, "ORDER");
-    let limit_pos = find_top_level_kw(after_where, "LIMIT");
-    let where_end = [order_pos, limit_pos]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(after_where.len());
-    let where_clause = after_where[..where_end].trim();
+/// Attempts to rewrite a translated `FROM` clause by replacing the FTS5 table referenced by
+/// `match_lhs` with `fts_match('<table_name>', <query_expr>[, <limit_arg>]) AS <alias>`.
+fn rewrite_from_for_fts_match(
+    from_clause: &str,
+    match_lhs: &str,
+    query_expr: &str,
+    limit_arg: Option<&str>,
+) -> Option<String> {
+    let join_pos = [
+        find_top_level_kw(from_clause, "INNER"),
+        find_top_level_kw(from_clause, "LEFT"),
+        find_top_level_kw(from_clause, "CROSS"),
+        find_top_level_kw(from_clause, "JOIN"),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
 
-    let _ = find_top_level_kw(where_clause, "MATCH")?;
-    let conjuncts = split_top_level_and(where_clause);
-    let mut query_expr: Option<String> = None;
-    let mut extra_parts: Vec<&str> = Vec::new();
-    for c in conjuncts {
-        if let Some(mpos) = find_top_level_kw(c, "MATCH") {
-            query_expr = Some(c[mpos + 5..].trim().to_owned());
+    let first_spec = join_pos.map_or(from_clause, |p| &from_clause[..p]).trim();
+    let rest_joins = join_pos.map_or("", |p| from_clause[p..].trim());
+    let (tbl_tok, after_tbl) = take_ident_token(first_spec).ok()?;
+    let base_table = unquote_ident(tbl_tok);
+    let after_as = strip_kw_prefix(after_tbl.trim_start(), "AS")
+        .unwrap_or(after_tbl)
+        .trim_start();
+    let alias = if after_as.is_empty() {
+        base_table.clone()
+    } else {
+        take_ident_token(after_as).map_or_else(|_| base_table.clone(), |(t, _)| unquote_ident(t))
+    };
+    let escaped_tbl = base_table.replace('\'', "''");
+    let tf_call = match limit_arg {
+        Some(lim) if rest_joins.is_empty() => format!(
+            "fts_match('{escaped_tbl}', {query_expr}, {lim}) AS {}",
+            quote_hpql_ident(&alias)
+        ),
+        _ => format!(
+            "fts_match('{escaped_tbl}', {query_expr}) AS {}",
+            quote_hpql_ident(&alias)
+        ),
+    };
+    if match_lhs.eq_ignore_ascii_case(&base_table) || match_lhs.eq_ignore_ascii_case(&alias) {
+        return Some(if rest_joins.is_empty() {
+            tf_call
         } else {
-            extra_parts.push(c);
-        }
-    }
-    let query_expr = query_expr?;
-
-    let mut limit = 100usize;
-    let mut limit_expr = None;
-    if let Some(lpos) = limit_pos {
-        let lim_str = after_where[lpos + 5..]
-            .split_whitespace()
-            .next()
-            .unwrap_or("100");
-        if let Ok(n) = lim_str.parse::<usize>() {
-            limit = n;
-        } else if !lim_str.is_empty() {
-            limit_expr = Some(lim_str.to_owned());
-        }
+            format!("{tf_call} {rest_joins}")
+        });
     }
 
-    let select_cols: Vec<String> = if select_list == "*" {
-        Vec::new()
-    } else {
-        split_top_level_commas(select_list)
-            .into_iter()
-            .map(|c| c.trim().to_owned())
-            .collect()
-    };
-
-    let extra_filter_sql = if extra_parts.is_empty() {
-        None
-    } else {
-        Some(extra_parts.join(" AND "))
-    };
-
-    Some(SqlitePlan::Fts5MatchQuery {
-        table,
-        query_expr,
-        select_cols,
-        extra_filter_sql,
-        limit,
-        limit_expr,
-    })
+    // Also support FTS5 table on the right side of a JOIN (e.g. `FROM m JOIN ms ON ... WHERE ms MATCH ?`).
+    let mut scan_from = join_pos?;
+    while let Some(jpos) = find_top_level_kw_from(from_clause, "JOIN", scan_from) {
+        let after_join = from_clause[jpos + 4..].trim_start();
+        let after_join_offset = from_clause.len() - after_join.len();
+        if let Ok((jtbl_tok, after_jtbl)) = take_ident_token(after_join) {
+            let jtable = unquote_ident(jtbl_tok);
+            let after_jtbl_trim = after_jtbl.trim_start();
+            let (jalias, spec_end_slice) =
+                if let Some(after_as) = strip_kw_prefix(after_jtbl_trim, "AS") {
+                    let (at, rem) = take_ident_token(after_as.trim_start()).ok()?;
+                    (unquote_ident(at), rem)
+                } else if !after_jtbl_trim.is_empty()
+                    && !matches!(
+                        first_keyword(after_jtbl_trim).to_ascii_uppercase().as_str(),
+                        "ON" | "INNER" | "LEFT" | "CROSS" | "JOIN"
+                    )
+                {
+                    let (at, rem) = take_ident_token(after_jtbl_trim).ok()?;
+                    (unquote_ident(at), rem)
+                } else {
+                    (jtable.clone(), after_jtbl)
+                };
+            if match_lhs.eq_ignore_ascii_case(&jtable) || match_lhs.eq_ignore_ascii_case(&jalias) {
+                let spec_end = from_clause.len() - spec_end_slice.len();
+                let escaped = jtable.replace('\'', "''");
+                let replacement = format!(
+                    "fts_match('{escaped}', {query_expr}) AS {}",
+                    quote_hpql_ident(&jalias)
+                );
+                let mut rebuilt = String::with_capacity(from_clause.len() + replacement.len());
+                rebuilt.push_str(&from_clause[..after_join_offset]);
+                rebuilt.push_str(&replacement);
+                rebuilt.push_str(&from_clause[spec_end..]);
+                return Some(rebuilt);
+            }
+        }
+        scan_from = jpos + 4;
+    }
+    None
 }
 
 fn split_top_level_and(s: &str) -> Vec<&str> {
@@ -1482,7 +1536,7 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
         return Ok(out);
     };
 
-    let select_list = rewrite_subqueries_in_expr(rest[..from_pos].trim())?;
+    let mut select_list = rewrite_subqueries_in_expr(rest[..from_pos].trim())?;
     let after_from = rest[from_pos + 4..].trim();
 
     // Locate clause boundaries in `after_from`
@@ -1497,14 +1551,10 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
         .flatten()
         .min()
         .unwrap_or(after_from.len());
-    let from_clause = translate_from_clause(after_from[..from_end].trim())?;
+    let mut from_clause = translate_from_clause(after_from[..from_end].trim())?;
 
-    let mut out = String::from("GET ");
-    if distinct {
-        out.push_str("DISTINCT ");
-    }
-    out.push_str(&from_clause);
-
+    let mut where_clause_hpql: Option<String> = None;
+    let mut used_fts_match = false;
     if let Some(wp) = where_pos {
         let w_end = [group_pos, having_pos, order_pos, limit_pos]
             .into_iter()
@@ -1512,7 +1562,81 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
             .filter(|&p| p > wp)
             .min()
             .unwrap_or(after_from.len());
-        let w_body = rewrite_subqueries_in_expr(after_from[wp + 5..w_end].trim())?;
+        let w_raw = after_from[wp + 5..w_end].trim();
+        if find_top_level_kw(w_raw, "MATCH").is_some() {
+            let conjuncts = split_top_level_and(w_raw);
+            let mut match_lhs: Option<String> = None;
+            let mut match_query: Option<String> = None;
+            let mut remaining = Vec::new();
+            for c in conjuncts {
+                if match_query.is_none()
+                    && let Some(mpos) = find_top_level_kw(c, "MATCH")
+                {
+                    let lhs_clean = unquote_ident(c[..mpos].trim());
+                    match_lhs = Some(lhs_clean);
+                    match_query = Some(rewrite_subqueries_in_expr(c[mpos + 5..].trim())?);
+                } else {
+                    remaining.push(c);
+                }
+            }
+            if let (Some(lhs), Some(qexpr)) = (match_lhs, match_query) {
+                let order_is_rank_only = order_pos.is_none_or(|op| {
+                    let o_end = limit_pos.filter(|&p| p > op).unwrap_or(after_from.len());
+                    let ob =
+                        rewrite_bm25_to_rank(after_from[op..o_end].trim()).to_ascii_lowercase();
+                    let ob_body = ob
+                        .strip_prefix("order")
+                        .and_then(|s| s.trim_start().strip_prefix("by"))
+                        .map_or("", str::trim);
+                    matches!(ob_body, "rank" | "rank asc")
+                });
+                let push_limit = if remaining.is_empty()
+                    && group_pos.is_none()
+                    && having_pos.is_none()
+                    && order_is_rank_only
+                    && let Some(lp) = limit_pos
+                {
+                    let lim_raw = after_from[lp + 5..].trim();
+                    if find_top_level_kw(lim_raw, "OFFSET").is_none()
+                        && split_top_level_commas(lim_raw).len() == 1
+                        && !lim_raw.is_empty()
+                    {
+                        Some(lim_raw)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(rewritten_from) =
+                    rewrite_from_for_fts_match(&from_clause, &lhs, &qexpr, push_limit)
+                {
+                    from_clause = rewritten_from;
+                    used_fts_match = true;
+                    select_list = rewrite_bm25_to_rank(&select_list);
+                    if !remaining.is_empty() {
+                        where_clause_hpql = Some(rewrite_subqueries_in_expr(
+                            &rewrite_bm25_to_rank(&remaining.join(" AND ")),
+                        )?);
+                    }
+                } else {
+                    where_clause_hpql = Some(rewrite_subqueries_in_expr(w_raw)?);
+                }
+            } else {
+                where_clause_hpql = Some(rewrite_subqueries_in_expr(w_raw)?);
+            }
+        } else {
+            where_clause_hpql = Some(rewrite_subqueries_in_expr(w_raw)?);
+        }
+    }
+
+    let mut out = String::from("GET ");
+    if distinct {
+        out.push_str("DISTINCT ");
+    }
+    out.push_str(&from_clause);
+
+    if let Some(w_body) = where_clause_hpql {
         let _ = write!(out, " WHERE {w_body}");
     }
 
@@ -1540,7 +1664,12 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
 
     if let Some(op) = order_pos {
         let o_end = limit_pos.filter(|&p| p > op).unwrap_or(after_from.len());
-        let o_body = rewrite_subqueries_in_expr(after_from[op..o_end].trim())?;
+        let o_raw = if used_fts_match {
+            rewrite_bm25_to_rank(after_from[op..o_end].trim())
+        } else {
+            after_from[op..o_end].trim().to_owned()
+        };
+        let o_body = rewrite_subqueries_in_expr(&o_raw)?;
         let _ = write!(out, " {o_body}");
     }
 

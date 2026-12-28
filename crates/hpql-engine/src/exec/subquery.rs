@@ -298,7 +298,12 @@ fn check_expr(engine: &Engine, db: &str, expr: &Expr, scopes: &mut Vec<LocalScop
             .expressions()
             .all(|arg| check_expr(engine, db, arg, scopes)),
         Expr::FuncCall { name, args, .. } => {
-            if name.eq_ignore_ascii_case("uuid") || name.eq_ignore_ascii_case("uuid7") {
+            if name.eq_ignore_ascii_case("uuid")
+                || name.eq_ignore_ascii_case("uuid7")
+                || name.eq_ignore_ascii_case("changes")
+                || name.eq_ignore_ascii_case("last_insert_rowid")
+                || name.eq_ignore_ascii_case("raise")
+            {
                 return false;
             }
             args.iter().all(|arg| check_expr(engine, db, arg, scopes))

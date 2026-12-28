@@ -8,9 +8,41 @@ mod strings;
 
 pub use json1::{JSON_EACH_COLUMNS, eval_json_each};
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Internal error message sentinel raised by `RAISE(IGNORE)` inside a trigger body and
+/// intercepted by [`crate::exec::Engine::fire_triggers`].
+pub(crate) const RAISE_IGNORE_SENTINEL: &str = "\0__hpql_trigger_raise_ignore__\0";
+
+thread_local! {
+    static SESSION_DML_STATE: Cell<(u64, i64)> = const { Cell::new((0, 0)) };
+}
+
+/// Scoped RAII guard exposing a session's `changes()` and `last_insert_rowid()` counters to
+/// expression evaluation for the duration of a statement.
+pub(crate) struct SessionDmlGuard {
+    prev: (u64, i64),
+}
+
+impl SessionDmlGuard {
+    pub(crate) fn enter(changes: u64, last_insert_rowid: i64) -> Self {
+        let prev = SESSION_DML_STATE.replace((changes, last_insert_rowid));
+        Self { prev }
+    }
+}
+
+impl Drop for SessionDmlGuard {
+    fn drop(&mut self) {
+        SESSION_DML_STATE.set(self.prev);
+    }
+}
+
+pub(crate) fn update_session_dml_state(changes: u64, last_insert_rowid: i64) {
+    SESSION_DML_STATE.set((changes, last_insert_rowid));
+}
 
 use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Value};
@@ -480,6 +512,7 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
 #[allow(clippy::cast_precision_loss)]
 fn float_number(value: &Value) -> Result<f64, HpqlError> {
     match value {
+        Value::Bool(b) => Ok(f64::from(u8::from(*b))),
         Value::I64(n) => Ok(*n as f64),
         Value::I32(n) => Ok(f64::from(*n)),
         Value::F64(n) => Ok(*n),
@@ -493,6 +526,8 @@ fn float_number(value: &Value) -> Result<f64, HpqlError> {
 
 fn eval_arith(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
     match (l, r) {
+        (Value::Bool(a), _) => eval_arith(&Value::I64(i64::from(*a)), op, r),
+        (_, Value::Bool(b)) => eval_arith(l, op, &Value::I64(i64::from(*b))),
         // MySQL clients bind counters as 64-bit integers even for INT columns.
         // Widen before arithmetic. Assignment still checks the target column.
         (Value::I32(a), Value::I64(_)) => eval_arith(&Value::I64(i64::from(*a)), op, r),
@@ -812,6 +847,19 @@ fn eval_func(
             strings::evaluate(op, &values)
         }
         "coalesce" | "ifnull" => first_non_null(args, |arg| eval_expr(arg, row, params)),
+        "char" => eval_char(args, row, params),
+        "min" | "max" if args.len() >= 2 => {
+            eval_scalar_min_max(name.eq_ignore_ascii_case("min"), args, row, params)
+        }
+        "changes" if args.is_empty() => {
+            let (changes, _) = SESSION_DML_STATE.get();
+            Ok(Value::I64(i64::try_from(changes).unwrap_or(i64::MAX)))
+        }
+        "last_insert_rowid" if args.is_empty() => {
+            let (_, rowid) = SESSION_DML_STATE.get();
+            Ok(Value::I64(rowid))
+        }
+        "raise" => eval_raise(args, row, params),
         op @ ("lower" | "upper") => {
             let arg = args.first().ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
@@ -880,6 +928,117 @@ fn eval_func(
         _ => Err(HpqlError::Syntax {
             offset: 0,
             message: format!("unknown function `{name}`"),
+        }),
+    }
+}
+
+fn eval_char(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    charge(args.len().saturating_mul(4), args.len().max(1))?;
+    let mut out = String::with_capacity(args.len());
+    for arg in args {
+        let v = eval_expr(arg, row, params)?;
+        let ch = match v {
+            Value::Bool(b) => char::from(u8::from(b)),
+            Value::I32(n) => u32::try_from(n)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{FFFD}'),
+            Value::I64(n) => u32::try_from(n)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{FFFD}'),
+            Value::F64(f) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let n = f as i64;
+                u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\u{FFFD}')
+            }
+            Value::Str(s) => {
+                let n = s.trim().parse::<i64>().unwrap_or(0);
+                u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\u{FFFD}')
+            }
+            _ => '\0',
+        };
+        out.push(ch);
+    }
+    Ok(Value::Str(out))
+}
+
+fn eval_scalar_min_max(
+    is_min: bool,
+    args: &[Expr],
+    row: Option<&RowMap>,
+    params: &Params,
+) -> Result<Value, HpqlError> {
+    let mut best: Option<Value> = None;
+    for arg in args {
+        let v = eval_expr(arg, row, params)?;
+        if matches!(v, Value::Null) {
+            return Ok(Value::Null);
+        }
+        best = Some(match best {
+            None => v,
+            Some(curr) => {
+                let ord = compare_values(&v, &curr);
+                let take_new = if is_min {
+                    ord == Ordering::Less
+                } else {
+                    ord == Ordering::Greater
+                };
+                if take_new { v } else { curr }
+            }
+        });
+    }
+    Ok(best.unwrap_or(Value::Null))
+}
+
+fn eval_raise(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    let action_expr = args.first().ok_or_else(|| HpqlError::Syntax {
+        offset: 0,
+        message: "RAISE() expects 1 or 2 arguments".to_owned(),
+    })?;
+    let action = match action_expr {
+        Expr::Col(c) if c.qualifier.is_none() => c.name.to_ascii_uppercase(),
+        Expr::Str(s) => s.to_ascii_uppercase(),
+        _ => {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "RAISE() first argument must be IGNORE, ABORT, ROLLBACK, or FAIL"
+                    .to_owned(),
+            });
+        }
+    };
+    match action.as_str() {
+        "IGNORE" => {
+            if args.len() != 1 {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "RAISE(IGNORE) takes no message argument".to_owned(),
+                });
+            }
+            Err(HpqlError::Storage(RAISE_IGNORE_SENTINEL.to_owned()))
+        }
+        "ABORT" | "ROLLBACK" | "FAIL" => {
+            let msg_expr = args.get(1).ok_or_else(|| HpqlError::Syntax {
+                offset: 0,
+                message: format!("RAISE({action}, message) requires an error message"),
+            })?;
+            let msg_val = eval_expr(msg_expr, row, params)?;
+            let msg = match msg_val {
+                Value::Str(s) | Value::Json(s) => s,
+                Value::Null => String::new(),
+                other => format!("{other:?}"),
+            };
+            Err(HpqlError::Storage(format!("constraint failed: {msg}")))
+        }
+        _ => Err(HpqlError::Syntax {
+            offset: 0,
+            message: format!("unknown RAISE() action `{action}`"),
         }),
     }
 }
@@ -1365,6 +1524,10 @@ fn width_error(column: &str, ty: &str) -> HpqlError {
 }
 
 fn coerce_string(val: Value, col_type: &ColumnType, col_name: &str) -> Result<Value, HpqlError> {
+    let val = match val {
+        Value::Json(s) => Value::Str(s),
+        other => other,
+    };
     match (col_type, val) {
         (ColumnType::Char(n), Value::Str(s)) => {
             if s.chars().nth(usize::from(*n)).is_some() {
@@ -1465,6 +1628,9 @@ pub fn coerce_value(
         (ColumnType::Bool, Value::Bool(b)) => Ok(Value::Bool(b)),
         (ColumnType::Bool, Value::I64(v)) => Ok(Value::Bool(v != 0)),
         (ColumnType::Bool, Value::I32(v)) => Ok(Value::Bool(v != 0)),
+        (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::Bool(b)) => {
+            coerce_integer(col_type, i64::from(b), col_name)
+        }
         (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::I32(v)) => {
             coerce_integer(col_type, i64::from(v), col_name)
         }

@@ -70,6 +70,54 @@ fn empty_rows_outcome() -> ExecOutcome {
     ExecOutcome::Rows(Rows::new(Vec::new(), Vec::new(), None, 0, None))
 }
 
+fn explain_plan_to_sqlite_rows(plan: &str) -> ExecOutcome {
+    let cols = vec![
+        "id".to_owned(),
+        "parent".to_owned(),
+        "notused".to_owned(),
+        "detail".to_owned(),
+    ];
+    let mut rows: Vec<Row> = plan
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+        .map(|(idx, line)| Row {
+            values: vec![
+                Value::I64(i64::try_from(idx + 1).unwrap_or(1)),
+                Value::I64(0),
+                Value::I64(0),
+                Value::Str(line.to_owned()),
+            ],
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row {
+            values: vec![
+                Value::I64(1),
+                Value::I64(0),
+                Value::I64(0),
+                Value::Str(plan.trim().to_owned()),
+            ],
+        });
+    }
+    ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None))
+}
+
+/// Normalizes an [`ExecOutcome`] for `SQLite`-SQL callers:
+/// - converts `Value::Bool` to integer `0` / `1` and `Value::Json` to `Value::Str`
+/// - converts `ExecOutcome::Explain` into `SQLite`-shaped `{ id, parent, notused, detail }` rows
+fn normalize_sqlite_outcome(outcome: ExecOutcome) -> ExecOutcome {
+    match outcome {
+        ExecOutcome::Rows(mut rows) => {
+            rows.normalize_sqlite_values();
+            ExecOutcome::Rows(rows)
+        }
+        ExecOutcome::Explain(plan) => explain_plan_to_sqlite_rows(&plan),
+        other @ ExecOutcome::Message(_) => other,
+    }
+}
+
 fn sqlite_type_name(ct: &ColumnType) -> &'static str {
     match ct {
         ColumnType::I16
@@ -159,8 +207,12 @@ fn format_sqlite_trigger_sql(tbl: &TableDef, tr: &hpql_core::TriggerDef) -> Stri
         .as_deref()
         .map(|w| format!(" WHEN {w}"))
         .unwrap_or_default();
+    let timing = match tr.timing {
+        hpql_core::TriggerTiming::Before => "BEFORE",
+        _ => "AFTER",
+    };
     format!(
-        "CREATE TRIGGER {} AFTER {ev} ON {} FOR EACH ROW{when_part} BEGIN {}; END",
+        "CREATE TRIGGER {} {timing} {ev} ON {} FOR EACH ROW{when_part} BEGIN {}; END",
         tr.name,
         tbl.name,
         tr.body_statements.join("; ")
@@ -206,14 +258,11 @@ impl Database {
         session
     }
 
-    fn record_sqlite_mutation(&self, outcome: &ExecOutcome) {
-        if let ExecOutcome::Rows(rows) = outcome {
-            if rows.affected() > 0 || rows.last_insert_id().is_some() {
-                self.last_changes.store(rows.affected(), Ordering::Relaxed);
-            }
-            if let Some(id) = rows.last_insert_id() {
-                self.last_insert_rowid.store(id, Ordering::Relaxed);
-            }
+    fn sync_sqlite_session(&self, session: &Session) {
+        self.last_changes
+            .store(session.last_changes, Ordering::Relaxed);
+        if let Some(id) = session.last_insert_rowid {
+            self.last_insert_rowid.store(id, Ordering::Relaxed);
         }
     }
 
@@ -270,21 +319,17 @@ impl Database {
                 && let Some((columns, rows, next_cursor)) =
                     engine.execute_compiled_get_fast_with_strict(false, compiled, params)?
             {
-                return Ok(ExecOutcome::Rows(Rows::new_shared(
-                    columns,
-                    rows,
-                    next_cursor,
-                    0,
-                    None,
-                )));
+                let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
+                out_rows.normalize_sqlite_values();
+                return Ok(ExecOutcome::Rows(out_rows));
             }
             let mut session = self.new_sqlite_session();
             let res = engine.execute(&mut session, &ps.stmt, params)?;
-            let outcome = map_query_result(res);
-            self.record_sqlite_mutation(&outcome);
-            return Ok(outcome);
+            self.sync_sqlite_session(&session);
+            return Ok(normalize_sqlite_outcome(map_query_result(res)));
         }
         self.exec_sqlite_plan(&prepared.plan, params, None)
+            .map(normalize_sqlite_outcome)
     }
 
     /// Executes a pre-translated [`PreparedSql`] query and returns its [`Rows`].
@@ -310,7 +355,9 @@ impl Database {
                 .engine()?
                 .execute_compiled_get_fast_with_strict(false, compiled, args)?
         {
-            return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+            let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
+            out_rows.normalize_sqlite_values();
+            return Ok(out_rows);
         }
         let mut map = Params::with_capacity(args.len());
         for (k, v) in args {
@@ -335,7 +382,9 @@ impl Database {
                 .engine()?
                 .execute_compiled_get_fast_with_strict(false, compiled, slice.as_slice())?
             {
-                return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+                let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
+                out_rows.normalize_sqlite_values();
+                return Ok(out_rows);
             }
         }
         let mut map = Params::with_capacity(1);
@@ -359,13 +408,15 @@ impl Database {
                     sess.strict_indexes = false;
                     let res = engine.execute_str(sess, hpql, params);
                     sess.strict_indexes = prev;
+                    self.sync_sqlite_session(sess);
                     map_query_result(res?)
                 } else {
                     let mut sess = self.new_sqlite_session();
-                    map_query_result(engine.execute_str(&mut sess, hpql, params)?)
+                    let res = engine.execute_str(&mut sess, hpql, params)?;
+                    self.sync_sqlite_session(&sess);
+                    map_query_result(res)
                 };
-                self.record_sqlite_mutation(&outcome);
-                Ok(outcome)
+                Ok(normalize_sqlite_outcome(outcome))
             }
             SqlitePlan::HpqlMany(stmts) => {
                 let engine = self.engine()?;
@@ -381,15 +432,16 @@ impl Database {
                                 return Err(e);
                             }
                         };
-                        last = map_query_result(res);
-                        self.record_sqlite_mutation(&last);
+                        self.sync_sqlite_session(sess);
+                        last = normalize_sqlite_outcome(map_query_result(res));
                     }
                     sess.strict_indexes = prev;
                 } else {
                     let mut sess = self.new_sqlite_session();
                     for s in stmts {
-                        last = map_query_result(engine.execute_str(&mut sess, s, params)?);
-                        self.record_sqlite_mutation(&last);
+                        let res = engine.execute_str(&mut sess, s, params)?;
+                        self.sync_sqlite_session(&sess);
+                        last = normalize_sqlite_outcome(map_query_result(res));
                     }
                 }
                 Ok(last)
@@ -511,12 +563,19 @@ impl Database {
             }
             SqlitePlan::SessionScalar { kind, alias } => {
                 let val = match kind {
-                    SessionScalarKind::Changes => Value::I64(
-                        i64::try_from(self.last_changes.load(Ordering::Relaxed))
-                            .unwrap_or(i64::MAX),
-                    ),
+                    SessionScalarKind::Changes => {
+                        let c = tx_session.as_deref().map_or_else(
+                            || self.last_changes.load(Ordering::Relaxed),
+                            |s| s.last_changes,
+                        );
+                        Value::I64(i64::try_from(c).unwrap_or(i64::MAX))
+                    }
                     SessionScalarKind::LastInsertRowid => {
-                        Value::I64(self.last_insert_rowid.load(Ordering::Relaxed))
+                        let id = tx_session
+                            .as_deref()
+                            .and_then(|s| s.last_insert_rowid)
+                            .unwrap_or_else(|| self.last_insert_rowid.load(Ordering::Relaxed));
+                        Value::I64(id)
                     }
                 };
                 Ok(single_row_outcome(alias, val))
@@ -936,7 +995,7 @@ impl Database {
         } else {
             hpql.to_owned()
         };
-        mem.execute(&adjusted, params)
+        mem.execute(&adjusted, params).map(normalize_sqlite_outcome)
     }
 
     fn exec_fts5_match_query(
@@ -1065,7 +1124,18 @@ impl EmbeddedTx<'_> {
                 self.session.strict_indexes = false;
                 let res = self.engine.execute_str(&mut self.session, &hpql, params);
                 self.session.strict_indexes = prev;
-                Ok(map_query_result(res?))
+                Ok(normalize_sqlite_outcome(map_query_result(res?)))
+            }
+            SqlitePlan::SessionScalar { kind, alias } => {
+                let val = match kind {
+                    SessionScalarKind::Changes => {
+                        Value::I64(i64::try_from(self.session.last_changes).unwrap_or(i64::MAX))
+                    }
+                    SessionScalarKind::LastInsertRowid => {
+                        Value::I64(self.session.last_insert_rowid.unwrap_or(0))
+                    }
+                };
+                Ok(single_row_outcome(&alias, val))
             }
             SqlitePlan::CreateIndex {
                 table,
@@ -1230,12 +1300,13 @@ impl OwnedEmbeddedTx {
                     .map(map_query_result)
             };
             self.session.strict_indexes = prev;
-            let out = res?;
-            self.db.record_sqlite_mutation(&out);
+            let out = normalize_sqlite_outcome(res?);
+            self.db.sync_sqlite_session(&self.session);
             return Ok(out);
         }
         self.db
             .exec_sqlite_plan(&prepared.plan, params, Some(&mut self.session))
+            .map(normalize_sqlite_outcome)
     }
 
     /// Executes a pre-translated [`PreparedSql`] query inside this owned transaction.

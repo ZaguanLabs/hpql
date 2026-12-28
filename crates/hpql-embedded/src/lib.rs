@@ -899,6 +899,11 @@ impl Database {
         let mut session = Session::default();
         session.database.clone_from(&self.default_db);
         session.strict_indexes = self.strict_indexes;
+        session.last_changes = self.last_changes.load(std::sync::atomic::Ordering::Relaxed);
+        session.last_insert_rowid = Some(
+            self.last_insert_rowid
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         session
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use hpql_core::budget::charge;
-use hpql_core::{HpqlError, TableDef, TriggerDef, TriggerEvent, Value};
+use hpql_core::{HpqlError, TableDef, TriggerDef, TriggerEvent, TriggerTiming, Value};
 use hpql_lang::ast::{
     ConflictAction, DeleteQuery, Expr, GetQuery, GroupConcat, JoinClause, NestedSelect, OnConflict,
     OrderItem, PutQuery, SelectItem, SetOpBranch, Statement, TableFunc, UpdateQuery, WindowSpec,
@@ -76,6 +76,13 @@ fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<V
 /// Maximum nested trigger firing depth before failing closed with [`HpqlError::ResourceLimit`].
 pub(super) const MAX_TRIGGER_DEPTH: usize = 16;
 
+/// Result of firing `BEFORE` or `AFTER` triggers for a single row operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TriggerOutcome {
+    Proceed,
+    Ignore,
+}
+
 /// Fired DML event passed to [`Engine::fire_triggers`].
 pub(super) enum FiredEvent<'a> {
     Insert,
@@ -132,10 +139,10 @@ pub(super) fn validate_trigger_def(tbl: &TableDef, trigger: &TriggerDef) -> Resu
         let stmt = cached_trigger_stmt(body_sql)?;
         if !matches!(
             stmt.as_ref(),
-            Statement::Put(_) | Statement::Update(_) | Statement::Delete(_)
+            Statement::Put(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Get(_)
         ) {
             return Err(HpqlError::Storage(format!(
-                "trigger `{}` body statements must be PUT, UPDATE, or DELETE",
+                "trigger `{}` body statements must be PUT, UPDATE, DELETE, or GET",
                 trigger.name
             )));
         }
@@ -178,6 +185,7 @@ fn validate_trigger_refs_stmt(
         Statement::Delete(q) => {
             validate_trigger_refs_expr(&q.filter, tbl, trigger_name, allow_old, allow_new)
         }
+        Statement::Get(q) => validate_trigger_refs_get(q, tbl, trigger_name, allow_old, allow_new),
         _ => Ok(()),
     }
 }
@@ -708,43 +716,52 @@ impl<'a> TriggerBinder<'a> {
                     returning: self.rewrite_select_items(&q.returning)?,
                 }))
             }
+            Statement::Get(q) => Ok(Statement::Get(Box::new(self.rewrite_get(q)?))),
             other => Ok(other.clone()),
         }
     }
 }
 
 impl Engine {
-    /// Fires all matching `AFTER` triggers registered on `tbl` inside the current active
-    /// transaction, binding `OLD` and `NEW` references and enforcing [`MAX_TRIGGER_DEPTH`].
+    /// Fires all matching `BEFORE` or `AFTER` triggers registered on `tbl` inside the current
+    /// active transaction, binding `OLD` and `NEW` references, handling `RAISE(...)`, and
+    /// enforcing [`MAX_TRIGGER_DEPTH`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn fire_triggers(
         &self,
         session: &mut Session,
         tbl: &TableDef,
+        timing: TriggerTiming,
         event: &FiredEvent<'_>,
         old: Option<&RowMap>,
         new: Option<&RowMap>,
-    ) -> Result<(), HpqlError> {
+    ) -> Result<TriggerOutcome, HpqlError> {
         if tbl.triggers.is_empty() {
-            return Ok(());
+            return Ok(TriggerOutcome::Proceed);
         }
         let matching: Vec<&TriggerDef> = tbl
             .triggers
             .iter()
-            .filter(|tr| match (&tr.event, event) {
-                (TriggerEvent::Insert, FiredEvent::Insert)
-                | (TriggerEvent::Delete, FiredEvent::Delete)
-                | (TriggerEvent::Update { columns: None }, FiredEvent::Update { .. }) => true,
-                (
-                    TriggerEvent::Update {
-                        columns: Some(cols),
-                    },
-                    FiredEvent::Update { updated_cols },
-                ) => cols.iter().any(|c| updated_cols.iter().any(|u| u == c)),
-                _ => false,
+            .filter(|tr| {
+                tr.timing == timing
+                    && match (&tr.event, event) {
+                        (TriggerEvent::Insert, FiredEvent::Insert)
+                        | (TriggerEvent::Delete, FiredEvent::Delete)
+                        | (TriggerEvent::Update { columns: None }, FiredEvent::Update { .. }) => {
+                            true
+                        }
+                        (
+                            TriggerEvent::Update {
+                                columns: Some(cols),
+                            },
+                            FiredEvent::Update { updated_cols },
+                        ) => cols.iter().any(|c| updated_cols.iter().any(|u| u == c)),
+                        _ => false,
+                    }
             })
             .collect();
         if matching.is_empty() {
-            return Ok(());
+            return Ok(TriggerOutcome::Proceed);
         }
         if session.trigger_depth >= MAX_TRIGGER_DEPTH {
             return Err(HpqlError::ResourceLimit(format!(
@@ -754,13 +771,13 @@ impl Engine {
         }
 
         session.trigger_depth += 1;
-        let run_result = (|| -> Result<(), HpqlError> {
+        let run_result = (|| -> Result<TriggerOutcome, HpqlError> {
             for tr in matching {
                 if let Some(when_sql) = &tr.when_expr {
                     let parsed_when = cached_partial_where_expr(when_sql)?;
                     let mut when_binder = TriggerBinder::new(tbl, old, new);
                     let bound_when = when_binder.rewrite_expr(&parsed_when)?;
-                    let cond = if expr_has_subquery(&bound_when) {
+                    let cond_res = if expr_has_subquery(&bound_when) {
                         let empty_row = RowMap::new();
                         self.eval_filter_3vl(
                             session,
@@ -771,23 +788,38 @@ impl Engine {
                             !session.strict_indexes,
                             None,
                             &CteEnv::new(),
-                        )?
-                        .unwrap_or(false)
+                        )
+                        .map(|b| b.unwrap_or(false))
                     } else {
-                        is_truthy(&eval_expr(&bound_when, None, &when_binder.params)?)
+                        eval_expr(&bound_when, None, &when_binder.params).map(|v| is_truthy(&v))
                     };
-                    if !cond {
-                        continue;
+                    match cond_res {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(HpqlError::Storage(ref msg))
+                            if msg == crate::eval::RAISE_IGNORE_SENTINEL =>
+                        {
+                            return Ok(TriggerOutcome::Ignore);
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 for body_sql in &tr.body_statements {
                     let parsed_stmt = cached_trigger_stmt(body_sql)?;
                     let mut binder = TriggerBinder::new(tbl, old, new);
                     let bound_stmt = binder.rewrite_stmt(&parsed_stmt)?;
-                    let _ = self.execute_inner(session, &bound_stmt, &binder.params)?;
+                    match self.execute_inner(session, &bound_stmt, &binder.params) {
+                        Ok(_) => {}
+                        Err(HpqlError::Storage(ref msg))
+                            if msg == crate::eval::RAISE_IGNORE_SENTINEL =>
+                        {
+                            return Ok(TriggerOutcome::Ignore);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
-            Ok(())
+            Ok(TriggerOutcome::Proceed)
         })();
         session.trigger_depth -= 1;
         run_result

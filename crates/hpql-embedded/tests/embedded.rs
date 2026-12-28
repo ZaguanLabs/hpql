@@ -7089,3 +7089,459 @@ fn issues_22_23_24_triggers_cross_join_window_frames_and_sequence_batching()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_25_26_27_sqlite_builtins_projection_subqueries_fts_cte_explain_and_before_triggers()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #27: char(), multi-arg scalar MAX/MIN, changes(), 0/1 bools, JSON1-to-TEXT ---
+    {
+        let db = Database::in_memory()?;
+
+        // 1. char(...) scalar function + trigger normalization
+        let r = db.query_sql(
+            "SELECT char() AS c0, char(65, 66) AS ab, char(10) AS lf, char(13) AS cr, char(NULL) AS nul, char(-1) AS rep",
+            &params! {},
+        )?;
+        let row = r.first().unwrap();
+        assert_eq!(row.get::<String>("c0")?, "");
+        assert_eq!(row.get::<String>("ab")?, "AB");
+        assert_eq!(row.get::<String>("lf")?, "\n");
+        assert_eq!(row.get::<String>("cr")?, "\r");
+        assert_eq!(row.get::<String>("nul")?, "\0");
+        assert_eq!(row.get::<String>("rep")?, "\u{FFFD}");
+
+        db.execute_sql_batch(
+            "
+            CREATE TABLE docs (id INTEGER PRIMARY KEY, raw TEXT NOT NULL);
+            CREATE TABLE norm (id INTEGER PRIMARY KEY, clean TEXT NOT NULL);
+            CREATE TRIGGER trg_norm AFTER INSERT ON docs BEGIN
+              INSERT INTO norm (id, clean) VALUES (new.id, replace(replace(new.raw, char(13), ''), char(10), ' '));
+            END;
+            ",
+        )?;
+        db.execute_sql(
+            "INSERT INTO docs (id, raw) VALUES (1, ?);",
+            &params! { "1" => "line1\r\nline2" },
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT clean FROM norm WHERE id = 1", &params! {})?
+                .first()
+                .unwrap()
+                .get::<String>("clean")?,
+            "line1 line2"
+        );
+
+        // 2. Multi-argument scalar MAX / MIN (and scalar MAX wrapping aggregate COUNT)
+        let mm = db.query_sql(
+            "SELECT max(1, 5) AS m1, max(1, NULL) AS m2, max('a', 'b') AS m3, min(1, 5) AS n1, min(1, NULL) AS n2, min('z', 'a', 'm') AS n3",
+            &params! {},
+        )?;
+        let mmr = mm.first().unwrap();
+        assert_eq!(mmr.get::<i64>("m1")?, 5);
+        assert_eq!(mmr.get::<Option<i64>>("m2")?, None);
+        assert_eq!(mmr.get::<String>("m3")?, "b");
+        assert_eq!(mmr.get::<i64>("n1")?, 1);
+        assert_eq!(mmr.get::<Option<i64>>("n2")?, None);
+        assert_eq!(mmr.get::<String>("n3")?, "a");
+
+        assert_eq!(
+            db.query_sql("SELECT MAX(COUNT(*), 10) AS capped FROM docs", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("capped")?,
+            10
+        );
+
+        // 3. changes() inside WHERE expressions (autocommit AND inside transactions)
+        db.execute_sql(
+            "CREATE TABLE proj (id TEXT PRIMARY KEY, val INTEGER NOT NULL);",
+            &params! {},
+        )?;
+        // UPDATE 0 rows -> changes() == 0 -> conditional INSERT runs!
+        db.execute_sql(
+            "UPDATE proj SET val = val + 1 WHERE id = 'k1';",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO proj (id, val) SELECT 'k1', 100 WHERE changes() = 0;",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT val FROM proj WHERE id = 'k1'", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("val")?,
+            100
+        );
+        // UPDATE 1 row -> changes() == 1 -> WHERE changes() = 0 skips insert!
+        db.execute_sql(
+            "UPDATE proj SET val = val + 1 WHERE id = 'k1';",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO proj (id, val) SELECT 'k2', 999 WHERE changes() = 0;",
+            &params! {},
+        )?;
+        assert!(
+            db.query_sql("SELECT val FROM proj WHERE id = 'k2'", &params! {})?
+                .is_empty()
+        );
+        // Inside transaction: UPDATE 0 rows resets changes() to 0, then INSERT ... WHERE changes() = 0 runs!
+        db.transaction(|tx| {
+            tx.execute_sql("UPDATE proj SET val = 5 WHERE id = 'missing';", &params! {})?;
+            tx.execute_sql(
+                "INSERT INTO proj (id, val) SELECT 'k3', 7 WHERE changes() = 0;",
+                &params! {},
+            )?;
+            let c: i64 = tx
+                .query_sql("SELECT changes() AS c", &params! {})?
+                .first()
+                .unwrap()
+                .get("c")?;
+            assert_eq!(c, 1);
+            Ok(())
+        })?;
+        assert_eq!(
+            db.query_sql("SELECT val FROM proj WHERE id = 'k3'", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("val")?,
+            7
+        );
+
+        // 4. SQLite boolean expressions return integer 0 / 1 (never Value::Bool)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE ev (id TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO ev (id, v) VALUES ('a', 'hello');
+            ",
+        )?;
+        let bres = db.query_sql(
+            "SELECT (v = 'nope') AS eq0, (v = 'hello') AS eq1, (v IS NOT NULL) AS nn,
+                    MAX(v = 'nope') AS max_eq0, MAX(v = 'hello') AS max_eq1,
+                    (v = 'hello') + (v IS NOT NULL) AS sum_b
+             FROM ev",
+            &params! {},
+        )?;
+        let brow = bres.first().unwrap();
+        assert_eq!(
+            brow.values(),
+            &[
+                Value::I64(0),
+                Value::I64(1),
+                Value::I64(1),
+                Value::I64(0),
+                Value::I64(1),
+                Value::I64(2),
+            ]
+        );
+        // Coerce boolean expressions into INTEGER columns
+        db.execute_sql(
+            "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag INTEGER NOT NULL);",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO flags (id, flag) VALUES (1, 1 = 1), (2, 1 = 2);",
+            &params! {},
+        )?;
+        let flag_vals: Vec<i64> = db
+            .query_sql("SELECT flag FROM flags ORDER BY id ASC", &params! {})?
+            .iter()
+            .map(|r| r.get::<i64>("flag"))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(flag_vals, vec![1, 0]);
+
+        // 5. JSON1 mutator results coerced to TEXT (Str) columns and returned as Str in SQLite mode
+        db.execute_sql(
+            "CREATE TABLE jtbl (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO jtbl (id, payload) SELECT 1, json_set('{\"a\":1}', '$.b', 2);",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "UPDATE jtbl SET payload = json_patch(payload, '{\"c\":3}') WHERE id = 1;",
+            &params! {},
+        )?;
+        let jval = db
+            .query_sql("SELECT payload FROM jtbl WHERE id = 1", &params! {})?
+            .first()
+            .unwrap()
+            .values()[0]
+            .clone();
+        assert!(matches!(jval, Value::Str(_)));
+        let parsed_j: serde_json::Value = match jval {
+            Value::Str(s) => serde_json::from_str(&s)?,
+            other => panic!("expected Value::Str, got {other:?}"),
+        };
+        assert_eq!(parsed_j, serde_json::json!({"a": 1, "b": 2, "c": 3}));
+    }
+
+    // --- Issue #26: projection subqueries, FTS5 MATCH inside CTEs/subqueries, EXPLAIN QUERY PLAN rows ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);
+            INSERT INTO t (id, v) VALUES ('a', 'hello');
+            CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id TEXT NOT NULL);
+            INSERT INTO child (id, parent_id) VALUES (1, 'a');
+            ",
+        )?;
+
+        // 1. Subqueries in SELECT and RETURNING projections (uncorrelated & correlated)
+        let proj_rows = db.query_sql(
+            "SELECT id,
+                    EXISTS (SELECT 1 FROM t WHERE v = 'nope') AS ex0,
+                    EXISTS (SELECT 1 FROM t WHERE v = 'hello') AS ex1,
+                    EXISTS (SELECT 1 FROM child WHERE child.parent_id = t.id) AS has_child,
+                    (SELECT COUNT(*) FROM t) AS cnt
+             FROM t
+             ORDER BY id ASC
+             LIMIT 5",
+            &params! {},
+        )?;
+        let pr = proj_rows.first().unwrap();
+        assert_eq!(pr.get::<String>("id")?, "a");
+        assert_eq!(pr.get::<i64>("ex0")?, 0);
+        assert_eq!(pr.get::<i64>("ex1")?, 1);
+        assert_eq!(pr.get::<i64>("has_child")?, 1);
+        assert_eq!(pr.get::<i64>("cnt")?, 1);
+
+        let ret_upd = db.query_sql(
+            "UPDATE t SET v = 'x' WHERE id = 'a'
+             RETURNING id, EXISTS (SELECT 1 FROM t) AS has_any, EXISTS (SELECT 1 FROM child WHERE child.parent_id = t.id) AS linked;",
+            &params! {},
+        )?;
+        assert_eq!(ret_upd.first().unwrap().get::<i64>("has_any")?, 1);
+        assert_eq!(ret_upd.first().unwrap().get::<i64>("linked")?, 1);
+
+        let ret_ins = db.query_sql(
+            "INSERT INTO t (id, v) VALUES ('b', 'y') RETURNING id, (SELECT COUNT(*) FROM t) AS total;",
+            &params! {},
+        )?;
+        assert_eq!(ret_ins.first().unwrap().get::<i64>("total")?, 2);
+
+        let ret_del = db.query_sql(
+            "DELETE FROM t WHERE id = 'b' RETURNING id, EXISTS (SELECT 1 FROM t WHERE id = 'b') AS still_there;",
+            &params! {},
+        )?;
+        assert_eq!(ret_del.first().unwrap().get::<i64>("still_there")?, 0);
+
+        // 2. FTS5 MATCH inside CTEs (MATERIALIZED and ordinary), subqueries, JOINs, and open transactions
+        db.execute_sql_batch(
+            "
+            CREATE TABLE m (id INTEGER PRIMARY KEY, body TEXT);
+            CREATE VIRTUAL TABLE ms USING fts5(body, content='m', content_rowid='rowid', tokenize='trigram');
+            INSERT INTO m (id, body) VALUES (1, 'hello trigram search'), (2, 'other document');
+            INSERT INTO ms (rowid, body) VALUES (1, 'hello trigram search'), (2, 'other document');
+            ",
+        )?;
+
+        let cte_hits = db.query_sql(
+            "WITH few_hits AS MATERIALIZED (
+               SELECT ms.rowid AS rowid FROM ms WHERE ms MATCH ? LIMIT ?
+             )
+             SELECT * FROM few_hits;",
+            &params! { "1" => "trigram", "2" => 5_i64 },
+        )?;
+        assert_eq!(cte_hits.len(), 1);
+        assert_eq!(cte_hits.first().unwrap().get::<i64>("rowid")?, 1);
+
+        let joined_hits = db.query_sql(
+            "WITH hits AS (
+               SELECT ms.rowid AS rid, bm25(ms) AS score FROM ms WHERE ms MATCH ? ORDER BY rank LIMIT ?
+             )
+             SELECT m.id, m.body, hits.score FROM hits INNER JOIN m ON m.id = hits.rid;",
+            &params! { "1" => "trigram", "2" => 5_i64 },
+        )?;
+        assert_eq!(joined_hits.len(), 1);
+        assert_eq!(joined_hits.first().unwrap().get::<i64>("id")?, 1);
+        assert!(joined_hits.first().unwrap().get::<f64>("score")? < 0.0);
+
+        let in_sub_hits = db.query_sql(
+            "SELECT id FROM m WHERE id IN (SELECT rowid FROM ms WHERE ms MATCH ?);",
+            &params! { "1" => "trigram" },
+        )?;
+        assert_eq!(in_sub_hits.len(), 1);
+        assert_eq!(in_sub_hits.first().unwrap().get::<i64>("id")?, 1);
+
+        // Transactional uncommitted FTS5 write visible via MATCH inside the same transaction
+        db.transaction(|tx| {
+            tx.execute_sql(
+                "INSERT INTO ms (rowid, body) VALUES (3, 'uncommitted_tx_needle');",
+                &params! {},
+            )?;
+            let tx_hits = tx.query_sql(
+                "WITH tx_cte AS (SELECT ms.rowid AS rowid FROM ms WHERE ms MATCH ? LIMIT 5)
+                 SELECT rowid FROM tx_cte;",
+                &params! { "1" => "tx_needle" },
+            )?;
+            assert_eq!(tx_hits.len(), 1);
+            assert_eq!(tx_hits.first().unwrap().get::<i64>("rowid")?, 3);
+            Ok(())
+        })?;
+
+        // 3. EXPLAIN QUERY PLAN returns SQLite-shaped { id, parent, notused, detail } rows
+        let eqp = db.query_sql(
+            "EXPLAIN QUERY PLAN SELECT * FROM t WHERE id = ?",
+            &params! { "1" => "a" },
+        )?;
+        assert_eq!(eqp.columns(), &["id", "parent", "notused", "detail"]);
+        assert!(!eqp.is_empty());
+        assert_eq!(eqp.first().unwrap().get::<i64>("id")?, 1);
+        assert_eq!(eqp.first().unwrap().get::<i64>("parent")?, 0);
+        assert_eq!(eqp.first().unwrap().get::<i64>("notused")?, 0);
+        assert!(!eqp.first().unwrap().get::<String>("detail")?.is_empty());
+
+        let prep_eqp = db.prepare_sql("EXPLAIN QUERY PLAN SELECT * FROM t WHERE id = ?")?;
+        let eqp2 = db.query_prepared_sql(&prep_eqp, &params! { "1" => "a" })?;
+        assert_eq!(eqp2.columns(), &["id", "parent", "notused", "detail"]);
+    }
+
+    // --- Issue #25: BEFORE triggers + RAISE(...) + large multi-row INSERT token limit ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE items (id TEXT PRIMARY KEY, val INTEGER NOT NULL);
+
+            CREATE TEMP TRIGGER reject_insert
+            BEFORE INSERT ON items
+            WHEN EXISTS (SELECT 1 FROM items WHERE id = NEW.id)
+            BEGIN
+              SELECT RAISE(ABORT, 'Existing item must be reused');
+            END;
+
+            CREATE TRIGGER skip_negative
+            BEFORE INSERT ON items
+            WHEN NEW.val < 0
+            BEGIN
+              SELECT RAISE(IGNORE);
+            END;
+
+            CREATE TRIGGER reject_bad_update
+            BEFORE UPDATE ON items
+            BEGIN
+              SELECT CASE WHEN NEW.val < 0 THEN RAISE(ABORT, 'negative value forbidden') END;
+            END;
+
+            CREATE TRIGGER reject_delete
+            BEFORE DELETE ON items
+            BEGIN
+              SELECT RAISE(ABORT, 'delete failed');
+            END;
+            ",
+        )?;
+
+        db.execute_sql(
+            "INSERT INTO items (id, val) VALUES ('i1', 10);",
+            &params! {},
+        )?;
+        // Duplicate id hits BEFORE INSERT trigger with custom RAISE(ABORT, ...) message (before PK conflict)
+        let dup_err = db
+            .execute_sql(
+                "INSERT INTO items (id, val) VALUES ('i1', 20);",
+                &params! {},
+            )
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("Existing item must be reused"),
+            "unexpected error: {dup_err}"
+        );
+
+        // RAISE(IGNORE) silently skips inserting negative val
+        db.execute_sql(
+            "INSERT INTO items (id, val) VALUES ('i_neg', -5);",
+            &params! {},
+        )?;
+        assert!(
+            db.query_sql("SELECT id FROM items WHERE id = 'i_neg'", &params! {})?
+                .is_empty()
+        );
+
+        // BEFORE UPDATE with CASE WHEN ... THEN RAISE(ABORT, ...)
+        let upd_err = db
+            .execute_sql("UPDATE items SET val = -1 WHERE id = 'i1';", &params! {})
+            .unwrap_err();
+        assert!(
+            upd_err.to_string().contains("negative value forbidden"),
+            "unexpected error: {upd_err}"
+        );
+        db.execute_sql("UPDATE items SET val = 42 WHERE id = 'i1';", &params! {})?;
+        assert_eq!(
+            db.query_sql("SELECT val FROM items WHERE id = 'i1'", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("val")?,
+            42
+        );
+
+        // BEFORE DELETE aborts and keeps row intact
+        let del_err = db
+            .execute_sql("DELETE FROM items WHERE id = 'i1';", &params! {})
+            .unwrap_err();
+        assert!(
+            del_err.to_string().contains("delete failed"),
+            "unexpected error: {del_err}"
+        );
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM items", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            1
+        );
+
+        // sqlite_master exposes BEFORE timing accurately
+        let trg_sql = db
+            .query_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'reject_delete'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<String>("sql")?;
+        assert!(trg_sql.contains("BEFORE DELETE"), "got: {trg_sql}");
+
+        // Large single-statement multi-row INSERT: 1,560 rows x 14 cols = 21,840 bound params (~100k+ tokens)
+        db.execute_sql(
+            "CREATE TABLE big_events (
+               c1 INTEGER PRIMARY KEY, c2 INTEGER, c3 INTEGER, c4 INTEGER, c5 INTEGER,
+               c6 INTEGER, c7 INTEGER, c8 INTEGER, c9 INTEGER, c10 INTEGER,
+               c11 INTEGER, c12 INTEGER, c13 INTEGER, c14 TEXT
+             );",
+            &params! {},
+        )?;
+        let rows_n = 1_560_i64;
+        let mut sql = String::from(
+            "INSERT INTO big_events (c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14) VALUES ",
+        );
+        let mut p = hpql_embedded::QueryParams::with_capacity(usize::try_from(rows_n)? * 14);
+        let mut pidx = 1usize;
+        for r in 1..=rows_n {
+            if r > 1 {
+                sql.push(',');
+            }
+            sql.push_str("(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            for col in 0..13_i64 {
+                p.insert(pidx.to_string(), Value::I64(if col == 0 { r } else { col }));
+                pidx += 1;
+            }
+            p.insert(pidx.to_string(), Value::Str(format!("ev_{r}")));
+            pidx += 1;
+        }
+        db.execute_sql(&sql, &p)?;
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM big_events", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            rows_n
+        );
+    }
+
+    Ok(())
+}

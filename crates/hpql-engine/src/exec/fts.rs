@@ -1601,14 +1601,75 @@ impl Engine {
         select_cols: &[&str],
     ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
         let tbl = self.get_table(db, table)?;
-        let _pk_col = Self::pk_col(&tbl)?;
+        Self::fts_search_rows_in_view(
+            self.storage.as_ref(),
+            db,
+            &tbl,
+            index_name,
+            query,
+            options,
+            filter_sql,
+            params,
+            select_cols,
+        )
+    }
+
+    /// Executes an FTS5/fulltext search against `session`'s active snapshot/transaction view,
+    /// returning all table columns plus the matched [`FtsHit`] scores.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn fts_search_rows_in_session(
+        &self,
+        session: &super::Session,
+        table: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        params: &Params,
+    ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        let tbl = self.session_table(session, &session.database, table)?;
+        let fidx = tbl.fulltext_indexes.first().ok_or_else(|| {
+            HpqlError::Storage(format!(
+                "table `{}` has no FULLTEXT INDEX for fts_match",
+                tbl.name
+            ))
+        })?;
+        Self::fts_search_rows_in_view(
+            session.view(self),
+            &session.database,
+            &tbl,
+            &fidx.name,
+            query,
+            options,
+            None,
+            params,
+            &[],
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
+    fn fts_search_rows_in_view(
+        view: &dyn hpql_storage::ReadView,
+        db: &str,
+        tbl: &TableDef,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        filter_sql: Option<&str>,
+        params: &Params,
+        select_cols: &[&str],
+    ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        let _pk_col = Self::pk_col(tbl)?;
         let fidx = tbl
             .fulltext_indexes
             .iter()
             .find(|f| f.name == index_name)
             .ok_or_else(|| {
                 HpqlError::Storage(format!(
-                    "fulltext index `{index_name}` not found on table `{table}`"
+                    "fulltext index `{index_name}` not found on table `{}`",
+                    tbl.name
                 ))
             })?;
         let fts_col_indices: Vec<usize> = fidx
@@ -1644,7 +1705,7 @@ impl Engine {
         let use_fast_preds = match &filter_expr {
             None => true,
             Some(expr) => {
-                super::fast_read::compile_delete_filter(&tbl, expr, params, &mut fast_preds)?
+                super::fast_read::compile_delete_filter(tbl, expr, params, &mut fast_preds)?
             }
         };
 
@@ -1663,9 +1724,10 @@ impl Engine {
             options
         };
 
-        let candidates = self.score_fts_candidates_inner(
+        let candidates = Self::score_fts_candidates_in_view(
+            view,
             db,
-            table,
+            tbl,
             index_name,
             query,
             cand_opts,
@@ -1676,7 +1738,6 @@ impl Engine {
         }
 
         let data_table = Self::data_table_name(db, &tbl.name);
-        let view = self.storage.as_ref();
         let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
         let mut pk_buf = Vec::with_capacity(32);
         let mut fold_buf = Vec::new();
@@ -1719,7 +1780,7 @@ impl Engine {
                         let values = iv.decode_selected(&proj_indices)?;
                         matched_row = Some(Row { values });
                     } else {
-                        let vals = decode_positional_for_table(&tbl, raw)?;
+                        let vals = decode_positional_for_table(tbl, raw)?;
                         if !fast_preds.is_empty()
                             && !super::fast_read::eval_delete_preds_slice(&fast_preds, &vals)?
                         {
@@ -1749,7 +1810,7 @@ impl Engine {
                         matched_row = Some(Row { values });
                     }
                 } else if let Some(expr) = &filter_expr {
-                    let row_map = decode_row_for_table(&tbl, raw)?;
+                    let row_map = decode_row_for_table(tbl, raw)?;
                     if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
                         return Ok(());
                     }
@@ -1797,7 +1858,6 @@ impl Engine {
         self.score_fts_candidates_inner(db, table, index_name, query, options, false)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn score_fts_candidates_inner(
         &self,
         db: &str,
@@ -1808,7 +1868,28 @@ impl Engine {
         skip_verify_terms: bool,
     ) -> Result<Vec<FtsHit>, HpqlError> {
         let tbl = self.get_table(db, table)?;
-        let pk_col = Self::pk_col(&tbl)?;
+        Self::score_fts_candidates_in_view(
+            self.storage.as_ref(),
+            db,
+            &tbl,
+            index_name,
+            query,
+            options,
+            skip_verify_terms,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn score_fts_candidates_in_view(
+        view: &dyn hpql_storage::ReadView,
+        db: &str,
+        tbl: &TableDef,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        skip_verify_terms: bool,
+    ) -> Result<Vec<FtsHit>, HpqlError> {
+        let pk_col = Self::pk_col(tbl)?;
         let pk_kind = FtsPkKind::from_col_type(&pk_col.col_type).ok_or_else(|| {
             HpqlError::Storage(format!(
                 "FULLTEXT INDEX on `{}` requires an i32, i64, uuid, uuid7, or str primary key",
@@ -1821,7 +1902,8 @@ impl Engine {
             .find(|f| f.name == index_name)
             .ok_or_else(|| {
                 HpqlError::Storage(format!(
-                    "fulltext index `{index_name}` not found on table `{table}`"
+                    "fulltext index `{index_name}` not found on table `{}`",
+                    tbl.name
                 ))
             })?;
         let is_and = matches!(options.mode, FtsQueryMode::And);
@@ -1830,9 +1912,8 @@ impl Engine {
             return Ok(Vec::new());
         }
 
-        let fts_tbl = fts_table_name(db, table, index_name);
+        let fts_tbl = fts_table_name(db, &tbl.name, index_name);
         let data_tbl = Self::data_table_name(db, &tbl.name);
-        let view = self.storage.as_ref();
 
         #[allow(clippy::cast_precision_loss)]
         let corpus_n = (view.row_count(&data_tbl)?.max(1)) as f64;
@@ -1875,7 +1956,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn score_fts_int_pk(
-        view: &dyn hpql_storage::StorageEngine,
+        view: &dyn hpql_storage::ReadView,
         fts_tbl: &str,
         terms: &[(String, bool)],
         verify_terms: &[String],
@@ -2262,7 +2343,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn score_fts_bytes_pk(
-        view: &dyn hpql_storage::StorageEngine,
+        view: &dyn hpql_storage::ReadView,
         fts_tbl: &str,
         terms: &[(String, bool)],
         verify_terms: &[String],

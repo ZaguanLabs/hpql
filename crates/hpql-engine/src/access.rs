@@ -428,6 +428,11 @@ impl Access<'_> {
             if let Some(source) = &q.derived {
                 self.get_with_ctes(&source.query, ctes)?;
             } else if let Some(tf) = &q.table_func {
+                if tf.name.eq_ignore_ascii_case("fts_match")
+                    && let Some(Expr::Str(tbl_name)) = tf.args.first()
+                {
+                    self.require(tbl_name, Privilege::Read)?;
+                }
                 for arg in &tf.args {
                     self.expr_with_ctes(&q.table, arg, ctes)?;
                 }
@@ -441,6 +446,11 @@ impl Access<'_> {
                 if let Some(sub) = &join.subquery {
                     self.get_with_ctes(sub, ctes)?;
                 } else if let Some(tf) = &join.table_func {
+                    if tf.name.eq_ignore_ascii_case("fts_match")
+                        && let Some(Expr::Str(tbl_name)) = tf.args.first()
+                    {
+                        self.require(tbl_name, Privilege::Read)?;
+                    }
                     for arg in &tf.args {
                         self.expr_with_ctes(&q.table, arg, ctes)?;
                     }

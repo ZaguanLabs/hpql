@@ -4,7 +4,7 @@
 //! methods executing on libuv's worker pool via `napi::Task` / `AsyncTask`.
 
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use hpql_core::{HpqlError, Row, Value};
 use hpql_crypto::MasterKey;
@@ -1951,7 +1951,7 @@ impl NativeDatabase {
         let db = self.db()?;
         let stmt = db.prepare(&statement).map_err(to_napi_err)?;
         Ok(NativePreparedStatement {
-            db,
+            db: Arc::downgrade(&db),
             stmt: Arc::new(stmt),
             default_safe_integers: self.default_safe_integers,
         })
@@ -1962,7 +1962,7 @@ impl NativeDatabase {
         let db = self.db()?;
         let stmt = db.prepare_sql(&sql).map_err(to_napi_err)?;
         Ok(NativePreparedSql {
-            db,
+            db: Arc::downgrade(&db),
             stmt: Arc::new(stmt),
             default_safe_integers: self.default_safe_integers,
         })
@@ -2225,7 +2225,7 @@ impl NativeDatabase {
             .prepare_traverse_i64(&table, &source_col, &target_col, kind_col.as_deref())
             .map_err(to_napi_err)?;
         Ok(NativeTraversePlan {
-            db,
+            db: Arc::downgrade(&db),
             plan: Arc::new(plan),
             default_safe_integers: self.default_safe_integers,
         })
@@ -2307,9 +2307,17 @@ impl NativeDatabase {
 
 #[napi]
 pub struct NativePreparedStatement {
-    db: Arc<Database>,
+    db: Weak<Database>,
     stmt: Arc<PreparedStatement>,
     default_safe_integers: bool,
+}
+
+impl NativePreparedStatement {
+    fn db(&self) -> Result<Arc<Database>> {
+        self.db
+            .upgrade()
+            .ok_or_else(|| state_err("STORAGE", "embedded database is closed"))
+    }
 }
 
 #[napi]
@@ -2331,13 +2339,11 @@ impl NativePreparedStatement {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<Object<'env>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
-        let out = self
-            .db
-            .execute_prepared(&self.stmt, &p)
-            .map_err(to_napi_err)?;
+        let out = db.execute_prepared(&self.stmt, &p).map_err(to_napi_err)?;
         exec_result_to_js(env, extract_outcome(out, return_arrays, safe_integers))
     }
 
@@ -2348,11 +2354,12 @@ impl NativePreparedStatement {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<AsyncTask<PreparedExecTask>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         Ok(AsyncTask::new(PreparedExecTask {
-            db: Arc::clone(&self.db),
+            db,
             stmt: Arc::clone(&self.stmt),
             params: p,
             return_arrays,
@@ -2367,12 +2374,12 @@ impl NativePreparedStatement {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<Array<'env>> {
+        let db = self.db()?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         let rows = if let Some(pos_vals) = try_parse_fast_positional(env, params.as_ref())? {
             if pos_vals.len() == 1 {
-                self.db
-                    .query_prepared_1(&self.stmt, "1", &pos_vals[0])
+                db.query_prepared_1(&self.stmt, "1", &pos_vals[0])
                     .map_err(to_napi_err)?
             } else {
                 let slice: Vec<(&str, Value)> = pos_vals
@@ -2380,15 +2387,12 @@ impl NativePreparedStatement {
                     .enumerate()
                     .map(|(i, v)| (POS_PARAM_NAMES[i], v))
                     .collect();
-                self.db
-                    .query_prepared_args(&self.stmt, &slice)
+                db.query_prepared_args(&self.stmt, &slice)
                     .map_err(to_napi_err)?
             }
         } else {
             let p = parse_params(env, params)?;
-            self.db
-                .query_prepared(&self.stmt, &p)
-                .map_err(to_napi_err)?
+            db.query_prepared(&self.stmt, &p).map_err(to_napi_err)?
         };
         let data = extract_rows_data(rows, return_arrays, safe_integers);
         rows_to_js(env, &data.columns, data.rows, return_arrays, safe_integers)
@@ -2401,11 +2405,12 @@ impl NativePreparedStatement {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<AsyncTask<PreparedQueryTask>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         Ok(AsyncTask::new(PreparedQueryTask {
-            db: Arc::clone(&self.db),
+            db,
             stmt: Arc::clone(&self.stmt),
             params: p,
             return_arrays,
@@ -2421,89 +2426,89 @@ impl NativePreparedStatement {
         callback: Function<'env, Unknown<'env>, Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<u32> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         let mut count = 0u32;
         let mut cb_err: Option<Error> = None;
-        self.db
-            .query_each(&self.stmt, &p, |row_ref| {
-                let cols = row_ref.columns();
-                let vals = row_ref.values();
-                let row_js: Unknown<'env> = if return_arrays {
-                    let mut arr = match env.create_array(u32::try_from(vals.len()).unwrap_or(0)) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    };
-                    for (j, val) in vals.iter().enumerate() {
-                        let js_v = match value_to_js(env, val.clone(), safe_integers) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                cb_err = Some(e);
-                                return Ok(ControlFlow::Break(()));
-                            }
-                        };
-                        if let Err(e) = arr.set(u32::try_from(j).unwrap_or(0), js_v) {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                    match arr.into_unknown(env) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                } else {
-                    let mut obj = match Object::new(env) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    };
-                    for (col, val) in cols.iter().zip(vals.iter()) {
-                        let js_v = match value_to_js(env, val.clone(), safe_integers) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                cb_err = Some(e);
-                                return Ok(ControlFlow::Break(()));
-                            }
-                        };
-                        if let Err(e) = obj.set_named_property(col, js_v) {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                    match obj.into_unknown(env) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            cb_err = Some(e);
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                };
-                count = count.saturating_add(1);
-                match callback.call(row_js) {
-                    Ok(ret) => {
-                        if let Ok(ValueType::Boolean) = ret.get_type()
-                            && let Ok(false) = bool::from_unknown(ret)
-                        {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    }
+        db.query_each(&self.stmt, &p, |row_ref| {
+            let cols = row_ref.columns();
+            let vals = row_ref.values();
+            let row_js: Unknown<'env> = if return_arrays {
+                let mut arr = match env.create_array(u32::try_from(vals.len()).unwrap_or(0)) {
+                    Ok(a) => a,
                     Err(e) => {
                         cb_err = Some(e);
-                        Ok(ControlFlow::Break(()))
+                        return Ok(ControlFlow::Break(()));
+                    }
+                };
+                for (j, val) in vals.iter().enumerate() {
+                    let js_v = match value_to_js(env, val.clone(), safe_integers) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            cb_err = Some(e);
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    };
+                    if let Err(e) = arr.set(u32::try_from(j).unwrap_or(0), js_v) {
+                        cb_err = Some(e);
+                        return Ok(ControlFlow::Break(()));
                     }
                 }
-            })
-            .map_err(to_napi_err)?;
+                match arr.into_unknown(env) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        cb_err = Some(e);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            } else {
+                let mut obj = match Object::new(env) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        cb_err = Some(e);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                };
+                for (col, val) in cols.iter().zip(vals.iter()) {
+                    let js_v = match value_to_js(env, val.clone(), safe_integers) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            cb_err = Some(e);
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    };
+                    if let Err(e) = obj.set_named_property(col, js_v) {
+                        cb_err = Some(e);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                match obj.into_unknown(env) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        cb_err = Some(e);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            };
+            count = count.saturating_add(1);
+            match callback.call(row_js) {
+                Ok(ret) => {
+                    if let Ok(ValueType::Boolean) = ret.get_type()
+                        && let Ok(false) = bool::from_unknown(ret)
+                    {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                }
+                Err(e) => {
+                    cb_err = Some(e);
+                    Ok(ControlFlow::Break(()))
+                }
+            }
+        })
+        .map_err(to_napi_err)?;
         if let Some(e) = cb_err {
             return Err(e);
         }
@@ -2513,9 +2518,17 @@ impl NativePreparedStatement {
 
 #[napi]
 pub struct NativePreparedSql {
-    db: Arc<Database>,
+    db: Weak<Database>,
     stmt: Arc<PreparedSql>,
     default_safe_integers: bool,
+}
+
+impl NativePreparedSql {
+    fn db(&self) -> Result<Arc<Database>> {
+        self.db
+            .upgrade()
+            .ok_or_else(|| state_err("STORAGE", "embedded database is closed"))
+    }
 }
 
 #[napi]
@@ -2537,11 +2550,11 @@ impl NativePreparedSql {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<Object<'env>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
-        let out = self
-            .db
+        let out = db
             .execute_prepared_sql(&self.stmt, &p)
             .map_err(to_napi_err)?;
         exec_result_to_js(env, extract_outcome(out, return_arrays, safe_integers))
@@ -2554,11 +2567,12 @@ impl NativePreparedSql {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<AsyncTask<PreparedSqlExecTask>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         Ok(AsyncTask::new(PreparedSqlExecTask {
-            db: Arc::clone(&self.db),
+            db,
             stmt: Arc::clone(&self.stmt),
             params: p,
             return_arrays,
@@ -2573,12 +2587,12 @@ impl NativePreparedSql {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<Array<'env>> {
+        let db = self.db()?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         let rows = if let Some(pos_vals) = try_parse_fast_positional(env, params.as_ref())? {
             if pos_vals.len() == 1 {
-                self.db
-                    .query_prepared_sql_1(&self.stmt, "1", &pos_vals[0])
+                db.query_prepared_sql_1(&self.stmt, "1", &pos_vals[0])
                     .map_err(to_napi_err)?
             } else {
                 let slice: Vec<(&str, Value)> = pos_vals
@@ -2586,15 +2600,12 @@ impl NativePreparedSql {
                     .enumerate()
                     .map(|(i, v)| (POS_PARAM_NAMES[i], v))
                     .collect();
-                self.db
-                    .query_prepared_sql_args(&self.stmt, &slice)
+                db.query_prepared_sql_args(&self.stmt, &slice)
                     .map_err(to_napi_err)?
             }
         } else {
             let p = parse_params(env, params)?;
-            self.db
-                .query_prepared_sql(&self.stmt, &p)
-                .map_err(to_napi_err)?
+            db.query_prepared_sql(&self.stmt, &p).map_err(to_napi_err)?
         };
         let data = extract_rows_data(rows, return_arrays, safe_integers);
         rows_to_js(env, &data.columns, data.rows, return_arrays, safe_integers)
@@ -2607,11 +2618,12 @@ impl NativePreparedSql {
         params: Option<Unknown<'env>>,
         options: Option<JsQueryOptions>,
     ) -> Result<AsyncTask<PreparedSqlQueryTask>> {
+        let db = self.db()?;
         let p = parse_params(env, params)?;
         let (return_arrays, safe_integers) =
             resolve_query_flags(options, self.default_safe_integers);
         Ok(AsyncTask::new(PreparedSqlQueryTask {
-            db: Arc::clone(&self.db),
+            db,
             stmt: Arc::clone(&self.stmt),
             params: p,
             return_arrays,
@@ -3273,9 +3285,17 @@ impl NativeBulkLoader {
 
 #[napi]
 pub struct NativeTraversePlan {
-    db: Arc<Database>,
+    db: Weak<Database>,
     plan: Arc<TraversePlan>,
     default_safe_integers: bool,
+}
+
+impl NativeTraversePlan {
+    fn db(&self) -> Result<Arc<Database>> {
+        self.db
+            .upgrade()
+            .ok_or_else(|| state_err("STORAGE", "embedded database is closed"))
+    }
 }
 
 #[napi]
@@ -3290,10 +3310,10 @@ impl NativeTraversePlan {
         fan_out: u32,
         max_visited: u32,
     ) -> Result<Array<'env>> {
+        let db = self.db()?;
         #[allow(clippy::cast_possible_truncation)]
         let start_i64 = start as i64;
-        let nodes = self
-            .db
+        let nodes = db
             .execute_traverse_i64(
                 &self.plan,
                 start_i64,
@@ -3324,11 +3344,12 @@ impl NativeTraversePlan {
         max_hops: u32,
         fan_out: u32,
         max_visited: u32,
-    ) -> AsyncTask<TraverseTask> {
+    ) -> Result<AsyncTask<TraverseTask>> {
+        let db = self.db()?;
         #[allow(clippy::cast_possible_truncation)]
         let start_i64 = start as i64;
-        AsyncTask::new(TraverseTask {
-            db: Arc::clone(&self.db),
+        Ok(AsyncTask::new(TraverseTask {
+            db,
             plan: Arc::clone(&self.plan),
             start: start_i64,
             allowed_kind,
@@ -3336,6 +3357,6 @@ impl NativeTraversePlan {
             fan_out: fan_out as usize,
             max_visited: max_visited as usize,
             safe_integers: self.default_safe_integers,
-        })
+        }))
     }
 }
