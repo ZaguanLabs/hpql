@@ -1141,18 +1141,28 @@ impl<'a> Parser<'a> {
 
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, HpqlError> {
         let mut joins = Vec::new();
-        while self.is_kw("INNER") || self.is_kw("LEFT") || self.is_kw("JOIN") {
+        while self.is_kw("INNER") || self.is_kw("LEFT") || self.is_kw("CROSS") || self.is_kw("JOIN")
+        {
+            let mut is_cross = false;
             let kind = if self.eat_kw("LEFT") {
                 self.expect_kw("JOIN")?;
                 JoinKind::Left
+            } else if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                is_cross = true;
+                JoinKind::Inner
             } else {
                 let _ = self.eat_kw("INNER");
                 self.expect_kw("JOIN")?;
                 JoinKind::Inner
             };
             let (join_table, subquery, table_func) = if self.eat_kind(&TokenKind::LParen) {
-                self.expect_kw("GET")?;
-                let sub = self.nested(Self::parse_get)?;
+                let sub = if self.eat_kw("WITH") {
+                    self.nested(Self::parse_with_get)?
+                } else {
+                    self.expect_kw("GET")?;
+                    self.nested(Self::parse_get)?
+                };
                 self.expect_kind(&TokenKind::RParen)?;
                 (String::new(), Some(Box::new(sub)), None)
             } else {
@@ -1168,14 +1178,17 @@ impl<'a> Parser<'a> {
                     (ident, None, None)
                 }
             };
-            let _ = self.eat_kw("AS");
-            let join_alias =
-                if self.is_kw("ON") || (table_func.is_some() && !self.is_alias_candidate()) {
-                    None
-                } else {
-                    Some(self.expect_ident()?)
-                };
-            let on = if table_func.is_some() && !self.is_kw("ON") {
+            let has_as = self.eat_kw("AS");
+            let join_alias = if has_as {
+                Some(self.expect_ident()?)
+            } else if self.is_kw("ON")
+                || ((is_cross || table_func.is_some()) && !self.is_alias_candidate())
+            {
+                None
+            } else {
+                Some(self.expect_ident()?)
+            };
+            let on = if (is_cross || table_func.is_some()) && !self.is_kw("ON") {
                 Expr::Bool(true)
             } else {
                 self.expect_kw("ON")?;
@@ -1574,6 +1587,7 @@ impl<'a> Parser<'a> {
             "SCAN"
                 | "INNER"
                 | "LEFT"
+                | "CROSS"
                 | "JOIN"
                 | "WHERE"
                 | "NEAR"
@@ -1935,7 +1949,10 @@ impl<'a> Parser<'a> {
         }
         if matches!(
             self.peek_n(1).map(|t| &t.kind),
-            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("GET") || s.eq_ignore_ascii_case("SELECT")
+            Some(TokenKind::Ident(s))
+                if s.eq_ignore_ascii_case("GET")
+                    || s.eq_ignore_ascii_case("SELECT")
+                    || s.eq_ignore_ascii_case("WITH")
         ) {
             return false;
         }
@@ -2191,6 +2208,15 @@ impl<'a> Parser<'a> {
                     negated: negated_pred,
                 });
             }
+            if self.eat_kw("WITH") {
+                let sub = self.nested(Self::parse_with_get)?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::InSubquery {
+                    expr: Box::new(left),
+                    subquery: Box::new(sub),
+                    negated: negated_pred,
+                });
+            }
             let mut list = vec![self.parse_expr()?];
             while self.eat_kind(&TokenKind::Comma) {
                 list.push(self.parse_expr()?);
@@ -2423,6 +2449,11 @@ impl<'a> Parser<'a> {
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::ScalarSubquery(Box::new(sub)));
             }
+            if self.eat_kw("WITH") {
+                let sub = self.nested(Self::parse_with_get)?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::ScalarSubquery(Box::new(sub)));
+            }
             let expr = self.parse_expr()?;
             self.expect_kind(&TokenKind::RParen)?;
             return Ok(expr);
@@ -2450,8 +2481,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("EXISTS") {
             if self.eat_kind(&TokenKind::LParen) {
-                self.expect_kw("GET")?;
-                let sub = self.nested(Self::parse_get)?;
+                let sub = if self.eat_kw("WITH") {
+                    self.nested(Self::parse_with_get)?
+                } else {
+                    self.expect_kw("GET")?;
+                    self.nested(Self::parse_get)?
+                };
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::ExistsSubquery {
                     subquery: Box::new(sub),
@@ -2646,12 +2681,14 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let order_by = self.parse_order_by()?;
+                let frame = self.parse_window_frame()?;
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::Window {
                     func: Box::new(call),
                     over: crate::ast::WindowSpec {
                         partition_by,
                         order_by,
+                        frame,
                     },
                 });
             }
@@ -2667,6 +2704,73 @@ impl<'a> Parser<'a> {
                 qualifier: None,
                 name,
             }))
+        }
+    }
+
+    fn parse_window_frame(&mut self) -> Result<Option<crate::ast::WindowFrame>, HpqlError> {
+        use crate::ast::{WindowFrame, WindowFrameBound};
+
+        if !self.eat_kw("ROWS") {
+            return Ok(None);
+        }
+        let (start, end) = if self.eat_kw("BETWEEN") {
+            let start = self.parse_window_frame_bound()?;
+            self.expect_kw("AND")?;
+            let end = self.parse_window_frame_bound()?;
+            (start, end)
+        } else {
+            let start = self.parse_window_frame_bound()?;
+            if matches!(
+                start,
+                WindowFrameBound::Following(_) | WindowFrameBound::UnboundedFollowing
+            ) {
+                return Err(self.err(
+                    "frame start cannot be FOLLOWING without BETWEEN ... AND ... in ROWS clause",
+                ));
+            }
+            (start, WindowFrameBound::CurrentRow)
+        };
+        if start == WindowFrameBound::UnboundedFollowing {
+            return Err(self.err("window frame start cannot be UNBOUNDED FOLLOWING"));
+        }
+        if end == WindowFrameBound::UnboundedPreceding {
+            return Err(self.err("window frame end cannot be UNBOUNDED PRECEDING"));
+        }
+        if (start == WindowFrameBound::CurrentRow && matches!(end, WindowFrameBound::Preceding(_)))
+            || (matches!(start, WindowFrameBound::Following(_))
+                && matches!(
+                    end,
+                    WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+                ))
+        {
+            return Err(self.err("window frame start cannot be after frame end"));
+        }
+        Ok(Some(WindowFrame { start, end }))
+    }
+
+    fn parse_window_frame_bound(&mut self) -> Result<crate::ast::WindowFrameBound, HpqlError> {
+        use crate::ast::WindowFrameBound;
+
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                Ok(WindowFrameBound::UnboundedPreceding)
+            } else if self.eat_kw("FOLLOWING") {
+                Ok(WindowFrameBound::UnboundedFollowing)
+            } else {
+                Err(self.err("expected PRECEDING or FOLLOWING after UNBOUNDED"))
+            }
+        } else if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            Ok(WindowFrameBound::CurrentRow)
+        } else {
+            let n = self.expect_usize()?;
+            if self.eat_kw("PRECEDING") {
+                Ok(WindowFrameBound::Preceding(n))
+            } else if self.eat_kw("FOLLOWING") {
+                Ok(WindowFrameBound::Following(n))
+            } else {
+                Err(self.err("expected PRECEDING or FOLLOWING after frame offset"))
+            }
         }
     }
 

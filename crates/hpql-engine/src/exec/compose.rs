@@ -10,7 +10,8 @@ use std::sync::Arc;
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, Value};
 use hpql_lang::ast::{
-    BinOp, ColRef, CteDef, Expr, GetQuery, OrderItem, SelectItem, SetOpKind, WindowSpec,
+    BinOp, ColRef, CteDef, Expr, GetQuery, OrderItem, SelectItem, SetOpKind, WindowFrame,
+    WindowFrameBound, WindowSpec,
 };
 
 use super::group::deduplicate;
@@ -568,6 +569,40 @@ fn order_keys_equal(a: &[Value], b: &[Value]) -> bool {
         })
 }
 
+/// Resolves a `ROWS` window frame to an inclusive partition index range for row `pos`,
+/// returning `None` when the resulting frame contains zero rows.
+fn resolve_rows_frame(
+    pos: usize,
+    len: usize,
+    frame: WindowFrame,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    if len == 0 {
+        return None;
+    }
+    let p = i128::try_from(pos).ok()?;
+    let last = i128::try_from(len - 1).ok()?;
+    let lo: i128 = match frame.start {
+        WindowFrameBound::UnboundedPreceding => 0,
+        WindowFrameBound::Preceding(n) => p - i128::try_from(n).unwrap_or(i128::MAX / 2),
+        WindowFrameBound::CurrentRow => p,
+        WindowFrameBound::Following(n) => p + i128::try_from(n).unwrap_or(i128::MAX / 2),
+        WindowFrameBound::UnboundedFollowing => return None,
+    };
+    let hi: i128 = match frame.end {
+        WindowFrameBound::UnboundedPreceding => return None,
+        WindowFrameBound::Preceding(n) => p - i128::try_from(n).unwrap_or(i128::MAX / 2),
+        WindowFrameBound::CurrentRow => p,
+        WindowFrameBound::Following(n) => p + i128::try_from(n).unwrap_or(i128::MAX / 2),
+        WindowFrameBound::UnboundedFollowing => last,
+    };
+    if lo > hi || hi < 0 || lo > last {
+        return None;
+    }
+    let start = usize::try_from(lo.max(0)).ok()?;
+    let end = usize::try_from(hi.min(last)).ok()?;
+    (start <= end).then_some(start..=end)
+}
+
 /// Evaluates all window functions in `select` over `rows`, attaching synthetic `__hpql_win_N`
 /// columns (and non-colliding select aliases) to each row, optionally pruning rows past a
 /// pushed-down top-N-per-partition cutoff, and returning rewritten `SelectItem`s.
@@ -719,7 +754,34 @@ pub(super) fn evaluate_windows(
                     }
                 }
                 WindowKind::CountStar | WindowKind::CountExpr => {
-                    if plan.over.order_by.is_empty() {
+                    if let Some(frame) = plan.over.frame {
+                        if let Some(arg) = plan.arg {
+                            charge(entries.len().saturating_mul(8), entries.len())?;
+                            let mut prefix = Vec::with_capacity(entries.len() + 1);
+                            prefix.push(0_i64);
+                            let mut acc = 0_i64;
+                            for (row_idx, _) in &entries {
+                                let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                                if !matches!(v, Value::Null) {
+                                    acc += 1;
+                                }
+                                prefix.push(acc);
+                            }
+                            for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                                let cnt = resolve_rows_frame(pos, entries.len(), frame)
+                                    .map_or(0, |r| prefix[*r.end() + 1] - prefix[*r.start()]);
+                                computed.push((*row_idx, Value::I64(cnt)));
+                            }
+                        } else {
+                            for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                                let cnt = resolve_rows_frame(pos, entries.len(), frame)
+                                    .map_or(0, |r| {
+                                        i64::try_from(r.end() - r.start() + 1).unwrap_or(i64::MAX)
+                                    });
+                                computed.push((*row_idx, Value::I64(cnt)));
+                            }
+                        }
+                    } else if plan.over.order_by.is_empty() {
                         let mut total = 0_i64;
                         for (row_idx, _) in &entries {
                             if let Some(arg) = plan.arg {
@@ -763,7 +825,68 @@ pub(super) fn evaluate_windows(
                 }
                 WindowKind::Sum => {
                     let arg = plan.arg.expect("SUM requires arg");
-                    if plan.over.order_by.is_empty() {
+                    if let Some(frame) = plan.over.frame {
+                        match (frame.start, frame.end) {
+                            (
+                                WindowFrameBound::UnboundedPreceding,
+                                WindowFrameBound::CurrentRow,
+                            ) => {
+                                let mut acc = RunningSum::default();
+                                for (row_idx, _) in &entries {
+                                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                                    acc.add(&v)?;
+                                    computed.push((*row_idx, acc.to_value()));
+                                }
+                            }
+                            (
+                                WindowFrameBound::UnboundedPreceding,
+                                WindowFrameBound::UnboundedFollowing,
+                            ) => {
+                                let mut acc = RunningSum::default();
+                                for (row_idx, _) in &entries {
+                                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                                    acc.add(&v)?;
+                                }
+                                let total = acc.to_value();
+                                for (row_idx, _) in &entries {
+                                    computed.push((*row_idx, total.clone()));
+                                }
+                            }
+                            (
+                                WindowFrameBound::CurrentRow,
+                                WindowFrameBound::UnboundedFollowing,
+                            ) => {
+                                let mut acc = RunningSum::default();
+                                let mut suffix = Vec::with_capacity(entries.len());
+                                for (row_idx, _) in entries.iter().rev() {
+                                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                                    acc.add(&v)?;
+                                    suffix.push((*row_idx, acc.to_value()));
+                                }
+                                computed.extend(suffix.into_iter().rev());
+                            }
+                            _ => {
+                                let mut vals = Vec::with_capacity(entries.len());
+                                for (row_idx, _) in &entries {
+                                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                                    charge(size_of::<Value>() + heap_bytes(&v), 1)?;
+                                    vals.push(v);
+                                }
+                                for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                                    let mut acc = RunningSum::default();
+                                    if let Some(range) =
+                                        resolve_rows_frame(pos, entries.len(), frame)
+                                    {
+                                        for val in &vals[range] {
+                                            charge(0, 1)?;
+                                            acc.add(val)?;
+                                        }
+                                    }
+                                    computed.push((*row_idx, acc.to_value()));
+                                }
+                            }
+                        }
+                    } else if plan.over.order_by.is_empty() {
                         let mut acc = RunningSum::default();
                         for (row_idx, _) in &entries {
                             let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
@@ -973,12 +1096,13 @@ fn charge_row_values(row: &Row) -> Result<(), HpqlError> {
 
 impl Engine {
     /// Materializes `WITH` / `WITH RECURSIVE` CTEs into a scoped `CteEnv`.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn eval_ctes(
         &self,
         session: &Session,
         with_recursive: bool,
         ctes: &[hpql_lang::ast::CteDef],
+        outer_row: Option<&RowMap>,
         params: &Params,
         allow_scan: bool,
         outer_ctes: &CteEnv,
@@ -988,7 +1112,7 @@ impl Engine {
             let is_recursive = with_recursive && query_references_table(&cte.query, &cte.name);
             if !is_recursive {
                 let QueryResult::Rows { columns, rows, .. } = self.exec_get_with_context(
-                    session, &cte.query, None, params, allow_scan, &local, None,
+                    session, &cte.query, outer_row, params, allow_scan, &local, None,
                 )?
                 else {
                     return Err(HpqlError::Storage("CTE query did not return rows".into()));
@@ -1026,7 +1150,7 @@ impl Engine {
                 rows: anchor_rows,
                 ..
             } = self.exec_get_with_context(
-                session, &anchor_q, None, params, allow_scan, &local, None,
+                session, &anchor_q, outer_row, params, allow_scan, &local, None,
             )?
             else {
                 return Err(HpqlError::Storage(
@@ -1071,7 +1195,7 @@ impl Engine {
                 } = self.exec_get_with_context(
                     session,
                     &rec_branch.query,
-                    None,
+                    outer_row,
                     params,
                     allow_scan,
                     &iter_env,

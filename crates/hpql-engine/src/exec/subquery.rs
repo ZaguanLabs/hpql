@@ -101,6 +101,7 @@ pub(super) fn exists_plan(sub: &GetQuery) -> Cow<'_, GetQuery> {
         || !sub.group_by.is_empty()
         || sub.having.is_some()
         || has_aggregates(&sub.select)
+        || !sub.set_ops.is_empty()
         || sub.limit == Some(0)
         || sub.limit_expr.is_some()
         || sub.offset_expr.is_some()
@@ -135,7 +136,7 @@ pub(super) fn is_uncorrelated(engine: &Engine, db: &str, sub: &GetQuery) -> bool
 }
 
 fn check_query(engine: &Engine, db: &str, q: &GetQuery, scopes: &mut Vec<LocalScope>) -> bool {
-    if q.for_update || q.derived.is_some() {
+    if q.for_update || q.derived.is_some() || !q.ctes.is_empty() {
         return false;
     }
     if let Some(tf) = &q.table_func {

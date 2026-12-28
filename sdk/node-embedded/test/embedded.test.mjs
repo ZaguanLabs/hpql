@@ -728,4 +728,92 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #22-#24: trigger WHEN subqueries, tableless INSERT SELECT WHERE ON CONFLICT, nested WITH subqueries, CROSS JOIN, window ROWS frames, and explicit-ID sequence batching', () => {
+    const db = Database.inMemory({ strictIndexes: true });
+
+    // #22.1 Trigger WHEN subquery + #22.2 tableless INSERT SELECT WHERE ON CONFLICT inside trigger
+    db.executeSqlBatch(`
+      CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL);
+      CREATE TABLE counts (id INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+
+      CREATE TRIGGER trg_inc AFTER INSERT ON items
+      WHEN EXISTS (SELECT 1 FROM counts WHERE id = new.grp)
+      BEGIN
+        UPDATE counts SET cnt = cnt + 1 WHERE id = new.grp;
+      END;
+
+      CREATE TRIGGER trg_init AFTER INSERT ON items
+      WHEN NOT EXISTS (SELECT 1 FROM counts WHERE id = new.grp)
+      BEGIN
+        INSERT INTO counts (id, cnt)
+        SELECT new.grp, 1
+        WHERE NOT EXISTS (SELECT 1 FROM counts WHERE id = new.grp)
+        ON CONFLICT (id) DO UPDATE SET cnt = cnt + 1;
+      END;
+    `);
+    db.executeSql('INSERT INTO items (id, grp) VALUES (1, 10), (2, 10), (3, 20)');
+    assert.deepEqual(db.querySql('SELECT id, cnt FROM counts ORDER BY id ASC'), [
+      { id: 10, cnt: 2 },
+      { id: 20, cnt: 1 },
+    ]);
+
+    // #22.3 Nested WITH inside scalar subquery
+    db.executeSqlBatch(`
+      CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO t (id) VALUES (1), (2), (3);
+      UPDATE t SET val = COALESCE((WITH c AS (SELECT id FROM t) SELECT COUNT(*) FROM c), 0);
+    `);
+    assert.deepEqual(
+      db.querySql('SELECT val FROM t ORDER BY id ASC').map((r) => r.val),
+      [3, 3, 3]
+    );
+
+    // #23.1 CROSS JOIN without ON
+    db.executeSqlBatch(`
+      CREATE TABLE a (id INTEGER PRIMARY KEY);
+      CREATE TABLE b (y TEXT PRIMARY KEY);
+      INSERT INTO a (id) VALUES (1), (2);
+      INSERT INTO b (y) VALUES ('x'), ('y');
+    `);
+    assert.deepEqual(
+      db.querySql('SELECT a.id, b.y FROM a CROSS JOIN b ORDER BY a.id ASC, b.y ASC'),
+      [
+        { id: 1, y: 'x' },
+        { id: 1, y: 'y' },
+        { id: 2, y: 'x' },
+        { id: 2, y: 'y' },
+      ]
+    );
+
+    // #23.2 Window ROWS frame clauses
+    db.executeSqlBatch(`
+      CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+      INSERT INTO w (id, v) VALUES (1, 10), (2, 20), (3, 30);
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT id,
+               SUM(v) OVER (ORDER BY id ASC ROWS UNBOUNDED PRECEDING) AS rs,
+               COUNT(*) OVER (ORDER BY id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sc
+        FROM w ORDER BY id ASC
+      `),
+      [
+        { id: 1, rs: 10, sc: 2 },
+        { id: 2, rs: 30, sc: 3 },
+        { id: 3, rs: 60, sc: 2 },
+      ]
+    );
+
+    // #24 Explicit-ID AUTO_INCREMENT sequence batching
+    db.executeSql('CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    const insExp = db.prepareSql('INSERT INTO seq_t (id, name) VALUES (?, ?)');
+    for (let i = 1; i <= 150; i++) {
+      insExp.execute([i, `row_${i}`]);
+    }
+    db.executeSql("INSERT INTO seq_t (name) VALUES ('auto_151')");
+    assert.equal(db.queryOneSql("SELECT id FROM seq_t WHERE name = 'auto_151'").id, 151);
+
+    db.close();
+  });
 });

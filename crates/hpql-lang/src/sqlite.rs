@@ -913,6 +913,20 @@ fn find_top_level_kw_from(s: &str, kw: &str, from: usize) -> Option<usize> {
     None
 }
 
+/// Finds the first top-level occurrence of two adjacent keywords `kw1 kw2` (outside quotes and
+/// parentheses), returning the byte offset of `kw1`.
+fn find_top_level_kw_pair(s: &str, kw1: &str, kw2: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(pos) = find_top_level_kw_from(s, kw1, from) {
+        let after = pos + kw1.len();
+        if strip_kw_prefix(&s[after..], kw2).is_some() {
+            return Some(pos);
+        }
+        from = after;
+    }
+    None
+}
+
 /// Recursively rewrites any nested `(SELECT ...)` or `(WITH ... SELECT ...)` subqueries
 /// inside expressions into HPQL `(GET ...)` or `(WITH ... GET ...)`.
 fn rewrite_subqueries_in_expr(expr: &str) -> Result<String, HpqlError> {
@@ -1440,9 +1454,32 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
     };
 
     let Some(from_pos) = find_top_level_kw(rest, "FROM") else {
-        // Table-less SELECT (e.g., `SELECT 1`, `SELECT lower('HI')`, `SELECT json_extract(...)`)
-        let proj = rewrite_subqueries_in_expr(rest.trim())?;
-        return Ok(format!("GET json_each('[null]') SELECT {proj}"));
+        // Table-less SELECT (e.g., `SELECT 1`, `SELECT 1, 2 WHERE NOT EXISTS (...) LIMIT 1`)
+        let where_pos = find_top_level_kw(rest, "WHERE");
+        let limit_pos = find_top_level_kw(rest, "LIMIT");
+        let proj_end = [where_pos, limit_pos]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        let proj = rewrite_subqueries_in_expr(rest[..proj_end].trim())?;
+        let mut out = String::from("GET ");
+        if distinct {
+            out.push_str("DISTINCT ");
+        }
+        out.push_str("json_each('[null]')");
+        if let Some(wp) = where_pos {
+            let w_end = limit_pos.filter(|&p| p > wp).unwrap_or(rest.len());
+            let w_body = rewrite_subqueries_in_expr(rest[wp + 5..w_end].trim())?;
+            let _ = write!(out, " WHERE {w_body}");
+        }
+        if let Some(lp) = limit_pos {
+            let lim_raw = rest[lp + 5..].trim();
+            let lim_clause = translate_limit_clause(lim_raw);
+            let _ = write!(out, " {lim_clause}");
+        }
+        let _ = write!(out, " SELECT {proj}");
+        return Ok(out);
     };
 
     let select_list = rewrite_subqueries_in_expr(rest[..from_pos].trim())?;
@@ -1532,9 +1569,8 @@ fn translate_limit_clause(lim_raw: &str) -> String {
 fn translate_from_clause(from_raw: &str) -> Result<String, HpqlError> {
     // Rewrite any derived subqueries `(SELECT ...)` inside FROM/JOINs first.
     let mut s = rewrite_subqueries_in_expr(from_raw)?;
-    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`, `CROSS JOIN` -> `INNER JOIN`
+    // Normalize `LEFT OUTER JOIN` -> `LEFT JOIN`; `CROSS JOIN` is supported natively in HPQL.
     s = replace_keyword_pair(&s, "LEFT", "OUTER", "LEFT");
-    s = replace_keyword_pair(&s, "CROSS", "JOIN", "INNER JOIN");
 
     // Rewrite top-level comma joins (`FROM a, b` or `FROM a, json_each(...) AS j`) into `INNER JOIN`
     let comma_parts = split_top_level_commas(&s);
@@ -1739,8 +1775,7 @@ fn translate_insert(
     let returning_clause = returning_pos.map(|p| rest[p + 9..].trim());
     let before_ret = returning_pos.map_or(rest, |p| rest[..p].trim());
 
-    let conflict_pos = find_top_level_kw(before_ret, "ON")
-        .filter(|&p| strip_kw_prefix(&before_ret[p + 2..], "CONFLICT").is_some());
+    let conflict_pos = find_top_level_kw_pair(before_ret, "ON", "CONFLICT");
     let conflict_clause = conflict_pos.map(|p| before_ret[p..].trim());
     let source_part = conflict_pos.map_or(before_ret, |p| before_ret[..p].trim());
 
@@ -1800,10 +1835,17 @@ fn translate_insert(
                     "INSERT INTO `{table_name}` SELECT requires column list or schema"
                 ),
             })?;
-            if let Some(after_sel) = strip_kw_prefix(source_part, "SELECT")
-                && let Some(fp) = find_top_level_kw(after_sel, "FROM")
-            {
-                let proj = after_sel[..fp].trim();
+            if let Some(after_sel) = strip_kw_prefix(source_part, "SELECT") {
+                let proj_end = [
+                    find_top_level_kw(after_sel, "FROM"),
+                    find_top_level_kw(after_sel, "WHERE"),
+                    find_top_level_kw(after_sel, "LIMIT"),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(after_sel.len());
+                let proj = after_sel[..proj_end].trim();
                 let proj_items = split_top_level_commas(proj);
                 if proj != "*"
                     && schema_cols.len() == proj_items.len() + 1
@@ -2500,6 +2542,7 @@ fn translate_create_trigger(
 
     let mut dummy = 0;
     let header_norm = normalize_sqlite_tokens(header_raw, &mut dummy);
+    let header_norm = rewrite_subqueries_in_expr(&header_norm)?;
     let body_stmts = split_sqlite_statements(body_raw)?;
     let mut hpql_body = Vec::with_capacity(body_stmts.len());
     for raw_stmt in body_stmts {

@@ -251,11 +251,29 @@ pub struct SetOpBranch {
     pub query: GetQuery,
 }
 
-/// Window specification for `OVER ([PARTITION BY ...] [ORDER BY ...])`.
+/// Frame boundary in a row-based window specification (`ROWS ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+/// Row-based window frame specification (`ROWS <start>` or `ROWS BETWEEN <start> AND <end>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+/// Window specification for `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS ...])`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowSpec {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderItem>,
+    pub frame: Option<WindowFrame>,
 }
 
 /// `GET` query statement.

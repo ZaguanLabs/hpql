@@ -6903,6 +6903,7 @@ impl Engine {
                 session,
                 q.with_recursive,
                 &q.ctes,
+                None,
                 params,
                 true,
                 &CteEnv::new(),
@@ -7190,7 +7191,7 @@ impl Engine {
     ) -> Result<RowMap, HpqlError> {
         let mut merged = old.clone();
         for (col_name, expr) in updates {
-            // VALUES(col) on the right of an upsert assignment refers to
+            // VALUES(col) anywhere on the right of an upsert assignment refers to
             // this tuple's coerced value, even after earlier assignments.
             let val = if let Expr::FuncCall {
                 name,
@@ -7207,6 +7208,11 @@ impl Engine {
                         HpqlError::Storage(format!("unknown incoming column `{}`", col.name))
                     })?
                     .clone()
+            } else if expr_has_values_call(expr) {
+                let mut local_params = params.clone();
+                let mut next_id = 0usize;
+                let bound = bind_conflict_values(expr, incoming, &mut local_params, &mut next_id)?;
+                eval_expr(&bound, Some(&merged), &local_params)?
             } else {
                 eval_expr(expr, Some(&merged), params)?
             };
@@ -7543,6 +7549,7 @@ impl Engine {
                 session,
                 q.with_recursive,
                 &q.ctes,
+                outer_row,
                 params,
                 effective_scan,
                 ctes,
@@ -8399,7 +8406,9 @@ impl Engine {
                 )?;
                 Ok(as_tribool(&eval_binary_values(&l, *op, &r)?))
             }
-            Expr::FuncCall { .. } if expr_has_subquery(expr) => {
+            Expr::FuncCall { .. } | Expr::Case { .. } | Expr::ScalarSubquery(_)
+                if expr_has_subquery(expr) =>
+            {
                 Ok(as_tribool(&self.eval_expr_with_subquery_and_ctes(
                     session, expr, row, params, allow_scan, cache, ctes,
                 )?))
@@ -8543,7 +8552,7 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn eval_expr_with_subquery_and_ctes(
         &self,
         session: &Session,
@@ -8555,10 +8564,130 @@ impl Engine {
         ctes: &CteEnv,
     ) -> Result<Value, HpqlError> {
         let mut cache = cache;
-        if let Expr::FuncCall { name, args, .. } = expr
-            && (name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("ifnull"))
-        {
-            return first_non_null(args, |e| {
+        match expr {
+            Expr::FuncCall {
+                name,
+                distinct,
+                args,
+            } if name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("ifnull") => {
+                let _ = distinct;
+                first_non_null(args, |e| {
+                    self.eval_expr_with_subquery_and_ctes(
+                        session,
+                        e,
+                        row,
+                        params,
+                        allow_scan,
+                        cache.as_deref_mut(),
+                        ctes,
+                    )
+                })
+            }
+            Expr::FuncCall {
+                name,
+                distinct,
+                args,
+            } if args.iter().any(expr_has_subquery) => {
+                let mut local_params = params.clone();
+                let mut rewritten_args = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    if expr_has_subquery(arg) {
+                        let v = self.eval_expr_with_subquery_and_ctes(
+                            session,
+                            arg,
+                            row,
+                            params,
+                            allow_scan,
+                            cache.as_deref_mut(),
+                            ctes,
+                        )?;
+                        let pname = format!("__hpql_subq_arg_{i}");
+                        local_params.insert(pname.clone(), v);
+                        rewritten_args.push(Expr::Param(pname));
+                    } else {
+                        rewritten_args.push(arg.clone());
+                    }
+                }
+                let rewritten = Expr::FuncCall {
+                    name: name.clone(),
+                    distinct: *distinct,
+                    args: rewritten_args,
+                };
+                eval_expr(&rewritten, Some(row), &local_params)
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } if expr_has_subquery(expr) => {
+                for (cond, result) in branches {
+                    if self
+                        .eval_filter_3vl(
+                            session,
+                            None,
+                            cond,
+                            row,
+                            params,
+                            allow_scan,
+                            cache.as_deref_mut(),
+                            ctes,
+                        )?
+                        .unwrap_or(false)
+                    {
+                        return self.eval_expr_with_subquery_and_ctes(
+                            session, result, row, params, allow_scan, cache, ctes,
+                        );
+                    }
+                }
+                match else_expr {
+                    Some(fallback) => self.eval_expr_with_subquery_and_ctes(
+                        session, fallback, row, params, allow_scan, cache, ctes,
+                    ),
+                    None => Ok(Value::Null),
+                }
+            }
+            Expr::Not(inner) if expr_has_subquery(inner) => Ok(
+                match self
+                    .eval_filter_3vl(session, None, inner, row, params, allow_scan, cache, ctes)?
+                {
+                    Some(b) => Value::Bool(!b),
+                    None => Value::Null,
+                },
+            ),
+            Expr::Collate { expr: inner, .. } if expr_has_subquery(inner) => self
+                .eval_expr_with_subquery_and_ctes(
+                    session, inner, row, params, allow_scan, cache, ctes,
+                ),
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } if expr_has_subquery(inner) => {
+                let v = self.eval_expr_with_subquery_and_ctes(
+                    session, inner, row, params, allow_scan, cache, ctes,
+                )?;
+                let is_null = matches!(v, Value::Null);
+                Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+            }
+            Expr::ExistsSubquery { subquery, negated } => Ok(
+                match self.eval_exists_subquery(
+                    session, subquery, *negated, row, params, allow_scan, cache, ctes,
+                )? {
+                    Some(b) => Value::Bool(b),
+                    None => Value::Null,
+                },
+            ),
+            Expr::InSubquery {
+                expr: lhs_expr,
+                subquery,
+                negated,
+            } => Ok(
+                match self.eval_in_subquery_3vl(
+                    session, lhs_expr, subquery, *negated, row, params, allow_scan, cache, ctes,
+                )? {
+                    Some(b) => Value::Bool(b),
+                    None => Value::Null,
+                },
+            ),
+            Expr::Binary { left, op, right } => eval_binary_with(left, *op, right, &mut |e| {
                 self.eval_expr_with_subquery_and_ctes(
                     session,
                     e,
@@ -8568,55 +8697,43 @@ impl Engine {
                     cache.as_deref_mut(),
                     ctes,
                 )
-            });
-        }
-        if let Expr::Binary { left, op, right } = expr {
-            return eval_binary_with(left, *op, right, &mut |e| {
-                self.eval_expr_with_subquery_and_ctes(
-                    session,
-                    e,
-                    row,
-                    params,
-                    allow_scan,
-                    cache.as_deref_mut(),
-                    ctes,
-                )
-            });
-        }
-        if let Expr::ScalarSubquery(sub) = expr {
-            let key = std::ptr::from_ref(sub.as_ref()) as usize;
-            if let Some(c) = cache.as_deref()
-                && let Some(val) = c.scalars.get(&key)
-            {
-                charge(heap_bytes(val), 1)?;
-                return Ok(val.clone());
+            }),
+            Expr::ScalarSubquery(sub) => {
+                let key = std::ptr::from_ref(sub.as_ref()) as usize;
+                if let Some(c) = cache.as_deref()
+                    && let Some(val) = c.scalars.get(&key)
+                {
+                    charge(heap_bytes(val), 1)?;
+                    return Ok(val.clone());
+                }
+                let cacheable = cache.is_some()
+                    && ctes.is_empty()
+                    && subquery::is_uncorrelated(self, &session.database, sub);
+                let outer = (!cacheable).then_some(row);
+                let QueryResult::Rows {
+                    columns, mut rows, ..
+                } = self
+                    .exec_get_with_context(session, sub, outer, params, allow_scan, ctes, None)?
+                else {
+                    return Ok(Value::Null);
+                };
+                if columns.len() != 1 || rows.len() > 1 {
+                    return Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: "scalar subquery requires one column and at most one row".into(),
+                    });
+                }
+                let val = rows
+                    .pop()
+                    .and_then(|mut r| r.values.pop())
+                    .unwrap_or(Value::Null);
+                if cacheable && let Some(c) = cache {
+                    c.scalars.insert(key, val.clone());
+                }
+                Ok(val)
             }
-            let cacheable = cache.is_some()
-                && ctes.is_empty()
-                && subquery::is_uncorrelated(self, &session.database, sub);
-            let outer = (!cacheable).then_some(row);
-            let QueryResult::Rows {
-                columns, mut rows, ..
-            } = self.exec_get_with_context(session, sub, outer, params, allow_scan, ctes, None)?
-            else {
-                return Ok(Value::Null);
-            };
-            if columns.len() != 1 || rows.len() > 1 {
-                return Err(HpqlError::Syntax {
-                    offset: 0,
-                    message: "scalar subquery requires one column and at most one row".into(),
-                });
-            }
-            let val = rows
-                .pop()
-                .and_then(|mut r| r.values.pop())
-                .unwrap_or(Value::Null);
-            if cacheable && let Some(c) = cache {
-                c.scalars.insert(key, val.clone());
-            }
-            return Ok(val);
+            _ => eval_expr(expr, Some(row), params),
         }
-        eval_expr(expr, Some(row), params)
     }
 
     fn resolve_fk_children(
@@ -8906,6 +9023,7 @@ impl Engine {
                 session,
                 q.with_recursive,
                 &q.ctes,
+                None,
                 params,
                 q.allow_scan,
                 &CteEnv::new(),
@@ -9916,6 +10034,7 @@ impl Engine {
                 session,
                 q.with_recursive,
                 &q.ctes,
+                None,
                 params,
                 q.allow_scan,
                 &CteEnv::new(),
@@ -11954,6 +12073,131 @@ pub(crate) fn cached_partial_where_expr(where_sql: &str) -> Result<Arc<Expr>, Hp
         guard.insert(where_sql.to_owned(), Arc::clone(&parsed));
     }
     Ok(parsed)
+}
+
+fn expr_has_values_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::FuncCall {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("values")
+            && matches!(args.as_slice(), [Expr::Col(c)] if c.qualifier.is_none()) =>
+        {
+            true
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(expr_has_values_call),
+        Expr::Binary { left, right, .. } => {
+            expr_has_values_call(left) || expr_has_values_call(right)
+        }
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_has_values_call(inner)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_values_call(expr) || list.iter().any(expr_has_values_call)
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_has_values_call(c) || expr_has_values_call(v))
+                || else_expr.as_deref().is_some_and(expr_has_values_call)
+        }
+        _ => false,
+    }
+}
+
+fn bind_conflict_values(
+    expr: &Expr,
+    incoming: &RowMap,
+    params: &mut Params,
+    next_id: &mut usize,
+) -> Result<Expr, HpqlError> {
+    match expr {
+        Expr::FuncCall {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("values")
+            && let [Expr::Col(col)] = args.as_slice()
+            && col.qualifier.is_none() =>
+        {
+            let val = incoming
+                .get(&col.name)
+                .ok_or_else(|| {
+                    HpqlError::Storage(format!("unknown incoming column `{}`", col.name))
+                })?
+                .clone();
+            let pname = format!("__hpql_val_{}", *next_id);
+            *next_id += 1;
+            params.insert(pname.clone(), val);
+            Ok(Expr::Param(pname))
+        }
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => Ok(Expr::FuncCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| bind_conflict_values(a, incoming, params, next_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        Expr::Binary { left, op, right } => Ok(Expr::Binary {
+            left: Box::new(bind_conflict_values(left, incoming, params, next_id)?),
+            op: *op,
+            right: Box::new(bind_conflict_values(right, incoming, params, next_id)?),
+        }),
+        Expr::Not(inner) => Ok(Expr::Not(Box::new(bind_conflict_values(
+            inner, incoming, params, next_id,
+        )?))),
+        Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
+            expr: Box::new(bind_conflict_values(expr, incoming, params, next_id)?),
+            negated: *negated,
+        }),
+        Expr::Collate { expr, nocase } => Ok(Expr::Collate {
+            expr: Box::new(bind_conflict_values(expr, incoming, params, next_id)?),
+            nocase: *nocase,
+        }),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Ok(Expr::InList {
+            expr: Box::new(bind_conflict_values(expr, incoming, params, next_id)?),
+            list: list
+                .iter()
+                .map(|e| bind_conflict_values(e, incoming, params, next_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        }),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            let mut bound_branches = Vec::with_capacity(branches.len());
+            for (c, v) in branches {
+                bound_branches.push((
+                    bind_conflict_values(c, incoming, params, next_id)?,
+                    bind_conflict_values(v, incoming, params, next_id)?,
+                ));
+            }
+            let bound_else = else_expr
+                .as_deref()
+                .map(|e| bind_conflict_values(e, incoming, params, next_id))
+                .transpose()?
+                .map(Box::new);
+            Ok(Expr::Case {
+                branches: bound_branches,
+                else_expr: bound_else,
+            })
+        }
+        other => Ok(other.clone()),
+    }
 }
 
 /// Validates that `expr` is a deterministic, row-local expression over `tbl`'s columns

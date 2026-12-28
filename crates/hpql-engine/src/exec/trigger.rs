@@ -11,7 +11,10 @@ use hpql_lang::ast::{
     OrderItem, PutQuery, SelectItem, SetOpBranch, Statement, TableFunc, UpdateQuery, WindowSpec,
 };
 
-use super::{Engine, Params, RowMap, Session, cached_partial_where_expr, eval_expr, is_truthy};
+use super::{
+    CteEnv, Engine, Params, RowMap, Session, cached_partial_where_expr, eval_expr,
+    expr_has_subquery, is_truthy,
+};
 
 fn is_rowid_alias(name: &str) -> bool {
     name.eq_ignore_ascii_case("rowid")
@@ -470,6 +473,7 @@ impl<'a> TriggerBinder<'a> {
                         .map(|e| self.rewrite_expr(e))
                         .collect::<Result<Vec<_>, _>>()?,
                     order_by: self.rewrite_order_list(&over.order_by)?,
+                    frame: over.frame,
                 },
             }),
             Expr::GroupConcat(g) => Ok(Expr::GroupConcat(Box::new(GroupConcat {
@@ -756,8 +760,23 @@ impl Engine {
                     let parsed_when = cached_partial_where_expr(when_sql)?;
                     let mut when_binder = TriggerBinder::new(tbl, old, new);
                     let bound_when = when_binder.rewrite_expr(&parsed_when)?;
-                    let cond = eval_expr(&bound_when, None, &when_binder.params)?;
-                    if !is_truthy(&cond) {
+                    let cond = if expr_has_subquery(&bound_when) {
+                        let empty_row = RowMap::new();
+                        self.eval_filter_3vl(
+                            session,
+                            None,
+                            &bound_when,
+                            &empty_row,
+                            &when_binder.params,
+                            !session.strict_indexes,
+                            None,
+                            &CteEnv::new(),
+                        )?
+                        .unwrap_or(false)
+                    } else {
+                        is_truthy(&eval_expr(&bound_when, None, &when_binder.params)?)
+                    };
+                    if !cond {
                         continue;
                     }
                 }

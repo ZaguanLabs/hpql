@@ -710,8 +710,10 @@ fn extract_json_result(rows: &Rows) -> Result<JsonValue, HpqlError> {
 /// `Database` is `Send + Sync`: concurrent threads can share an `Arc<Database>` to run
 /// parallel reads and group-committed writes safely without external synchronization.
 pub struct Database {
-    engine: Option<Engine>,
+    // Drop `storage` before `engine` so `Engine::drop` observes a unique
+    // storage `Arc` and trims unused `AUTO_INCREMENT` sequence headroom cleanly.
     storage: Option<Arc<PackedStorage>>,
+    engine: Option<Engine>,
     mode: ResolvedBackendMode,
     cache_bytes: usize,
     search_cache_bytes: usize,

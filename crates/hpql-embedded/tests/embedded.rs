@@ -6585,3 +6585,507 @@ fn issues_17_18_19_20_21_sqlite_parity_and_engine_features()
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_22_23_24_triggers_cross_join_window_frames_and_sequence_batching()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
+    type FramedRow = (
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+    );
+
+    // --- Issue #22: trigger WHEN subqueries, tableless INSERT SELECT WHERE ON CONFLICT, nested WITH ---
+    {
+        let db = Database::in_memory()?;
+
+        // 1. Trigger WHEN subqueries (EXISTS, NOT EXISTS, and scalar subquery)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL);
+            CREATE TABLE counts (id INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+            CREATE TABLE high_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, item_grp INTEGER NOT NULL);
+
+            CREATE TRIGGER trg_count_inc AFTER INSERT ON items
+            WHEN EXISTS (SELECT 1 FROM counts WHERE id = new.grp)
+            BEGIN
+              UPDATE counts SET cnt = cnt + 1 WHERE id = new.grp;
+            END;
+
+            CREATE TRIGGER trg_count_init AFTER INSERT ON items
+            WHEN NOT EXISTS (SELECT 1 FROM counts WHERE id = new.grp)
+            BEGIN
+              INSERT INTO counts (id, cnt) VALUES (new.grp, 1);
+            END;
+
+            CREATE TRIGGER trg_high_audit AFTER INSERT ON items
+            WHEN (SELECT cnt FROM counts WHERE id = new.grp) >= 2
+            BEGIN
+              INSERT INTO high_audit (item_grp) VALUES (new.grp);
+            END;
+            ",
+        )?;
+
+        db.execute_sql("INSERT INTO items (id, grp) VALUES (1, 10);", &params! {})?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 10", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            1
+        );
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM high_audit", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            0
+        );
+
+        db.execute_sql("INSERT INTO items (id, grp) VALUES (2, 10);", &params! {})?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 10", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            2
+        );
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM high_audit", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            1
+        );
+
+        // 2. Tableless INSERT INTO ... SELECT <exprs> [WHERE ...] ON CONFLICT (...) DO UPDATE
+        // Standalone conditional insert (WHERE NOT EXISTS true -> inserts)
+        db.execute_sql(
+            "INSERT INTO counts (id, cnt)
+             SELECT 20, 1
+             WHERE NOT EXISTS (SELECT 1 FROM counts WHERE id = 20)
+             ON CONFLICT (id) DO UPDATE SET cnt = cnt + 1;",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 20", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            1
+        );
+        // Standalone conditional insert (WHERE NOT EXISTS false -> 0 rows, untouched)
+        db.execute_sql(
+            "INSERT INTO counts (id, cnt)
+             SELECT 20, 99
+             WHERE NOT EXISTS (SELECT 1 FROM counts WHERE id = 20)
+             ON CONFLICT (id) DO UPDATE SET cnt = cnt + 1;",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 20", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            1
+        );
+        // Standalone tableless upsert hitting ON CONFLICT DO UPDATE with excluded.*
+        db.execute_sql(
+            "INSERT INTO counts (id, cnt)
+             SELECT 20, 5
+             WHERE 1 = 1
+             ON CONFLICT (id) DO UPDATE SET cnt = cnt + excluded.cnt;",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 20", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            6
+        );
+
+        // Inside trigger body
+        db.execute_sql_batch(
+            "
+            CREATE TABLE events (id INTEGER PRIMARY KEY, key_id INTEGER NOT NULL, active INTEGER NOT NULL);
+            CREATE TABLE event_counts (id INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+            CREATE TRIGGER trg_event_upsert AFTER INSERT ON events
+            BEGIN
+              INSERT INTO event_counts (id, cnt)
+              SELECT new.key_id, 1
+              WHERE new.active = 1
+              ON CONFLICT (id) DO UPDATE SET cnt = cnt + 1;
+            END;
+            ",
+        )?;
+        db.execute_sql(
+            "INSERT INTO events (id, key_id, active) VALUES (1, 7, 0), (2, 7, 1), (3, 7, 1);",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM event_counts WHERE id = 7", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            2
+        );
+
+        // INSERT ... SELECT ... FROM a JOIN b ON ... ON CONFLICT (...) DO UPDATE (ON before ON CONFLICT)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE src_a (id INTEGER PRIMARY KEY);
+            CREATE TABLE src_b (id INTEGER PRIMARY KEY, delta INTEGER NOT NULL);
+            INSERT INTO src_a (id) VALUES (20);
+            INSERT INTO src_b (id, delta) VALUES (20, 4);
+            INSERT INTO counts (id, cnt)
+            SELECT src_a.id, src_b.delta FROM src_a INNER JOIN src_b ON src_a.id = src_b.id
+            ON CONFLICT (id) DO UPDATE SET cnt = cnt + excluded.cnt;
+            ",
+        )?;
+        assert_eq!(
+            db.query_sql("SELECT cnt FROM counts WHERE id = 20", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("cnt")?,
+            10
+        );
+
+        // 3. Nested WITH CTE inside scalar, IN, and EXISTS subqueries (including correlated CTE)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO t (id, val) VALUES (1, 0), (2, 0), (3, 0);
+            UPDATE t SET val = COALESCE((WITH c AS (SELECT id FROM t) SELECT COUNT(*) FROM c), 0);
+            ",
+        )?;
+        let vals: Vec<i64> = db
+            .query_sql("SELECT val FROM t ORDER BY id ASC", &params! {})?
+            .iter()
+            .map(|r| r.get::<i64>("val"))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(vals, vec![3, 3, 3]);
+
+        // Correlated nested WITH CTE inside UPDATE + IN (WITH ...) + EXISTS (WITH ...) + multi-CTE scalar
+        db.execute_sql_batch(
+            "
+            CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, amount INTEGER NOT NULL);
+            INSERT INTO child (id, parent_id, amount) VALUES (1, 1, 10), (2, 1, 15), (3, 2, 7);
+            UPDATE t SET val = COALESCE((
+              WITH c AS (SELECT amount FROM child WHERE child.parent_id = t.id)
+              SELECT SUM(amount) FROM c
+            ), 0);
+            ",
+        )?;
+        let corr_vals: Vec<i64> = db
+            .query_sql("SELECT val FROM t ORDER BY id ASC", &params! {})?
+            .iter()
+            .map(|r| r.get::<i64>("val"))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(corr_vals, vec![25, 7, 0]);
+
+        let in_with_ids: Vec<i64> = db
+            .query_sql(
+                "SELECT id FROM t
+                 WHERE id IN (WITH picked AS (SELECT parent_id FROM child) SELECT parent_id FROM picked)
+                   AND EXISTS (WITH ok AS (SELECT id FROM child WHERE child.parent_id = t.id) SELECT 1 FROM ok)
+                 ORDER BY id ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("id"))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(in_with_ids, vec![1, 2]);
+
+        let multi_cte_scalar = db
+            .query_sql(
+                "SELECT (WITH a AS (SELECT 10 AS x), b AS (SELECT 32 AS y) SELECT a.x + b.y FROM a CROSS JOIN b) AS total",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("total")?;
+        assert_eq!(multi_cte_scalar, 42);
+    }
+
+    // --- Issue #23: CROSS JOIN without ON + Window ROWS frame clauses ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE a (id INTEGER PRIMARY KEY);
+            CREATE TABLE b (y TEXT PRIMARY KEY);
+            INSERT INTO a (id) VALUES (1), (2);
+            INSERT INTO b (y) VALUES ('x'), ('y');
+            ",
+        )?;
+
+        // SQLite CROSS JOIN (tables, aliases, subquery, CTE)
+        let cross_rows: Vec<(i64, String)> = db
+            .query_sql(
+                "SELECT a.id, b.y FROM a CROSS JOIN b ORDER BY a.id ASC, b.y ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| Ok((r.get::<i64>("id")?, r.get::<String>("y")?)))
+            .collect::<Result<_, hpql_embedded::Error>>()?;
+        assert_eq!(
+            cross_rows,
+            vec![
+                (1, "x".into()),
+                (1, "y".into()),
+                (2, "x".into()),
+                (2, "y".into()),
+            ]
+        );
+
+        let cross_sub: Vec<(i64, i64)> = db
+            .query_sql(
+                "WITH cte AS (SELECT 10 AS k)
+                 SELECT a.id, cte.k + s.z AS total
+                 FROM a CROSS JOIN cte CROSS JOIN (SELECT 5 AS z) AS s
+                 ORDER BY a.id ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| Ok((r.get::<i64>("id")?, r.get::<i64>("total")?)))
+            .collect::<Result<_, hpql_embedded::Error>>()?;
+        assert_eq!(cross_sub, vec![(1, 15), (2, 15)]);
+
+        // Native HPQL CROSS JOIN without ON
+        let native_cross: Vec<(i64, String)> = db
+            .query(
+                "GET a SCAN CROSS JOIN b AS bx ORDER BY a.id ASC, bx.y ASC SELECT a.id, bx.y;",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| Ok((r.get_at::<i64>(0)?, r.get_at::<String>(1)?)))
+            .collect::<Result<_, hpql_embedded::Error>>()?;
+        assert_eq!(native_cross, cross_rows);
+
+        // Window ROWS frame clauses
+        db.execute_sql_batch(
+            "
+            CREATE TABLE sales (
+              id INTEGER PRIMARY KEY,
+              grp TEXT NOT NULL,
+              ord INTEGER NOT NULL,
+              val INTEGER
+            );
+            INSERT INTO sales (id, grp, ord, val) VALUES
+              (1, 'g1', 1, 10),
+              (2, 'g1', 1, 20),
+              (3, 'g1', 2, NULL),
+              (4, 'g1', 3, 5),
+              (5, 'g2', 1, 100),
+              (6, 'g2', 2, 50);
+            ",
+        )?;
+
+        // 1. ROWS UNBOUNDED PRECEDING (physical row-by-row running sum even on tied ORDER BY keys!)
+        let running_rows: Vec<(i64, Option<i64>, i64)> = db
+            .query_sql(
+                "SELECT id,
+                        SUM(val) OVER (PARTITION BY grp ORDER BY ord ASC, id ASC ROWS UNBOUNDED PRECEDING) AS run_sum,
+                        COUNT(val) OVER (PARTITION BY grp ORDER BY ord ASC, id ASC ROWS UNBOUNDED PRECEDING) AS run_cnt
+                 FROM sales
+                 ORDER BY id ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.get::<i64>("id")?,
+                    r.get::<Option<i64>>("run_sum")?,
+                    r.get::<i64>("run_cnt")?,
+                ))
+            })
+            .collect::<Result<_, hpql_embedded::Error>>()?;
+        assert_eq!(
+            running_rows,
+            vec![
+                (1, Some(10), 1),
+                (2, Some(30), 2),
+                (3, Some(30), 2), // NULL skipped
+                (4, Some(35), 3),
+                (5, Some(100), 1),
+                (6, Some(150), 2),
+            ]
+        );
+
+        // 2. ROWS UNBOUNDED PRECEDING without ORDER BY
+        let no_order_run: Vec<Option<i64>> = db
+            .query_sql(
+                "SELECT SUM(val) OVER (ROWS UNBOUNDED PRECEDING) AS rs
+                 FROM (SELECT id, val FROM sales WHERE grp = 'g2' ORDER BY id ASC) AS sub",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<Option<i64>>("rs"))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(no_order_run, vec![Some(100), Some(150)]);
+
+        // 3. Sliding window: ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING + suffix + full + empty leading frame
+        let framed: Vec<FramedRow> = db
+            .query_sql(
+                "SELECT id,
+                        SUM(val) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_sum,
+                        COUNT(*) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_cnt,
+                        SUM(val) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS suffix_sum,
+                        SUM(val) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS part_sum,
+                        SUM(val) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS prev2_sum,
+                        COUNT(*) OVER (PARTITION BY grp ORDER BY id ASC ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS prev2_cnt
+                 FROM sales
+                 WHERE grp = 'g1'
+                 ORDER BY id ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.get::<i64>("id")?,
+                    r.get::<Option<i64>>("slide_sum")?,
+                    r.get::<i64>("slide_cnt")?,
+                    r.get::<Option<i64>>("suffix_sum")?,
+                    r.get::<Option<i64>>("part_sum")?,
+                    r.get::<Option<i64>>("prev2_sum")?,
+                    r.get::<i64>("prev2_cnt")?,
+                ))
+            })
+            .collect::<Result<_, hpql_embedded::Error>>()?;
+        assert_eq!(
+            framed,
+            vec![
+                // id=1 (val=10): slide=[10,20]=30 (cnt 2), suffix=35, part=35, prev2=empty (NULL, 0)
+                (1, Some(30), 2, Some(35), Some(35), None, 0),
+                // id=2 (val=20): slide=[10,20,NULL]=30 (cnt 3), suffix=25, part=35, prev2=[10]=10 (cnt 1)
+                (2, Some(30), 3, Some(25), Some(35), Some(10), 1),
+                // id=3 (val=NULL): slide=[20,NULL,5]=25 (cnt 3), suffix=5, part=35, prev2=[10,20]=30 (cnt 2)
+                (3, Some(25), 3, Some(5), Some(35), Some(30), 2),
+                // id=4 (val=5): slide=[NULL,5]=5 (cnt 2), suffix=5, part=35, prev2=[20,NULL]=20 (cnt 2)
+                (4, Some(5), 2, Some(5), Some(35), Some(20), 2),
+            ]
+        );
+
+        // 4. Invalid window frame clauses fail cleanly
+        assert!(
+            db.query_sql(
+                "SELECT SUM(val) OVER (ORDER BY id ROWS 1 FOLLOWING) FROM sales",
+                &params! {},
+            )
+            .is_err()
+        );
+        assert!(
+            db.query_sql(
+                "SELECT SUM(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM sales",
+                &params! {},
+            )
+            .is_err()
+        );
+    }
+
+    // --- Issue #24: Explicit-ID AUTO_INCREMENT sequence headroom batching ---
+    {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("issue24_seq_batch.hpqldb");
+        let db = OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::None)
+            .open(&db_path)?;
+
+        // Create 20 tables so catalog size is realistic (~multi-KB) and per-commit catalog writes would bloat the file.
+        let mut ddl = String::from(
+            "CREATE TABLE seq_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);\n",
+        );
+        for i in 0..20 {
+            let _ = writeln!(
+                ddl,
+                "CREATE TABLE pad_{i} (id TEXT PRIMARY KEY, col_a TEXT NOT NULL, col_b TEXT NOT NULL, col_c INTEGER NOT NULL DEFAULT 0);"
+            );
+        }
+        db.execute_sql_batch(&ddl)?;
+
+        // 200 sequential explicit-ID commits -> only ~4 catalog writes instead of 200!
+        for id in 1_i64..=200 {
+            db.execute_sql(
+                "INSERT INTO seq_events (id, body) VALUES (?, ?);",
+                &params! { "1" => id, "2" => format!("evt_{id}") },
+            )?;
+        }
+
+        // Subsequent implicit AUTO_INCREMENT insert must allocate 201 seamlessly!
+        db.execute_sql(
+            "INSERT INTO seq_events (body) VALUES ('implicit_201');",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql(
+                "SELECT id FROM seq_events WHERE body = 'implicit_201'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("id")?,
+            201
+        );
+
+        // Explicit insert below high-water mark must NOT regress the sequence!
+        db.execute_sql("DELETE FROM seq_events WHERE id = 50;", &params! {})?;
+        db.execute_sql(
+            "INSERT INTO seq_events (id, body) VALUES (50, 'restored_50');",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO seq_events (body) VALUES ('implicit_202');",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_sql(
+                "SELECT id FROM seq_events WHERE body = 'implicit_202'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("id")?,
+            202
+        );
+
+        // Clean close trims leased headroom back to exact issued=202; reopen allocates 203!
+        drop(db);
+        let reopened = OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::None)
+            .open(&db_path)?;
+
+        // Cold reopen + explicit insert below persisted high-water mark (id=5) must NOT regress sequence!
+        reopened.execute_sql("DELETE FROM seq_events WHERE id = 5;", &params! {})?;
+        reopened.execute_sql(
+            "INSERT INTO seq_events (id, body) VALUES (5, 'restored_5');",
+            &params! {},
+        )?;
+        reopened.execute_sql(
+            "INSERT INTO seq_events (body) VALUES ('implicit_203');",
+            &params! {},
+        )?;
+        assert_eq!(
+            reopened
+                .query_sql(
+                    "SELECT id FROM seq_events WHERE body = 'implicit_203'",
+                    &params! {},
+                )?
+                .first()
+                .unwrap()
+                .get::<i64>("id")?,
+            203
+        );
+    }
+
+    Ok(())
+}

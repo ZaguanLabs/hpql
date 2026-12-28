@@ -11,6 +11,26 @@ use super::{Catalog, Engine};
 
 const RESERVATION: i64 = 64;
 
+fn pk_max_for_table(table: &TableDef) -> Result<i64, HpqlError> {
+    match Engine::pk_col(table)?.col_type {
+        ColumnType::I16 => Ok(i64::from(i16::MAX)),
+        ColumnType::U32 => Ok(i64::from(u32::MAX)),
+        ColumnType::I32 => Ok(i64::from(i32::MAX)),
+        ColumnType::I64 => Ok(i64::MAX),
+        _ => Err(HpqlError::Storage(
+            "AUTO_INCREMENT requires an integer".into(),
+        )),
+    }
+}
+
+fn ceiling_with_headroom(id: i64, max: i64) -> i64 {
+    if id <= max - RESERVATION {
+        id + RESERVATION
+    } else {
+        id
+    }
+}
+
 struct Range {
     issued: i64,
     ceiling: i64,
@@ -78,17 +98,7 @@ impl Engine {
         table: &TableDef,
         advance_to: Option<i64>,
     ) -> Result<i64, HpqlError> {
-        let max = match Self::pk_col(table)?.col_type {
-            ColumnType::I16 => i64::from(i16::MAX),
-            ColumnType::U32 => i64::from(u32::MAX),
-            ColumnType::I32 => i64::from(i32::MAX),
-            ColumnType::I64 => i64::MAX,
-            _ => {
-                return Err(HpqlError::Storage(
-                    "AUTO_INCREMENT requires an integer".into(),
-                ));
-            }
-        };
+        let max = pk_max_for_table(table)?;
         let key = (db.to_owned(), table.name.clone());
         let mut ranges = self
             .sequences
@@ -118,9 +128,13 @@ impl Engine {
         let previous = database.sequences.get(&table.name).copied().unwrap_or(0);
         let (issued, ceiling) = if let Some(id) = advance_to {
             if id <= previous {
+                ranges.0.entry(key).or_insert(Range {
+                    issued: previous,
+                    ceiling: previous,
+                });
                 return Ok(id);
             }
-            (id, id)
+            (id, ceiling_with_headroom(id, max))
         } else {
             if previous >= max {
                 return Err(HpqlError::Storage(format!(
@@ -181,41 +195,63 @@ impl Engine {
             .catalog
             .write()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
-        let mut next = catalog.clone();
-        let mut changed = false;
-        for &(db, table, id) in &pending_catalog {
-            let Some(database) = next.databases.get_mut(db) else {
-                continue;
-            };
-            if !database.tables.contains_key(table) {
-                continue;
-            }
-            let prev = database.sequences.get(table).copied().unwrap_or(0);
-            if id > prev {
-                database.sequences.insert(table.to_owned(), id);
-                changed = true;
-            }
-        }
-        if changed {
-            next.save(self.storage.as_ref())?;
-            *catalog = next;
-        }
-        for (db, table, id) in pending_catalog {
-            let ceiling = catalog
+        let needs_catalog_write = pending_catalog.iter().any(|&(db, table, id)| {
+            catalog
                 .databases
                 .get(db)
-                .and_then(|d| d.sequences.get(table))
-                .copied()
-                .unwrap_or(id);
-            let entry = ranges
-                .0
-                .entry((db.to_owned(), table.to_owned()))
-                .or_insert(Range {
-                    issued: ceiling,
-                    ceiling,
-                });
-            entry.issued = entry.issued.max(id);
-            entry.ceiling = entry.ceiling.max(ceiling);
+                .filter(|d| d.tables.contains_key(table))
+                .is_some_and(|d| id > d.sequences.get(table).copied().unwrap_or(0))
+        });
+        let mut advanced_tables: HashMap<(&str, &str), (i64, i64)> = HashMap::new();
+        if needs_catalog_write {
+            let mut next = catalog.clone();
+            let mut changed = false;
+            for &(db, table, id) in &pending_catalog {
+                let Some(database) = next.databases.get_mut(db) else {
+                    continue;
+                };
+                let Some(tbl) = database.tables.get(table) else {
+                    continue;
+                };
+                let max = pk_max_for_table(tbl).unwrap_or(i64::MAX);
+                let prev = database.sequences.get(table).copied().unwrap_or(0);
+                if id > prev {
+                    let next_ceiling = ceiling_with_headroom(id, max);
+                    database.sequences.insert(table.to_owned(), next_ceiling);
+                    advanced_tables.insert((db, table), (id, next_ceiling));
+                    changed = true;
+                }
+            }
+            if changed {
+                next.save(self.storage.as_ref())?;
+                *catalog = next;
+            }
+        }
+        for (db, table, id) in pending_catalog {
+            if let Some(&(issued, ceiling)) = advanced_tables.get(&(db, table)) {
+                let entry = ranges
+                    .0
+                    .entry((db.to_owned(), table.to_owned()))
+                    .or_insert(Range { issued, ceiling });
+                entry.issued = entry.issued.max(issued);
+                entry.ceiling = entry.ceiling.max(ceiling);
+            } else {
+                let prev = catalog
+                    .databases
+                    .get(db)
+                    .and_then(|d| d.sequences.get(table))
+                    .copied()
+                    .unwrap_or(id);
+                let entry = ranges
+                    .0
+                    .entry((db.to_owned(), table.to_owned()))
+                    .or_insert(Range {
+                        issued: prev,
+                        ceiling: prev,
+                    });
+                entry.issued = entry.issued.max(id);
+                entry.ceiling = entry.ceiling.max(prev);
+            }
         }
         Ok(())
     }
@@ -253,44 +289,66 @@ impl Engine {
             .catalog
             .write()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
-        let mut next = catalog.clone();
-        let mut changed = false;
-        for &(db, table, id) in &pending_catalog {
-            let Some(database) = next.databases.get_mut(db) else {
-                continue;
-            };
-            if !database.tables.contains_key(table) {
-                continue;
-            }
-            let prev = database.sequences.get(table).copied().unwrap_or(0);
-            if id > prev {
-                database.sequences.insert(table.to_owned(), id);
-                changed = true;
-            }
-        }
-        if changed {
-            next.save(self.storage.as_ref())?;
-            *catalog = next;
-        }
-        for (db, table, id) in pending_catalog {
-            let ceiling = catalog
+        let needs_catalog_write = pending_catalog.iter().any(|&(db, table, id)| {
+            catalog
                 .databases
                 .get(db)
-                .and_then(|d| d.sequences.get(table))
-                .copied()
-                .unwrap_or(id);
-            let entry = ranges
-                .0
-                .entry((db.to_owned(), table.to_owned()))
-                // An explicit ID below a pre-existing high-water mark cannot
-                // prove that any of those IDs are unused. This also applies
-                // when restoring rows after deleting the highest ID.
-                .or_insert(Range {
-                    issued: ceiling,
-                    ceiling,
-                });
-            entry.issued = entry.issued.max(id);
-            entry.ceiling = entry.ceiling.max(ceiling);
+                .filter(|d| d.tables.contains_key(table))
+                .is_some_and(|d| id > d.sequences.get(table).copied().unwrap_or(0))
+        });
+        let mut advanced_tables: HashMap<(&str, &str), (i64, i64)> = HashMap::new();
+        if needs_catalog_write {
+            let mut next = catalog.clone();
+            let mut changed = false;
+            for &(db, table, id) in &pending_catalog {
+                let Some(database) = next.databases.get_mut(db) else {
+                    continue;
+                };
+                let Some(tbl) = database.tables.get(table) else {
+                    continue;
+                };
+                let max = pk_max_for_table(tbl).unwrap_or(i64::MAX);
+                let prev = database.sequences.get(table).copied().unwrap_or(0);
+                if id > prev {
+                    let next_ceiling = ceiling_with_headroom(id, max);
+                    database.sequences.insert(table.to_owned(), next_ceiling);
+                    advanced_tables.insert((db, table), (id, next_ceiling));
+                    changed = true;
+                }
+            }
+            if changed {
+                next.save(self.storage.as_ref())?;
+                *catalog = next;
+            }
+        }
+        for (db, table, id) in pending_catalog {
+            if let Some(&(issued, ceiling)) = advanced_tables.get(&(db, table)) {
+                let entry = ranges
+                    .0
+                    .entry((db.to_owned(), table.to_owned()))
+                    .or_insert(Range { issued, ceiling });
+                entry.issued = entry.issued.max(issued);
+                entry.ceiling = entry.ceiling.max(ceiling);
+            } else {
+                let prev = catalog
+                    .databases
+                    .get(db)
+                    .and_then(|d| d.sequences.get(table))
+                    .copied()
+                    .unwrap_or(id);
+                let entry = ranges
+                    .0
+                    .entry((db.to_owned(), table.to_owned()))
+                    // An explicit ID below a pre-existing high-water mark cannot
+                    // prove that any of those IDs are unused. This also applies
+                    // when restoring rows after deleting the highest ID.
+                    .or_insert(Range {
+                        issued: prev,
+                        ceiling: prev,
+                    });
+                entry.issued = entry.issued.max(id);
+                entry.ceiling = entry.ceiling.max(prev);
+            }
         }
         Ok(())
     }
