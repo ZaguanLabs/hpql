@@ -1043,13 +1043,24 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
                     .as_deref()
                     .is_some_and(|e| expr_references_table(e, name))
         }
+        Expr::GroupConcat(gc) => gc.expressions().any(|e| expr_references_table(e, name)),
         _ => false,
     }
 }
 
 pub(super) fn query_references_table(q: &GetQuery, name: &str) -> bool {
+    if q.ctes
+        .iter()
+        .any(|c| query_references_table(&c.query, name))
+    {
+        return true;
+    }
     if let Some(derived) = &q.derived {
         if query_references_table(&derived.query, name) {
+            return true;
+        }
+    } else if let Some(tf) = &q.table_func {
+        if tf.args.iter().any(|e| expr_references_table(e, name)) {
             return true;
         }
     } else if q.table == name {
@@ -1059,6 +1070,9 @@ pub(super) fn query_references_table(q: &GetQuery, name: &str) -> bool {
         j.subquery
             .as_deref()
             .map_or(j.table == name, |sub| query_references_table(sub, name))
+            || j.table_func
+                .as_ref()
+                .is_some_and(|tf| tf.args.iter().any(|e| expr_references_table(e, name)))
             || expr_references_table(&j.on, name)
     }) {
         return true;
@@ -1066,11 +1080,38 @@ pub(super) fn query_references_table(q: &GetQuery, name: &str) -> bool {
     if q.filter
         .as_ref()
         .is_some_and(|e| expr_references_table(e, name))
+        || q.group_by.iter().any(|e| expr_references_table(e, name))
         || q.having
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, name))
+        || q.order_by
+            .iter()
+            .any(|o| expr_references_table(&o.expr, name))
+        || q.limit_expr
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, name))
+        || q.offset_expr
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, name))
+        || q.set_order_by
+            .iter()
+            .any(|o| expr_references_table(&o.expr, name))
+        || q.set_limit_expr
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, name))
+        || q.set_offset_expr
             .as_ref()
             .is_some_and(|e| expr_references_table(e, name))
         || q.select.iter().any(|item| match item {
             SelectItem::Expr { expr, .. } => expr_references_table(expr, name),
+            SelectItem::Nested(n) => {
+                n.filter
+                    .as_ref()
+                    .is_some_and(|e| expr_references_table(e, name))
+                    || n.order_by
+                        .iter()
+                        .any(|o| expr_references_table(&o.expr, name))
+            }
             _ => false,
         })
     {
@@ -1123,8 +1164,75 @@ impl Engine {
         allow_scan: bool,
         outer_ctes: &CteEnv,
     ) -> Result<CteEnv, HpqlError> {
+        self.eval_ctes_filtered(
+            session,
+            with_recursive,
+            ctes,
+            None,
+            outer_row,
+            params,
+            allow_scan,
+            outer_ctes,
+        )
+    }
+
+    /// Materializes only the transitive set of CTEs referenced by `consumer` (skipping unused CTEs).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_ctes_for_query(
+        &self,
+        session: &Session,
+        with_recursive: bool,
+        ctes: &[hpql_lang::ast::CteDef],
+        consumer: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        allow_scan: bool,
+        outer_ctes: &CteEnv,
+    ) -> Result<CteEnv, HpqlError> {
+        self.eval_ctes_filtered(
+            session,
+            with_recursive,
+            ctes,
+            Some(consumer),
+            outer_row,
+            params,
+            allow_scan,
+            outer_ctes,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn eval_ctes_filtered(
+        &self,
+        session: &Session,
+        with_recursive: bool,
+        ctes: &[hpql_lang::ast::CteDef],
+        consumer: Option<&GetQuery>,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        allow_scan: bool,
+        outer_ctes: &CteEnv,
+    ) -> Result<CteEnv, HpqlError> {
+        let needed: Option<Vec<bool>> = consumer.map(|body| {
+            let mut flags = vec![false; ctes.len()];
+            for i in (0..ctes.len()).rev() {
+                if query_references_table(body, &ctes[i].name)
+                    || flags.iter().enumerate().skip(i + 1).any(|(j, &used)| {
+                        used && query_references_table(&ctes[j].query, &ctes[i].name)
+                    })
+                {
+                    flags[i] = true;
+                }
+            }
+            flags
+        });
         let mut local = outer_ctes.clone();
-        for cte in ctes {
+        for (cte_idx, cte) in ctes.iter().enumerate() {
+            if let Some(ref flags) = needed
+                && !flags[cte_idx]
+            {
+                continue;
+            }
             let is_recursive = with_recursive && query_references_table(&cte.query, &cte.name);
             if !is_recursive {
                 let QueryResult::Rows { columns, rows, .. } = self.exec_get_with_context(

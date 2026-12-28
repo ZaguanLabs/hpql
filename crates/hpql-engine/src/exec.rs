@@ -7947,18 +7947,19 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let effective_scan = q.allow_scan || outer_allow_scan;
         if !q.ctes.is_empty() {
-            let local_ctes = self.eval_ctes(
+            let mut body = q.clone();
+            body.ctes.clear();
+            body.with_recursive = false;
+            let local_ctes = self.eval_ctes_for_query(
                 session,
                 q.with_recursive,
                 &q.ctes,
+                &body,
                 outer_row,
                 params,
                 effective_scan,
                 ctes,
             )?;
-            let mut body = q.clone();
-            body.ctes.clear();
-            body.with_recursive = false;
             return self.exec_get_with_context(
                 session,
                 &body,
@@ -8102,7 +8103,6 @@ impl Engine {
         let mut rows = if let Some(order) = page {
             self.read_page(session, &tbl, q, &plan, order, params)?
         } else if outer_row.is_none()
-            && ctes.is_empty()
             && let Some(base) = self.prefilter(session, &tbl, q, &plan, params)?
         {
             base
@@ -8719,6 +8719,35 @@ impl Engine {
             return Ok((out, schema));
         }
 
+        // Fast O(L + R) hash-probe join for CTE, derived-table, or unindexed right-hand inputs
+        // when `ON` contains `rhs.col = <left-only expr>` (such as a left-correlated scalar
+        // subquery): hashes `right_rows` once on `rhs.col`, evaluates `<probe_expr>` once per
+        // left row instead of once per `(left, right)` pair, and probes the hash table in O(1).
+        let right_table_match = if join.alias.is_some() {
+            ""
+        } else {
+            &join.table
+        };
+        if let Some((rhs_col, probe_expr, residual_on)) =
+            extract_right_expr_probe(&join.on, right_prefix, right_table_match, &right_cols)
+        {
+            let out = self.exec_hash_probe_join(
+                session,
+                left_rows,
+                &right_rows,
+                &right_cols,
+                right_prefix,
+                join,
+                &rhs_col,
+                &probe_expr,
+                residual_on.as_ref(),
+                params,
+                allow_scan,
+                ctes,
+            )?;
+            return Ok((out, schema));
+        }
+
         let mut out = Vec::new();
         let mut sub_cache = subquery::SubqueryCache::default();
         for lrow in left_rows {
@@ -8756,6 +8785,148 @@ impl Engine {
             }
         }
         Ok((out, schema))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn exec_hash_probe_join(
+        &self,
+        session: &Session,
+        left_rows: &[RowMap],
+        right_rows: &[RowMap],
+        right_cols: &[String],
+        right_prefix: &str,
+        join: &hpql_lang::ast::JoinClause,
+        rhs_col: &ColRef,
+        probe_expr: &Expr,
+        residual_on: Option<&Expr>,
+        params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
+    ) -> Result<Vec<RowMap>, HpqlError> {
+        charge(right_rows.len().saturating_mul(96), right_rows.len())?;
+        let right_unqual = ColRef {
+            qualifier: None,
+            name: rhs_col.name.clone(),
+        };
+        let mut right_family: Option<u8> = None;
+        let mut uniform_family = true;
+        let mut hash_map: HashMap<Vec<u8>, Vec<&RowMap>> = HashMap::with_capacity(right_rows.len());
+        for rrow in right_rows {
+            let rv = resolve_col(&right_unqual, Some(rrow));
+            if !matches!(rv, Value::Null) {
+                let f = join::hash_family(&rv);
+                if let Some(prev) = right_family {
+                    if prev != f {
+                        uniform_family = false;
+                    }
+                } else {
+                    right_family = Some(f);
+                }
+                if uniform_family {
+                    let hkey = join::hash_key(&rv);
+                    charge(48 + hkey.len(), 1)?;
+                    hash_map.entry(hkey).or_default().push(rrow);
+                }
+            }
+        }
+
+        let probe_has_subq = expr_has_subquery(probe_expr);
+        let mut out = Vec::with_capacity(left_rows.len());
+        let mut sub_cache = subquery::SubqueryCache::default();
+        for lrow in left_rows {
+            let probe_val = if probe_has_subq {
+                self.eval_expr_with_subquery_and_ctes(
+                    session,
+                    probe_expr,
+                    lrow,
+                    params,
+                    allow_scan,
+                    Some(&mut sub_cache),
+                    ctes,
+                )?
+            } else {
+                eval_expr(probe_expr, Some(lrow), params)?
+            };
+            let mut matched = false;
+            if !matches!(probe_val, Value::Null) {
+                let use_hash = uniform_family
+                    && right_family.is_some_and(|rf| rf == join::hash_family(&probe_val));
+                if use_hash {
+                    if let Some(bucket) = hash_map.get(&join::hash_key(&probe_val)) {
+                        for rrow in bucket {
+                            let rhs_val = resolve_col(&right_unqual, Some(rrow));
+                            if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val)
+                            {
+                                continue;
+                            }
+                            charge_join(lrow, rrow, right_prefix)?;
+                            let mut combined = lrow.clone();
+                            for (k, v) in *rrow {
+                                combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                                combined.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                            let ok = match residual_on {
+                                Some(res) => self.eval_join_on(
+                                    session,
+                                    res,
+                                    &combined,
+                                    params,
+                                    allow_scan,
+                                    &mut sub_cache,
+                                    ctes,
+                                )?,
+                                None => true,
+                            };
+                            if ok {
+                                matched = true;
+                                out.push(combined);
+                            }
+                        }
+                    }
+                } else if right_family.is_some() {
+                    for rrow in right_rows {
+                        let rhs_val = resolve_col(&right_unqual, Some(rrow));
+                        if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val) {
+                            continue;
+                        }
+                        charge_join(lrow, rrow, right_prefix)?;
+                        let mut combined = lrow.clone();
+                        for (k, v) in rrow {
+                            combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                            combined.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        let ok = match residual_on {
+                            Some(res) => self.eval_join_on(
+                                session,
+                                res,
+                                &combined,
+                                params,
+                                allow_scan,
+                                &mut sub_cache,
+                                ctes,
+                            )?,
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            out.push(combined);
+                        }
+                    }
+                }
+            }
+            if !matched && join.kind == JoinKind::Left {
+                charge(
+                    row_bytes(lrow) + right_cols.len() * (128 + right_prefix.len()),
+                    1,
+                )?;
+                let mut combined = lrow.clone();
+                for col_name in right_cols {
+                    combined.insert(format!("{right_prefix}.{col_name}"), Value::Null);
+                }
+                out.push(combined);
+            }
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -15359,11 +15530,11 @@ fn col_matches_right(col: &ColRef, right_prefix: &str, right_table: &str) -> boo
         .is_some_and(|q| q == right_prefix || (!right_table.is_empty() && q == right_table))
 }
 
-fn expr_refs_right_table(
+fn expr_refs_right_cols(
     expr: &Expr,
     right_prefix: &str,
     right_table: &str,
-    right_tbl: &TableDef,
+    right_has_col: &dyn Fn(&str) -> bool,
     in_subquery: bool,
 ) -> bool {
     match expr {
@@ -15371,58 +15542,67 @@ fn expr_refs_right_table(
             if col_matches_right(c, right_prefix, right_table) {
                 return true;
             }
-            if !in_subquery
-                && c.qualifier.is_none()
-                && right_tbl.resolve_column_name(&c.name).is_some()
-            {
+            if !in_subquery && c.qualifier.is_none() && right_has_col(&c.name) {
                 return true;
             }
             false
         }
         Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
-            expr_refs_right_table(e, right_prefix, right_table, right_tbl, in_subquery)
+            expr_refs_right_cols(e, right_prefix, right_table, right_has_col, in_subquery)
         }
         Expr::Binary { left, right, .. } => {
-            expr_refs_right_table(left, right_prefix, right_table, right_tbl, in_subquery)
-                || expr_refs_right_table(right, right_prefix, right_table, right_tbl, in_subquery)
+            expr_refs_right_cols(left, right_prefix, right_table, right_has_col, in_subquery)
+                || expr_refs_right_cols(
+                    right,
+                    right_prefix,
+                    right_table,
+                    right_has_col,
+                    in_subquery,
+                )
         }
         Expr::InList { expr, list, .. } => {
-            expr_refs_right_table(expr, right_prefix, right_table, right_tbl, in_subquery)
+            expr_refs_right_cols(expr, right_prefix, right_table, right_has_col, in_subquery)
                 || list.iter().any(|e| {
-                    expr_refs_right_table(e, right_prefix, right_table, right_tbl, in_subquery)
+                    expr_refs_right_cols(e, right_prefix, right_table, right_has_col, in_subquery)
                 })
         }
-        Expr::FuncCall { args, .. } => args
-            .iter()
-            .any(|a| expr_refs_right_table(a, right_prefix, right_table, right_tbl, in_subquery)),
+        Expr::FuncCall { args, .. } => args.iter().any(|a| {
+            expr_refs_right_cols(a, right_prefix, right_table, right_has_col, in_subquery)
+        }),
         Expr::Case {
             branches,
             else_expr,
         } => {
             branches.iter().any(|(c, v)| {
-                expr_refs_right_table(c, right_prefix, right_table, right_tbl, in_subquery)
-                    || expr_refs_right_table(v, right_prefix, right_table, right_tbl, in_subquery)
+                expr_refs_right_cols(c, right_prefix, right_table, right_has_col, in_subquery)
+                    || expr_refs_right_cols(
+                        v,
+                        right_prefix,
+                        right_table,
+                        right_has_col,
+                        in_subquery,
+                    )
             }) || else_expr.as_deref().is_some_and(|e| {
-                expr_refs_right_table(e, right_prefix, right_table, right_tbl, in_subquery)
+                expr_refs_right_cols(e, right_prefix, right_table, right_has_col, in_subquery)
             })
         }
         Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
-            get_refs_right_outer(sub, right_prefix, right_table, right_tbl)
+            get_refs_right_outer_cols(sub, right_prefix, right_table, right_has_col)
         }
         Expr::InSubquery { expr, subquery, .. } => {
-            expr_refs_right_table(expr, right_prefix, right_table, right_tbl, in_subquery)
-                || get_refs_right_outer(subquery, right_prefix, right_table, right_tbl)
+            expr_refs_right_cols(expr, right_prefix, right_table, right_has_col, in_subquery)
+                || get_refs_right_outer_cols(subquery, right_prefix, right_table, right_has_col)
         }
         Expr::Window { .. } | Expr::GroupConcat(_) | Expr::Exists { .. } => true,
         _ => false,
     }
 }
 
-fn get_refs_right_outer(
+fn get_refs_right_outer_cols(
     q: &GetQuery,
     right_prefix: &str,
     right_table: &str,
-    right_tbl: &TableDef,
+    right_has_col: &dyn Fn(&str) -> bool,
 ) -> bool {
     // If the subquery itself aliases its FROM table to the same qualifier, outer refs are shadowed.
     let self_qual = q.alias.as_deref().unwrap_or(&q.table);
@@ -15431,55 +15611,118 @@ fn get_refs_right_outer(
     }
     if q.ctes
         .iter()
-        .any(|c| get_refs_right_outer(&c.query, right_prefix, right_table, right_tbl))
+        .any(|c| get_refs_right_outer_cols(&c.query, right_prefix, right_table, right_has_col))
     {
         return true;
     }
-    if q.derived
-        .as_deref()
-        .is_some_and(|d| get_refs_right_outer(&d.query, right_prefix, right_table, right_tbl))
-    {
+    if q.derived.as_deref().is_some_and(|d| {
+        get_refs_right_outer_cols(&d.query, right_prefix, right_table, right_has_col)
+    }) {
         return true;
     }
     if q.table_func.as_ref().is_some_and(|tf| {
         tf.args
             .iter()
-            .any(|a| expr_refs_right_table(a, right_prefix, right_table, right_tbl, true))
+            .any(|a| expr_refs_right_cols(a, right_prefix, right_table, right_has_col, true))
     }) {
         return true;
     }
     for j in &q.joins {
         if j.subquery
             .as_deref()
-            .is_some_and(|s| get_refs_right_outer(s, right_prefix, right_table, right_tbl))
+            .is_some_and(|s| get_refs_right_outer_cols(s, right_prefix, right_table, right_has_col))
         {
             return true;
         }
-        if expr_refs_right_table(&j.on, right_prefix, right_table, right_tbl, true) {
+        if expr_refs_right_cols(&j.on, right_prefix, right_table, right_has_col, true) {
             return true;
         }
     }
     q.filter
         .as_ref()
-        .is_some_and(|f| expr_refs_right_table(f, right_prefix, right_table, right_tbl, true))
+        .is_some_and(|f| expr_refs_right_cols(f, right_prefix, right_table, right_has_col, true))
         || q.group_by
             .iter()
-            .any(|g| expr_refs_right_table(g, right_prefix, right_table, right_tbl, true))
-        || q.having
-            .as_ref()
-            .is_some_and(|h| expr_refs_right_table(h, right_prefix, right_table, right_tbl, true))
+            .any(|g| expr_refs_right_cols(g, right_prefix, right_table, right_has_col, true))
+        || q.having.as_ref().is_some_and(|h| {
+            expr_refs_right_cols(h, right_prefix, right_table, right_has_col, true)
+        })
         || q.order_by
             .iter()
-            .any(|o| expr_refs_right_table(&o.expr, right_prefix, right_table, right_tbl, true))
+            .any(|o| expr_refs_right_cols(&o.expr, right_prefix, right_table, right_has_col, true))
         || q.select.iter().any(|item| match item {
             SelectItem::Expr { expr, .. } => {
-                expr_refs_right_table(expr, right_prefix, right_table, right_tbl, true)
+                expr_refs_right_cols(expr, right_prefix, right_table, right_has_col, true)
             }
             _ => false,
         })
         || q.set_ops
             .iter()
-            .any(|b| get_refs_right_outer(&b.query, right_prefix, right_table, right_tbl))
+            .any(|b| get_refs_right_outer_cols(&b.query, right_prefix, right_table, right_has_col))
+}
+
+fn extract_right_expr_probe(
+    on: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    right_cols: &[String],
+) -> Option<(ColRef, Expr, Option<Expr>)> {
+    let mut conjuncts: Vec<&Expr> = Vec::new();
+    collect_and_conjuncts(on, &mut conjuncts);
+    let has_col = |name: &str| right_cols.iter().any(|c| c == name);
+    let mut best: Option<(i32, usize, ColRef, Expr)> = None;
+
+    for (idx, conj) in conjuncts.iter().enumerate() {
+        let Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } = conj
+        else {
+            continue;
+        };
+        let cand = match (left.as_ref(), right.as_ref()) {
+            (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
+                if col_matches_right(rc, right_prefix, right_table)
+                    && has_col(&rc.name)
+                    && !expr_refs_right_cols(probe, right_prefix, right_table, &has_col, false) =>
+            {
+                Some((rc.clone(), probe.clone()))
+            }
+            _ => None,
+        };
+        let Some((rc, probe_expr)) = cand else {
+            continue;
+        };
+        if matches!(probe_expr, Expr::Col(_)) {
+            continue;
+        }
+        let score = if expr_has_subquery(&probe_expr) {
+            100
+        } else {
+            50
+        };
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, idx, rc, probe_expr));
+        }
+    }
+
+    let (_, chosen_idx, rc, probe_expr) = best?;
+    let mut residual: Option<Expr> = None;
+    for (i, c) in conjuncts.into_iter().enumerate() {
+        if i == chosen_idx {
+            continue;
+        }
+        residual = Some(match residual {
+            None => c.clone(),
+            Some(acc) => Expr::Binary {
+                left: Box::new(acc),
+                op: BinOp::And,
+                right: Box::new(c.clone()),
+            },
+        });
+    }
+    Some((rc, probe_expr, residual))
 }
 
 #[allow(clippy::type_complexity)]
@@ -15491,6 +15734,7 @@ fn extract_right_index_probe<'a>(
 ) -> Option<(ColRef, Expr, Option<Expr>, join::ProbeIndex<'a>)> {
     let mut conjuncts: Vec<&Expr> = Vec::new();
     collect_and_conjuncts(on, &mut conjuncts);
+    let has_col = |name: &str| right_tbl.resolve_column_name(name).is_some();
     let mut best: Option<(i32, usize, ColRef, Expr, join::ProbeIndex<'a>)> = None;
 
     for (idx, conj) in conjuncts.iter().enumerate() {
@@ -15505,13 +15749,7 @@ fn extract_right_index_probe<'a>(
         let cand = match (left.as_ref(), right.as_ref()) {
             (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
                 if col_matches_right(rc, right_prefix, right_table)
-                    && !expr_refs_right_table(
-                        probe,
-                        right_prefix,
-                        right_table,
-                        right_tbl,
-                        false,
-                    ) =>
+                    && !expr_refs_right_cols(probe, right_prefix, right_table, &has_col, false) =>
             {
                 Some((rc.clone(), probe.clone()))
             }

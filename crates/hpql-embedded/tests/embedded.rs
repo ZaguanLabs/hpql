@@ -8950,3 +8950,180 @@ fn issues_40_41_utf8_set_snapshot_dml_alias_length_fts_and_derived_in_subquery()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_42_43_fts5_near_proximity_and_cte_probe_join() -> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #42: SQLite FTS5 NEAR(phrase1 phrase2 ..., N) proximity syntax ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql(
+            "CREATE VIRTUAL TABLE fts USING fts5(text, content='', contentless_delete=1, tokenize='trigram')",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO fts (rowid, text) VALUES (1, ?)",
+            &params! { "1" => "run** *************the** *************app" },
+        )?;
+        db.execute_sql(
+            "INSERT INTO fts (rowid, text) VALUES (2, ?)",
+            &params! { "1" => "hello world foo" },
+        )?;
+
+        let q = |m: &str| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+            Ok(db
+                .query_sql(
+                    "SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rowid",
+                    &params! { "1" => m },
+                )?
+                .iter()
+                .map(|r| r.get::<i64>("rowid").unwrap())
+                .collect())
+        };
+        assert_eq!(q(r#""run" "the" "app""#)?, vec![1]);
+        assert_eq!(q(r#"NEAR("run" "the" "app", 51)"#)?, vec![1]);
+        assert_eq!(q(r#"NEAR("run" "the" "app", 37)"#)?, vec![1]);
+        assert_eq!(q(r#"NEAR("run" "the" "app", 36)"#)?, Vec::<i64>::new());
+        // Order-independent NEAR
+        assert_eq!(q(r#"NEAR("app" "run", 37)"#)?, vec![1]);
+        assert_eq!(q(r#"NEAR("app" "run", 36)"#)?, Vec::<i64>::new());
+        assert_eq!(q(r#"NEAR("run" "the", 18)"#)?, vec![1]);
+        assert_eq!(q(r#"NEAR("run" "the", 17)"#)?, Vec::<i64>::new());
+        // Multi-trigram phrase boundary: "hello" [0,3) .. "foo" [12,13) => 9 intervening trigrams
+        assert_eq!(q(r#"NEAR("hello" "foo", 9)"#)?, vec![2]);
+        assert_eq!(q(r#"NEAR("hello" "foo", 8)"#)?, Vec::<i64>::new());
+        // Default distance N = 10 when omitted
+        assert_eq!(q(r#"NEAR("hello" "foo")"#)?, vec![2]);
+        assert_eq!(q(r#"NEAR("run" "the")"#)?, Vec::<i64>::new());
+
+        // Word-tokenized (unicode61) NEAR with multi-word phrases & default distance
+        db.execute_sql(
+            "CREATE VIRTUAL TABLE docs USING fts5(body, tokenize='unicode61')",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO docs (rowid, body) VALUES (1, 'alpha one two three beta'), (2, 'near the river')",
+            &params! {},
+        )?;
+        let qd = |m: &str| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+            Ok(db
+                .query_sql(
+                    "SELECT rowid FROM docs WHERE docs MATCH ? ORDER BY rowid",
+                    &params! { "1" => m },
+                )?
+                .iter()
+                .map(|r| r.get::<i64>("rowid").unwrap())
+                .collect())
+        };
+        assert_eq!(qd(r#"NEAR("alpha" "beta", 3)"#)?, vec![1]);
+        assert_eq!(qd(r#"NEAR("alpha" "beta", 2)"#)?, Vec::<i64>::new());
+        assert_eq!(qd(r#"NEAR("alpha" "beta")"#)?, vec![1]);
+        assert_eq!(qd(r#"NEAR("alpha one" "three beta", 1)"#)?, vec![1]);
+        assert_eq!(
+            qd(r#"NEAR("alpha one" "three beta", 0)"#)?,
+            Vec::<i64>::new()
+        );
+        // Lowercase "near" stays a literal word search
+        assert_eq!(qd("near")?, vec![2]);
+    }
+
+    // --- Issue #43: O(L + R) hash-probe join on CTE/derived RHS + unused CTE pruning ---
+    {
+        let db = std::sync::Arc::new(Database::in_memory()?);
+        db.execute_sql_batch(
+            "
+            CREATE TABLE items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT, type TEXT);
+            CREATE INDEX items_run_ord ON items (run_id, ordinal);
+            CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INT);
+            ",
+        )?;
+        let mut tx = db.begin_transaction_owned()?;
+        for r in 1..=20_i64 {
+            tx.execute_sql(
+                "INSERT INTO runs VALUES (?, ?, ?)",
+                &params! { "1" => format!("r{r}"), "2" => "t1", "3" => r },
+            )?;
+        }
+        for i in 1..=900_i64 {
+            let run_id = format!("r{}", ((i - 1) % 20) + 1);
+            let kind = if i <= 20 { "user_message" } else { "tool_call" };
+            tx.execute_sql(
+                "INSERT INTO items VALUES (?, ?, ?, ?, ?)",
+                &params! {
+                    "1" => format!("i{i}"),
+                    "2" => "t1",
+                    "3" => run_id,
+                    "4" => i,
+                    "5" => kind,
+                },
+            )?;
+        }
+        tx.commit()?;
+
+        let t0 = std::time::Instant::now();
+        let rows = db.query_sql(
+            "WITH eligible AS (
+               SELECT item.rowid AS item_rowid, item.ordinal, item.type
+               FROM items AS item
+               WHERE item.thread_id = 't1'
+             )
+             SELECT start.ordinal
+             FROM runs AS recent_run
+             CROSS JOIN eligible AS start ON start.item_rowid = (
+               SELECT first_input.rowid FROM items AS first_input
+               WHERE first_input.run_id = recent_run.run_id AND first_input.type = 'user_message'
+               ORDER BY first_input.ordinal LIMIT 1
+             )
+             WHERE recent_run.thread_id = 't1'
+             ORDER BY recent_run.ordinal DESC LIMIT 10",
+            &params! {},
+        )?;
+        let elapsed = t0.elapsed();
+        let ords: Vec<i64> = rows
+            .iter()
+            .map(|r| r.get::<i64>("ordinal").unwrap())
+            .collect();
+        assert_eq!(ords, vec![20, 19, 18, 17, 16, 15, 14, 13, 12, 11]);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "20 runs x 900 items CTE probe join took too long: {elapsed:?}"
+        );
+
+        // LEFT JOIN to CTE with correlated subquery preserves unmatched left rows as NULL
+        db.execute_sql("INSERT INTO runs VALUES ('r_empty', 't1', 21)", &params! {})?;
+        let left_rows = db.query_sql(
+            "WITH eligible AS (
+               SELECT item.rowid AS item_rowid, item.ordinal
+               FROM items AS item
+               WHERE item.thread_id = 't1'
+             )
+             SELECT recent_run.run_id, start.ordinal
+             FROM runs AS recent_run
+             LEFT JOIN eligible AS start ON start.item_rowid = (
+               SELECT first_input.rowid FROM items AS first_input
+               WHERE first_input.run_id = recent_run.run_id AND first_input.type = 'user_message'
+               ORDER BY first_input.ordinal LIMIT 1
+             )
+             WHERE recent_run.run_id IN ('r20', 'r_empty')
+             ORDER BY recent_run.ordinal DESC",
+            &params! {},
+        )?;
+        assert_eq!(left_rows.len(), 2);
+        let lr0 = left_rows.first().unwrap();
+        assert_eq!(lr0.get::<String>("run_id")?, "r_empty");
+        assert_eq!(lr0.get::<Option<i64>>("ordinal")?, None);
+
+        // Unused CTE pruning: unreferenced runaway recursive CTE is skipped cleanly
+        let pruned = db.query_sql(
+            "WITH RECURSIVE
+               unused_cte(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM unused_cte WHERE n < 200000),
+               used_a(v) AS (SELECT 40),
+               used_b(v) AS (SELECT v + 2 FROM used_a)
+             SELECT v FROM used_b",
+            &params! {},
+        )?;
+        assert_eq!(pruned.first().unwrap().get::<i64>("v")?, 42);
+    }
+
+    Ok(())
+}

@@ -1347,4 +1347,87 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #42-#43: FTS5 NEAR(...) proximity syntax and O(L + R) CTE/derived probe join + unused CTE pruning', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // #42: FTS5 NEAR("a" "b" "c", N) proximity queries (trigram + unicode61)
+    db.executeSql(
+      "CREATE VIRTUAL TABLE fts USING fts5(text, content='', contentless_delete=1, tokenize='trigram')"
+    );
+    db.executeSql('INSERT INTO fts (rowid, text) VALUES (1, ?)', [
+      'run** *************the** *************app',
+    ]);
+    assert.deepEqual(
+      db.querySql('SELECT rowid FROM fts WHERE fts MATCH ?', ['"run" "the" "app"']),
+      [{ rowid: 1 }]
+    );
+    assert.deepEqual(
+      db.querySql('SELECT rowid FROM fts WHERE fts MATCH ?', ['NEAR("run" "the" "app", 51)']),
+      [{ rowid: 1 }]
+    );
+    assert.deepEqual(
+      db.querySql('SELECT rowid FROM fts WHERE fts MATCH ?', ['NEAR("run" "the" "app", 37)']),
+      [{ rowid: 1 }]
+    );
+    assert.deepEqual(
+      db.querySql('SELECT rowid FROM fts WHERE fts MATCH ?', ['NEAR("run" "the" "app", 36)']),
+      []
+    );
+
+    // #43: O(L + R) hash-probe join on CTE right-hand side (20 runs x 900 items) + unused CTE pruning
+    db.executeSqlBatch(`
+      CREATE TABLE items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT, type TEXT);
+      CREATE INDEX items_run_ord ON items (run_id, ordinal);
+      CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INT);
+    `);
+    const tx = db.beginTransaction();
+    for (let r = 1; r <= 20; r++) {
+      tx.executeSql('INSERT INTO runs VALUES (?, ?, ?)', ['r' + r, 't1', r]);
+    }
+    for (let i = 1; i <= 900; i++) {
+      tx.executeSql('INSERT INTO items VALUES (?, ?, ?, ?, ?)', [
+        'i' + i,
+        't1',
+        'r' + (((i - 1) % 20) + 1),
+        i,
+        i <= 20 ? 'user_message' : 'tool_call',
+      ]);
+    }
+    tx.commit();
+
+    const t0 = performance.now();
+    const rows = db.querySql(`
+      WITH eligible AS (
+        SELECT item.rowid AS item_rowid, item.ordinal, item.type
+        FROM items AS item
+        WHERE item.thread_id = 't1'
+      )
+      SELECT start.ordinal
+      FROM runs AS recent_run
+      CROSS JOIN eligible AS start ON start.item_rowid = (
+        SELECT first_input.rowid FROM items AS first_input
+        WHERE first_input.run_id = recent_run.run_id AND first_input.type = 'user_message'
+        ORDER BY first_input.ordinal LIMIT 1
+      )
+      WHERE recent_run.thread_id = 't1'
+      ORDER BY recent_run.ordinal DESC LIMIT 10
+    `);
+    const elapsedMs = performance.now() - t0;
+    assert.deepEqual(
+      rows.map((r) => r.ordinal),
+      [20, 19, 18, 17, 16, 15, 14, 13, 12, 11]
+    );
+    assert.ok(elapsedMs < 100, `expected <100ms for 20x900 CTE probe join, got ${elapsedMs.toFixed(1)}ms`);
+
+    const pruned = db.queryOneSql(`
+      WITH RECURSIVE
+        unused_cte(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM unused_cte WHERE n < 200000),
+        used_cte(v) AS (SELECT 42)
+      SELECT v FROM used_cte
+    `);
+    assert.deepEqual(pruned, { v: 42 });
+
+    db.close();
+  });
 });

@@ -1515,6 +1515,347 @@ fn bm25_score(corpus_n: f64, avgdl: f64, df: usize, wtf_tenths: u16, dlen: u16) 
     idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)))
 }
 
+#[derive(Debug, Clone)]
+struct NearGroup {
+    phrases: Vec<String>,
+    max_distance: usize,
+}
+
+struct ExtractedNearQuery {
+    base_query: String,
+    groups: Vec<NearGroup>,
+}
+
+/// Extracts `SQLite` FTS5 `NEAR(phrase1 phrase2 ... [, max_distance])` proximity groups from `query`.
+///
+/// Each `NEAR(...)` group is replaced in `base_query` by its constituent phrases so the inverted
+/// index retrieves candidate documents using BM25F postings, and the extracted [`NearGroup`] list
+/// is verified against token positions in each surviving document.
+fn extract_near_groups(query: &str) -> ExtractedNearQuery {
+    if !query.contains("NEAR") {
+        return ExtractedNearQuery {
+            base_query: String::new(),
+            groups: Vec::new(),
+        };
+    }
+    let bytes = query.as_bytes();
+    let mut out = String::with_capacity(query.len());
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quotes
+            && i + 4 <= bytes.len()
+            && &bytes[i..i + 4] == b"NEAR"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                // Find matching `)` outside double quotes.
+                let mut k = j + 1;
+                let mut inner_quotes = false;
+                let mut close_pos = None;
+                while k < bytes.len() {
+                    if bytes[k] == b'"' {
+                        if inner_quotes && bytes.get(k + 1) == Some(&b'"') {
+                            k += 2;
+                            continue;
+                        }
+                        inner_quotes = !inner_quotes;
+                        k += 1;
+                    } else if !inner_quotes && bytes[k] == b')' {
+                        close_pos = Some(k);
+                        break;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if let Some(close) = close_pos {
+                    let inner = query[j + 1..close].trim();
+                    let (phrases_part, max_distance) = split_near_distance(inner);
+                    let phrases = parse_near_phrases(phrases_part);
+                    if !phrases.is_empty() {
+                        if !out.is_empty() && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        for (idx, p) in phrases.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(' ');
+                            }
+                            out.push('"');
+                            out.push_str(&p.replace('"', "\"\""));
+                            out.push('"');
+                        }
+                        if phrases.len() >= 2 {
+                            groups.push(NearGroup {
+                                phrases,
+                                max_distance,
+                            });
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = query[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    ExtractedNearQuery {
+        base_query: out,
+        groups,
+    }
+}
+
+fn split_near_distance(inner: &str) -> (&str, usize) {
+    let bytes = inner.as_bytes();
+    let mut in_quotes = false;
+    let mut last_comma = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if in_quotes && bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+        } else if !in_quotes && bytes[i] == b',' {
+            last_comma = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(cpos) = last_comma {
+        let dist_str = inner[cpos + 1..].trim();
+        if let Ok(dist) = dist_str.parse::<usize>() {
+            return (inner[..cpos].trim(), dist);
+        }
+    }
+    (inner, 10)
+}
+
+fn parse_near_phrases(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut phrases = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut phrase = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        phrase.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let ch = s[i..].chars().next().unwrap_or(' ');
+                    phrase.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !phrase.is_empty() {
+                phrases.push(phrase);
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let tok = &s[start..i];
+            if !tok.is_empty() && tok != "+" {
+                phrases.push(tok.to_owned());
+            }
+        }
+    }
+    phrases
+}
+
+fn tokenize_positional_for_near(tokenizer: FulltextTokenizer, text: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, toks: &mut Vec<String>| {
+        if !cur.is_empty() {
+            toks.push(std::mem::take(cur));
+        }
+    };
+    for ch in text.chars() {
+        if tokenizer == FulltextTokenizer::UnicodeCjk && is_cjk_char(ch) {
+            flush(&mut cur, &mut toks);
+            toks.push(ch.to_string());
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else {
+            flush(&mut cur, &mut toks);
+        }
+    }
+    flush(&mut cur, &mut toks);
+    toks
+}
+
+fn find_phrase_spans_trigram(field_chars: &[char], phrase: &str) -> Vec<(usize, usize)> {
+    let stripped = phrase.trim_end_matches('*');
+    let mut p_chars = Vec::new();
+    fold_text_for_trigram(stripped, &mut p_chars);
+    if p_chars.is_empty() || p_chars.len() > field_chars.len() {
+        return Vec::new();
+    }
+    let tok_len = p_chars.len().saturating_sub(2).max(1);
+    let mut spans = Vec::new();
+    for i in 0..=(field_chars.len() - p_chars.len()) {
+        if field_chars[i..i + p_chars.len()] == p_chars[..] {
+            spans.push((i, i + tok_len));
+        }
+    }
+    spans
+}
+
+fn find_phrase_spans_tokens(
+    tokenizer: FulltextTokenizer,
+    doc_toks: &[String],
+    phrase: &str,
+) -> Vec<(usize, usize)> {
+    let is_prefix = phrase.ends_with('*');
+    let cleaned = phrase.trim_end_matches('*');
+    let p_toks = tokenize_positional_for_near(tokenizer, cleaned);
+    if p_toks.is_empty() || p_toks.len() > doc_toks.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let last_idx = p_toks.len() - 1;
+    for i in 0..=(doc_toks.len() - p_toks.len()) {
+        let mut ok = true;
+        for (k, pt) in p_toks.iter().enumerate() {
+            let dt = &doc_toks[i + k];
+            let matched = if is_prefix && k == last_idx {
+                dt.starts_with(pt.as_str())
+            } else {
+                dt == pt
+            };
+            if !matched {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            spans.push((i, i + p_toks.len()));
+        }
+    }
+    spans
+}
+
+/// Returns `true` iff there exists one occurrence `(start_j, end_j)` from each phrase list `j`
+/// such that `max_j(start_j) - end_of_earliest_start <= max_distance`.
+fn spans_within_distance(occ_lists: &[Vec<(usize, usize)>], max_distance: usize) -> bool {
+    let k = occ_lists.len();
+    if k <= 1 {
+        return occ_lists.first().is_none_or(|v| !v.is_empty());
+    }
+    let mut total = 0usize;
+    for list in occ_lists {
+        if list.is_empty() {
+            return false;
+        }
+        total += list.len();
+    }
+    let mut events: Vec<(usize, usize, usize)> = Vec::with_capacity(total);
+    for (p_idx, list) in occ_lists.iter().enumerate() {
+        for &(s, e) in list {
+            events.push((s, e, p_idx));
+        }
+    }
+    events.sort_unstable();
+
+    let mut latest: Vec<Option<(usize, usize)>> = vec![None; k];
+    let mut covered = 0usize;
+    for (s_cur, e_cur, p_idx) in events {
+        if latest[p_idx].is_none() {
+            covered += 1;
+        }
+        latest[p_idx] = Some((s_cur, e_cur));
+        if covered == k {
+            // Find the earliest-starting span in the current tightest window ending at `s_cur`
+            // (breaking start ties by largest end to minimize intervening tokens).
+            let mut min_start = usize::MAX;
+            let mut min_start_end = 0usize;
+            for entry in latest.iter().flatten() {
+                if entry.0 < min_start || (entry.0 == min_start && entry.1 > min_start_end) {
+                    min_start = entry.0;
+                    min_start_end = entry.1;
+                }
+            }
+            if s_cur.saturating_sub(min_start_end) <= max_distance {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn field_matches_near_group(
+    tokenizer: FulltextTokenizer,
+    field_text: &str,
+    group: &NearGroup,
+    fold_buf: &mut Vec<char>,
+) -> bool {
+    if tokenizer == FulltextTokenizer::Trigram {
+        fold_text_for_trigram(field_text, fold_buf);
+        let occ_lists: Vec<Vec<(usize, usize)>> = group
+            .phrases
+            .iter()
+            .map(|p| find_phrase_spans_trigram(fold_buf, p))
+            .collect();
+        spans_within_distance(&occ_lists, group.max_distance)
+    } else {
+        let doc_toks = tokenize_positional_for_near(tokenizer, field_text);
+        let occ_lists: Vec<Vec<(usize, usize)>> = group
+            .phrases
+            .iter()
+            .map(|p| find_phrase_spans_tokens(tokenizer, &doc_toks, p))
+            .collect();
+        spans_within_distance(&occ_lists, group.max_distance)
+    }
+}
+
+fn row_matches_near_groups(
+    tokenizer: FulltextTokenizer,
+    texts: &[Option<&str>],
+    groups: &[NearGroup],
+    fold_buf: &mut Vec<char>,
+) -> bool {
+    for group in groups {
+        let matched = texts.iter().flatten().any(|text| {
+            !text.is_empty() && field_matches_near_group(tokenizer, text, group, fold_buf)
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
 fn row_matches_trigram_segments(
     texts: &[Option<&str>],
     segments: &[String],
@@ -1575,6 +1916,19 @@ impl Engine {
     ) -> Result<Vec<FtsHit>, HpqlError> {
         if options.limit == 0 {
             return Ok(Vec::new());
+        }
+        if !extract_near_groups(query).groups.is_empty() {
+            let (_, rows) = self.fts_search_rows(
+                db,
+                table,
+                index_name,
+                query,
+                options,
+                None,
+                &Params::new(),
+                &[],
+            )?;
+            return Ok(rows.into_iter().map(|(hit, _)| hit).collect());
         }
         let mut scored = self.score_fts_candidates(db, table, index_name, query, options)?;
         scored.truncate(options.limit);
@@ -1710,15 +2064,23 @@ impl Engine {
         };
 
         let is_and = matches!(options.mode, FtsQueryMode::And);
+        let near = extract_near_groups(query);
+        let effective_query = if near.groups.is_empty() {
+            query
+        } else {
+            near.base_query.as_str()
+        };
+        let need_near_verify = !near.groups.is_empty();
         let trigram_segments = if is_and && fidx.tokenizer == FulltextTokenizer::Trigram {
-            parse_query_terms_trigram_plan(query, true).trigram_segments
+            parse_query_terms_trigram_plan(effective_query, true).trigram_segments
         } else {
             Vec::new()
         };
         let need_exact_trigram_verify =
             !trigram_segments.is_empty() && trigram_segments.iter().any(|s| s.chars().count() >= 4);
+        let need_row_text_verify = need_exact_trigram_verify || need_near_verify;
         // Disable early-stop when post-filtering could drop hits before reaching `options.limit`.
-        let cand_opts = if filter_expr.is_some() || need_exact_trigram_verify {
+        let cand_opts = if filter_expr.is_some() || need_row_text_verify {
             options.early_stop(false)
         } else {
             options
@@ -1729,7 +2091,7 @@ impl Engine {
             db,
             tbl,
             index_name,
-            query,
+            effective_query,
             cand_opts,
             need_exact_trigram_verify,
         )?;
@@ -1759,7 +2121,7 @@ impl Engine {
                         {
                             return Ok(());
                         }
-                        if need_exact_trigram_verify {
+                        if need_row_text_verify {
                             let fts_vals = iv.decode_selected(&fts_col_indices)?;
                             let texts: Vec<Option<&str>> = fts_vals
                                 .iter()
@@ -1768,12 +2130,24 @@ impl Engine {
                                     _ => None,
                                 })
                                 .collect();
-                            if !row_matches_trigram_segments(
-                                &texts,
-                                &trigram_segments,
-                                &mut fold_buf,
-                                &mut folded_str,
-                            ) {
+                            if need_exact_trigram_verify
+                                && !row_matches_trigram_segments(
+                                    &texts,
+                                    &trigram_segments,
+                                    &mut fold_buf,
+                                    &mut folded_str,
+                                )
+                            {
+                                return Ok(());
+                            }
+                            if need_near_verify
+                                && !row_matches_near_groups(
+                                    fidx.tokenizer,
+                                    &texts,
+                                    &near.groups,
+                                    &mut fold_buf,
+                                )
+                            {
                                 return Ok(());
                             }
                         }
@@ -1786,7 +2160,7 @@ impl Engine {
                         {
                             return Ok(());
                         }
-                        if need_exact_trigram_verify {
+                        if need_row_text_verify {
                             let texts: Vec<Option<&str>> = fts_col_indices
                                 .iter()
                                 .map(|&ci| match vals.get(ci) {
@@ -1794,12 +2168,24 @@ impl Engine {
                                     _ => None,
                                 })
                                 .collect();
-                            if !row_matches_trigram_segments(
-                                &texts,
-                                &trigram_segments,
-                                &mut fold_buf,
-                                &mut folded_str,
-                            ) {
+                            if need_exact_trigram_verify
+                                && !row_matches_trigram_segments(
+                                    &texts,
+                                    &trigram_segments,
+                                    &mut fold_buf,
+                                    &mut folded_str,
+                                )
+                            {
+                                return Ok(());
+                            }
+                            if need_near_verify
+                                && !row_matches_near_groups(
+                                    fidx.tokenizer,
+                                    &texts,
+                                    &near.groups,
+                                    &mut fold_buf,
+                                )
+                            {
                                 return Ok(());
                             }
                         }
@@ -1814,7 +2200,7 @@ impl Engine {
                     if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
                         return Ok(());
                     }
-                    if need_exact_trigram_verify {
+                    if need_row_text_verify {
                         let texts: Vec<Option<&str>> = fidx
                             .columns
                             .iter()
@@ -1823,12 +2209,24 @@ impl Engine {
                                 _ => None,
                             })
                             .collect();
-                        if !row_matches_trigram_segments(
-                            &texts,
-                            &trigram_segments,
-                            &mut fold_buf,
-                            &mut folded_str,
-                        ) {
+                        if need_exact_trigram_verify
+                            && !row_matches_trigram_segments(
+                                &texts,
+                                &trigram_segments,
+                                &mut fold_buf,
+                                &mut folded_str,
+                            )
+                        {
+                            return Ok(());
+                        }
+                        if need_near_verify
+                            && !row_matches_near_groups(
+                                fidx.tokenizer,
+                                &texts,
+                                &near.groups,
+                                &mut fold_buf,
+                            )
+                        {
                             return Ok(());
                         }
                     }
