@@ -1477,4 +1477,81 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issue #45: outer expr folding to PK_LOOKUP, EXISTS early-exit, and reverse index scan streaming', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // 1. Outer expression constant folding: pk = json_extract(outer.col, '$.messageId')
+    db.executeSqlBatch(`
+      CREATE TABLE msgs (message_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+      CREATE INDEX msgs_thread ON msgs (thread_id);
+      CREATE TABLE items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+      CREATE INDEX items_thread ON items (thread_id);
+    `);
+    const tx1 = db.beginTransaction();
+    for (let i = 1; i <= 600; i++) {
+      tx1.executeSql('INSERT INTO msgs VALUES (?, ?, ?)', ['m' + i, 't1', `{"text":"hello ${i}"}`]);
+      tx1.executeSql('INSERT INTO items VALUES (?, ?, ?)', ['i' + i, 't1', `{"messageId":"m${i}"}`]);
+    }
+    tx1.commit();
+
+    const tFold = performance.now();
+    const foldRows = db.querySql(`
+      SELECT item.turn_item_id,
+        CASE WHEN EXISTS (
+          SELECT 1 FROM msgs AS msg
+          WHERE msg.message_id = json_extract(item.payload_json, '$.messageId')
+            AND msg.thread_id = 't1'
+        ) THEN 1 ELSE 0 END AS found
+      FROM items AS item
+      WHERE item.thread_id = 't1'
+    `);
+    const foldMs = performance.now() - tFold;
+    assert.equal(foldRows.length, 600);
+    assert.ok(foldRows.every((r) => r.found === 1));
+    assert.ok(foldMs < 100, `expected <100ms for 600 folded PK lookups, got ${foldMs.toFixed(1)}ms`);
+
+    // 2 & 3. EXISTS LIMIT 1 early-exit + reverse index scan for ORDER BY trailing_col DESC LIMIT K
+    db.executeSqlBatch(`
+      CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT, type TEXT, payload_json TEXT);
+      CREATE INDEX events_thread_ord ON events (thread_id, ordinal);
+      CREATE INDEX events_run_ord ON events (run_id, ordinal);
+    `);
+    const tx2 = db.beginTransaction();
+    for (let i = 1; i <= 600; i++) {
+      tx2.executeSql('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)', [
+        'i' + i,
+        't1',
+        'r1',
+        i,
+        i === 1 ? 'command_execution' : 'assistant_message',
+        `{"text":"hello ${i}"}`,
+      ]);
+    }
+    tx2.commit();
+
+    const qRev = `
+      SELECT ordinal FROM events AS e
+      WHERE e.thread_id = 't1' AND e.type = 'assistant_message'
+        AND EXISTS (
+          SELECT 1 FROM events AS w
+          WHERE w.thread_id = 't1' AND w.run_id = e.run_id AND w.type = 'command_execution' AND w.ordinal < e.ordinal
+        )
+      ORDER BY ordinal DESC LIMIT 75
+    `;
+    const eqp = db.querySql('EXPLAIN QUERY PLAN ' + qRev).map((r) => r.detail).join('\n');
+    assert.match(eqp, /events_thread_ord/);
+    assert.match(eqp, /STREAM PAGE Desc/);
+    assert.doesNotMatch(eqp, /\bSORT\b/);
+
+    const tRev = performance.now();
+    const revRows = db.querySql(qRev);
+    const revMs = performance.now() - tRev;
+    assert.equal(revRows.length, 75);
+    assert.equal(revRows[0].ordinal, 600);
+    assert.equal(revRows[74].ordinal, 526);
+    assert.ok(revMs < 100, `expected <100ms for reverse stream + EXISTS early-exit, got ${revMs.toFixed(1)}ms`);
+
+    db.close();
+  });
 });

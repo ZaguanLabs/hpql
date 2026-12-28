@@ -9267,3 +9267,244 @@ fn issue_44_correlated_derived_exists_and_min_max_avg_windows()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue_45_outer_expr_folding_exists_early_exit_and_reverse_stream_scan()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+
+    // --- Bottleneck 1: Constant-fold pure outer expressions before inner access planning ---
+    db.execute_sql_batch(
+        "CREATE TABLE msgs (message_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+         CREATE INDEX msgs_thread ON msgs (thread_id);
+         CREATE TABLE items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+         CREATE INDEX items_thread ON items (thread_id);",
+    )?;
+    db.transaction(|tx| {
+        for i in 1..=200 {
+            tx.execute_sql(
+                "INSERT INTO msgs VALUES (?, ?, ?)",
+                &params! {
+                    "1" => format!("m{i}"),
+                    "2" => "t1",
+                    "3" => format!(r#"{{"text":"hello {i}"}}"#)
+                },
+            )?;
+            let payload = match i {
+                // Missing key -> json_extract returns NULL (must NOT scan or match)
+                199 => r#"{"other":"x"}"#.to_owned(),
+                // Non-string JSON scalar against TEXT PK -> must return 0 matches, NOT TypeMismatch
+                200 => r#"{"messageId":12345}"#.to_owned(),
+                _ => format!(r#"{{"messageId":"m{i}"}}"#),
+            };
+            tx.execute_sql(
+                "INSERT INTO items VALUES (?, ?, ?)",
+                &params! {
+                    "1" => format!("i{i}"),
+                    "2" => "t1",
+                    "3" => payload
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let folded_rows = db.query_sql(
+        "SELECT item.turn_item_id,
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM msgs AS msg
+                  WHERE msg.message_id = json_extract(item.payload_json, '$.messageId')
+                    AND msg.thread_id = 't1'
+                ) THEN 1 ELSE 0 END AS found
+         FROM items AS item
+         WHERE item.thread_id = 't1'",
+        &params! {},
+    )?;
+    assert_eq!(folded_rows.len(), 200);
+    let mut found_count = 0usize;
+    for r in folded_rows.iter() {
+        let id: String = r.get("turn_item_id")?;
+        let found: i64 = r.get("found")?;
+        if id == "i199" || id == "i200" {
+            assert_eq!(found, 0, "expected 0 for {id}");
+        } else {
+            assert_eq!(found, 1, "expected 1 for {id}");
+            found_count += 1;
+        }
+    }
+    assert_eq!(found_count, 198);
+
+    // Top-level constant json_extract($p, ...) also folds to PK_LOOKUP
+    let eqp_const: String = db
+        .query_sql(
+            "EXPLAIN QUERY PLAN SELECT message_id FROM msgs WHERE message_id = json_extract(?, '$.id')",
+            &params! { "1" => r#"{"id":"m42"}"# },
+        )?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_const.contains("PK_LOOKUP"),
+        "expected PK_LOOKUP for constant json_extract, got: {eqp_const}"
+    );
+    let single_msg: Vec<String> = db
+        .query_sql(
+            "SELECT message_id FROM msgs WHERE message_id = json_extract(?, '$.id')",
+            &params! { "1" => r#"{"id":"m42"}"# },
+        )?
+        .iter()
+        .map(|r| r.get::<String>("message_id").unwrap())
+        .collect();
+    assert_eq!(single_msg, vec!["m42".to_owned()]);
+
+    // Shadowed inner JOIN alias safety: inner JOIN alias `j` must NOT be folded from outer `j`
+    db.execute_sql_batch(
+        "CREATE TABLE j_outer (id TEXT PRIMARY KEY, val TEXT);
+         CREATE TABLE j_inner (id TEXT PRIMARY KEY, other_id TEXT);
+         INSERT INTO j_outer VALUES ('o1', 'from_outer');
+         INSERT INTO j_inner VALUES ('k1', 'from_inner');
+         INSERT INTO msgs VALUES ('from_inner', 't_join', '{}');",
+    )?;
+    let shadow_found: i64 = db
+        .query_sql(
+            "SELECT EXISTS (
+               SELECT 1 FROM msgs AS m
+               JOIN j_inner AS j ON m.message_id = j.other_id
+               WHERE m.message_id = j.other_id AND m.thread_id = 't_join'
+             ) AS ok
+             FROM j_outer AS j",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get("ok")?;
+    assert_eq!(shadow_found, 1);
+
+    // --- Bottlenecks 2 & 3: EXISTS early-exit + reverse index scan with subquery filters ---
+    db.execute_sql_batch(
+        "CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT, type TEXT, payload_json TEXT);
+         CREATE INDEX events_thread_ord ON events (thread_id, ordinal);
+         CREATE INDEX events_run_ord ON events (run_id, ordinal);",
+    )?;
+    db.transaction(|tx| {
+        for i in 1..=600 {
+            let kind = if i == 1 {
+                "command_execution"
+            } else {
+                "assistant_message"
+            };
+            tx.execute_sql(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
+                &params! {
+                    "1" => format!("e{i}"),
+                    "2" => "t1",
+                    "3" => "r1",
+                    "4" => i64::from(i),
+                    "5" => kind,
+                    "6" => format!(r#"{{"text":"hello {i}"}}"#)
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let q_rev = "SELECT ordinal FROM events AS e
+                 WHERE e.thread_id = 't1' AND e.type = 'assistant_message'
+                   AND EXISTS (
+                     SELECT 1 FROM events AS w
+                     WHERE w.thread_id = 't1' AND w.run_id = e.run_id
+                       AND w.type = 'command_execution' AND w.ordinal < e.ordinal
+                   )
+                 ORDER BY ordinal DESC LIMIT 75";
+    let eqp_rev: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_rev}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_rev.contains("events_thread_ord")
+            && eqp_rev.contains("STREAM PAGE Desc")
+            && !eqp_rev.contains("SORT"),
+        "expected reverse streaming scan without SORT, got:\n{eqp_rev}"
+    );
+    let ords: Vec<i64> = db
+        .query_sql(q_rev, &params! {})?
+        .iter()
+        .map(|r| r.get::<i64>("ordinal").unwrap())
+        .collect();
+    let expected_ords: Vec<i64> = (526..=600).rev().collect();
+    assert_eq!(ords, expected_ords);
+
+    // Subquery BEFORE local predicate in AND still evaluates accurately and short-circuits
+    let q_swapped = "SELECT ordinal FROM events AS e
+                     WHERE EXISTS (
+                         SELECT 1 FROM events AS w
+                         WHERE w.thread_id = 't1' AND w.run_id = e.run_id
+                           AND w.type = 'command_execution' AND w.ordinal < e.ordinal - 0
+                       )
+                       AND e.thread_id = 't1' AND e.type = 'assistant_message'
+                     ORDER BY ordinal DESC LIMIT 10";
+    let swapped_ords: Vec<i64> = db
+        .query_sql(q_swapped, &params! {})?
+        .iter()
+        .map(|r| r.get::<i64>("ordinal").unwrap())
+        .collect();
+    assert_eq!(swapped_ords, (591..=600).rev().collect::<Vec<i64>>());
+
+    // EXISTS with OFFSET respects offset semantics while still streaming
+    let off_exists: Vec<i64> = db
+        .query_sql(
+            "SELECT
+               EXISTS (SELECT 1 FROM events WHERE thread_id = 't1' AND type = 'command_execution' OFFSET 0) AS ex0,
+               EXISTS (SELECT 1 FROM events WHERE thread_id = 't1' AND type = 'command_execution' OFFSET 1) AS ex1",
+            &params! {},
+        )?
+        .iter()
+        .flat_map(|r| vec![r.get::<i64>("ex0").unwrap(), r.get::<i64>("ex1").unwrap()])
+        .collect();
+    assert_eq!(off_exists, vec![1, 0]);
+
+    // CTE-backed EXISTS with ORDER BY trailing_col DESC LIMIT K streams cleanly
+    let cte_ords: Vec<i64> = db
+        .query_sql(
+            "WITH cmds AS (SELECT run_id, ordinal FROM events WHERE thread_id = 't1' AND type = 'command_execution')
+             SELECT e.ordinal FROM events AS e
+             WHERE e.thread_id = 't1' AND e.type = 'assistant_message'
+               AND EXISTS (SELECT 1 FROM cmds AS c WHERE c.run_id = e.run_id AND c.ordinal < e.ordinal)
+             ORDER BY e.ordinal DESC LIMIT 5",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<i64>("ordinal").unwrap())
+        .collect();
+    assert_eq!(cte_ords, vec![600, 599, 598, 597, 596]);
+
+    // Mixed-direction ORDER BY (ordinal DESC, id ASC) still uses SORT and preserves tie order
+    db.execute_sql(
+        "INSERT INTO events VALUES ('e0_tie', 't_tie', 'r1', 10, 'x', '{}'), ('e9_tie', 't_tie', 'r1', 10, 'x', '{}')",
+        &params! {},
+    )?;
+    let q_mixed =
+        "SELECT id FROM events WHERE thread_id = 't_tie' ORDER BY ordinal DESC, id ASC LIMIT 2";
+    let eqp_mixed: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_mixed}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_mixed.contains("SORT"),
+        "expected SORT for mixed direction, got:\n{eqp_mixed}"
+    );
+    let tie_ids: Vec<String> = db
+        .query_sql(q_mixed, &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert_eq!(tie_ids, vec!["e0_tie".to_owned(), "e9_tie".to_owned()]);
+
+    Ok(())
+}

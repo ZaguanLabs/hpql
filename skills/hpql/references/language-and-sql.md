@@ -238,7 +238,9 @@ Always check hot queries with `EXPLAIN <stmt>;` (or `EXPLAIN ANALYZE GET ...;` f
   - `COVERING` (when `INCLUDE (...)` covers every referenced column — zero data-table reads!)
   - `INDEX_COUNT` (for `COUNT(*)` covered by an index prefix — zero row decoding!)
   - `TABLE_MIN_MAX` (O(1) unfiltered `MIN`/`MAX` on PK or leading index col) and O(log N) filtered range `MIN`/`MAX`
+  - `STREAM PAGE Asc|Desc` (forward or reverse index streaming for `ORDER BY trailing_col [ASC|DESC] LIMIT K`, including queries with `EXISTS`/subquery `WHERE` filters — zero `SORT`, stops immediately once `K` rows match!)
   - `PROBE PRIMARY` / `PROBE <idx>` (O(log N) per-left-row index probe join for `JOIN rhs ON rhs.col = <left-expr>`, plus O(L + R) hash-probe join when RHS is a CTE/derived table)
+  - Correlated subqueries constant-fold deterministic outer expressions (e.g. `msg.id = json_extract(outer.payload, '$.id')` → `PK_LOOKUP`) and stream `EXISTS`/`NOT EXISTS` with `LIMIT 1` early-exit (stopping on the first matching row).
 - **Partial & Expression Index rules:**
   - Partial indexes (`WHERE ...`) are only chosen when the query's `WHERE` implies the partial predicate; JOIN lookups never erroneously pick partial or expression indexes.
   - Expression indexes (`INDEX idx ((lower(email)))` or `INDEX idx (thread_id, (completed_at IS NULL))`) match identical AST expressions in `WHERE` (including SQLite `= 1`/`= 0` probes on boolean expression indexes).

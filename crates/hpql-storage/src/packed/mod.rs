@@ -1473,6 +1473,14 @@ impl PackedInner {
         Ok(())
     }
 
+    /// Exclusive upper bound for keys starting with `prefix` (`None` if empty or all `0xFF`).
+    fn prefix_end_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
+        let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
+        let mut end = prefix[..=last].to_vec();
+        end[last] += 1;
+        Some(end)
+    }
+
     /// Collects only the memtable entries for `(table, prefix)` visible at `read_seq`, in sorted key order.
     fn collect_mem_prefix_from_state(
         state: &MutableState,
@@ -1691,6 +1699,43 @@ impl PackedInner {
                             .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
                     )
                 };
+                let mem_data_tbl = if is_index {
+                    mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
+                } else {
+                    None
+                };
+                // Pure-memtable fast path: stream directly from the BTreeMap range without
+                // cloning all matching keys/values into a Vec before visiting row #1.
+                if seg_tbl.is_none() && overlay_segs.is_empty() {
+                    if let Some(tbl) = mem_guard.as_ref().and_then(|g| g.mem.get(source_tbl)) {
+                        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+                        let end_key = Self::prefix_end_bytes(prefix);
+                        let bounds = (
+                            std::ops::Bound::Included(prefix),
+                            end_key
+                                .as_deref()
+                                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                        );
+                        if scan.reverse {
+                            for (k, versions) in tbl.range::<[u8], _>(bounds).rev() {
+                                if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
+                                    && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            for (k, versions) in tbl.range::<[u8], _>(bounds) {
+                                if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
+                                    && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
                     Self::collect_mem_prefix_from_state(g, view.read_seq, source_tbl, prefix)
                 });
@@ -1705,11 +1750,6 @@ impl PackedInner {
                         source_tbl,
                         prefix,
                     )?
-                };
-                let mem_data_tbl = if is_index {
-                    mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-                } else {
-                    None
                 };
                 let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
                 if let Some(tbl) = seg_tbl {
@@ -2005,6 +2045,41 @@ impl PackedInner {
                         .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
                 )
             };
+            let mem_data_tbl = if is_index {
+                mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
+            } else {
+                None
+            };
+            // Pure-memtable fast path: stream directly from the BTreeMap range without
+            // cloning all matching keys/values into a Vec before visiting row #1.
+            if seg_tbl.is_none() && overlay_segs.is_empty() {
+                if let Some(tbl) = mem_guard.as_ref().and_then(|g| g.mem.get(source_tbl)) {
+                    let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+                    let bounds = (
+                        std::ops::Bound::Included(scan.start_key),
+                        scan.end_key
+                            .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                    );
+                    if scan.reverse {
+                        for (k, versions) in tbl.range::<[u8], _>(bounds).rev() {
+                            if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
+                                && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        for (k, versions) in tbl.range::<[u8], _>(bounds) {
+                            if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
+                                && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
                 Self::collect_mem_range_from_state(
                     g,
@@ -2025,11 +2100,6 @@ impl PackedInner {
                     scan.start_key,
                     scan.end_key,
                 )?
-            };
-            let mem_data_tbl = if is_index {
-                mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-            } else {
-                None
             };
             let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
             if let Some(tbl) = seg_tbl {

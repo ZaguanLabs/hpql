@@ -5008,14 +5008,15 @@ impl Engine {
                 key_val: eval_expr(right, None, params)?,
             });
         }
+        let joins = get.map_or(&[][..], |q| q.joins.as_slice());
         let mut eq_preds = filter.map_or_else(Vec::new, |f| {
-            collect_eq_predicates(f, &table.name, alias, outer, params)
+            collect_eq_predicates_with_joins(f, &table.name, alias, joins, outer, params)
         });
         let mut in_preds = filter.map_or_else(Vec::new, |f| {
-            collect_in_predicates(f, &table.name, alias, outer, params)
+            collect_in_predicates(f, &table.name, alias, joins, outer, params)
         });
         let mut range_preds = filter.map_or_else(Vec::new, |f| {
-            collect_range_predicates(f, &table.name, alias, outer, params)
+            collect_range_predicates(f, &table.name, alias, joins, outer, params)
         });
         if let Some(rowid_col) = table.rowid_column_name() {
             let normalize_col = |c: &mut String| {
@@ -5036,28 +5037,28 @@ impl Engine {
         let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys);
         let eq_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
-                collect_eq_expr_predicates(f, &table.name, alias, outer, params)
+                collect_eq_expr_predicates(f, &table.name, alias, joins, outer, params)
             })
         } else {
             Vec::new()
         };
         let in_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
-                collect_in_expr_predicates(f, &table.name, alias, outer, params)
+                collect_in_expr_predicates(f, &table.name, alias, joins, outer, params)
             })
         } else {
             Vec::new()
         };
         let range_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
-                collect_range_expr_predicates(f, &table.name, alias, outer, params)
+                collect_range_expr_predicates(f, &table.name, alias, joins, outer, params)
             })
         } else {
             Vec::new()
         };
 
         charge(0, 0)?;
-        let page = get.filter(|q| outer.is_none() && scan::can_stream(q));
+        let page = get.filter(|q| scan::can_stream(q));
         let mut composite_pk_plan: Option<(usize, AccessPlan)> = None;
 
         if is_composite_pk {
@@ -5072,9 +5073,32 @@ impl Engine {
         } else {
             // 1. Single-column primary key exact or IN-list lookup
             if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
-                return Ok(AccessPlan::PkLookup {
-                    key_val: val.clone(),
-                });
+                if matches!(val, Value::Null)
+                    || coerce_value(val.clone(), &pk_col.col_type, false, &pk_col.name).is_ok()
+                {
+                    return Ok(AccessPlan::PkLookup {
+                        key_val: val.clone(),
+                    });
+                }
+                // A non-coercible probe across incompatible type families (e.g. json_extract
+                // returning an integer or bool for a TEXT PK) can never match any row; avoid
+                // both spurious TypeMismatch errors and FullScan fallbacks.
+                if !matches!(
+                    (&pk_col.col_type, val),
+                    (
+                        ColumnType::I16
+                            | ColumnType::U32
+                            | ColumnType::I32
+                            | ColumnType::I64
+                            | ColumnType::F64
+                            | ColumnType::Decimal { .. },
+                        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
+                    )
+                ) {
+                    return Ok(AccessPlan::PkLookup {
+                        key_val: Value::Null,
+                    });
+                }
             }
             if let Some((_, vals)) = in_preds.iter().find(|(col, _)| col == &pk_col.name) {
                 return Ok(AccessPlan::PkMultiLookup {
@@ -7934,7 +7958,7 @@ impl Engine {
         self.exec_get_with_context(session, q, None, params, false, &empty, None)
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn exec_get_with_context(
         &self,
         session: &Session,
@@ -7944,6 +7968,30 @@ impl Engine {
         outer_allow_scan: bool,
         ctes: &CteEnv,
         top_n_hint: Option<(&str, usize)>,
+    ) -> Result<QueryResult, HpqlError> {
+        self.exec_get_inner(
+            session,
+            q,
+            outer_row,
+            params,
+            outer_allow_scan,
+            ctes,
+            top_n_hint,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn exec_get_inner(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        outer_allow_scan: bool,
+        ctes: &CteEnv,
+        top_n_hint: Option<(&str, usize)>,
+        need_cursor: bool,
     ) -> Result<QueryResult, HpqlError> {
         let effective_scan = q.allow_scan || outer_allow_scan;
         if !q.ctes.is_empty() {
@@ -7960,7 +8008,7 @@ impl Engine {
                 effective_scan,
                 ctes,
             )?;
-            return self.exec_get_with_context(
+            return self.exec_get_inner(
                 session,
                 &body,
                 outer_row,
@@ -7968,6 +8016,7 @@ impl Engine {
                 effective_scan,
                 &local_ctes,
                 top_n_hint,
+                need_cursor,
             );
         }
         let resolved_q =
@@ -8075,7 +8124,8 @@ impl Engine {
 
         if outer_row.is_none()
             && ctes.is_empty()
-            && let Some(result) = self.try_exec_fast_get(session, &tbl, q, &plan, params)?
+            && let Some(result) =
+                self.try_exec_fast_get(session, &tbl, q, &plan, need_cursor, params)?
         {
             return Ok(result);
         }
@@ -8096,13 +8146,20 @@ impl Engine {
         if let Some(fspec) = scan::filtered_minmax_spec(q, &tbl, &plan) {
             return self.table_filtered_minmax(session, &tbl, q, &plan, outer_row, params, &fspec);
         }
-        let page = if outer_row.is_none() && ctes.is_empty() {
-            scan::page_order(q, &tbl, &plan)
-        } else {
-            None
-        };
+        let page = scan::page_order(q, &tbl, &plan);
         let mut rows = if let Some(order) = page {
-            self.read_page(session, &tbl, q, &plan, order, params)?
+            self.read_page(
+                session,
+                &tbl,
+                q,
+                &plan,
+                order,
+                outer_row,
+                effective_scan,
+                ctes,
+                need_cursor,
+                params,
+            )?
         } else if outer_row.is_none()
             && let Some(base) = self.prefilter(session, &tbl, q, &plan, params)?
         {
@@ -8110,7 +8167,7 @@ impl Engine {
         } else {
             self.fetch_candidates(session, &tbl, &plan, Some(q), outer_row.is_none(), params)?
         };
-        if tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
+        if page.is_none() && tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
             for r in &mut rows {
                 attach_rowid_alias(&tbl, r);
             }
@@ -8120,14 +8177,17 @@ impl Engine {
             join::restrict_links(q, outer, &mut rows)?;
         }
         // Qualify base table columns when an alias, JOIN, or subquery is present.
+        let filter_has_subq = q.filter.as_ref().is_some_and(expr_has_subquery);
+        let page_qualified =
+            page.is_some() && (q.alias.is_some() || outer_row.is_some() || filter_has_subq);
         let need_table_qual = !q.joins.is_empty()
-            || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || filter_has_subq
             || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
             || q.select.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             )
             || outer_row.is_some();
-        if q.alias.is_some() || need_table_qual {
+        if !page_qualified && (q.alias.is_some() || need_table_qual) {
             qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row)?;
         }
 
@@ -9257,10 +9317,17 @@ impl Engine {
                 op: BinOp::And,
                 right,
             } => {
+                // Evaluate local (subquery-free) conjuncts before subqueries so rows
+                // rejected by cheap column checks skip correlated subquery execution.
+                let (first, second) = if expr_has_subquery(left) && !expr_has_subquery(right) {
+                    (right.as_ref(), left.as_ref())
+                } else {
+                    (left.as_ref(), right.as_ref())
+                };
                 let l = self.eval_filter_3vl(
                     session,
                     tbl,
-                    left,
+                    first,
                     row,
                     params,
                     allow_scan,
@@ -9271,7 +9338,7 @@ impl Engine {
                     return Ok(Some(false));
                 }
                 let r = self
-                    .eval_filter_3vl(session, tbl, right, row, params, allow_scan, cache, ctes)?;
+                    .eval_filter_3vl(session, tbl, second, row, params, allow_scan, cache, ctes)?;
                 Ok(match (l, r) {
                     (Some(true), Some(true)) => Some(true),
                     (_, Some(false)) => Some(false),
@@ -9394,7 +9461,7 @@ impl Engine {
         row: &RowMap,
         params: &Params,
         allow_scan: bool,
-        cache: Option<&mut subquery::SubqueryCache>,
+        mut cache: Option<&mut subquery::SubqueryCache>,
         ctes: &CteEnv,
     ) -> Result<Option<bool>, HpqlError> {
         let key = std::ptr::from_ref(subquery) as usize;
@@ -9403,13 +9470,38 @@ impl Engine {
         {
             return Ok(Some(if negated { !exists } else { exists }));
         }
-        let plan = subquery::exists_plan(subquery);
-        let cacheable = cache.is_some()
+        let plan_arc: Option<Arc<GetQuery>> = if let Some(c) = cache.as_deref_mut() {
+            c.exists_plans
+                .entry(key)
+                .or_insert_with(|| match subquery::exists_plan(subquery) {
+                    std::borrow::Cow::Borrowed(_) => None,
+                    std::borrow::Cow::Owned(q) => Some(Arc::new(q)),
+                })
+                .clone()
+        } else {
+            match subquery::exists_plan(subquery) {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(q) => Some(Arc::new(q)),
+            }
+        };
+        let plan: &GetQuery = plan_arc.as_deref().unwrap_or(subquery);
+        let known_correlated = cache
+            .as_deref()
+            .is_some_and(|c| c.correlated.contains(&key));
+        let cacheable = !known_correlated
+            && cache.is_some()
             && ctes.is_empty()
-            && subquery::is_uncorrelated(self, &session.database, &plan);
+            && subquery::is_uncorrelated(self, &session.database, plan);
+        if !cacheable
+            && !known_correlated
+            && ctes.is_empty()
+            && let Some(c) = cache.as_deref_mut()
+        {
+            c.correlated.insert(key);
+        }
         let outer = (!cacheable).then_some(row);
         let QueryResult::Rows { rows: sub_rows, .. } =
-            self.exec_get_with_context(session, &plan, outer, params, allow_scan, ctes, None)?
+            self.exec_get_inner(session, plan, outer, params, allow_scan, ctes, None, false)?
         else {
             return Ok(Some(negated));
         };
@@ -9448,9 +9540,20 @@ impl Engine {
         {
             return Ok(cached.eval(lhs, negated));
         }
-        let cacheable = cache.is_some()
+        let known_correlated = cache
+            .as_deref()
+            .is_some_and(|c| c.correlated.contains(&key));
+        let cacheable = !known_correlated
+            && cache.is_some()
             && ctes.is_empty()
             && subquery::is_uncorrelated(self, &session.database, subquery);
+        if !cacheable
+            && !known_correlated
+            && ctes.is_empty()
+            && let Some(c) = cache.as_deref_mut()
+        {
+            c.correlated.insert(key);
+        }
         if cacheable {
             let QueryResult::Rows { rows: sub_rows, .. } = self
                 .exec_get_with_context(session, subquery, None, params, allow_scan, ctes, None)?
@@ -9678,9 +9781,20 @@ impl Engine {
                     charge(heap_bytes(val), 1)?;
                     return Ok(val.clone());
                 }
-                let cacheable = cache.is_some()
+                let known_correlated = cache
+                    .as_deref()
+                    .is_some_and(|c| c.correlated.contains(&key));
+                let cacheable = !known_correlated
+                    && cache.is_some()
                     && ctes.is_empty()
                     && subquery::is_uncorrelated(self, &session.database, sub);
+                if !cacheable
+                    && !known_correlated
+                    && ctes.is_empty()
+                    && let Some(c) = cache.as_deref_mut()
+                {
+                    c.correlated.insert(key);
+                }
                 let outer = (!cacheable).then_some(row);
                 let QueryResult::Rows {
                     columns, mut rows, ..
@@ -12458,31 +12572,65 @@ fn can_hash_join(
     true
 }
 
-// A column from the current row cannot be resolved during planning.
-// A correlated lookup can use a qualified value from the outer row.
+// A column from the current (or inner-joined) table cannot be resolved during planning.
+// A deterministic expression over literals, bound parameters, and qualified outer-row
+// columns can be constant-folded once per inner execution before access planning.
 fn probe_value(
     expr: &Expr,
     table: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Option<Value> {
     if let Expr::Col(col) = expr {
         let qualifier = col.qualifier.as_deref()?;
-        if qualifier_matches_table(Some(qualifier), table, alias) {
+        if qualifier_matches_table(Some(qualifier), table, alias)
+            || qualifier_matches_joins(qualifier, joins)
+        {
             return None;
         }
         let value = outer?.get(&format!("{qualifier}.{}", col.name))?;
         charge(heap_bytes(value), 1).ok()?;
         return Some(value.clone());
     }
-    if !constant_expr(expr) {
+    if !is_foldable_probe_expr(expr, table, alias, joins, outer) {
         return None;
     }
-    eval_expr(expr, None, params).ok()
+    eval_expr(expr, outer, params).ok()
 }
 
-fn constant_expr(expr: &Expr) -> bool {
+fn qualifier_matches_joins(qualifier: &str, joins: &[hpql_lang::ast::JoinClause]) -> bool {
+    joins.iter().any(|j| {
+        j.alias.as_deref().unwrap_or(j.table.as_str()) == qualifier
+            || (j.alias.is_none() && j.table == qualifier)
+    })
+}
+
+fn is_foldable_probe_func(name: &str, args: &[Expr]) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "count" | "sum" | "avg" | "json_group_array" | "json_group_object" | "uuid" | "uuid7"
+        | "random" | "randomblob" | "now" | "changes" | "total_changes" | "last_insert_rowid"
+        | "raise" => false,
+        "min" | "max" if args.len() <= 1 => false,
+        "unix_timestamp" if args.is_empty() => false,
+        "julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime" => {
+            !args.is_empty()
+                && !args
+                    .iter()
+                    .any(|a| matches!(a, Expr::Str(s) if s.eq_ignore_ascii_case("now")))
+        }
+        _ => true,
+    }
+}
+
+fn is_foldable_probe_expr(
+    expr: &Expr,
+    table: &str,
+    alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
+    outer: Option<&RowMap>,
+) -> bool {
     match expr {
         Expr::Null
         | Expr::Bool(_)
@@ -12491,25 +12639,59 @@ fn constant_expr(expr: &Expr) -> bool {
         | Expr::Str(_)
         | Expr::VecLit(_)
         | Expr::Param(_) => true,
-        Expr::Binary { left, right, .. } => constant_expr(left) && constant_expr(right),
-        Expr::Not(e) | Expr::IsNull { expr: e, .. } => constant_expr(e),
-        Expr::FuncCall { name, args, .. } => {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "lower" | "upper" | "coalesce" | "ifnull"
-            ) && args.iter().all(constant_expr)
+        Expr::Col(col) => {
+            let Some(qualifier) = col.qualifier.as_deref() else {
+                return false;
+            };
+            if qualifier_matches_table(Some(qualifier), table, alias)
+                || qualifier_matches_joins(qualifier, joins)
+            {
+                return false;
+            }
+            outer.is_some_and(|o| o.contains_key(&format!("{qualifier}.{}", col.name)))
+        }
+        Expr::Binary { left, right, .. } => {
+            is_foldable_probe_expr(left, table, alias, joins, outer)
+                && is_foldable_probe_expr(right, table, alias, joins, outer)
+        }
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            is_foldable_probe_expr(e, table, alias, joins, outer)
+        }
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => {
+            !*distinct
+                && is_foldable_probe_func(name, args)
+                && args
+                    .iter()
+                    .all(|a| is_foldable_probe_expr(a, table, alias, joins, outer))
         }
         Expr::Case {
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .all(|(c, v)| constant_expr(c) && constant_expr(v))
-                && else_expr.as_deref().is_none_or(constant_expr)
+            branches.iter().all(|(c, v)| {
+                is_foldable_probe_expr(c, table, alias, joins, outer)
+                    && is_foldable_probe_expr(v, table, alias, joins, outer)
+            }) && else_expr
+                .as_deref()
+                .is_none_or(|e| is_foldable_probe_expr(e, table, alias, joins, outer))
         }
-        Expr::InList { expr, list, .. } => constant_expr(expr) && list.iter().all(constant_expr),
-        _ => false,
+        Expr::InList { expr, list, .. } => {
+            is_foldable_probe_expr(expr, table, alias, joins, outer)
+                && list
+                    .iter()
+                    .all(|item| is_foldable_probe_expr(item, table, alias, joins, outer))
+        }
+        Expr::GroupConcat(_)
+        | Expr::Window { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | _ => false,
     }
 }
 
@@ -12520,6 +12702,17 @@ fn collect_eq_predicates(
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(String, Value)> {
+    collect_eq_predicates_with_joins(expr, table_name, alias, &[], outer, params)
+}
+
+fn collect_eq_predicates_with_joins(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     match expr {
         Expr::Binary {
@@ -12527,11 +12720,11 @@ fn collect_eq_predicates(
             op: BinOp::And,
             right,
         } => {
-            out.extend(collect_eq_predicates(
-                left, table_name, alias, outer, params,
+            out.extend(collect_eq_predicates_with_joins(
+                left, table_name, alias, joins, outer, params,
             ));
-            out.extend(collect_eq_predicates(
-                right, table_name, alias, outer, params,
+            out.extend(collect_eq_predicates_with_joins(
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary {
@@ -12541,12 +12734,12 @@ fn collect_eq_predicates(
         } => {
             if let Expr::Col(col) = left.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
-                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
             {
                 out.push((col.name.clone(), val));
             } else if let Expr::Col(col) = right.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
-                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
             {
                 out.push((col.name.clone(), val));
             }
@@ -13347,6 +13540,7 @@ fn collect_in_predicates(
     expr: &Expr,
     table_name: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(String, Vec<Value>)> {
@@ -13358,10 +13552,10 @@ fn collect_in_predicates(
             right,
         } => {
             out.extend(collect_in_predicates(
-                left, table_name, alias, outer, params,
+                left, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_in_predicates(
-                right, table_name, alias, outer, params,
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::InList {
@@ -13375,7 +13569,7 @@ fn collect_in_predicates(
                 let mut vals = Vec::with_capacity(list.len());
                 let mut all_ok = true;
                 for item in list {
-                    if let Some(v) = probe_value(item, table_name, alias, outer, params) {
+                    if let Some(v) = probe_value(item, table_name, alias, joins, outer, params) {
                         vals.push(v);
                     } else {
                         all_ok = false;
@@ -14388,6 +14582,7 @@ fn collect_range_predicates(
     expr: &Expr,
     table_name: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(String, BinOp, Value)> {
@@ -14399,10 +14594,10 @@ fn collect_range_predicates(
             right,
         } => {
             out.extend(collect_range_predicates(
-                left, table_name, alias, outer, params,
+                left, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_range_predicates(
-                right, table_name, alias, outer, params,
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary { left, op, right }
@@ -14410,13 +14605,13 @@ fn collect_range_predicates(
         {
             if let Expr::Col(col) = left.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
-                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
             {
                 out.push((col.name.clone(), *op, val));
             } else if let Expr::Col(col) = right.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
-                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
             {
                 let flipped = match op {
@@ -14437,12 +14632,12 @@ fn collect_range_predicates(
             if let Expr::Col(col) = &args[0]
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
             {
-                if let Some(lo) = probe_value(&args[1], table_name, alias, outer, params)
+                if let Some(lo) = probe_value(&args[1], table_name, alias, joins, outer, params)
                     && !matches!(lo, Value::Null)
                 {
                     out.push((col.name.clone(), BinOp::GtEq, lo));
                 }
-                if let Some(hi) = probe_value(&args[2], table_name, alias, outer, params)
+                if let Some(hi) = probe_value(&args[2], table_name, alias, joins, outer, params)
                     && !matches!(hi, Value::Null)
                 {
                     out.push((col.name.clone(), BinOp::LtEq, hi));
@@ -14575,6 +14770,7 @@ fn collect_eq_expr_predicates(
     expr: &Expr,
     table_name: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(Expr, Value)> {
@@ -14586,10 +14782,10 @@ fn collect_eq_expr_predicates(
             right,
         } => {
             out.extend(collect_eq_expr_predicates(
-                left, table_name, alias, outer, params,
+                left, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_eq_expr_predicates(
-                right, table_name, alias, outer, params,
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary {
@@ -14598,12 +14794,12 @@ fn collect_eq_expr_predicates(
             right,
         } => {
             if !matches!(left.as_ref(), Expr::Col(_))
-                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
             {
                 out.push((canon, val));
             } else if !matches!(right.as_ref(), Expr::Col(_))
-                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
             {
                 out.push((canon, val));
@@ -14618,6 +14814,7 @@ fn collect_in_expr_predicates(
     expr: &Expr,
     table_name: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(Expr, Vec<Value>)> {
@@ -14629,10 +14826,10 @@ fn collect_in_expr_predicates(
             right,
         } => {
             out.extend(collect_in_expr_predicates(
-                left, table_name, alias, outer, params,
+                left, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_in_expr_predicates(
-                right, table_name, alias, outer, params,
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::InList {
@@ -14644,7 +14841,7 @@ fn collect_in_expr_predicates(
                 let mut vals = Vec::with_capacity(list.len());
                 let mut all_ok = true;
                 for item in list {
-                    if let Some(v) = probe_value(item, table_name, alias, outer, params) {
+                    if let Some(v) = probe_value(item, table_name, alias, joins, outer, params) {
                         vals.push(v);
                     } else {
                         all_ok = false;
@@ -14665,6 +14862,7 @@ fn collect_range_expr_predicates(
     expr: &Expr,
     table_name: &str,
     alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(Expr, BinOp, Value)> {
@@ -14676,23 +14874,23 @@ fn collect_range_expr_predicates(
             right,
         } => {
             out.extend(collect_range_expr_predicates(
-                left, table_name, alias, outer, params,
+                left, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_range_expr_predicates(
-                right, table_name, alias, outer, params,
+                right, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary { left, op, right }
             if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) =>
         {
             if !matches!(left.as_ref(), Expr::Col(_))
-                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
                 && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
             {
                 out.push((canon, *op, val));
             } else if !matches!(right.as_ref(), Expr::Col(_))
-                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
                 && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
             {
@@ -14708,12 +14906,12 @@ fn collect_range_expr_predicates(
             && !matches!(&args[0], Expr::Col(_)) =>
         {
             if let Some(canon) = canonicalize_table_expr(&args[0], table_name, alias) {
-                if let Some(lo) = probe_value(&args[1], table_name, alias, outer, params)
+                if let Some(lo) = probe_value(&args[1], table_name, alias, joins, outer, params)
                     && !matches!(lo, Value::Null)
                 {
                     out.push((canon.clone(), BinOp::GtEq, lo));
                 }
-                if let Some(hi) = probe_value(&args[2], table_name, alias, outer, params)
+                if let Some(hi) = probe_value(&args[2], table_name, alias, joins, outer, params)
                     && !matches!(hi, Value::Null)
                 {
                     out.push((canon, BinOp::LtEq, hi));
@@ -14845,7 +15043,7 @@ fn extract_keyset_tuple_chains(
             } = eq_expr.as_ref()
             && sl == el
             && sr == er
-            && let Some(val) = probe_value(sr, table_name, alias, None, params)
+            && let Some(val) = probe_value(sr, table_name, alias, &[], None, params)
             && !matches!(val, Value::Null)
             && let Some(canon) = canonicalize_table_expr(sl, table_name, alias)
         {
@@ -14856,7 +15054,7 @@ fn extract_keyset_tuple_chains(
             && let Expr::Binary { left, op, right } = e
             && ((strict == BinOp::Gt && matches!(op, BinOp::Gt | BinOp::GtEq))
                 || (strict == BinOp::Lt && matches!(op, BinOp::Lt | BinOp::LtEq)))
-            && let Some(val) = probe_value(right, table_name, alias, None, params)
+            && let Some(val) = probe_value(right, table_name, alias, &[], None, params)
             && !matches!(val, Value::Null)
             && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
         {

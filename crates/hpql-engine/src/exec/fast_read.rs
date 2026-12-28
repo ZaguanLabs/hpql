@@ -4231,6 +4231,7 @@ impl Engine {
         tbl: &TableDef,
         q: &GetQuery,
         plan: &AccessPlan,
+        need_cursor: bool,
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
         if q.derived.is_some()
@@ -4287,12 +4288,15 @@ impl Engine {
         let data_tbl = Self::data_table_name(db, &tbl.name);
         let offset = q.offset.unwrap_or_default();
         let limit = q.limit;
+        let stream_want = limit.map_or(usize::MAX, |l| {
+            if need_cursor { l.saturating_add(1) } else { l }
+        });
 
         // 1. Direct PK lookup with zero-copy `get_with` + O(1) selective column decode (`0x04`).
         if let AccessPlan::PkLookup { key_val } = plan {
-            let pk_bytes = encode_key_value(key_val);
             let mut rows = Vec::new();
-            if limit != Some(0) && offset == 0 {
+            if !matches!(key_val, Value::Null) && limit != Some(0) && offset == 0 {
+                let pk_bytes = encode_key_value(key_val);
                 let _ = view.get_with(&data_tbl, &pk_bytes, &mut |raw| {
                     if let Some(iv) = IndexedRowView::parse(raw) {
                         if matches_preds_indexed(&preds, &iv)? {
@@ -4331,7 +4335,7 @@ impl Engine {
             let reverse = dir == SortOrder::Desc;
 
             let mut skip = offset;
-            let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+            let want = stream_want;
             let mut out_rows = Vec::with_capacity(limit.map_or(16, |l| l.min(64)));
             let mut last_pk_val: Option<Value> = None;
             let mut has_more = false;
@@ -4414,7 +4418,7 @@ impl Engine {
         {
             let reverse = dir == SortOrder::Desc;
             let mut skip = offset;
-            let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+            let want = stream_want;
             let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
             let mut last_pk_val: Option<Value> = None;
             let mut has_more = false;
@@ -4501,7 +4505,7 @@ impl Engine {
             let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
             let reverse = dir == SortOrder::Desc;
             let mut skip = offset;
-            let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+            let want = stream_want;
             let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
             let mut last_pk_val: Option<Value> = None;
             let mut has_more = false;
@@ -4595,7 +4599,7 @@ impl Engine {
                 )
             {
                 let mut skip = offset;
-                let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                let want = stream_want;
                 let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
                 let mut last_pk_val: Option<Value> = None;
                 let mut has_more = false;
@@ -4669,7 +4673,7 @@ impl Engine {
             };
             if let Some(reverse) = ordered_reverse {
                 let mut skip = offset;
-                let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                let want = stream_want;
                 let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
                 let mut last_pk_val: Option<Value> = None;
                 let mut has_more = false;

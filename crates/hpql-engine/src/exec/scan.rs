@@ -21,8 +21,6 @@ fn flip_order(order: SortOrder) -> SortOrder {
 
 /// An index key consists of an equality prefix, the remaining encoded columns
 /// and finally the primary key. Only trust byte order for compatible encodings.
-/// For reverse traversals require an explicit PK tie breaker so equal sort keys
-/// retain the same order as the stable in-memory sort.
 pub(super) fn traversal(
     table: &TableDef,
     suffix: &[(String, SortOrder)],
@@ -32,11 +30,7 @@ pub(super) fn traversal(
         return Some(SortOrder::Asc);
     }
     let pk_cols = Engine::pk_cols(table).ok()?;
-    let full_key_len = suffix.len() + pk_cols.len();
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
-        if reverse && q.order_by.len() != full_key_len {
-            continue;
-        }
         let mut matched = true;
         for (i, item) in q.order_by.iter().enumerate() {
             let Expr::Col(col) = &item.expr else {
@@ -116,11 +110,7 @@ pub(super) fn traversal_index(
     }
     let pk_cols = Engine::pk_cols(table).ok()?;
     let suffix_len = idx.columns.len().saturating_sub(prefix_len);
-    let full_key_len = suffix_len + pk_cols.len();
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
-        if reverse && q.order_by.len() != full_key_len {
-            continue;
-        }
         let mut matched = true;
         for (i, item) in q.order_by.iter().enumerate() {
             let slot = prefix_len + i;
@@ -225,7 +215,6 @@ pub(super) fn can_stream(q: &GetQuery) -> bool {
         && q.having.is_none()
         && !has_aggregates(&q.select)
         && !super::has_window_functions(&q.select)
-        && !q.filter.as_ref().is_some_and(expr_has_subquery)
 }
 
 pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> Option<SortOrder> {
@@ -237,6 +226,7 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
         | AccessPlan::PkPrefixScan { ordered, .. }
         | AccessPlan::PkRangeScan { ordered, .. }
         | AccessPlan::IndexRangeScan { ordered, .. } => *ordered,
+        AccessPlan::IndexMultiScan { .. } if q.order_by.is_empty() => Some(SortOrder::Asc),
         AccessPlan::FullScan => traversal(table, &[], q),
         _ => None,
     }
@@ -989,7 +979,7 @@ impl Engine {
         Ok(Some(rows))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn read_page(
         &self,
         session: &Session,
@@ -997,58 +987,89 @@ impl Engine {
         q: &GetQuery,
         plan: &AccessPlan,
         order: SortOrder,
+        outer_row: Option<&RowMap>,
+        effective_scan: bool,
+        ctes: &super::CteEnv,
+        need_cursor: bool,
         params: &Params,
     ) -> Result<Vec<RowMap>, HpqlError> {
         let mut skip = q.offset.unwrap_or_default();
-        let take = q.limit.expect("page requires LIMIT").saturating_add(1);
+        let limit = q.limit.expect("page requires LIMIT");
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let take = if need_cursor {
+            limit.saturating_add(1)
+        } else {
+            limit
+        };
         let view = session.view(self);
         let db = &session.database;
         let reverse = order == SortOrder::Desc;
-        if !reverse && q.filter.is_none() && tbl.ttl_column.is_none() && q.alias.is_none() {
+        if !reverse
+            && outer_row.is_none()
+            && q.filter.is_none()
+            && tbl.ttl_column.is_none()
+            && q.alias.is_none()
+            && matches!(plan, AccessPlan::FullScan)
+        {
             return Self::scan_table_rows_window(view, db, tbl, skip, take);
         }
         let data = Self::data_table_name(db, &tbl.name);
         let now = now_micros();
         let mut rows = Vec::with_capacity(take.min(32));
+        let done = std::cell::Cell::new(false);
         let mut sub_cache = super::subquery::SubqueryCache::default();
+        let filter_has_subq = q.filter.as_ref().is_some_and(expr_has_subquery);
+        let need_qual = q.alias.is_some() || outer_row.is_some() || filter_has_subq;
         let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
             if skip > 0 && q.filter.is_none() && tbl.ttl_column.is_none() {
                 skip -= 1;
                 return Ok(true);
             }
-            let mut row = decode_row_for_table(tbl, raw)?;
-            if Self::is_expired(tbl, &row, now) {
-                return Ok(true);
-            }
-            super::attach_rowid_alias(tbl, &mut row);
-            if q.alias.is_some() {
-                qualify_base_rows(
-                    std::slice::from_mut(&mut row),
-                    &tbl.name,
-                    q.alias.as_deref(),
-                    None,
-                )?;
-            }
-            if let Some(filter) = &q.filter
-                && !self.eval_filter(
-                    session,
-                    tbl,
-                    filter,
-                    &row,
-                    params,
-                    q.allow_scan,
-                    Some(&mut sub_cache),
-                )?
-            {
-                return Ok(true);
-            }
-            if skip > 0 {
-                skip -= 1;
-            } else {
-                charge(size_of::<RowMap>(), 0)?;
+            let kept = hpql_core::budget::temporary(|| {
+                let mut row = decode_row_for_table(tbl, raw)?;
+                if Self::is_expired(tbl, &row, now) {
+                    return Ok(None);
+                }
+                super::attach_rowid_alias(tbl, &mut row);
+                if need_qual {
+                    qualify_base_rows(
+                        std::slice::from_mut(&mut row),
+                        &tbl.name,
+                        q.alias.as_deref(),
+                        outer_row,
+                    )?;
+                }
+                if let Some(filter) = &q.filter
+                    && !self.eval_filter_with_ctes(
+                        session,
+                        tbl,
+                        filter,
+                        &row,
+                        params,
+                        effective_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )?
+                {
+                    return Ok(None);
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    return Ok(None);
+                }
+                Ok(Some(row))
+            })?;
+            if let Some(row) = kept {
+                charge(size_of::<RowMap>() + super::row_bytes(&row), 0)?;
                 rows.push(row);
             }
-            Ok(rows.len() < take)
+            let finished = rows.len() >= take;
+            if finished {
+                done.set(true);
+            }
+            Ok(!finished)
         };
         match plan {
             AccessPlan::PkPrefixScan { prefix_bytes, .. } => {
@@ -1112,6 +1133,25 @@ impl Engine {
                     },
                     &mut visit,
                 )?;
+            }
+            AccessPlan::IndexMultiScan {
+                index_name,
+                prefixes,
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                for prefix in prefixes {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: Some((&idx_tbl, prefix)),
+                            reverse,
+                        },
+                        &mut visit,
+                    )?;
+                    if done.get() {
+                        break;
+                    }
+                }
             }
             _ => {
                 view.walk_rows(

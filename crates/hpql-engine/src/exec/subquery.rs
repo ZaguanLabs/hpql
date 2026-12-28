@@ -12,12 +12,15 @@ use super::group::DistinctValue;
 use super::{Engine, has_aggregates, join, values_equal};
 
 /// Per-query cache for uncorrelated `IN`, `EXISTS`, and scalar subqueries evaluated
-/// across outer rows of a read-only `GET` query.
+/// across outer rows of a read-only `GET` query, plus memoized correlation checks and
+/// `EXISTS` plans for correlated subqueries.
 #[derive(Default)]
 pub(super) struct SubqueryCache {
     pub(super) in_sets: HashMap<usize, CachedInSubquery>,
     pub(super) exists: HashMap<usize, bool>,
     pub(super) scalars: HashMap<usize, Value>,
+    pub(super) correlated: HashSet<usize>,
+    pub(super) exists_plans: HashMap<usize, Option<Arc<GetQuery>>>,
 }
 
 pub(super) struct CachedInSubquery {

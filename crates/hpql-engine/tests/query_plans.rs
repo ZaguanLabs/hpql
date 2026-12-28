@@ -169,8 +169,16 @@ fn ordered_index_pages_respect_prefix_filter_ties_and_offset() {
 #[test]
 fn unsupported_order_and_locked_reads_use_the_complete_candidate_set() {
     let (db, mut s) = database();
+    // Reverse index scan for trailing DESC column without explicit PK tie-breaker
+    // streams directly from `by_time` without sorting (equal `tick=25` rows in reverse PK order).
+    let desc_no_tie = "GET events WHERE repo_id=7 ORDER BY tick DESC LIMIT 2 SELECT id;";
+    let desc_plan = plan(&db, desc_no_tie);
+    assert!(
+        desc_plan.contains("USING by_time") && desc_plan.contains("STREAM PAGE Desc"),
+        "{desc_plan}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, desc_no_tie)), [5, 2]);
     for sql in [
-        "GET events WHERE repo_id=7 ORDER BY tick DESC LIMIT 2 SELECT id;",
         "GET events WHERE repo_id=7 ORDER BY tick DESC, id ASC LIMIT 2 SELECT id;",
         "GET events WHERE repo_id=7 ORDER BY tick+1 DESC LIMIT 2 SELECT id;",
     ] {
@@ -1226,4 +1234,80 @@ fn composite_join_probes_preserve_primary_order_and_residuals() {
         page(run(&db, &mut s, multiple)).0,
         [vec![Value::I64(10)], vec![Value::I64(20)], vec![Null]]
     );
+}
+
+#[test]
+fn issue_45_correlated_expr_folding_exists_early_exit_and_reverse_streaming_fit_tight_work_budgets()
+{
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE msgs { message_id str PRIMARY KEY, thread_id str, payload_json str, INDEX msgs_thread(thread_id) };",
+    );
+    run(
+        &db,
+        &mut s,
+        "TABLE items { id str PRIMARY KEY, thread_id str, run_id str, ordinal i64, kind str, payload_json str, INDEX items_thread_ord(thread_id, ordinal), INDEX items_run_ord(run_id, ordinal) };",
+    );
+    let msg_vals = (1..=600)
+        .map(|i| {
+            format!(
+                "{{message_id:'m{i}',thread_id:'t1',payload_json:'{{\"text\":\"hello {i}\"}}'}}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&db, &mut s, &format!("PUT msgs {msg_vals};"));
+    let item_vals = (1..=600)
+        .map(|i| {
+            let kind = if i == 1 {
+                "command_execution"
+            } else {
+                "assistant_message"
+            };
+            format!(
+                "{{id:'i{i}',thread_id:'t1',run_id:'r1',ordinal:{i},kind:'{kind}',payload_json:'{{\"messageId\":\"m{i}\"}}'}}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&db, &mut s, &format!("PUT items {item_vals};"));
+
+    // 1. Bottleneck 1: folding json_extract(outer.payload_json, '$.messageId') into PK_LOOKUP
+    //    must complete in O(N) work (600 PK lookups, not 600*600 = 360,000 full-scan decodes).
+    let q_fold = "GET items item WHERE item.thread_id = 't1' SELECT item.id, CASE WHEN EXISTS (GET msgs msg WHERE msg.message_id = json_extract(item.payload_json, '$.messageId') AND msg.thread_id = 't1' SELECT 1) THEN 1 ELSE 0 END AS found;";
+    let fold_res = db
+        .execute_limited(
+            &mut s,
+            &parse_statement(q_fold).unwrap(),
+            &Params::new(),
+            &QueryLimits::new(8 << 20, 8 << 20, 60_000),
+        )
+        .expect("outer expression folding must avoid O(N^2) full scan");
+    let (fold_rows, _) = page(fold_res);
+    assert_eq!(fold_rows.len(), 600);
+    assert!(fold_rows.iter().all(|r| r[1] == Value::I64(1)));
+
+    // 2 & 3. Bottleneck 2 + 3: reverse index scan on items_thread_ord + EXISTS LIMIT 1 early-exit
+    //        must stream Desc without SORT and finish in O(75) work (not O(600*300)).
+    let q_rev = "GET items e WHERE e.thread_id = 't1' AND e.kind = 'assistant_message' AND EXISTS (GET items w WHERE w.thread_id = 't1' AND w.run_id = e.run_id AND w.kind = 'command_execution' AND w.ordinal < e.ordinal SELECT 1) ORDER BY e.ordinal DESC LIMIT 75 SELECT e.ordinal;";
+    let explain = plan(&db, q_rev);
+    assert!(
+        explain.contains("USING items_thread_ord")
+            && explain.contains("STREAM PAGE Desc")
+            && !explain.contains("SORT"),
+        "{explain}"
+    );
+    let rev_res = db
+        .execute_limited(
+            &mut s,
+            &parse_statement(q_rev).unwrap(),
+            &Params::new(),
+            &QueryLimits::new(4 << 20, 4 << 20, 12_000),
+        )
+        .expect("reverse streaming LIMIT 75 + EXISTS early exit must fit O(75) work budget");
+    let expected: Vec<i64> = (526..=600).rev().collect();
+    assert_eq!(numbers(rev_res), expected);
 }
