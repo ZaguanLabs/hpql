@@ -9127,3 +9127,143 @@ fn issues_42_43_fts5_near_proximity_and_cte_probe_join() -> Result<(), Box<dyn s
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue_44_correlated_derived_exists_and_min_max_avg_windows()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #44 Bug 1: Correlated EXISTS over a derived table ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE counts (thread_id TEXT, run_key TEXT, item_count INT, PRIMARY KEY (thread_id, run_key)) WITHOUT ROWID;
+            CREATE TABLE items (id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT);
+            INSERT INTO counts VALUES ('t1', 'r1', 20), ('t1', 'r2', 5);
+            INSERT INTO items VALUES ('i1', 't1', 'r1', 1), ('i2', 't1', 'r2', -1);
+            ",
+        )?;
+
+        let rows = db.query_sql(
+            "SELECT counts.run_key AS run_id
+             FROM counts
+             WHERE counts.thread_id = 't1'
+               AND EXISTS (
+                 SELECT 1
+                 FROM (SELECT run_id, ordinal FROM items WHERE thread_id = 't1') AS item
+                 WHERE item.run_id = counts.run_key AND item.ordinal >= 0
+               )
+             ORDER BY counts.run_key",
+            &params! {},
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap().get::<String>("run_id")?, "r1");
+
+        // Also verify NOT EXISTS and correlated scalar subquery over derived table
+        let not_ex = db.query_sql(
+            "SELECT counts.run_key AS run_id,
+                    (SELECT MAX(item.ordinal)
+                     FROM (SELECT run_id, ordinal FROM items WHERE thread_id = 't1') AS item
+                     WHERE item.run_id = counts.run_key) AS max_ord
+             FROM counts
+             WHERE counts.thread_id = 't1'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM (SELECT run_id, ordinal FROM items WHERE thread_id = 't1') AS item
+                 WHERE item.run_id = counts.run_key AND item.ordinal >= 0
+               )",
+            &params! {},
+        )?;
+        assert_eq!(not_ex.len(), 1);
+        assert_eq!(not_ex.first().unwrap().get::<String>("run_id")?, "r2");
+        assert_eq!(not_ex.first().unwrap().get::<i64>("max_ord")?, -1);
+    }
+
+    // --- Issue #44 Feature 2: MIN, MAX, and AVG window functions ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (id TEXT PRIMARY KEY, run_id TEXT, ord INT, val INT);
+            INSERT INTO t VALUES
+              ('1', 'r1', 10, 10),
+              ('2', 'r1', 20, NULL),
+              ('3', 'r1', 30, 30),
+              ('4', 'r2', 10, 5),
+              ('5', 'r2', 10, 15);
+            ",
+        )?;
+
+        // Running MAX(CASE WHEN ...) OVER (PARTITION BY run_id ORDER BY ord)
+        let segs: Vec<(String, i64)> = db
+            .query_sql(
+                "SELECT id,
+                        MAX(CASE WHEN ord = 10 THEN ord ELSE 0 END) OVER (PARTITION BY run_id ORDER BY ord) AS seg
+                 FROM t
+                 WHERE run_id = 'r1'
+                 ORDER BY ord",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| (r.get::<String>("id").unwrap(), r.get::<i64>("seg").unwrap()))
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                ("1".to_owned(), 10),
+                ("2".to_owned(), 10),
+                ("3".to_owned(), 10),
+            ]
+        );
+
+        // MIN, MAX, AVG across partition-wide, running ORDER BY (with peer ties), and ROWS frames
+        let win = db.query_sql(
+            "SELECT id,
+                    MIN(val) OVER (PARTITION BY run_id) AS part_min,
+                    MAX(val) OVER (PARTITION BY run_id) AS part_max,
+                    AVG(val) OVER (PARTITION BY run_id) AS part_avg,
+                    MIN(val) OVER (PARTITION BY run_id ORDER BY ord) AS run_min,
+                    MAX(val) OVER (PARTITION BY run_id ORDER BY ord) AS run_max,
+                    AVG(val) OVER (PARTITION BY run_id ORDER BY ord) AS run_avg,
+                    MAX(val) OVER (PARTITION BY run_id ORDER BY ord ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS slide_max,
+                    MIN(val) OVER (PARTITION BY run_id ORDER BY ord ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS suf_min
+             FROM t
+             ORDER BY run_id, ord, id",
+            &params! {},
+        )?;
+        assert_eq!(win.len(), 5);
+        let r1_1 = &win.iter().collect::<Vec<_>>()[0];
+        assert_eq!(r1_1.get::<String>("id")?, "1");
+        assert_eq!(r1_1.get::<i64>("part_min")?, 10);
+        assert_eq!(r1_1.get::<i64>("part_max")?, 30);
+        assert!((r1_1.get::<f64>("part_avg")? - 20.0).abs() < 1e-9);
+        assert_eq!(r1_1.get::<i64>("run_min")?, 10);
+        assert_eq!(r1_1.get::<i64>("run_max")?, 10);
+        assert!((r1_1.get::<f64>("run_avg")? - 10.0).abs() < 1e-9);
+        assert_eq!(r1_1.get::<i64>("slide_max")?, 10);
+        assert_eq!(r1_1.get::<i64>("suf_min")?, 10);
+
+        let r1_2 = &win.iter().collect::<Vec<_>>()[1];
+        assert_eq!(r1_2.get::<String>("id")?, "2");
+        assert_eq!(r1_2.get::<i64>("run_max")?, 10);
+        assert!((r1_2.get::<f64>("run_avg")? - 10.0).abs() < 1e-9);
+        assert_eq!(r1_2.get::<i64>("slide_max")?, 10);
+        assert_eq!(r1_2.get::<i64>("suf_min")?, 30);
+
+        let r1_3 = &win.iter().collect::<Vec<_>>()[2];
+        assert_eq!(r1_3.get::<String>("id")?, "3");
+        assert_eq!(r1_3.get::<i64>("run_max")?, 30);
+        assert!((r1_3.get::<f64>("run_avg")? - 20.0).abs() < 1e-9);
+        assert_eq!(r1_3.get::<i64>("slide_max")?, 30);
+        assert_eq!(r1_3.get::<i64>("suf_min")?, 30);
+
+        // Peer-tie check for r2 (both rows have ord = 10 -> default RANGE includes both peers)
+        let r2_4 = &win.iter().collect::<Vec<_>>()[3];
+        assert_eq!(r2_4.get::<String>("id")?, "4");
+        assert_eq!(r2_4.get::<i64>("run_min")?, 5);
+        assert_eq!(r2_4.get::<i64>("run_max")?, 15);
+        assert!((r2_4.get::<f64>("run_avg")? - 10.0).abs() < 1e-9);
+    }
+
+    Ok(())
+}

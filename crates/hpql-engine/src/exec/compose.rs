@@ -86,6 +86,9 @@ enum WindowKind {
     CountStar,
     CountExpr,
     Sum,
+    Avg,
+    Min,
+    Max,
     Lag,
     Lead,
 }
@@ -161,11 +164,19 @@ fn parse_window_func(expr: &Expr) -> Result<ParsedWinFunc<'_>, HpqlError> {
                 message: "COUNT(...) OVER (...) requires `*` or one expression".to_owned(),
             }),
         },
-        "SUM" => match args.as_slice() {
-            [arg] => Ok((WindowKind::Sum, Some(arg), None, None)),
+        op @ ("SUM" | "AVG" | "MIN" | "MAX") => match args.as_slice() {
+            [arg] => {
+                let kind = match op {
+                    "SUM" => WindowKind::Sum,
+                    "AVG" => WindowKind::Avg,
+                    "MIN" => WindowKind::Min,
+                    _ => WindowKind::Max,
+                };
+                Ok((kind, Some(arg), None, None))
+            }
             _ => Err(HpqlError::Syntax {
                 offset: 0,
-                message: "SUM(...) OVER (...) requires one expression".to_owned(),
+                message: format!("{op}(...) OVER (...) requires one expression"),
             }),
         },
         "LAG" => match args.as_slice() {
@@ -189,7 +200,7 @@ fn parse_window_func(expr: &Expr) -> Result<ParsedWinFunc<'_>, HpqlError> {
         _ => Err(HpqlError::Syntax {
             offset: 0,
             message: format!(
-                "unsupported window function `{name}` (supported: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, LAG, LEAD)"
+                "unsupported window function `{name}` (supported: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX, LAG, LEAD)"
             ),
         }),
     }
@@ -576,6 +587,247 @@ impl RunningSum {
     }
 }
 
+#[derive(Default)]
+struct RunningAvg {
+    sum: RunningSum,
+    count: u64,
+}
+
+impl RunningAvg {
+    fn add(&mut self, v: &Value) -> Result<(), HpqlError> {
+        if !matches!(v, Value::Null) {
+            self.sum.add(v)?;
+            self.count += 1;
+        }
+        Ok(())
+    }
+
+    fn to_value(&self) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let sum_f = match self.sum.to_value() {
+            Value::I64(n) => n as f64,
+            Value::F64(f) => f,
+            _ => return Value::Null,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        Value::F64(sum_f / (self.count as f64))
+    }
+}
+
+struct RunningExtremum {
+    best: Option<Value>,
+    is_max: bool,
+}
+
+impl RunningExtremum {
+    const fn new(is_max: bool) -> Self {
+        Self { best: None, is_max }
+    }
+
+    fn add(&mut self, v: &Value) {
+        if matches!(v, Value::Null) {
+            return;
+        }
+        match &self.best {
+            None => self.best = Some(v.clone()),
+            Some(cur) => {
+                let ord = crate::eval::compare_values(v, cur);
+                if (self.is_max && ord.is_gt()) || (!self.is_max && ord.is_lt()) {
+                    self.best = Some(v.clone());
+                }
+            }
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        self.best.clone().unwrap_or(Value::Null)
+    }
+}
+
+fn eval_window_avg(
+    rows: &[RowMap],
+    entries: &[(usize, Vec<Value>)],
+    arg: &Expr,
+    over: &WindowSpec,
+    params: &Params,
+    computed: &mut Vec<(usize, Value)>,
+) -> Result<(), HpqlError> {
+    if let Some(frame) = over.frame {
+        match (frame.start, frame.end) {
+            (WindowFrameBound::UnboundedPreceding, WindowFrameBound::CurrentRow) => {
+                let mut acc = RunningAvg::default();
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v)?;
+                    computed.push((*row_idx, acc.to_value()));
+                }
+            }
+            (WindowFrameBound::UnboundedPreceding, WindowFrameBound::UnboundedFollowing) => {
+                let mut acc = RunningAvg::default();
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v)?;
+                }
+                let total = acc.to_value();
+                for (row_idx, _) in entries {
+                    computed.push((*row_idx, total.clone()));
+                }
+            }
+            (WindowFrameBound::CurrentRow, WindowFrameBound::UnboundedFollowing) => {
+                let mut acc = RunningAvg::default();
+                let mut suffix = Vec::with_capacity(entries.len());
+                for (row_idx, _) in entries.iter().rev() {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v)?;
+                    suffix.push((*row_idx, acc.to_value()));
+                }
+                computed.extend(suffix.into_iter().rev());
+            }
+            _ => {
+                let mut vals = Vec::with_capacity(entries.len());
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    charge(size_of::<Value>() + heap_bytes(&v), 1)?;
+                    vals.push(v);
+                }
+                for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                    let mut acc = RunningAvg::default();
+                    if let Some(range) = resolve_rows_frame(pos, entries.len(), frame) {
+                        for val in &vals[range] {
+                            charge(0, 1)?;
+                            acc.add(val)?;
+                        }
+                    }
+                    computed.push((*row_idx, acc.to_value()));
+                }
+            }
+        }
+    } else if over.order_by.is_empty() {
+        let mut acc = RunningAvg::default();
+        for (row_idx, _) in entries {
+            let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+            acc.add(&v)?;
+        }
+        let total = acc.to_value();
+        for (row_idx, _) in entries {
+            computed.push((*row_idx, total.clone()));
+        }
+    } else {
+        let mut acc = RunningAvg::default();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && order_keys_equal(&entries[j].1, &entries[i].1) {
+                j += 1;
+            }
+            for (row_idx, _) in &entries[i..j] {
+                let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                acc.add(&v)?;
+            }
+            let cur = acc.to_value();
+            for (row_idx, _) in &entries[i..j] {
+                computed.push((*row_idx, cur.clone()));
+            }
+            i = j;
+        }
+    }
+    Ok(())
+}
+
+fn eval_window_extremum(
+    rows: &[RowMap],
+    entries: &[(usize, Vec<Value>)],
+    arg: &Expr,
+    over: &WindowSpec,
+    is_max: bool,
+    params: &Params,
+    computed: &mut Vec<(usize, Value)>,
+) -> Result<(), HpqlError> {
+    if let Some(frame) = over.frame {
+        match (frame.start, frame.end) {
+            (WindowFrameBound::UnboundedPreceding, WindowFrameBound::CurrentRow) => {
+                let mut acc = RunningExtremum::new(is_max);
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v);
+                    computed.push((*row_idx, acc.to_value()));
+                }
+            }
+            (WindowFrameBound::UnboundedPreceding, WindowFrameBound::UnboundedFollowing) => {
+                let mut acc = RunningExtremum::new(is_max);
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v);
+                }
+                let best = acc.to_value();
+                for (row_idx, _) in entries {
+                    computed.push((*row_idx, best.clone()));
+                }
+            }
+            (WindowFrameBound::CurrentRow, WindowFrameBound::UnboundedFollowing) => {
+                let mut acc = RunningExtremum::new(is_max);
+                let mut suffix = Vec::with_capacity(entries.len());
+                for (row_idx, _) in entries.iter().rev() {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    acc.add(&v);
+                    suffix.push((*row_idx, acc.to_value()));
+                }
+                computed.extend(suffix.into_iter().rev());
+            }
+            _ => {
+                let mut vals = Vec::with_capacity(entries.len());
+                for (row_idx, _) in entries {
+                    let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                    charge(size_of::<Value>() + heap_bytes(&v), 1)?;
+                    vals.push(v);
+                }
+                for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                    let mut acc = RunningExtremum::new(is_max);
+                    if let Some(range) = resolve_rows_frame(pos, entries.len(), frame) {
+                        for val in &vals[range] {
+                            charge(0, 1)?;
+                            acc.add(val);
+                        }
+                    }
+                    computed.push((*row_idx, acc.to_value()));
+                }
+            }
+        }
+    } else if over.order_by.is_empty() {
+        let mut acc = RunningExtremum::new(is_max);
+        for (row_idx, _) in entries {
+            let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+            acc.add(&v);
+        }
+        let best = acc.to_value();
+        for (row_idx, _) in entries {
+            computed.push((*row_idx, best.clone()));
+        }
+    } else {
+        let mut acc = RunningExtremum::new(is_max);
+        let mut i = 0usize;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && order_keys_equal(&entries[j].1, &entries[i].1) {
+                j += 1;
+            }
+            for (row_idx, _) in &entries[i..j] {
+                let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
+                acc.add(&v);
+            }
+            let cur = acc.to_value();
+            for (row_idx, _) in &entries[i..j] {
+                computed.push((*row_idx, cur.clone()));
+            }
+            i = j;
+        }
+    }
+    Ok(())
+}
+
 fn order_keys_equal(a: &[Value], b: &[Value]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
@@ -933,6 +1185,22 @@ pub(super) fn evaluate_windows(
                             i = j;
                         }
                     }
+                }
+                WindowKind::Avg => {
+                    let arg = plan.arg.expect("AVG requires arg");
+                    eval_window_avg(rows, &entries, arg, plan.over, params, &mut computed)?;
+                }
+                WindowKind::Min | WindowKind::Max => {
+                    let arg = plan.arg.expect("MIN/MAX requires arg");
+                    eval_window_extremum(
+                        rows,
+                        &entries,
+                        arg,
+                        plan.over,
+                        plan.kind == WindowKind::Max,
+                        params,
+                        &mut computed,
+                    )?;
                 }
                 WindowKind::Lag | WindowKind::Lead => {
                     let arg = plan.arg.expect("LAG/LEAD requires arg");

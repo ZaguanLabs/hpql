@@ -1430,4 +1430,51 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issue #44: correlated EXISTS over derived tables and MIN/MAX/AVG window functions', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // Bug 1: Correlated EXISTS over a derived table
+    db.executeSqlBatch(`
+      CREATE TABLE counts (thread_id TEXT, run_key TEXT, item_count INT, PRIMARY KEY (thread_id, run_key)) WITHOUT ROWID;
+      CREATE TABLE items (id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INT);
+      INSERT INTO counts VALUES ('t1', 'r1', 20);
+      INSERT INTO items VALUES ('i1', 't1', 'r1', 1);
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT counts.run_key AS run_id
+        FROM counts
+        WHERE counts.thread_id = 't1'
+          AND EXISTS (
+            SELECT 1
+            FROM (SELECT run_id, ordinal FROM items WHERE thread_id = 't1') AS item
+            WHERE item.run_id = counts.run_key AND item.ordinal >= 0
+          )
+      `),
+      [{ run_id: 'r1' }]
+    );
+
+    // Feature 2: MIN, MAX, AVG window functions
+    db.executeSqlBatch(`
+      CREATE TABLE tw (id TEXT PRIMARY KEY, run_id TEXT, ord INT);
+      INSERT INTO tw VALUES ('1', 'r1', 10), ('2', 'r1', 20);
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT id,
+          MAX(CASE WHEN ord = 10 THEN ord ELSE 0 END) OVER (PARTITION BY run_id ORDER BY ord) AS seg,
+          MIN(ord) OVER (PARTITION BY run_id ORDER BY ord) AS min_ord,
+          AVG(ord) OVER (PARTITION BY run_id ORDER BY ord) AS avg_ord
+        FROM tw
+        ORDER BY ord
+      `),
+      [
+        { id: '1', seg: 10, min_ord: 10, avg_ord: 10 },
+        { id: '2', seg: 10, min_ord: 10, avg_ord: 15 },
+      ]
+    );
+
+    db.close();
+  });
 });

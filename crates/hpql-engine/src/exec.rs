@@ -7994,7 +7994,8 @@ impl Engine {
                 hint_ref,
             )?;
             let needs_general_cte = source.counters.is_empty()
-                && (!q.joins.is_empty()
+                && (outer_row.is_some()
+                    || !q.joins.is_empty()
                     || q.filter.as_ref().is_some_and(expr_has_subquery)
                     || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
                     || q.select.iter().any(|item| {
