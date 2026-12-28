@@ -1891,8 +1891,28 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
+    fn is_dml_alias_candidate(&self) -> bool {
+        let Some(tok) = self.peek() else {
+            return false;
+        };
+        let s = match &tok.kind {
+            TokenKind::QuotedIdent(_) => return true,
+            TokenKind::Ident(s) => s,
+            _ => return false,
+        };
+        !matches!(
+            s.to_ascii_uppercase().as_str(),
+            "SCAN" | "WHERE" | "SET" | "RETURN" | "RETURNING"
+        )
+    }
+
     fn parse_update(&mut self) -> Result<UpdateQuery, HpqlError> {
         let table = self.expect_ident()?;
+        let alias = if self.eat_kw("AS") || self.is_dml_alias_candidate() {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
         let allow_scan = self.eat_kw("SCAN");
         self.expect_kw("WHERE")?;
         let filter = self.parse_expr()?;
@@ -1916,6 +1936,7 @@ impl<'a> Parser<'a> {
             with_recursive: false,
             ctes: Vec::new(),
             table,
+            alias,
             allow_scan,
             filter,
             assignments,
@@ -1925,6 +1946,11 @@ impl<'a> Parser<'a> {
 
     fn parse_delete(&mut self) -> Result<DeleteQuery, HpqlError> {
         let table = self.expect_ident()?;
+        let alias = if self.eat_kw("AS") || self.is_dml_alias_candidate() {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
         let allow_scan = self.eat_kw("SCAN");
         self.expect_kw("WHERE")?;
         let filter = self.parse_expr()?;
@@ -1937,6 +1963,7 @@ impl<'a> Parser<'a> {
             with_recursive: false,
             ctes: Vec::new(),
             table,
+            alias,
             allow_scan,
             filter,
             returning,

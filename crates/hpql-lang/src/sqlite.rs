@@ -413,14 +413,12 @@ fn first_keyword(s: &str) -> &str {
 
 fn strip_kw_prefix<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     let s = s.trim_start();
-    if s.len() < kw.len() {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    if bytes.len() < kw_bytes.len() || !bytes[..kw_bytes.len()].eq_ignore_ascii_case(kw_bytes) {
         return None;
     }
-    let head = &s[..kw.len()];
-    if !head.eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let rest = &s[kw.len()..];
+    let rest = &s[kw_bytes.len()..];
     if rest
         .as_bytes()
         .first()
@@ -2141,6 +2139,21 @@ fn rewrite_excluded_refs(s: &str) -> String {
     out
 }
 
+fn split_dml_table_and_alias(spec: &str) -> Result<(String, Option<String>), HpqlError> {
+    let trimmed = spec.trim();
+    let (table_tok, rem) = take_ident_token(trimmed)?;
+    let table = quote_hpql_ident(table_tok);
+    let rem = rem.trim_start();
+    let rem = strip_kw_prefix(rem, "AS").map_or(rem, str::trim_start);
+    let alias = if rem.is_empty() {
+        None
+    } else {
+        let (alias_tok, _) = take_ident_token(rem)?;
+        Some(quote_hpql_ident(alias_tok))
+    };
+    Ok((table, alias))
+}
+
 fn translate_update(sql: &str) -> Result<SqlitePlan, HpqlError> {
     let mut rest = strip_kw_prefix(sql, "UPDATE")
         .ok_or_else(|| HpqlError::Syntax {
@@ -2158,9 +2171,7 @@ fn translate_update(sql: &str) -> Result<SqlitePlan, HpqlError> {
         offset: 0,
         message: "expected SET in UPDATE".to_owned(),
     })?;
-    let table_spec = rest[..set_pos].trim();
-    let table_tok = table_spec.split_whitespace().next().unwrap_or(table_spec);
-    let table = quote_hpql_ident(table_tok);
+    let (table, alias) = split_dml_table_and_alias(&rest[..set_pos])?;
 
     let after_set = rest[set_pos + 3..].trim();
     let returning_pos = find_top_level_kw(after_set, "RETURNING");
@@ -2175,7 +2186,8 @@ fn translate_update(sql: &str) -> Result<SqlitePlan, HpqlError> {
 
     let set_hpql = rewrite_subqueries_in_expr(set_clause)?;
     let where_hpql = rewrite_subqueries_in_expr(where_clause)?;
-    let mut out = format!("UPDATE {table} SCAN WHERE {where_hpql} SET {set_hpql}");
+    let alias_sql = alias.map_or_else(String::new, |a| format!(" AS {a}"));
+    let mut out = format!("UPDATE {table}{alias_sql} SCAN WHERE {where_hpql} SET {set_hpql}");
     if let Some(ret) = returning_clause {
         let ret_hpql = rewrite_subqueries_in_expr(ret)?;
         let _ = write!(out, " RETURN {ret_hpql}");
@@ -2203,10 +2215,10 @@ fn translate_delete(sql: &str) -> Result<SqlitePlan, HpqlError> {
         Some(wp) => (before_ret[..wp].trim(), before_ret[wp + 5..].trim()),
         None => (before_ret.trim(), "true"),
     };
-    let table_tok = table_spec.split_whitespace().next().unwrap_or(table_spec);
-    let table = quote_hpql_ident(table_tok);
+    let (table, alias) = split_dml_table_and_alias(table_spec)?;
     let where_hpql = rewrite_subqueries_in_expr(where_clause)?;
-    let mut out = format!("DELETE {table} SCAN WHERE {where_hpql}");
+    let alias_sql = alias.map_or_else(String::new, |a| format!(" AS {a}"));
+    let mut out = format!("DELETE {table}{alias_sql} SCAN WHERE {where_hpql}");
     if let Some(ret) = returning_clause {
         let ret_hpql = rewrite_subqueries_in_expr(ret)?;
         let _ = write!(out, " RETURN {ret_hpql}");
@@ -2692,7 +2704,7 @@ fn translate_create_trigger(
     let after_begin = rest[begin_pos + 5..].trim();
     // Strip trailing `END`
     let body_raw = if after_begin.len() >= 3
-        && after_begin[after_begin.len() - 3..].eq_ignore_ascii_case("END")
+        && after_begin.as_bytes()[after_begin.len() - 3..].eq_ignore_ascii_case(b"END")
     {
         after_begin[..after_begin.len() - 3].trim()
     } else {

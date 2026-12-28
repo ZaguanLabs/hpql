@@ -19,18 +19,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const RAISE_IGNORE_SENTINEL: &str = "\0__hpql_trigger_raise_ignore__\0";
 
 thread_local! {
-    static SESSION_DML_STATE: Cell<(u64, i64, u64)> = const { Cell::new((0, 0, 0)) };
+    static SESSION_DML_STATE: Cell<(u64, i64, u64, bool)> = const { Cell::new((0, 0, 0, false)) };
 }
 
-/// Scoped RAII guard exposing a session's `changes()`, `last_insert_rowid()`, and
-/// `total_changes()` counters to expression evaluation for the duration of a statement.
+/// Scoped RAII guard exposing a session's `changes()`, `last_insert_rowid()`,
+/// `total_changes()`, and `SQLite` compatibility mode flag to expression evaluation.
 pub(crate) struct SessionDmlGuard {
-    prev: (u64, i64, u64),
+    prev: (u64, i64, u64, bool),
 }
 
 impl SessionDmlGuard {
-    pub(crate) fn enter(changes: u64, last_insert_rowid: i64, total_changes: u64) -> Self {
-        let prev = SESSION_DML_STATE.replace((changes, last_insert_rowid, total_changes));
+    pub(crate) fn enter(
+        changes: u64,
+        last_insert_rowid: i64,
+        total_changes: u64,
+        sqlite_mode: bool,
+    ) -> Self {
+        let prev =
+            SESSION_DML_STATE.replace((changes, last_insert_rowid, total_changes, sqlite_mode));
         Self { prev }
     }
 }
@@ -41,8 +47,17 @@ impl Drop for SessionDmlGuard {
     }
 }
 
-pub(crate) fn update_session_dml_state(changes: u64, last_insert_rowid: i64, total_changes: u64) {
-    SESSION_DML_STATE.set((changes, last_insert_rowid, total_changes));
+pub(crate) fn update_session_dml_state(
+    changes: u64,
+    last_insert_rowid: i64,
+    total_changes: u64,
+    sqlite_mode: bool,
+) {
+    SESSION_DML_STATE.set((changes, last_insert_rowid, total_changes, sqlite_mode));
+}
+
+pub(super) fn is_sqlite_mode() -> bool {
+    SESSION_DML_STATE.get().3
 }
 
 use hpql_core::budget::charge;
@@ -230,7 +245,7 @@ where
     eval_in_list_collated(lhs, list, negated, false, eval)
 }
 
-fn eval_in_list_collated<F>(
+pub(crate) fn eval_in_list_collated<F>(
     lhs: &Value,
     list: &[Expr],
     negated: bool,
@@ -868,15 +883,15 @@ fn eval_func(
             eval_scalar_min_max(name.eq_ignore_ascii_case("min"), args, row, params)
         }
         "changes" if args.is_empty() => {
-            let (changes, _, _) = SESSION_DML_STATE.get();
+            let (changes, _, _, _) = SESSION_DML_STATE.get();
             Ok(Value::I64(i64::try_from(changes).unwrap_or(i64::MAX)))
         }
         "total_changes" if args.is_empty() => {
-            let (_, _, total) = SESSION_DML_STATE.get();
+            let (_, _, total, _) = SESSION_DML_STATE.get();
             Ok(Value::I64(i64::try_from(total).unwrap_or(i64::MAX)))
         }
         "last_insert_rowid" if args.is_empty() => {
-            let (_, rowid, _) = SESSION_DML_STATE.get();
+            let (_, rowid, _, _) = SESSION_DML_STATE.get();
             Ok(Value::I64(rowid))
         }
         "raise" => eval_raise(args, row, params),

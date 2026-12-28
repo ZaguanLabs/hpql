@@ -1679,6 +1679,7 @@ impl Engine {
             session.last_changes,
             session.last_insert_rowid.unwrap_or(0),
             session.total_changes,
+            session.sqlite_mode,
         );
 
         if let Some(tx) = &session.tx
@@ -2341,6 +2342,7 @@ impl Engine {
                 session.last_changes,
                 session.last_insert_rowid.unwrap_or(0),
                 session.total_changes,
+                session.sqlite_mode,
             );
         }
     }
@@ -2379,9 +2381,9 @@ impl Engine {
         };
         let limit = if let Some(lim_expr) = tf.args.get(2) {
             match eval_expr(lim_expr, outer_row, params)? {
-                Value::I64(n) if n >= 0 => usize::try_from(n).unwrap_or(10_000),
-                Value::I32(n) if n >= 0 => usize::try_from(n).unwrap_or(10_000),
-                Value::I64(_) | Value::I32(_) | Value::Null => 10_000,
+                Value::I64(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                Value::I32(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                Value::I64(_) | Value::I32(_) | Value::Null => usize::MAX,
                 other => {
                     return Err(HpqlError::TypeMismatch {
                         expected: "integer limit".to_owned(),
@@ -2390,7 +2392,7 @@ impl Engine {
                 }
             }
         } else {
-            10_000
+            usize::MAX
         };
         let (mut cols, hits) = self.fts_search_rows_in_session(
             session,
@@ -4874,7 +4876,8 @@ impl Engine {
                         near_clause.column, near_clause.column
                     ),
                 })?;
-            let source = Self::relational_access(table, outer, filter, get, true, strict, params)?;
+            let source =
+                Self::relational_access(table, outer, filter, get, None, true, strict, params)?;
             let packed = filter.is_none()
                 && table.ttl_column.is_none()
                 && outer.is_none()
@@ -4896,7 +4899,7 @@ impl Engine {
             });
         }
 
-        Self::relational_access(table, outer, filter, get, allow_scan, strict, params)
+        Self::relational_access(table, outer, filter, get, None, allow_scan, strict, params)
     }
 
     fn plan_composite_pk_access(
@@ -4974,16 +4977,18 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn relational_access(
         table: &TableDef,
         outer: Option<&RowMap>,
         filter: Option<&Expr>,
         get: Option<&GetQuery>,
+        table_alias: Option<&str>,
         allow_scan: bool,
         strict: bool,
         params: &Params,
     ) -> Result<AccessPlan, HpqlError> {
-        let alias = get.and_then(|query| query.alias.as_deref());
+        let alias = table_alias.or_else(|| get.and_then(|query| query.alias.as_deref()));
         let pk_cols = Self::pk_cols(table)?;
         let pk_col = pk_cols[0];
         let is_composite_pk = pk_cols.len() > 1;
@@ -7579,10 +7584,16 @@ impl Engine {
         updates: &[(String, Expr)],
         params: &Params,
     ) -> Result<RowMap, HpqlError> {
+        let mut eval_old = old.clone();
+        if tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
+            attach_rowid_alias(tbl, &mut eval_old);
+        }
+        qualify_base_rows(std::slice::from_mut(&mut eval_old), &tbl.name, None, None)?;
         let mut merged = old.clone();
         for (col_name, expr) in updates {
-            // VALUES(col) anywhere on the right of an upsert assignment refers to
-            // this tuple's coerced value, even after earlier assignments.
+            // Standard SQL / SQLite evaluate all DO UPDATE SET RHS expressions against the
+            // pre-update existing row (`eval_old`), while `VALUES(col)` (`excluded.col`) refers
+            // to this tuple's incoming coerced value.
             let val = if let Expr::FuncCall {
                 name,
                 args,
@@ -7602,9 +7613,9 @@ impl Engine {
                 let mut local_params = params.clone();
                 let mut next_id = 0usize;
                 let bound = bind_conflict_values(expr, incoming, &mut local_params, &mut next_id)?;
-                eval_expr(&bound, Some(&merged), &local_params)?
+                eval_expr(&bound, Some(&eval_old), &local_params)?
             } else {
-                eval_expr(expr, Some(&merged), params)?
+                eval_expr(expr, Some(&eval_old), params)?
             };
             let col_def = tbl
                 .columns
@@ -9170,9 +9181,7 @@ impl Engine {
                 )?;
                 Ok(as_tribool(&eval_binary_values(&l, *op, &r)?))
             }
-            Expr::FuncCall { .. } | Expr::Case { .. } | Expr::ScalarSubquery(_)
-                if expr_has_subquery(expr) =>
-            {
+            _ if expr_has_subquery(expr) => {
                 Ok(as_tribool(&self.eval_expr_with_subquery_and_ctes(
                     session, expr, row, params, allow_scan, cache, ctes,
                 )?))
@@ -9421,6 +9430,33 @@ impl Engine {
                 .eval_expr_with_subquery_and_ctes(
                     session, inner, row, params, allow_scan, cache, ctes,
                 ),
+            Expr::InList {
+                expr: lhs_expr,
+                list,
+                negated,
+            } if expr_has_subquery(expr) => {
+                let nocase = matches!(lhs_expr.as_ref(), Expr::Collate { nocase: true, .. });
+                let lhs = self.eval_expr_with_subquery_and_ctes(
+                    session,
+                    lhs_expr,
+                    row,
+                    params,
+                    allow_scan,
+                    cache.as_deref_mut(),
+                    ctes,
+                )?;
+                crate::eval::eval_in_list_collated(&lhs, list, *negated, nocase, &mut |item| {
+                    self.eval_expr_with_subquery_and_ctes(
+                        session,
+                        item,
+                        row,
+                        params,
+                        allow_scan,
+                        cache.as_deref_mut(),
+                        ctes,
+                    )
+                })
+            }
             Expr::IsNull {
                 expr: inner,
                 negated,
@@ -9812,16 +9848,18 @@ impl Engine {
                 &CteEnv::new(),
             )?
         };
-        let plan = Self::plan_access(
+        let plan = Self::relational_access(
             &tbl,
             None,
             Some(&q.filter),
             None,
+            q.alias.as_deref(),
             q.allow_scan,
             session.strict_indexes,
             params,
         )?;
         if q.ctes.is_empty()
+            && q.alias.is_none()
             && !session.has_pending_catalog()
             && let Some(fast) = self.try_exec_fast_update(session, &tbl, q, &plan, params)?
         {
@@ -9846,7 +9884,7 @@ impl Engine {
         // Phase 1: Evaluate WHERE against the pre-mutation snapshot (sharing a SubqueryCache)
         // before applying any row writes, preventing UPDATE Halloween anomalies on self-referencing
         // subqueries (e.g. `WHERE id = (SELECT id FROM same_table ... LIMIT 1)`).
-        let matched_rows: Vec<RowMap> = if filter_has_subq {
+        let matched_rows: Vec<RowMap> = if filter_has_subq || q.alias.is_some() {
             let mut sub_cache = subquery::SubqueryCache::default();
             let mut kept = Vec::new();
             for old in candidates {
@@ -9854,7 +9892,12 @@ impl Engine {
                 if need_int_pk_rowid {
                     attach_rowid_alias(&tbl, &mut eval_row);
                 }
-                qualify_base_rows(std::slice::from_mut(&mut eval_row), &tbl.name, None, None)?;
+                qualify_base_rows(
+                    std::slice::from_mut(&mut eval_row),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                )?;
                 if self.eval_filter_with_ctes(
                     session,
                     &tbl,
@@ -9862,7 +9905,7 @@ impl Engine {
                     &eval_row,
                     params,
                     q.allow_scan,
-                    Some(&mut sub_cache),
+                    filter_has_subq.then_some(&mut sub_cache),
                     &ctes,
                 )? {
                     kept.push(old);
@@ -10003,15 +10046,17 @@ impl Engine {
                     attach_rowid_alias(&tbl, r);
                 }
             }
-            if q.returning.iter().any(
-                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
-            ) {
-                qualify_base_rows(&mut updated_rows, &tbl.name, None, None)?;
+            if q.alias.is_some()
+                || q.returning.iter().any(
+                    |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+                )
+            {
+                qualify_base_rows(&mut updated_rows, &tbl.name, q.alias.as_deref(), None)?;
             }
             let (columns, projected) = self.project_rows(
                 session,
                 &tbl,
-                None,
+                q.alias.as_deref(),
                 &[],
                 &updated_rows,
                 &q.returning,
@@ -10038,6 +10083,27 @@ impl Engine {
         params: &Params,
         ctes: &CteEnv,
     ) -> Result<(RowMap, Option<i64>), HpqlError> {
+        let need_int_pk_rowid =
+            tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some();
+        let any_subq = q.assignments.iter().any(|(_, e)| expr_has_subquery(e));
+        let eval_old_owned = if q.alias.is_some() || need_int_pk_rowid || any_subq {
+            charge(row_bytes(old), 1)?;
+            let mut qualified = old.clone();
+            if need_int_pk_rowid {
+                attach_rowid_alias(tbl, &mut qualified);
+            }
+            qualify_base_rows(
+                std::slice::from_mut(&mut qualified),
+                &tbl.name,
+                q.alias.as_deref(),
+                None,
+            )?;
+            Some(qualified)
+        } else {
+            None
+        };
+        let eval_old = eval_old_owned.as_ref().unwrap_or(old);
+
         let mut new_row = old.clone();
         let mut last_insert_id = None;
         for (col_name, expr) in &q.assignments {
@@ -10046,8 +10112,8 @@ impl Engine {
                 .iter()
                 .find(|c| &c.name == col_name)
                 .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
-            // Return the ID from the same atomic update that advanced the
-            // sequence. A separate read can observe a different writer.
+            // Standard SQL / SQLite evaluate all SET RHS expressions against the pre-update row
+            // (`eval_old`) rather than observing sequential mutations from earlier SET clauses.
             let val = if let Expr::FuncCall {
                 name,
                 distinct: false,
@@ -10056,7 +10122,7 @@ impl Engine {
                 && name.eq_ignore_ascii_case("last_insert_id")
                 && let [arg] = args.as_slice()
             {
-                let id = match eval_expr(arg, Some(&new_row), params)? {
+                let id = match eval_expr(arg, Some(eval_old), params)? {
                     Value::I64(n) if n >= 0 => n,
                     Value::I32(n) if n >= 0 => i64::from(n),
                     _ => {
@@ -10069,22 +10135,17 @@ impl Engine {
                 last_insert_id = Some(id);
                 Value::I64(id)
             } else if expr_has_subquery(expr) {
-                // Qualify the outer columns separately. They must never be
-                // written to the row, and the query must see staged changes.
-                charge(row_bytes(&new_row), 1)?;
-                let mut outer = new_row.clone();
-                qualify_base_rows(std::slice::from_mut(&mut outer), &tbl.name, None, None)?;
                 self.eval_expr_with_subquery_and_ctes(
                     session,
                     expr,
-                    &outer,
+                    eval_old,
                     params,
                     q.allow_scan,
                     None,
                     ctes,
                 )?
             } else {
-                eval_expr(expr, Some(&new_row), params)?
+                eval_expr(expr, Some(eval_old), params)?
             };
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
             new_row.insert(col_name.clone(), coerced);
@@ -10924,17 +10985,19 @@ impl Engine {
                 &CteEnv::new(),
             )?
         };
-        let plan = Self::plan_access(
+        let plan = Self::relational_access(
             &tbl,
             None,
             Some(&q.filter),
             None,
+            q.alias.as_deref(),
             q.allow_scan,
             session.strict_indexes,
             params,
         )?;
 
         if q.ctes.is_empty()
+            && q.alias.is_none()
             && !session.has_pending_catalog()
             && let Some(fast) = self.try_exec_fast_delete(session, &tbl, q, &plan, params)?
         {
@@ -10957,7 +11020,7 @@ impl Engine {
             tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some();
 
         // Phase 1: Evaluate WHERE against the pre-delete snapshot before mutating any row.
-        let matched_rows: Vec<RowMap> = if filter_has_subq {
+        let matched_rows: Vec<RowMap> = if filter_has_subq || q.alias.is_some() {
             let mut sub_cache = subquery::SubqueryCache::default();
             let mut kept = Vec::new();
             for row in candidates {
@@ -10965,7 +11028,12 @@ impl Engine {
                 if need_int_pk_rowid {
                     attach_rowid_alias(&tbl, &mut eval_row);
                 }
-                qualify_base_rows(std::slice::from_mut(&mut eval_row), &tbl.name, None, None)?;
+                qualify_base_rows(
+                    std::slice::from_mut(&mut eval_row),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                )?;
                 if self.eval_filter_with_ctes(
                     session,
                     &tbl,
@@ -10973,7 +11041,7 @@ impl Engine {
                     &eval_row,
                     params,
                     q.allow_scan,
-                    Some(&mut sub_cache),
+                    filter_has_subq.then_some(&mut sub_cache),
                     &ctes,
                 )? {
                     kept.push(row);
@@ -11067,15 +11135,17 @@ impl Engine {
                     attach_rowid_alias(&tbl, r);
                 }
             }
-            if q.returning.iter().any(
-                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
-            ) {
-                qualify_base_rows(&mut deleted, &tbl.name, None, None)?;
+            if q.alias.is_some()
+                || q.returning.iter().any(
+                    |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+                )
+            {
+                qualify_base_rows(&mut deleted, &tbl.name, q.alias.as_deref(), None)?;
             }
             let (columns, projected) = self.project_rows(
                 session,
                 &tbl,
-                None,
+                q.alias.as_deref(),
                 &[],
                 &deleted,
                 &q.returning,

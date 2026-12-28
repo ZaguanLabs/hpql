@@ -571,7 +571,15 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
         ("cast_text", [v]) => return Ok(Value::Str(value_to_text(v)?)),
         ("cast_blob", [v]) => return cast_blob(v),
         ("cast_numeric", [v]) => return cast_numeric(v),
-        ("length" | "octet_length", [Value::Str(s) | Value::Json(s)]) => s.len(),
+        ("octet_length", [Value::Str(s) | Value::Json(s)]) => s.len(),
+        ("length", [Value::Str(s) | Value::Json(s)]) => {
+            if super::is_sqlite_mode() {
+                charge(0, 1 + s.len() / 64)?;
+                s.chars().count()
+            } else {
+                s.len()
+            }
+        }
         ("char_length" | "character_length", [Value::Str(s) | Value::Json(s)]) => {
             charge(0, 1 + s.len() / 64)?;
             s.chars().count()
@@ -579,6 +587,15 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
         ("length" | "octet_length" | "char_length" | "character_length", [Value::Bytes(b)]) => {
             b.len()
         }
+        ("length" | "char_length" | "character_length", [v]) => {
+            let text = value_to_text(v)?;
+            if name == "length" && !super::is_sqlite_mode() {
+                text.len()
+            } else {
+                text.chars().count()
+            }
+        }
+        ("octet_length", [v]) => value_to_text(v)?.len(),
         ("substring" | "substr", [Value::Str(s), pos]) => {
             return substring(s, integer(pos)?, i64::MAX);
         }

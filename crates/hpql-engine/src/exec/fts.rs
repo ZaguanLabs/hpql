@@ -1999,7 +1999,7 @@ impl Engine {
                 cursors.push(hpql_storage::open_point_cursor(view, fts_tbl)?);
             }
             let mut probe_key = Vec::with_capacity(72);
-            let mut hits = Vec::with_capacity(options.limit);
+            let mut hits = Vec::with_capacity(options.limit.min(1024));
 
             view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
                 if k.len() < 9 || v.len() < 4 {
@@ -2378,7 +2378,7 @@ impl Engine {
                 cursors.push(hpql_storage::open_point_cursor(view, fts_tbl)?);
             }
             let mut probe_key = Vec::with_capacity(96);
-            let mut hits = Vec::with_capacity(options.limit);
+            let mut hits = Vec::with_capacity(options.limit.min(1024));
 
             view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
                 if v.len() < 4 || k.len() <= prefix0.len() {

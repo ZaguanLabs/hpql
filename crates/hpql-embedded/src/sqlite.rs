@@ -697,7 +697,7 @@ impl Database {
                         match params.get(pname) {
                             Some(Value::I64(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
                             Some(Value::I32(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
-                            Some(Value::I64(_) | Value::I32(_)) => 10_000,
+                            Some(Value::I64(_) | Value::I32(_)) => usize::MAX,
                             _ => {
                                 return Err(HpqlError::TypeMismatch {
                                     expected: "integer".to_owned(),
@@ -1052,7 +1052,11 @@ impl Database {
         mem.last_changes.store(lc, Ordering::Relaxed);
         mem.total_changes.store(tc, Ordering::Relaxed);
         mem.last_insert_rowid.store(lid, Ordering::Relaxed);
-        mem.execute(&adjusted, params).map(normalize_sqlite_outcome)
+        let mut mem_sess = mem.new_sqlite_session();
+        mem.engine()?
+            .execute_str(&mut mem_sess, &adjusted, params)
+            .map(map_query_result)
+            .map(normalize_sqlite_outcome)
     }
 
     fn exec_fts5_match_query(

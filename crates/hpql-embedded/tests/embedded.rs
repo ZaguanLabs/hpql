@@ -8785,3 +8785,168 @@ fn issues_36_37_38_39_halloween_partial_bool_idx_probe_join_and_sqlite_parity()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_40_41_utf8_set_snapshot_dml_alias_length_fts_and_derived_in_subquery()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #41 Bug 1: UTF-8 non-ASCII literal in strip_kw_prefix must never panic ---
+    {
+        let db = Database::in_memory()?;
+        let rows = db.query_sql("SELECT 'RÉSUMÉ ÇA' GLOB '*[rR]*' AS m", &params! {})?;
+        assert_eq!(rows.first().unwrap().get::<i64>("m")?, 1);
+        let rows2 = db.query_sql("SELECT '日本語テスト' AS s", &params! {})?;
+        assert_eq!(rows2.first().unwrap().get::<String>("s")?, "日本語テスト");
+    }
+
+    // --- Issue #41 Bug 2: UPDATE SET and ON CONFLICT DO UPDATE SET evaluate against pre-UPDATE row ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql(
+            "CREATE TABLE t (id TEXT PRIMARY KEY, a INT, b INT)",
+            &params! {},
+        )?;
+        db.execute_sql("INSERT INTO t VALUES ('1', 10, 20)", &params! {})?;
+        let r = db.query_sql(
+            "UPDATE t SET a = 99, b = a WHERE id = '1' RETURNING a, b",
+            &params! {},
+        )?;
+        assert_eq!(r.first().unwrap().get::<i64>("a")?, 99);
+        assert_eq!(r.first().unwrap().get::<i64>("b")?, 10);
+
+        // Classic column swap: SET a = b, b = a
+        let swapped = db.query_sql(
+            "UPDATE t SET a = b, b = a WHERE id = '1' RETURNING a, b",
+            &params! {},
+        )?;
+        assert_eq!(swapped.first().unwrap().get::<i64>("a")?, 10);
+        assert_eq!(swapped.first().unwrap().get::<i64>("b")?, 99);
+
+        // ON CONFLICT DO UPDATE evaluates all RHS against pre-UPDATE row
+        db.execute_sql(
+            "CREATE TABLE u (id TEXT PRIMARY KEY, proj TEXT, tid TEXT)",
+            &params! {},
+        )?;
+        db.execute_sql("INSERT INTO u VALUES ('1', 'p1', 'th1')", &params! {})?;
+        let upserted = db.query_sql(
+            "INSERT INTO u VALUES ('1', 'p2', NULL)
+             ON CONFLICT (id) DO UPDATE SET
+               proj = excluded.proj,
+               tid = CASE WHEN excluded.proj != u.proj THEN excluded.tid ELSE COALESCE(excluded.tid, u.tid) END
+             RETURNING proj, tid",
+            &params! {},
+        )?;
+        assert_eq!(upserted.first().unwrap().get::<String>("proj")?, "p2");
+        assert_eq!(
+            upserted.first().unwrap().get::<Option<String>>("tid")?,
+            None
+        );
+    }
+
+    // --- Issue #41 Bug 3: UPDATE tbl AS alias / DELETE FROM tbl AS alias correlated subqueries ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE n (node_id TEXT PRIMARY KEY, status TEXT);
+            CREATE TABLE i (id TEXT PRIMARY KEY, node_id TEXT);
+            INSERT INTO n VALUES ('n1', 'old');
+            INSERT INTO i VALUES ('i1', 'n1');
+            ",
+        )?;
+        let upd = db.query_sql(
+            "UPDATE n AS item SET status = 'new'
+             WHERE item.node_id = 'n1' AND EXISTS (SELECT 1 FROM i WHERE i.node_id = item.node_id)
+             RETURNING item.node_id, item.status",
+            &params! {},
+        )?;
+        assert_eq!(upd.len(), 1);
+        assert_eq!(upd.first().unwrap().get::<String>("node_id")?, "n1");
+        assert_eq!(upd.first().unwrap().get::<String>("status")?, "new");
+
+        let del = db.query_sql(
+            "DELETE FROM n AS node
+             WHERE node.node_id IN ('n1') AND EXISTS (SELECT 1 FROM i WHERE i.node_id = node.node_id)
+             RETURNING 1 AS ok",
+            &params! {},
+        )?;
+        assert_eq!(del.len(), 1);
+        assert_eq!(del.first().unwrap().get::<i64>("ok")?, 1);
+        assert!(db.query_sql("SELECT * FROM n", &params! {})?.is_empty());
+    }
+
+    // --- Issue #40 Bug 1: length(TEXT) counts Unicode chars, length(BLOB) & octet_length count bytes ---
+    {
+        let db = Database::in_memory()?;
+        let r = db.query_sql(
+            "SELECT length($1) AS char_len, length(CAST($2 AS BLOB)) AS byte_len, octet_length($3) AS octets",
+            &params! { "1" => "RÉSUMÉ", "2" => "RÉSUMÉ", "3" => "RÉSUMÉ" },
+        )?;
+        let row = r.first().unwrap();
+        assert_eq!(row.get::<i64>("char_len")?, 6);
+        assert_eq!(row.get::<i64>("byte_len")?, 8);
+        assert_eq!(row.get::<i64>("octets")?, 8);
+    }
+
+    // --- Issue #40 Bug 2: FTS5 MATCH without LIMIT does not truncate at 10,000 rows ---
+    {
+        let db = std::sync::Arc::new(Database::in_memory()?);
+        db.execute_sql(
+            "CREATE VIRTUAL TABLE cjk USING fts5(text, content='', contentless_delete=1)",
+            &params! {},
+        )?;
+        let mut tx = db.begin_transaction_owned()?;
+        for k in 1..=12_000_i64 {
+            let text = if k == 1 { "deploy 部署" } else { "部署" };
+            tx.execute_sql(
+                "INSERT INTO cjk (rowid, text) VALUES (?, ?)",
+                &params! { "1" => k, "2" => text },
+            )?;
+        }
+        tx.commit()?;
+
+        let hits = db.query_sql(
+            "SELECT rowid FROM cjk WHERE cjk MATCH '\"部署\"' ORDER BY rowid DESC",
+            &params! {},
+        )?;
+        assert_eq!(hits.len(), 12_000);
+        assert_eq!(hits.first().unwrap().get::<i64>("rowid")?, 12_000);
+        assert_eq!(hits.iter().last().unwrap().get::<i64>("rowid")?, 1);
+
+        let top5 = db.query_sql(
+            "SELECT rowid FROM cjk WHERE cjk MATCH '\"部署\"' ORDER BY rowid DESC LIMIT 5",
+            &params! {},
+        )?;
+        let top5_ids: Vec<i64> = top5
+            .iter()
+            .map(|r| r.get::<i64>("rowid").unwrap())
+            .collect();
+        assert_eq!(top5_ids, vec![12_000, 11_999, 11_998, 11_997, 11_996]);
+    }
+
+    // --- Issue #40 Bug 3: Correlated subquery inside COALESCE(...) NOT IN (...) on derived-table JOIN ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE sub (thread_id TEXT, child_thread_id TEXT);
+            CREATE TABLE t (thread_id TEXT PRIMARY KEY);
+            CREATE TABLE nodes (node_id TEXT PRIMARY KEY, thread_id TEXT);
+            INSERT INTO sub VALUES ('p1', 'c1');
+            INSERT INTO t VALUES ('c1');
+            INSERT INTO nodes VALUES ('n1', 'c1');
+            ",
+        )?;
+        let rows = db.query_sql(
+            "SELECT t.thread_id
+             FROM (SELECT DISTINCT child_thread_id FROM sub WHERE thread_id = 'p1') AS child
+             CROSS JOIN t ON t.thread_id = child.child_thread_id
+             WHERE COALESCE((SELECT nodes.node_id FROM nodes WHERE nodes.thread_id = t.thread_id LIMIT 1), '') NOT IN ('x')",
+            &params! {},
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap().get::<String>("thread_id")?, "c1");
+    }
+
+    Ok(())
+}

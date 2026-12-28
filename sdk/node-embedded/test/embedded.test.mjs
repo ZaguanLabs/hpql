@@ -1258,4 +1258,93 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #40-#41: UTF-8 strip_kw_prefix, UPDATE/ON CONFLICT SET pre-row snapshot, UPDATE/DELETE AS alias correlated subqueries, Unicode length(), uncapped FTS5 MATCH, and derived JOIN COALESCE subquery IN list', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // #41 Bug 1: UTF-8 literal prefix must not panic
+    assert.deepEqual(db.querySql("SELECT 'RÉSUMÉ ÇA' GLOB '*[rR]*' AS m"), [{ m: 1 }]);
+
+    // #41 Bug 2: UPDATE SET and ON CONFLICT DO UPDATE SET evaluate against pre-UPDATE row
+    db.executeSql('CREATE TABLE t_set (id TEXT PRIMARY KEY, a INT, b INT)');
+    db.executeSql("INSERT INTO t_set VALUES ('1', 10, 20)");
+    assert.deepEqual(
+      db.querySql("UPDATE t_set SET a = 99, b = a WHERE id = '1' RETURNING a, b"),
+      [{ a: 99, b: 10 }]
+    );
+
+    db.executeSql('CREATE TABLE t_up (id TEXT PRIMARY KEY, proj TEXT, tid TEXT)');
+    db.executeSql("INSERT INTO t_up VALUES ('1', 'p1', 'th1')");
+    assert.deepEqual(
+      db.querySql(`
+        INSERT INTO t_up VALUES ('1', 'p2', NULL)
+        ON CONFLICT (id) DO UPDATE SET
+          proj = excluded.proj,
+          tid = CASE WHEN excluded.proj != t_up.proj THEN excluded.tid ELSE COALESCE(excluded.tid, t_up.tid) END
+        RETURNING proj, tid
+      `),
+      [{ proj: 'p2', tid: null }]
+    );
+
+    // #41 Bug 3: UPDATE/DELETE AS alias bound inside correlated subqueries
+    db.executeSqlBatch(`
+      CREATE TABLE n (node_id TEXT PRIMARY KEY, status TEXT);
+      CREATE TABLE i (id TEXT PRIMARY KEY, node_id TEXT);
+      INSERT INTO n VALUES ('n1', 'old');
+      INSERT INTO i VALUES ('i1', 'n1');
+    `);
+    db.executeSql(
+      "UPDATE n AS item SET status = 'new' WHERE item.node_id = 'n1' AND EXISTS (SELECT 1 FROM i WHERE i.node_id = item.node_id)"
+    );
+    assert.deepEqual(db.querySql('SELECT * FROM n'), [{ node_id: 'n1', status: 'new' }]);
+    assert.deepEqual(
+      db.querySql(
+        "DELETE FROM n AS node WHERE node.node_id IN ('n1') AND EXISTS (SELECT 1 FROM i WHERE i.node_id = node.node_id) RETURNING 1 AS one"
+      ),
+      [{ one: 1 }]
+    );
+    assert.deepEqual(db.querySql('SELECT * FROM n'), []);
+
+    // #40 Bug 1: length(TEXT) returns Unicode char count; length(BLOB) & octet_length return bytes
+    assert.deepEqual(
+      db.querySql(
+        'SELECT length(?) AS char_len, length(CAST(? AS BLOB)) AS byte_len, octet_length(?) AS octets',
+        ['RÉSUMÉ', 'RÉSUMÉ', 'RÉSUMÉ']
+      ),
+      [{ char_len: 6, byte_len: 8, octets: 8 }]
+    );
+
+    // #40 Bug 2: FTS5 MATCH without LIMIT does not truncate at 10,000 rows
+    db.executeSql("CREATE VIRTUAL TABLE cjk USING fts5(text, content='', contentless_delete=1)");
+    const tx = db.beginTransaction();
+    for (let k = 1; k <= 12000; k++) {
+      tx.executeSql('INSERT INTO cjk (rowid, text) VALUES (?, ?)', [k, k === 1 ? 'deploy 部署' : '部署']);
+    }
+    tx.commit();
+    const hits = db.querySql(`SELECT rowid FROM cjk WHERE cjk MATCH '"部署"' ORDER BY rowid DESC`);
+    assert.equal(hits.length, 12000);
+    assert.equal(hits[0].rowid, 12000);
+    assert.equal(hits.at(-1).rowid, 1);
+
+    // #40 Bug 3: Correlated scalar subquery inside COALESCE(...) NOT IN (...) on derived-table JOIN
+    db.executeSqlBatch(`
+      CREATE TABLE sub (thread_id TEXT, child_thread_id TEXT);
+      CREATE TABLE t_join (thread_id TEXT PRIMARY KEY);
+      CREATE TABLE nodes (node_id TEXT PRIMARY KEY, thread_id TEXT);
+      INSERT INTO sub VALUES ('p1', 'c1');
+      INSERT INTO t_join VALUES ('c1');
+      INSERT INTO nodes VALUES ('n1', 'c1');
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT t_join.thread_id
+        FROM (SELECT DISTINCT child_thread_id FROM sub WHERE thread_id = 'p1') AS child
+        CROSS JOIN t_join ON t_join.thread_id = child.child_thread_id
+        WHERE COALESCE((SELECT nodes.node_id FROM nodes WHERE nodes.thread_id = t_join.thread_id LIMIT 1), '') NOT IN ('x')
+      `),
+      [{ thread_id: 'c1' }]
+    );
+
+    db.close();
+  });
 });
