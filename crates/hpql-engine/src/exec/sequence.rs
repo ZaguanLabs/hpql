@@ -100,9 +100,37 @@ impl Engine {
         db: &str,
         table: &TableDef,
         advance_to: Option<i64>,
-        tx_data: Option<&mut hpql_storage::Transaction>,
+        mut tx: Option<&mut crate::transaction::ActiveTx>,
     ) -> Result<i64, HpqlError> {
         let max = pk_max_for_table(table)?;
+        // Tables created inside an uncommitted transaction keep their sequence state inside
+        // `tx.pending_catalog` so commits atomically publish the watermark and rollbacks /
+        // savepoints leave `self.catalog` and `self.sequences` untouched.
+        if let Some(active_tx) = tx.as_deref_mut()
+            && active_tx
+                .pending_created_tables
+                .contains(&(db.to_owned(), table.name.clone()))
+            && let Some(pcat) = active_tx.pending_catalog.as_mut()
+            && let Some(database) = pcat.databases.get_mut(db)
+        {
+            let previous = database.sequences.get(&table.name).copied().unwrap_or(0);
+            let issued = if let Some(id) = advance_to {
+                id
+            } else {
+                if previous >= max {
+                    return Err(HpqlError::Storage(format!(
+                        "AUTO_INCREMENT exhausted on `{db}.{}`",
+                        table.name
+                    )));
+                }
+                previous + 1
+            };
+            if issued > previous {
+                database.sequences.insert(table.name.clone(), issued);
+            }
+            return Ok(issued);
+        }
+        let tx_data = tx.map(|t| &mut t.data);
         let key = (db.to_owned(), table.name.clone());
         let mut ranges = self
             .sequences

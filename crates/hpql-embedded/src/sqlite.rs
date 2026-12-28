@@ -803,6 +803,11 @@ impl Database {
                 Ok(single_row_outcome("page_count", Value::I64(pages)))
             }
             "freelist_count" => Ok(single_row_outcome("freelist_count", Value::I64(0))),
+            "data_version" => {
+                let rev = self.engine()?.storage_revision()?;
+                let ver = i64::try_from(rev.saturating_add(1)).unwrap_or(i64::MAX);
+                Ok(single_row_outcome("data_version", Value::I64(ver)))
+            }
             "auto_vacuum" => {
                 if is_set && let Some(v) = arg {
                     let n = match v.to_ascii_uppercase().as_str() {
@@ -979,6 +984,10 @@ impl Database {
                 ),
                 "freelist_count" => format!(
                     "CREATE TABLE `{}` {{ freelist_count i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "data_version" => format!(
+                    "CREATE TABLE `{}` {{ data_version i64 PRIMARY KEY }};",
                     spec.virtual_table
                 ),
                 _ => continue,

@@ -290,11 +290,16 @@ impl Access<'_> {
         if let Some(conflict) = &q.on_conflict
             && let ConflictAction::Update(assignments) = &conflict.action
         {
-            if assignments.iter().any(|(_, e)| expr_reads_columns(e)) {
+            if assignments.iter().any(|(_, e)| expr_reads_columns(e))
+                || conflict.filter.as_ref().is_some_and(expr_reads_columns)
+            {
                 self.require(&q.table, Privilege::Read)?;
             }
             for (_, expr) in assignments {
                 self.expr_with_ctes(&q.table, expr, &mut ctes)?;
+            }
+            if let Some(filter) = &conflict.filter {
+                self.expr_with_ctes(&q.table, filter, &mut ctes)?;
             }
         }
         self.projection_with_ctes(&q.table, &q.returning, &mut ctes)

@@ -1038,4 +1038,91 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #33-#35: transactional CREATE+INSERT rowid, JOIN ON tbl.rowid, subqueries in JOIN ON/ORDER BY/OFFSET, LEFT JOIN without ON, pragma_data_version, and ON CONFLICT DO UPDATE WHERE', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // #33.1: Transactional CREATE TABLE + INSERT must not reset hidden _rowid sequence
+    const tx1 = db.beginTransaction();
+    tx1.executeSql('CREATE TABLE m (name TEXT PRIMARY KEY, seq INTEGER)');
+    tx1.executeSql("INSERT INTO m (name, seq) VALUES ('first', 1)");
+    tx1.commit();
+    db.executeSql("INSERT INTO m (name, seq) VALUES ('second', 2)");
+    assert.deepEqual(db.querySql('SELECT rowid, name, seq FROM m ORDER BY rowid'), [
+      { rowid: 1, name: 'first', seq: 1 },
+      { rowid: 2, name: 'second', seq: 2 },
+    ]);
+
+    // #33.2: JOIN ON m.rowid = hits.rowid (hidden-rowid table on right side)
+    assert.deepEqual(
+      db.querySql(
+        'WITH hits(rowid) AS (SELECT 1) SELECT hits.rowid, m.name FROM hits JOIN m ON m.rowid = hits.rowid'
+      ),
+      [{ rowid: 1, name: 'first' }]
+    );
+
+    // #34: subqueries in JOIN ON, ORDER BY, OFFSET; LEFT JOIN without ON; pragma_data_version
+    db.executeSqlBatch(`
+      CREATE TABLE t (id TEXT PRIMARY KEY, grp TEXT, ord INTEGER);
+      INSERT INTO t VALUES ('a', 'g1', 1), ('b', 'g1', 2);
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT l.id, r.id AS tail_id
+        FROM t l
+        LEFT JOIN t r ON r.id = (
+          SELECT id FROM t WHERE grp = l.grp ORDER BY ord DESC LIMIT 1
+        )
+        ORDER BY l.id
+      `),
+      [
+        { id: 'a', tail_id: 'b' },
+        { id: 'b', tail_id: 'b' },
+      ]
+    );
+    assert.deepEqual(
+      db.querySql('SELECT id FROM t ORDER BY (SELECT ord FROM t x WHERE x.id = t.id) DESC'),
+      [{ id: 'b' }, { id: 'a' }]
+    );
+    assert.deepEqual(
+      db.querySql('SELECT ord FROM t ORDER BY ord DESC LIMIT 1 OFFSET (SELECT 1)'),
+      [{ ord: 1 }]
+    );
+    assert.deepEqual(
+      db.querySql(
+        'WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y WHERE 0) SELECT a.x, b.y FROM a LEFT JOIN b'
+      ),
+      [{ x: 1, y: null }]
+    );
+    const dv1 = db.queryOneSql('SELECT data_version FROM pragma_data_version').data_version;
+    assert.ok(typeof dv1 === 'number' && dv1 >= 1);
+    db.executeSql("INSERT INTO t VALUES ('c', 'g1', 3)");
+    const dv2 = db.queryOneSql('SELECT data_version FROM pragma_data_version').data_version;
+    assert.ok(dv2 > dv1);
+
+    // #35: ON CONFLICT DO UPDATE ... WHERE guard
+    db.executeSql('CREATE TABLE items (id TEXT PRIMARY KEY, provider_turn_id TEXT, status TEXT, payload TEXT)');
+    db.executeSql("INSERT INTO items VALUES ('i1', NULL, 'running', 'old')");
+    const tx2 = db.beginTransaction();
+    const r1 = tx2.executeSql(`
+      INSERT INTO items (id, provider_turn_id, status, payload)
+      VALUES ('i1', 'pt1', 'running', 'new')
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        payload = excluded.payload
+      WHERE provider_turn_id IS excluded.provider_turn_id
+    `);
+    const c1 = tx2.querySql('SELECT changes() AS c');
+    tx2.commit();
+    assert.equal(r1.affected, 0);
+    assert.deepEqual(c1, [{ c: 0 }]);
+    assert.deepEqual(db.queryOneSql("SELECT * FROM items WHERE id = 'i1'"), {
+      id: 'i1',
+      provider_turn_id: null,
+      status: 'running',
+      payload: 'old',
+    });
+
+    db.close();
+  });
 });

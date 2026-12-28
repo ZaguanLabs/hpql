@@ -74,6 +74,7 @@ pub(crate) struct EngineSavepoint {
     pub ordinals: BTreeMap<String, u64>,
     pub sequence_advances: BTreeMap<(String, String), i64>,
     pub pending_catalog: Option<Catalog>,
+    pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
 }
 
@@ -90,6 +91,9 @@ pub(crate) struct ActiveTx {
     pub sequence_advances: BTreeMap<(String, String), i64>,
     /// Transaction-local staged catalog when DDL runs inside an explicit transaction.
     pub pending_catalog: Option<Catalog>,
+    /// Tables created (or dropped and recreated) inside this transaction whose sequences live in
+    /// `pending_catalog` until commit.
+    pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     /// Deferred vector index additions (`Some`) or removals (`None`) from transactional DDL.
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
     pub savepoints: Vec<EngineSavepoint>,
@@ -115,6 +119,7 @@ impl ActiveTx {
             ordinals: BTreeMap::new(),
             sequence_advances: BTreeMap::new(),
             pending_catalog: None,
+            pending_created_tables: std::collections::BTreeSet::new(),
             pending_vector_defs: BTreeMap::new(),
             savepoints: Vec::new(),
             budget: None,

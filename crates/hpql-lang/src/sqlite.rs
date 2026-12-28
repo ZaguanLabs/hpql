@@ -1062,11 +1062,13 @@ fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
                     "pragma_database_list"
                     | "pragma_page_size"
                     | "pragma_page_count"
-                    | "pragma_freelist_count" => {
+                    | "pragma_freelist_count"
+                    | "pragma_data_version" => {
                         let (vtbl, pragma_name) = match lower.as_str() {
                             "pragma_database_list" => ("pragma_database_list", "database_list"),
                             "pragma_page_size" => ("pragma_page_size", "page_size"),
                             "pragma_page_count" => ("pragma_page_count", "page_count"),
+                            "pragma_data_version" => ("pragma_data_version", "data_version"),
                             _ => ("pragma_freelist_count", "freelist_count"),
                         };
                         // Consume optional empty `()` after no-arg pragma TVF
@@ -1529,7 +1531,7 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
         }
         if let Some(lp) = limit_pos {
             let lim_raw = rest[lp + 5..].trim();
-            let lim_clause = translate_limit_clause(lim_raw);
+            let lim_clause = translate_limit_clause(lim_raw)?;
             let _ = write!(out, " {lim_clause}");
         }
         let _ = write!(out, " SELECT {proj}");
@@ -1675,7 +1677,7 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
 
     if let Some(lp) = limit_pos {
         let lim_raw = after_from[lp + 5..].trim();
-        let lim_clause = translate_limit_clause(lim_raw);
+        let lim_clause = translate_limit_clause(lim_raw)?;
         let _ = write!(out, " {lim_clause}");
     }
 
@@ -1683,13 +1685,16 @@ fn translate_single_select(sql: &str) -> Result<String, HpqlError> {
     Ok(out)
 }
 
-fn translate_limit_clause(lim_raw: &str) -> String {
+fn translate_limit_clause(lim_raw: &str) -> Result<String, HpqlError> {
     // Handle `LIMIT offset, count` vs `LIMIT count [OFFSET offset]`
     let parts = split_top_level_commas(lim_raw);
     if parts.len() == 2 {
-        format!("LIMIT {} OFFSET {}", parts[1].trim(), parts[0].trim())
+        let count = rewrite_subqueries_in_expr(parts[1].trim())?;
+        let offset = rewrite_subqueries_in_expr(parts[0].trim())?;
+        Ok(format!("LIMIT {count} OFFSET {offset}"))
     } else {
-        format!("LIMIT {lim_raw}")
+        let rewritten = rewrite_subqueries_in_expr(lim_raw)?;
+        Ok(format!("LIMIT {rewritten}"))
     }
 }
 
@@ -2060,10 +2065,10 @@ fn translate_on_conflict(clause: &str) -> Result<String, HpqlError> {
                 offset: 0,
                 message: "expected SET after ON CONFLICT DO UPDATE".to_owned(),
             })?;
-        // Strip optional trailing `WHERE ...` on DO UPDATE if present
-        let set_body = match find_top_level_kw(after_set, "WHERE") {
-            Some(wp) => after_set[..wp].trim(),
-            None => after_set.trim(),
+        // Preserve optional trailing `WHERE ...` guard on DO UPDATE if present
+        let (set_body, where_clause) = match find_top_level_kw(after_set, "WHERE") {
+            Some(wp) => (after_set[..wp].trim(), Some(after_set[wp + 5..].trim())),
+            None => (after_set.trim(), None),
         };
         let assignments = split_top_level_commas(set_body);
         let mut fields = Vec::with_capacity(assignments.len());
@@ -2077,10 +2082,15 @@ fn translate_on_conflict(clause: &str) -> Result<String, HpqlError> {
             let rhs = rewrite_subqueries_in_expr(&rhs)?;
             fields.push(format!("{col}: {rhs}"));
         }
-        return Ok(format!(
-            "ON CONFLICT{target} UPDATE {{ {} }}",
-            fields.join(", ")
-        ));
+        let mut hpql = format!("ON CONFLICT{target} UPDATE {{ {} }}", fields.join(", "));
+        if let Some(w_raw) = where_clause
+            && !w_raw.is_empty()
+        {
+            let w = rewrite_excluded_refs(w_raw);
+            let w = rewrite_subqueries_in_expr(&w)?;
+            let _ = write!(hpql, " WHERE {w}");
+        }
+        return Ok(hpql);
     }
     Err(HpqlError::Syntax {
         offset: 0,

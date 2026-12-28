@@ -8062,3 +8062,359 @@ fn issues_29_30_31_32_writeonly_not_recursive_json_agg_correlated_derived_and_ro
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_33_34_35_tx_rowid_join_subqueries_left_join_pragma_and_upsert_where()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #33: Transactional CREATE TABLE + INSERT hidden rowid + JOIN ON tbl.rowid ---
+    {
+        let db = Arc::new(Database::in_memory()?);
+
+        // Bug 1: Transactional CREATE TABLE + INSERT + COMMIT must not reset hidden _rowid sequence
+        let mut tx = db.begin_transaction_owned()?;
+        tx.execute_sql(
+            "CREATE TABLE m (name TEXT PRIMARY KEY, seq INTEGER);",
+            &params! {},
+        )?;
+        tx.execute_sql(
+            "INSERT INTO m (name, seq) VALUES ('first', 1);",
+            &params! {},
+        )?;
+        tx.commit()?;
+
+        db.execute_sql(
+            "INSERT INTO m (name, seq) VALUES ('second', 2);",
+            &params! {},
+        )?;
+        let rows = db.query_sql("SELECT rowid, name, seq FROM m ORDER BY rowid", &params! {})?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.get(0).unwrap().get::<i64>("rowid")?, 1);
+        assert_eq!(rows.get(0).unwrap().get::<String>("name")?, "first");
+        assert_eq!(rows.get(1).unwrap().get::<i64>("rowid")?, 2);
+        assert_eq!(rows.get(1).unwrap().get::<String>("name")?, "second");
+
+        // Transactional CREATE TABLE + INSERT + SAVEPOINT rollback + COMMIT
+        db.transaction(|tx| {
+            tx.execute_sql("CREATE TABLE sp_t (k TEXT PRIMARY KEY);", &params! {})?;
+            tx.execute_sql("INSERT INTO sp_t VALUES ('a');", &params! {})?;
+            tx.savepoint("s1")?;
+            tx.execute_sql("INSERT INTO sp_t VALUES ('b');", &params! {})?;
+            tx.rollback_to_savepoint("s1")?;
+            Ok(())
+        })?;
+        db.execute_sql("INSERT INTO sp_t VALUES ('c');", &params! {})?;
+        let sp_rows: Vec<(i64, String)> = db
+            .query_sql("SELECT rowid, k FROM sp_t ORDER BY rowid", &params! {})?
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<i64>("rowid").unwrap(),
+                    r.get::<String>("k").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(sp_rows, vec![(1, "a".to_owned()), (2, "c".to_owned())]);
+
+        // Transactional DROP TABLE + CREATE TABLE + INSERT + COMMIT
+        db.transaction(|tx| {
+            tx.execute_sql("DROP TABLE sp_t;", &params! {})?;
+            tx.execute_sql("CREATE TABLE sp_t (k TEXT PRIMARY KEY);", &params! {})?;
+            tx.execute_sql("INSERT INTO sp_t VALUES ('fresh1');", &params! {})?;
+            Ok(())
+        })?;
+        db.execute_sql("INSERT INTO sp_t VALUES ('fresh2');", &params! {})?;
+        let fresh_rows: Vec<(i64, String)> = db
+            .query_sql("SELECT rowid, k FROM sp_t ORDER BY rowid", &params! {})?
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<i64>("rowid").unwrap(),
+                    r.get::<String>("k").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fresh_rows,
+            vec![(1, "fresh1".to_owned()), (2, "fresh2".to_owned())]
+        );
+
+        // Bug 2: JOIN m ON m.rowid = hits.rowid (with hidden-rowid table on the RIGHT side!)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE msgs (id TEXT PRIMARY KEY, body TEXT);
+            INSERT INTO msgs VALUES ('msg1', 'hello world'), ('msg2', 'other text');
+            CREATE VIRTUAL TABLE msgs_fts USING fts5(body, content='msgs', content_rowid='rowid', tokenize='trigram');
+            INSERT INTO msgs_fts (rowid, body) SELECT rowid, body FROM msgs;
+            ",
+        )?;
+        let cte_join = db.query_sql(
+            "WITH hits(rowid) AS (SELECT 1)
+             SELECT hits.rowid, m.id FROM hits JOIN msgs m ON m.rowid = hits.rowid",
+            &params! {},
+        )?;
+        assert_eq!(cte_join.len(), 1);
+        assert_eq!(cte_join.first().unwrap().get::<i64>("rowid")?, 1);
+        assert_eq!(cte_join.first().unwrap().get::<String>("id")?, "msg1");
+
+        // CROSS JOIN with ON (FTS5 external-content pattern)
+        let fts_join = db.query_sql(
+            "WITH fts_hits AS MATERIALIZED (
+               SELECT rowid FROM msgs_fts WHERE msgs_fts MATCH 'hello'
+             )
+             SELECT fts_hits.rowid, msgs.id
+             FROM fts_hits
+             CROSS JOIN msgs ON msgs.rowid = fts_hits.rowid",
+            &params! {},
+        )?;
+        assert_eq!(fts_join.len(), 1);
+        assert_eq!(fts_join.first().unwrap().get::<String>("id")?, "msg1");
+    }
+
+    // --- Issue #34: JOIN ON / ORDER BY / OFFSET subqueries, LEFT JOIN without ON, pragma_data_version ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (id TEXT PRIMARY KEY, grp TEXT, ord INTEGER);
+            INSERT INTO t VALUES ('a', 'g1', 1), ('b', 'g1', 2), ('c', 'g2', 5);
+            ",
+        )?;
+
+        // 1a. Correlated scalar subquery inside JOIN ... ON
+        let tail_rows: Vec<(String, Option<String>)> = db
+            .query_sql(
+                "SELECT l.id, r.id AS tail_id
+                 FROM t l
+                 LEFT JOIN t r ON r.id = (
+                   SELECT id FROM t WHERE grp = l.grp ORDER BY ord DESC LIMIT 1
+                 )
+                 ORDER BY l.id ASC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<String>("id").unwrap(),
+                    r.get::<Option<String>>("tail_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail_rows,
+            vec![
+                ("a".to_owned(), Some("b".to_owned())),
+                ("b".to_owned(), Some("b".to_owned())),
+                ("c".to_owned(), Some("c".to_owned())),
+            ]
+        );
+
+        // 1b. Correlated scalar subquery inside ORDER BY
+        let ordered_ids: Vec<String> = db
+            .query_sql(
+                "SELECT id FROM t ORDER BY (SELECT ord FROM t x WHERE x.id = t.id) DESC",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("id").unwrap())
+            .collect();
+        assert_eq!(ordered_ids, vec!["c", "b", "a"]);
+
+        // 2. Scalar subquery in OFFSET (...) and LIMIT (...)
+        let off_val = db
+            .query_sql(
+                "SELECT ord FROM t ORDER BY ord DESC LIMIT 1 OFFSET (SELECT 1)",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("ord")?;
+        assert_eq!(off_val, 2);
+
+        let lim_off_val = db
+            .query_sql(
+                "WITH cfg AS (SELECT 1 AS lim, 1 AS off)
+                 SELECT ord FROM t ORDER BY ord ASC LIMIT (SELECT lim FROM cfg) OFFSET (SELECT off FROM cfg)",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("ord")?;
+        assert_eq!(lim_off_val, 2);
+
+        // 3. LEFT JOIN without ON clause (empty & non-empty RHS)
+        let lj_empty = db.query_sql(
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y WHERE 0)
+             SELECT a.x, b.y FROM a LEFT JOIN b",
+            &params! {},
+        )?;
+        assert_eq!(lj_empty.len(), 1);
+        assert_eq!(lj_empty.first().unwrap().get::<i64>("x")?, 1);
+        assert_eq!(lj_empty.first().unwrap().get::<Option<i64>>("y")?, None);
+
+        let lj_nonempty = db.query_sql(
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y)
+             SELECT a.x, b.y FROM a LEFT JOIN b",
+            &params! {},
+        )?;
+        assert_eq!(lj_nonempty.len(), 1);
+        assert_eq!(lj_nonempty.first().unwrap().get::<i64>("x")?, 1);
+        assert_eq!(lj_nonempty.first().unwrap().get::<i64>("y")?, 2);
+
+        // 4. pragma_data_version TVF (and PRAGMA data_version) increments on writes
+        let dv1 = db
+            .query_sql("SELECT data_version FROM pragma_data_version", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("data_version")?;
+        assert!(dv1 >= 1, "expected data_version >= 1, got {dv1}");
+        db.execute_sql("INSERT INTO t VALUES ('d', 'g2', 6);", &params! {})?;
+        let dv2 = db
+            .query_sql("SELECT data_version FROM pragma_data_version", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("data_version")?;
+        assert!(
+            dv2 > dv1,
+            "expected data_version to advance: {dv1} -> {dv2}"
+        );
+        let dv_pragma = db
+            .query_sql("PRAGMA data_version", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("data_version")?;
+        assert_eq!(dv_pragma, dv2);
+    }
+
+    // --- Issue #35: ON CONFLICT DO UPDATE ... WHERE <guard> ---
+    {
+        let db = Arc::new(Database::in_memory()?);
+        db.execute_sql_batch(
+            "
+            CREATE TABLE items (
+              id TEXT PRIMARY KEY,
+              provider_turn_id TEXT,
+              status TEXT,
+              payload TEXT
+            );
+            CREATE TABLE upd_log (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT);
+            CREATE TRIGGER items_au AFTER UPDATE ON items BEGIN
+              INSERT INTO upd_log (item_id) VALUES (NEW.id);
+            END;
+            INSERT INTO items VALUES ('i1', NULL, 'running', 'old');
+            ",
+        )?;
+
+        // Guard MUST fail: existing provider_turn_id (NULL) IS NOT excluded.provider_turn_id ('pt1')
+        let mut tx = db.begin_transaction_owned()?;
+        let r1 = tx.execute_sql(
+            "INSERT INTO items (id, provider_turn_id, status, payload)
+             VALUES ('i1', 'pt1', 'running', 'new')
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               payload = excluded.payload
+             WHERE provider_turn_id IS excluded.provider_turn_id",
+            &params! {},
+        )?;
+        assert_eq!(r1.affected(), 0);
+        assert_eq!(
+            tx.query_sql("SELECT changes() AS c", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            0
+        );
+        // Existing row untouched and AFTER UPDATE trigger did NOT fire
+        let unchanged = tx.query_sql(
+            "SELECT provider_turn_id, payload FROM items WHERE id = 'i1'",
+            &params! {},
+        )?;
+        assert_eq!(
+            unchanged
+                .first()
+                .unwrap()
+                .get::<Option<String>>("provider_turn_id")?,
+            None
+        );
+        assert_eq!(unchanged.first().unwrap().get::<String>("payload")?, "old");
+        assert_eq!(
+            tx.query_sql("SELECT COUNT(*) AS c FROM upd_log", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            0
+        );
+
+        // ProjectionStore fallback using WHERE changes() = 0
+        let r2 = tx.execute_sql(
+            "INSERT INTO items (id, provider_turn_id, status, payload)
+             SELECT 'i1', 'pt1', 'running', 'new' WHERE changes() = 0
+             ON CONFLICT(id) DO UPDATE SET
+               provider_turn_id = excluded.provider_turn_id,
+               status = excluded.status,
+               payload = excluded.payload",
+            &params! {},
+        )?;
+        assert_eq!(r2.affected(), 1);
+        assert_eq!(
+            tx.query_sql("SELECT changes() AS c", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            1
+        );
+
+        // Fast-path guard now SUCCEEDS because provider_turn_id ('pt1') IS 'pt1'
+        let r3 = tx.query_sql(
+            "INSERT INTO items (id, provider_turn_id, status, payload)
+             VALUES ('i1', 'pt1', 'done', 'v2')
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               payload = excluded.payload
+             WHERE items.provider_turn_id IS excluded.provider_turn_id
+             RETURNING id, status, payload",
+            &params! {},
+        )?;
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3.first().unwrap().get::<String>("status")?, "done");
+        assert_eq!(r3.first().unwrap().get::<String>("payload")?, "v2");
+        assert_eq!(
+            tx.query_sql("SELECT changes() AS c", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            1
+        );
+
+        // Guard returning false with RETURNING returns 0 rows
+        let r4 = tx.query_sql(
+            "INSERT INTO items (id, provider_turn_id, status, payload)
+             VALUES ('i1', 'pt2', 'bad', 'nope')
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status
+             WHERE provider_turn_id IS excluded.provider_turn_id
+             RETURNING id",
+            &params! {},
+        )?;
+        assert!(r4.is_empty());
+        assert_eq!(
+            tx.query_sql("SELECT changes() AS c", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            0
+        );
+        tx.commit()?;
+
+        // Final check: 2 real updates fired the trigger (r2 + r3)
+        assert_eq!(
+            db.query_sql("SELECT COUNT(*) AS c FROM upd_log", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("c")?,
+            2
+        );
+    }
+
+    Ok(())
+}

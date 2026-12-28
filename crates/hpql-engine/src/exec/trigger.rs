@@ -167,11 +167,14 @@ fn validate_trigger_refs_stmt(
             if let Some((_, src)) = &q.source {
                 validate_trigger_refs_get(src, tbl, trigger_name, allow_old, allow_new)?;
             }
-            if let Some(oc) = &q.on_conflict
-                && let ConflictAction::Update(ups) = &oc.action
-            {
-                for (_, e) in ups {
-                    validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
+            if let Some(oc) = &q.on_conflict {
+                if let ConflictAction::Update(ups) = &oc.action {
+                    for (_, e) in ups {
+                        validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
+                    }
+                }
+                if let Some(f) = &oc.filter {
+                    validate_trigger_refs_expr(f, tbl, trigger_name, allow_old, allow_new)?;
                 }
             }
             Ok(())
@@ -667,9 +670,15 @@ impl<'a> TriggerBinder<'a> {
                                 ConflictAction::Update(new_ups)
                             }
                         };
+                        let filter = oc
+                            .filter
+                            .as_ref()
+                            .map(|f| self.rewrite_expr(f))
+                            .transpose()?;
                         Some(OnConflict {
                             columns: oc.columns.clone(),
                             action,
+                            filter,
                         })
                     }
                     None => None,

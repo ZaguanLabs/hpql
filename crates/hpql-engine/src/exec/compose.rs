@@ -17,7 +17,7 @@ use hpql_lang::ast::{
 use super::group::deduplicate;
 use super::{
     Engine, Params, QueryResult, RowMap, Session, compare_keys, eval_expr, expr_has_subquery,
-    has_aggregates, heap_bytes, qualify_base_rows, row_bytes, sort_rows, values_equal,
+    has_aggregates, heap_bytes, qualify_base_rows, row_bytes, values_equal,
 };
 
 /// Hard maximum recursion depth for `WITH RECURSIVE` CTEs so runaway cycles fail closed
@@ -1273,24 +1273,31 @@ impl Engine {
 
             // Apply outer ORDER BY / LIMIT / OFFSET if specified on the CTE query itself.
             let cte_set_limit = match &cte.query.set_limit_expr {
-                Some(e) => super::eval_limit_expr(e, None, params)?,
+                Some(e) => {
+                    self.eval_limit_expr(session, e, outer_row, params, allow_scan, &local)?
+                }
                 None => cte.query.set_limit,
             };
             let cte_set_offset = match &cte.query.set_offset_expr {
-                Some(e) => super::eval_offset_expr(e, None, params)?,
+                Some(e) => {
+                    self.eval_offset_expr(session, e, outer_row, params, allow_scan, &local)?
+                }
                 None => cte.query.set_offset,
             };
             if !cte.query.set_order_by.is_empty()
                 || cte_set_offset.is_some()
                 || cte_set_limit.is_some()
             {
-                apply_outer_set_modifiers(
+                self.apply_outer_set_modifiers(
+                    session,
                     &columns,
                     &mut all_rows,
                     &cte.query.set_order_by,
                     cte_set_offset,
                     cte_set_limit,
                     params,
+                    allow_scan,
+                    &local,
                 )?;
             }
 
@@ -1368,13 +1375,16 @@ impl Engine {
             }
         }
 
-        apply_outer_set_modifiers(
+        self.apply_outer_set_modifiers(
+            session,
             &columns,
             &mut rows,
             &set_order_by,
             set_offset,
             set_limit,
             params,
+            allow_scan,
+            ctes,
         )?;
         Ok(QueryResult::Rows {
             columns,
@@ -1482,7 +1492,7 @@ impl Engine {
             q.select.clone()
         };
 
-        sort_rows(&mut rows, &q.order_by, params)?;
+        self.sort_rows_with_subquery(session, &mut rows, &q.order_by, params, allow_scan, ctes)?;
 
         let base_qual = q.alias.as_deref().unwrap_or(&q.table);
         let visible_cte_cols = &cte.columns[..cte.visible_cols.min(cte.columns.len())];
@@ -1625,42 +1635,60 @@ impl Engine {
             last_insert_id: None,
         })
     }
-}
 
-fn apply_outer_set_modifiers(
-    columns: &[String],
-    rows: &mut Vec<Row>,
-    order_by: &[OrderItem],
-    offset: Option<usize>,
-    limit: Option<usize>,
-    params: &Params,
-) -> Result<(), HpqlError> {
-    if !order_by.is_empty() && rows.len() > 1 {
-        let mut keyed: Vec<(Vec<Value>, Row)> = Vec::with_capacity(rows.len());
-        for row in std::mem::take(rows) {
-            let mut map = RowMap::new();
-            for (c, v) in columns.iter().zip(&row.values) {
-                map.insert(c.clone(), v.clone());
+    #[allow(clippy::too_many_arguments)]
+    fn apply_outer_set_modifiers(
+        &self,
+        session: &Session,
+        columns: &[String],
+        rows: &mut Vec<Row>,
+        order_by: &[OrderItem],
+        offset: Option<usize>,
+        limit: Option<usize>,
+        params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
+    ) -> Result<(), HpqlError> {
+        if !order_by.is_empty() && rows.len() > 1 {
+            let mut sub_cache = super::subquery::SubqueryCache::default();
+            let mut keyed: Vec<(Vec<Value>, Row)> = Vec::with_capacity(rows.len());
+            for row in std::mem::take(rows) {
+                let mut map = RowMap::new();
+                for (c, v) in columns.iter().zip(&row.values) {
+                    map.insert(c.clone(), v.clone());
+                }
+                let mut keys = Vec::with_capacity(order_by.len());
+                let mut key_bytes = 48usize;
+                for item in order_by {
+                    let v = if super::expr_has_subquery(&item.expr) {
+                        self.eval_expr_with_subquery_and_ctes(
+                            session,
+                            &item.expr,
+                            &map,
+                            params,
+                            allow_scan,
+                            Some(&mut sub_cache),
+                            ctes,
+                        )?
+                    } else {
+                        eval_expr(&item.expr, Some(&map), params)?
+                    };
+                    key_bytes += heap_bytes(&v) + 24;
+                    keys.push(v);
+                }
+                charge(key_bytes, 1)?;
+                keyed.push((keys, row));
             }
-            let mut keys = Vec::with_capacity(order_by.len());
-            let mut key_bytes = 48usize;
-            for item in order_by {
-                let v = eval_expr(&item.expr, Some(&map), params)?;
-                key_bytes += heap_bytes(&v) + 24;
-                keys.push(v);
-            }
-            charge(key_bytes, 1)?;
-            keyed.push((keys, row));
+            keyed.sort_by(|a, b| compare_keys(&a.0, &b.0, order_by));
+            *rows = keyed.into_iter().map(|(_, r)| r).collect();
         }
-        keyed.sort_by(|a, b| compare_keys(&a.0, &b.0, order_by));
-        *rows = keyed.into_iter().map(|(_, r)| r).collect();
+        let off = offset.unwrap_or_default().min(rows.len());
+        if off > 0 {
+            rows.drain(..off);
+        }
+        if let Some(lim) = limit {
+            rows.truncate(lim);
+        }
+        Ok(())
     }
-    let off = offset.unwrap_or_default().min(rows.len());
-    if off > 0 {
-        rows.drain(..off);
-    }
-    if let Some(lim) = limit {
-        rows.truncate(lim);
-    }
-    Ok(())
 }

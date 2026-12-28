@@ -322,6 +322,9 @@ pub enum ConflictAction {
 pub struct OnConflict {
     pub columns: Vec<String>,
     pub action: ConflictAction,
+    /// Optional `WHERE` guard evaluated against the conflicting existing row (with `VALUES(col)`
+    /// referencing the incoming row) before applying `ConflictAction::Update`.
+    pub filter: Option<Expr>,
 }
 
 /// `PUT` (insert / upsert) statement.

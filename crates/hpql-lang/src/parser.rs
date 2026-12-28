@@ -1195,18 +1195,17 @@ impl<'a> Parser<'a> {
             let has_as = self.eat_kw("AS");
             let join_alias = if has_as {
                 Some(self.expect_ident()?)
-            } else if self.is_kw("ON")
-                || ((is_cross || table_func.is_some()) && !self.is_alias_candidate())
-            {
+            } else if self.is_kw("ON") || !self.is_alias_candidate() {
                 None
             } else {
                 Some(self.expect_ident()?)
             };
-            let on = if (is_cross || table_func.is_some()) && !self.is_kw("ON") {
+            let on = if self.eat_kw("ON") {
+                self.parse_expr()?
+            } else if is_cross || kind == JoinKind::Left || table_func.is_some() {
                 Expr::Bool(true)
             } else {
-                self.expect_kw("ON")?;
-                self.parse_expr()?
+                return Err(self.err("expected keyword `ON`"));
             };
             joins.push(JoinClause {
                 kind,
@@ -1803,7 +1802,16 @@ impl<'a> Parser<'a> {
                 self.expect_kw("UPDATE")?;
                 ConflictAction::Update(self.parse_field_block()?)
             };
-            Some(OnConflict { columns, action })
+            let filter = if matches!(action, ConflictAction::Update(_)) && self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Some(OnConflict {
+                columns,
+                action,
+                filter,
+            })
         } else {
             None
         };
