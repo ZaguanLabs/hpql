@@ -171,6 +171,8 @@ pub struct JoinClause {
     pub table_func: Option<TableFunc>,
     pub alias: Option<String>,
     pub on: Expr,
+    /// Column names specified via `JOIN ... USING (c1, c2, ...)` (deduplicated in `SELECT *`).
+    pub using_cols: Vec<String>,
 }
 
 /// Native vector similarity search clause: `NEAR(col, [..]/$p, LIMIT k)`.

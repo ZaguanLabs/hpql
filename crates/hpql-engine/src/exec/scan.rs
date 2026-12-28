@@ -329,6 +329,122 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
     None
 }
 
+pub(super) struct FilteredMinMaxSpec {
+    pub column: String,
+    pub col_name: String,
+    pub reverse: bool,
+}
+
+/// Detects a filtered `SELECT MIN(col)` or `SELECT MAX(col)` whose `AccessPlan` streams
+/// candidate rows in strict `col` order (`PkRangeScan`, `IndexRangeScan`, or `IndexScan`
+/// whose next key column is `col`), allowing O(log N) early stop on the first matching row.
+pub(super) fn filtered_minmax_spec(
+    q: &GetQuery,
+    table: &TableDef,
+    plan: &AccessPlan,
+) -> Option<FilteredMinMaxSpec> {
+    let filter = q.filter.as_ref()?;
+    if expr_has_subquery(filter)
+        || table.ttl_column.is_some()
+        || q.near.is_some()
+        || q.for_update
+        || !q.joins.is_empty()
+        || !q.group_by.is_empty()
+        || q.having.is_some()
+        || q.after.is_some()
+        || !q.order_by.is_empty()
+    {
+        return None;
+    }
+    let [
+        SelectItem::Expr {
+            expr:
+                Expr::FuncCall {
+                    name,
+                    distinct: false,
+                    args,
+                },
+            alias,
+        },
+    ] = q.select.as_slice()
+    else {
+        return None;
+    };
+    let is_max = if name.eq_ignore_ascii_case("max") {
+        true
+    } else if name.eq_ignore_ascii_case("min") {
+        false
+    } else {
+        return None;
+    };
+    let [Expr::Col(col)] = args.as_slice() else {
+        return None;
+    };
+    if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref()) {
+        return None;
+    }
+    let col_idx = table.resolve_column_index(&col.name)?;
+    let col_def = &table.columns[col_idx];
+    if !super::is_ordered_column_type(&col_def.col_type) {
+        return None;
+    }
+    let out_col = alias
+        .clone()
+        .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
+
+    let reverse = match plan {
+        AccessPlan::PkRangeScan { .. } if !table.is_composite_pk() => {
+            let pk = Engine::pk_col(table).ok()?;
+            if pk.name != col_def.name {
+                return None;
+            }
+            is_max
+        }
+        AccessPlan::IndexRangeScan {
+            index_name,
+            prefix_len,
+            ..
+        } => {
+            let idx = Engine::all_indexes(table)
+                .into_iter()
+                .find(|i| &i.name == index_name)?;
+            if idx.key_expr_at(*prefix_len).is_some() {
+                return None;
+            }
+            let (slot_col, slot_ord) = idx.columns.get(*prefix_len)?;
+            if slot_col != &col_def.name {
+                return None;
+            }
+            is_max ^ (*slot_ord == SortOrder::Desc)
+        }
+        AccessPlan::IndexScan {
+            index_name,
+            prefix_vals,
+            ..
+        } => {
+            let idx = Engine::all_indexes(table)
+                .into_iter()
+                .find(|i| &i.name == index_name)?;
+            let slot = prefix_vals.len();
+            if idx.key_expr_at(slot).is_some() {
+                return None;
+            }
+            let (slot_col, slot_ord) = idx.columns.get(slot)?;
+            if slot_col != &col_def.name {
+                return None;
+            }
+            is_max ^ (*slot_ord == SortOrder::Desc)
+        }
+        _ => return None,
+    };
+
+    Some(FilteredMinMaxSpec {
+        column: out_col,
+        col_name: col_def.name.clone(),
+        reverse,
+    })
+}
+
 pub(super) fn count_column<'a>(
     q: &'a GetQuery,
     table: &TableDef,
@@ -420,6 +536,116 @@ impl Engine {
                     Ok(false)
                 },
             )?;
+        }
+        let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
+            vec![]
+        } else {
+            vec![Row {
+                values: vec![result],
+            }]
+        };
+        Ok(QueryResult::Rows {
+            columns: vec![spec.column.clone()],
+            rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn table_filtered_minmax(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        plan: &AccessPlan,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        spec: &FilteredMinMaxSpec,
+    ) -> Result<QueryResult, HpqlError> {
+        let mut result = Value::Null;
+        if q.limit != Some(0)
+            && q.offset.unwrap_or_default() == 0
+            && let Some(filter) = &q.filter
+        {
+            let view = session.view(self);
+            let data = Self::data_table_name(&session.database, &tbl.name);
+            let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+                hpql_core::budget::temporary(|| {
+                    let mut row = decode_row_for_table(tbl, raw)?;
+                    super::attach_rowid_alias(tbl, &mut row);
+                    if q.alias.is_some() || outer_row.is_some() {
+                        qualify_base_rows(
+                            std::slice::from_mut(&mut row),
+                            &tbl.name,
+                            q.alias.as_deref(),
+                            outer_row,
+                        )?;
+                    }
+                    if !self.eval_filter(session, tbl, filter, &row, params, false, None)? {
+                        return Ok(true);
+                    }
+                    let val = row.get(&spec.col_name).cloned().unwrap_or(Value::Null);
+                    if matches!(val, Value::Null) {
+                        return Ok(true);
+                    }
+                    result = val;
+                    Ok(false)
+                })
+            };
+            match plan {
+                AccessPlan::PkRangeScan {
+                    start_key, end_key, ..
+                } => {
+                    view.walk_rows_range(
+                        RowRangeScan {
+                            data: &data,
+                            index: None,
+                            start_key,
+                            end_key: end_key.as_deref(),
+                            reverse: spec.reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
+                AccessPlan::IndexRangeScan {
+                    index_name,
+                    start_key,
+                    end_key,
+                    ..
+                } => {
+                    let idx_tbl = Self::idx_table_name(&session.database, &tbl.name, index_name);
+                    view.walk_rows_range(
+                        RowRangeScan {
+                            data: &data,
+                            index: Some(&idx_tbl),
+                            start_key,
+                            end_key: end_key.as_deref(),
+                            reverse: spec.reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
+                AccessPlan::IndexScan {
+                    index_name,
+                    prefix_vals,
+                    ..
+                } => {
+                    let idx_tbl = Self::idx_table_name(&session.database, &tbl.name, index_name);
+                    let orders = Self::index_column_orders(tbl, index_name);
+                    let prefix = Self::encode_index_prefix_vals(prefix_vals, &orders);
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: Some((&idx_tbl, &prefix)),
+                            reverse: spec.reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
+                _ => {}
+            }
         }
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
             vec![]

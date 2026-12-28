@@ -12,6 +12,7 @@ use hpql_core::{FulltextTokenizer, HpqlError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionScalarKind {
     Changes,
+    TotalChanges,
     LastInsertRowid,
 }
 
@@ -1179,6 +1180,11 @@ fn try_match_session_scalar(sql: &str) -> Option<SqlitePlan> {
         Some(SqlitePlan::SessionScalar {
             kind: SessionScalarKind::Changes,
             alias: alias.unwrap_or_else(|| "changes()".to_owned()),
+        })
+    } else if compact.eq_ignore_ascii_case("total_changes()") {
+        Some(SqlitePlan::SessionScalar {
+            kind: SessionScalarKind::TotalChanges,
+            alias: alias.unwrap_or_else(|| "total_changes()".to_owned()),
         })
     } else if compact.eq_ignore_ascii_case("last_insert_rowid()") {
         Some(SqlitePlan::SessionScalar {

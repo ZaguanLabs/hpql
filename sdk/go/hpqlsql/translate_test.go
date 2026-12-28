@@ -105,6 +105,16 @@ func TestTranslateSQL(t *testing.T) {
 			in:   "/* ? */ /* don't */ SELECT id FROM `notes` WHERE id = ? -- ?\n",
 			want: "GET `notes` WHERE id = $p1 -- ? SELECT id",
 		},
+		{
+			name: "composite primary key and join using",
+			in:   "CREATE TABLE `memberships` (`org_id` BIGINT NOT NULL, `user_id` BIGINT NOT NULL, `role` VARCHAR(32) NULL, PRIMARY KEY (`org_id`, `user_id`));",
+			want: "TABLE `memberships` { `org_id` i64, `user_id` i64, `role` str?, PRIMARY KEY (`org_id`, `user_id`) }",
+		},
+		{
+			name: "select with cross join and join using",
+			in:   "SELECT a.id FROM `a` CROSS JOIN `b` JOIN `c` USING (`id`) WHERE a.id = ?",
+			want: "GET `a` CROSS JOIN `b` JOIN `c` USING (`id`) WHERE a.id = $p1 SELECT a.id",
+		},
 	}
 
 	for _, tc := range cases {

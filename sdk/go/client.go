@@ -649,6 +649,24 @@ func (c *Client) Transaction(ctx context.Context, fn func(context.Context, *Clie
 	return err
 }
 
+// Savepoint runs fn inside a named savepoint within an active transaction,
+// issuing RELEASE SAVEPOINT on success or ROLLBACK TO SAVEPOINT on error.
+func (c *Client) Savepoint(ctx context.Context, name string, fn func(context.Context, *Client) error) error {
+	ident, err := validateTableIdentifier(name)
+	if err != nil {
+		return err
+	}
+	if _, err := c.Query(ctx, "SAVEPOINT "+ident+";", nil); err != nil {
+		return err
+	}
+	if err := fn(ctx, c); err != nil {
+		_, _ = c.Query(context.Background(), "ROLLBACK TO SAVEPOINT "+ident+";", nil)
+		return err
+	}
+	_, err = c.Query(ctx, "RELEASE SAVEPOINT "+ident+";", nil)
+	return err
+}
+
 // Close sends a graceful Close frame and closes the underlying socket.
 func (c *Client) Close() error {
 	c.mu.Lock()

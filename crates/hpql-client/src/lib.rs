@@ -491,6 +491,30 @@ impl Client {
         }
     }
 
+    /// Creates a named savepoint inside an active transaction (`SAVEPOINT <name>;`).
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        let ident = validate_ident(name)?;
+        self.query(&format!("SAVEPOINT `{ident}`;"), HashMap::new())
+            .await?;
+        Ok(())
+    }
+
+    /// Releases a named savepoint inside an active transaction (`RELEASE SAVEPOINT <name>;`).
+    pub async fn release_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        let ident = validate_ident(name)?;
+        self.query(&format!("RELEASE SAVEPOINT `{ident}`;"), HashMap::new())
+            .await?;
+        Ok(())
+    }
+
+    /// Rolls back an active transaction to a named savepoint (`ROLLBACK TO SAVEPOINT <name>;`).
+    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        let ident = validate_ident(name)?;
+        self.query(&format!("ROLLBACK TO SAVEPOINT `{ident}`;"), HashMap::new())
+            .await?;
+        Ok(())
+    }
+
     /// Sends a graceful `Close` frame.
     pub async fn close(mut self) -> Result<(), HpqlError> {
         if self.poisoned {
@@ -509,6 +533,20 @@ impl Client {
         .await;
         Ok(())
     }
+}
+
+fn validate_ident(name: &str) -> Result<&str, HpqlError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(HpqlError::InvalidIdentifier(name.to_owned()));
+    }
+    Ok(name)
 }
 
 fn load_pem_roots(path: &Path, roots: &mut RootCertStore) -> Result<usize, HpqlError> {

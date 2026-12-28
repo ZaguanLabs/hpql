@@ -344,6 +344,9 @@ export class Database {
   readonly isReadOnly: boolean;
   readonly databaseName: string;
   readonly strictIndexes: boolean;
+  readonly lastChanges: number;
+  readonly totalChanges: number;
+  readonly lastInsertRowid: number | bigint;
   readonly durability: Durability;
   setDurability(durability: Durability): void;
   segmentCount(): number;

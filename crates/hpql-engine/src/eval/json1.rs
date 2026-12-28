@@ -579,6 +579,11 @@ fn lookup_path<'a>(mut cur: &'a JsonValue, segs: &[PathSeg]) -> Option<&'a JsonV
     Some(cur)
 }
 
+fn can_create_suffix(tail: &[PathSeg]) -> bool {
+    tail.iter()
+        .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(0) | PathSeg::Append))
+}
+
 fn apply_mutation(doc: &mut JsonValue, segs: &[PathSeg], val: JsonValue, mode: MutMode) {
     if segs.is_empty() {
         if matches!(mode, MutMode::Set | MutMode::Replace) {
@@ -586,16 +591,38 @@ fn apply_mutation(doc: &mut JsonValue, segs: &[PathSeg], val: JsonValue, mode: M
         }
         return;
     }
+    let create_missing = matches!(mode, MutMode::Set | MutMode::Insert);
     let mut cur = doc;
-    for seg in &segs[..segs.len() - 1] {
+    for pos in 0..segs.len() - 1 {
+        let seg = &segs[pos];
+        let next_seg = &segs[pos + 1];
         match (cur, seg) {
             (JsonValue::Object(map), PathSeg::Field(k)) => {
+                if !map.contains_key(k) {
+                    if !create_missing || !can_create_suffix(&segs[pos + 1..]) {
+                        return;
+                    }
+                    let container = match next_seg {
+                        PathSeg::Field(_) => JsonValue::Object(Map::new()),
+                        PathSeg::Index(0) | PathSeg::Append => JsonValue::Array(Vec::new()),
+                        _ => return,
+                    };
+                    map.insert(k.clone(), container);
+                }
                 let Some(next) = map.get_mut(k) else {
                     return;
                 };
                 cur = next;
             }
             (JsonValue::Array(arr), PathSeg::Index(idx)) => {
+                if *idx == arr.len() && create_missing && can_create_suffix(&segs[pos + 1..]) {
+                    let container = match next_seg {
+                        PathSeg::Field(_) => JsonValue::Object(Map::new()),
+                        PathSeg::Index(0) | PathSeg::Append => JsonValue::Array(Vec::new()),
+                        _ => return,
+                    };
+                    arr.push(container);
+                }
                 let Some(next) = arr.get_mut(*idx) else {
                     return;
                 };

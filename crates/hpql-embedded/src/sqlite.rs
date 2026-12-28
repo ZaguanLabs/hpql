@@ -262,12 +262,15 @@ impl Database {
     fn new_sqlite_session(&self) -> Session {
         let mut session = self.new_session();
         session.strict_indexes = false;
+        session.sqlite_mode = true;
         session
     }
 
-    fn sync_sqlite_session(&self, session: &Session) {
+    pub(crate) fn sync_sqlite_session(&self, session: &Session) {
         self.last_changes
             .store(session.last_changes, Ordering::Relaxed);
+        self.total_changes
+            .store(session.total_changes, Ordering::Relaxed);
         if let Some(id) = session.last_insert_rowid {
             self.last_insert_rowid.store(id, Ordering::Relaxed);
         }
@@ -412,9 +415,12 @@ impl Database {
                 let engine = self.engine()?;
                 let outcome = if let Some(sess) = tx_session {
                     let prev = sess.strict_indexes;
+                    let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
+                    sess.sqlite_mode = true;
                     let res = engine.execute_str(sess, hpql, params);
                     sess.strict_indexes = prev;
+                    sess.sqlite_mode = prev_sqlite;
                     self.sync_sqlite_session(sess);
                     map_query_result(res?)
                 } else {
@@ -430,12 +436,15 @@ impl Database {
                 let mut last = empty_rows_outcome();
                 if let Some(sess) = tx_session {
                     let prev = sess.strict_indexes;
+                    let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
+                    sess.sqlite_mode = true;
                     for s in stmts {
                         let res = match engine.execute_str(sess, s, params) {
                             Ok(r) => r,
                             Err(e) => {
                                 sess.strict_indexes = prev;
+                                sess.sqlite_mode = prev_sqlite;
                                 return Err(e);
                             }
                         };
@@ -443,6 +452,7 @@ impl Database {
                         last = normalize_sqlite_outcome(map_query_result(res));
                     }
                     sess.strict_indexes = prev;
+                    sess.sqlite_mode = prev_sqlite;
                 } else {
                     let mut sess = self.new_sqlite_session();
                     for s in stmts {
@@ -577,6 +587,13 @@ impl Database {
                         );
                         Value::I64(i64::try_from(c).unwrap_or(i64::MAX))
                     }
+                    SessionScalarKind::TotalChanges => {
+                        let tc = tx_session.as_deref().map_or_else(
+                            || self.total_changes.load(Ordering::Relaxed),
+                            |s| s.total_changes,
+                        );
+                        Value::I64(i64::try_from(tc).unwrap_or(i64::MAX))
+                    }
                     SessionScalarKind::LastInsertRowid => {
                         let id = tx_session
                             .as_deref()
@@ -592,7 +609,7 @@ impl Database {
                     Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
                     None => self.engine()?.catalog_snapshot()?,
                 };
-                self.exec_virtual_meta_query(hpql, true, &[], params, &cat)
+                self.exec_virtual_meta_query(hpql, true, &[], params, &cat, tx_session.as_deref())
             }
             SqlitePlan::VirtualMetaQuery {
                 hpql,
@@ -603,7 +620,14 @@ impl Database {
                     Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
                     None => self.engine()?.catalog_snapshot()?,
                 };
-                self.exec_virtual_meta_query(hpql, *include_sqlite_schema, pragmas, params, &cat)
+                self.exec_virtual_meta_query(
+                    hpql,
+                    *include_sqlite_schema,
+                    pragmas,
+                    params,
+                    &cat,
+                    tx_session.as_deref(),
+                )
             }
             SqlitePlan::Fts5Command { table, command } => {
                 let engine = self.engine()?;
@@ -894,6 +918,7 @@ impl Database {
         pragmas: &[PragmaTableSpec],
         params: &Params,
         cat: &hpql_engine::Catalog,
+        tx_session: Option<&Session>,
     ) -> Result<ExecOutcome, HpqlError> {
         let mem = crate::OpenOptions::new()
             .strict_indexes(false)
@@ -1011,6 +1036,22 @@ impl Database {
         } else {
             hpql.to_owned()
         };
+        // Propagate live session/connection DML counters so queries like
+        // `SELECT data_version, total_changes() FROM pragma_data_version` reflect this handle.
+        let lc = tx_session.map_or_else(
+            || self.last_changes.load(Ordering::Relaxed),
+            |s| s.last_changes,
+        );
+        let tc = tx_session.map_or_else(
+            || self.total_changes.load(Ordering::Relaxed),
+            |s| s.total_changes,
+        );
+        let lid = tx_session
+            .and_then(|s| s.last_insert_rowid)
+            .unwrap_or_else(|| self.last_insert_rowid.load(Ordering::Relaxed));
+        mem.last_changes.store(lc, Ordering::Relaxed);
+        mem.total_changes.store(tc, Ordering::Relaxed);
+        mem.last_insert_rowid.store(lid, Ordering::Relaxed);
         mem.execute(&adjusted, params).map(normalize_sqlite_outcome)
     }
 
@@ -1143,15 +1184,21 @@ impl EmbeddedTx<'_> {
             SqlitePlan::NoOp => Ok(empty_rows_outcome()),
             SqlitePlan::Hpql(hpql) => {
                 let prev = self.session.strict_indexes;
+                let prev_sqlite = self.session.sqlite_mode;
                 self.session.strict_indexes = false;
+                self.session.sqlite_mode = true;
                 let res = self.engine.execute_str(&mut self.session, &hpql, params);
                 self.session.strict_indexes = prev;
+                self.session.sqlite_mode = prev_sqlite;
                 Ok(normalize_sqlite_outcome(map_query_result(res?)))
             }
             SqlitePlan::SessionScalar { kind, alias } => {
                 let val = match kind {
                     SessionScalarKind::Changes => {
                         Value::I64(i64::try_from(self.session.last_changes).unwrap_or(i64::MAX))
+                    }
+                    SessionScalarKind::TotalChanges => {
+                        Value::I64(i64::try_from(self.session.total_changes).unwrap_or(i64::MAX))
                     }
                     SessionScalarKind::LastInsertRowid => {
                         Value::I64(self.session.last_insert_rowid.unwrap_or(0))
@@ -1309,7 +1356,9 @@ impl OwnedEmbeddedTx {
         if let Some(ps) = &prepared.prepared {
             let engine = self.db.engine()?;
             let prev = self.session.strict_indexes;
+            let prev_sqlite = self.session.sqlite_mode;
             self.session.strict_indexes = false;
+            self.session.sqlite_mode = true;
             let res = if let Some(compiled) = &ps.compiled
                 && compiled.database() == self.session.database
                 && let Some((columns, rows, next_cursor)) =
@@ -1328,6 +1377,7 @@ impl OwnedEmbeddedTx {
                     .map(map_query_result)
             };
             self.session.strict_indexes = prev;
+            self.session.sqlite_mode = prev_sqlite;
             let out = normalize_sqlite_outcome(res?);
             self.db.sync_sqlite_session(&self.session);
             return Ok(out);

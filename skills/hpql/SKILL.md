@@ -2,23 +2,28 @@
 name: hpql
 description: >
   Design schemas, write index-first queries, run migrations, configure security,
-  embed local single-file HPQL databases in Rust with `hpql-embedded` (pure-Rust
-  SQLite3 alternative with optional encryption, covering/partial indexes,
-  persistent code-aware BM25F full-text search, streaming bulk loading, and
-  graph traversal), deploy `hpql-mysql-bridge` for drop-in MySQL/MariaDB apps
-  (e.g., Gitea/XORM), sync bidirectionally with MariaDB, and integrate
-  TypeScript/Next.js, PHP, Python, Go, and Rust SDKs for `hpql` (High
-  Performance Query Language) and `hpqld`. Use whenever working with `.hpql`
-  schemas, `hpql-embedded` / `hpql-embed`, `hpqld` servers, `hpql` CLI commands,
-  `hpql-mysql-bridge`, Prisma/MariaDB-to-HPQL migrations, or `@hpql/client` /
-  `hpql/php-client` / `hpql` Python / `sdk/go` drivers.
+  embed local single-file HPQL databases in Rust (`hpql-embedded`) or Node.js /
+  Electron / TypeScript (`@hpql/embedded` N-API) as a pure-Rust SQLite3
+  alternative with optional encryption, SQLite-SQL compatibility mode (`FTS5`,
+  triggers, JSON1, `pragma_*` TVFs, `importSqlite`), composite PKs, savepoints,
+  covering/partial/expression indexes, CTEs, window functions, persistent BM25F
+  full-text search (`code`/`trigram`/`unicode_cjk` across int & non-int PKs),
+  streaming bulk loading, and graph traversal; deploy `hpql-mysql-bridge` for
+  drop-in MySQL/MariaDB apps (e.g., Gitea/XORM); sync bidirectionally with
+  MariaDB; and integrate TypeScript/Next.js, PHP, Python, Go, and Rust SDKs for
+  `hpql` (High Performance Query Language) and `hpqld`. Use whenever working
+  with `.hpql` schemas, `hpql-embedded` / `@hpql/embedded`, `hpqld` servers,
+  `hpql` CLI commands, `hpql-mysql-bridge`, Prisma/MariaDB/SQLite-to-HPQL
+  migrations, or `@hpql/client` / `hpql/php-client` / `hpql` Python / `sdk/go`
+  drivers.
 license: Apache-2.0
 ---
 
 # `hpql` Agent Skill
 
 `hpql` is a lean, 100% safe-Rust (`#![forbid(unsafe_code)]`), block-compressed relational + full-text + vector + graph database available both as a standalone embedded Rust library and as a multi-tenant database server:
-- `hpql-embedded`: zero-C, zero-daemon embeddable Rust crate (no `tokio`/`rustls`/`clap`/SQLite) backed by single-file block-compressed LSM storage (`HPQLPK1` unencrypted with full CRC32C checksums, or `HPQLPKE1` with `XChaCha20-Poly1305` AEAD + optional `Argon2id` passphrase, plus crash-safe A/B superblocks).
+- `hpql-embedded`: zero-C, zero-daemon embeddable Rust crate (no `tokio`/`rustls`/`clap`/SQLite) backed by single-file block-compressed LSM storage (`HPQLPK1` unencrypted with full CRC32C checksums, or `HPQLPKE1` with `XChaCha20-Poly1305` AEAD + optional `Argon2id` passphrase, plus crash-safe A/B superblocks), with full native HPQL and drop-in SQLite-SQL compatibility mode (`execute_sql` / `query_sql` / `prepare_sql`).
+- `@hpql/embedded` (`sdk/node-embedded`): official Node.js / Electron / TypeScript N-API bindings for `hpql-embedded`, exposing both sync and libuv worker-pool `*Async` APIs, positional array params, compact array rows, SQLite-SQL compatibility mode, and streaming `importSqlite`.
 - `hpqld`: the database server daemon (Unix socket, TLS 1.3, opt-in plaintext TCP, keyed BLAKE2b auth cache, group-commit writer).
 - `hpql`: the CLI tool (REPL, queries, `EXPLAIN`, migrations, Prisma/MariaDB/NDJSON importers, online streaming `mariadb`/`hpql`/`ndjson` dumps, TS codegen, encrypted backups, offline `compact`, and benchmarker).
 - `hpql-mysql-bridge`: drop-in MySQL v10 wire-protocol proxy (`mysql_native_password`, binary prepared statements, `INFORMATION_SCHEMA`, slow-SQL logging) letting existing MySQL/MariaDB apps (like Gitea/XORM) run on `hpqld` over a Unix socket with zero app code changes.
@@ -27,7 +32,7 @@ license: Apache-2.0
 
 ## 1. Core Rules (Never Violate)
 
-1. **Index-First by Default:** `GET`, `UPDATE`, and `DELETE` MUST filter on a `PRIMARY KEY` (exact, `IN`, or range `<`/`<=`/`>`/`>=`/`BETWEEN`), `UNIQUE`, `INDEX` leading column (supports composite prefixes, trailing `IN (...)` multi-lookups, trailing range scans `<`/`<=`/`>`/`>=`/`BETWEEN`, and partial-index `WHERE col IS NOT NULL` scans), or `VECTOR INDEX` (`NEAR`). Unindexed queries fail fast in `strict` mode unless you explicitly opt in with `SCAN` (or disable per session with `SET strict_indexes = false;` for ORM workloads). Unfiltered `SELECT MIN(col)` / `SELECT MAX(col)` on PK or leading index columns execute in O(1) (`TABLE_MIN_MAX`).
+1. **Index-First by Default:** `GET`, `UPDATE`, and `DELETE` MUST filter on a `PRIMARY KEY` (single or composite prefix; exact, `IN`, tuple keyset `(a, b) > ($a, $b)`, or range `<`/`<=`/`>`/`>=`/`BETWEEN`), `UNIQUE`, `INDEX` leading column (supports composite prefixes, trailing `IN (...)` multi-lookups, trailing range scans, general partial-index `WHERE` predicates, and functional/expression indexes including SQLite boolean `= 1`/`= 0` probes), or `VECTOR INDEX` (`NEAR`). Unindexed queries fail fast in `strict` mode unless you explicitly opt in with `SCAN` (or disable per session with `SET strict_indexes = false;` for ORM/SQLite workloads). Unfiltered `SELECT MIN(col)` / `SELECT MAX(col)` on PK or leading index columns execute in O(1) (`TABLE_MIN_MAX`), filtered range `MIN`/`MAX` over ordered PK/index scans short-circuit in O(log N), and `JOIN rhs ON rhs.col = <left-expr>` executes as an O(log N) per-left-row index probe (`PROBE PRIMARY` / `PROBE <idx>`).
 2. **Non-Null by Default:** Columns are `NOT NULL` unless suffixed with `?` (e.g., `bio str?`).
 3. **Always Bind `$params`:** Never interpolate untrusted user input into HPQL strings—always use `$param` bindings in SDK calls.
 4. **Encryption at Rest & Checksums:** For `hpqld` servers, encryption is mandatory — generate a 256-bit key (`hpql keygen master.key`), pass `--key-file`, never commit key files, and supply daemon/bridge secrets via `EnvironmentFile` (never CLI argv flags visible in `ps`). For local `hpql-embedded` databases, choose **unencrypted (`HPQLPK1`)** for disposable caches/code indexers (still protected by per-block/manifest/superblock/WAL CRC32C checksums + A/B superblocks) or **encrypted (`HPQLPKE1`)** (`XChaCha20-Poly1305` + raw key or per-file salted `Argon2id` passphrase) for sensitive local stores. Both modes fail closed on corruption, wrong keys, or cross-mode opens.
@@ -101,7 +106,8 @@ TABLE sessions {
   TTL expires_at
 };
 
--- Covering indexes (`INCLUDE`), partial indexes (`WHERE`), and persistent code-aware `FULLTEXT INDEX`
+-- Covering indexes (`INCLUDE`), general partial indexes (`WHERE`), expression indexes, composite PKs,
+-- triggers, and persistent BM25F `FULLTEXT INDEX` (`code` | `trigram` | `unicode_cjk` on int or non-int PKs)
 TABLE symbols {
   rowid          i64 PRIMARY KEY,
   id             str UNIQUE,
@@ -115,7 +121,26 @@ TABLE symbols {
 
   INDEX idx_sym_file (file_path, start_line) INCLUDE (name, symbol_type, start_line),
   INDEX idx_sym_name (name) INCLUDE (id, file_path, start_line),
-  FULLTEXT INDEX idx_sym_fts (name WEIGHT 8, qualified_name WEIGHT 5, signature WEIGHT 2, docstring WEIGHT 1)
+  INDEX idx_sym_lower ((lower(name))),
+  FULLTEXT INDEX idx_sym_fts (name WEIGHT 8, qualified_name WEIGHT 5, signature WEIGHT 2, docstring WEIGHT 1) TOKENIZER code
+};
+
+TABLE memberships {
+  org_id   uuid7,
+  user_id  uuid7,
+  role     str,
+  deleted_at timestamp?,
+
+  PRIMARY KEY (org_id, user_id),
+  INDEX idx_active_org (org_id, role) WHERE deleted_at IS NULL
+};
+
+TABLE messages {
+  id   uuid7 PRIMARY KEY,
+  room str,
+  body str,
+
+  FULLTEXT INDEX idx_msg_trigram (body WEIGHT 1) TOKENIZER trigram
 };
 
 TABLE relationships {
@@ -145,14 +170,47 @@ GET users
     }
   LIMIT 1;
 
--- Explicit hash-joined INNER / LEFT / bare JOIN + AS aliases + table.* projection
+-- Explicit hash/probe-joined INNER / LEFT / CROSS / bare JOIN, JOIN ... USING, AS aliases, and table.*
 GET orders AS o
   INNER JOIN users AS u ON o.user_id = u.id
+  LEFT JOIN invoices USING (order_id)
   WHERE o.status = 'paid'
   ORDER BY o.created_at DESC
   AFTER $cursor
   LIMIT 25
   SELECT o.*, u.name;
+
+-- CTEs (WITH / WITH RECURSIVE, multi-anchor, writable CTEs), set ops (UNION [ALL] / INTERSECT / EXCEPT),
+-- window functions (ROW_NUMBER/RANK/DENSE_RANK/COUNT/SUM/AVG/MIN/MAX/LAG/LEAD + ROWS frames), and tuple keyset
+WITH RECURSIVE tree(id, depth) AS (
+  GET nodes WHERE id = $root SELECT id, 0
+  UNION ALL
+  GET nodes AS n INNER JOIN tree AS t ON n.parent_id = t.id WHERE t.depth < 10 SELECT n.id, t.depth + 1
+)
+GET tree
+  SELECT id, depth,
+         ROW_NUMBER() OVER (PARTITION BY depth ORDER BY id) AS rn,
+         LAG(id) OVER (ORDER BY depth, id) AS prev_id;
+
+GET events
+  WHERE (created_at, id) > ($last_ts, $last_id)
+  ORDER BY created_at ASC, id ASC
+  LIMIT 50
+  SELECT id, created_at;
+
+-- Nested savepoints inside interactive transactions
+BEGIN;
+PUT orders { id: $id1, status: 'pending', total_cents: 100 };
+SAVEPOINT sp1;
+PUT orders { id: $id2, status: 'pending', total_cents: 200 };
+ROLLBACK TO SAVEPOINT sp1;
+RELEASE SAVEPOINT sp1;
+COMMIT;
+
+-- JSON1 scalars/aggregates (json_extract, json_set/json_insert intermediate paths, json_group_array/object, json_each)
+GET items
+  WHERE json_extract(meta, '$.active') = true
+  SELECT json_group_array(id) AS ids, json_set(meta, '$.nested.flag', 1) AS patched;
 
 -- Derived-table subquery JOIN + GROUP BY + expression ORDER BY (CASE WHEN)
 GET `review` AS `latest`
@@ -189,9 +247,13 @@ PUT users { email: $email, name: $name }
   ON CONFLICT (email) UPDATE { name: $name }
   RETURN id, email;
 
--- Guarded atomic UPDATE & DELETE
+-- Guarded atomic UPDATE & DELETE (two-phase snapshot-isolated / Halloween-safe for subqueries in WHERE & SET)
 UPDATE orders WHERE id = $id SET status = 'paid' RETURN id, status;
 DELETE orders WHERE id = $id;
+
+-- Upsert with optional DO UPDATE WHERE guard
+PUT items { id: $id, status: $status, version: $v }
+  ON CONFLICT (id) UPDATE { status: $status, version: $v } WHERE version < excluded.version;
 
 -- Explicit full scan (uses scan_window pushdown when combined with LIMIT/OFFSET)
 GET users SCAN LIMIT 250 OFFSET 0 SELECT *;
@@ -293,6 +355,12 @@ const rows = await db.queryRows(
 );
 // For AUTO_INCREMENT inserts, `res.lastInsertId` returns the assigned id:
 const ins = await db.query("PUT posts { title: $title };", { title: "Hello" });
+// Transactions & nested savepoints:
+await db.transaction(async (tx) => {
+  await tx.withSavepoint("sp1", async () => {
+    await tx.query("PUT posts { title: $t };", { t: "Draft" });
+  });
+});
 ```
 
 ### PHP (`hpql/php-client`)
@@ -312,6 +380,7 @@ $rows = $db->queryRows(
     ['email' => $email],
 );
 // `$res = $db->query('PUT posts { title: $t };', ['t' => 'Hi']);` -> `$res['lastInsertId']`
+// Transactions & nested savepoints: `$db->transaction(fn ($tx) => $tx->savepoint('sp1', fn ($c) => ...));`
 ```
 
 ### Go (`sdk/go` — Native Client & `database/sql` Driver)
@@ -324,7 +393,8 @@ import (
 db, _ := sql.Open("hpql", "unix:///run/hpqld/hpql.sock?user=app&password=secret&database=myapp&strict_indexes=false")
 var name string
 _ = db.QueryRow("SELECT name FROM `repository` WHERE id = ?", 1).Scan(&name)
-// Supports recursive subqueries, derived-table JOINs, LIMIT offset,count, ORDER BY CASE, COUNT(DISTINCT ...), and LastInsertId().
+// Supports recursive subqueries, composite PK DDL, derived-table JOINs, JOIN USING, CROSS JOIN,
+// LIMIT offset,count, ORDER BY CASE, COUNT(DISTINCT ...), LastInsertId(), and client.Savepoint(ctx, "sp1", fn).
 ```
 
 ### Python (`hpql` — Sync & Asyncio)
@@ -342,6 +412,7 @@ async with await AsyncHpqlClient.connect(
         {"vec": embedding},
     )
     # `res = await db.query("PUT posts { title: $t };", {"t": "Hi"})` -> `res["last_insert_id"]`
+    # Transactions & nested savepoints: `async with db.transaction(): async with db.savepoint("sp1"): ...`
 ```
 
 ---
@@ -436,11 +507,55 @@ db.write_transaction(|tx| {
   - When `GET tbl WHERE k = $v [AND ...] SELECT COUNT(*)` is fully covered by a secondary or partial index prefix, both prepared (`stmt.uses_index_count()`) and ad-hoc queries count matching keys directly from block key headers with zero data-table reads and zero row decoding.
   - Call `db.query_prepared_1(&stmt, "id", &val)` or `db.query_prepared_args(&stmt, &[...])` (or inside `tx`) to avoid `HashMap` parameter allocations.
 - **Zero-Copy O(1)-Memory Streaming `query_each` (Even Across Dirty Transactions & Many Segments)**: Use `db.query_each(&stmt, &params, |row| { ... Ok(ControlFlow::Continue(())) })` (plus `query_each_1`, `query_each_args`, and `tx.query_each*`) to stream large full/range/index scans with zero intermediate `Vec<Row>` allocation and early termination via `ControlFlow::Break(())`. Inside `query_each*`, `RowRef` is backed directly by block / covering-index byte slices — call borrowed accessors **`row.str_col(idx)`**, **`row.i64_col(idx)`**, **`row.i32_col(idx)`**, **`row.f64_col(idx)`**, **`row.bool_col(idx)`**, **`row.bytes_col(idx)`**, and **`row.is_null_col(idx)`** to read columns with zero per-row `Vec<Value>` or `String` heap allocations (`row.get_at`, `row.get`, `row.values()`, and `row.to_json()` remain lazily supported). Open transactions with staged writes use an O(1)-memory streaming merge (`snapshot` ∪ `tx.changes`), and `PackedStorage` uses per-segment key-range pruning + an O(K)-memory streaming k-way merge across arbitrary numbers of uncompacted segments (inspectable via `db.segment_count()?`).
-- **Covering + Partial Indexes & O(1) `MIN`/`MAX`**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add `WHERE col IS NOT NULL` on sparse nullable indexes (also usable for 0-equality `WHERE col IS NOT NULL` scans and `TRAVERSE`/`prepare_traverse_i64`!). Unfiltered `SELECT MIN(id)` / `SELECT MAX(id)` execute in O(1) (`TABLE_MIN_MAX`).
-- **Persistent Code-Aware BM25F Full-Text Search**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...)` on `i32`/`i64` PK tables (validated at DDL time). Splits ASCII & Unicode `camelCase`/`PascalCase`/`snake_case` + indexes 1-char exact identifiers, uses real corpus stats (`N`, `avgdl`) with uncapped postings by default, and supports:
+- **Nested Savepoints, Change Counters & Safe Close**: Inside `db.transaction(|tx| ...)` / `db.write_transaction(|tx| ...)`, call `tx.savepoint("sp1")`, `tx.release_savepoint("sp1")`, `tx.rollback_to_savepoint("sp1")`, or `tx.with_savepoint("sp1", |tx| ...)`. Inspect handle counters directly with `db.last_changes()`, `db.total_changes()`, and `db.last_insert_rowid()`.
+- **Covering, Partial, & Expression Indexes + O(1)/O(log N) `MIN`/`MAX`**: Add `INCLUDE (...)` on hot secondary indexes so `GET` skips the main data table completely; add general `WHERE` predicates on partial indexes (never mistakenly selected for unconstrained `JOIN` lookups) and functional/expression indexes (including boolean expressions queried with SQLite `= 1`/`= 0`). Unfiltered `SELECT MIN(id)` / `MAX(id)` run in O(1) (`TABLE_MIN_MAX`), filtered range `MIN`/`MAX` short-circuit in O(log N), and `JOIN rhs ON rhs.col = <left-expr>` uses O(log N) per-left-row index probes.
+- **Persistent BM25F Full-Text Search (Int & Non-Int PKs + 3 Tokenizers)**: Declare `FULLTEXT INDEX idx (col1 WEIGHT 8, col2 WEIGHT 5, ...) TOKENIZER code | trigram | unicode_cjk` on `i32`, `i64`, `str`, `uuid`, or `uuid7` PK tables. `code` splits ASCII/Unicode `camelCase`/`PascalCase`/`snake_case` + 1-char exact tokens; `trigram` provides case/diacritic-folded substring matching with stride-3 minimum-cover postings and `early_stop`; `unicode_cjk` tokenizes CJK bigrams + Latin terms. `FtsHit` includes typed `pk: Value`, and supports:
   - `db.fts_search("symbols", "idx", "parse tree*", 25)?` (multi-term AND + `prefix*`)
-  - `db.fts_search_with_options("symbols", "idx", "http json", FtsSearchOptions::new(25).mode(FtsQueryMode::Or { min_should_match: 1 }))?`
+  - `db.fts_search_with_options("symbols", "idx", "http json", FtsSearchOptions::new(25).mode(FtsQueryMode::Or { min_should_match: 1 }).early_stop(true))?`
   - `db.fts_search_rows("symbols", "idx", "parse", FtsSearchOptions::new(20), Some("lang = $l"), &params! { "l" => "rust" }, &["id", "name"])?` (single-pass rank-order filter pushdown + selective column projection!)
+- **SQLite-SQL Compatibility Mode (`execute_sql`, `query_sql`, `prepare_sql`)**: Run standard SQLite SQL directly on `hpql-embedded` (`db.execute_sql`, `db.execute_sql_batch`, `db.query_sql`, `db.prepare_sql`, and `tx.execute_sql`/`query_sql`/`execute_prepared_sql`/`query_prepared_sql`) with support for:
+  - SQLite DDL (`CREATE TABLE`, `INTEGER PRIMARY KEY AUTOINCREMENT`, `DEFAULT CURRENT_TIMESTAMP`, transactional DDL & `ALTER TABLE RENAME`, `CREATE [UNIQUE] INDEX` with partial/expression predicates, `DROP TABLE/INDEX`), hidden monotonic `rowid` on non-integer (`TEXT`) PK tables, and `VACUUM`.
+  - `FTS5` virtual tables (`CREATE VIRTUAL TABLE ... USING fts5(...)`), `MATCH` + `bm25()` (including in CTEs and `JOIN`s on `rowid`), `delete-all` / `rebuild` commands, and `BEFORE`/`AFTER` triggers with `WHEN` subqueries, `OLD`/`NEW.rowid`, and `RAISE(ABORT|ROLLBACK|FAIL|IGNORE, msg)`.
+  - `PRAGMA`s and `pragma_*` table-valued functions (`pragma_table_info`, `pragma_index_list`, `pragma_index_info`, `pragma_foreign_key_list`, `pragma_data_version`), `sqlite_master`/`sqlite_schema`, `EXPLAIN QUERY PLAN`, `changes()`, `total_changes()`, `last_insert_rowid()`, `ON CONFLICT DO UPDATE WHERE`, `JOIN ... USING`, `CROSS JOIN`, `LEFT JOIN` without `ON`, JSON1 (`json_extract`, `json_set`/`json_insert` intermediate path auto-creation, `json_replace`, `json_remove`, `json_valid`, `json_type`, `json_array_length`, `json_group_array`, `json_group_object`, `json_each`), and transactional `AUTOINCREMENT` sequence rollback on `ROLLBACK` / `ROLLBACK TO SAVEPOINT`.
 - **Zero-JSON Integer Graph BFS**: Pre-compile with `db.prepare_traverse_i64("relationships", "source_symbol_id", "target_rowid", Some("relationship_type"))?` (supports covering and `WHERE <endpoint> IS NOT NULL` partial indexes!) and execute via `db.execute_traverse_i64(&plan, start_rowid, Some("calls"), 2, 8, 32)?`.
 - **Typed Deserialization & Scalar Lookups**: Use `db.query_as::<T>(...)`, `db.query_one::<T>(...)`, `db.query_scalar::<T>(...)`, and `db.query_prepared_as::<T>(...)` / `query_prepared_scalar::<T>(...)` (plus `params! { "k" => v }`).
 - **Concurrency**: `Database` is `Send + Sync`; share `Arc<Database>` across threads for concurrent lock-free snapshot reads, online `compact(&self)`, and serialized MVCC writes with `transaction_with_retry`, or open multiple OS processes with `OpenOptions::read_only(true)` + `refresh_snapshot()`.
+
+---
+
+## 8. Embedded Node.js / Electron / TypeScript SDK (`@hpql/embedded`)
+
+Use `@hpql/embedded` (`sdk/node-embedded`) to embed `hpql-embedded` directly in Node.js 20+, Electron, or TypeScript apps without running `hpqld` or linking SQLite.
+
+- **Sync & Event-Loop-Safe Async**: Every query, transaction, prepared statement, `executeMany`, FTS search, traversal, bulk flush, and compaction has both sync and `*Async` methods executing on libuv's worker pool.
+- **Fast Bindings & Typed Errors**: Accepts named param objects `{ id: 1 }` or zero-`HashMap` positional arrays `[1, 'a']`, returns object rows (`query`) or compact array rows (`queryValues` / `{ returnArrays: true }`), supports `safeIntegers` (`BigInt`), holds `Weak<Database>` in prepared statements so `db.close()` releases file locks immediately, and classifies errors via `HpqlError.code` (`CORRUPT`, `CONFLICT`, `CONSTRAINT`, `STORAGE`, `SYNTAX`, `UNINDEXED`, `TYPE_MISMATCH`, `TX_STATE`, `CRYPTO`, `RESOURCE_LIMIT`).
+- **SQLite-SQL & Streaming Import**: Drop-in `executeSql`, `executeSqlBatch`, `querySql`, `queryOneSql`, `queryValuesSql`, `prepareSql`, handle counters (`db.lastChanges`, `db.totalChanges`, `db.lastInsertRowid`), plus `importSqlite(srcSqlitePath, destHpqlPath)` for streaming migration from existing SQLite databases.
+
+```ts
+import { Database, importSqlite } from "@hpql/embedded";
+
+const db = Database.open("./app.hpqldb", {
+  encryption: { mode: "none" }, // or { mode: "passphrase", passphrase: "..." } / { mode: "key", key }
+  durability: "normal",
+  cacheBytes: 4 * 1024 * 1024,
+  strictIndexes: false, // recommended for SQLite-SQL workloads
+});
+
+db.executeSqlBatch(`
+  CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, body TEXT NOT NULL);
+  CREATE INDEX idx_notes_room ON notes (room);
+`);
+
+const insert = db.prepareSql("INSERT INTO notes (room, body) VALUES (?, ?) RETURNING id");
+const rows = db.transaction((tx) => {
+  const r1 = tx.queryOnePreparedSql(insert, ["eng", "hello world"]);
+  tx.withSavepoint("sp1", (s) => {
+    s.executePreparedSql(insert, ["eng", "rolled back"]);
+    throw new Error("abort sp1");
+  });
+  return r1;
+});
+// Inspect counters directly or via SQL (`changes()`, `total_changes()`, `last_insert_rowid()`):
+console.log(db.lastChanges, db.totalChanges, db.lastInsertRowid);
+db.close();
+```

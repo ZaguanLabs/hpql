@@ -8418,3 +8418,370 @@ fn issues_33_34_35_tx_rowid_join_subqueries_left_join_pragma_and_upsert_where()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_36_37_38_39_halloween_partial_bool_idx_probe_join_and_sqlite_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    // --- Issue #36: UPDATE / DELETE Halloween problem ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE outbox (
+              effect_id TEXT PRIMARY KEY,
+              thread_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              ord INTEGER NOT NULL
+            );
+            INSERT INTO outbox VALUES ('a1', 't1', 'pending', 1), ('b1', 't2', 'pending', 2);
+            ",
+        )?;
+
+        let claim_sql = "
+            UPDATE outbox SET status = 'running'
+            WHERE effect_id = COALESCE((
+              SELECT c.effect_id FROM outbox AS c
+              WHERE c.status = 'pending'
+              ORDER BY c.ord ASC LIMIT 1
+            ), NULL)
+            RETURNING effect_id, thread_id
+        ";
+        let claimed1 = db.query_sql(claim_sql, &params! {})?;
+        assert_eq!(claimed1.len(), 1);
+        assert_eq!(claimed1.first().unwrap().get::<String>("effect_id")?, "a1");
+
+        let after1: Vec<(String, String)> = db
+            .query_sql(
+                "SELECT effect_id, status FROM outbox ORDER BY ord",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<String>("effect_id").unwrap(),
+                    r.get::<String>("status").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            after1,
+            vec![
+                ("a1".to_owned(), "running".to_owned()),
+                ("b1".to_owned(), "pending".to_owned()),
+            ]
+        );
+
+        let claimed2 = db.query_sql(claim_sql, &params! {})?;
+        assert_eq!(claimed2.len(), 1);
+        assert_eq!(claimed2.first().unwrap().get::<String>("effect_id")?, "b1");
+
+        // Self-referencing DELETE with scalar LIMIT 1 subquery deletes only 1 row
+        let del1 = db.query_sql(
+            "DELETE FROM outbox
+             WHERE effect_id = (SELECT effect_id FROM outbox ORDER BY ord ASC LIMIT 1)
+             RETURNING effect_id",
+            &params! {},
+        )?;
+        assert_eq!(del1.len(), 1);
+        assert_eq!(del1.first().unwrap().get::<String>("effect_id")?, "a1");
+    }
+
+    // --- Issue #37: JOIN partial index bug & boolean expression index = 0 / = 1 bug ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE parents (provider_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL);
+            CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, flag INTEGER, completed_at TEXT);
+            CREATE INDEX runs_partial_idx ON runs (thread_id) WHERE flag IS NOT NULL;
+            CREATE INDEX runs_open_idx ON runs (thread_id, (completed_at IS NULL));
+            INSERT INTO parents VALUES ('p1', 't1');
+            INSERT INTO runs VALUES ('r1', 't1', NULL, NULL), ('r2', 't1', NULL, '2026-01-01');
+            ",
+        )?;
+
+        // Bug 1: JOIN must NOT use runs_partial_idx when flag IS NOT NULL is not implied
+        let j1 = db.query_sql(
+            "SELECT r.run_id, p.thread_id
+             FROM parents p
+             JOIN runs r ON r.run_id = 'r1' AND r.thread_id = p.thread_id
+             WHERE p.provider_id = 'p1'
+             LIMIT 1",
+            &params! {},
+        )?;
+        assert_eq!(j1.len(), 1);
+        assert_eq!(j1.first().unwrap().get::<String>("run_id")?, "r1");
+        let plan1 = db
+            .query_sql(
+                "EXPLAIN QUERY PLAN
+                 SELECT r.run_id, p.thread_id
+                 FROM parents p
+                 JOIN runs r ON r.run_id = 'r1' AND r.thread_id = p.thread_id
+                 WHERE p.provider_id = 'p1'
+                 LIMIT 1",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan1.contains("runs_partial_idx"),
+            "JOIN must not pick partial index: {plan1}"
+        );
+        assert!(
+            plan1.contains("PROBE PRIMARY"),
+            "expected PROBE PRIMARY for r.run_id = 'r1': {plan1}"
+        );
+
+        // Also without r.run_id = 'r1' (pure equijoin on thread_id): still never uses runs_partial_idx
+        let j2: Vec<String> = db
+            .query_sql(
+                "SELECT r.run_id FROM parents p JOIN runs r ON r.thread_id = p.thread_id WHERE p.provider_id = 'p1' ORDER BY r.run_id",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("run_id").unwrap())
+            .collect();
+        assert_eq!(j2, vec!["r1", "r2"]);
+
+        // Bug 2: Boolean expression index matches = 1, = 0, IN (0, 1), and rejects = 2
+        let open_rows: Vec<String> = db
+            .query_sql(
+                "SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) = 1",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("run_id").unwrap())
+            .collect();
+        assert_eq!(open_rows, vec!["r1"]);
+
+        let closed_rows: Vec<String> = db
+            .query_sql(
+                "SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) = 0",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("run_id").unwrap())
+            .collect();
+        assert_eq!(closed_rows, vec!["r2"]);
+
+        let impossible = db.query_sql(
+            "SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) = 2",
+            &params! {},
+        )?;
+        assert!(impossible.is_empty());
+
+        let both: Vec<String> = db
+            .query_sql(
+                "SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) IN (0, 1) ORDER BY run_id",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<String>("run_id").unwrap())
+            .collect();
+        assert_eq!(both, vec!["r1", "r2"]);
+    }
+
+    // --- Issue #38: O(log N) probe join for JOIN rhs ON rhs.pk = <left-dependent subquery> ---
+    {
+        let db = Database::in_memory()?;
+        db.execute_sql_batch(
+            "
+            CREATE TABLE ev (seq INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX ev_stream_seq ON ev (stream, seq DESC);
+            ",
+        )?;
+        db.transaction(|tx| {
+            for i in 1..=200_i64 {
+                tx.execute_sql(
+                    "INSERT INTO ev (stream, payload) VALUES (?, ?)",
+                    &params! { "1" => format!("s{}", i % 60), "2" => format!("p{i}") },
+                )?;
+            }
+            Ok(())
+        })?;
+        let t0 = std::time::Instant::now();
+        let cnt = db
+            .query_sql(
+                "WITH RECURSIVE heads(stream, seq) AS (
+                   SELECT e.stream, e.seq FROM ev e WHERE e.seq = (SELECT MAX(seq) FROM ev)
+                   UNION ALL
+                   SELECT e.stream, e.seq
+                   FROM heads h
+                   JOIN ev e ON e.seq = (
+                     SELECT MAX(e2.seq) FROM ev e2 WHERE e2.seq < h.seq
+                   )
+                   WHERE h.seq > 150
+                 )
+                 SELECT COUNT(*) AS cnt FROM heads",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("cnt")?;
+        let elapsed = t0.elapsed();
+        assert_eq!(cnt, 51);
+        assert!(
+            elapsed.as_millis() < 500,
+            "expected probe join + filtered MAX to run in <500ms (even in debug), took {elapsed:?}"
+        );
+    }
+
+    // --- Issue #39: JOIN USING, total_changes(), json_set/insert intermediate paths, parser depth, SAVEPOINT/ROLLBACK AUTOINCREMENT ---
+    {
+        let db = Arc::new(Database::in_memory()?);
+
+        // 1. JOIN ... USING (...)
+        db.execute_sql_batch(
+            "
+            CREATE TABLE t (thread_id TEXT PRIMARY KEY, extra_t TEXT);
+            CREATE TABLE s (thread_id TEXT PRIMARY KEY, extra_s TEXT);
+            INSERT INTO t VALUES ('t1', 'a'), ('t2', 'b');
+            INSERT INTO s VALUES ('t1', 'x');
+            ",
+        )?;
+        let u_inner = db.query_sql(
+            "SELECT t.thread_id, extra_s FROM t JOIN s USING (thread_id)",
+            &params! {},
+        )?;
+        assert_eq!(u_inner.len(), 1);
+        assert_eq!(u_inner.first().unwrap().get::<String>("thread_id")?, "t1");
+        assert_eq!(u_inner.first().unwrap().get::<String>("extra_s")?, "x");
+
+        let u_star = db.query_sql(
+            "SELECT * FROM t LEFT JOIN s USING (thread_id) ORDER BY t.thread_id",
+            &params! {},
+        )?;
+        assert_eq!(u_star.columns(), &["thread_id", "extra_t", "extra_s"]);
+        assert_eq!(u_star.len(), 2);
+        assert_eq!(
+            u_star.get(1).unwrap().get::<Option<String>>("extra_s")?,
+            None
+        );
+
+        // 2. total_changes() standalone AND alongside pragma_data_version
+        let tc0 = db
+            .query_sql(
+                "SELECT data_version AS dv, total_changes() AS writes FROM pragma_data_version",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("writes")?;
+        assert_eq!(tc0, 3); // 2 inserts into t + 1 into s
+        db.execute_sql(
+            "UPDATE t SET extra_t = 'z' WHERE thread_id = 't1'",
+            &params! {},
+        )?;
+        let tc1 = db
+            .query_sql(
+                "SELECT data_version AS dv, total_changes() AS writes FROM pragma_data_version",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("writes")?;
+        assert_eq!(tc1, 4);
+        assert_eq!(
+            db.query_sql("SELECT total_changes() AS tc", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("tc")?,
+            4
+        );
+
+        // 3. json_set() and json_insert() create missing intermediate paths; json_replace() does not
+        let jrow = db.query_sql(
+            "SELECT json_set('{\"id\":\"x\"}', '$.a.b.c', 'new') AS s,
+                    json_insert('{\"id\":\"x\"}', '$.a.b.c', 'new') AS i,
+                    json_replace('{\"id\":\"x\"}', '$.a.b.c', 'new') AS r,
+                    json_set('{\"a\":1}', '$.a.b', 'new') AS over_scalar,
+                    json_set('{\"a\":{}}', '$.a.b[0]', 1) AS arr0,
+                    json_set('{\"id\":\"x\"}', '$.a.b[5]', 1) AS arr5",
+            &params! {},
+        )?;
+        let r0 = jrow.first().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("s")?)?,
+            serde_json::json!({"id": "x", "a": {"b": {"c": "new"}}})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("i")?)?,
+            serde_json::json!({"id": "x", "a": {"b": {"c": "new"}}})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("r")?)?,
+            serde_json::json!({"id": "x"})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("over_scalar")?)?,
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("arr0")?)?,
+            serde_json::json!({"a": {"b": [1]}})
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&r0.get::<String>("arr5")?)?,
+            serde_json::json!({"id": "x"})
+        );
+
+        // 4. Parser nesting depth >= 35 (nested replace() calls)
+        let mut expr = String::from("'abcdef'");
+        for ch in 'a'..='z' {
+            let up = ch.to_ascii_uppercase();
+            expr = format!("replace({expr}, '{ch}', '{up}')");
+        }
+        let deep_res = db
+            .query_sql(&format!("SELECT {expr} AS out"), &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("out")?;
+        assert_eq!(deep_res, "ABCDEF");
+
+        // 5. SAVEPOINT / ROLLBACK restores AUTOINCREMENT sequence in SQLite mode
+        db.execute_sql(
+            "CREATE TABLE ev_rb (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL)",
+            &params! {},
+        )?;
+        let mut tx = db.begin_transaction_owned()?;
+        tx.execute_sql("INSERT INTO ev_rb (id) VALUES ('a')", &params! {})?;
+        tx.savepoint("sp1")?;
+        tx.execute_sql("INSERT INTO ev_rb (id) VALUES ('b')", &params! {})?;
+        tx.execute_sql("INSERT INTO ev_rb (id) VALUES ('c')", &params! {})?;
+        tx.rollback_to_savepoint("sp1")?;
+        tx.release_savepoint("sp1")?;
+        tx.execute_sql("INSERT INTO ev_rb (id) VALUES ('d')", &params! {})?;
+        tx.commit()?;
+        let ev_rows: Vec<(i64, String)> = db
+            .query_sql("SELECT seq, id FROM ev_rb ORDER BY seq", &params! {})?
+            .iter()
+            .map(|r| (r.get::<i64>("seq").unwrap(), r.get::<String>("id").unwrap()))
+            .collect();
+        assert_eq!(ev_rows, vec![(1, "a".to_owned()), (2, "d".to_owned())]);
+
+        // Full ROLLBACK also restores AUTOINCREMENT sequence
+        let mut tx_rb = db.begin_transaction_owned()?;
+        tx_rb.execute_sql("INSERT INTO ev_rb (id) VALUES ('aborted1')", &params! {})?;
+        tx_rb.execute_sql("INSERT INTO ev_rb (id) VALUES ('aborted2')", &params! {})?;
+        tx_rb.rollback()?;
+        db.execute_sql("INSERT INTO ev_rb (id) VALUES ('e')", &params! {})?;
+        let ev_rows2: Vec<(i64, String)> = db
+            .query_sql("SELECT seq, id FROM ev_rb ORDER BY seq", &params! {})?
+            .iter()
+            .map(|r| (r.get::<i64>("seq").unwrap(), r.get::<String>("id").unwrap()))
+            .collect();
+        assert_eq!(
+            ev_rows2,
+            vec![
+                (1, "a".to_owned()),
+                (2, "d".to_owned()),
+                (3, "e".to_owned()),
+            ]
+        );
+    }
+
+    Ok(())
+}

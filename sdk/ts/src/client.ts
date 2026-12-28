@@ -616,6 +616,44 @@ export class HpqlClient {
     return res.text;
   }
 
+  /** Creates a named savepoint inside an active transaction (`SAVEPOINT <name>;`). */
+  async savepoint(name: string, signal?: AbortSignal): Promise<void> {
+    await this.query(`SAVEPOINT ${tableIdentifier(name)};`, {}, signal);
+  }
+
+  /** Releases a named savepoint inside an active transaction (`RELEASE SAVEPOINT <name>;`). */
+  async releaseSavepoint(name: string, signal?: AbortSignal): Promise<void> {
+    await this.query(`RELEASE SAVEPOINT ${tableIdentifier(name)};`, {}, signal);
+  }
+
+  /** Rolls back an active transaction to a named savepoint (`ROLLBACK TO SAVEPOINT <name>;`). */
+  async rollbackToSavepoint(name: string, signal?: AbortSignal): Promise<void> {
+    await this.query(`ROLLBACK TO SAVEPOINT ${tableIdentifier(name)};`, {}, signal);
+  }
+
+  /** Runs `fn(this)` inside a named savepoint, releasing on success or rolling back to it on error. */
+  async withSavepoint<T>(
+    name: string,
+    fn: (client: HpqlClient) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const ident = tableIdentifier(name);
+    await this.query(`SAVEPOINT ${ident};`, {}, signal);
+    try {
+      const value = await fn(this);
+      signal?.throwIfAborted();
+      await this.query(`RELEASE SAVEPOINT ${ident};`);
+      return value;
+    } catch (err) {
+      try {
+        await this.query(`ROLLBACK TO SAVEPOINT ${ident};`);
+      } catch {
+        // Keep original error; connection poisoning will discard broken sessions.
+      }
+      throw err;
+    }
+  }
+
   async close(): Promise<void> {
     if (!this.isBroken()) {
       try {

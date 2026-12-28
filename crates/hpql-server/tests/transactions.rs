@@ -210,7 +210,7 @@ async fn a_waiting_writer_does_not_block_the_lock_owners_commit() {
 #[tokio::test]
 async fn rejected_statement_does_not_desynchronize_the_session() {
     let (mut client, task) = connect(database()).await;
-    let sql = format!("{}SHOW TABLES;", "EXPLAIN ".repeat(20));
+    let sql = format!("{}SHOW TABLES;", "EXPLAIN ".repeat(36));
     let frame = exchange(&mut client, query(0, &sql), Opcode::Error).await;
     assert_eq!(frame.decode_json::<ErrorResponse>().unwrap().code, 413);
     exchange(&mut client, query(0, INSERT), Opcode::ResultSet).await;

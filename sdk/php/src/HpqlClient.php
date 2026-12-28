@@ -432,6 +432,32 @@ final class HpqlClient
         }
     }
 
+    /**
+     * Runs `$fn($this)` inside a named savepoint within an active transaction,
+     * releasing on success or rolling back to the savepoint on error.
+     *
+     * @template T
+     * @param callable(self): T $fn
+     * @return T
+     */
+    public function savepoint(string $name, callable $fn): mixed
+    {
+        $ident = Protocol::validateTableIdentifier($name);
+        $this->query("SAVEPOINT {$ident};");
+        try {
+            $value = $fn($this);
+            $this->query("RELEASE SAVEPOINT {$ident};");
+            return $value;
+        } catch (\Throwable $e) {
+            try {
+                $this->query("ROLLBACK TO SAVEPOINT {$ident};");
+            } catch (\Throwable) {
+                $this->poison();
+            }
+            throw $e;
+        }
+    }
+
     public function close(): void
     {
         if (is_resource($this->stream)) {

@@ -19,18 +19,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const RAISE_IGNORE_SENTINEL: &str = "\0__hpql_trigger_raise_ignore__\0";
 
 thread_local! {
-    static SESSION_DML_STATE: Cell<(u64, i64)> = const { Cell::new((0, 0)) };
+    static SESSION_DML_STATE: Cell<(u64, i64, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
-/// Scoped RAII guard exposing a session's `changes()` and `last_insert_rowid()` counters to
-/// expression evaluation for the duration of a statement.
+/// Scoped RAII guard exposing a session's `changes()`, `last_insert_rowid()`, and
+/// `total_changes()` counters to expression evaluation for the duration of a statement.
 pub(crate) struct SessionDmlGuard {
-    prev: (u64, i64),
+    prev: (u64, i64, u64),
 }
 
 impl SessionDmlGuard {
-    pub(crate) fn enter(changes: u64, last_insert_rowid: i64) -> Self {
-        let prev = SESSION_DML_STATE.replace((changes, last_insert_rowid));
+    pub(crate) fn enter(changes: u64, last_insert_rowid: i64, total_changes: u64) -> Self {
+        let prev = SESSION_DML_STATE.replace((changes, last_insert_rowid, total_changes));
         Self { prev }
     }
 }
@@ -41,8 +41,8 @@ impl Drop for SessionDmlGuard {
     }
 }
 
-pub(crate) fn update_session_dml_state(changes: u64, last_insert_rowid: i64) {
-    SESSION_DML_STATE.set((changes, last_insert_rowid));
+pub(crate) fn update_session_dml_state(changes: u64, last_insert_rowid: i64, total_changes: u64) {
+    SESSION_DML_STATE.set((changes, last_insert_rowid, total_changes));
 }
 
 use hpql_core::budget::charge;
@@ -868,11 +868,15 @@ fn eval_func(
             eval_scalar_min_max(name.eq_ignore_ascii_case("min"), args, row, params)
         }
         "changes" if args.is_empty() => {
-            let (changes, _) = SESSION_DML_STATE.get();
+            let (changes, _, _) = SESSION_DML_STATE.get();
             Ok(Value::I64(i64::try_from(changes).unwrap_or(i64::MAX)))
         }
+        "total_changes" if args.is_empty() => {
+            let (_, _, total) = SESSION_DML_STATE.get();
+            Ok(Value::I64(i64::try_from(total).unwrap_or(i64::MAX)))
+        }
         "last_insert_rowid" if args.is_empty() => {
-            let (_, rowid) = SESSION_DML_STATE.get();
+            let (_, rowid, _) = SESSION_DML_STATE.get();
             Ok(Value::I64(rowid))
         }
         "raise" => eval_raise(args, row, params),

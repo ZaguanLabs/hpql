@@ -249,6 +249,14 @@ def test_packed_search_health_bulk_and_pools() -> None:
             async with apool.transaction() as tx:
                 res = await tx.query("PUT t {id: 3};")
                 assert res == {"kind": "message", "text": "PUT t {id: 3};"}
+                async with tx.savepoint("sp1"):
+                    assert (await tx.query("PUT t {id: 4};"))["text"] == "PUT t {id: 4};"
+                with pytest.raises(RuntimeError):
+                    async with tx.savepoint("sp2"):
+                        raise RuntimeError("boom")
+                with pytest.raises(ValueError):
+                    async with tx.savepoint("bad;name"):
+                        pass
 
         # Exercise sync pool against the same event-loop mock server from a worker thread.
         def run_sync_pool() -> None:
@@ -264,6 +272,11 @@ def test_packed_search_health_bulk_and_pools() -> None:
                 assert spool.bulk_insert("t", [{"id": 10}]) == 1
                 with spool.transaction() as tx:
                     assert tx.query("PUT t {id: 11};")["text"] == "PUT t {id: 11};"
+                    with tx.savepoint("sp_sync"):
+                        assert tx.query("PUT t {id: 12};")["text"] == "PUT t {id: 12};"
+                    with pytest.raises(RuntimeError):
+                        with tx.savepoint("sp_fail"):
+                            raise RuntimeError("boom")
 
         await asyncio.to_thread(run_sync_pool)
         server.close()

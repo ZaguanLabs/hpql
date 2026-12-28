@@ -333,6 +333,21 @@ class AsyncHpqlClient:
             raise
         await self.query("COMMIT;")
 
+    @asynccontextmanager
+    async def savepoint(self, name: str) -> AsyncIterator[AsyncHpqlClient]:
+        """Execute statements inside a named savepoint, releasing on success or rolling back on error."""
+        ident = validate_table_identifier(name)
+        await self.query(f"SAVEPOINT {ident};")
+        try:
+            yield self
+        except BaseException:
+            try:
+                await self.query(f"ROLLBACK TO SAVEPOINT {ident};")
+            except BaseException:
+                self._poison_locked()
+            raise
+        await self.query(f"RELEASE SAVEPOINT {ident};")
+
     async def query_rows(
         self, statement: str, params: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:

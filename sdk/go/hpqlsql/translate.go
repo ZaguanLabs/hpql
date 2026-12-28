@@ -352,7 +352,7 @@ func normalizeFromRest(rest string) string {
 
 func rewriteImplicitCommaJoin(rest string) string {
 	stop := len(rest)
-	for _, kw := range []string{"WHERE", "ORDER", "GROUP", "LIMIT", "INNER", "LEFT", "JOIN"} {
+	for _, kw := range []string{"WHERE", "ORDER", "GROUP", "LIMIT", "INNER", "LEFT", "CROSS", "JOIN"} {
 		if pos := findTopLevelKW(rest, kw); pos >= 0 && pos < stop {
 			stop = pos
 		}
@@ -636,9 +636,16 @@ func translateCreateTable(q string) (string, bool) {
 		})
 	}
 
+	compositePK := len(pkCols) > 1
+	pkSet := make(map[string]bool, len(pkCols))
+	for _, c := range pkCols {
+		pkSet[c] = true
+	}
 	for i := range cols {
-		if len(pkCols) > 0 && cols[i].name == pkCols[0] {
+		if !compositePK && len(pkCols) == 1 && cols[i].name == pkCols[0] {
 			cols[i].isPK = true
+			cols[i].nullable = false
+		} else if compositePK && pkSet[cols[i].name] {
 			cols[i].nullable = false
 		}
 		nullMark := ""
@@ -656,6 +663,13 @@ func translateCreateTable(q string) (string, bool) {
 			line += " UNIQUE"
 		}
 		hpqlItems = append(hpqlItems, line)
+	}
+	if compositePK {
+		quoted := make([]string, len(pkCols))
+		for i, c := range pkCols {
+			quoted[i] = "`" + c + "`"
+		}
+		hpqlItems = append(hpqlItems, fmt.Sprintf("PRIMARY KEY (%s)", strings.Join(quoted, ", ")))
 	}
 	hpqlItems = append(hpqlItems, inlineIndexes...)
 

@@ -1125,4 +1125,137 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #36-#39: UPDATE Halloween fix, JOIN partial index & bool expr index fixes, O(log N) probe join, JOIN USING, total_changes(), JSON intermediate paths, deep parser nesting, and SAVEPOINT/ROLLBACK AUTOINCREMENT rollback', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // #36: UPDATE Halloween problem (LIMIT 1 claim updates only 1 row)
+    db.executeSqlBatch(`
+      CREATE TABLE outbox (effect_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, ord INTEGER NOT NULL);
+      INSERT INTO outbox VALUES ('a1', 't1', 'pending', 1), ('b1', 't2', 'pending', 2);
+    `);
+    const claimed = db.querySql(`
+      UPDATE outbox SET status = 'running'
+      WHERE effect_id = COALESCE((
+        SELECT c.effect_id FROM outbox AS c
+        WHERE c.status = 'pending'
+        ORDER BY c.ord ASC LIMIT 1
+      ), NULL)
+      RETURNING effect_id, thread_id
+    `);
+    assert.deepEqual(claimed, [{ effect_id: 'a1', thread_id: 't1' }]);
+    assert.deepEqual(db.querySql('SELECT effect_id, status FROM outbox ORDER BY ord'), [
+      { effect_id: 'a1', status: 'running' },
+      { effect_id: 'b1', status: 'pending' },
+    ]);
+
+    // #37: JOIN skips partial index + boolean expression index matches = 1 and = 0
+    db.executeSqlBatch(`
+      CREATE TABLE parents (provider_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL);
+      CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, flag INTEGER, completed_at TEXT);
+      CREATE INDEX runs_partial_idx ON runs (thread_id) WHERE flag IS NOT NULL;
+      CREATE INDEX runs_open_idx ON runs (thread_id, (completed_at IS NULL));
+      INSERT INTO parents VALUES ('p1', 't1');
+      INSERT INTO runs VALUES ('r1', 't1', NULL, NULL), ('r2', 't1', NULL, '2026-01-01');
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT r.run_id, p.thread_id
+        FROM parents p
+        JOIN runs r ON r.run_id = 'r1' AND r.thread_id = p.thread_id
+        WHERE p.provider_id = 'p1'
+        LIMIT 1
+      `),
+      [{ run_id: 'r1', thread_id: 't1' }]
+    );
+    assert.deepEqual(
+      db.querySql("SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) = 1"),
+      [{ run_id: 'r1' }]
+    );
+    assert.deepEqual(
+      db.querySql("SELECT run_id FROM runs WHERE thread_id = 't1' AND (completed_at IS NULL) = 0"),
+      [{ run_id: 'r2' }]
+    );
+
+    // #38: O(log N) probe join + filtered MAX on 200-row recursive skip-scan
+    db.executeSqlBatch(`
+      CREATE TABLE ev (seq INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE INDEX ev_stream_seq ON ev (stream, seq DESC);
+    `);
+    const insTx = db.beginTransaction();
+    for (let i = 1; i <= 200; i++) {
+      insTx.executeSql('INSERT INTO ev (stream, payload) VALUES (?, ?)', ['s' + (i % 60), 'p' + i]);
+    }
+    insTx.commit();
+    const t0 = performance.now();
+    const rec = db.querySql(`
+      WITH RECURSIVE heads(stream, seq) AS (
+        SELECT e.stream, e.seq FROM ev e WHERE e.seq = (SELECT MAX(seq) FROM ev)
+        UNION ALL
+        SELECT e.stream, e.seq
+        FROM heads h
+        JOIN ev e ON e.seq = (
+          SELECT MAX(e2.seq) FROM ev e2 WHERE e2.seq < h.seq
+        )
+        WHERE h.seq > 150
+      )
+      SELECT COUNT(*) AS cnt FROM heads
+    `);
+    const elapsedMs = performance.now() - t0;
+    assert.deepEqual(rec, [{ cnt: 51 }]);
+    assert.ok(elapsedMs < 100, `expected <100ms, got ${elapsedMs.toFixed(1)}ms`);
+
+    // #39: JOIN USING, total_changes(), json_set/insert intermediate paths, deep nesting, SAVEPOINT AUTOINCREMENT rollback
+    db.executeSqlBatch(`
+      CREATE TABLE jt (thread_id TEXT PRIMARY KEY);
+      CREATE TABLE js (thread_id TEXT PRIMARY KEY);
+      INSERT INTO jt VALUES ('t1');
+      INSERT INTO js VALUES ('t1');
+    `);
+    assert.deepEqual(db.querySql('SELECT jt.thread_id FROM jt JOIN js USING (thread_id)'), [
+      { thread_id: 't1' },
+    ]);
+
+    const dvRow = db.queryOneSql(
+      'SELECT data_version AS dataVersion, total_changes() AS writes FROM pragma_data_version'
+    );
+    assert.ok(dvRow.dataVersion >= 1);
+    assert.ok(dvRow.writes >= 200);
+
+    const jres = db.queryOneSql(`
+      SELECT json_set('{"id":"x"}', '$.a.b.c', 'new') AS s,
+             json_insert('{"id":"x"}', '$.a.b.c', 'new') AS i,
+             json_replace('{"id":"x"}', '$.a.b.c', 'new') AS r
+    `);
+    assert.deepEqual(JSON.parse(jres.s), { id: 'x', a: { b: { c: 'new' } } });
+    assert.deepEqual(JSON.parse(jres.i), { id: 'x', a: { b: { c: 'new' } } });
+    assert.deepEqual(JSON.parse(jres.r), { id: 'x' });
+
+    assert.equal(
+      db.queryOneSql(
+        "SELECT replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace('abc', 'a', 'A'), 'b', 'B'), 'c', 'C'), 'd', 'D'), 'e', 'E'), 'f', 'F'), 'g', 'G'), 'h', 'H'), 'i', 'I'), 'j', 'J'), 'k', 'K'), 'l', 'L'), 'm', 'M'), 'n', 'N'), 'o', 'O'), 'p', 'P'), 'q', 'Q') AS v"
+      ).v,
+      'ABC'
+    );
+
+    db.executeSql('CREATE TABLE ev_rb (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL)');
+    const tx = db.beginTransaction();
+    tx.executeSql("INSERT INTO ev_rb (id) VALUES ('a')");
+    tx.savepoint('sp1');
+    tx.executeSql("INSERT INTO ev_rb (id) VALUES ('b')");
+    tx.executeSql("INSERT INTO ev_rb (id) VALUES ('c')");
+    tx.rollbackToSavepoint('sp1');
+    tx.releaseSavepoint('sp1');
+    tx.executeSql("INSERT INTO ev_rb (id) VALUES ('d')");
+    tx.commit();
+    assert.deepEqual(db.querySql('SELECT seq, id FROM ev_rb ORDER BY seq'), [
+      { seq: 1, id: 'a' },
+      { seq: 2, id: 'd' },
+    ]);
+    assert.equal(db.lastChanges, 1);
+    assert.ok(db.totalChanges >= dvRow.writes + 2);
+    assert.equal(db.lastInsertRowid, 2);
+
+    db.close();
+  });
 });

@@ -1766,6 +1766,27 @@ impl NativeDatabase {
         Ok(self.db()?.strict_indexes())
     }
 
+    #[napi(getter)]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn last_changes(&self) -> Result<f64> {
+        Ok(self.db()?.last_changes() as f64)
+    }
+
+    #[napi(getter)]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn total_changes(&self) -> Result<f64> {
+        Ok(self.db()?.total_changes() as f64)
+    }
+
+    #[napi]
+    pub fn get_last_insert_rowid<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        value_to_js(
+            env,
+            Value::I64(self.db()?.last_insert_rowid()),
+            self.default_safe_integers,
+        )
+    }
+
     #[napi]
     pub fn get_durability(&self) -> Result<String> {
         Ok(format_durability(

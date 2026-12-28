@@ -314,6 +314,21 @@ class HpqlClient:
             raise
         self.query("COMMIT;")
 
+    @contextmanager
+    def savepoint(self, name: str) -> Iterator[HpqlClient]:
+        """Execute statements inside a named savepoint, releasing on success or rolling back on error."""
+        ident = validate_table_identifier(name)
+        self.query(f"SAVEPOINT {ident};")
+        try:
+            yield self
+        except BaseException:
+            try:
+                self.query(f"ROLLBACK TO SAVEPOINT {ident};")
+            except BaseException:
+                self._poison_locked()
+            raise
+        self.query(f"RELEASE SAVEPOINT {ident};")
+
     def query_rows(
         self, statement: str, params: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:

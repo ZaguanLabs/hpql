@@ -95,21 +95,22 @@ impl Sequences {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_lines)]
     pub(super) fn next_sequence_val(
         &self,
         db: &str,
         table: &TableDef,
         advance_to: Option<i64>,
         mut tx: Option<&mut crate::transaction::ActiveTx>,
+        sqlite_mode: bool,
     ) -> Result<i64, HpqlError> {
         let max = pk_max_for_table(table)?;
+        let key = (db.to_owned(), table.name.clone());
         // Tables created inside an uncommitted transaction keep their sequence state inside
         // `tx.pending_catalog` so commits atomically publish the watermark and rollbacks /
         // savepoints leave `self.catalog` and `self.sequences` untouched.
         if let Some(active_tx) = tx.as_deref_mut()
-            && active_tx
-                .pending_created_tables
-                .contains(&(db.to_owned(), table.name.clone()))
+            && active_tx.pending_created_tables.contains(&key)
             && let Some(pcat) = active_tx.pending_catalog.as_mut()
             && let Some(database) = pcat.databases.get_mut(db)
         {
@@ -130,8 +131,51 @@ impl Engine {
             }
             return Ok(issued);
         }
+        // In SQLite compatibility mode (`sqlite_sequence` semantics), sequences allocate inside
+        // the transaction's local `tx_sequences` map and are only published on commit, so
+        // `ROLLBACK` and `ROLLBACK TO SAVEPOINT` restore the sequence counter cleanly.
+        if sqlite_mode && let Some(active_tx) = tx.as_deref_mut() {
+            let previous = if let Some(&v) = active_tx.tx_sequences.get(&key) {
+                v
+            } else {
+                let cached = {
+                    let ranges = self
+                        .sequences
+                        .0
+                        .lock()
+                        .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
+                    ranges.0.get(&key).map(|r| r.issued)
+                };
+                if let Some(issued) = cached {
+                    issued
+                } else {
+                    let catalog = self
+                        .catalog
+                        .read()
+                        .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+                    catalog
+                        .databases
+                        .get(db)
+                        .and_then(|d| d.sequences.get(&table.name).copied())
+                        .unwrap_or(0)
+                }
+            };
+            let issued = if let Some(id) = advance_to {
+                id
+            } else {
+                if previous >= max {
+                    return Err(HpqlError::Storage(format!(
+                        "AUTO_INCREMENT exhausted on `{db}.{}`",
+                        table.name
+                    )));
+                }
+                previous + 1
+            };
+            let next_val = previous.max(issued);
+            active_tx.tx_sequences.insert(key, next_val);
+            return Ok(issued);
+        }
         let tx_data = tx.map(|t| &mut t.data);
-        let key = (db.to_owned(), table.name.clone());
         let mut ranges = self
             .sequences
             .0

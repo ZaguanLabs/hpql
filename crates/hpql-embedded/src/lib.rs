@@ -721,6 +721,7 @@ pub struct Database {
     default_db: String,
     write_tx_mu: std::sync::Mutex<()>,
     last_changes: AtomicU64,
+    total_changes: AtomicU64,
     last_insert_rowid: AtomicI64,
     sqlite_busy_timeout_ms: AtomicU64,
     sqlite_auto_vacuum: AtomicU64,
@@ -876,6 +877,7 @@ impl Database {
             default_db: database,
             write_tx_mu: std::sync::Mutex::new(()),
             last_changes: AtomicU64::new(0),
+            total_changes: AtomicU64::new(0),
             last_insert_rowid: AtomicI64::new(0),
             sqlite_busy_timeout_ms: AtomicU64::new(5000),
             sqlite_auto_vacuum: AtomicU64::new(0),
@@ -900,6 +902,9 @@ impl Database {
         session.database.clone_from(&self.default_db);
         session.strict_indexes = self.strict_indexes;
         session.last_changes = self.last_changes.load(std::sync::atomic::Ordering::Relaxed);
+        session.total_changes = self
+            .total_changes
+            .load(std::sync::atomic::Ordering::Relaxed);
         session.last_insert_rowid = Some(
             self.last_insert_rowid
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -923,6 +928,26 @@ impl Database {
     #[must_use]
     pub const fn strict_indexes(&self) -> bool {
         self.strict_indexes
+    }
+
+    /// Returns the number of rows modified by the most recent DML statement on this handle.
+    #[must_use]
+    pub fn last_changes(&self) -> u64 {
+        self.last_changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative number of rows inserted, updated, or deleted on this handle.
+    #[must_use]
+    pub fn total_changes(&self) -> u64 {
+        self.total_changes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the most recent auto-generated rowid / `AUTO_INCREMENT` ID on this handle.
+    #[must_use]
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.last_insert_rowid
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns the active commit durability mode.
@@ -1549,6 +1574,7 @@ impl Database {
         match f(&mut tx) {
             Ok(val) => {
                 tx.commit()?;
+                self.sync_sqlite_session(&tx.session);
                 Ok(val)
             }
             Err(err) => {
@@ -1584,6 +1610,7 @@ impl Database {
         match f(&mut tx) {
             Ok(val) => {
                 tx.commit()?;
+                self.sync_sqlite_session(&tx.session);
                 Ok(val)
             }
             Err(err) => {
@@ -1822,7 +1849,11 @@ impl OwnedEmbeddedTx {
             return Err(HpqlError::TransactionState("transaction already finished"));
         }
         self.finished = true;
-        self.db.engine()?.commit_tx_session(&mut self.session)
+        let res = self.db.engine()?.commit_tx_session(&mut self.session);
+        if res.is_ok() {
+            self.db.sync_sqlite_session(&self.session);
+        }
+        res
     }
 
     /// Rolls back this transaction and discards staged writes.

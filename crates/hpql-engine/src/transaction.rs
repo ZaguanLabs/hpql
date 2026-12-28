@@ -73,6 +73,7 @@ pub(crate) struct EngineSavepoint {
     pub untracked: std::collections::BTreeSet<String>,
     pub ordinals: BTreeMap<String, u64>,
     pub sequence_advances: BTreeMap<(String, String), i64>,
+    pub tx_sequences: BTreeMap<(String, String), i64>,
     pub pending_catalog: Option<Catalog>,
     pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
@@ -89,6 +90,9 @@ pub(crate) struct ActiveTx {
     pub pinned: crate::exec::vector::Pinned,
     /// Deferred explicit-PK `AUTO_INCREMENT` high-water marks, applied only after commit succeeds.
     pub sequence_advances: BTreeMap<(String, String), i64>,
+    /// Transaction-scoped `SQLite` `AUTOINCREMENT` sequence watermarks rolled back cleanly on
+    /// `ROLLBACK` / `ROLLBACK TO SAVEPOINT` and folded into the durable sequence on commit.
+    pub tx_sequences: BTreeMap<(String, String), i64>,
     /// Transaction-local staged catalog when DDL runs inside an explicit transaction.
     pub pending_catalog: Option<Catalog>,
     /// Tables created (or dropped and recreated) inside this transaction whose sequences live in
@@ -118,6 +122,7 @@ impl ActiveTx {
             untracked: std::collections::BTreeSet::new(),
             ordinals: BTreeMap::new(),
             sequence_advances: BTreeMap::new(),
+            tx_sequences: BTreeMap::new(),
             pending_catalog: None,
             pending_created_tables: std::collections::BTreeSet::new(),
             pending_vector_defs: BTreeMap::new(),

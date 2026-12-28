@@ -302,6 +302,7 @@ fn check_expr(engine: &Engine, db: &str, expr: &Expr, scopes: &mut Vec<LocalScop
             if name.eq_ignore_ascii_case("uuid")
                 || name.eq_ignore_ascii_case("uuid7")
                 || name.eq_ignore_ascii_case("changes")
+                || name.eq_ignore_ascii_case("total_changes")
                 || name.eq_ignore_ascii_case("last_insert_rowid")
                 || name.eq_ignore_ascii_case("raise")
             {

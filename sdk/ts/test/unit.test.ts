@@ -165,6 +165,19 @@ assert.throws(() => encodeParam(new Float32Array([NaN])), /Float32Array/);
   ]);
   assert.equal(inserted, 2);
 
+  await pool.transaction(async (tx) => {
+    await tx.withSavepoint("sp1", async () => {
+      await tx.query("PUT users { id: 3, name: 'Carol' };");
+    });
+    await assert.rejects(
+      tx.withSavepoint("sp2", async () => {
+        throw new Error("rollback_sp2");
+      }),
+      /rollback_sp2/,
+    );
+    await assert.rejects(tx.savepoint("bad;name"), /Invalid table name/);
+  });
+
   await pool.close();
   server.close();
 }

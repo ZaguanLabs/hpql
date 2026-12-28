@@ -588,6 +588,18 @@ class Database {
     return syncWrap(() => this._native.strictIndexes);
   }
 
+  get lastChanges() {
+    return syncWrap(() => this._native.lastChanges);
+  }
+
+  get totalChanges() {
+    return syncWrap(() => this._native.totalChanges);
+  }
+
+  get lastInsertRowid() {
+    return syncWrap(() => this._native.getLastInsertRowid());
+  }
+
   get durability() {
     return syncWrap(() => this._native.getDurability());
   }

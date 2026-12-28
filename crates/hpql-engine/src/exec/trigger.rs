@@ -585,6 +585,7 @@ impl<'a> TriggerBinder<'a> {
                         .transpose()?,
                     alias: j.alias.clone(),
                     on: self.rewrite_expr(&j.on)?,
+                    using_cols: j.using_cols.clone(),
                 })
             })
             .collect::<Result<Vec<_>, HpqlError>>()?;

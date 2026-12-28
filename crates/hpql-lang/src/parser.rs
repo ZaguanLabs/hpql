@@ -84,10 +84,16 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
+    expr_depth: usize,
     operators: usize,
     chain_height: usize,
     counters: Vec<String>,
 }
+
+const MAX_STMT_NESTING: usize = 32;
+const MAX_EXPR_NESTING: usize = 128;
+const MAX_EXPRESSION_OPERATORS: usize = 16_384;
+const MAX_CHAIN_HEIGHT: usize = 256;
 
 impl<'a> Parser<'a> {
     const fn new(input: &'a str, tokens: &'a [Token]) -> Self {
@@ -96,6 +102,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             depth: 0,
+            expr_depth: 0,
             operators: 0,
             chain_height: 0,
             counters: Vec::new(),
@@ -106,7 +113,7 @@ impl<'a> Parser<'a> {
         &mut self,
         parse: impl FnOnce(&mut Self) -> Result<T, HpqlError>,
     ) -> Result<T, HpqlError> {
-        if self.depth >= 16 {
+        if self.depth >= MAX_STMT_NESTING {
             return Err(HpqlError::ResourceLimit(
                 "statement nesting limit exceeded".into(),
             ));
@@ -121,7 +128,7 @@ impl<'a> Parser<'a> {
     // paths walked by planning, evaluation, cloning and drop.
     fn count_operator(&mut self) -> Result<(), HpqlError> {
         self.operators += 1;
-        if self.operators > 4096 {
+        if self.operators > MAX_EXPRESSION_OPERATORS {
             return Err(HpqlError::ResourceLimit(
                 "expression operator limit exceeded".into(),
             ));
@@ -131,7 +138,7 @@ impl<'a> Parser<'a> {
 
     fn extend_chain(&mut self, levels: usize) -> Result<(), HpqlError> {
         self.chain_height += levels;
-        if self.chain_height > 64 {
+        if self.chain_height > MAX_CHAIN_HEIGHT {
             return Err(HpqlError::ResourceLimit(
                 "expression operator depth limit exceeded".into(),
             ));
@@ -1195,13 +1202,47 @@ impl<'a> Parser<'a> {
             let has_as = self.eat_kw("AS");
             let join_alias = if has_as {
                 Some(self.expect_ident()?)
-            } else if self.is_kw("ON") || !self.is_alias_candidate() {
+            } else if self.is_kw("ON") || self.is_kw("USING") || !self.is_alias_candidate() {
                 None
             } else {
                 Some(self.expect_ident()?)
             };
+            let mut using_cols = Vec::new();
             let on = if self.eat_kw("ON") {
                 self.parse_expr()?
+            } else if self.eat_kw("USING") {
+                self.expect_kind(&TokenKind::LParen)?;
+                loop {
+                    using_cols.push(self.expect_ident()?);
+                    if !self.eat_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                let right_qual = join_alias.as_deref().unwrap_or(&join_table).to_owned();
+                let mut acc: Option<Expr> = None;
+                for col in &using_cols {
+                    let eq = Expr::Binary {
+                        left: Box::new(Expr::Col(ColRef {
+                            qualifier: None,
+                            name: col.clone(),
+                        })),
+                        op: BinOp::Eq,
+                        right: Box::new(Expr::Col(ColRef {
+                            qualifier: Some(right_qual.clone()),
+                            name: col.clone(),
+                        })),
+                    };
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => Expr::Binary {
+                            left: Box::new(prev),
+                            op: BinOp::And,
+                            right: Box::new(eq),
+                        },
+                    });
+                }
+                acc.unwrap_or(Expr::Bool(true))
             } else if is_cross || kind == JoinKind::Left || table_func.is_some() {
                 Expr::Bool(true)
             } else {
@@ -1214,6 +1255,7 @@ impl<'a> Parser<'a> {
                 table_func,
                 alias: join_alias,
                 on,
+                using_cols,
             });
         }
         Ok(joins)
@@ -1613,6 +1655,7 @@ impl<'a> Parser<'a> {
                 | "FOR"
                 | "SELECT"
                 | "UNION"
+                | "USING"
         )
     }
 
@@ -1901,25 +1944,49 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, HpqlError> {
-        if self.depth == 0 {
+        if self.expr_depth == 0 {
             self.operators = 0;
             self.chain_height = 0;
         }
-        self.nested(Self::parse_or)
-    }
-
-    fn parse_or(&mut self) -> Result<Expr, HpqlError> {
-        self.logical_chain("OR", BinOp::Or, Self::parse_and)
+        if self.expr_depth >= MAX_EXPR_NESTING {
+            return Err(HpqlError::ResourceLimit(
+                "statement nesting limit exceeded".into(),
+            ));
+        }
+        self.expr_depth += 1;
+        let outer = std::mem::take(&mut self.chain_height);
+        let first = self.parse_and();
+        let result = match first {
+            Ok(expr) if self.is_kw("OR") => {
+                self.logical_chain_rest(outer, expr, "OR", BinOp::Or, Self::parse_and)
+            }
+            Ok(expr) => {
+                self.chain_height = self.chain_height.max(outer);
+                Ok(expr)
+            }
+            Err(e) => Err(e),
+        };
+        self.expr_depth -= 1;
+        result
     }
 
     fn parse_and(&mut self) -> Result<Expr, HpqlError> {
-        self.logical_chain("AND", BinOp::And, Self::parse_not)
+        let outer = std::mem::take(&mut self.chain_height);
+        let first = self.parse_cmp()?;
+        if !self.is_kw("AND") {
+            self.chain_height = self.chain_height.max(outer);
+            return Ok(first);
+        }
+        self.logical_chain_rest(outer, first, "AND", BinOp::And, Self::parse_cmp)
     }
 
     // AND and OR are associative under three-valued logic. Balance each
     // precedence level separately, preserving left-to-right short circuiting.
-    fn logical_chain(
+    #[inline(never)]
+    fn logical_chain_rest(
         &mut self,
+        outer: usize,
+        first: Expr,
         keyword: &str,
         op: BinOp,
         operand: fn(&mut Self) -> Result<Expr, HpqlError>,
@@ -1936,12 +2003,6 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let outer = std::mem::take(&mut self.chain_height);
-        let first = operand(self)?;
-        if !self.is_kw(keyword) {
-            self.chain_height = self.chain_height.max(outer);
-            return Ok(first);
-        }
         let mut terms = vec![first];
         let mut deepest = self.chain_height;
         while self.eat_kw(keyword) {
@@ -1955,14 +2016,6 @@ impl<'a> Parser<'a> {
         self.extend_chain(n.next_power_of_two().ilog2() as usize)?;
         self.chain_height = self.chain_height.max(outer);
         Ok(combine(&mut terms.into_iter(), n, op))
-    }
-
-    fn parse_not(&mut self) -> Result<Expr, HpqlError> {
-        if self.eat_kw("NOT") {
-            Ok(Expr::Not(Box::new(self.parse_cmp()?)))
-        } else {
-            self.parse_cmp()
-        }
     }
 
     fn is_tuple_ahead(&self) -> bool {
@@ -2111,67 +2164,141 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
-        if self.is_tuple_ahead() {
-            let lhs = self.parse_tuple_exprs()?;
-            if self.eat_kw("IS") {
-                let negated = self.eat_kw("NOT");
-                let rhs = self.parse_tuple_exprs()?;
-                let op = if negated { BinOp::IsNot } else { BinOp::Is };
-                return self.desugar_tuple_cmp(lhs, op, rhs);
-            }
-            let negated_in = self.is_kw("NOT")
-                && matches!(
-                    self.peek_n(1),
-                    Some(Token {
-                        kind: TokenKind::Ident(s),
-                        ..
-                    }) if s.eq_ignore_ascii_case("IN")
-                );
-            if negated_in {
-                self.pos += 1;
-            }
-            if self.eat_kw("IN") {
-                self.expect_kind(&TokenKind::LParen)?;
-                let first_rhs = self.parse_tuple_exprs()?;
-                let mut acc = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, first_rhs)?;
-                while self.eat_kind(&TokenKind::Comma) {
-                    let next_rhs = self.parse_tuple_exprs()?;
-                    let term = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, next_rhs)?;
-                    acc = Expr::Binary {
-                        left: Box::new(acc),
-                        op: BinOp::Or,
-                        right: Box::new(term),
-                    };
-                }
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(if negated_in {
-                    Expr::Not(Box::new(acc))
-                } else {
-                    acc
-                });
-            }
-            let op = if self.eat_kind(&TokenKind::Eq) {
-                BinOp::Eq
-            } else if self.eat_kind(&TokenKind::NotEq) {
-                BinOp::NotEq
-            } else if self.eat_kind(&TokenKind::Lt) {
-                BinOp::Lt
-            } else if self.eat_kind(&TokenKind::LtEq) {
-                BinOp::LtEq
-            } else if self.eat_kind(&TokenKind::Gt) {
-                BinOp::Gt
-            } else if self.eat_kind(&TokenKind::GtEq) {
-                BinOp::GtEq
-            } else {
-                return Err(self.err("expected comparison operator after row-value tuple"));
-            };
+    #[inline(never)]
+    fn parse_tuple_cmp(&mut self) -> Result<Expr, HpqlError> {
+        let lhs = self.parse_tuple_exprs()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
             let rhs = self.parse_tuple_exprs()?;
+            let op = if negated { BinOp::IsNot } else { BinOp::Is };
             return self.desugar_tuple_cmp(lhs, op, rhs);
         }
+        let negated_in = self.is_kw("NOT")
+            && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind: TokenKind::Ident(s),
+                    ..
+                }) if s.eq_ignore_ascii_case("IN")
+            );
+        if negated_in {
+            self.pos += 1;
+        }
+        if self.eat_kw("IN") {
+            self.expect_kind(&TokenKind::LParen)?;
+            let first_rhs = self.parse_tuple_exprs()?;
+            let mut acc = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, first_rhs)?;
+            while self.eat_kind(&TokenKind::Comma) {
+                let next_rhs = self.parse_tuple_exprs()?;
+                let term = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, next_rhs)?;
+                acc = Expr::Binary {
+                    left: Box::new(acc),
+                    op: BinOp::Or,
+                    right: Box::new(term),
+                };
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(if negated_in {
+                Expr::Not(Box::new(acc))
+            } else {
+                acc
+            });
+        }
+        let op = if self.eat_kind(&TokenKind::Eq) {
+            BinOp::Eq
+        } else if self.eat_kind(&TokenKind::NotEq) {
+            BinOp::NotEq
+        } else if self.eat_kind(&TokenKind::Lt) {
+            BinOp::Lt
+        } else if self.eat_kind(&TokenKind::LtEq) {
+            BinOp::LtEq
+        } else if self.eat_kind(&TokenKind::Gt) {
+            BinOp::Gt
+        } else if self.eat_kind(&TokenKind::GtEq) {
+            BinOp::GtEq
+        } else {
+            return Err(self.err("expected comparison operator after row-value tuple"));
+        };
+        let rhs = self.parse_tuple_exprs()?;
+        self.desugar_tuple_cmp(lhs, op, rhs)
+    }
 
-        let left = self.parse_bitor()?;
+    #[inline(never)]
+    fn parse_in_rhs(&mut self, left: Expr, negated_pred: bool) -> Result<Expr, HpqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        if self.eat_kw("GET") {
+            let sub = self.nested(Self::parse_get)?;
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::InSubquery {
+                expr: Box::new(left),
+                subquery: Box::new(sub),
+                negated: negated_pred,
+            });
+        }
+        if self.eat_kw("WITH") {
+            let sub = self.nested(Self::parse_with_get)?;
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::InSubquery {
+                expr: Box::new(left),
+                subquery: Box::new(sub),
+                negated: negated_pred,
+            });
+        }
+        let mut list = vec![self.parse_expr()?];
+        while self.eat_kind(&TokenKind::Comma) {
+            list.push(self.parse_expr()?);
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::InList {
+            expr: Box::new(left),
+            list,
+            negated: negated_pred,
+        })
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
+        if self.eat_kw("NOT") {
+            return Ok(Expr::Not(Box::new(self.parse_cmp()?)));
+        }
+        if self.is_tuple_ahead() {
+            return self.parse_tuple_cmp();
+        }
+        let left = self.parse_arith(1)?;
+        if self.peek_starts_cmp_tail() {
+            self.parse_cmp_tail(left)
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn peek_starts_cmp_tail(&self) -> bool {
+        let Some(tok) = self.peek() else {
+            return false;
+        };
+        match &tok.kind {
+            TokenKind::Eq
+            | TokenKind::NotEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq => true,
+            TokenKind::Ident(s) => {
+                s.eq_ignore_ascii_case("IS")
+                    || s.eq_ignore_ascii_case("NOT")
+                    || s.eq_ignore_ascii_case("BETWEEN")
+                    || s.eq_ignore_ascii_case("IN")
+                    || s.eq_ignore_ascii_case("CONTAINS")
+                    || s.eq_ignore_ascii_case("LIKE")
+                    || s.eq_ignore_ascii_case("ILIKE")
+                    || s.eq_ignore_ascii_case("GLOB")
+                    || s.eq_ignore_ascii_case("STARTS")
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_cmp_tail(&mut self, left: Expr) -> Result<Expr, HpqlError> {
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
@@ -2180,7 +2307,7 @@ impl<'a> Parser<'a> {
                     negated,
                 });
             }
-            let right = self.parse_bitor()?;
+            let right = self.parse_arith(1)?;
             return Ok(Expr::Binary {
                 left: Box::new(left),
                 op: if negated { BinOp::IsNot } else { BinOp::Is },
@@ -2203,9 +2330,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.eat_kw("BETWEEN") {
-            let lower = self.parse_bitor()?;
+            let lower = self.parse_arith(1)?;
             self.expect_kw("AND")?;
-            let upper = self.parse_bitor()?;
+            let upper = self.parse_arith(1)?;
             self.count_operator()?;
             self.extend_chain(1)?;
             let range = Expr::FuncCall {
@@ -2220,35 +2347,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("IN") {
-            self.expect_kind(&TokenKind::LParen)?;
-            if self.eat_kw("GET") {
-                let sub = self.nested(Self::parse_get)?;
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::InSubquery {
-                    expr: Box::new(left),
-                    subquery: Box::new(sub),
-                    negated: negated_pred,
-                });
-            }
-            if self.eat_kw("WITH") {
-                let sub = self.nested(Self::parse_with_get)?;
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::InSubquery {
-                    expr: Box::new(left),
-                    subquery: Box::new(sub),
-                    negated: negated_pred,
-                });
-            }
-            let mut list = vec![self.parse_expr()?];
-            while self.eat_kind(&TokenKind::Comma) {
-                list.push(self.parse_expr()?);
-            }
-            self.expect_kind(&TokenKind::RParen)?;
-            return Ok(Expr::InList {
-                expr: Box::new(left),
-                list,
-                negated: negated_pred,
-            });
+            return self.parse_in_rhs(left, negated_pred);
         }
 
         let op = if self.eat_kind(&TokenKind::Eq) {
@@ -2279,7 +2378,7 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(op) = op {
-            let right = self.parse_bitor()?;
+            let right = self.parse_arith(1)?;
             let cmp = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -2295,72 +2394,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_bitor(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_bitand()?;
-        while self.eat_kind(&TokenKind::BitOr) {
-            let right = self.parse_bitand()?;
-            self.count_operator()?;
-            self.extend_chain(1)?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::BitOr,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bitand(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_shift()?;
-        while self.eat_kind(&TokenKind::BitAnd) {
-            let right = self.parse_shift()?;
-            self.count_operator()?;
-            self.extend_chain(1)?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::BitAnd,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_add()?;
-        loop {
-            let op = if self.eat_kind(&TokenKind::Shl) {
-                BinOp::Shl
-            } else if self.eat_kind(&TokenKind::Shr) {
-                BinOp::Shr
-            } else {
-                break;
-            };
-            let right = self.parse_add()?;
-            self.count_operator()?;
-            self.extend_chain(1)?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
     fn parse_add(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_mul()?;
-        loop {
-            let op = if self.eat_kind(&TokenKind::Plus) {
-                BinOp::Add
-            } else if self.eat_kind(&TokenKind::Minus) {
-                BinOp::Sub
-            } else if self.eat_kind(&TokenKind::Concat) {
-                BinOp::Concat
-            } else {
+        self.parse_arith(4)
+    }
+
+    /// Precedence-climbing arithmetic/bitwise parser collapsing `|`, `&`, `<<`/`>>`,
+    /// `+`/`-`/`||`, `*`/`/`/`%`/`FDIV`, and `COLLATE` into a single stack frame.
+    fn parse_arith(&mut self, min_prec: u8) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_primary()?;
+        while self.eat_kw("COLLATE") {
+            left = self.parse_collate_rhs(left)?;
+        }
+        while let Some((prec, op)) = self.peek_arith_op() {
+            if prec < min_prec {
                 break;
-            };
-            let interval = op != BinOp::Concat && self.eat_kw("INTERVAL");
-            let right = self.parse_mul()?;
+            }
+            self.pos += 1;
+            let interval = matches!(op, BinOp::Add | BinOp::Sub) && self.eat_kw("INTERVAL");
+            let right = self.parse_arith(prec + 1)?;
             self.count_operator()?;
             self.extend_chain(1)?;
             if interval {
@@ -2386,51 +2437,40 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn parse_mul(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_collate()?;
-        loop {
-            let op = if self.eat_kind(&TokenKind::Star) {
-                BinOp::Mul
-            } else if self.eat_kind(&TokenKind::Slash) {
-                BinOp::Div
-            } else if self.eat_kind(&TokenKind::Percent) {
-                BinOp::Mod
-            } else if self.eat_kw("FDIV") {
-                BinOp::FloatDiv
-            } else {
-                break;
-            };
-            let right = self.parse_collate()?;
-            self.count_operator()?;
-            self.extend_chain(1)?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
+    fn peek_arith_op(&self) -> Option<(u8, BinOp)> {
+        let tok = self.peek()?;
+        match &tok.kind {
+            TokenKind::BitOr => Some((1, BinOp::BitOr)),
+            TokenKind::BitAnd => Some((2, BinOp::BitAnd)),
+            TokenKind::Shl => Some((3, BinOp::Shl)),
+            TokenKind::Shr => Some((3, BinOp::Shr)),
+            TokenKind::Plus => Some((4, BinOp::Add)),
+            TokenKind::Minus => Some((4, BinOp::Sub)),
+            TokenKind::Concat => Some((4, BinOp::Concat)),
+            TokenKind::Star => Some((5, BinOp::Mul)),
+            TokenKind::Slash => Some((5, BinOp::Div)),
+            TokenKind::Percent => Some((5, BinOp::Mod)),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("FDIV") => Some((5, BinOp::FloatDiv)),
+            _ => None,
         }
-        Ok(left)
     }
 
-    fn parse_collate(&mut self) -> Result<Expr, HpqlError> {
-        let mut expr = self.parse_primary()?;
-        while self.eat_kw("COLLATE") {
-            let name = self.expect_ident()?;
-            let nocase = if name.eq_ignore_ascii_case("NOCASE") {
-                true
-            } else if name.eq_ignore_ascii_case("BINARY") {
-                false
-            } else {
-                return Err(self.err(format!(
-                    "unsupported collation `{name}` (supported: NOCASE, BINARY)"
-                )));
-            };
-            expr = Expr::Collate {
-                expr: Box::new(expr),
-                nocase,
-            };
-        }
-        Ok(expr)
+    #[inline(never)]
+    fn parse_collate_rhs(&mut self, expr: Expr) -> Result<Expr, HpqlError> {
+        let name = self.expect_ident()?;
+        let nocase = if name.eq_ignore_ascii_case("NOCASE") {
+            true
+        } else if name.eq_ignore_ascii_case("BINARY") {
+            false
+        } else {
+            return Err(self.err(format!(
+                "unsupported collation `{name}` (supported: NOCASE, BINARY)"
+            )));
+        };
+        Ok(Expr::Collate {
+            expr: Box::new(expr),
+            nocase,
+        })
     }
 
     fn counter(&mut self) -> Result<Expr, HpqlError> {
@@ -2461,20 +2501,51 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
+    fn parse_paren_subquery(&mut self) -> Result<Expr, HpqlError> {
+        let sub = if self.eat_kw("WITH") {
+            self.nested(Self::parse_with_get)?
+        } else {
+            self.expect_kw("GET")?;
+            self.nested(Self::parse_get)?
+        };
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::ScalarSubquery(Box::new(sub)))
+    }
+
+    #[inline(never)]
+    fn parse_exists_expr(&mut self) -> Result<Expr, HpqlError> {
+        if self.eat_kind(&TokenKind::LParen) {
+            let sub = if self.eat_kw("WITH") {
+                self.nested(Self::parse_with_get)?
+            } else {
+                self.expect_kw("GET")?;
+                self.nested(Self::parse_get)?
+            };
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::ExistsSubquery {
+                subquery: Box::new(sub),
+                negated: false,
+            });
+        }
+        let relation = self.expect_ident()?;
+        self.expect_kind(&TokenKind::LParen)?;
+        let filter = if self.eat_kw("WHERE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::Exists { relation, filter })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::At) {
             return self.counter();
         }
         if self.eat_kind(&TokenKind::LParen) {
-            if self.eat_kw("GET") {
-                let sub = self.nested(Self::parse_get)?;
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::ScalarSubquery(Box::new(sub)));
-            }
-            if self.eat_kw("WITH") {
-                let sub = self.nested(Self::parse_with_get)?;
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::ScalarSubquery(Box::new(sub)));
+            if self.is_kw("GET") || self.is_kw("WITH") {
+                return self.parse_paren_subquery();
             }
             let expr = self.parse_expr()?;
             self.expect_kind(&TokenKind::RParen)?;
@@ -2502,28 +2573,7 @@ impl<'a> Parser<'a> {
             return self.parse_case();
         }
         if self.eat_kw("EXISTS") {
-            if self.eat_kind(&TokenKind::LParen) {
-                let sub = if self.eat_kw("WITH") {
-                    self.nested(Self::parse_with_get)?
-                } else {
-                    self.expect_kw("GET")?;
-                    self.nested(Self::parse_get)?
-                };
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::ExistsSubquery {
-                    subquery: Box::new(sub),
-                    negated: false,
-                });
-            }
-            let relation = self.expect_ident()?;
-            self.expect_kind(&TokenKind::LParen)?;
-            let filter = if self.eat_kw("WHERE") {
-                Some(Box::new(self.parse_expr()?))
-            } else {
-                None
-            };
-            self.expect_kind(&TokenKind::RParen)?;
-            return Ok(Expr::Exists { relation, filter });
+            return self.parse_exists_expr();
         }
 
         match self.bump() {
@@ -2595,7 +2645,99 @@ impl<'a> Parser<'a> {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
+    fn parse_cast_call(&mut self) -> Result<Expr, HpqlError> {
+        let arg = self.parse_expr()?;
+        self.expect_kw("AS")?;
+        let ty_raw = self.expect_ident()?;
+        let cast_fn = match ty_raw.to_ascii_uppercase().as_str() {
+            "SIGNED" => {
+                let _ = self.eat_kw("INTEGER");
+                "cast_signed"
+            }
+            "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "I64" | "I32" => "cast_int",
+            "REAL" | "FLOAT" | "DOUBLE" | "F64" => {
+                let _ = self.eat_kw("PRECISION");
+                "cast_real"
+            }
+            "TEXT" | "STR" | "VARCHAR" | "CHAR" | "CHARACTER" | "CLOB" => "cast_text",
+            "BLOB" | "BYTES" | "BINARY" | "VARBINARY" => "cast_blob",
+            "NUMERIC" | "DECIMAL" => "cast_numeric",
+            _ => {
+                return Err(self.err(format!("unsupported CAST target type `{ty_raw}`")));
+            }
+        };
+        if self.eat_kind(&TokenKind::LParen) {
+            let _ = self.expect_usize()?;
+            if self.eat_kind(&TokenKind::Comma) {
+                let _ = self.expect_usize()?;
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::FuncCall {
+            name: cast_fn.into(),
+            distinct: false,
+            args: vec![arg],
+        })
+    }
+
+    #[inline(never)]
+    fn parse_group_concat_call(&mut self, distinct: bool) -> Result<Expr, HpqlError> {
+        let mut args = vec![self.parse_expr()?];
+        while self.eat_kind(&TokenKind::Comma) {
+            args.push(self.parse_expr()?);
+        }
+        let order_by = self.parse_order_by()?;
+        let separator = if self.eat_kw("SEPARATOR") {
+            let sep = self.parse_expr()?;
+            if !matches!(sep, Expr::Param(_) | Expr::Str(_)) {
+                return Err(self.err("expected a string or parameter after SEPARATOR"));
+            }
+            sep
+        } else {
+            Expr::Str(",".into())
+        };
+        self.expect_kind(&TokenKind::RParen)?;
+        let value = Expr::FuncCall {
+            name: "concat".into(),
+            distinct: false,
+            args,
+        };
+        Ok(Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
+            distinct,
+            value,
+            order_by,
+            separator,
+        })))
+    }
+
+    #[inline(never)]
+    fn parse_window_over(&mut self, call: Expr) -> Result<Expr, HpqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut partition_by = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let order_by = self.parse_order_by()?;
+        let frame = self.parse_window_frame()?;
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Expr::Window {
+            func: Box::new(call),
+            over: crate::ast::WindowSpec {
+                partition_by,
+                order_by,
+                frame,
+            },
+        })
+    }
+
     fn parse_ident_or_call(&mut self, name: String) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
             if name.eq_ignore_ascii_case("if")
@@ -2605,73 +2747,13 @@ impl<'a> Parser<'a> {
                 return self.parse_bound_if();
             }
             if name.eq_ignore_ascii_case("cast") {
-                let arg = self.parse_expr()?;
-                self.expect_kw("AS")?;
-                let ty_raw = self.expect_ident()?;
-                let cast_fn = match ty_raw.to_ascii_uppercase().as_str() {
-                    "SIGNED" => {
-                        let _ = self.eat_kw("INTEGER");
-                        "cast_signed"
-                    }
-                    "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "I64" | "I32" => {
-                        "cast_int"
-                    }
-                    "REAL" | "FLOAT" | "DOUBLE" | "F64" => {
-                        let _ = self.eat_kw("PRECISION");
-                        "cast_real"
-                    }
-                    "TEXT" | "STR" | "VARCHAR" | "CHAR" | "CHARACTER" | "CLOB" => "cast_text",
-                    "BLOB" | "BYTES" | "BINARY" | "VARBINARY" => "cast_blob",
-                    "NUMERIC" | "DECIMAL" => "cast_numeric",
-                    _ => {
-                        return Err(self.err(format!("unsupported CAST target type `{ty_raw}`")));
-                    }
-                };
-                // Skip optional type length/precision e.g. VARCHAR(255) or DECIMAL(10, 2)
-                if self.eat_kind(&TokenKind::LParen) {
-                    let _ = self.expect_usize()?;
-                    if self.eat_kind(&TokenKind::Comma) {
-                        let _ = self.expect_usize()?;
-                    }
-                    self.expect_kind(&TokenKind::RParen)?;
-                }
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::FuncCall {
-                    name: cast_fn.into(),
-                    distinct: false,
-                    args: vec![arg],
-                });
+                return self.parse_cast_call();
             }
             let distinct = self.eat_kw("DISTINCT");
-            let mut args = Vec::new();
             if name.eq_ignore_ascii_case("group_concat") {
-                args.push(self.parse_expr()?);
-                while self.eat_kind(&TokenKind::Comma) {
-                    args.push(self.parse_expr()?);
-                }
-                let order_by = self.parse_order_by()?;
-                let separator = if self.eat_kw("SEPARATOR") {
-                    let sep = self.parse_expr()?;
-                    if !matches!(sep, Expr::Param(_) | Expr::Str(_)) {
-                        return Err(self.err("expected a string or parameter after SEPARATOR"));
-                    }
-                    sep
-                } else {
-                    Expr::Str(",".into())
-                };
-                self.expect_kind(&TokenKind::RParen)?;
-                let value = Expr::FuncCall {
-                    name: "concat".into(),
-                    distinct: false,
-                    args,
-                };
-                return Ok(Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
-                    distinct,
-                    value,
-                    order_by,
-                    separator,
-                })));
+                return self.parse_group_concat_call(distinct);
             }
+            let mut args = Vec::new();
             if !self.eat_kind(&TokenKind::RParen) {
                 loop {
                     if self.eat_kind(&TokenKind::Star) {
@@ -2691,28 +2773,7 @@ impl<'a> Parser<'a> {
                 args,
             };
             if self.eat_kw("OVER") {
-                self.expect_kind(&TokenKind::LParen)?;
-                let mut partition_by = Vec::new();
-                if self.eat_kw("PARTITION") {
-                    self.expect_kw("BY")?;
-                    loop {
-                        partition_by.push(self.parse_expr()?);
-                        if !self.eat_kind(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                }
-                let order_by = self.parse_order_by()?;
-                let frame = self.parse_window_frame()?;
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Expr::Window {
-                    func: Box::new(call),
-                    over: crate::ast::WindowSpec {
-                        partition_by,
-                        order_by,
-                        frame,
-                    },
-                });
+                return self.parse_window_over(call);
             }
             Ok(call)
         } else if self.eat_kind(&TokenKind::Dot) {
@@ -2901,12 +2962,25 @@ mod limit_tests {
     #[test]
     fn bounded_recursion_and_operator_chains() {
         for text in [
-            format!("{}SHOW TABLES;", "EXPLAIN ".repeat(20)),
-            format!("GET t SCAN WHERE {}true{};", "(".repeat(19), ")".repeat(19)),
-            format!("GET t SCAN SELECT {}1;", "- ".repeat(19)),
-            format!("GET t SCAN WHERE {}true;", "true AND ".repeat(4097)),
-            format!("GET t SCAN WHERE {}true;", "true OR ".repeat(4097)),
-            format!("GET t SCAN SELECT {}1;", "1 + ".repeat(65)),
+            format!("{}SHOW TABLES;", "EXPLAIN ".repeat(MAX_STMT_NESTING + 4)),
+            format!(
+                "GET t SCAN WHERE {}true{};",
+                "(".repeat(MAX_EXPR_NESTING + 3),
+                ")".repeat(MAX_EXPR_NESTING + 3)
+            ),
+            format!("GET t SCAN SELECT {}1;", "- ".repeat(MAX_STMT_NESTING + 3)),
+            format!(
+                "GET t SCAN WHERE {}true;",
+                "true AND ".repeat(MAX_EXPRESSION_OPERATORS + 1)
+            ),
+            format!(
+                "GET t SCAN WHERE {}true;",
+                "true OR ".repeat(MAX_EXPRESSION_OPERATORS + 1)
+            ),
+            format!(
+                "GET t SCAN SELECT {}1;",
+                "1 + ".repeat(MAX_CHAIN_HEIGHT + 1)
+            ),
         ] {
             assert!(
                 matches!(parse_statement(&text), Err(HpqlError::ResourceLimit(_))),
@@ -2936,7 +3010,10 @@ mod limit_tests {
         }
         let widest = format!("GET t SCAN WHERE {}true;", "true AND ".repeat(4096));
         parse_program(&widest.repeat(2)).unwrap();
-        let deep = format!("GET t SCAN WHERE ({}1 = 1) OR false;", "1 + ".repeat(64));
+        let deep = format!(
+            "GET t SCAN WHERE ({}1 = 1) OR false;",
+            "1 + ".repeat(MAX_CHAIN_HEIGHT)
+        );
         assert!(matches!(
             parse_statement(&deep),
             Err(HpqlError::ResourceLimit(_))

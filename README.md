@@ -2,11 +2,11 @@
 
 **High Performance Query Language** — a lean, secure, Rust-native relational + vector CRUD database server built for the 90% of web & AI workloads.
 
-- **Embedded Rust library (`hpql-embedded`):** Pure-Rust, zero-C, zero-daemon single-file local database (`HPQLPK1` unencrypted with full CRC32C checksums or `HPQLPKE1` `XChaCha20-Poly1305` + `Argon2id` passphrase), with block-compressed LSM storage, covering (`INCLUDE`) and partial (`WHERE`) indexes, persistent code-aware BM25F `FULLTEXT INDEX`, streaming `BulkLoader`, pre-compiled queries, and native multi-hop graph traversal.
+- **Embedded Rust & Node.js libraries (`hpql-embedded` / `@hpql/embedded`):** Pure-Rust, zero-C, zero-daemon single-file local database (`HPQLPK1` unencrypted with full CRC32C checksums or `HPQLPKE1` `XChaCha20-Poly1305` + `Argon2id` passphrase), with block-compressed LSM storage, composite PKs, nested savepoints, covering (`INCLUDE`), general partial (`WHERE`), and functional/expression indexes, persistent BM25F `FULLTEXT INDEX` (`code`, `trigram`, `unicode_cjk` across int & non-int PKs), SQLite-SQL compatibility mode (`FTS5`, triggers, JSON1, `pragma_*` TVFs, `importSqlite`), streaming `BulkLoader`, pre-compiled queries, and native multi-hop graph traversal.
 - The `hpqld` daemon and `hpql` CLI support queries, imports, migrations, dumps, backup and restore. The optional `hpql-mysql-bridge` serves MySQL and MariaDB clients.
 - **100% safe first-party Rust:** `#![forbid(unsafe_code)]` across every workspace crate.
 - **Security & lean storage built in:** Native `XChaCha20-Poly1305` authenticated encryption at rest, transparent pure-Rust LZ4 compression for large row payloads (`>= 512 B`, cutting CI log/YAML tables by 5–10x before page encryption), Unix domain sockets (`0600`), TLS 1.3 (`rustls`), opt-in plaintext TCP, and MariaDB-style `CREATE DATABASE` / `CREATE USER` / `GRANT` with `Argon2id` password hashing.
-- **Index-first relational + vector queries:** Strict schemas, `AUTO_INCREMENT` + `LastInsertId`, foreign keys (`RESTRICT`/`CASCADE`/`SET NULL`), multi-level nested FK projections, indexed `INNER`/`LEFT JOIN`s, `FOR UPDATE`, `GROUP BY`/`HAVING` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `LIKE`/`ILIKE`, `CASE WHEN`, `IN (GET ...)`, native row `TTL`, and native `vec<f32, N>` similarity search.
+- **Index-first relational + vector queries:** Strict schemas, single & composite `PRIMARY KEY`s, `AUTO_INCREMENT` + `LastInsertId`, nested `SAVEPOINT`s, foreign keys (`RESTRICT`/`CASCADE`/`SET NULL`), `BEFORE`/`AFTER` triggers + `RAISE()`, multi-level nested FK projections, hash & O(log N) probe-indexed `INNER`/`LEFT`/`CROSS`/`USING` `JOIN`s, `FOR UPDATE`, `UNION`/`INTERSECT`/`EXCEPT`, `WITH`/`WITH RECURSIVE` CTEs, window functions (`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD` + `ROWS` frames), `GROUP BY`/`HAVING` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, JSON1 + `json_each`, `LIKE`/`ILIKE`, `CASE WHEN`, `IN (GET ...)`, native row `TTL`, and native `vec<f32, N>` similarity search.
 
 ## Documentation & Agent Skill
 
@@ -27,11 +27,12 @@
 - [Binary Wire Protocol Specification](docs/WIRE_PROTOCOL.md)
 - [Official AI Agent Skill](skills/hpql/SKILL.md)
 
-## Official SDKs (Zero-Dependency Binary `HPQL/1` Drivers)
+## Official SDKs (Zero-Dependency Binary `HPQL/1` Drivers & Embedded Bindings)
 
-- **Rust (Client & Embedded):** [`crates/hpql-client`](crates/hpql-client) (`HPQL/1` client) & [`crates/hpql-embedded`](crates/hpql-embedded) (pure-Rust local embedded engine)
-- **TypeScript / Next.js:** [`sdk/ts`](sdk/ts) (`@hpql/client` & `@hpql/client/next`)
-- **Go (+ `database/sql` / XORM driver):** [`sdk/go`](sdk/go) (`hpql` & `hpqlsql` with `LastInsertId`, `CREATE TABLE`/`CREATE INDEX`, and `IN (SELECT ...)` translation)
+- **Rust (Client & Embedded):** [`crates/hpql-client`](crates/hpql-client) (`HPQL/1` client) & [`crates/hpql-embedded`](crates/hpql-embedded) (pure-Rust local embedded engine + SQLite-SQL mode)
+- **Node.js / Electron / TypeScript (Embedded N-API):** [`sdk/node-embedded`](sdk/node-embedded) (`@hpql/embedded` sync + libuv async + SQLite-SQL mode + `importSqlite`)
+- **TypeScript / Next.js (`HPQL/1`):** [`sdk/ts`](sdk/ts) (`@hpql/client` & `@hpql/client/next`)
+- **Go (+ `database/sql` / XORM driver):** [`sdk/go`](sdk/go) (`hpql` & `hpqlsql` with `LastInsertId`, `Savepoint`, composite PK `CREATE TABLE`/`CREATE INDEX`, and `IN (SELECT ...)` translation)
 - **PHP 8.2+:** [`sdk/php`](sdk/php) (`hpql/php-client`)
 - **Python 3.10+ (Sync + Asyncio):** [`sdk/python`](sdk/python) (`hpql`)
 

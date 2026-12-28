@@ -16,21 +16,32 @@ use super::{
 const MAX_PROBES: usize = 128;
 
 #[derive(Debug)]
-enum Lookup {
+pub(super) enum Lookup {
     Primary,
     Secondary(String, SortOrder),
+}
+
+pub(super) struct ProbeIndex<'a> {
+    pub(super) access: Lookup,
+    pub(super) target: &'a ColumnType,
+    pub(super) composite: bool,
 }
 
 fn lookup<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a ColumnType)> {
     let resolved = tbl.resolve_column_name(column)?;
     let col = tbl.columns.iter().find(|c| c.name == resolved)?;
-    if Engine::pk_col(tbl).ok()?.name == col.name {
+    if !tbl.is_composite_pk() && Engine::pk_col(tbl).ok()?.name == col.name {
         return Some((Lookup::Primary, &col.col_type));
     }
-    // A one-column index preserves primary key order within each bucket.
+    // A one-column non-partial, non-expression index preserves primary key order within each bucket.
     Engine::all_indexes(tbl)
         .into_iter()
-        .find(|idx| idx.columns.len() == 1 && idx.columns[0].0 == resolved)
+        .find(|idx| {
+            idx.where_sql.is_none()
+                && !idx.has_expr_keys()
+                && idx.columns.len() == 1
+                && idx.columns[0].0 == resolved
+        })
         .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
 }
 
@@ -40,11 +51,60 @@ fn lookup_any<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a Column
     }
     let resolved = tbl.resolve_column_name(column)?;
     let col = tbl.columns.iter().find(|c| c.name == resolved)?;
-    // Any index whose leading column matches supports exact prefix probes when PK order is not required.
+    // Any non-partial, non-expression index whose leading column matches supports exact prefix probes.
     Engine::all_indexes(tbl)
         .into_iter()
-        .find(|idx| idx.columns.first().is_some_and(|(c, _)| c == resolved))
+        .find(|idx| {
+            idx.where_sql.is_none()
+                && !idx.has_expr_keys()
+                && idx.columns.first().is_some_and(|(c, _)| c == resolved)
+        })
         .map(|idx| (Lookup::Secondary(idx.name, idx.columns[0].1), &col.col_type))
+}
+
+pub(super) fn resolve_probe_index<'a>(tbl: &'a TableDef, column: &str) -> Option<ProbeIndex<'a>> {
+    if let Some((access, target)) = lookup(tbl, column) {
+        return Some(ProbeIndex {
+            access,
+            target,
+            composite: false,
+        });
+    }
+    lookup_any(tbl, column).map(|(access, target)| ProbeIndex {
+        access,
+        target,
+        composite: true,
+    })
+}
+
+pub(super) fn probe_one(
+    view: &dyn ReadView,
+    db: &str,
+    table: &TableDef,
+    probe: &ProbeIndex<'_>,
+    val: &Value,
+) -> Result<Option<Vec<RowMap>>, HpqlError> {
+    if matches!(val, Value::Null) {
+        return Ok(Some(Vec::new()));
+    }
+    if !compatible_for_probe(probe.target, val) {
+        return Ok(None);
+    }
+    let key = probe_key(val, probe.target, &probe.access);
+    let mut matched = fetch(view, db, table, &probe.access, &[key])?;
+    if probe.composite && matched.len() > 1 {
+        let pk = &Engine::pk_col(table)?.name;
+        let n = matched.len();
+        charge(n.saturating_mul(64), n.saturating_mul(n.ilog2() as usize))?;
+        for row in &matched {
+            let value = row
+                .get(pk)
+                .ok_or_else(|| HpqlError::Storage("missing primary key".into()))?;
+            charge(heap_bytes(value).saturating_mul(2), 1)?;
+        }
+        matched.sort_by_cached_key(|row| encode_key_value(&row[pk]));
+    }
+    Ok(Some(matched))
 }
 
 pub(super) fn has_index(tbl: &TableDef, column: &str) -> bool {
@@ -402,11 +462,27 @@ impl Engine {
         join: &JoinClause,
     ) -> Result<String, HpqlError> {
         let mut line = format!("JOIN {:?} {}", join.kind, join.table);
-        if join.subquery.is_none()
-            && let Some((_, right)) = self.join_equality(session, q, base, join)?
-        {
+        if join.subquery.is_none() && join.table_func.is_none() {
             let table = self.session_table(session, &session.database, &join.table)?;
-            if let Some((access, _)) = lookup_any(&table, &right.name) {
+            let prefix = join.alias.as_deref().unwrap_or(&join.table);
+            let right_table_match = if join.alias.is_some() {
+                ""
+            } else {
+                &join.table
+            };
+            if let Some((_, _, _, probe)) =
+                super::extract_right_index_probe(&join.on, prefix, right_table_match, &table)
+            {
+                let key = match probe.access {
+                    Lookup::Primary => "PRIMARY".into(),
+                    Lookup::Secondary(name, _) => name,
+                };
+                let _ = write!(line, " PROBE {key}");
+                return Ok(line);
+            }
+            if let Some((_, right)) = self.join_equality(session, q, base, join)?
+                && let Some((access, _)) = lookup_any(&table, &right.name)
+            {
                 let key = match access {
                     Lookup::Primary => "PRIMARY".into(),
                     Lookup::Secondary(name, _) => name,
