@@ -56,13 +56,22 @@ impl Drop for Locks {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProjectedVector {
     pub coordinates: Vec<f32>,
     pub projection: hpql_storage::vector::Projection,
 }
 pub(crate) type VectorChanges =
     BTreeMap<(String, String, String, Vec<u8>), Option<ProjectedVector>>;
+
+#[derive(Debug)]
+pub(crate) struct EngineSavepoint {
+    pub name: String,
+    pub vectors: VectorChanges,
+    pub untracked: std::collections::BTreeSet<String>,
+    pub ordinals: BTreeMap<String, u64>,
+    pub sequence_advances: BTreeMap<(String, String), i64>,
+}
 
 #[derive(Debug)]
 pub(crate) struct ActiveTx {
@@ -75,6 +84,7 @@ pub(crate) struct ActiveTx {
     pub pinned: crate::exec::vector::Pinned,
     /// Deferred explicit-PK `AUTO_INCREMENT` high-water marks, applied only after commit succeeds.
     pub sequence_advances: BTreeMap<(String, String), i64>,
+    pub savepoints: Vec<EngineSavepoint>,
     pub budget: Option<hpql_core::budget::Budget>,
     pub failed: bool,
     pub first_statement: bool,
@@ -96,6 +106,7 @@ impl ActiveTx {
             untracked: std::collections::BTreeSet::new(),
             ordinals: BTreeMap::new(),
             sequence_advances: BTreeMap::new(),
+            savepoints: Vec::new(),
             budget: None,
             failed: false,
             first_statement: true,

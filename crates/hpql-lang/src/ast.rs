@@ -101,6 +101,15 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    Savepoint {
+        name: String,
+    },
+    ReleaseSavepoint {
+        name: String,
+    },
+    RollbackToSavepoint {
+        name: String,
+    },
     SetOption {
         key: String,
         value: Expr,
@@ -200,9 +209,41 @@ pub enum Grouping {
     Rollup,
 }
 
+/// Common Table Expression definition (`WITH [RECURSIVE] name [(cols)] AS (GET ...)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: GetQuery,
+}
+
+/// Set operation combining `GET` branches (`UNION` / `UNION ALL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    UnionAll,
+}
+
+/// Secondary branch combined into a `GET` query via `UNION [ALL]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOpBranch {
+    pub op: SetOpKind,
+    pub query: GetQuery,
+}
+
+/// Window specification for `OVER ([PARTITION BY ...] [ORDER BY ...])`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
+}
+
 /// `GET` query statement.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GetQuery {
+    pub with_recursive: bool,
+    pub ctes: Vec<CteDef>,
     pub derived: Option<Box<DerivedSource>>,
     pub distinct: bool,
     pub table: String,
@@ -220,6 +261,10 @@ pub struct GetQuery {
     pub offset: Option<usize>,
     pub for_update: bool,
     pub select: Vec<SelectItem>,
+    pub set_ops: Vec<SetOpBranch>,
+    pub set_order_by: Vec<OrderItem>,
+    pub set_limit: Option<usize>,
+    pub set_offset: Option<usize>,
 }
 
 /// Conflict resolution strategy for `PUT ... ON CONFLICT`.
@@ -350,6 +395,10 @@ pub enum Expr {
         name: String,
         distinct: bool,
         args: Vec<Expr>,
+    },
+    Window {
+        func: Box<Expr>,
+        over: WindowSpec,
     },
     GroupConcat(Box<GroupConcat>),
     Exists {

@@ -285,6 +285,15 @@ pub(crate) fn replace_placeholders(sql: &str) -> String {
     out
 }
 
+fn strip_kw_prefix<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.get(kw.len()..)?;
+    if s.get(..kw.len())?.eq_ignore_ascii_case(kw) && rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 fn plan_transaction(trimmed: &str, upper: &str) -> Option<SqlPlan> {
     match upper {
         "BEGIN" | "BEGIN WORK" | "START TRANSACTION" | "START TRANSACTION READ WRITE" => {
@@ -337,17 +346,34 @@ fn plan_transaction(trimmed: &str, upper: &str) -> Option<SqlPlan> {
             "LOCK TABLES / UNLOCK TABLES is not supported".to_owned(),
         ));
     }
-    if [
-        "BEGIN ",
-        "START TRANSACTION ",
-        "COMMIT ",
-        "ROLLBACK ",
-        "SAVEPOINT ",
-        "RELEASE SAVEPOINT ",
-        "XA ",
-    ]
-    .iter()
-    .any(|prefix| upper.starts_with(prefix))
+    if let Some(rest) = strip_kw_prefix(trimmed, "SAVEPOINT") {
+        return Some(
+            parse_single_ident(rest).map_or(SqlPlan::UnsupportedTransaction, |name| {
+                SqlPlan::Hpql(format!("SAVEPOINT `{name}`;"))
+            }),
+        );
+    }
+    if let Some(rest) = strip_kw_prefix(trimmed, "RELEASE") {
+        let raw_name = strip_kw_prefix(rest, "SAVEPOINT").unwrap_or(rest);
+        return Some(
+            parse_single_ident(raw_name).map_or(SqlPlan::UnsupportedTransaction, |name| {
+                SqlPlan::Hpql(format!("RELEASE SAVEPOINT `{name}`;"))
+            }),
+        );
+    }
+    if let Some(rest) = strip_kw_prefix(trimmed, "ROLLBACK") {
+        let rest = strip_kw_prefix(rest, "WORK").unwrap_or(rest);
+        if let Some(after_to) = strip_kw_prefix(rest, "TO") {
+            let raw_name = strip_kw_prefix(after_to, "SAVEPOINT").unwrap_or(after_to);
+            if let Some(name) = parse_single_ident(raw_name) {
+                return Some(SqlPlan::Hpql(format!("ROLLBACK TO SAVEPOINT `{name}`;")));
+            }
+        }
+        return Some(SqlPlan::UnsupportedTransaction);
+    }
+    if ["BEGIN ", "START TRANSACTION ", "COMMIT ", "XA "]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
     {
         return Some(SqlPlan::UnsupportedTransaction);
     }
@@ -574,7 +600,11 @@ fn translate_dml_or_ddl(q: &str) -> SqlPlan {
     let upper = q.to_ascii_uppercase();
 
     if upper.starts_with("SELECT ") {
-        if let Some(hpql) = translate_select(q) {
+        if let Some(hpql) = translate_select_or_union(q) {
+            return SqlPlan::Hpql(hpql);
+        }
+    } else if upper.starts_with("WITH ") {
+        if let Some(hpql) = translate_with(q) {
             return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("INSERT ") {
@@ -617,6 +647,223 @@ fn translate_dml_or_ddl(q: &str) -> SqlPlan {
     }
 
     SqlPlan::Hpql(format!("{q};"))
+}
+
+fn split_top_level_unions(q: &str) -> Vec<(&str, Option<bool>)> {
+    // Returns `(branch_sql, union_all_before_this_branch)`.
+    let bytes = q.as_bytes();
+    let mut parts = Vec::new();
+    let mut branch_start = 0usize;
+    let mut pending_op: Option<bool> = None;
+    let mut depth = 0usize;
+
+    for seg in scan_sql_segments(q) {
+        if seg.kind != SegmentKind::Code {
+            continue;
+        }
+        let mut i = seg.start;
+        while i < seg.end {
+            match bytes[i] {
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ if depth == 0 && i + 5 <= seg.end => {
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let next_ok = i + 5 == bytes.len()
+                        || !(bytes[i + 5].is_ascii_alphanumeric() || bytes[i + 5] == b'_');
+                    if prev_ok && next_ok && q[i..i + 5].eq_ignore_ascii_case("UNION") {
+                        parts.push((q[branch_start..i].trim(), pending_op));
+                        let mut j = i + 5;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let is_all = j + 3 <= bytes.len()
+                            && q[j..j + 3].eq_ignore_ascii_case("ALL")
+                            && (j + 3 == bytes.len()
+                                || !(bytes[j + 3].is_ascii_alphanumeric() || bytes[j + 3] == b'_'));
+                        if is_all {
+                            pending_op = Some(true);
+                            branch_start = j + 3;
+                            i = (j + 3).min(seg.end);
+                        } else {
+                            pending_op = Some(false);
+                            branch_start = i + 5;
+                            i += 5;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+    parts.push((q[branch_start..].trim(), pending_op));
+    parts
+}
+
+fn peel_union_outer_tail(branch: &str) -> (&str, Option<String>) {
+    let trimmed = branch.trim();
+    if trimmed.starts_with('(') {
+        return (trimmed, None);
+    }
+    let from_pos = find_top_level_kw(trimmed, "FROM").unwrap_or(0);
+    let after_from = &trimmed[from_pos..];
+    let mut cut: Option<usize> = None;
+    for kw in ["ORDER", "LIMIT", "OFFSET"] {
+        if let Some(rel) = find_top_level_kw(after_from, kw) {
+            if kw == "ORDER" {
+                let tail = after_from.get(rel + 5..).unwrap_or("").trim_start();
+                if !tail.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("BY")) {
+                    continue;
+                }
+            }
+            let abs = from_pos + rel;
+            cut = Some(cut.map_or(abs, |c| c.min(abs)));
+        }
+    }
+    match cut {
+        Some(pos) => {
+            let tail = rewrite_mysql_limit_comma(trimmed[pos..].trim());
+            (trimmed[..pos].trim(), Some(tail))
+        }
+        None => (trimmed, None),
+    }
+}
+
+fn translate_select_or_union(q: &str) -> Option<String> {
+    let trimmed = q.trim();
+    let parts = split_top_level_unions(trimmed);
+    if parts.len() <= 1 {
+        return translate_select(trimmed);
+    }
+    let mut out = String::new();
+    let mut outer_tail: Option<String> = None;
+    let last_idx = parts.len() - 1;
+    for (idx, (raw_branch, op_before)) in parts.into_iter().enumerate() {
+        if let Some(is_all) = op_before {
+            out.push_str(if is_all { " UNION ALL " } else { " UNION " });
+        }
+        let branch_sql = if idx == last_idx {
+            let (head, tail) = peel_union_outer_tail(raw_branch);
+            outer_tail = tail;
+            head
+        } else {
+            raw_branch
+        };
+        let hpql_branch = if let Some(inner_rest) = branch_sql.strip_prefix('(')
+            && let Some((inner, after)) = extract_balanced_parens(inner_rest)
+            && after.trim().is_empty()
+        {
+            let trimmed_inner = inner.trim();
+            let translated = if trimmed_inner
+                .get(..4)
+                .is_some_and(|w| w.eq_ignore_ascii_case("GET "))
+            {
+                trimmed_inner.trim_end_matches(';').to_owned()
+            } else {
+                translate_select_or_union(trimmed_inner)?
+                    .trim_end_matches(';')
+                    .to_owned()
+            };
+            format!("({translated})")
+        } else if branch_sql
+            .get(..4)
+            .is_some_and(|w| w.eq_ignore_ascii_case("GET "))
+        {
+            branch_sql.trim_end_matches(';').to_owned()
+        } else {
+            translate_select(branch_sql)?
+                .trim_end_matches(';')
+                .to_owned()
+        };
+        out.push_str(&hpql_branch);
+    }
+    if let Some(tail) = outer_tail {
+        out.push(' ');
+        out.push_str(&tail);
+    }
+    out.push(';');
+    Some(out)
+}
+
+fn translate_with(q: &str) -> Option<String> {
+    let mut rest = strip_kw_prefix(q.trim(), "WITH")?;
+    let recursive = if let Some(after_rec) = strip_kw_prefix(rest, "RECURSIVE") {
+        rest = after_rec;
+        true
+    } else {
+        false
+    };
+
+    let mut out = String::from(if recursive {
+        "WITH RECURSIVE "
+    } else {
+        "WITH "
+    });
+    let mut first = true;
+    loop {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let (cte_name, after_name) = next_ident_token(rest)?;
+        out.push_str(&cte_name);
+        rest = after_name.trim_start();
+        if let Some(after_open) = rest.strip_prefix('(') {
+            let (cols, after_close) = extract_balanced_parens(after_open)?;
+            out.push('(');
+            out.push_str(cols.trim());
+            out.push(')');
+            rest = after_close.trim_start();
+        }
+        rest = strip_kw_prefix(rest, "AS")?;
+        let after_open = rest.strip_prefix('(')?;
+        let (body, after_close) = extract_balanced_parens(after_open)?;
+        let body_trimmed = body.trim();
+        let body_hpql = if body_trimmed
+            .get(..4)
+            .is_some_and(|w| w.eq_ignore_ascii_case("GET "))
+            || body_trimmed
+                .get(..5)
+                .is_some_and(|w| w.eq_ignore_ascii_case("WITH "))
+        {
+            body_trimmed.trim_end_matches(';').to_owned()
+        } else {
+            translate_select_or_union(body_trimmed)?
+                .trim_end_matches(';')
+                .to_owned()
+        };
+        out.push_str(" AS (");
+        out.push_str(&body_hpql);
+        out.push(')');
+        rest = after_close.trim_start();
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma.trim_start();
+        } else {
+            break;
+        }
+    }
+
+    let main_hpql = if rest
+        .get(..4)
+        .is_some_and(|w| w.eq_ignore_ascii_case("GET "))
+    {
+        format!("{};", rest.trim_end_matches(';'))
+    } else {
+        translate_select_or_union(rest)?
+    };
+    out.push(' ');
+    out.push_str(&main_hpql);
+    Some(out)
 }
 
 fn translate_select(q: &str) -> Option<String> {
@@ -1171,7 +1418,7 @@ fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> 
         *remaining = remaining.checked_sub(1)?;
         if let Some((inner, after_close)) = extract_balanced_parens(current.get(open_pos + 1..)?) {
             let inner_recursed = translate_inline_subqueries(inner.trim(), depth + 1, remaining)?;
-            if let Some(sub_hpql) = translate_select(&inner_recursed) {
+            if let Some(sub_hpql) = translate_select_or_union(&inner_recursed) {
                 let sub = sub_hpql.trim_end_matches(';');
                 if open_pos + sub.len() + 2 + after_close.len() > MAX_SQL_BYTES {
                     return None;
@@ -1343,32 +1590,39 @@ fn render_create_table_hpql(
     let mut items = Vec::new();
 
     for (name, ty, options) in cols {
-        let is_pk = options.primary_key
-            || (!is_composite_pk && !pk_emitted && pk_cols.first().is_some_and(|p| p == name));
-        let null_mark = if !options.not_null && !is_pk { "?" } else { "" };
+        let is_single_pk = !is_composite_pk
+            && (options.primary_key || (!pk_emitted && pk_cols.first().is_some_and(|p| p == name)));
+        let part_of_composite_pk = is_composite_pk && pk_cols.iter().any(|p| p == name);
+        let null_mark = if !options.not_null && !is_single_pk && !part_of_composite_pk {
+            "?"
+        } else {
+            ""
+        };
         let mut line = format!("`{name}` {ty}{null_mark}");
-        if is_pk {
+        if is_single_pk {
             line.push_str(" PRIMARY KEY");
             pk_emitted = true;
         }
-        if options.auto_increment {
+        if options.auto_increment && !is_composite_pk {
             line.push_str(" AUTO_INCREMENT");
         }
         if let Some(value) = &options.default {
             let _ = write!(line, " DEFAULT {value}");
         }
-        if options.unique && !is_pk {
+        if options.unique && !is_single_pk {
             line.push_str(" UNIQUE");
         }
         items.push(line);
     }
 
+    if is_composite_pk {
+        let qcols: Vec<String> = pk_cols.iter().map(|c| format!("`{c}`")).collect();
+        items.push(format!("PRIMARY KEY ({})", qcols.join(", ")));
+        pk_emitted = true;
+    }
+
     if !pk_emitted {
         items.insert(0, "`_hpql_id` uuid7 PRIMARY KEY".to_owned());
-        if is_composite_pk {
-            let qcols: Vec<String> = pk_cols.iter().map(|c| format!("`{c}`")).collect();
-            items.push(format!("UNIQUE `pk_composite` ({})", qcols.join(", ")));
-        }
     }
 
     for (idx_name, idx_cols, is_unique) in indexes {
@@ -2072,11 +2326,31 @@ mod tests {
             "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "SET TRANSACTION READ ONLY",
             "SET SESSION TRANSACTION READ ONLY",
-            "ROLLBACK TO SAVEPOINT x",
+            "ROLLBACK AND CHAIN",
             "START TRANSACTION READ ONLY",
         ] {
             assert_eq!(plan_sql(sql), SqlPlan::UnsupportedTransaction, "{sql}");
         }
+        assert_eq!(
+            plan_sql("SAVEPOINT sp1"),
+            SqlPlan::Hpql("SAVEPOINT `sp1`;".to_owned())
+        );
+        assert_eq!(
+            plan_sql("RELEASE SAVEPOINT `sp1`"),
+            SqlPlan::Hpql("RELEASE SAVEPOINT `sp1`;".to_owned())
+        );
+        assert_eq!(
+            plan_sql("RELEASE sp1"),
+            SqlPlan::Hpql("RELEASE SAVEPOINT `sp1`;".to_owned())
+        );
+        assert_eq!(
+            plan_sql("ROLLBACK TO SAVEPOINT x"),
+            SqlPlan::Hpql("ROLLBACK TO SAVEPOINT `x`;".to_owned())
+        );
+        assert_eq!(
+            plan_sql("ROLLBACK WORK TO x"),
+            SqlPlan::Hpql("ROLLBACK TO SAVEPOINT `x`;".to_owned())
+        );
         assert_eq!(
             plan_sql("ALTER TABLE `oauth2_application` MODIFY COLUMN `redirect_uris` TEXT NULL"),
             SqlPlan::OkNoOp
@@ -2092,6 +2366,42 @@ mod tests {
         ] {
             assert!(matches!(plan_sql(sql), SqlPlan::Unsupported(_)), "{sql}");
         }
+    }
+
+    #[test]
+    fn translates_union_with_recursive_and_window_functions() {
+        assert_eq!(
+            plan_sql(
+                "SELECT id, val FROM a WHERE org_id = ? UNION ALL SELECT id, val FROM b WHERE org_id = ? ORDER BY val DESC LIMIT 5 OFFSET 1"
+            ),
+            SqlPlan::Hpql(
+                "GET a WHERE org_id = $p1 SELECT id, val UNION ALL GET b WHERE org_id = $p2 SELECT id, val ORDER BY val DESC LIMIT 5 OFFSET 1;".to_owned()
+            )
+        );
+        assert_eq!(
+            plan_sql(
+                "WITH active AS (SELECT id, org_id FROM items WHERE status = ?) SELECT id FROM active ORDER BY id ASC"
+            ),
+            SqlPlan::Hpql(
+                "WITH active AS (GET items WHERE status = $p1 SELECT id, org_id) GET active ORDER BY id ASC SELECT id;".to_owned()
+            )
+        );
+        assert_eq!(
+            plan_sql(
+                "WITH RECURSIVE tree(id, parent_id) AS (SELECT id, parent_id FROM nodes WHERE id = ? UNION ALL SELECT n.id, n.parent_id FROM tree t INNER JOIN nodes n ON n.parent_id = t.id) SELECT id, parent_id FROM tree ORDER BY id ASC"
+            ),
+            SqlPlan::Hpql(
+                "WITH RECURSIVE tree(id, parent_id) AS (GET nodes WHERE id = $p1 SELECT id, parent_id UNION ALL GET tree t INNER JOIN nodes n ON n.parent_id = t.id SELECT n.id, n.parent_id) GET tree ORDER BY id ASC SELECT id, parent_id;".to_owned()
+            )
+        );
+        assert_eq!(
+            plan_sql(
+                "SELECT id, ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY created_at DESC) AS rn FROM events WHERE org_id = ?"
+            ),
+            SqlPlan::Hpql(
+                "GET events WHERE org_id = $p1 SELECT id, ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY created_at DESC) AS rn;".to_owned()
+            )
+        );
     }
 
     #[test]
@@ -2174,6 +2484,18 @@ mod tests {
             plan_sql(sql),
             SqlPlan::Hpql(
                 "TABLE `users` { `id` i64 PRIMARY KEY, `email` str?, UNIQUE `uq_email` (`email`) };"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn translates_composite_primary_key_natively() {
+        let sql = "CREATE TABLE `user_roles` (`user_id` VARCHAR(64) NOT NULL, `role_id` VARCHAR(64) NOT NULL, `granted_at` BIGINT, PRIMARY KEY (`user_id`, `role_id`))";
+        assert_eq!(
+            plan_sql(sql),
+            SqlPlan::Hpql(
+                "TABLE `user_roles` { `user_id` str, `role_id` str, `granted_at` i64?, PRIMARY KEY (`user_id`, `role_id`) };"
                     .to_owned()
             )
         );

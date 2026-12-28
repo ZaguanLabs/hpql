@@ -3,8 +3,8 @@
 //! Recursive-descent parser for HPQL statements.
 
 use hpql_core::{
-    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, FulltextIndexDef, HpqlError,
-    IndexDef, SortOrder, TableDef, VectorIndexDef, VectorMetric,
+    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, FulltextIndexDef,
+    FulltextTokenizer, HpqlError, IndexDef, SortOrder, TableDef, VectorIndexDef, VectorMetric,
 };
 
 use crate::ast::{
@@ -238,6 +238,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_stmt(&mut self) -> Result<Statement, HpqlError> {
         if self.eat_kw("CREATE") {
             return self.parse_create();
@@ -288,6 +289,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("GET") {
             return Ok(Statement::Get(Box::new(self.parse_get()?)));
         }
+        if self.eat_kw("WITH") {
+            return Ok(Statement::Get(Box::new(self.parse_with_get()?)));
+        }
         if self.eat_kw("PUT") {
             return Ok(Statement::Put(self.parse_put()?));
         }
@@ -303,7 +307,22 @@ impl<'a> Parser<'a> {
         if self.eat_kw("COMMIT") {
             return Ok(Statement::Commit);
         }
+        if self.eat_kw("SAVEPOINT") {
+            let name = self.expect_ident()?;
+            return Ok(Statement::Savepoint { name });
+        }
+        if self.eat_kw("RELEASE") {
+            let _ = self.eat_kw("SAVEPOINT");
+            let name = self.expect_ident()?;
+            return Ok(Statement::ReleaseSavepoint { name });
+        }
         if self.eat_kw("ROLLBACK") {
+            let _ = self.eat_kw("WORK");
+            if self.eat_kw("TO") {
+                let _ = self.eat_kw("SAVEPOINT");
+                let name = self.expect_ident()?;
+                return Ok(Statement::RollbackToSavepoint { name });
+            }
             return Ok(Statement::Rollback);
         }
         if self.eat_kw("SET") {
@@ -314,6 +333,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("EXPLAIN") {
             if self.eat_kw("ANALYZE") {
+                if self.eat_kw("WITH") {
+                    return Ok(Statement::Analyze(Box::new(self.parse_with_get()?)));
+                }
                 self.expect_kw("GET")?;
                 return Ok(Statement::Analyze(Box::new(self.parse_get()?)));
             }
@@ -551,13 +573,27 @@ impl<'a> Parser<'a> {
         self.expect_kind(&TokenKind::LBrace)?;
 
         let mut columns = Vec::new();
+        let mut primary_key_columns = Vec::new();
         let mut indexes = Vec::new();
         let mut vector_indexes = Vec::new();
         let mut fulltext_indexes = Vec::new();
         let mut ttl_column = None;
 
         while !self.eat_kind(&TokenKind::RBrace) {
-            if self.eat_kw("INDEX") {
+            if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                if !primary_key_columns.is_empty() {
+                    return Err(self.err("duplicate table-level PRIMARY KEY clause"));
+                }
+                self.expect_kind(&TokenKind::LParen)?;
+                loop {
+                    primary_key_columns.push(self.expect_ident()?);
+                    if !self.eat_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            } else if self.eat_kw("INDEX") {
                 indexes.push(self.parse_index_def(false)?);
             } else if self.eat_kw("UNIQUE") {
                 indexes.push(self.parse_index_def(true)?);
@@ -575,10 +611,33 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kind(&TokenKind::Comma);
         }
 
+        if primary_key_columns.is_empty() {
+            let inline_pks: Vec<String> = columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            if inline_pks.len() == 1 {
+                primary_key_columns = inline_pks;
+            }
+        } else {
+            if columns.iter().any(|c| c.primary_key) {
+                return Err(self.err(
+                    "cannot combine column-level PRIMARY KEY with table-level PRIMARY KEY (...)",
+                ));
+            }
+            for pk_name in &primary_key_columns {
+                if let Some(col) = columns.iter_mut().find(|c| &c.name == pk_name) {
+                    col.primary_key = true;
+                }
+            }
+        }
+
         Ok(Statement::CreateTable {
             table: TableDef {
                 name,
                 columns,
+                primary_key_columns,
                 indexes,
                 vector_indexes,
                 fulltext_indexes,
@@ -775,6 +834,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_index_def(&mut self, unique: bool) -> Result<IndexDef, HpqlError> {
+        if unique {
+            let _ = self.eat_kw("INDEX");
+        }
         let name = if matches!(
             self.peek(),
             Some(Token {
@@ -875,7 +937,26 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
-        Ok(FulltextIndexDef { name, columns })
+        let tokenizer = if self.eat_kw("TOKENIZER") {
+            let tok_kw = self.expect_ident()?;
+            match tok_kw.to_ascii_lowercase().as_str() {
+                "code" | "default" => FulltextTokenizer::Code,
+                "trigram" => FulltextTokenizer::Trigram,
+                "unicode_cjk" | "cjk" => FulltextTokenizer::UnicodeCjk,
+                _ => {
+                    return Err(self.err(
+                        "expected tokenizer `code`, `trigram`, or `unicode_cjk` after TOKENIZER",
+                    ));
+                }
+            }
+        } else {
+            FulltextTokenizer::Code
+        };
+        Ok(FulltextIndexDef {
+            name,
+            columns,
+            tokenizer,
+        })
     }
 
     fn parse_vector_index_def(&mut self) -> Result<VectorIndexDef, HpqlError> {
@@ -993,8 +1074,12 @@ impl<'a> Parser<'a> {
             self.expect_kind(&TokenKind::Comma)?;
             self.expect_kind(&TokenKind::LParen)?;
         }
-        self.expect_kw("GET")?;
-        let query = self.nested(Self::parse_get)?;
+        let query = if self.eat_kw("WITH") {
+            self.nested(Self::parse_with_get)?
+        } else {
+            self.expect_kw("GET")?;
+            self.nested(Self::parse_get)?
+        };
         self.expect_kind(&TokenKind::RParen)?;
         Ok(crate::ast::DerivedSource { query, counters })
     }
@@ -1028,7 +1113,88 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    fn parse_with_get(&mut self) -> Result<GetQuery, HpqlError> {
+        let with_recursive = self.eat_kw("RECURSIVE");
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            let mut columns = Vec::new();
+            if self.eat_kind(&TokenKind::LParen) {
+                loop {
+                    columns.push(self.expect_ident()?);
+                    if !self.eat_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+            self.expect_kw("AS")?;
+            self.expect_kind(&TokenKind::LParen)?;
+            let query = if self.eat_kw("WITH") {
+                self.nested(Self::parse_with_get)?
+            } else {
+                self.expect_kw("GET")?;
+                self.nested(Self::parse_get)?
+            };
+            self.expect_kind(&TokenKind::RParen)?;
+            ctes.push(crate::ast::CteDef {
+                name,
+                columns,
+                query,
+            });
+            if !self.eat_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kw("GET")?;
+        let mut main = self.parse_get()?;
+        main.with_recursive = with_recursive;
+        main.ctes = ctes;
+        Ok(main)
+    }
+
     fn parse_get(&mut self) -> Result<GetQuery, HpqlError> {
+        let mut first = self.parse_get_branch(true)?;
+        let mut set_ops = Vec::new();
+        while self.eat_kw("UNION") {
+            let op = if self.eat_kw("ALL") {
+                crate::ast::SetOpKind::UnionAll
+            } else {
+                crate::ast::SetOpKind::Union
+            };
+            let branch = if self.eat_kind(&TokenKind::LParen) {
+                let inner = if self.eat_kw("WITH") {
+                    self.nested(Self::parse_with_get)?
+                } else {
+                    self.expect_kw("GET")?;
+                    self.nested(|p| p.parse_get_branch(true))?
+                };
+                self.expect_kind(&TokenKind::RParen)?;
+                inner
+            } else {
+                self.expect_kw("GET")?;
+                self.nested(|p| p.parse_get_branch(false))?
+            };
+            set_ops.push(crate::ast::SetOpBranch { op, query: branch });
+        }
+        if !set_ops.is_empty() {
+            first.set_ops = set_ops;
+            first.set_order_by = self.parse_order_by()?;
+            if self.eat_kw("LIMIT") {
+                first.set_limit = Some(self.expect_usize()?);
+            }
+            if self.eat_kw("OFFSET") {
+                first.set_offset = Some(self.expect_usize()?);
+            }
+            if first.set_limit.is_none() && self.eat_kw("LIMIT") {
+                first.set_limit = Some(self.expect_usize()?);
+            }
+        }
+        Ok(first)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_get_branch(&mut self, allow_trailing_modifiers: bool) -> Result<GetQuery, HpqlError> {
         let distinct = self.eat_kw("DISTINCT");
         let derived = self
             .eat_kind(&TokenKind::LParen)
@@ -1094,24 +1260,28 @@ impl<'a> Parser<'a> {
         };
         self.counters = previous;
 
-        if order_by.is_empty() {
-            order_by = self.parse_order_by()?;
-        }
-        if after.is_none() {
-            after = self.parse_after()?;
-        }
-        if limit.is_none() && self.eat_kw("LIMIT") {
-            limit = Some(self.expect_usize()?);
-        }
-        if offset.is_none() && self.eat_kw("OFFSET") {
-            offset = Some(self.expect_usize()?);
-        }
-        if !for_update && self.eat_kw("FOR") {
-            self.expect_kw("UPDATE")?;
-            for_update = true;
+        if allow_trailing_modifiers {
+            if order_by.is_empty() {
+                order_by = self.parse_order_by()?;
+            }
+            if after.is_none() {
+                after = self.parse_after()?;
+            }
+            if limit.is_none() && self.eat_kw("LIMIT") {
+                limit = Some(self.expect_usize()?);
+            }
+            if offset.is_none() && self.eat_kw("OFFSET") {
+                offset = Some(self.expect_usize()?);
+            }
+            if !for_update && self.eat_kw("FOR") {
+                self.expect_kw("UPDATE")?;
+                for_update = true;
+            }
         }
 
         Ok(GetQuery {
+            with_recursive: false,
+            ctes: Vec::new(),
             derived,
             distinct,
             table,
@@ -1129,6 +1299,10 @@ impl<'a> Parser<'a> {
             offset,
             for_update,
             select,
+            set_ops: Vec::new(),
+            set_order_by: Vec::new(),
+            set_limit: None,
+            set_offset: None,
         })
     }
 
@@ -1157,6 +1331,7 @@ impl<'a> Parser<'a> {
                 | "OFFSET"
                 | "FOR"
                 | "SELECT"
+                | "UNION"
         )
     }
 
@@ -1803,6 +1978,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_ident_or_call(&mut self, name: String) -> Result<Expr, HpqlError> {
         if self.eat_kind(&TokenKind::LParen) {
             if name.eq_ignore_ascii_case("if")
@@ -1866,11 +2042,34 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind(&TokenKind::RParen)?;
             }
-            Ok(Expr::FuncCall {
+            let call = Expr::FuncCall {
                 name,
                 distinct,
                 args,
-            })
+            };
+            if self.eat_kw("OVER") {
+                self.expect_kind(&TokenKind::LParen)?;
+                let mut partition_by = Vec::new();
+                if self.eat_kw("PARTITION") {
+                    self.expect_kw("BY")?;
+                    loop {
+                        partition_by.push(self.parse_expr()?);
+                        if !self.eat_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                let order_by = self.parse_order_by()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::Window {
+                    func: Box::new(call),
+                    over: crate::ast::WindowSpec {
+                        partition_by,
+                        order_by,
+                    },
+                });
+            }
+            Ok(call)
         } else if self.eat_kind(&TokenKind::Dot) {
             let col = self.expect_ident()?;
             Ok(Expr::Col(ColRef {

@@ -1,0 +1,58 @@
+{
+  "name": "@hpql/embedded",
+  "version": "0.7.0",
+  "description": "Official Node.js / TypeScript N-API bindings for hpql-embedded (single-file compressed relational + FTS + vector + encrypted database)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZaguanLabs/hpql.git",
+    "directory": "sdk/node-embedded"
+  },
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "native-loader.cjs",
+    "*.node",
+    "README.md"
+  ],
+  "napi": {
+    "binaryName": "hpql-embedded",
+    "packageName": "@hpql/embedded",
+    "targets": [
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "optionalDependencies": {
+    "@hpql/embedded-darwin-arm64": "0.7.0",
+    "@hpql/embedded-darwin-x64": "0.7.0",
+    "@hpql/embedded-linux-x64-gnu": "0.7.0",
+    "@hpql/embedded-linux-arm64-gnu": "0.7.0",
+    "@hpql/embedded-win32-x64-msvc": "0.7.0",
+    "@hpql/embedded-win32-arm64-msvc": "0.7.0"
+  },
+  "scripts": {
+    "build": "node scripts/build-native.mjs --release",
+    "build:debug": "node scripts/build-native.mjs",
+    "test": "node --test test/embedded.test.mjs",
+    "bench": "node bench/compare-sqlite.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

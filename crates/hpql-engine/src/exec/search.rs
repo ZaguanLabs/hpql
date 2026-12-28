@@ -137,7 +137,7 @@ pub(super) fn source(
         });
     }
     Ok(
-        select_best_index_plan(table, None, filters, &[], &[], None)?
+        select_best_index_plan(table, None, None, None, filters, &[], &[], None)?
             .unwrap_or(AccessPlan::FullScan),
     )
 }

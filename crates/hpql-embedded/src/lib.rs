@@ -7,10 +7,12 @@
 //!
 //! # Storage Modes
 //! - **Unencrypted local file** ([`Database::open_unencrypted`] / [`Encryption::None`]):
-//!   zero AEAD overhead for disposable local caches and developer tools (e.g. code indexers).
+//!   single-file block-compressed `PackedStorage` (`HPQLPK1`) with per-block/manifest/WAL CRC32C
+//!   checksums and crash-safe A/B superblocks — zero AEAD overhead for disposable local caches
+//!   and developer tools (e.g. code indexers).
 //! - **Encrypted local file** ([`Database::open_encrypted`], [`Database::open_with_passphrase`]):
-//!   authenticated `XChaCha20-Poly1305` page encryption (`HPQLENC2`) with crash-safe A/B
-//!   superblocks and per-file salted `Argon2id` passphrase derivation.
+//!   authenticated `XChaCha20-Poly1305` block encryption (`PackedStorage`, `HPQLPKE1`) with
+//!   crash-safe A/B superblocks and per-file salted `Argon2id` passphrase derivation.
 //! - **In-memory** ([`Database::in_memory`]): fast ephemeral database for tests and scratch work.
 
 mod value;
@@ -32,7 +34,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub use hpql_core::{ColumnDef, ColumnType, HpqlError as Error, Row, TableDef};
+pub use hpql_core::{ColumnDef, ColumnType, FulltextTokenizer, HpqlError as Error, Row, TableDef};
 pub use hpql_crypto::MasterKey as EncryptionKey;
 pub use hpql_engine::{
     FtsHit as FulltextHit, FtsQueryMode, FtsSearchOptions, Params as QueryParams,
@@ -96,13 +98,13 @@ impl std::fmt::Debug for SecretPassphrase {
 
 /// Encryption configuration for a local embedded HPQL database file.
 pub enum Encryption {
-    /// Store pages unencrypted using native `redb` file storage (fastest for local caches).
+    /// Store blocks unencrypted using single-file `PackedStorage` (`HPQLPK1` with CRC32C checksums; fastest for local caches).
     None,
-    /// Authenticated `XChaCha20-Poly1305` (`HPQLENC2`) using an explicit 256-bit [`MasterKey`].
+    /// Authenticated `XChaCha20-Poly1305` (`HPQLPKE1`) using an explicit 256-bit [`MasterKey`].
     Key(MasterKey),
-    /// Authenticated `HPQLENC2` reading a 32-byte key file from disk.
+    /// Authenticated `HPQLPKE1` reading a 32-byte key file from disk.
     KeyFile(PathBuf),
-    /// Authenticated `HPQLENC2` deriving a per-file 256-bit key via `Argon2id` from a passphrase.
+    /// Authenticated `HPQLPKE1` deriving a per-file 256-bit key via `Argon2id` from a passphrase.
     Passphrase(String),
 }
 
@@ -165,7 +167,7 @@ impl Default for OpenOptions {
 impl OpenOptions {
     /// Creates default embedded open options:
     /// - Unencrypted local file (`Encryption::None`)
-    /// - 4 MiB storage page cache & 4 MiB search cache
+    /// - 4 MiB `PackedStorage` block/row cache & 4 MiB search cache
     /// - [`Durability::Full`]
     /// - `strict_indexes = true`
     /// - database `"default"`
@@ -193,42 +195,42 @@ impl OpenOptions {
         self
     }
 
-    /// Disables encryption at rest (native unencrypted `redb` file storage).
+    /// Disables encryption at rest (single-file unencrypted `PackedStorage` `HPQLPK1` with CRC32C checksums).
     #[must_use]
     pub fn unencrypted(mut self) -> Self {
         self.encryption = Encryption::None;
         self
     }
 
-    /// Enables `HPQLENC2` authenticated encryption with an in-memory [`MasterKey`].
+    /// Enables `HPQLPKE1` authenticated encryption with an in-memory [`MasterKey`].
     #[must_use]
     pub fn encrypted_key(mut self, key: MasterKey) -> Self {
         self.encryption = Encryption::Key(key);
         self
     }
 
-    /// Enables `HPQLENC2` authenticated encryption reading a 32-byte key file from `path`.
+    /// Enables `HPQLPKE1` authenticated encryption reading a 32-byte key file from `path`.
     #[must_use]
     pub fn encrypted_key_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.encryption = Encryption::KeyFile(path.into());
         self
     }
 
-    /// Enables `HPQLENC2` authenticated encryption deriving a per-file key from `passphrase`.
+    /// Enables `HPQLPKE1` authenticated encryption deriving a per-file key from `passphrase`.
     #[must_use]
     pub fn encrypted_passphrase(mut self, passphrase: impl Into<String>) -> Self {
         self.encryption = Encryption::Passphrase(passphrase.into());
         self
     }
 
-    /// Sets the `redb` page cache size in bytes (default: 16 MiB).
+    /// Sets the `PackedStorage` block/row cache size in bytes (default: 4 MiB).
     #[must_use]
     pub const fn cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = bytes;
         self
     }
 
-    /// Sets the shared `SEARCH` scope/postings cache limit in bytes (default: 16 MiB).
+    /// Sets the shared `SEARCH` scope/postings cache limit in bytes (default: 4 MiB).
     #[must_use]
     pub const fn search_cache_bytes(mut self, bytes: usize) -> Self {
         self.search_cache_bytes = bytes;
@@ -739,12 +741,12 @@ impl Database {
         OpenOptions::new().unencrypted().open(path)
     }
 
-    /// Opens or creates an **encrypted** (`HPQLENC2`) local `.hpqldb` database using `key`.
+    /// Opens or creates an **encrypted** (`HPQLPKE1`) local `.hpqldb` database using `key`.
     pub fn open_encrypted(path: impl AsRef<Path>, key: &MasterKey) -> Result<Self, HpqlError> {
         OpenOptions::new().encrypted_key(key.duplicate()).open(path)
     }
 
-    /// Opens or creates an **encrypted** (`HPQLENC2`) database using a 32-byte key file.
+    /// Opens or creates an **encrypted** (`HPQLPKE1`) database using a 32-byte key file.
     pub fn open_with_key_file(
         path: impl AsRef<Path>,
         key_file: impl Into<PathBuf>,
@@ -752,7 +754,7 @@ impl Database {
         OpenOptions::new().encrypted_key_file(key_file).open(path)
     }
 
-    /// Opens or creates a **passphrase-protected** (`HPQLENC2` + `Argon2id`) local database.
+    /// Opens or creates a **passphrase-protected** (`HPQLPKE1` + `Argon2id`) local database.
     pub fn open_with_passphrase(
         path: impl AsRef<Path>,
         passphrase: impl Into<String>,
@@ -1635,6 +1637,187 @@ impl Database {
     pub fn compact(&self) -> Result<bool, HpqlError> {
         self.storage_ref()?.compact_in_place()
     }
+
+    /// Starts an owned (`'static + Send`) ACID transaction backed by `Arc<Database>`.
+    ///
+    /// Ideal for async worker pools and FFI/N-API bindings that cannot hold a borrowed
+    /// `&Database` across callback boundaries. Automatically rolls back on drop unless
+    /// [`OwnedEmbeddedTx::commit`] is called.
+    pub fn begin_transaction_owned(self: &Arc<Self>) -> Result<OwnedEmbeddedTx, HpqlError> {
+        let mut session = self.new_session();
+        self.engine()?.begin_tx_session(&mut session)?;
+        Ok(OwnedEmbeddedTx {
+            db: Arc::clone(self),
+            session,
+            finished: false,
+        })
+    }
+
+    /// Starts an owned (`'static + Send`) write transaction (with per-read OCC tracking
+    /// disabled) backed by `Arc<Database>`.
+    pub fn begin_write_transaction_owned(self: &Arc<Self>) -> Result<OwnedEmbeddedTx, HpqlError> {
+        let mut session = self.new_session();
+        self.engine()?.begin_write_tx_session(&mut session)?;
+        Ok(OwnedEmbeddedTx {
+            db: Arc::clone(self),
+            session,
+            finished: false,
+        })
+    }
+}
+
+/// Owned (`'static + Send`) ACID transaction handle created by
+/// [`Database::begin_transaction_owned`] or [`Database::begin_write_transaction_owned`].
+///
+/// Automatically rolls back on drop if not explicitly committed.
+pub struct OwnedEmbeddedTx {
+    db: Arc<Database>,
+    session: Session,
+    finished: bool,
+}
+
+impl std::fmt::Debug for OwnedEmbeddedTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedEmbeddedTx")
+            .field("database", &self.session.database)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OwnedEmbeddedTx {
+    fn drop(&mut self) {
+        if !self.finished
+            && self.session.in_transaction()
+            && let Ok(engine) = self.db.engine()
+        {
+            let _ = engine.rollback_tx_session(&mut self.session);
+            self.finished = true;
+        }
+    }
+}
+
+impl OwnedEmbeddedTx {
+    /// Executes a single HPQL statement inside this transaction.
+    pub fn execute(&mut self, statement: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
+        let engine = self.db.engine()?;
+        let res = engine.execute_str(&mut self.session, statement, params)?;
+        Ok(map_query_result(res))
+    }
+
+    /// Executes a pre-parsed [`PreparedStatement`] inside this transaction.
+    pub fn execute_prepared(
+        &mut self,
+        prepared: &PreparedStatement,
+        params: &Params,
+    ) -> Result<ExecOutcome, HpqlError> {
+        let engine = self.db.engine()?;
+        if let Some(compiled) = &prepared.compiled
+            && compiled.database() == self.session.database
+            && let Some((columns, rows, next_cursor)) =
+                engine.execute_compiled_get_in_session(&self.session, compiled, params)?
+        {
+            return Ok(ExecOutcome::Rows(Rows::new_shared(
+                columns,
+                rows,
+                next_cursor,
+                0,
+                None,
+            )));
+        }
+        let res = engine.execute(&mut self.session, &prepared.stmt, params)?;
+        Ok(map_query_result(res))
+    }
+
+    /// Executes a query statement inside this transaction and returns its [`Rows`].
+    pub fn query(&mut self, statement: &str, params: &Params) -> Result<Rows, HpqlError> {
+        self.execute(statement, params)?.into_rows()
+    }
+
+    /// Executes a pre-parsed query [`PreparedStatement`] inside this transaction.
+    pub fn query_prepared(
+        &mut self,
+        prepared: &PreparedStatement,
+        params: &Params,
+    ) -> Result<Rows, HpqlError> {
+        self.execute_prepared(prepared, params)?.into_rows()
+    }
+
+    /// Stages a positional bulk insert into this active transaction.
+    pub fn bulk_insert_positional(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<usize, HpqlError> {
+        self.db
+            .engine()?
+            .bulk_insert_positional_in_session(&mut self.session, table, rows)
+    }
+
+    /// Batch-updates specific columns on multiple rows by primary key inside this transaction.
+    pub fn bulk_update_by_pk(
+        &mut self,
+        table: &str,
+        set_cols: &[&str],
+        updates: Vec<(Value, Vec<Value>)>,
+    ) -> Result<usize, HpqlError> {
+        self.db
+            .engine()?
+            .bulk_update_by_pk_in_session(&mut self.session, table, set_cols, updates)
+    }
+
+    /// Establishes a named savepoint inside this transaction.
+    pub fn savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        if self.finished {
+            return Err(HpqlError::TransactionState("transaction already finished"));
+        }
+        self.db
+            .engine()?
+            .savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Releases a named savepoint (and any inner savepoints), keeping their staged writes
+    /// in the enclosing transaction.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        if self.finished {
+            return Err(HpqlError::TransactionState("transaction already finished"));
+        }
+        self.db
+            .engine()?
+            .release_savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Rolls back staged mutations made after the named savepoint, keeping the savepoint
+    /// active and retaining held row locks until outer commit/rollback.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        if self.finished {
+            return Err(HpqlError::TransactionState("transaction already finished"));
+        }
+        self.db
+            .engine()?
+            .rollback_to_savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Commits this transaction atomically.
+    pub fn commit(&mut self) -> Result<(), HpqlError> {
+        if self.finished {
+            return Err(HpqlError::TransactionState("transaction already finished"));
+        }
+        self.finished = true;
+        self.db.engine()?.commit_tx_session(&mut self.session)
+    }
+
+    /// Rolls back this transaction and discards staged writes.
+    pub fn rollback(&mut self) -> Result<(), HpqlError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if self.session.in_transaction() {
+            self.db.engine()?.rollback_tx_session(&mut self.session)?;
+        }
+        Ok(())
+    }
 }
 
 /// Active ACID transaction handle created by [`Database::transaction`].
@@ -1971,6 +2154,49 @@ impl EmbeddedTx<'_> {
             &params! { "request" => request.clone() },
         )?;
         extract_json_result(&rows)
+    }
+
+    /// Establishes a named savepoint inside this transaction.
+    ///
+    /// Reusing a savepoint name shadows the previous savepoint of the same name per SQL standard.
+    pub fn savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        self.engine.savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Releases a named savepoint and any inner savepoints, keeping their staged writes in
+    /// the enclosing transaction and freeing undo-log memory once no savepoints remain.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        self.engine
+            .release_savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Rolls back staged writes made after the named savepoint while keeping the savepoint
+    /// itself active and keeping acquired row locks until the outer transaction ends.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        self.engine
+            .rollback_to_savepoint_tx_session(&mut self.session, name)
+    }
+
+    /// Runs `f` inside a nested savepoint.
+    ///
+    /// Releases the savepoint when `f` returns `Ok`; rolls back to and releases the savepoint
+    /// when `f` returns `Err`.
+    pub fn with_savepoint<T, F>(&mut self, name: &str, f: F) -> Result<T, HpqlError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, HpqlError>,
+    {
+        self.savepoint(name)?;
+        match f(self) {
+            Ok(val) => {
+                self.release_savepoint(name)?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.rollback_to_savepoint(name);
+                let _ = self.release_savepoint(name);
+                Err(err)
+            }
+        }
     }
 
     fn commit(&mut self) -> Result<(), HpqlError> {

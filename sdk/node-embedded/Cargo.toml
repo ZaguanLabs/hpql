@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "hpql-node-embedded"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Node.js / TypeScript N-API bindings for hpql-embedded (@hpql/embedded)"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hpql-core = { path = "../../crates/hpql-core" }
+hpql-crypto = { path = "../../crates/hpql-crypto" }
+hpql-embedded = { path = "../../crates/hpql-embedded" }
+hpql-engine = { path = "../../crates/hpql-engine" }
+napi = { version = "3", default-features = false, features = ["napi8", "serde-json", "async"] }
+napi-derive = "3"
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

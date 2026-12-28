@@ -63,25 +63,30 @@ pub(crate) enum PosPred {
         negated: bool,
         values: Vec<Value>,
     },
+    ColTruthy(usize),
+    Const(Option<bool>),
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
 }
 
 impl PosPred {
     #[inline]
-    fn eval_value(&self, lhs: &Value) -> Result<bool, HpqlError> {
+    fn eval_atom_tribool(&self, lhs: &Value) -> Result<Option<bool>, HpqlError> {
         match self {
             Self::Bin { op, rhs, .. } => {
                 let out = eval_binary_values(lhs, *op, rhs)?;
-                Ok(is_truthy(&out))
+                Ok(crate::eval::as_tribool(&out))
             }
             Self::IsNull { negated, .. } => {
                 let is_null = matches!(lhs, Value::Null);
-                Ok(if *negated { !is_null } else { is_null })
+                Ok(Some(if *negated { !is_null } else { is_null }))
             }
             Self::InList {
                 negated, values, ..
             } => {
                 if matches!(lhs, Value::Null) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let mut saw_null = false;
                 for item in values {
@@ -90,31 +95,137 @@ impl PosPred {
                         continue;
                     }
                     if values_equal(lhs, item) {
-                        return Ok(!*negated);
+                        return Ok(Some(!*negated));
                     }
                 }
-                if *negated { Ok(!saw_null) } else { Ok(false) }
+                if saw_null {
+                    Ok(None)
+                } else {
+                    Ok(Some(*negated))
+                }
+            }
+            Self::ColTruthy(_) => Ok(crate::eval::as_tribool(lhs)),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn collect_cols(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Bin { col, .. }
+            | Self::IsNull { col, .. }
+            | Self::InList { col, .. }
+            | Self::ColTruthy(col) => {
+                if !out.contains(col) {
+                    out.push(*col);
+                }
+            }
+            Self::Const(_) => {}
+            Self::Not(inner) => inner.collect_cols(out),
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.collect_cols(out);
+                r.collect_cols(out);
+            }
+        }
+    }
+
+    pub(crate) fn references_any_col(&self, cols: &[usize]) -> bool {
+        match self {
+            Self::Bin { col, .. }
+            | Self::IsNull { col, .. }
+            | Self::InList { col, .. }
+            | Self::ColTruthy(col) => cols.contains(col),
+            Self::Const(_) => false,
+            Self::Not(inner) => inner.references_any_col(cols),
+            Self::And(l, r) | Self::Or(l, r) => {
+                l.references_any_col(cols) || r.references_any_col(cols)
+            }
+        }
+    }
+
+    fn eval_tribool_slice(&self, row: &[Value]) -> Result<Option<bool>, HpqlError> {
+        match self {
+            Self::Bin { col, .. }
+            | Self::IsNull { col, .. }
+            | Self::InList { col, .. }
+            | Self::ColTruthy(col) => {
+                let lhs = row.get(*col).unwrap_or(&Value::Null);
+                self.eval_atom_tribool(lhs)
+            }
+            Self::Const(v) => Ok(*v),
+            Self::Not(inner) => Ok(inner.eval_tribool_slice(row)?.map(|b| !b)),
+            Self::And(l, r) => {
+                let lv = l.eval_tribool_slice(row)?;
+                if lv == Some(false) {
+                    return Ok(Some(false));
+                }
+                let rv = r.eval_tribool_slice(row)?;
+                Ok(match (lv, rv) {
+                    (Some(true), Some(true)) => Some(true),
+                    (_, Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            Self::Or(l, r) => {
+                let lv = l.eval_tribool_slice(row)?;
+                if lv == Some(true) {
+                    return Ok(Some(true));
+                }
+                let rv = r.eval_tribool_slice(row)?;
+                Ok(match (lv, rv) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    fn eval_tribool_indexed(&self, view: &IndexedRowView<'_>) -> Result<Option<bool>, HpqlError> {
+        match self {
+            Self::Bin { col, .. }
+            | Self::IsNull { col, .. }
+            | Self::InList { col, .. }
+            | Self::ColTruthy(col) => {
+                let lhs = view.decode_col(*col)?;
+                self.eval_atom_tribool(&lhs)
+            }
+            Self::Const(v) => Ok(*v),
+            Self::Not(inner) => Ok(inner.eval_tribool_indexed(view)?.map(|b| !b)),
+            Self::And(l, r) => {
+                let lv = l.eval_tribool_indexed(view)?;
+                if lv == Some(false) {
+                    return Ok(Some(false));
+                }
+                let rv = r.eval_tribool_indexed(view)?;
+                Ok(match (lv, rv) {
+                    (Some(true), Some(true)) => Some(true),
+                    (_, Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            Self::Or(l, r) => {
+                let lv = l.eval_tribool_indexed(view)?;
+                if lv == Some(true) {
+                    return Ok(Some(true));
+                }
+                let rv = r.eval_tribool_indexed(view)?;
+                Ok(match (lv, rv) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
             }
         }
     }
 
     #[inline]
-    pub(crate) fn col(&self) -> usize {
-        match self {
-            Self::Bin { col, .. } | Self::IsNull { col, .. } | Self::InList { col, .. } => *col,
-        }
-    }
-
-    #[inline]
     fn eval_slice(&self, row: &[Value]) -> Result<bool, HpqlError> {
-        let lhs = row.get(self.col()).unwrap_or(&Value::Null);
-        self.eval_value(lhs)
+        Ok(self.eval_tribool_slice(row)? == Some(true))
     }
 
     #[inline]
     fn eval_indexed(&self, view: &IndexedRowView<'_>) -> Result<bool, HpqlError> {
-        let lhs = view.decode_col(self.col())?;
-        self.eval_value(&lhs)
+        Ok(self.eval_tribool_indexed(view)? == Some(true))
     }
 }
 
@@ -1348,13 +1459,273 @@ fn compile_count_star_column(q: &GetQuery) -> Option<String> {
     Some(alias.clone().unwrap_or_else(|| "count".to_owned()))
 }
 
-fn partial_index_non_null_col(tbl: &TableDef, where_sql: &str) -> Option<usize> {
-    let trimmed = where_sql.trim();
-    let rest = trimmed
-        .strip_suffix("IS NOT NULL")
-        .or_else(|| trimmed.strip_suffix("is not null"))?;
-    let cname = rest.trim().trim_matches('`');
-    tbl.columns.iter().position(|c| c.name == cname)
+fn flip_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::LtEq => BinOp::GtEq,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::GtEq => BinOp::LtEq,
+        other => other,
+    }
+}
+
+fn parse_const_literal(expr: &Expr) -> Option<Value> {
+    match parse_const_or_param(expr)? {
+        ConstOrParam::Const(v) => Some(v),
+        ConstOrParam::Param(_) => None,
+    }
+}
+
+/// Compiles a deterministic row-local partial index `WHERE` predicate into a zero-`RowMap`
+/// positional [`PosPred`] tree. Supports `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS NULL`,
+/// `IS NOT NULL`, `IN (...)`, `NOT IN (...)`, `BETWEEN`, `AND`, `OR`, `NOT`, bare boolean
+/// columns, and literal constants; rejects subqueries, `$params`, unknown columns, and
+/// non-deterministic expressions.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn compile_partial_where(tbl: &TableDef, expr: &Expr) -> Result<PosPred, HpqlError> {
+    match expr {
+        Expr::Bool(b) => Ok(PosPred::Const(Some(*b))),
+        Expr::Null => Ok(PosPred::Const(None)),
+        Expr::Col(col) => {
+            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "partial index WHERE references unknown column `{}` on `{}`",
+                    col.name, tbl.name
+                ))
+            })?;
+            Ok(PosPred::ColTruthy(idx))
+        }
+        Expr::Not(inner) => Ok(PosPred::Not(Box::new(compile_partial_where(tbl, inner)?))),
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => Ok(PosPred::And(
+            Box::new(compile_partial_where(tbl, left)?),
+            Box::new(compile_partial_where(tbl, right)?),
+        )),
+        Expr::Binary {
+            left,
+            op: BinOp::Or,
+            right,
+        } => Ok(PosPred::Or(
+            Box::new(compile_partial_where(tbl, left)?),
+            Box::new(compile_partial_where(tbl, right)?),
+        )),
+        Expr::Binary { left, op, right }
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
+            ) =>
+        {
+            if let Expr::Col(col) = left.as_ref()
+                && let Some(rhs) = parse_const_literal(right)
+            {
+                let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "partial index WHERE references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+                return Ok(PosPred::Bin {
+                    col: idx,
+                    op: *op,
+                    rhs,
+                });
+            }
+            if let Expr::Col(col) = right.as_ref()
+                && let Some(lhs) = parse_const_literal(left)
+            {
+                let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "partial index WHERE references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+                return Ok(PosPred::Bin {
+                    col: idx,
+                    op: flip_cmp(*op),
+                    rhs: lhs,
+                });
+            }
+            Err(HpqlError::Storage(format!(
+                "partial index WHERE comparison on `{}` must compare a table column against a literal constant",
+                tbl.name
+            )))
+        }
+        Expr::IsNull { expr, negated } => {
+            let Expr::Col(col) = expr.as_ref() else {
+                return Err(HpqlError::Storage(format!(
+                    "partial index WHERE IS [NOT] NULL on `{}` requires a column reference",
+                    tbl.name
+                )));
+            };
+            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "partial index WHERE references unknown column `{}` on `{}`",
+                    col.name, tbl.name
+                ))
+            })?;
+            Ok(PosPred::IsNull {
+                col: idx,
+                negated: *negated,
+            })
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let Expr::Col(col) = expr.as_ref() else {
+                return Err(HpqlError::Storage(format!(
+                    "partial index WHERE IN on `{}` requires a column reference",
+                    tbl.name
+                )));
+            };
+            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "partial index WHERE references unknown column `{}` on `{}`",
+                    col.name, tbl.name
+                ))
+            })?;
+            let mut values = Vec::with_capacity(list.len());
+            for item in list {
+                let Some(v) = parse_const_literal(item) else {
+                    return Err(HpqlError::Storage(format!(
+                        "partial index WHERE IN list on `{}` requires literal constants",
+                        tbl.name
+                    )));
+                };
+                values.push(v);
+            }
+            Ok(PosPred::InList {
+                col: idx,
+                negated: *negated,
+                values,
+            })
+        }
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
+            let Expr::Col(col) = &args[0] else {
+                return Err(HpqlError::Storage(format!(
+                    "partial index WHERE BETWEEN on `{}` requires a column reference",
+                    tbl.name
+                )));
+            };
+            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "partial index WHERE references unknown column `{}` on `{}`",
+                    col.name, tbl.name
+                ))
+            })?;
+            let (Some(lo), Some(hi)) =
+                (parse_const_literal(&args[1]), parse_const_literal(&args[2]))
+            else {
+                return Err(HpqlError::Storage(format!(
+                    "partial index WHERE BETWEEN on `{}` requires literal bounds",
+                    tbl.name
+                )));
+            };
+            Ok(PosPred::And(
+                Box::new(PosPred::Bin {
+                    col: idx,
+                    op: BinOp::GtEq,
+                    rhs: lo,
+                }),
+                Box::new(PosPred::Bin {
+                    col: idx,
+                    op: BinOp::LtEq,
+                    rhs: hi,
+                }),
+            ))
+        }
+        _ => Err(HpqlError::Storage(format!(
+            "unsupported partial index WHERE expression on `{}` (only deterministic column predicates over literal constants are allowed)",
+            tbl.name
+        ))),
+    }
+}
+
+fn pred_template_to_const_expr(tbl: &TableDef, pred: &PredTemplate) -> Option<Expr> {
+    let val_to_expr = |v: &Value| -> Option<Expr> {
+        match v {
+            Value::Null => Some(Expr::Null),
+            Value::Bool(b) => Some(Expr::Bool(*b)),
+            Value::I32(n) => Some(Expr::Int(i64::from(*n))),
+            Value::I64(n) => Some(Expr::Int(*n)),
+            Value::F64(f) => Some(Expr::Float(*f)),
+            Value::Str(s) => Some(Expr::Str(s.clone())),
+            _ => None,
+        }
+    };
+    let col_expr = |col: usize| -> Expr {
+        Expr::Col(hpql_lang::ast::ColRef {
+            qualifier: None,
+            name: tbl.columns[col].name.clone(),
+        })
+    };
+    match pred {
+        PredTemplate::Bin {
+            col,
+            op,
+            rhs: ConstOrParam::Const(v),
+        } => Some(Expr::Binary {
+            left: Box::new(col_expr(*col)),
+            op: *op,
+            right: Box::new(val_to_expr(v)?),
+        }),
+        PredTemplate::Bin {
+            rhs: ConstOrParam::Param(_),
+            ..
+        } => None,
+        PredTemplate::IsNull { col, negated } => Some(Expr::IsNull {
+            expr: Box::new(col_expr(*col)),
+            negated: *negated,
+        }),
+        PredTemplate::InList {
+            col,
+            negated,
+            values,
+        } => {
+            let mut list = Vec::with_capacity(values.len());
+            for cp in values {
+                let ConstOrParam::Const(v) = cp else {
+                    return None;
+                };
+                list.push(val_to_expr(v)?);
+            }
+            Some(Expr::InList {
+                expr: Box::new(col_expr(*col)),
+                list,
+                negated: *negated,
+            })
+        }
+    }
+}
+
+fn extract_count_eq(tbl: &TableDef, q: &GetQuery, expr: &Expr) -> Option<(usize, ConstOrParam)> {
+    let Expr::Binary {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    if let Expr::Col(col) = left.as_ref()
+        && let Some(rhs) = parse_const_or_param(right)
+    {
+        return col_pos(tbl, q, col).map(|idx| (idx, rhs));
+    }
+    if let Expr::Col(col) = right.as_ref()
+        && let Some(lhs) = parse_const_or_param(left)
+    {
+        return col_pos(tbl, q, col).map(|idx| (idx, lhs));
+    }
+    None
 }
 
 type TrailingRangeSpec = (usize, SortOrder, Vec<(BinOp, ConstOrParam)>);
@@ -1894,6 +2265,8 @@ impl Engine {
             return Ok(None);
         };
         if q.derived.is_some()
+            || !q.ctes.is_empty()
+            || !q.set_ops.is_empty()
             || !q.joins.is_empty()
             || !q.group_by.is_empty()
             || q.having.is_some()
@@ -1901,6 +2274,7 @@ impl Engine {
             || q.for_update
             || q.after.is_some()
             || q.near.is_some()
+            || super::has_window_functions(&q.select)
             || q.filter.as_ref().is_some_and(expr_has_subquery)
         {
             return Ok(None);
@@ -1940,36 +2314,31 @@ impl Engine {
                     limit: q.limit,
                 }));
             }
-            let mut preds = Vec::new();
-            if let Some(filter) = &q.filter
-                && !compile_pred_templates(&tbl, q, filter, &mut preds)
-            {
-                return Ok(None);
-            }
+            let filter = q.filter.as_ref().expect("filter is_some");
+            let mut q_conj = Vec::new();
+            super::collect_and_conjuncts(filter, &mut q_conj);
             let mut eq_map: Vec<(usize, ConstOrParam)> = Vec::new();
-            for p in &preds {
-                if let PredTemplate::Bin {
-                    col,
-                    op: BinOp::Eq,
-                    rhs,
-                } = p
-                {
-                    eq_map.push((*col, rhs.clone()));
+            for c in &q_conj {
+                if let Some(eq) = extract_count_eq(&tbl, q, c) {
+                    eq_map.push(eq);
                 }
             }
             let mut best: Option<CountCandidate> = None;
             for idx in Self::all_indexes(&tbl) {
-                if !super::filter_implies_partial_index(q.filter.as_ref(), idx.where_sql.as_deref())
-                {
+                if !super::filter_implies_partial_index(
+                    q.filter.as_ref(),
+                    idx.where_sql.as_deref(),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                ) {
                     continue;
                 }
-                let partial_col = match idx.where_sql.as_deref() {
-                    Some(w) => {
-                        let Some(c) = partial_index_non_null_col(&tbl, w) else {
-                            continue;
-                        };
-                        Some(c)
-                    }
+                let idx_where_expr = match idx.where_sql.as_deref() {
+                    Some(w) => match super::cached_partial_where_expr(w) {
+                        Ok(expr) => Some(expr),
+                        Err(_) => continue,
+                    },
                     None => None,
                 };
                 let mut prefix_exprs = Vec::new();
@@ -1986,36 +2355,37 @@ impl Engine {
                         break;
                     }
                 }
-                if prefix_exprs.is_empty() && partial_col.is_none() {
+                if prefix_exprs.is_empty() && idx_where_expr.is_none() {
                     continue;
                 }
-                // Verify 100% of WHERE conjuncts are covered by `(prefix_cols, partial_col)`
+                // Verify 100% of WHERE conjuncts are covered by `(prefix_cols, idx_where_expr)`
                 // and no prefix column is constrained by conflicting duplicate equalities.
                 let mut eq_hits = vec![0usize; prefix_cols.len()];
                 let mut all_covered = true;
-                for p in &preds {
-                    match p {
-                        PredTemplate::Bin {
-                            col, op: BinOp::Eq, ..
-                        } => {
-                            if let Some(pos) = prefix_cols.iter().position(|c| c == col) {
-                                eq_hits[pos] += 1;
-                                if eq_hits[pos] > 1 {
-                                    all_covered = false;
-                                    break;
-                                }
-                            } else {
-                                all_covered = false;
-                                break;
-                            }
-                        }
-                        PredTemplate::IsNull { col, negated: true }
-                            if Some(*col) == partial_col => {}
-                        _ => {
+                for c in &q_conj {
+                    if let Some((col, _)) = extract_count_eq(&tbl, q, c)
+                        && let Some(pos) = prefix_cols.iter().position(|p| *p == col)
+                    {
+                        eq_hits[pos] += 1;
+                        if eq_hits[pos] > 1 {
                             all_covered = false;
                             break;
                         }
+                        continue;
                     }
+                    if let Some(iw) = idx_where_expr.as_deref()
+                        && super::partial_index_implies_expr(
+                            iw,
+                            c,
+                            &tbl.name,
+                            q.alias.as_deref(),
+                            None,
+                        )
+                    {
+                        continue;
+                    }
+                    all_covered = false;
+                    break;
                 }
                 if !all_covered {
                     continue;
@@ -2024,7 +2394,7 @@ impl Engine {
                 // (fewest INCLUDE and key columns = more keys packed per 16 KiB block).
                 let rank = (
                     prefix_exprs.len(),
-                    partial_col.is_some(),
+                    idx_where_expr.is_some(),
                     std::cmp::Reverse(idx.include.len()),
                     std::cmp::Reverse(idx.columns.len()),
                 );
@@ -2049,7 +2419,7 @@ impl Engine {
                 access,
                 columns: Arc::from(vec![count_col]),
                 proj_indices: Vec::new(),
-                preds,
+                preds: Vec::new(),
                 order: Vec::new(),
                 pk_idx,
                 offset: q.offset.unwrap_or_default(),
@@ -2072,6 +2442,9 @@ impl Engine {
         let Some(pk_idx) = tbl.columns.iter().position(|c| c.primary_key) else {
             return Ok(None);
         };
+        if tbl.is_composite_pk() {
+            return Ok(None);
+        }
 
         // Extract equality and range predicates on columns to select PK or best secondary index once.
         let mut eq_map: Vec<(usize, ConstOrParam)> = Vec::new();
@@ -2114,10 +2487,19 @@ impl Engine {
             let all_indexes = Self::all_indexes(&tbl);
             let mut best: Option<(usize, bool, bool, bool, bool, CompiledAccess)> = None;
             for idx in &all_indexes {
-                if !super::filter_implies_partial_index(q.filter.as_ref(), idx.where_sql.as_deref())
-                {
+                if !super::filter_implies_partial_index(
+                    q.filter.as_ref(),
+                    idx.where_sql.as_deref(),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                ) {
                     continue;
                 }
+                let idx_where_expr = idx
+                    .where_sql
+                    .as_deref()
+                    .and_then(|w| super::cached_partial_where_expr(w).ok());
                 let mut prefix_exprs = Vec::new();
                 let mut prefix_cols = Vec::new();
                 let mut trailing_range: Option<TrailingRangeSpec> = None;
@@ -2188,14 +2570,23 @@ impl Engine {
                 let residual_preds: Vec<PredTemplate> = preds
                     .iter()
                     .filter(|p| {
-                        !matches!(
+                        if matches!(
                             p,
                             PredTemplate::Bin {
                                 col,
                                 op: BinOp::Eq,
                                 ..
                             } if prefix_cols.contains(col)
-                        )
+                        ) {
+                            return false;
+                        }
+                        if let Some(iw) = idx_where_expr.as_deref()
+                            && let Some(expr) = pred_template_to_const_expr(&tbl, p)
+                            && super::partial_index_implies_expr(iw, &expr, &tbl.name, None, None)
+                        {
+                            return false;
+                        }
+                        true
                     })
                     .cloned()
                     .collect();
@@ -3754,7 +4145,8 @@ impl Engine {
                 | AccessPlan::IndexRangeScan { .. }
                 | AccessPlan::IndexMultiScan { .. }
                 | AccessPlan::FullScan
-        ) {
+        ) || tbl.is_composite_pk()
+        {
             return Ok(None);
         }
 

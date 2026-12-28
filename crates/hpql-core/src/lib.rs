@@ -197,13 +197,28 @@ pub struct VectorIndexDef {
     pub metric: VectorMetric,
 }
 
-/// Persistent code-aware full-text (BM25F) index definition.
+/// Tokenizer used by a persistent `FULLTEXT INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FulltextTokenizer {
+    /// Code-aware identifier/word tokenizer (`camelCase`, `PascalCase`, `snake_case`, Unicode alphanumerics).
+    #[default]
+    Code,
+    /// Case- and diacritic-folded 3-character sliding-window trigram tokenizer for substring search.
+    Trigram,
+    /// Hybrid CJK bigram + Latin/code tokenizer matching Chinese, Japanese, and Korean without whitespace.
+    UnicodeCjk,
+}
+
+/// Persistent full-text (BM25F) index definition.
 ///
 /// Weights are stored in tenths (`10` = weight `1.0`, `80` = weight `8.0`) to keep `Eq`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FulltextIndexDef {
     pub name: String,
     pub columns: Vec<(String, u16)>,
+    #[serde(default)]
+    pub tokenizer: FulltextTokenizer,
 }
 
 /// Index / query sort direction.
@@ -218,11 +233,61 @@ pub enum SortOrder {
 pub struct TableDef {
     pub name: String,
     pub columns: Vec<ColumnDef>,
+    /// Ordered primary key column names (supports both single-column and composite PKs).
+    /// When empty (e.g. legacy catalog records), falls back to columns with `primary_key == true`.
+    #[serde(default)]
+    pub primary_key_columns: Vec<String>,
     pub indexes: Vec<IndexDef>,
     pub vector_indexes: Vec<VectorIndexDef>,
     #[serde(default)]
     pub fulltext_indexes: Vec<FulltextIndexDef>,
     pub ttl_column: Option<String>,
+}
+
+impl TableDef {
+    /// Returns the ordered primary key column names for this table.
+    #[must_use]
+    pub fn pk_column_names(&self) -> Vec<&str> {
+        if !self.primary_key_columns.is_empty() {
+            return self
+                .primary_key_columns
+                .iter()
+                .map(String::as_str)
+                .collect();
+        }
+        self.columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// Returns the ordered column indices of the primary key in `self.columns`.
+    #[must_use]
+    pub fn pk_col_indices(&self) -> Vec<usize> {
+        if !self.primary_key_columns.is_empty() {
+            return self
+                .primary_key_columns
+                .iter()
+                .filter_map(|name| self.columns.iter().position(|c| &c.name == name))
+                .collect();
+        }
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.primary_key.then_some(i))
+            .collect()
+    }
+
+    /// Returns `true` when this table has a multi-column composite primary key.
+    #[must_use]
+    pub fn is_composite_pk(&self) -> bool {
+        if self.primary_key_columns.is_empty() {
+            self.columns.iter().filter(|c| c.primary_key).count() > 1
+        } else {
+            self.primary_key_columns.len() > 1
+        }
+    }
 }
 
 /// A single row of typed HPQL values.

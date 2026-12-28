@@ -66,12 +66,19 @@ const SB_ENC_SEALED_LEN: usize = hpql_crypto::NONCE_LEN + SB_PLAIN_LEN + 16;
 
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MEM_FLUSH_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on uncheckpointed WAL bytes before forcing a memtable flush, even when
+/// hot-key in-place overwrites keep distinct `mem_bytes` below `DEFAULT_MEM_FLUSH_BYTES`.
+const DEFAULT_WAL_FLUSH_BYTES: u64 = 16 * 1024 * 1024;
 /// Default ceiling before automatic size-tiered L0→L1 minor compaction triggers on file-backed stores.
 const DEFAULT_MINOR_COMPACT_SEGMENTS: usize = 32;
 /// Maximum number of segments merged in a single minor-compaction pass.
 const MAX_MINOR_COMPACT_RUN: usize = 32;
 /// Minimum file size before space-amplification (>1.5x live bytes) triggers full in-place reclamation.
 const FULL_RECLAIM_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum dead (WAL + superseded segment) bytes before OLTP auto-reclaim runs when >= 3 segments exist.
+const DEFAULT_DEAD_RECLAIM_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum retained capacity of the reusable WAL frame scratch buffer between commits.
+const MAX_RETAINED_WAL_BUF_CAP: usize = 256 * 1024;
 
 const PAGE_DOMAIN: &[u8] = b"hpql-packed-v1-blocks";
 const SB_DOMAIN: &[u8] = b"hpql-packed-v1-superblock";
@@ -149,6 +156,15 @@ struct StorageView {
     segments: SegmentList,
     read_seq: u64,
     file_epoch: u64,
+    active_views: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for StorageView {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.active_views {
+            counter.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 enum DataSegPlan<'a> {
@@ -890,6 +906,23 @@ impl MemVersions {
     fn overwrite_single(&mut self, seq: u64, val: Option<Box<[u8]>>) {
         *self = Self::Single(seq, val);
     }
+
+    /// Overwrites all historical versions with a single latest version and returns the
+    /// previously accounted value/version bytes (excluding the single key's base `key.len() + 32`).
+    fn overwrite_single_returning_old_bytes(&mut self, seq: u64, val: Option<Box<[u8]>>) -> usize {
+        let old_bytes = match self {
+            Self::Single(_, old) => old.as_ref().map_or(0, |b| b.len()),
+            Self::Multi(versions) => {
+                let vals: usize = versions
+                    .iter()
+                    .map(|(_, v)| v.as_ref().map_or(0, |b| b.len()))
+                    .sum();
+                vals.saturating_add(versions.len().saturating_sub(1).saturating_mul(32))
+            }
+        };
+        *self = Self::Single(seq, val);
+        old_bytes
+    }
 }
 
 type VersionedTable = BTreeMap<Box<[u8]>, MemVersions>;
@@ -923,17 +956,36 @@ impl MutableState {
         versions.get_at(read_seq)
     }
 
-    fn apply_mem_op(&mut self, table: &str, key: Vec<u8>, value: Option<Vec<u8>>, seq: u64) {
-        let added = key.len() + value.as_ref().map_or(0, Vec::len) + 32;
+    fn apply_mem_op(
+        &mut self,
+        table: &str,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+        seq: u64,
+        can_overwrite: bool,
+    ) {
+        let val_len = value.as_ref().map_or(0, Vec::len);
         let tbl = self.mem.entry(table.to_owned()).or_default();
-        let kbox = key.into_boxed_slice();
-        let vbox = value.map(Vec::into_boxed_slice);
-        if let Some(versions) = tbl.get_mut(&kbox) {
-            versions.push(seq, vbox);
+        if let Some(versions) = tbl.get_mut(key.as_slice()) {
+            let vbox = value.map(Vec::into_boxed_slice);
+            if can_overwrite {
+                let old_bytes = versions.overwrite_single_returning_old_bytes(seq, vbox);
+                self.mem_bytes = self
+                    .mem_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(val_len);
+            } else {
+                versions.push(seq, vbox);
+                self.mem_bytes = self.mem_bytes.saturating_add(val_len + 32);
+            }
         } else {
-            tbl.insert(kbox, MemVersions::Single(seq, vbox));
+            let added = key.len() + val_len + 32;
+            tbl.insert(
+                key.into_boxed_slice(),
+                MemVersions::Single(seq, value.map(Vec::into_boxed_slice)),
+            );
+            self.mem_bytes = self.mem_bytes.saturating_add(added);
         }
-        self.mem_bytes = self.mem_bytes.saturating_add(added);
     }
 
     /// Startup WAL replay helper: no concurrent readers exist yet, so overwrite the single
@@ -962,8 +1014,9 @@ struct PackedInner {
     cache: BlockCache,
     row_cache: RowCache,
     state: RwLock<MutableState>,
-    write_mu: Mutex<()>,
+    write_mu: Mutex<Vec<u8>>,
     commit_seq: Arc<AtomicU64>,
+    active_views: Arc<AtomicUsize>,
     mem_empty: AtomicBool,
     durability: AtomicU8,
     defer_manifest: AtomicBool,
@@ -3312,7 +3365,11 @@ impl PackedInner {
     /// WAL buffer and redundant `MemTable` insertion + immediate flush copy.
     /// Caller MUST hold `self.write_mu`.
     #[allow(clippy::too_many_lines)]
-    fn commit_grouped_ops_locked(&self, grouped: GroupedWalOps) -> Result<(), HpqlError> {
+    fn commit_grouped_ops_locked(
+        &self,
+        grouped: GroupedWalOps,
+        wal_buf: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
         if grouped.is_empty() {
             return Ok(());
         }
@@ -3352,51 +3409,61 @@ impl PackedInner {
             (Arc::clone(&guard.store), guard.wal_end)
         };
 
-        let frame = if self.cipher.is_none() {
-            // Unencrypted fast path: encode WAL2 header + flags + CRC32C + ops into ONE buffer
-            // with zero intermediate copies!
-            let mut est = 21 + grouped.len() * 32;
+        wal_buf.clear();
+        if self.cipher.is_none() {
+            // Unencrypted fast path: encode WAL2 header + flags + CRC32C + ops into the reusable
+            // scratch buffer with exact pre-sizing and zero per-commit heap allocations!
+            let mut est = 25 + grouped.len() * 16;
             for (t, ops) in &grouped {
-                est += t.len() + ops.len() * 48;
+                est += t.len();
+                for (k, v) in ops {
+                    est += k.len() + v.as_ref().map_or(0, Vec::len) + 16;
+                }
             }
-            let mut f = Vec::with_capacity(est);
-            f.extend_from_slice(WAL_MAGIC_V2);
-            f.extend_from_slice(&0u32.to_le_bytes()); // sealed_len placeholder
-            f.extend_from_slice(&next_seq.to_le_bytes());
-            f.push(0x00u8); // FLAG_RAW
-            f.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
-            Self::encode_wal_grouped_into(&grouped, &mut f);
-            let sealed_len = u32::try_from(f.len() - 16)
+            if wal_buf.capacity() < est {
+                wal_buf.reserve(est - wal_buf.len());
+            }
+            wal_buf.extend_from_slice(WAL_MAGIC_V2);
+            wal_buf.extend_from_slice(&0u32.to_le_bytes()); // sealed_len placeholder
+            wal_buf.extend_from_slice(&next_seq.to_le_bytes());
+            wal_buf.push(0x00u8); // FLAG_RAW
+            wal_buf.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+            Self::encode_wal_grouped_into(&grouped, wal_buf);
+            let sealed_len = u32::try_from(wal_buf.len() - 16)
                 .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
-            f[4..8].copy_from_slice(&sealed_len.to_le_bytes());
+            wal_buf[4..8].copy_from_slice(&sealed_len.to_le_bytes());
             let mut crc = crc32fast::Hasher::new();
             crc.update(&[0x00u8]);
             crc.update(&(wal_offset + 16).to_le_bytes());
-            crc.update(&f[21..]);
-            f[17..21].copy_from_slice(&crc.finalize().to_le_bytes());
-            f
+            crc.update(&wal_buf[21..]);
+            wal_buf[17..21].copy_from_slice(&crc.finalize().to_le_bytes());
         } else {
             let raw_ops = Self::encode_wal_grouped(&grouped);
             let sealed = seal_raw_uncompressed(&raw_ops, wal_offset + 16, self.cipher.as_ref())?;
             let sealed_len = u32::try_from(sealed.len())
                 .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
-            let mut f = Vec::with_capacity(16 + sealed.len());
-            f.extend_from_slice(WAL_MAGIC_V2);
-            f.extend_from_slice(&sealed_len.to_le_bytes());
-            f.extend_from_slice(&next_seq.to_le_bytes());
-            f.extend_from_slice(&sealed);
-            f
-        };
+            let needed = 16 + sealed.len();
+            if wal_buf.capacity() < needed {
+                wal_buf.reserve(needed);
+            }
+            wal_buf.extend_from_slice(WAL_MAGIC_V2);
+            wal_buf.extend_from_slice(&sealed_len.to_le_bytes());
+            wal_buf.extend_from_slice(&next_seq.to_le_bytes());
+            wal_buf.extend_from_slice(&sealed);
+        }
 
-        let frame_len = frame.len() as u64;
-        let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
+        let frame_len = wal_buf.len() as u64;
+        let write_res = store.write_all_at(wal_offset, wal_buf).and_then(|()| {
             if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
                 store.sync_data()
             } else {
                 Ok(())
             }
         });
-        drop(frame);
+        wal_buf.clear();
+        if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
+            wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
+        }
         if let Err(e) = write_res {
             self.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
@@ -3407,26 +3474,41 @@ impl PackedInner {
                 .state
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            let mut added_bytes = 0usize;
+            let state = &mut *guard;
+            // Safe to overwrite superseded MVCC history in place when zero snapshots/views exist.
+            let can_overwrite = self.active_views.load(Ordering::Acquire) == 0;
             for (table, ops) in grouped {
-                let tbl_map = guard.mem.entry(table).or_default();
+                let tbl_map = state.mem.entry(table).or_default();
                 for (key, val) in ops {
-                    added_bytes = added_bytes
-                        .saturating_add(key.len() + val.as_ref().map_or(0, Vec::len) + 32);
-                    let kbox = key.into_boxed_slice();
-                    let vbox = val.map(Vec::into_boxed_slice);
-                    if let Some(versions) = tbl_map.get_mut(&kbox) {
-                        versions.push(next_seq, vbox);
+                    let val_len = val.as_ref().map_or(0, Vec::len);
+                    if let Some(versions) = tbl_map.get_mut(key.as_slice()) {
+                        let vbox = val.map(Vec::into_boxed_slice);
+                        if can_overwrite {
+                            let old_bytes =
+                                versions.overwrite_single_returning_old_bytes(next_seq, vbox);
+                            state.mem_bytes = state
+                                .mem_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(val_len);
+                        } else {
+                            versions.push(next_seq, vbox);
+                            state.mem_bytes = state.mem_bytes.saturating_add(val_len + 32);
+                        }
                     } else {
-                        tbl_map.insert(kbox, MemVersions::Single(next_seq, vbox));
+                        let added = key.len() + val_len + 32;
+                        tbl_map.insert(
+                            key.into_boxed_slice(),
+                            MemVersions::Single(next_seq, val.map(Vec::into_boxed_slice)),
+                        );
+                        state.mem_bytes = state.mem_bytes.saturating_add(added);
                     }
                 }
             }
-            guard.mem_bytes = guard.mem_bytes.saturating_add(added_bytes);
-            guard.wal_end = wal_offset + frame_len;
+            state.wal_end = wal_offset + frame_len;
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
-            guard.mem_bytes >= self.mem_flush_bytes
+            state.mem_bytes >= self.mem_flush_bytes
+                || state.wal_end.saturating_sub(state.data_end) >= DEFAULT_WAL_FLUSH_BYTES
         };
 
         if should_flush {
@@ -3484,13 +3566,15 @@ impl PackedInner {
                 .state
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let can_overwrite = self.active_views.load(Ordering::Acquire) == 0;
             for (table, key, val) in ops {
-                guard.apply_mem_op(&table, key, val, next_seq);
+                guard.apply_mem_op(&table, key, val, next_seq, can_overwrite);
             }
             guard.wal_end = wal_offset + frame_len;
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
             guard.mem_bytes >= self.mem_flush_bytes
+                || guard.wal_end.saturating_sub(guard.data_end) >= DEFAULT_WAL_FLUSH_BYTES
         };
 
         if should_flush {
@@ -3522,6 +3606,7 @@ impl PackedInner {
                 segments: Arc::clone(&guard.segments),
                 read_seq: cur_seq,
                 file_epoch: guard.file_epoch,
+                active_views: None,
             }
         };
         let reads = tx
@@ -3823,6 +3908,7 @@ impl ReadView for PackedSnapshot {
         &'a self,
         table: &'a str,
     ) -> Result<Option<Box<dyn PointLookupCursor + 'a>>, HpqlError> {
+        self.inner.active_views.fetch_add(1, Ordering::AcqRel);
         Ok(Some(Box::new(PackedPointCursor::new(
             Arc::clone(&self.inner),
             StorageView {
@@ -3830,6 +3916,7 @@ impl ReadView for PackedSnapshot {
                 segments: Arc::clone(&self.view.segments),
                 read_seq: self.view.read_seq,
                 file_epoch: self.view.file_epoch,
+                active_views: Some(Arc::clone(&self.inner.active_views)),
             },
             table,
         ))))
@@ -4414,7 +4501,7 @@ impl PackedStorage {
             return Ok(());
         };
         if self.inner.path.is_some() {
-            let (seg_count, live_bytes, base_bytes) = {
+            let (seg_count, live_bytes, base_bytes, file_len) = {
                 let guard = self
                     .inner
                     .state
@@ -4426,7 +4513,8 @@ impl PackedStorage {
                     .map(|s| s.data_bytes)
                     .fold(0u64, u64::saturating_add);
                 let base = segs.first().map_or(0, |s| s.data_bytes);
-                (segs.len(), live, base)
+                let flen = guard.wal_end;
+                (segs.len(), live, base, flen)
             };
             // When many uncompacted segments accumulate at once (e.g. after a multi-chunk
             // deferred-manifest BulkLoader::finish()) without a dominant base segment, jump
@@ -4435,6 +4523,14 @@ impl PackedStorage {
             if seg_count > threshold.saturating_add(MAX_MINOR_COMPACT_RUN)
                 && base_bytes.saturating_mul(2) < live_bytes
             {
+                let _ = self.compact_in_place()?;
+                return Ok(());
+            }
+            // Sustained OLTP in-place updates leave dead WAL + superseded segment bytes behind
+            // on each flush. Reclaim early once dead bytes exceed max(50% live, 32 MiB) across
+            // >= 3 segments, capping disk amplification and shrinking compaction merge pauses.
+            let dead_bytes = file_len.saturating_sub(live_bytes);
+            if seg_count >= 3 && dead_bytes >= (live_bytes / 2).max(DEFAULT_DEAD_RECLAIM_BYTES) {
                 let _ = self.compact_in_place()?;
                 return Ok(());
             }
@@ -5455,9 +5551,7 @@ impl PackedStorage {
             .map_err(|e| HpqlError::Storage(format!("compact manifest write failed: {e}")))?;
         let new_data_end = manifest_offset + u64::from(manifest_len);
 
-        dst_store
-            .sync_data()
-            .map_err(|e| HpqlError::Storage(format!("compact data sync failed: {e}")))?;
+        let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
 
         let next_slot = old_slot ^ 1;
         let next_gen = old_gen.saturating_add(1).max(2);
@@ -5476,9 +5570,11 @@ impl PackedStorage {
         dst_store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("compact superblock write failed: {e}")))?;
-        dst_store
-            .sync_all()
-            .map_err(|e| HpqlError::Storage(format!("compact sync failed: {e}")))?;
+        if durability != Durability::None {
+            dst_store
+                .sync_all()
+                .map_err(|e| HpqlError::Storage(format!("compact sync failed: {e}")))?;
+        }
         let new_len = dst_store
             .len()
             .map_err(|e| HpqlError::Storage(format!("compact len failed: {e}")))?;
@@ -5486,7 +5582,8 @@ impl PackedStorage {
         std::fs::rename(&tmp_path, path)
             .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
         #[cfg(unix)]
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        if durability != Durability::None
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
             && let Ok(dir) = File::open(parent)
         {
             let _ = dir.sync_all();
@@ -5648,8 +5745,9 @@ impl PackedStorage {
                 data_end: DATA_START_OFFSET,
                 wal_end: DATA_START_OFFSET,
             }),
-            write_mu: Mutex::new(()),
+            write_mu: Mutex::new(Vec::new()),
             commit_seq: Arc::new(AtomicU64::new(0)),
+            active_views: Arc::new(AtomicUsize::new(0)),
             mem_empty: AtomicBool::new(true),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
@@ -5943,8 +6041,9 @@ impl PackedStorage {
             cache: BlockCache::new(block_cache_bytes),
             row_cache: RowCache::new(row_cache_bytes),
             state: RwLock::new(state),
-            write_mu: Mutex::new(()),
+            write_mu: Mutex::new(Vec::new()),
             commit_seq: Arc::new(AtomicU64::new(commit_seq)),
+            active_views: Arc::new(AtomicUsize::new(0)),
             mem_empty: AtomicBool::new(mem_empty),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
@@ -5960,12 +6059,14 @@ impl PackedStorage {
             .state
             .read()
             .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        self.inner.active_views.fetch_add(1, Ordering::AcqRel);
         let read_seq = self.inner.commit_seq.load(Ordering::Acquire);
         Ok(StorageView {
             store: Arc::clone(&guard.store),
             segments: Arc::clone(&guard.segments),
             read_seq,
             file_epoch: guard.file_epoch,
+            active_views: Some(Arc::clone(&self.inner.active_views)),
         })
     }
 }
@@ -6423,14 +6524,17 @@ impl StorageEngine for PackedStorage {
         }
         self.require_writable()?;
         {
-            let _w = self
+            let mut wal_buf = self
                 .inner
                 .write_mu
                 .lock()
                 .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
             self.inner.validate_tx_locked(&mut tx)?;
-            let total_bytes: usize = tx
-                .changes
+            let changes = std::mem::take(&mut tx.changes);
+            // Release this transaction's own pinned StorageView before applying writes so
+            // single-writer OLTP commits can overwrite hot keys in-place in MemTable.
+            drop(tx);
+            let total_bytes: usize = changes
                 .iter()
                 .map(|(t, st)| t.len() + st.approx_bytes())
                 .sum();
@@ -6444,8 +6548,8 @@ impl StorageEngine for PackedStorage {
                 if !self.inner.mem_empty.load(Ordering::Acquire) {
                     self.inner.flush_mem_locked()?;
                 }
-                let mut tables_input: TableEntriesInput = Vec::with_capacity(tx.changes.len());
-                for (table, staged) in tx.changes {
+                let mut tables_input: TableEntriesInput = Vec::with_capacity(changes.len());
+                for (table, staged) in changes {
                     let flat = staged.into_flat()?;
                     if !flat.is_empty() {
                         tables_input.push((table, TableEntries::FlatChanges(flat)));
@@ -6456,14 +6560,15 @@ impl StorageEngine for PackedStorage {
                         .write_segment_locked(tables_input, false, next_seq)?;
                 }
             } else {
-                let mut grouped = Vec::with_capacity(tx.changes.len());
-                for (table, staged) in tx.changes {
+                let mut grouped = Vec::with_capacity(changes.len());
+                for (table, staged) in changes {
                     let ops = staged.into_vec_ops();
                     if !ops.is_empty() {
                         grouped.push((table, ops));
                     }
                 }
-                self.inner.commit_grouped_ops_locked(grouped)?;
+                self.inner
+                    .commit_grouped_ops_locked(grouped, &mut wal_buf)?;
             }
         }
         self.maybe_auto_compact()
@@ -6959,6 +7064,78 @@ mod tests {
             matches!(dup, Err(HpqlError::Storage(ref m)) if m.contains("database is already open in another process")),
             "expected exclusive writer conflict, got {dup:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oltp_inplace_memtable_overwrite_preserves_mvcc_and_bounds_mem_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = PackedStorage::in_memory()?;
+
+        // 1. With no active concurrent readers, repeated in-place updates overwrite the single
+        //    MemVersions slot instead of growing mem_bytes linearly with commit count.
+        let payload = vec![b'x'; 512];
+        for i in 0..500_u32 {
+            let mut tx = store.begin_transaction()?;
+            let mut val = payload.clone();
+            val[..4].copy_from_slice(&i.to_le_bytes());
+            tx.stage(vec![BatchOp::Put {
+                table: "t".to_owned(),
+                key: b"hot".to_vec(),
+                value: val,
+            }])?;
+            store.commit(tx)?;
+        }
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert!(
+                guard.mem_bytes < 4_096,
+                "expected bounded mem_bytes for 500 in-place updates, got {}",
+                guard.mem_bytes
+            );
+            let tbl = guard.mem.get("t").unwrap();
+            assert!(matches!(
+                tbl.get(&b"hot"[..]),
+                Some(MemVersions::Single(_, _))
+            ));
+        }
+
+        // 2. While another transaction holds a pinned snapshot, writes MUST retain MVCC history
+        //    so the pinned snapshot continues seeing its pre-commit value.
+        let snap_tx = store.begin_transaction()?;
+        let before = snap_tx.get("t", b"hot")?.unwrap();
+        assert_eq!(&before[..4], &499_u32.to_le_bytes());
+
+        let mut writer_tx = store.begin_transaction()?;
+        writer_tx.stage(vec![BatchOp::Put {
+            table: "t".to_owned(),
+            key: b"hot".to_vec(),
+            value: b"newer_value".to_vec(),
+        }])?;
+        store.commit(writer_tx)?;
+
+        // Pinned transaction still sees the old value; fresh reads see the new value.
+        assert_eq!(snap_tx.get("t", b"hot")?, Some(before));
+        assert_eq!(store.get("t", b"hot")?, Some(b"newer_value".to_vec()));
+
+        // After the pinned snapshot drops, the next update reclaims historical versions.
+        drop(snap_tx);
+        let mut final_tx = store.begin_transaction()?;
+        final_tx.stage(vec![BatchOp::Put {
+            table: "t".to_owned(),
+            key: b"hot".to_vec(),
+            value: b"final_val".to_vec(),
+        }])?;
+        store.commit(final_tx)?;
+        {
+            let guard = store.inner.state.read().unwrap();
+            let tbl = guard.mem.get("t").unwrap();
+            assert!(matches!(
+                tbl.get(&b"hot"[..]),
+                Some(MemVersions::Single(_, _))
+            ));
+        }
+        assert_eq!(store.get("t", b"hot")?, Some(b"final_val".to_vec()));
         Ok(())
     }
 }

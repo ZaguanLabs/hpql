@@ -9,7 +9,9 @@ use std::io::Write as IoWrite;
 
 use anyhow::{Result, bail};
 use hpql_client::Client;
-use hpql_core::{ColumnType, FkAction, Row, SortOrder, TableDef, Value, VectorMetric};
+use hpql_core::{
+    ColumnType, FkAction, FulltextTokenizer, Row, SortOrder, TableDef, Value, VectorMetric,
+};
 use hpql_engine::{Engine, RowMap};
 use hpql_wire::QueryResponse;
 
@@ -479,18 +481,20 @@ fn topo_sort_tables(tables: &BTreeMap<String, TableDef>) -> Vec<&TableDef> {
     ordered
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_table_ddl(tbl: &TableDef) -> Result<String> {
     validate_dump_ident(&tbl.name)?;
     let mut out = String::new();
     let _ = writeln!(out, "TABLE IF NOT EXISTS `{}` {{", tbl.name);
     let mut items = Vec::new();
 
+    let is_composite_pk = tbl.is_composite_pk();
     for col in &tbl.columns {
         validate_dump_ident(&col.name)?;
         let ty = format_col_type(&col.col_type);
         let null_mark = if col.nullable { "?" } else { "" };
         let mut line = format!("  `{}` {ty}{null_mark}", col.name);
-        if col.primary_key {
+        if col.primary_key && !is_composite_pk {
             line.push_str(" PRIMARY KEY");
         }
         if col.auto_increment {
@@ -499,7 +503,7 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
         if let Some(default) = &col.default_value {
             let _ = write!(line, " DEFAULT {}", default.literal());
         }
-        if col.unique && !col.primary_key {
+        if col.unique && (!col.primary_key || is_composite_pk) {
             line.push_str(" UNIQUE");
         }
         if let Some(fk) = &col.foreign_key {
@@ -515,6 +519,15 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
             );
         }
         items.push(line);
+    }
+
+    if is_composite_pk {
+        let mut pk_parts = Vec::new();
+        for pk_col in tbl.pk_column_names() {
+            validate_dump_ident(pk_col)?;
+            pk_parts.push(format!("`{pk_col}`"));
+        }
+        items.push(format!("  PRIMARY KEY ({})", pk_parts.join(", ")));
     }
 
     for idx in &tbl.indexes {
@@ -542,6 +555,33 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
         items.push(format!(
             "  VECTOR INDEX `{}` (`{}`) USING HNSW METRIC {metric}",
             vidx.name, vidx.column
+        ));
+    }
+
+    for fidx in &tbl.fulltext_indexes {
+        validate_dump_ident(&fidx.name)?;
+        let mut cols = Vec::with_capacity(fidx.columns.len());
+        for (c, weight_tenths) in &fidx.columns {
+            validate_dump_ident(c)?;
+            if *weight_tenths % 10 == 0 {
+                cols.push(format!("`{c}` WEIGHT {}", weight_tenths / 10));
+            } else {
+                cols.push(format!(
+                    "`{c}` WEIGHT {}.{}",
+                    weight_tenths / 10,
+                    weight_tenths % 10
+                ));
+            }
+        }
+        let tok_clause = match fidx.tokenizer {
+            FulltextTokenizer::Trigram => " TOKENIZER trigram",
+            FulltextTokenizer::UnicodeCjk => " TOKENIZER unicode_cjk",
+            _ => "",
+        };
+        items.push(format!(
+            "  FULLTEXT INDEX `{}` ({}){tok_clause}",
+            fidx.name,
+            cols.join(", ")
         ));
     }
 

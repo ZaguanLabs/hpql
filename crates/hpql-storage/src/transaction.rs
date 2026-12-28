@@ -412,6 +412,22 @@ impl<'a> Iterator for StagedRangeIter<'a> {
 
 type Changes = BTreeMap<String, StagedTable>;
 
+struct UndoEntry {
+    table: String,
+    key: Vec<u8>,
+    /// Prior `delta` value for `(table, key)`:
+    /// - `None` if the key was absent from `delta` (rollback removes it, exposing `flat`/`snapshot`).
+    /// - `Some(v)` if the key was present in `delta` with staged value `v`.
+    #[allow(clippy::option_option)]
+    prev_delta: Option<Option<Vec<u8>>>,
+}
+
+#[derive(Default)]
+struct SavepointLog {
+    stack: Vec<(String, usize)>,
+    undo: Vec<UndoEntry>,
+}
+
 pub struct Transaction {
     pub(crate) snapshot: Box<dyn ReadView>,
     pub(crate) reads: Mutex<ReadSet>,
@@ -419,12 +435,14 @@ pub struct Transaction {
     pub(crate) revision: Option<(Arc<AtomicU64>, u64)>,
     pub(crate) track_write_reads: bool,
     pub(crate) track_reads: bool,
+    savepoints: Option<Box<SavepointLog>>,
 }
 
 impl std::fmt::Debug for Transaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Transaction")
             .field("modified_tables", &self.changes.len())
+            .field("savepoints", &self.savepoint_depth())
             .finish_non_exhaustive()
     }
 }
@@ -443,7 +461,108 @@ impl Transaction {
             revision: None,
             track_write_reads: true,
             track_reads: true,
+            savepoints: None,
         }
+    }
+
+    /// Establishes a named savepoint at the current point in the transaction.
+    ///
+    /// Reusing an existing savepoint name shadows the previous one per SQL standard.
+    pub fn savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        if name.is_empty() {
+            return Err(HpqlError::TransactionState(
+                "savepoint name cannot be empty",
+            ));
+        }
+        retain(64 + name.len())?;
+        let log = self
+            .savepoints
+            .get_or_insert_with(|| Box::new(SavepointLog::default()));
+        let undo_len = log.undo.len();
+        log.stack.push((name.to_owned(), undo_len));
+        Ok(())
+    }
+
+    /// Reverts all staged mutations made after the most recent savepoint matching `name`.
+    ///
+    /// The target savepoint remains active (and may be rolled back to again), while any
+    /// inner savepoints created after it are discarded.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        let Some(log) = self.savepoints.as_mut() else {
+            return Err(HpqlError::TransactionState("unknown savepoint"));
+        };
+        let Some(pos) = log
+            .stack
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(HpqlError::TransactionState("unknown savepoint"));
+        };
+        let target_undo_len = log.stack[pos].1;
+        while log.undo.len() > target_undo_len {
+            let Some(entry) = log.undo.pop() else {
+                break;
+            };
+            if let Some(staged) = self.changes.get_mut(&entry.table) {
+                match entry.prev_delta {
+                    None => {
+                        staged.delta.remove(&entry.key);
+                    }
+                    Some(prev_val) => {
+                        if let Some(slot) = staged.delta.get_mut(&entry.key) {
+                            slot.value = prev_val;
+                        } else {
+                            let bytes = prev_val.as_ref().map_or(0, Vec::capacity);
+                            staged.delta.insert(
+                                entry.key,
+                                Change {
+                                    value: prev_val,
+                                    reserved: bytes,
+                                },
+                            );
+                        }
+                    }
+                }
+                if staged.delta.is_empty() && staged.flat.is_empty() {
+                    self.changes.remove(&entry.table);
+                }
+            }
+        }
+        log.stack.truncate(pos + 1);
+        Ok(())
+    }
+
+    /// Releases the most recent savepoint matching `name` and any inner savepoints, keeping
+    /// their staged mutations in the enclosing transaction and freeing undo-log memory once
+    /// no active savepoints remain.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), HpqlError> {
+        let Some(log) = self.savepoints.as_mut() else {
+            return Err(HpqlError::TransactionState("unknown savepoint"));
+        };
+        let Some(pos) = log
+            .stack
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(HpqlError::TransactionState("unknown savepoint"));
+        };
+        log.stack.truncate(pos);
+        if log.stack.is_empty() {
+            self.savepoints = None;
+        }
+        Ok(())
+    }
+
+    /// Returns the number of currently active savepoints on this transaction.
+    #[must_use]
+    pub fn savepoint_depth(&self) -> usize {
+        self.savepoints.as_ref().map_or(0, |log| log.stack.len())
+    }
+
+    /// Returns the number of retained undo-log entries for active savepoints.
+    #[must_use]
+    pub fn undo_log_len(&self) -> usize {
+        self.savepoints.as_ref().map_or(0, |log| log.undo.len())
     }
 
     /// Disables per-read OCC dependency tracking for exclusive/single-writer transactions.
@@ -521,7 +640,7 @@ impl Transaction {
         if batch.is_empty() {
             return Ok(());
         }
-        if !self.track_write_reads && !hpql_core::budget::is_active() {
+        if !self.track_write_reads && !hpql_core::budget::is_active() && self.savepoints.is_none() {
             return self
                 .changes
                 .entry(table)
@@ -547,6 +666,19 @@ impl Transaction {
             return Ok(());
         }
         if !self.track_write_reads && !hpql_core::budget::is_active() {
+            if let Some(log) = self.savepoints.as_mut() {
+                let staged = self.changes.entry(table.clone()).or_default();
+                for (key, value) in ops {
+                    let prev_delta = staged.delta.get(&key).map(|c| c.value.clone());
+                    log.undo.push(UndoEntry {
+                        table: table.clone(),
+                        key: key.clone(),
+                        prev_delta,
+                    });
+                    staged.insert_delta(key, value);
+                }
+                return Ok(());
+            }
             let staged = self.changes.entry(table).or_default();
             if ops.len() >= FLAT_MIN_BATCH {
                 let est_bytes: usize = ops
@@ -587,7 +719,9 @@ impl Transaction {
         self.stage(batch)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        let track_undo = self.savepoints.is_some();
         // Fast single-pass path when no memory budget is active and the storage backend
         // validates `tx.changes` directly on conflict (e.g., `PackedStorage`).
         if !self.track_write_reads && !hpql_core::budget::is_active() {
@@ -597,11 +731,25 @@ impl Transaction {
                     BatchOp::Delete { table, key } => (table, key, None),
                 };
                 let bytes = value.as_ref().map_or(0, Vec::capacity);
-                let tbl_map = &mut self.changes.entry(table).or_default().delta;
+                let tbl_map = &mut self.changes.entry(table.clone()).or_default().delta;
                 if let Some(slot) = tbl_map.get_mut(&key) {
+                    if let Some(log) = self.savepoints.as_mut() {
+                        log.undo.push(UndoEntry {
+                            table,
+                            key,
+                            prev_delta: Some(slot.value.clone()),
+                        });
+                    }
                     slot.reserved = slot.reserved.max(bytes);
                     slot.value = value;
                 } else {
+                    if let Some(log) = self.savepoints.as_mut() {
+                        log.undo.push(UndoEntry {
+                            table,
+                            key: key.clone(),
+                            prev_delta: None,
+                        });
+                    }
                     tbl_map.insert(
                         key,
                         Change {
@@ -631,6 +779,24 @@ impl Transaction {
                 }
                 BatchOp::Delete { table, key } => (table.as_str(), key.as_slice(), 0),
             };
+            if track_undo {
+                let prev_bytes =
+                    pending_reserved
+                        .get(&(table, key))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.changes
+                                .get(table)
+                                .and_then(|rows| rows.delta.get(key))
+                                .and_then(|slot| slot.value.as_ref().map(Vec::len))
+                                .unwrap_or(0)
+                        });
+                total_retain = total_retain
+                    .saturating_add(96)
+                    .saturating_add(table.len())
+                    .saturating_add(key.len())
+                    .saturating_add(prev_bytes);
+            }
             if let Some(prev) = pending_reserved.get_mut(&(table, key)) {
                 total_retain = total_retain.saturating_add(bytes.saturating_sub(*prev));
                 *prev = (*prev).max(bytes);
@@ -670,12 +836,26 @@ impl Transaction {
                 .get_mut(&table)
                 .and_then(|rows| rows.delta.get_mut(&key))
             {
+                if let Some(log) = self.savepoints.as_mut() {
+                    log.undo.push(UndoEntry {
+                        table,
+                        key,
+                        prev_delta: Some(slot.value.clone()),
+                    });
+                }
                 slot.reserved = slot.reserved.max(bytes);
                 slot.value = value;
                 continue;
             }
             if self.track_reads {
                 reads.insert_key_unbudgeted(table.clone(), key.clone());
+            }
+            if let Some(log) = self.savepoints.as_mut() {
+                log.undo.push(UndoEntry {
+                    table: table.clone(),
+                    key: key.clone(),
+                    prev_delta: None,
+                });
             }
             self.changes.entry(table).or_default().delta.insert(
                 key,
@@ -1125,5 +1305,81 @@ impl ReadView for Transaction {
 
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {
         self.scan_prefix(table, &[])
+    }
+}
+
+#[cfg(test)]
+mod savepoint_tests {
+    use super::*;
+    use crate::{PackedStorage, StorageEngine};
+
+    #[test]
+    fn savepoint_rollback_shadowing_flat_override_and_release_frees_undo() {
+        let store = PackedStorage::in_memory().unwrap();
+        let mut tx = store.begin_transaction().unwrap();
+        tx.track_write_reads = false;
+
+        // Stage a flat batch before any savepoint (64+ entries -> enters `flat`).
+        let mut init_ops = Vec::new();
+        for i in 0u32..70 {
+            init_ops.push((format!("k{i:03}").into_bytes(), Some(b"v0".to_vec())));
+        }
+        tx.stage_table("t".to_owned(), init_ops).unwrap();
+        assert_eq!(tx.savepoint_depth(), 0);
+        assert_eq!(tx.undo_log_len(), 0);
+
+        tx.savepoint("sp1").unwrap();
+        // Overwrite a key in `flat`, delete another, insert a brand new key.
+        tx.stage_table(
+            "t".to_owned(),
+            vec![
+                (b"k001".to_vec(), Some(b"v1".to_vec())),
+                (b"k002".to_vec(), None),
+                (b"k999".to_vec(), Some(b"new".to_vec())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(tx.get("t", b"k002").unwrap(), None);
+        assert_eq!(tx.get("t", b"k999").unwrap(), Some(b"new".to_vec()));
+        assert_eq!(tx.undo_log_len(), 3);
+
+        // Nested savepoint shadowing the same name `sp1`.
+        tx.savepoint("sp1").unwrap();
+        tx.stage_table(
+            "t".to_owned(),
+            vec![(b"k001".to_vec(), Some(b"v2".to_vec()))],
+        )
+        .unwrap();
+        assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"v2".to_vec()));
+
+        // Rollback to inner `sp1` restores v1, keeping outer `sp1` changes intact.
+        tx.rollback_to_savepoint("sp1").unwrap();
+        assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(tx.get("t", b"k999").unwrap(), Some(b"new".to_vec()));
+
+        // Release inner `sp1` pops it, exposing outer `sp1`!
+        tx.release_savepoint("sp1").unwrap();
+        assert_eq!(tx.savepoint_depth(), 1);
+
+        // Rollback to outer `sp1` restores pre-savepoint `flat` values and drops `k999`!
+        tx.rollback_to_savepoint("sp1").unwrap();
+        assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"v0".to_vec()));
+        assert_eq!(tx.get("t", b"k002").unwrap(), Some(b"v0".to_vec()));
+        assert_eq!(tx.get("t", b"k999").unwrap(), None);
+        assert_eq!(tx.undo_log_len(), 0);
+
+        // Reuse `sp1` (it stays active after rollback), then release -> frees undo log.
+        tx.stage_table(
+            "t".to_owned(),
+            vec![(b"k001".to_vec(), Some(b"final".to_vec()))],
+        )
+        .unwrap();
+        assert_eq!(tx.undo_log_len(), 1);
+        tx.release_savepoint("sp1").unwrap();
+        assert_eq!(tx.savepoint_depth(), 0);
+        assert_eq!(tx.undo_log_len(), 0);
+        assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"final".to_vec()));
+        assert!(tx.release_savepoint("sp1").is_err());
     }
 }

@@ -11,9 +11,14 @@ Use one connection for the entire transaction. A connection can own one open tra
 ```hpql
 BEGIN;
 PUT items {id: 1, n: 10}, {id: 2, n: 20};
+SAVEPOINT sp1;
 UPDATE items WHERE id = 1 SET n = n + 1;
+ROLLBACK TO SAVEPOINT sp1;
+RELEASE SAVEPOINT sp1;
 COMMIT;
 ```
+
+Nested savepoints (`SAVEPOINT <name>`, `RELEASE [SAVEPOINT] <name>`, and `ROLLBACK [WORK] TO [SAVEPOINT] <name>`) revert staged row, index, full-text, and vector mutations back to the named savepoint while keeping the savepoint itself active (and discarding inner savepoints created after it). Reusing a savepoint name shadows the earlier savepoint per SQL standard. Acquired row locks remain held until the enclosing `COMMIT` or `ROLLBACK`. Releasing the outermost savepoint frees its undo-log memory.
 
 Writers take row locks. At commit the storage writer checks the keys and ranges that the transaction used against the current database, including writes already accepted in the same commit group. A change to a scanned range can cause a conflict even when it would leave the final query result unchanged. A full table scan can therefore cause a conflict on any change in the table.
 
@@ -59,6 +64,6 @@ The encrypted storage backend takes an exclusive file lock for the lifetime of t
 
 ## Compatibility
 
-Upgrade the server before the MySQL bridge. The bridge translates a multi-row INSERT to a single multi-row PUT. Use explicit BEGIN or START TRANSACTION. The bridge rejects disabling autocommit and unsupported savepoint commands. The remote MariaDB dump command reads all source pages on a single connection inside a transaction. This requires a server with snapshot support.
+Upgrade the server before the MySQL bridge. The bridge translates a multi-row INSERT to a single multi-row PUT and translates `SAVEPOINT`, `RELEASE [SAVEPOINT]`, and `ROLLBACK [WORK] TO [SAVEPOINT]` into native HPQL. Use explicit BEGIN or START TRANSACTION. The bridge rejects disabling autocommit and unsupported transaction controls (`ROLLBACK AND CHAIN`, `START TRANSACTION READ ONLY`, `XA`). The remote MariaDB dump command reads all source pages on a single connection inside a transaction. This requires a server with snapshot support.
 
 Embedded Rust callers should keep one owned `Session` per connection. Drop the session to abandon a transaction. `Session` no longer implements `Clone`. Custom storage backends implement `ReadView`, `StorageEngine::begin_transaction` and `StorageEngine::commit`. The parsed `PutQuery` now stores field blocks in `rows`.

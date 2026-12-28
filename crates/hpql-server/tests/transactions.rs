@@ -393,3 +393,63 @@ async fn read_only_wire_tx_blocks_subquery_for_update() {
     drop(client);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn wire_transaction_supports_nested_savepoints_and_recovery() {
+    let db = database();
+    let (mut client, task) = connect(db.clone()).await;
+    let id = begin(&mut client, 0).await;
+
+    exchange(&mut client, query(id, INSERT), Opcode::ResultSet).await;
+    exchange(&mut client, query(id, "SAVEPOINT sp1;"), Opcode::ResultSet).await;
+    exchange(
+        &mut client,
+        query(id, "PUT tests {id: 2, n: 20};"),
+        Opcode::ResultSet,
+    )
+    .await;
+    // Duplicate PK fails inside savepoint, then ROLLBACK TO SAVEPOINT recovers the tx!
+    exchange(&mut client, query(id, INSERT), Opcode::Error).await;
+    exchange(
+        &mut client,
+        query(id, "ROLLBACK TO SAVEPOINT sp1;"),
+        Opcode::ResultSet,
+    )
+    .await;
+    exchange(
+        &mut client,
+        query(id, "PUT tests {id: 3, n: 30};"),
+        Opcode::ResultSet,
+    )
+    .await;
+    exchange(
+        &mut client,
+        query(id, "RELEASE SAVEPOINT sp1;"),
+        Opcode::ResultSet,
+    )
+    .await;
+    exchange(
+        &mut client,
+        control(Opcode::TxCommit, &id.to_le_bytes()),
+        Opcode::TxOk,
+    )
+    .await;
+
+    drop(client);
+    task.await.unwrap();
+
+    // Row 1 and Row 3 persisted; Row 2 was rolled back to sp1.
+    let res = db
+        .execute_str(
+            &mut Session::default(),
+            "GET tests SCAN ORDER BY id ASC SELECT id;",
+            &HashMap::new(),
+        )
+        .unwrap();
+    let hpql_engine::QueryResult::Rows { rows, .. } = res else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values[0], hpql_core::Value::I64(1));
+    assert_eq!(rows[1].values[0], hpql_core::Value::I64(3));
+}

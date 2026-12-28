@@ -992,12 +992,13 @@ fn bug2_fulltext_index_validates_primary_key_type() -> Result<(), Box<dyn std::e
     let db = Database::in_memory()?;
     let err = db
         .execute(
-            "TABLE bad_fts { id str PRIMARY KEY, body str, FULLTEXT INDEX fts_body (body WEIGHT 1) };",
+            "TABLE bad_fts { id bytes PRIMARY KEY, body str, FULLTEXT INDEX fts_body (body WEIGHT 1) };",
             &params! {},
         )
-        .expect_err("FULLTEXT INDEX on str PK must be rejected at DDL time");
+        .expect_err("FULLTEXT INDEX on bytes PK must be rejected at DDL time");
     assert!(
-        err.to_string().contains("i32 or i64 primary key"),
+        err.to_string()
+            .contains("i32, i64, uuid, uuid7, or str primary key"),
         "unexpected error: {err}"
     );
 
@@ -1013,6 +1014,7 @@ fn bug2_fulltext_index_validates_primary_key_type() -> Result<(), Box<dyn std::e
     let hits = db.fts_search("good_fts", "fts_body", "parse", 5)?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].rowid, 7);
+    assert_eq!(hits[0].pk, Value::I32(7));
     Ok(())
 }
 
@@ -3913,6 +3915,1140 @@ fn bug11_fr20_fr21_boundary_recovery_streaming_commit_and_parallel_bulk()
             &params! {},
         )?,
         Some("resolved_fn".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue1_fts_non_int_pks_trigram_and_unicode_cjk() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("fts_issue1.hpqldb");
+
+    let u1 = uuid::Uuid::now_v7();
+    let u2 = uuid::Uuid::now_v7();
+    let u3 = uuid::Uuid::now_v7();
+
+    {
+        let db = OpenOptions::new().unencrypted().open(&db_path)?;
+
+        // 1. uuid7 PK + trigram substring tokenizer (case- & diacritic-folded)
+        db.execute_batch(
+            "
+            TABLE messages {
+                id uuid7 PRIMARY KEY,
+                channel str,
+                body str,
+                FULLTEXT INDEX idx_msg_tri (body WEIGHT 1) TOKENIZER trigram
+            };
+            TABLE docs {
+                slug str PRIMARY KEY,
+                title str,
+                body str,
+                FULLTEXT INDEX idx_doc_cjk (title WEIGHT 4, body WEIGHT 1) TOKENIZER unicode_cjk
+            };
+            ",
+        )?;
+
+        // BulkLoader + PUT + UPDATE + DELETE on uuid7 PK trigram index
+        let mut loader = db.bulk_loader();
+        loader.push(
+            "messages",
+            vec![
+                Value::Uuid(u1),
+                Value::Str("dev".into()),
+                Value::Str(
+                    "Deploy https://api.example.com/v2/auth_token to Café naïve Über".into(),
+                ),
+            ],
+        );
+        loader.push(
+            "messages",
+            vec![
+                Value::Uuid(u2),
+                Value::Str("ops".into()),
+                Value::Str("Check Kubernetes pod logs for connection_reset errors".into()),
+            ],
+        );
+        loader.finish()?;
+
+        db.execute(
+            "PUT messages { id: $id, channel: 'dev', body: 'Temporary draft message' };",
+            &params! { "id" => u3 },
+        )?;
+
+        // Substring with slashes/punctuation + case/diacritic folding
+        let url_hits = db.fts_search("messages", "idx_msg_tri", "v2/auth_tok", 10)?;
+        assert_eq!(url_hits.len(), 1);
+        assert_eq!(url_hits[0].pk, Value::Uuid(u1));
+
+        let accent_hits = db.fts_search("messages", "idx_msg_tri", "cafe naive uber", 10)?;
+        assert_eq!(accent_hits.len(), 1);
+        assert_eq!(accent_hits[0].pk, Value::Uuid(u1));
+
+        let mid_hits = db.fts_search("messages", "idx_msg_tri", "bernet", 10)?;
+        assert_eq!(mid_hits.len(), 1);
+        assert_eq!(mid_hits[0].pk, Value::Uuid(u2));
+
+        // fts_search_rows with filter pushdown on uuid7 PK
+        let (row_hits, rows) = db.fts_search_rows(
+            "messages",
+            "idx_msg_tri",
+            "auth_token",
+            FtsSearchOptions::new(5),
+            Some("channel = $c"),
+            &params! { "c" => "dev" },
+            &["id", "channel"],
+        )?;
+        assert_eq!(row_hits.len(), 1);
+        assert_eq!(row_hits[0].pk, Value::Uuid(u1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap().get::<String>("channel")?, "dev");
+
+        // Update + delete keep trigram postings in sync
+        db.execute(
+            "UPDATE messages WHERE id = $id SET body = 'Replaced final_payload_xyz';",
+            &params! { "id" => u3 },
+        )?;
+        assert!(
+            db.fts_search("messages", "idx_msg_tri", "Temporary", 5)?
+                .is_empty()
+        );
+        assert_eq!(
+            db.fts_search("messages", "idx_msg_tri", "payload_xyz", 5)?[0].pk,
+            Value::Uuid(u3)
+        );
+        db.execute("DELETE messages WHERE id = $id;", &params! { "id" => u3 })?;
+        assert!(
+            db.fts_search("messages", "idx_msg_tri", "payload_xyz", 5)?
+                .is_empty()
+        );
+
+        // 2. str PK + unicode_cjk tokenizer (Chinese, Japanese, Korean, and hybrid Latin+CJK)
+        db.execute(
+            "PUT docs { slug: 'zh-db', title: '高性能数据库引擎', body: '支持全文检索与压缩存储' };",
+            &params! {},
+        )?;
+        db.execute(
+            "PUT docs { slug: 'ja-rust', title: 'Rustでデータベース構築', body: '東京大学での分散システム研究' };",
+            &params! {},
+        )?;
+        db.execute(
+            "PUT docs { slug: 'ko-search', title: '데이터베이스 검색', body: '한국어 바이그램 토크나이저' };",
+            &params! {},
+        )?;
+
+        // Chinese query without whitespace delimiters
+        let zh = db.fts_search("docs", "idx_doc_cjk", "数据库", 5)?;
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].pk, Value::Str("zh-db".into()));
+
+        // Japanese + hybrid Latin query
+        let ja = db.fts_search("docs", "idx_doc_cjk", "rust データベース", 5)?;
+        assert_eq!(ja.len(), 1);
+        assert_eq!(ja[0].pk, Value::Str("ja-rust".into()));
+
+        let ja_uni = db.fts_search("docs", "idx_doc_cjk", "東京大学", 5)?;
+        assert_eq!(ja_uni.len(), 1);
+        assert_eq!(ja_uni[0].pk, Value::Str("ja-rust".into()));
+
+        // Korean query
+        let ko = db.fts_search("docs", "idx_doc_cjk", "바이그램", 5)?;
+        assert_eq!(ko.len(), 1);
+        assert_eq!(ko[0].pk, Value::Str("ko-search".into()));
+
+        // fts_search_rows on str PK
+        let (ko_hits, ko_rows) = db.fts_search_rows(
+            "docs",
+            "idx_doc_cjk",
+            "데이터베이스",
+            FtsSearchOptions::new(5),
+            None,
+            &params! {},
+            &["slug", "title"],
+        )?;
+        assert_eq!(ko_hits.len(), 1);
+        assert_eq!(ko_hits[0].pk, Value::Str("ko-search".into()));
+        assert_eq!(ko_rows.first().unwrap().get::<String>("slug")?, "ko-search");
+
+        db.checkpoint()?;
+        let _ = db.compact()?;
+    }
+
+    // Reopen from disk and verify catalog tokenizer persistence + postings integrity!
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    let tri_after = reopened.fts_search("messages", "idx_msg_tri", "cafe", 5)?;
+    assert_eq!(tri_after.len(), 1);
+    assert_eq!(tri_after[0].pk, Value::Uuid(u1));
+
+    let cjk_after = reopened.fts_search("docs", "idx_doc_cjk", "全文检索", 5)?;
+    assert_eq!(cjk_after.len(), 1);
+    assert_eq!(cjk_after[0].pk, Value::Str("zh-db".into()));
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue3_composite_primary_keys_ddl_queries_dml_explain_and_bulk()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("composite_pk.hpqldb");
+
+    {
+        let db = OpenOptions::new().unencrypted().open(&db_path)?;
+
+        // Validation: nullable column in composite PK rejected
+        assert!(
+            db.execute(
+                "TABLE bad_null { a str?, b i64, PRIMARY KEY (a, b) };",
+                &params! {},
+            )
+            .is_err()
+        );
+        // Validation: AUTO_INCREMENT on composite PK rejected
+        assert!(
+            db.execute(
+                "TABLE bad_ai { a i64 AUTO_INCREMENT, b str, PRIMARY KEY (a, b) };",
+                &params! {},
+            )
+            .is_err()
+        );
+        // Validation: duplicate PK column rejected
+        assert!(
+            db.execute(
+                "TABLE bad_dup { a str, b i64, PRIMARY KEY (a, a) };",
+                &params! {},
+            )
+            .is_err()
+        );
+
+        db.execute_batch(
+            "
+            TABLE user_roles {
+                user_id str,
+                role_id str,
+                priority i64,
+                granted_at i64,
+                PRIMARY KEY (user_id, role_id),
+                INDEX idx_role (role_id)
+            };
+            ",
+        )?;
+
+        // BulkLoader + PUT + ON CONFLICT (user_id, role_id)
+        let mut loader = db.bulk_loader();
+        loader.push(
+            "user_roles",
+            vec![
+                Value::Str("u1".into()),
+                Value::Str("admin".into()),
+                Value::I64(10),
+                Value::I64(100),
+            ],
+        );
+        loader.push(
+            "user_roles",
+            vec![
+                Value::Str("u1".into()),
+                Value::Str("editor".into()),
+                Value::I64(5),
+                Value::I64(101),
+            ],
+        );
+        loader.push(
+            "user_roles",
+            vec![
+                Value::Str("u2".into()),
+                Value::Str("viewer".into()),
+                Value::I64(1),
+                Value::I64(102),
+            ],
+        );
+        assert_eq!(loader.finish()?, 3);
+
+        // Duplicate composite PK rejected without ON CONFLICT
+        assert!(
+            db.execute(
+                "PUT user_roles { user_id: 'u1', role_id: 'admin', priority: 99, granted_at: 200 };",
+                &params! {},
+            )
+            .is_err()
+        );
+
+        // ON CONFLICT (user_id, role_id) DO UPDATE + DO NOTHING
+        db.execute(
+            "PUT user_roles { user_id: 'u1', role_id: 'admin', priority: 20, granted_at: 250 }
+             ON CONFLICT (user_id, role_id) UPDATE { priority: 20, granted_at: 250 };",
+            &params! {},
+        )?;
+        db.execute(
+            "PUT user_roles { user_id: 'u2', role_id: 'viewer', priority: 999, granted_at: 999 }
+             ON CONFLICT (user_id, role_id) NOTHING;",
+            &params! {},
+        )?;
+
+        // EXPLAIN distinguishes PK_LOOKUP vs PK_PREFIX_SCAN vs PK_RANGE_SCAN
+        let plan_point = db.explain(
+            "GET user_roles WHERE user_id = 'u1' AND role_id = 'admin' SELECT priority;",
+            &params! {},
+        )?;
+        assert!(
+            plan_point.contains("PK_LOOKUP"),
+            "expected PK_LOOKUP, got: {plan_point}"
+        );
+
+        let plan_prefix = db.explain(
+            "GET user_roles WHERE user_id = 'u1' SELECT role_id;",
+            &params! {},
+        )?;
+        assert!(
+            plan_prefix.contains("PK_PREFIX_SCAN"),
+            "expected PK_PREFIX_SCAN, got: {plan_prefix}"
+        );
+
+        let plan_range = db.explain(
+            "GET user_roles WHERE user_id = 'u1' AND role_id >= 'b' SELECT role_id;",
+            &params! {},
+        )?;
+        assert!(
+            plan_range.contains("PK_RANGE_SCAN"),
+            "expected PK_RANGE_SCAN, got: {plan_range}"
+        );
+
+        // Exact point lookup
+        let prio: Option<i64> = db.query_scalar(
+            "GET user_roles WHERE user_id = 'u1' AND role_id = 'admin' SELECT priority;",
+            &params! {},
+        )?;
+        assert_eq!(prio, Some(20));
+
+        // Leading prefix scan (zero secondary index on user_id!)
+        let u1_roles = db.query(
+            "GET user_roles WHERE user_id = 'u1' ORDER BY role_id ASC SELECT role_id, priority;",
+            &params! {},
+        )?;
+        assert_eq!(u1_roles.len(), 2);
+        assert_eq!(
+            u1_roles.iter().next().unwrap().get::<String>("role_id")?,
+            "admin"
+        );
+        assert_eq!(
+            u1_roles.iter().nth(1).unwrap().get::<String>("role_id")?,
+            "editor"
+        );
+
+        // Prefix + trailing range scan
+        let u1_after_b = db.query(
+            "GET user_roles WHERE user_id = 'u1' AND role_id >= 'c' SELECT role_id;",
+            &params! {},
+        )?;
+        assert_eq!(u1_after_b.len(), 1);
+        assert_eq!(
+            u1_after_b.first().unwrap().get::<String>("role_id")?,
+            "editor"
+        );
+
+        // UPDATE + DELETE on composite PK
+        db.execute(
+            "UPDATE user_roles WHERE user_id = 'u1' AND role_id = 'editor' SET priority = 7;",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_scalar::<i64>(
+                "GET user_roles WHERE user_id = 'u1' AND role_id = 'editor' SELECT priority;",
+                &params! {},
+            )?,
+            Some(7)
+        );
+        db.execute(
+            "DELETE user_roles WHERE user_id = 'u1' AND role_id = 'admin';",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_scalar::<i64>(
+                "GET user_roles WHERE user_id = 'u1' SELECT COUNT(*);",
+                &params! {},
+            )?,
+            Some(1)
+        );
+        db.checkpoint()?;
+    }
+
+    // Reopen from disk and verify composite PK catalog + rows persist
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    let rows = reopened.query(
+        "GET user_roles WHERE user_id = 'u1' SELECT role_id, priority;",
+        &params! {},
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().unwrap().get::<String>("role_id")?, "editor");
+    assert_eq!(rows.first().unwrap().get::<i64>("priority")?, 7);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue2_savepoints_nested_shadowing_recovery_indexes_fts_and_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .unencrypted()
+        .open(dir.path().join("savepoints.hpql"))?;
+
+    db.execute(
+        "TABLE docs {
+            id i64 PRIMARY KEY,
+            slug str UNIQUE,
+            tag str,
+            body str,
+            INDEX idx_tag (tag),
+            FULLTEXT INDEX fts_body (body)
+        };",
+        &params! {},
+    )?;
+
+    // Savepoint commands outside a transaction must fail with TransactionState.
+    assert!(matches!(
+        db.execute("SAVEPOINT sp_outside;", &params! {}),
+        Err(Error::TransactionState(_))
+    ));
+    assert!(matches!(
+        db.execute("RELEASE SAVEPOINT sp_outside;", &params! {}),
+        Err(Error::TransactionState(_))
+    ));
+    assert!(matches!(
+        db.execute("ROLLBACK TO SAVEPOINT sp_outside;", &params! {}),
+        Err(Error::TransactionState(_))
+    ));
+
+    // Nested savepoints via SQL + Rust API, secondary index + FTS rollback visibility,
+    // shadowing duplicate savepoint names, recovery from constraint error, and with_savepoint.
+    db.transaction(|tx| {
+        tx.execute(
+            "PUT docs {id: 1, slug: 'alpha', tag: 'base', body: 'outer committed document'};",
+            &params! {},
+        )?;
+
+        tx.execute("SAVEPOINT sp1;", &params! {})?;
+        tx.execute(
+            "PUT docs {id: 2, slug: 'beta', tag: 'inner', body: 'inner alpha candidate'};",
+            &params! {},
+        )?;
+        tx.execute(
+            "UPDATE docs WHERE id = 1 SET tag = 'modified';",
+            &params! {},
+        )?;
+
+        // Inner nested savepoint sp2
+        tx.savepoint("sp2")?;
+        tx.execute(
+            "PUT docs {id: 3, slug: 'gamma', tag: 'deep', body: 'deep transient document'};",
+            &params! {},
+        )?;
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE tag = 'deep' SELECT COUNT(*);", &params! {})?,
+            Some(1)
+        );
+
+        // Rollback to sp2 removes row 3 (and its secondary index + FTS entries), keeps row 2 & sp2 active.
+        tx.rollback_to_savepoint("sp2")?;
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 3 SELECT COUNT(*);", &params! {})?,
+            Some(0)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE tag = 'deep' SELECT COUNT(*);", &params! {})?,
+            Some(0)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 2 SELECT COUNT(*);", &params! {})?,
+            Some(1)
+        );
+
+        // sp2 stays active after rollback -> can reuse and rollback to it again.
+        tx.execute(
+            "PUT docs {id: 4, slug: 'delta', tag: 'deep', body: 'second transient'};",
+            &params! {},
+        )?;
+        tx.execute("ROLLBACK WORK TO sp2;", &params! {})?;
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 4 SELECT COUNT(*);", &params! {})?,
+            Some(0)
+        );
+
+        // Rollback to outer sp1 removes row 2, restores row 1 tag -> 'base', and destroys sp2.
+        tx.execute("ROLLBACK TO SAVEPOINT sp1;", &params! {})?;
+        assert!(matches!(
+            tx.rollback_to_savepoint("sp2"),
+            Err(Error::TransactionState(_))
+        ));
+        assert_eq!(
+            tx.query_scalar::<String>("GET docs WHERE id = 1 SELECT tag;", &params! {})?,
+            Some("base".to_owned())
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>(
+                "GET docs WHERE tag = 'modified' SELECT COUNT(*);",
+                &params! {}
+            )?,
+            Some(0)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 2 SELECT COUNT(*);", &params! {})?,
+            Some(0)
+        );
+
+        // Name shadowing: inner sp1 shadows outer sp1.
+        tx.execute(
+            "PUT docs {id: 2, slug: 'beta', tag: 'kept', body: 'kept after inner rollback'};",
+            &params! {},
+        )?;
+        tx.savepoint("sp1")?;
+        tx.execute(
+            "PUT docs {id: 5, slug: 'epsilon', tag: 'shadow', body: 'shadowed write'};",
+            &params! {},
+        )?;
+        tx.rollback_to_savepoint("sp1")?;
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 5 SELECT COUNT(*);", &params! {})?,
+            Some(0)
+        );
+        assert_eq!(
+            tx.query_scalar::<i64>("GET docs WHERE id = 2 SELECT COUNT(*);", &params! {})?,
+            Some(1)
+        );
+        // Release shadowed inner sp1, then release outer sp1 -> commits row 2 into outer tx.
+        tx.release_savepoint("sp1")?;
+        tx.execute("RELEASE sp1;", &params! {})?;
+        assert!(matches!(
+            tx.release_savepoint("sp1"),
+            Err(Error::TransactionState(_))
+        ));
+
+        // Recovering from a unique constraint violation inside a savepoint via with_savepoint!
+        let inner_res: Result<(), Error> = tx.with_savepoint("try_dup", |tx| {
+            tx.execute(
+                "PUT docs {id: 99, slug: 'alpha', tag: 'bad', body: 'duplicate slug fails'};",
+                &params! {},
+            )?;
+            Ok(())
+        });
+        assert!(inner_res.is_err());
+
+        // Outer transaction is healthy and can still write & commit!
+        tx.with_savepoint("good_sub", |tx| {
+            tx.execute(
+                "PUT docs {id: 3, slug: 'gamma', tag: 'ok', body: 'clean sub transaction'};",
+                &params! {},
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+
+    // Verify committed rows, secondary index, and FTS index match exact post-savepoint state.
+    let ids: Vec<i64> = db
+        .query("GET docs SCAN ORDER BY id ASC SELECT id;", &params! {})?
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+    assert_eq!(
+        db.query_scalar::<String>("GET docs WHERE id = 1 SELECT tag;", &params! {})?,
+        Some("base".to_owned())
+    );
+    assert_eq!(
+        db.query_scalar::<i64>("GET docs WHERE tag = 'kept' SELECT id;", &params! {})?,
+        Some(2)
+    );
+    assert!(
+        db.fts_search("docs", "fts_body", "transient", 10)?
+            .is_empty()
+    );
+    assert!(
+        db.fts_search("docs", "fts_body", "shadowed", 10)?
+            .is_empty()
+    );
+    assert_eq!(db.fts_search("docs", "fts_body", "kept", 10)?.len(), 1);
+    assert_eq!(db.fts_search("docs", "fts_body", "clean", 10)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue5_general_partial_index_predicates_planner_unique_dml_bulk_and_alter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .unencrypted()
+        .strict_indexes(true)
+        .open(dir.path().join("partial_predicates.hpql"))?;
+
+    // 1. Create tables with soft-delete, job-queue, compound, OR/IN/NOT, and partial UNIQUE indexes.
+    db.execute(
+        "TABLE jobs {
+            id i64 PRIMARY KEY,
+            org_id i64,
+            status str,
+            priority i64,
+            scheduled_at i64,
+            archived_at timestamp?,
+            payload str,
+            INDEX idx_pending (scheduled_at ASC) INCLUDE (payload) WHERE status = 'pending',
+            INDEX idx_open (org_id, priority DESC) WHERE status != 'completed' AND archived_at IS NULL,
+            INDEX idx_retryable (org_id, scheduled_at) WHERE (status = 'pending' OR status = 'retry') AND priority >= 5
+        };",
+        &params! {},
+    )?;
+    db.execute(
+        "TABLE users {
+            id i64 PRIMARY KEY,
+            email str,
+            deleted_at i64?,
+            UNIQUE INDEX idx_active_email (email) WHERE deleted_at IS NULL
+        };",
+        &params! {},
+    )?;
+
+    // Invalid partial index predicates (unknown column / param) must be rejected at DDL time.
+    assert!(
+        db.execute(
+            "TABLE bad_partial { id i64 PRIMARY KEY, x i64, INDEX i (x) WHERE nonexistent = 1 };",
+            &params! {},
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "TABLE bad_param { id i64 PRIMARY KEY, x i64, INDEX i (x) WHERE x = $p };",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // 2. Bulk-load jobs (mix of pending, retry, completed, archived) via BulkLoader.
+    let mut loader = db.bulk_loader();
+    loader.push(
+        "jobs",
+        vec![
+            Value::I64(1),
+            Value::I64(10),
+            Value::Str("pending".into()),
+            Value::I64(8),
+            Value::I64(100),
+            Value::Null,
+            Value::Str("job-1".into()),
+        ],
+    );
+    loader.push(
+        "jobs",
+        vec![
+            Value::I64(2),
+            Value::I64(10),
+            Value::Str("completed".into()),
+            Value::I64(9),
+            Value::I64(200),
+            Value::Null,
+            Value::Str("job-2".into()),
+        ],
+    );
+    loader.push(
+        "jobs",
+        vec![
+            Value::I64(3),
+            Value::I64(10),
+            Value::Str("retry".into()),
+            Value::I64(6),
+            Value::I64(150),
+            Value::Null,
+            Value::Str("job-3".into()),
+        ],
+    );
+    loader.push(
+        "jobs",
+        vec![
+            Value::I64(4),
+            Value::I64(10),
+            Value::Str("pending".into()),
+            Value::I64(2),
+            Value::I64(50),
+            Value::Timestamp(999),
+            Value::Str("job-4".into()),
+        ],
+    );
+    loader.finish()?;
+
+    // 3. Planner selects partial indexes iff query WHERE logically implies them (strict_indexes=true!).
+    let plan_pending = db.explain(
+        "GET jobs WHERE status = 'pending' ORDER BY scheduled_at ASC SELECT id, scheduled_at, payload;",
+        &params! {},
+    )?;
+    assert!(plan_pending.contains("idx_pending"), "plan: {plan_pending}");
+
+    // Flipped operand `'pending' = status` and parameterized `$s = 'pending'` also select `idx_pending`!
+    let plan_flipped = db.explain("GET jobs WHERE 'pending' = status SELECT id;", &params! {})?;
+    assert!(plan_flipped.contains("idx_pending"), "plan: {plan_flipped}");
+    let plan_param = db.explain(
+        "GET jobs WHERE status = $s SELECT id;",
+        &params! { "s" => "pending" },
+    )?;
+    assert!(plan_param.contains("idx_pending"), "plan: {plan_param}");
+
+    // Non-implying query (`status = 'completed'` or `$s = 'completed'`) MUST NOT select `idx_pending`
+    // (in strict_indexes=true mode without a matching index, it must fail with UnindexedQuery!).
+    assert!(
+        db.query(
+            "GET jobs WHERE status = 'completed' SELECT id;",
+            &params! {},
+        )
+        .is_err()
+    );
+    assert!(
+        db.query(
+            "GET jobs WHERE status = $s SELECT id;",
+            &params! { "s" => "completed" },
+        )
+        .is_err()
+    );
+
+    // Stronger predicate (`status = 'retry' AND archived_at IS NULL`) implies `status != 'completed' AND archived_at IS NULL`!
+    let plan_open = db.explain(
+        "GET jobs WHERE org_id = 10 AND status = 'retry' AND archived_at IS NULL SELECT id;",
+        &params! {},
+    )?;
+    assert!(plan_open.contains("idx_open"), "plan: {plan_open}");
+    let open_retry = db.query(
+        "GET jobs WHERE org_id = 10 AND status = 'retry' AND archived_at IS NULL SELECT id;",
+        &params! {},
+    )?;
+    assert_eq!(open_retry.len(), 1);
+    assert_eq!(open_retry.first().unwrap().get::<i64>("id")?, 3);
+
+    // IN-list + range strengthening implies OR + >= partial index (`idx_retryable`)!
+    let plan_retryable = db.explain(
+        "GET jobs WHERE org_id = 10 AND status IN ('pending', 'retry') AND priority > 5 SELECT id;",
+        &params! {},
+    )?;
+    assert!(
+        plan_retryable.contains("idx_retryable"),
+        "plan: {plan_retryable}"
+    );
+    let retryable = db.query(
+        "GET jobs WHERE org_id = 10 AND status IN ('pending', 'retry') AND priority > 5 SELECT id;",
+        &params! {},
+    )?;
+    assert_eq!(retryable.len(), 2);
+
+    // 4. PreparedStatement covering scan & index-only COUNT(*) work with general partial indexes!
+    let prep_cov = db.prepare(
+        "GET jobs WHERE status = 'pending' ORDER BY scheduled_at ASC SELECT id, scheduled_at, payload;",
+    )?;
+    assert!(
+        prep_cov.uses_covering_index(),
+        "expected covering scan on partial index idx_pending"
+    );
+    let cov_rows = db.query_prepared(&prep_cov, &params! {})?;
+    let cov_ids: Vec<i64> = cov_rows
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(cov_ids, vec![4, 1]);
+
+    let prep_cnt_pending = db.prepare("GET jobs WHERE status = 'pending' SELECT COUNT(*);")?;
+    assert!(
+        prep_cnt_pending.uses_index_count(),
+        "expected index-only count on partial index idx_pending"
+    );
+    assert_eq!(
+        db.query_prepared(&prep_cnt_pending, &params! {})?
+            .first()
+            .unwrap()
+            .get_at::<i64>(0)?,
+        2
+    );
+
+    let prep_cnt_open = db.prepare(
+        "GET jobs WHERE org_id = $org AND status != 'completed' AND archived_at IS NULL SELECT COUNT(*);",
+    )?;
+    assert!(
+        prep_cnt_open.uses_index_count(),
+        "expected index-only count on compound partial index idx_open"
+    );
+    assert_eq!(
+        db.query_prepared(&prep_cnt_open, &params! { "org" => 10_i64 })?
+            .first()
+            .unwrap()
+            .get_at::<i64>(0)?,
+        2
+    );
+
+    // 5. UPDATE transitioning rows out of and into partial predicates cleanly maintains indexes!
+    // Job 1 transitions pending -> completed (leaves idx_pending, idx_open, idx_retryable)
+    db.execute(
+        "UPDATE jobs WHERE id = 1 SET status = 'completed';",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_prepared(&prep_cnt_pending, &params! {})?
+            .first()
+            .unwrap()
+            .get_at::<i64>(0)?,
+        1
+    );
+    assert_eq!(
+        db.query_prepared(&prep_cnt_open, &params! { "org" => 10_i64 })?
+            .first()
+            .unwrap()
+            .get_at::<i64>(0)?,
+        1
+    );
+
+    // Job 2 transitions completed -> pending via bulk_update_by_pk (enters idx_pending, idx_open, idx_retryable)
+    db.transaction(|tx| {
+        tx.bulk_update_by_pk(
+            "jobs",
+            &["status"],
+            vec![(Value::I64(2), vec![Value::Str("pending".into())])],
+        )?;
+        Ok(())
+    })?;
+    let cov_after = db.query_prepared(&prep_cov, &params! {})?;
+    let cov_after_ids: Vec<i64> = cov_after
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(cov_after_ids, vec![4, 2]);
+
+    // 6. Partial UNIQUE index allows duplicates among soft-deleted rows, rejects active duplicates,
+    //    and rejects un-deleting a duplicate row (on both fast-path UPDATE and RETURN slow-path!).
+    db.execute(
+        "PUT users {id: 1, email: 'alice@example.com', deleted_at: NULL},
+                   {id: 2, email: 'alice@example.com', deleted_at: 100},
+                   {id: 3, email: 'alice@example.com', deleted_at: 200};",
+        &params! {},
+    )?;
+    // Inserting another active row with same email fails:
+    assert!(
+        db.execute(
+            "PUT users {id: 4, email: 'alice@example.com', deleted_at: NULL};",
+            &params! {},
+        )
+        .is_err()
+    );
+    // Un-deleting row 2 while row 1 is active fails (fast-path UPDATE AND slow-path UPDATE ... RETURN):
+    assert!(
+        db.execute(
+            "UPDATE users WHERE id = 2 SET deleted_at = NULL;",
+            &params! {},
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE users WHERE id = 2 SET deleted_at = NULL RETURN id;",
+            &params! {},
+        )
+        .is_err()
+    );
+    // Soft-deleting row 1 frees the active email -> un-deleting row 2 now succeeds!
+    db.execute(
+        "UPDATE users WHERE id = 1 SET deleted_at = 300;",
+        &params! {},
+    )?;
+    db.execute(
+        "UPDATE users WHERE id = 2 SET deleted_at = NULL;",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_scalar::<i64>(
+            "GET users WHERE email = 'alice@example.com' AND deleted_at IS NULL SELECT id;",
+            &params! {},
+        )?,
+        Some(2)
+    );
+
+    // 7. ALTER TABLE ... ADD INDEX ... WHERE ... backfills ONLY matching rows & enforces partial UNIQUE!
+    db.execute(
+        "ALTER TABLE jobs ADD INDEX idx_hi_prio (scheduled_at) WHERE priority >= 8;",
+        &params! {},
+    )?;
+    let plan_hi = db.explain("GET jobs WHERE priority >= 8 SELECT id;", &params! {})?;
+    assert!(plan_hi.contains("idx_hi_prio"), "plan: {plan_hi}");
+    let hi_rows = db.query(
+        "GET jobs WHERE priority >= 8 ORDER BY id ASC SELECT id;",
+        &params! {},
+    )?;
+    let hi_ids: Vec<i64> = hi_rows
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(hi_ids, vec![1, 2]);
+    // Verify index-only COUNT(*) on the backfilled partial index returns exactly 2 (not 4)!
+    let prep_hi_cnt = db.prepare("GET jobs WHERE priority >= 8 SELECT COUNT(*);")?;
+    assert!(prep_hi_cnt.uses_index_count());
+    assert_eq!(
+        db.query_prepared(&prep_hi_cnt, &params! {})?
+            .first()
+            .unwrap()
+            .get_at::<i64>(0)?,
+        2
+    );
+
+    // Adding a partial UNIQUE index over a column with duplicates outside the WHERE predicate succeeds!
+    db.execute(
+        "ALTER TABLE users ADD UNIQUE INDEX idx_deleted_at_late (email) WHERE deleted_at >= 300;",
+        &params! {},
+    )?;
+    // Adding a partial UNIQUE index where matching rows DO collide fails!
+    assert!(
+        db.execute(
+            "ALTER TABLE users ADD UNIQUE INDEX idx_deleted_all (email) WHERE deleted_at IS NOT NULL;",
+            &params! {},
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue8_union_ctes_recursive_and_window_functions() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .unencrypted()
+        .strict_indexes(true)
+        .open(dir.path().join("composability.hpql"))?;
+
+    db.execute(
+        "TABLE items {
+            id i64 PRIMARY KEY,
+            org_id i64,
+            kind str,
+            score i64,
+            pinned bool,
+            INDEX idx_org (org_id, score DESC),
+            INDEX idx_pinned (pinned)
+        };",
+        &params! {},
+    )?;
+    db.execute(
+        "TABLE nodes {
+            id i64 PRIMARY KEY,
+            parent_id i64?,
+            label str,
+            INDEX idx_parent (parent_id)
+        };",
+        &params! {},
+    )?;
+
+    db.execute(
+        "PUT items
+            {id: 1, org_id: 1, kind: 'a', score: 100, pinned: true},
+            {id: 2, org_id: 1, kind: 'b', score: 90,  pinned: false},
+            {id: 3, org_id: 1, kind: 'c', score: 90,  pinned: false},
+            {id: 4, org_id: 1, kind: 'd', score: 70,  pinned: false},
+            {id: 5, org_id: 2, kind: 'e', score: 80,  pinned: true},
+            {id: 6, org_id: 2, kind: 'f', score: 60,  pinned: false},
+            {id: 7, org_id: 2, kind: 'g', score: 40,  pinned: false};",
+        &params! {},
+    )?;
+
+    // 1. UNION & UNION ALL with outer ORDER BY / LIMIT / OFFSET and strict-index checks on each branch!
+    let union_all = db.query(
+        "GET items WHERE org_id = 1 SELECT id, score
+         UNION ALL
+         GET items WHERE pinned = true SELECT id, score
+         ORDER BY score DESC, id ASC LIMIT 4 OFFSET 1;",
+        &params! {},
+    )?;
+    // Branch 1: (1,100), (2,90), (3,90), (4,70); Branch 2: (1,100), (5,80)
+    // Combined sorted: (1,100), (1,100), (2,90), (3,90), (5,80), (4,70) -> OFFSET 1 LIMIT 4 -> ids [1, 2, 3, 5]
+    let ua_ids: Vec<i64> = union_all
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(ua_ids, vec![1, 2, 3, 5]);
+
+    let union_dedup = db.query(
+        "GET items WHERE org_id = 1 SELECT id, score
+         UNION
+         GET items WHERE pinned = true SELECT id, score
+         ORDER BY score DESC, id ASC;",
+        &params! {},
+    )?;
+    let dedup_ids: Vec<i64> = union_dedup
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(dedup_ids, vec![1, 2, 3, 5, 4]);
+
+    // Strict-index check applies to EVERY UNION branch (unindexed `kind` must fail!).
+    assert!(matches!(
+        db.query(
+            "GET items WHERE org_id = 1 SELECT id UNION ALL GET items WHERE kind = 'a' SELECT id;",
+            &params! {},
+        ),
+        Err(Error::UnindexedQuery { .. })
+    ));
+    // Mismatched column counts across UNION branches must fail!
+    assert!(
+        db.query(
+            "GET items WHERE org_id = 1 SELECT id, score UNION ALL GET items WHERE pinned = true SELECT id;",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // 2. Non-recursive WITH CTEs referenced multiple times and in JOINs!
+    let cte_rows = db.query(
+        "WITH org1 AS (
+            GET items WHERE org_id = 1 SELECT id, score
+        ),
+        high_org1 AS (
+            GET org1 WHERE score >= 90 SELECT id, score
+        )
+        GET high_org1 a INNER JOIN org1 b ON a.score = b.score
+        WHERE a.id <= b.id
+        ORDER BY a.id ASC, b.id ASC
+        SELECT a.id AS left_id, b.id AS right_id, a.score;",
+        &params! {},
+    )?;
+    let pairs: Vec<(i64, i64)> = cte_rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<i64>("left_id").unwrap(),
+                r.get::<i64>("right_id").unwrap(),
+            )
+        })
+        .collect();
+    // score 100: (1,1); score 90: (2,2), (2,3), (3,3)
+    assert_eq!(pairs, vec![(1, 1), (2, 2), (2, 3), (3, 3)]);
+
+    // 3. WITH RECURSIVE tree & DAG traversal (using indexed JOIN on `nodes.parent_id` under strict_indexes=true!)
+    db.execute(
+        "PUT nodes
+            {id: 1, parent_id: NULL, label: 'root'},
+            {id: 2, parent_id: 1,    label: 'child_a'},
+            {id: 3, parent_id: 1,    label: 'child_b'},
+            {id: 4, parent_id: 2,    label: 'grandchild_a1'},
+            {id: 5, parent_id: 4,    label: 'leaf'};",
+        &params! {},
+    )?;
+    let tree = db.query(
+        "WITH RECURSIVE tree(id, label, depth) AS (
+            GET nodes WHERE id = 1 SELECT id, label, 0 AS depth
+            UNION ALL
+            GET tree t INNER JOIN nodes n ON n.parent_id = t.id
+            SELECT n.id, n.label, t.depth + 1
+        )
+        GET tree ORDER BY depth ASC, id ASC SELECT id, label, depth;",
+        &params! {},
+    )?;
+    let tree_res: Vec<(i64, i64)> = tree
+        .iter()
+        .map(|r| (r.get::<i64>("id").unwrap(), r.get::<i64>("depth").unwrap()))
+        .collect();
+    assert_eq!(tree_res, vec![(1, 0), (2, 1), (3, 1), (4, 2), (5, 3)]);
+
+    // Cycle handling: add a cycle `1 -> 2 -> 4 -> 1` (update node 1's parent_id = 4):
+    // - `UNION` deduplicates and terminates cleanly!
+    // - `UNION ALL` fails closed with ResourceLimit (exceeds max depth)!
+    db.execute("UPDATE nodes WHERE id = 1 SET parent_id = 4;", &params! {})?;
+    let cyclic_union = db.query(
+        "WITH RECURSIVE reach(id) AS (
+            GET nodes WHERE id = 1 SELECT id
+            UNION
+            GET reach r INNER JOIN nodes n ON n.parent_id = r.id SELECT n.id
+        )
+        GET reach ORDER BY id ASC SELECT id;",
+        &params! {},
+    )?;
+    let reach_ids: Vec<i64> = cyclic_union
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(reach_ids, vec![1, 2, 3, 4, 5]);
+
+    let cyclic_err = db.query(
+        "WITH RECURSIVE loop_all(id) AS (
+            GET nodes WHERE id = 1 SELECT id
+            UNION ALL
+            GET loop_all r INNER JOIN nodes n ON n.parent_id = r.id SELECT n.id
+        )
+        GET loop_all SELECT id;",
+        &params! {},
+    );
+    assert!(
+        matches!(cyclic_err, Err(Error::ResourceLimit(_))),
+        "expected ResourceLimit on cyclic UNION ALL recursive CTE, got: {cyclic_err:?}"
+    );
+
+    // 4. Window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM (both whole-partition and running)
+    let win = db.query(
+        "GET items WHERE org_id = 1
+         ORDER BY score DESC, id ASC
+         SELECT
+            id,
+            score,
+            ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY score DESC, id ASC) AS rn,
+            RANK() OVER (PARTITION BY org_id ORDER BY score DESC) AS rnk,
+            DENSE_RANK() OVER (PARTITION BY org_id ORDER BY score DESC) AS drnk,
+            COUNT(*) OVER (PARTITION BY org_id) AS org_cnt,
+            SUM(score) OVER (PARTITION BY org_id ORDER BY score DESC, id ASC) AS running_sum;",
+        &params! {},
+    )?;
+    assert_eq!(win.len(), 4);
+    let win_tuples: Vec<(i64, i64, i64, i64, i64, i64)> = win
+        .iter()
+        .map(|r| {
+            (
+                r.get::<i64>("id").unwrap(),
+                r.get::<i64>("rn").unwrap(),
+                r.get::<i64>("rnk").unwrap(),
+                r.get::<i64>("drnk").unwrap(),
+                r.get::<i64>("org_cnt").unwrap(),
+                r.get::<i64>("running_sum").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        win_tuples,
+        vec![
+            (1, 1, 1, 1, 4, 100),
+            (2, 2, 2, 2, 4, 190),
+            (3, 3, 2, 2, 4, 280),
+            (4, 4, 4, 3, 4, 350),
+        ]
+    );
+
+    // 5. Top-N-per-partition derived-table filtering (`WHERE rn <= 2`) across multiple partitions!
+    let top2 = db.query(
+        "GET (
+            GET items SCAN
+            SELECT org_id, id, score,
+                   ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY score DESC, id ASC) AS rn
+         ) ranked
+         WHERE rn <= 2
+         ORDER BY org_id ASC, rn ASC
+         SELECT org_id, id, score, rn;",
+        &params! {},
+    )?;
+    let top2_tuples: Vec<(i64, i64, i64)> = top2
+        .iter()
+        .map(|r| {
+            (
+                r.get::<i64>("org_id").unwrap(),
+                r.get::<i64>("id").unwrap(),
+                r.get::<i64>("rn").unwrap(),
+            )
+        })
+        .collect();
+    // org 1 top-2: id 1 (100), id 2 (90); org 2 top-2: id 5 (80), id 6 (60)
+    assert_eq!(
+        top2_tuples,
+        vec![(1, 1, 1), (1, 2, 2), (2, 5, 1), (2, 6, 2)]
     );
     Ok(())
 }

@@ -43,6 +43,9 @@ pub(crate) fn operation(stmt: &Statement) -> &'static str {
         Statement::Begin => "begin",
         Statement::Commit => "commit",
         Statement::Rollback => "rollback",
+        Statement::Savepoint { .. } => "savepoint",
+        Statement::ReleaseSavepoint { .. } => "release_savepoint",
+        Statement::RollbackToSavepoint { .. } => "rollback_to_savepoint",
         Statement::CreateUser { .. }
         | Statement::AlterUser { .. }
         | Statement::DropUser { .. }

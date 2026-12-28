@@ -31,9 +31,10 @@ pub(super) fn traversal(
     if q.order_by.is_empty() {
         return Some(SortOrder::Asc);
     }
-    let pk = Engine::pk_col(table).ok()?;
+    let pk_cols = Engine::pk_cols(table).ok()?;
+    let full_key_len = suffix.len() + pk_cols.len();
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
-        if reverse && q.order_by.len() != suffix.len() + 1 {
+        if reverse && q.order_by.len() != full_key_len {
             continue;
         }
         let mut matched = true;
@@ -52,8 +53,8 @@ pub(super) fn traversal(
                     break;
                 };
                 (def, *idx_order)
-            } else if i == suffix.len() {
-                (pk, SortOrder::Asc)
+            } else if let Some(&pk_def) = pk_cols.get(i.saturating_sub(suffix.len())) {
+                (pk_def, SortOrder::Asc)
             } else {
                 matched = false;
                 break;
@@ -99,6 +100,8 @@ pub(super) fn traversal(
 
 pub(super) fn can_stream(q: &GetQuery) -> bool {
     q.limit.is_some()
+        && q.ctes.is_empty()
+        && q.set_ops.is_empty()
         && !q.for_update
         && !q.distinct
         && q.after.is_none()
@@ -106,6 +109,7 @@ pub(super) fn can_stream(q: &GetQuery) -> bool {
         && q.group_by.is_empty()
         && q.having.is_none()
         && !has_aggregates(&q.select)
+        && !super::has_window_functions(&q.select)
         && !q.filter.as_ref().is_some_and(expr_has_subquery)
 }
 
@@ -115,6 +119,7 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
     }
     match plan {
         AccessPlan::IndexScan { ordered, .. }
+        | AccessPlan::PkPrefixScan { ordered, .. }
         | AccessPlan::PkRangeScan { ordered, .. }
         | AccessPlan::IndexRangeScan { ordered, .. } => *ordered,
         AccessPlan::FullScan => traversal(table, &[], q),
@@ -177,7 +182,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
     let out_col = alias
         .clone()
         .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
-    if col_def.primary_key {
+    let is_leading_pk = table
+        .pk_column_names()
+        .first()
+        .is_some_and(|first| *first == col_def.name);
+    if is_leading_pk {
         return Some(MinMaxSpec {
             column: out_col,
             col_idx,
@@ -232,6 +241,7 @@ pub(super) fn count_column<'a>(
             AccessPlan::FullScan
                 | AccessPlan::IndexScan { .. }
                 | AccessPlan::IndexMultiScan { .. }
+                | AccessPlan::PkPrefixScan { .. }
                 | AccessPlan::PkRangeScan { .. }
                 | AccessPlan::IndexRangeScan { .. }
         )
@@ -403,13 +413,10 @@ impl Engine {
         prefix_vals: &[Value],
         params: &Params,
     ) -> bool {
-        let partial_non_null_col = idx.where_sql.as_deref().and_then(|sql| {
-            let trimmed = sql.trim();
-            let rest = trimmed
-                .strip_suffix("IS NOT NULL")
-                .or_else(|| trimmed.strip_suffix("is not null"))?;
-            Some(rest.trim().trim_matches('`'))
-        });
+        let idx_where_expr = idx
+            .where_sql
+            .as_deref()
+            .and_then(|sql| super::cached_partial_where_expr(sql).ok());
         let prefix_cols: Vec<&str> = idx
             .columns
             .iter()
@@ -419,59 +426,38 @@ impl Engine {
 
         let mut stack = vec![filter];
         while let Some(expr) = stack.pop() {
-            match expr {
-                Expr::Binary {
-                    left,
-                    op: BinOp::And,
-                    right,
-                } => {
-                    stack.push(right);
-                    stack.push(left);
-                }
-                Expr::Binary {
-                    left,
-                    op: BinOp::Eq,
-                    right,
-                } => {
-                    let ((Expr::Col(col), rhs) | (rhs, Expr::Col(col))) =
-                        (left.as_ref(), right.as_ref())
-                    else {
-                        return false;
-                    };
-                    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
-                        return false;
-                    }
-                    let Some(p_idx) = prefix_cols.iter().position(|&c| c == col.name) else {
-                        return false;
-                    };
-                    let Ok(raw_val) = super::eval_expr(rhs, None, params) else {
-                        return false;
-                    };
-                    let Some(cdef) = tbl.columns.iter().find(|c| c.name == col.name) else {
-                        return false;
-                    };
-                    if !super::fast_read::value_matches_col_type(&raw_val, &cdef.col_type)
-                        || raw_val != prefix_vals[p_idx]
-                    {
-                        return false;
-                    }
-                }
-                Expr::IsNull {
-                    expr,
-                    negated: true,
-                } => {
-                    let Expr::Col(col) = expr.as_ref() else {
-                        return false;
-                    };
-                    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
-                        return false;
-                    }
-                    if partial_non_null_col != Some(col.name.as_str()) {
-                        return false;
-                    }
-                }
-                _ => return false,
+            if let Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } = expr
+            {
+                stack.push(right);
+                stack.push(left);
+                continue;
             }
+            if let Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } = expr
+                && let (Expr::Col(col), rhs) | (rhs, Expr::Col(col)) =
+                    (left.as_ref(), right.as_ref())
+                && qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias)
+                && let Some(p_idx) = prefix_cols.iter().position(|&c| c == col.name)
+                && let Ok(raw_val) = super::eval_expr(rhs, None, params)
+                && let Some(cdef) = tbl.columns.iter().find(|c| c.name == col.name)
+                && super::fast_read::value_matches_col_type(&raw_val, &cdef.col_type)
+                && raw_val == prefix_vals[p_idx]
+            {
+                continue;
+            }
+            if let Some(iw) = idx_where_expr.as_deref()
+                && super::partial_index_implies_expr(iw, expr, &tbl.name, alias, Some(params))
+            {
+                continue;
+            }
+            return false;
         }
         true
     }
@@ -518,6 +504,19 @@ impl Engine {
                 for prefix in prefixes {
                     walk(Some((&index, prefix)))?;
                 }
+            }
+            AccessPlan::PkPrefixScan { prefix_bytes, .. } => {
+                let end_key = super::next_key_prefix(prefix_bytes);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key: prefix_bytes,
+                        end_key: end_key.as_deref(),
+                        reverse: false,
+                    },
+                    visit,
+                )?;
             }
             AccessPlan::PkRangeScan {
                 start_key, end_key, ..
@@ -571,6 +570,7 @@ impl Engine {
             plan,
             AccessPlan::IndexScan { .. }
                 | AccessPlan::IndexMultiScan { .. }
+                | AccessPlan::PkPrefixScan { .. }
                 | AccessPlan::PkRangeScan { .. }
                 | AccessPlan::IndexRangeScan { .. }
                 | AccessPlan::FullScan
@@ -707,6 +707,19 @@ impl Engine {
             Ok(rows.len() < take)
         };
         match plan {
+            AccessPlan::PkPrefixScan { prefix_bytes, .. } => {
+                let end_key = super::next_key_prefix(prefix_bytes);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key: prefix_bytes,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
             AccessPlan::PkRangeScan {
                 start_key, end_key, ..
             } => {

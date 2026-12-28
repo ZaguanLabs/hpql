@@ -66,6 +66,7 @@ impl From<OldCatalog> for Catalog {
                     TableDef {
                         name: table.name,
                         columns,
+                        primary_key_columns: Vec::new(),
                         indexes: table.indexes,
                         vector_indexes: table.vector_indexes,
                         fulltext_indexes: Vec::new(),

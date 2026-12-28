@@ -214,7 +214,10 @@ impl Access<'_> {
             Statement::ShowDatabases
             | Statement::Begin
             | Statement::Commit
-            | Statement::Rollback => Ok(()),
+            | Statement::Rollback
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::RollbackToSavepoint { .. } => Ok(()),
             Statement::SetOption { value, .. } => self.expr("", value),
             Statement::ShowGrants { target } => match target {
                 None => Ok(()),
@@ -362,37 +365,75 @@ impl Access<'_> {
     }
 
     fn get(&self, q: &GetQuery) -> Result<(), HpqlError> {
-        if let Some(source) = &q.derived {
-            self.get(&source.query)?;
-        }
-        self.require(&q.table, Privilege::Read)?;
-        if q.for_update {
-            self.require(&q.table, Privilege::Write)?;
-        }
-        for join in &q.joins {
-            if let Some(sub) = &join.subquery {
-                self.get(sub)?;
-            } else {
-                self.require(&join.table, Privilege::Read)?;
-            }
-            self.expr(&q.table, &join.on)?;
-        }
-        for expr in q
-            .filter
-            .iter()
-            .chain(&q.having)
-            .chain(&q.group_by)
-            .chain(q.near.iter().map(|n| &n.query_vec))
-        {
-            self.expr(&q.table, expr)?;
-        }
-        self.order(&q.table, &q.order_by)?;
-        self.items(&q.table, &q.select)
+        let mut ctes = std::collections::HashSet::new();
+        self.get_with_ctes(q, &mut ctes)
     }
 
-    fn order(&self, table: &str, order: &[OrderItem]) -> Result<(), HpqlError> {
+    fn get_with_ctes(
+        &self,
+        q: &GetQuery,
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
+        let saved_ctes = if q.ctes.is_empty() {
+            None
+        } else {
+            let prev = ctes.clone();
+            for cte in &q.ctes {
+                if q.with_recursive {
+                    ctes.insert(cte.name.clone());
+                }
+                self.get_with_ctes(&cte.query, ctes)?;
+                ctes.insert(cte.name.clone());
+            }
+            Some(prev)
+        };
+        let res = (|| {
+            if let Some(source) = &q.derived {
+                self.get_with_ctes(&source.query, ctes)?;
+            } else if !ctes.contains(&q.table) {
+                self.require(&q.table, Privilege::Read)?;
+                if q.for_update {
+                    self.require(&q.table, Privilege::Write)?;
+                }
+            }
+            for join in &q.joins {
+                if let Some(sub) = &join.subquery {
+                    self.get_with_ctes(sub, ctes)?;
+                } else if !ctes.contains(&join.table) {
+                    self.require(&join.table, Privilege::Read)?;
+                }
+                self.expr_with_ctes(&q.table, &join.on, ctes)?;
+            }
+            for expr in q
+                .filter
+                .iter()
+                .chain(&q.having)
+                .chain(&q.group_by)
+                .chain(q.near.iter().map(|n| &n.query_vec))
+            {
+                self.expr_with_ctes(&q.table, expr, ctes)?;
+            }
+            self.order_with_ctes(&q.table, &q.order_by, ctes)?;
+            self.items_with_ctes(&q.table, &q.select, ctes)?;
+            for branch in &q.set_ops {
+                self.get_with_ctes(&branch.query, ctes)?;
+            }
+            self.order_with_ctes(&q.table, &q.set_order_by, ctes)
+        })();
+        if let Some(prev) = saved_ctes {
+            *ctes = prev;
+        }
+        res
+    }
+
+    fn order_with_ctes(
+        &self,
+        table: &str,
+        order: &[OrderItem],
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
         for item in order {
-            self.expr(table, &item.expr)?;
+            self.expr_with_ctes(table, &item.expr, ctes)?;
         }
         Ok(())
     }
@@ -415,17 +456,27 @@ impl Access<'_> {
     }
 
     fn items(&self, table: &str, items: &[SelectItem]) -> Result<(), HpqlError> {
+        let mut ctes = std::collections::HashSet::new();
+        self.items_with_ctes(table, items, &mut ctes)
+    }
+
+    fn items_with_ctes(
+        &self,
+        table: &str,
+        items: &[SelectItem],
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
         for item in items {
             match item {
                 SelectItem::Nested(n) => {
                     let child = self.relation(table, &n.relation)?;
                     if let Some(filter) = &n.filter {
-                        self.expr(child, filter)?;
+                        self.expr_with_ctes(child, filter, ctes)?;
                     }
-                    self.order(child, &n.order_by)?;
-                    self.items(child, &n.items)?;
+                    self.order_with_ctes(child, &n.order_by, ctes)?;
+                    self.items_with_ctes(child, &n.items, ctes)?;
                 }
-                SelectItem::Expr { expr, .. } => self.expr(table, expr)?,
+                SelectItem::Expr { expr, .. } => self.expr_with_ctes(table, expr, ctes)?,
                 SelectItem::Star | SelectItem::TableStar(_) => {}
             }
         }
@@ -433,49 +484,70 @@ impl Access<'_> {
     }
 
     fn expr(&self, table: &str, expr: &Expr) -> Result<(), HpqlError> {
+        let mut ctes = std::collections::HashSet::new();
+        self.expr_with_ctes(table, expr, &mut ctes)
+    }
+
+    fn expr_with_ctes(
+        &self,
+        table: &str,
+        expr: &Expr,
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
         match expr {
             Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(table, expr)?;
-                self.get(subquery)?;
+                self.expr_with_ctes(table, expr, ctes)?;
+                self.get_with_ctes(subquery, ctes)?;
             }
-            Expr::ScalarSubquery(q) | Expr::ExistsSubquery { subquery: q, .. } => self.get(q)?,
+            Expr::ScalarSubquery(q) | Expr::ExistsSubquery { subquery: q, .. } => {
+                self.get_with_ctes(q, ctes)?;
+            }
             Expr::Exists { relation, filter } => {
                 let child = self.relation(table, relation)?;
                 if let Some(filter) = filter {
-                    self.expr(child, filter)?;
+                    self.expr_with_ctes(child, filter, ctes)?;
                 }
             }
             Expr::Binary { left, right, .. } => {
-                self.expr(table, left)?;
-                self.expr(table, right)?;
+                self.expr_with_ctes(table, left, ctes)?;
+                self.expr_with_ctes(table, right, ctes)?;
             }
-            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => self.expr(table, inner)?,
+            Expr::Window { func, over } => {
+                self.expr_with_ctes(table, func, ctes)?;
+                for e in &over.partition_by {
+                    self.expr_with_ctes(table, e, ctes)?;
+                }
+                self.order_with_ctes(table, &over.order_by, ctes)?;
+            }
+            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+                self.expr_with_ctes(table, inner, ctes)?;
+            }
             Expr::Case {
                 branches,
                 else_expr,
             } => {
                 for (condition, value) in branches {
-                    self.expr(table, condition)?;
-                    self.expr(table, value)?;
+                    self.expr_with_ctes(table, condition, ctes)?;
+                    self.expr_with_ctes(table, value, ctes)?;
                 }
                 if let Some(value) = else_expr {
-                    self.expr(table, value)?;
+                    self.expr_with_ctes(table, value, ctes)?;
                 }
             }
             Expr::InList { expr, list, .. } => {
-                self.expr(table, expr)?;
+                self.expr_with_ctes(table, expr, ctes)?;
                 for item in list {
-                    self.expr(table, item)?;
+                    self.expr_with_ctes(table, item, ctes)?;
                 }
             }
             Expr::GroupConcat(group) => {
                 for expr in group.expressions() {
-                    self.expr(table, expr)?;
+                    self.expr_with_ctes(table, expr, ctes)?;
                 }
             }
             Expr::FuncCall { args, .. } => {
                 for arg in args {
-                    self.expr(table, arg)?;
+                    self.expr_with_ctes(table, arg, ctes)?;
                 }
             }
             Expr::Null

@@ -93,7 +93,7 @@ fn next_revision() -> u64 {
     NEXT.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Projection {
     pub fields: Vec<Option<Value>>,
     pub text: Vec<TextField>,

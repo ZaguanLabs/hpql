@@ -100,13 +100,18 @@ pub(super) fn execute(
     if q.having.is_some() {
         return Err(invalid("HAVING requires grouping"));
     }
+    let effective_select = if super::has_window_functions(&q.select) {
+        super::evaluate_windows(&mut rows, &q.select, params, None)?
+    } else {
+        q.select.clone()
+    };
     sort_rows(&mut rows, &q.order_by, params)?;
     let mut counters: RowMap = names
         .iter()
         .map(|n| (format!("@{n}"), Value::I64(0)))
         .collect();
     let mut result_columns = Vec::new();
-    for (i, item) in q.select.iter().enumerate() {
+    for (i, item) in effective_select.iter().enumerate() {
         match item {
             SelectItem::Star => {
                 for col in &columns {
@@ -133,7 +138,7 @@ pub(super) fn execute(
         )?;
         row.extend(counters.clone());
         let mut values = Vec::with_capacity(result_columns.len());
-        for item in &q.select {
+        for item in &effective_select {
             match item {
                 SelectItem::Star => {
                     for c in &columns {

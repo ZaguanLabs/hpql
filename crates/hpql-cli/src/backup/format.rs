@@ -212,6 +212,7 @@ pub(super) fn pk_col_index(table: &TableDef) -> Result<usize> {
 /// and primary key encoding, making row-level diffing (`TableDeltaMode::Patch`) sound.
 pub(super) fn same_row_layout(a: &TableDef, b: &TableDef) -> bool {
     a.columns.len() == b.columns.len()
+        && a.pk_column_names() == b.pk_column_names()
         && a.columns.iter().zip(&b.columns).all(|(x, y)| {
             x.name == y.name && x.col_type == y.col_type && x.primary_key == y.primary_key
         })
