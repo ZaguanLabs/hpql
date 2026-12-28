@@ -71,6 +71,7 @@ impl From<OldCatalog> for Catalog {
                         vector_indexes: table.vector_indexes,
                         fulltext_indexes: Vec::new(),
                         ttl_column: table.ttl_column,
+                        triggers: Vec::new(),
                     },
                 );
             }

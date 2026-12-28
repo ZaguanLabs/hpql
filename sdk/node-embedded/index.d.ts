@@ -9,8 +9,42 @@ export type HpqlValue =
   | Record<string, unknown>
   | unknown[];
 
-export type HpqlParams = Record<string, HpqlValue | undefined>;
+export type HpqlParams = Record<string, HpqlValue | undefined> | HpqlValue[];
 export type HpqlRow = Record<string, HpqlValue>;
+
+export interface QueryOptions {
+  returnArrays?: boolean;
+  safeIntegers?: boolean;
+}
+
+export interface ExecuteManyOptions extends QueryOptions {
+  atomic?: boolean;
+}
+
+export interface BatchStatementItem {
+  stmt: PreparedStatement | PreparedSql | string;
+  params?: HpqlParams;
+}
+
+export interface ImportSqliteOptions {
+  chunkSize?: number;
+  compact?: boolean;
+  openOptions?: OpenOptions;
+}
+
+export interface ImportSqliteStats {
+  tables: number;
+  indexes: number;
+  triggers: number;
+  rows: number;
+  durationMs: number;
+}
+
+export function importSqlite(
+  sqlitePath: string,
+  targetPathOrDb: string | Database,
+  options?: ImportSqliteOptions
+): ImportSqliteStats;
 
 export type HpqlErrorCode =
   | 'CORRUPT'
@@ -51,6 +85,7 @@ export interface OpenOptions {
   createIfMissing?: boolean;
   readOnly?: boolean;
   autoCompactSegments?: number | null;
+  safeIntegers?: boolean;
 }
 
 export type ExecOutcome =
@@ -59,7 +94,7 @@ export type ExecOutcome =
   | {
       kind: 'rows';
       columns: string[];
-      rows: HpqlRow[];
+      rows: HpqlRow[] | HpqlValue[][];
       nextCursor: string | null;
       affected: number;
       lastInsertId: number | bigint | null;
@@ -70,9 +105,10 @@ export interface FtsSearchOptions {
   mode?: 'and' | 'or';
   minShouldMatch?: number;
   maxPostingsPerTerm?: number | null;
+  earlyStop?: boolean;
 }
 
-export interface FtsSearchRowsOptions extends FtsSearchOptions {
+export interface FtsSearchRowsOptions extends FtsSearchOptions, QueryOptions {
   filterSql?: string;
   params?: HpqlParams;
   selectCols?: string[];
@@ -105,30 +141,166 @@ export interface TraverseHit {
 export class PreparedStatement {
   readonly usesCoveringIndex: boolean;
   readonly usesIndexCount: boolean;
-  execute(params?: HpqlParams): ExecOutcome;
-  executeAsync(params?: HpqlParams): Promise<ExecOutcome>;
-  query<T extends HpqlRow = HpqlRow>(params?: HpqlParams): T[];
-  queryAsync<T extends HpqlRow = HpqlRow>(params?: HpqlParams): Promise<T[]>;
-  queryOne<T extends HpqlRow = HpqlRow>(params?: HpqlParams): T | null;
-  queryOneAsync<T extends HpqlRow = HpqlRow>(params?: HpqlParams): Promise<T | null>;
-  queryEach<T extends HpqlRow = HpqlRow>(cb: (row: T) => boolean | void): number;
-  queryEach<T extends HpqlRow = HpqlRow>(
+  execute(params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeAsync(params?: HpqlParams, options?: QueryOptions): Promise<ExecOutcome>;
+  query<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): T[];
+  queryAsync<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): Promise<T[]>;
+  queryOne<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneAsync<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): Promise<T | null>;
+  queryValues(params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesAsync(params?: HpqlParams, options?: QueryOptions): Promise<HpqlValue[][]>;
+  queryOneValues(params?: HpqlParams, options?: QueryOptions): HpqlValue[] | null;
+  queryOneValuesAsync(params?: HpqlParams, options?: QueryOptions): Promise<HpqlValue[] | null>;
+  queryEach<T = HpqlRow>(cb: (row: T) => boolean | void, options?: QueryOptions): number;
+  queryEach<T = HpqlRow>(
     params: HpqlParams | undefined,
-    cb: (row: T) => boolean | void
+    cb: (row: T) => boolean | void,
+    options?: QueryOptions
   ): number;
 }
 
+export class PreparedSql {
+  readonly usesCoveringIndex: boolean;
+  readonly usesIndexCount: boolean;
+  execute(params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeAsync(params?: HpqlParams, options?: QueryOptions): Promise<ExecOutcome>;
+  query<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): T[];
+  queryAsync<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): Promise<T[]>;
+  queryOne<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneAsync<T = HpqlRow>(params?: HpqlParams, options?: QueryOptions): Promise<T | null>;
+  queryValues(params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesAsync(params?: HpqlParams, options?: QueryOptions): Promise<HpqlValue[][]>;
+  queryOneValues(params?: HpqlParams, options?: QueryOptions): HpqlValue[] | null;
+  queryOneValuesAsync(params?: HpqlParams, options?: QueryOptions): Promise<HpqlValue[] | null>;
+}
+
 export class Transaction {
-  execute(statement: string, params?: HpqlParams): ExecOutcome;
-  executeAsync(statement: string, params?: HpqlParams): Promise<ExecOutcome>;
-  executePrepared(stmt: PreparedStatement, params?: HpqlParams): ExecOutcome;
-  query<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): T[];
-  queryAsync<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): Promise<T[]>;
-  queryOne<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): T | null;
-  queryOneAsync<T extends HpqlRow = HpqlRow>(
+  execute(statement: string, params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeAsync(
     statement: string,
-    params?: HpqlParams
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<ExecOutcome>;
+  executePrepared(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): ExecOutcome;
+  executePreparedAsync(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<ExecOutcome>;
+  executeMany(items: BatchStatementItem[], options?: QueryOptions): ExecOutcome[];
+  executeManyAsync(items: BatchStatementItem[], options?: QueryOptions): Promise<ExecOutcome[]>;
+  query<T = HpqlRow>(statement: string, params?: HpqlParams, options?: QueryOptions): T[];
+  queryAsync<T = HpqlRow>(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOne<T = HpqlRow>(statement: string, params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneAsync<T = HpqlRow>(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
   ): Promise<T | null>;
+  queryValues(statement: string, params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesAsync(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
+  queryPrepared<T = HpqlRow>(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): T[];
+  queryPreparedAsync<T = HpqlRow>(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOnePrepared<T = HpqlRow>(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): T | null;
+  queryOnePreparedAsync<T = HpqlRow>(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T | null>;
+  queryValuesPrepared(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): HpqlValue[][];
+  queryValuesPreparedAsync(
+    stmt: PreparedStatement,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
+  executeSql(sql: string, params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeSqlAsync(sql: string, params?: HpqlParams, options?: QueryOptions): Promise<ExecOutcome>;
+  querySql<T = HpqlRow>(sql: string, params?: HpqlParams, options?: QueryOptions): T[];
+  querySqlAsync<T = HpqlRow>(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOneSql<T = HpqlRow>(sql: string, params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneSqlAsync<T = HpqlRow>(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T | null>;
+  queryValuesSql(sql: string, params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesSqlAsync(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
+  executePreparedSql(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): ExecOutcome;
+  executePreparedSqlAsync(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<ExecOutcome>;
+  queryPreparedSql<T = HpqlRow>(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): T[];
+  queryPreparedSqlAsync<T = HpqlRow>(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOnePreparedSql<T = HpqlRow>(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): T | null;
+  queryOnePreparedSqlAsync<T = HpqlRow>(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T | null>;
+  queryValuesPreparedSql(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): HpqlValue[][];
+  queryValuesPreparedSqlAsync(
+    stmt: PreparedSql,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
   bulkInsertPositional(table: string, rows: HpqlValue[][]): number;
   bulkUpdateByPk(
     table: string,
@@ -178,19 +350,78 @@ export class Database {
   readonly autoCompactSegments: number | null;
   setAutoCompactSegments(maxSegments: number | null): void;
 
-  execute(statement: string, params?: HpqlParams): ExecOutcome;
-  executeAsync(statement: string, params?: HpqlParams): Promise<ExecOutcome>;
+  execute(statement: string, params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeAsync(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<ExecOutcome>;
+  executeMany(items: BatchStatementItem[], options?: ExecuteManyOptions): ExecOutcome[];
+  executeManyAsync(
+    items: BatchStatementItem[],
+    options?: ExecuteManyOptions
+  ): Promise<ExecOutcome[]>;
   executeBatch(script: string): number;
   executeBatchAsync(script: string): Promise<number>;
-  query<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): T[];
-  queryAsync<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): Promise<T[]>;
-  queryOne<T extends HpqlRow = HpqlRow>(statement: string, params?: HpqlParams): T | null;
-  queryOneAsync<T extends HpqlRow = HpqlRow>(
+  query<T = HpqlRow>(statement: string, params?: HpqlParams, options?: QueryOptions): T[];
+  queryAsync<T = HpqlRow>(
     statement: string,
-    params?: HpqlParams
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOne<T = HpqlRow>(statement: string, params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneAsync<T = HpqlRow>(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
   ): Promise<T | null>;
+  queryValues(statement: string, params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesAsync(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
+  queryOneValues(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): HpqlValue[] | null;
+  queryOneValuesAsync(
+    statement: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[] | null>;
   explain(statement: string, params?: HpqlParams): string;
   prepare(statement: string): PreparedStatement;
+  prepareSql(sql: string): PreparedSql;
+  executeSql(sql: string, params?: HpqlParams, options?: QueryOptions): ExecOutcome;
+  executeSqlAsync(sql: string, params?: HpqlParams, options?: QueryOptions): Promise<ExecOutcome>;
+  executeSqlBatch(script: string): number;
+  executeSqlBatchAsync(script: string): Promise<number>;
+  querySql<T = HpqlRow>(sql: string, params?: HpqlParams, options?: QueryOptions): T[];
+  querySqlAsync<T = HpqlRow>(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T[]>;
+  queryOneSql<T = HpqlRow>(sql: string, params?: HpqlParams, options?: QueryOptions): T | null;
+  queryOneSqlAsync<T = HpqlRow>(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<T | null>;
+  queryValuesSql(sql: string, params?: HpqlParams, options?: QueryOptions): HpqlValue[][];
+  queryValuesSqlAsync(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[][]>;
+  queryOneValuesSql(sql: string, params?: HpqlParams, options?: QueryOptions): HpqlValue[] | null;
+  queryOneValuesSqlAsync(
+    sql: string,
+    params?: HpqlParams,
+    options?: QueryOptions
+  ): Promise<HpqlValue[] | null>;
 
   beginTransaction(options?: { writeOnly?: boolean }): Transaction;
   transaction<T>(fn: (tx: Transaction) => T): T;

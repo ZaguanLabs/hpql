@@ -1,0 +1,1002 @@
+//! `SQLite`-SQL compatibility execution layer for [`Database`], [`EmbeddedTx`], and
+//! [`OwnedEmbeddedTx`].
+//!
+//! Translates `SQLite` DDL, DML, `SELECT`, `PRAGMA`, `VACUUM`, `sqlite_schema` /
+//! `sqlite_master`, and `FTS5` virtual table queries once at [`Database::prepare_sql`] time
+//! and reuses HPQL's native [`PreparedStatement`] + `CompiledGet` fast paths.
+
+use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
+
+use hpql_core::{
+    ColumnType, FulltextTokenizer, HpqlError, Row, SortOrder, TableDef, TriggerEvent, Value,
+};
+use hpql_engine::{FtsSearchOptions, Session};
+use hpql_lang::sqlite::{
+    SessionScalarKind, SqlitePlan, split_sqlite_statements, translate_sqlite_with_schema,
+};
+
+use crate::{
+    Database, EmbeddedTx, ExecOutcome, OwnedEmbeddedTx, Params, PreparedStatement, Rows,
+    StorageDurability, map_query_result,
+};
+
+/// Pre-translated and pre-compiled `SQLite`-SQL statement created by [`Database::prepare_sql`].
+///
+/// Reuses HPQL's [`PreparedStatement`] and zero-`RowMap` `CompiledGet` fast paths so repeated
+/// executions pay zero SQL translation or parsing overhead.
+#[derive(Debug)]
+pub struct PreparedSql {
+    plan: SqlitePlan,
+    prepared: Option<PreparedStatement>,
+}
+
+impl PreparedSql {
+    /// Returns `true` when this prepared `SQLite` query executes on HPQL's covering-index fast path.
+    #[must_use]
+    pub fn uses_covering_index(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(PreparedStatement::uses_covering_index)
+    }
+
+    /// Returns `true` when this prepared `SQLite` query executes on HPQL's index-count fast path.
+    #[must_use]
+    pub fn uses_index_count(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(PreparedStatement::uses_index_count)
+    }
+
+    /// Returns the underlying translated [`SqlitePlan`].
+    #[must_use]
+    pub const fn plan(&self) -> &SqlitePlan {
+        &self.plan
+    }
+}
+
+fn single_row_outcome(col: &str, val: Value) -> ExecOutcome {
+    ExecOutcome::Rows(Rows::new(
+        vec![col.to_owned()],
+        vec![Row { values: vec![val] }],
+        None,
+        0,
+        None,
+    ))
+}
+
+fn empty_rows_outcome() -> ExecOutcome {
+    ExecOutcome::Rows(Rows::new(Vec::new(), Vec::new(), None, 0, None))
+}
+
+fn sqlite_type_name(ct: &ColumnType) -> &'static str {
+    match ct {
+        ColumnType::I16
+        | ColumnType::U32
+        | ColumnType::I32
+        | ColumnType::I64
+        | ColumnType::Bool => "INTEGER",
+        ColumnType::F64 | ColumnType::Decimal { .. } => "REAL",
+        ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_) => "BLOB",
+        _ => "TEXT",
+    }
+}
+
+fn format_sqlite_table_sql(tbl: &TableDef) -> String {
+    if tbl.fulltext_indexes.len() == 1 && tbl.fulltext_indexes[0].name == "idx_fts5" {
+        let fidx = &tbl.fulltext_indexes[0];
+        let cols: Vec<&str> = fidx.columns.iter().map(|(c, _)| c.as_str()).collect();
+        let tok = match fidx.tokenizer {
+            FulltextTokenizer::Trigram => ", tokenize='trigram'",
+            FulltextTokenizer::UnicodeCjk => ", tokenize='unicode61'",
+            _ => "",
+        };
+        return format!(
+            "CREATE VIRTUAL TABLE {} USING fts5({}{tok})",
+            tbl.name,
+            cols.join(", ")
+        );
+    }
+    let cols: Vec<String> = tbl
+        .columns
+        .iter()
+        .map(|c| {
+            let mut s = format!("{} {}", c.name, sqlite_type_name(&c.col_type));
+            if c.primary_key && !tbl.is_composite_pk() {
+                s.push_str(" PRIMARY KEY");
+            }
+            if !c.nullable && !c.primary_key {
+                s.push_str(" NOT NULL");
+            }
+            if let Some(def) = &c.default_value {
+                let _ = write!(s, " DEFAULT {}", def.literal());
+            }
+            s
+        })
+        .collect();
+    format!("CREATE TABLE {} ({})", tbl.name, cols.join(", "))
+}
+
+fn format_sqlite_index_sql(tbl: &TableDef, idx: &hpql_core::IndexDef) -> String {
+    let uq = if idx.unique { "UNIQUE " } else { "" };
+    let cols: Vec<String> = idx
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, (c, ord))| {
+            let key = idx.key_expr_at(i).unwrap_or(c.as_str());
+            match ord {
+                SortOrder::Asc => key.to_owned(),
+                SortOrder::Desc => format!("{key} DESC"),
+            }
+        })
+        .collect();
+    let where_part = idx
+        .where_sql
+        .as_deref()
+        .map(|w| format!(" WHERE {w}"))
+        .unwrap_or_default();
+    format!(
+        "CREATE {uq}INDEX {} ON {} ({}){where_part}",
+        idx.name,
+        tbl.name,
+        cols.join(", ")
+    )
+}
+
+fn format_sqlite_trigger_sql(tbl: &TableDef, tr: &hpql_core::TriggerDef) -> String {
+    let ev = match &tr.event {
+        TriggerEvent::Delete => "DELETE".to_owned(),
+        TriggerEvent::Update { columns: None } => "UPDATE".to_owned(),
+        TriggerEvent::Update {
+            columns: Some(cols),
+        } => format!("UPDATE OF {}", cols.join(", ")),
+        _ => "INSERT".to_owned(),
+    };
+    let when_part = tr
+        .when_expr
+        .as_deref()
+        .map(|w| format!(" WHEN {w}"))
+        .unwrap_or_default();
+    format!(
+        "CREATE TRIGGER {} AFTER {ev} ON {} FOR EACH ROW{when_part} BEGIN {}; END",
+        tr.name,
+        tbl.name,
+        tr.body_statements.join("; ")
+    )
+}
+
+fn eval_fts_query_expr(expr: &str, params: &Params) -> Result<String, HpqlError> {
+    let trimmed = expr.trim();
+    if let Some(pname) = trimmed.strip_prefix('$') {
+        let val = params.get(pname).ok_or_else(|| HpqlError::Syntax {
+            offset: 0,
+            message: format!("unbound FTS MATCH parameter `${pname}`"),
+        })?;
+        match val {
+            Value::Str(s) => Ok(s.clone()),
+            other => Err(HpqlError::TypeMismatch {
+                expected: "str".to_owned(),
+                actual: format!("{other:?}"),
+            }),
+        }
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+impl Database {
+    fn table_column_names(&self, table: &str) -> Option<Vec<String>> {
+        let cat = self.engine().ok()?.catalog_snapshot().ok()?;
+        let db = cat.databases.get(&self.default_db)?;
+        let tbl = db.tables.get(table)?;
+        Some(tbl.columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    fn new_sqlite_session(&self) -> Session {
+        let mut session = self.new_session();
+        session.strict_indexes = false;
+        session
+    }
+
+    fn record_sqlite_mutation(&self, outcome: &ExecOutcome) {
+        if let ExecOutcome::Rows(rows) = outcome {
+            if rows.affected() > 0 || rows.last_insert_id().is_some() {
+                self.last_changes.store(rows.affected(), Ordering::Relaxed);
+            }
+            if let Some(id) = rows.last_insert_id() {
+                self.last_insert_rowid.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Translates and pre-compiles a `SQLite` SQL statement into a reusable [`PreparedSql`].
+    ///
+    /// Translation and parsing occur once; repeated executions reuse HPQL's `CompiledGet`
+    /// fast paths when applicable.
+    pub fn prepare_sql(&self, sql: &str) -> Result<PreparedSql, HpqlError> {
+        let plan = translate_sqlite_with_schema(sql, |tbl| self.table_column_names(tbl))?;
+        let prepared = match &plan {
+            SqlitePlan::Hpql(hpql) => Some(self.prepare(hpql)?),
+            _ => None,
+        };
+        Ok(PreparedSql { plan, prepared })
+    }
+
+    /// Executes a single `SQLite` SQL statement with bound `$params` (using `"1"`, `"2"`, ... for `?`).
+    pub fn execute_sql(&self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
+        let prep = self.prepare_sql(sql)?;
+        self.execute_prepared_sql(&prep, params)
+    }
+
+    /// Executes a `SQLite` SQL query and returns its [`Rows`].
+    pub fn query_sql(&self, sql: &str, params: &Params) -> Result<Rows, HpqlError> {
+        self.execute_sql(sql, params)?.into_rows()
+    }
+
+    /// Executes a multi-statement `SQLite` SQL script (DDL migrations, triggers, seed data) in order.
+    pub fn execute_sql_batch(&self, script: &str) -> Result<usize, HpqlError> {
+        let stmts = split_sqlite_statements(script)?;
+        let empty = Params::new();
+        let mut executed = 0usize;
+        for raw in stmts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _ = self.execute_sql(trimmed, &empty)?;
+            executed += 1;
+        }
+        Ok(executed)
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] statement with bound parameters.
+    pub fn execute_prepared_sql(
+        &self,
+        prepared: &PreparedSql,
+        params: &Params,
+    ) -> Result<ExecOutcome, HpqlError> {
+        if let Some(ps) = &prepared.prepared {
+            let engine = self.engine()?;
+            if let Some(compiled) = &ps.compiled
+                && compiled.database() == self.default_db
+                && let Some((columns, rows, next_cursor)) =
+                    engine.execute_compiled_get_fast_with_strict(false, compiled, params)?
+            {
+                return Ok(ExecOutcome::Rows(Rows::new_shared(
+                    columns,
+                    rows,
+                    next_cursor,
+                    0,
+                    None,
+                )));
+            }
+            let mut session = self.new_sqlite_session();
+            let res = engine.execute(&mut session, &ps.stmt, params)?;
+            let outcome = map_query_result(res);
+            self.record_sqlite_mutation(&outcome);
+            return Ok(outcome);
+        }
+        self.exec_sqlite_plan(&prepared.plan, params, None)
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] query and returns its [`Rows`].
+    pub fn query_prepared_sql(
+        &self,
+        prepared: &PreparedSql,
+        params: &Params,
+    ) -> Result<Rows, HpqlError> {
+        self.execute_prepared_sql(prepared, params)?.into_rows()
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] query using a borrowed `(name, value)` slice,
+    /// avoiding `HashMap` allocation on hot compiled `SELECT` queries.
+    pub fn query_prepared_sql_args(
+        &self,
+        prepared: &PreparedSql,
+        args: &[(&str, Value)],
+    ) -> Result<Rows, HpqlError> {
+        if let Some(ps) = &prepared.prepared
+            && let Some(compiled) = &ps.compiled
+            && compiled.database() == self.default_db
+            && let Some((columns, rows, next_cursor)) = self
+                .engine()?
+                .execute_compiled_get_fast_with_strict(false, compiled, args)?
+        {
+            return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+        }
+        let mut map = Params::with_capacity(args.len());
+        for (k, v) in args {
+            map.insert((*k).to_owned(), v.clone());
+        }
+        self.query_prepared_sql(prepared, &map)
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] query with a single borrowed parameter.
+    pub fn query_prepared_sql_1(
+        &self,
+        prepared: &PreparedSql,
+        name: &str,
+        value: &Value,
+    ) -> Result<Rows, HpqlError> {
+        if let Some(ps) = &prepared.prepared
+            && let Some(compiled) = &ps.compiled
+            && compiled.database() == self.default_db
+        {
+            let slice: [(&str, &Value); 1] = [(name, value)];
+            if let Some((columns, rows, next_cursor)) = self
+                .engine()?
+                .execute_compiled_get_fast_with_strict(false, compiled, slice.as_slice())?
+            {
+                return Ok(Rows::new_shared(columns, rows, next_cursor, 0, None));
+            }
+        }
+        let mut map = Params::with_capacity(1);
+        map.insert(name.to_owned(), value.clone());
+        self.query_prepared_sql(prepared, &map)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn exec_sqlite_plan(
+        &self,
+        plan: &SqlitePlan,
+        params: &Params,
+        tx_session: Option<&mut Session>,
+    ) -> Result<ExecOutcome, HpqlError> {
+        match plan {
+            SqlitePlan::NoOp => Ok(empty_rows_outcome()),
+            SqlitePlan::Hpql(hpql) => {
+                let engine = self.engine()?;
+                let outcome = if let Some(sess) = tx_session {
+                    let prev = sess.strict_indexes;
+                    sess.strict_indexes = false;
+                    let res = engine.execute_str(sess, hpql, params);
+                    sess.strict_indexes = prev;
+                    map_query_result(res?)
+                } else {
+                    let mut sess = self.new_sqlite_session();
+                    map_query_result(engine.execute_str(&mut sess, hpql, params)?)
+                };
+                self.record_sqlite_mutation(&outcome);
+                Ok(outcome)
+            }
+            SqlitePlan::HpqlMany(stmts) => {
+                let engine = self.engine()?;
+                let mut last = empty_rows_outcome();
+                if let Some(sess) = tx_session {
+                    let prev = sess.strict_indexes;
+                    sess.strict_indexes = false;
+                    for s in stmts {
+                        let res = match engine.execute_str(sess, s, params) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                sess.strict_indexes = prev;
+                                return Err(e);
+                            }
+                        };
+                        last = map_query_result(res);
+                        self.record_sqlite_mutation(&last);
+                    }
+                    sess.strict_indexes = prev;
+                } else {
+                    let mut sess = self.new_sqlite_session();
+                    for s in stmts {
+                        last = map_query_result(engine.execute_str(&mut sess, s, params)?);
+                        self.record_sqlite_mutation(&last);
+                    }
+                }
+                Ok(last)
+            }
+            SqlitePlan::CreateIndex {
+                table,
+                index_name,
+                if_not_exists,
+                hpql,
+            } => {
+                if *if_not_exists
+                    && let Ok(cat) = self.engine()?.catalog_snapshot()
+                    && let Some(tbl) = cat
+                        .databases
+                        .get(&self.default_db)
+                        .and_then(|d| d.tables.get(table))
+                    && tbl.indexes.iter().any(|i| i.name == *index_name)
+                {
+                    return Ok(ExecOutcome::Message(format!(
+                        "INDEX `{index_name}` already exists"
+                    )));
+                }
+                let mut sess = self.new_sqlite_session();
+                Ok(map_query_result(
+                    self.engine()?.execute_str(&mut sess, hpql, params)?,
+                ))
+            }
+            SqlitePlan::DropIndex { name, if_exists } => {
+                let cat = self.engine()?.catalog_snapshot()?;
+                let owner = cat.databases.get(&self.default_db).and_then(|db| {
+                    db.tables
+                        .values()
+                        .find(|t| t.indexes.iter().any(|i| i.name == *name))
+                        .map(|t| t.name.clone())
+                });
+                let Some(tbl_name) = owner else {
+                    if *if_exists {
+                        return Ok(ExecOutcome::Message(format!(
+                            "INDEX `{name}` did not exist"
+                        )));
+                    }
+                    return Err(HpqlError::Storage(format!("index `{name}` does not exist")));
+                };
+                let mut sess = self.new_sqlite_session();
+                Ok(map_query_result(self.engine()?.execute_str(
+                    &mut sess,
+                    &format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;"),
+                    params,
+                )?))
+            }
+            SqlitePlan::Pragma { name, arg, is_set } => {
+                self.exec_sqlite_pragma(name, arg.as_deref(), *is_set)
+            }
+            SqlitePlan::Vacuum => {
+                let _ = self.compact()?;
+                Ok(ExecOutcome::Message("VACUUM OK".to_owned()))
+            }
+            SqlitePlan::Begin => {
+                if let Some(sess) = tx_session {
+                    self.engine()?.begin_tx_session(sess)?;
+                }
+                Ok(ExecOutcome::Message("TX BEGIN".to_owned()))
+            }
+            SqlitePlan::Commit => {
+                if let Some(sess) = tx_session {
+                    self.engine()?.commit_tx_session(sess)?;
+                }
+                Ok(ExecOutcome::Message("TX COMMIT".to_owned()))
+            }
+            SqlitePlan::Rollback => {
+                if let Some(sess) = tx_session {
+                    self.engine()?.rollback_tx_session(sess)?;
+                }
+                Ok(ExecOutcome::Message("TX ROLLBACK".to_owned()))
+            }
+            SqlitePlan::Savepoint(name) => {
+                if let Some(sess) = tx_session {
+                    self.engine()?.savepoint_tx_session(sess, name)?;
+                }
+                Ok(ExecOutcome::Message(format!("SAVEPOINT {name}")))
+            }
+            SqlitePlan::ReleaseSavepoint(name) => {
+                if let Some(sess) = tx_session {
+                    self.engine()?.release_savepoint_tx_session(sess, name)?;
+                }
+                Ok(ExecOutcome::Message(format!("RELEASE SAVEPOINT {name}")))
+            }
+            SqlitePlan::RollbackToSavepoint(name) => {
+                if let Some(sess) = tx_session {
+                    self.engine()?
+                        .rollback_to_savepoint_tx_session(sess, name)?;
+                }
+                Ok(ExecOutcome::Message(format!(
+                    "ROLLBACK TO SAVEPOINT {name}"
+                )))
+            }
+            SqlitePlan::SessionScalar { kind, alias } => {
+                let val = match kind {
+                    SessionScalarKind::Changes => Value::I64(
+                        i64::try_from(self.last_changes.load(Ordering::Relaxed))
+                            .unwrap_or(i64::MAX),
+                    ),
+                    SessionScalarKind::LastInsertRowid => {
+                        Value::I64(self.last_insert_rowid.load(Ordering::Relaxed))
+                    }
+                };
+                Ok(single_row_outcome(alias, val))
+            }
+            SqlitePlan::SqliteSchemaQuery { hpql } => self.exec_sqlite_schema_query(hpql, params),
+            SqlitePlan::CreateFts5 {
+                table,
+                if_not_exists,
+                columns,
+                tokenizer,
+                ..
+            } => {
+                let ine = if *if_not_exists { "IF NOT EXISTS " } else { "" };
+                let tok = match tokenizer {
+                    FulltextTokenizer::Trigram => " TOKENIZER trigram",
+                    FulltextTokenizer::UnicodeCjk => " TOKENIZER unicode_cjk",
+                    _ => "",
+                };
+                let mut defs = vec!["rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned()];
+                let mut fts_cols = Vec::with_capacity(columns.len());
+                for c in columns {
+                    defs.push(format!("`{c}` str?"));
+                    fts_cols.push(format!("`{c}`"));
+                }
+                defs.push(format!(
+                    "FULLTEXT INDEX idx_fts5 ({}){tok}",
+                    fts_cols.join(", ")
+                ));
+                let ddl = format!("CREATE TABLE {ine}`{table}` {{ {} }};", defs.join(", "));
+                let mut sess = self.new_sqlite_session();
+                Ok(map_query_result(self.engine()?.execute_str(
+                    &mut sess,
+                    &ddl,
+                    &Params::new(),
+                )?))
+            }
+            SqlitePlan::Fts5MatchQuery {
+                table,
+                query_expr,
+                select_cols,
+                extra_filter_sql,
+                limit,
+            } => self.exec_fts5_match_query(
+                table,
+                query_expr,
+                select_cols,
+                extra_filter_sql.as_deref(),
+                *limit,
+                params,
+            ),
+            _ => Err(HpqlError::Storage("unsupported SQLite plan".into())),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_sqlite_pragma(
+        &self,
+        name: &str,
+        arg: Option<&str>,
+        is_set: bool,
+    ) -> Result<ExecOutcome, HpqlError> {
+        match name {
+            "table_info" | "table_xinfo" => {
+                let tbl_name = arg.ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("PRAGMA {name} requires a table name"),
+                })?;
+                let cat = self.engine()?.catalog_snapshot()?;
+                let Some(tbl) = cat
+                    .databases
+                    .get(&self.default_db)
+                    .and_then(|d| d.tables.get(tbl_name))
+                else {
+                    return Ok(ExecOutcome::Rows(Rows::new(
+                        vec![
+                            "cid".into(),
+                            "name".into(),
+                            "type".into(),
+                            "notnull".into(),
+                            "dflt_value".into(),
+                            "pk".into(),
+                        ],
+                        Vec::new(),
+                        None,
+                        0,
+                        None,
+                    )));
+                };
+                let pk_names = tbl.pk_column_names();
+                let mut rows = Vec::with_capacity(tbl.columns.len());
+                for (cid, col) in tbl.columns.iter().enumerate() {
+                    let pk_pos = pk_names
+                        .iter()
+                        .position(|&p| p == col.name)
+                        .map_or(0_i64, |p| i64::try_from(p + 1).unwrap_or(1));
+                    let dflt = col
+                        .default_value
+                        .as_ref()
+                        .map_or(Value::Null, |d| Value::Str(d.literal()));
+                    rows.push(Row {
+                        values: vec![
+                            Value::I64(i64::try_from(cid).unwrap_or(0)),
+                            Value::Str(col.name.clone()),
+                            Value::Str(sqlite_type_name(&col.col_type).to_owned()),
+                            Value::I64(i64::from(!col.nullable)),
+                            dflt,
+                            Value::I64(pk_pos),
+                        ],
+                    });
+                }
+                Ok(ExecOutcome::Rows(Rows::new(
+                    vec![
+                        "cid".into(),
+                        "name".into(),
+                        "type".into(),
+                        "notnull".into(),
+                        "dflt_value".into(),
+                        "pk".into(),
+                    ],
+                    rows,
+                    None,
+                    0,
+                    None,
+                )))
+            }
+            "database_list" => {
+                let file = self
+                    .path()
+                    .map_or_else(String::new, |p| p.display().to_string());
+                Ok(ExecOutcome::Rows(Rows::new(
+                    vec!["seq".into(), "name".into(), "file".into()],
+                    vec![Row {
+                        values: vec![Value::I64(0), Value::Str("main".into()), Value::Str(file)],
+                    }],
+                    None,
+                    0,
+                    None,
+                )))
+            }
+            "page_size" => Ok(single_row_outcome("page_size", Value::I64(4096))),
+            "page_count" => {
+                let pages = self
+                    .path()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map_or(1_i64, |m| {
+                        i64::try_from(m.len().div_ceil(4096).max(1)).unwrap_or(1)
+                    });
+                Ok(single_row_outcome("page_count", Value::I64(pages)))
+            }
+            "freelist_count" => Ok(single_row_outcome("freelist_count", Value::I64(0))),
+            "auto_vacuum" => {
+                if is_set && let Some(v) = arg {
+                    let n = match v.to_ascii_uppercase().as_str() {
+                        "NONE" | "0" => 0,
+                        "FULL" | "1" => 1,
+                        "INCREMENTAL" | "2" => 2,
+                        _ => v.parse::<u64>().unwrap_or(0),
+                    };
+                    self.sqlite_auto_vacuum.store(n, Ordering::Relaxed);
+                }
+                Ok(single_row_outcome(
+                    "auto_vacuum",
+                    Value::I64(
+                        i64::try_from(self.sqlite_auto_vacuum.load(Ordering::Relaxed)).unwrap_or(0),
+                    ),
+                ))
+            }
+            "journal_mode" => Ok(single_row_outcome(
+                "journal_mode",
+                Value::Str("wal".to_owned()),
+            )),
+            "synchronous" => {
+                if is_set && let Some(v) = arg {
+                    let dur = match v.to_ascii_uppercase().as_str() {
+                        "OFF" | "0" => StorageDurability::None,
+                        "NORMAL" | "1" => StorageDurability::Normal,
+                        _ => StorageDurability::Full,
+                    };
+                    self.set_durability(dur)?;
+                }
+                let code = match self.durability()? {
+                    StorageDurability::None => 0,
+                    StorageDurability::Normal => 1,
+                    StorageDurability::Full => 2,
+                };
+                Ok(single_row_outcome("synchronous", Value::I64(code)))
+            }
+            "busy_timeout" => {
+                if is_set
+                    && let Some(v) = arg
+                    && let Ok(ms) = v.parse::<u64>()
+                {
+                    self.sqlite_busy_timeout_ms.store(ms, Ordering::Relaxed);
+                }
+                Ok(single_row_outcome(
+                    "busy_timeout",
+                    Value::I64(
+                        i64::try_from(self.sqlite_busy_timeout_ms.load(Ordering::Relaxed))
+                            .unwrap_or(5000),
+                    ),
+                ))
+            }
+            "foreign_keys" => Ok(single_row_outcome("foreign_keys", Value::I64(1))),
+            "cache_size" => {
+                let kib = i64::try_from((self.cache_bytes / 1024).max(1)).unwrap_or(8192);
+                Ok(single_row_outcome("cache_size", Value::I64(-kib)))
+            }
+            "temp_store" => Ok(single_row_outcome("temp_store", Value::I64(0))),
+            "wal_checkpoint" => {
+                self.checkpoint()?;
+                Ok(ExecOutcome::Rows(Rows::new(
+                    vec!["busy".into(), "log".into(), "checkpointed".into()],
+                    vec![Row {
+                        values: vec![Value::I64(0), Value::I64(0), Value::I64(0)],
+                    }],
+                    None,
+                    0,
+                    None,
+                )))
+            }
+            "incremental_vacuum" => {
+                let _ = self.compact_minor()?;
+                Ok(empty_rows_outcome())
+            }
+            _ => Ok(empty_rows_outcome()),
+        }
+    }
+
+    fn exec_sqlite_schema_query(
+        &self,
+        hpql: &str,
+        params: &Params,
+    ) -> Result<ExecOutcome, HpqlError> {
+        let cat = self.engine()?.catalog_snapshot()?;
+        let mem = crate::OpenOptions::new()
+            .strict_indexes(false)
+            .open_in_memory()?;
+        mem.execute(
+            "CREATE TABLE sqlite_schema {
+                id i64 PRIMARY KEY AUTO_INCREMENT,
+                type str,
+                name str,
+                tbl_name str,
+                rootpage i64,
+                sql str?
+            };",
+            &Params::new(),
+        )?;
+        let mut rootpage = 2_i64;
+        if let Some(db_meta) = cat.databases.get(&self.default_db) {
+            let mut rows = Vec::new();
+            let mut next_id = 1_i64;
+            for tbl in db_meta.tables.values() {
+                rows.push(vec![
+                    Value::I64(next_id),
+                    Value::Str("table".into()),
+                    Value::Str(tbl.name.clone()),
+                    Value::Str(tbl.name.clone()),
+                    Value::I64(rootpage),
+                    Value::Str(format_sqlite_table_sql(tbl)),
+                ]);
+                next_id += 1;
+                rootpage += 1;
+
+                for idx in &tbl.indexes {
+                    rows.push(vec![
+                        Value::I64(next_id),
+                        Value::Str("index".into()),
+                        Value::Str(idx.name.clone()),
+                        Value::Str(tbl.name.clone()),
+                        Value::I64(rootpage),
+                        Value::Str(format_sqlite_index_sql(tbl, idx)),
+                    ]);
+                    next_id += 1;
+                    rootpage += 1;
+                }
+                for tr in &tbl.triggers {
+                    rows.push(vec![
+                        Value::I64(next_id),
+                        Value::Str("trigger".into()),
+                        Value::Str(tr.name.clone()),
+                        Value::Str(tbl.name.clone()),
+                        Value::I64(0),
+                        Value::Str(format_sqlite_trigger_sql(tbl, tr)),
+                    ]);
+                    next_id += 1;
+                }
+            }
+            if !rows.is_empty() {
+                mem.bulk_load_sorted(vec![("sqlite_schema".to_owned(), rows)])?;
+            }
+        }
+        // Rewrite `SELECT *` to omit internal synthetic `id` column so `sqlite_schema` has exact 5 SQLite columns!
+        let adjusted = if let Some(prefix) = hpql.strip_suffix("SELECT *;") {
+            format!("{prefix}SELECT type, name, tbl_name, rootpage, sql;")
+        } else {
+            hpql.to_owned()
+        };
+        mem.execute(&adjusted, params)
+    }
+
+    fn exec_fts5_match_query(
+        &self,
+        table: &str,
+        query_expr: &str,
+        select_cols: &[String],
+        extra_filter_sql: Option<&str>,
+        limit: usize,
+        params: &Params,
+    ) -> Result<ExecOutcome, HpqlError> {
+        enum Proj {
+            Rowid,
+            Rank,
+            Col(usize),
+        }
+
+        let query_str = eval_fts_query_expr(query_expr, params)?;
+        let cat = self.engine()?.catalog_snapshot()?;
+        let tbl = cat
+            .databases
+            .get(&self.default_db)
+            .and_then(|d| d.tables.get(table))
+            .ok_or_else(|| HpqlError::Storage(format!("FTS table `{table}` does not exist")))?;
+        let fidx = tbl.fulltext_indexes.first().ok_or_else(|| {
+            HpqlError::Storage(format!("table `{table}` has no FULLTEXT INDEX for MATCH"))
+        })?;
+
+        let (hits, full_rows) = self.fts_search_rows(
+            table,
+            &fidx.name,
+            &query_str,
+            FtsSearchOptions::new(limit),
+            extra_filter_sql,
+            params,
+            &[],
+        )?;
+
+        if select_cols.is_empty() {
+            return Ok(ExecOutcome::Rows(full_rows));
+        }
+
+        let src_cols = full_rows.columns();
+        let mut out_cols = Vec::with_capacity(select_cols.len());
+        let mut projs = Vec::with_capacity(select_cols.len());
+        for raw in select_cols {
+            let trimmed = raw.trim();
+            let (expr_part, alias) = if let Some(pos) = trimmed.to_ascii_uppercase().rfind(" AS ") {
+                (
+                    trimmed[..pos].trim(),
+                    Some(
+                        trimmed[pos + 4..]
+                            .trim()
+                            .trim_matches('`')
+                            .trim_matches('"')
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (trimmed, None)
+            };
+            let clean = expr_part
+                .trim_matches('`')
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if clean == "rank" || clean.starts_with("bm25(") {
+                out_cols.push(alias.unwrap_or_else(|| expr_part.to_owned()));
+                projs.push(Proj::Rank);
+            } else if clean == "rowid" {
+                out_cols.push(alias.unwrap_or_else(|| "rowid".to_owned()));
+                projs.push(Proj::Rowid);
+            } else {
+                let col_name = expr_part
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(expr_part)
+                    .trim_matches('`')
+                    .trim_matches('"');
+                let idx = src_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(col_name))
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!("unknown FTS5 column `{col_name}` on `{table}`"))
+                    })?;
+                out_cols.push(alias.unwrap_or_else(|| col_name.to_owned()));
+                projs.push(Proj::Col(idx));
+            }
+        }
+
+        let mut out_rows = Vec::with_capacity(hits.len());
+        for (hit, row_ref) in hits.iter().zip(full_rows.iter()) {
+            let mut vals = Vec::with_capacity(projs.len());
+            for p in &projs {
+                match p {
+                    Proj::Rowid => vals.push(hit.pk.clone()),
+                    Proj::Rank => vals.push(Value::F64(-hit.score)),
+                    Proj::Col(idx) => {
+                        vals.push(row_ref.values().get(*idx).cloned().unwrap_or(Value::Null));
+                    }
+                }
+            }
+            out_rows.push(Row { values: vals });
+        }
+        Ok(ExecOutcome::Rows(Rows::new(
+            out_cols, out_rows, None, 0, None,
+        )))
+    }
+}
+
+impl EmbeddedTx<'_> {
+    /// Executes a single `SQLite` SQL statement inside this transaction.
+    pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
+        let cat = self.engine.catalog_snapshot()?;
+        let db_name = self.session.database.clone();
+        let plan = translate_sqlite_with_schema(sql, |tbl| {
+            cat.databases
+                .get(&db_name)
+                .and_then(|d| d.tables.get(tbl))
+                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+        })?;
+        match plan {
+            SqlitePlan::NoOp => Ok(empty_rows_outcome()),
+            SqlitePlan::Hpql(hpql) => {
+                let prev = self.session.strict_indexes;
+                self.session.strict_indexes = false;
+                let res = self.engine.execute_str(&mut self.session, &hpql, params);
+                self.session.strict_indexes = prev;
+                Ok(map_query_result(res?))
+            }
+            SqlitePlan::Savepoint(name) => {
+                self.savepoint(&name)?;
+                Ok(ExecOutcome::Message(format!("SAVEPOINT {name}")))
+            }
+            SqlitePlan::ReleaseSavepoint(name) => {
+                self.release_savepoint(&name)?;
+                Ok(ExecOutcome::Message(format!("RELEASE SAVEPOINT {name}")))
+            }
+            SqlitePlan::RollbackToSavepoint(name) => {
+                self.rollback_to_savepoint(&name)?;
+                Ok(ExecOutcome::Message(format!(
+                    "ROLLBACK TO SAVEPOINT {name}"
+                )))
+            }
+            _ => Err(HpqlError::Storage(
+                "statement type not supported inside borrowed EmbeddedTx::execute_sql".into(),
+            )),
+        }
+    }
+
+    /// Executes a `SQLite` SQL query inside this transaction and returns its [`Rows`].
+    pub fn query_sql(&mut self, sql: &str, params: &Params) -> Result<Rows, HpqlError> {
+        self.execute_sql(sql, params)?.into_rows()
+    }
+}
+
+impl OwnedEmbeddedTx {
+    /// Executes a single `SQLite` SQL statement inside this owned transaction.
+    pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
+        let prep = self.db.prepare_sql(sql)?;
+        self.execute_prepared_sql(&prep, params)
+    }
+
+    /// Executes a `SQLite` SQL query inside this owned transaction and returns its [`Rows`].
+    pub fn query_sql(&mut self, sql: &str, params: &Params) -> Result<Rows, HpqlError> {
+        self.execute_sql(sql, params)?.into_rows()
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] inside this owned transaction.
+    pub fn execute_prepared_sql(
+        &mut self,
+        prepared: &PreparedSql,
+        params: &Params,
+    ) -> Result<ExecOutcome, HpqlError> {
+        if let Some(ps) = &prepared.prepared {
+            let engine = self.db.engine()?;
+            let prev = self.session.strict_indexes;
+            self.session.strict_indexes = false;
+            let res = if let Some(compiled) = &ps.compiled
+                && compiled.database() == self.session.database
+                && let Some((columns, rows, next_cursor)) =
+                    engine.execute_compiled_get_in_session(&self.session, compiled, params)?
+            {
+                Ok(ExecOutcome::Rows(Rows::new_shared(
+                    columns,
+                    rows,
+                    next_cursor,
+                    0,
+                    None,
+                )))
+            } else {
+                engine
+                    .execute(&mut self.session, &ps.stmt, params)
+                    .map(map_query_result)
+            };
+            self.session.strict_indexes = prev;
+            let out = res?;
+            self.db.record_sqlite_mutation(&out);
+            return Ok(out);
+        }
+        self.db
+            .exec_sqlite_plan(&prepared.plan, params, Some(&mut self.session))
+    }
+
+    /// Executes a pre-translated [`PreparedSql`] query inside this owned transaction.
+    pub fn query_prepared_sql(
+        &mut self,
+        prepared: &PreparedSql,
+        params: &Params,
+    ) -> Result<Rows, HpqlError> {
+        self.execute_prepared_sql(prepared, params)?.into_rows()
+    }
+}

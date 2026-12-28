@@ -201,6 +201,18 @@ impl Access<'_> {
                 Ok(())
             }
             Statement::DropTable { name, .. } => self.require(name, Ddl),
+            Statement::CreateTrigger { trigger, .. } => self.require(&trigger.table, Ddl),
+            Statement::DropTrigger { name, .. } => {
+                if let Some(tbl) = self.catalog.databases.get(self.db).and_then(|db| {
+                    db.tables
+                        .values()
+                        .find(|t| t.triggers.iter().any(|tr| tr.name == *name))
+                }) {
+                    self.require(&tbl.name, Ddl)
+                } else {
+                    self.require("*", Ddl)
+                }
+            }
             Statement::Explain(inner) => self.check(inner),
             Statement::UseDatabase { name } => Engine::authorize_db_access(self.user, name),
             Statement::ShowColumns { table } | Statement::ShowIndexes { table } => {
@@ -390,6 +402,10 @@ impl Access<'_> {
         let res = (|| {
             if let Some(source) = &q.derived {
                 self.get_with_ctes(&source.query, ctes)?;
+            } else if let Some(tf) = &q.table_func {
+                for arg in &tf.args {
+                    self.expr_with_ctes(&q.table, arg, ctes)?;
+                }
             } else if !ctes.contains(&q.table) {
                 self.require(&q.table, Privilege::Read)?;
                 if q.for_update {
@@ -399,6 +415,10 @@ impl Access<'_> {
             for join in &q.joins {
                 if let Some(sub) = &join.subquery {
                     self.get_with_ctes(sub, ctes)?;
+                } else if let Some(tf) = &join.table_func {
+                    for arg in &tf.args {
+                        self.expr_with_ctes(&q.table, arg, ctes)?;
+                    }
                 } else if !ctes.contains(&join.table) {
                     self.require(&join.table, Privilege::Read)?;
                 }
@@ -519,7 +539,9 @@ impl Access<'_> {
                 }
                 self.order_with_ctes(table, &over.order_by, ctes)?;
             }
-            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => {
                 self.expr_with_ctes(table, inner, ctes)?;
             }
             Expr::Case {

@@ -367,9 +367,95 @@ impl<'a> Parser<'a> {
             })
         } else if self.eat_kw("TABLE") {
             self.parse_create_table()
+        } else if self.eat_kw("TRIGGER") {
+            self.parse_create_trigger()
         } else {
-            Err(self.err("expected DATABASE, USER, or TABLE after CREATE"))
+            Err(self.err("expected DATABASE, USER, TABLE, or TRIGGER after CREATE"))
         }
+    }
+
+    fn parse_create_trigger(&mut self) -> Result<Statement, HpqlError> {
+        let if_not_exists = self.eat_if_not_exists()?;
+        let name = self.expect_ident()?;
+        self.expect_kw("AFTER")?;
+        let timing = hpql_core::TriggerTiming::After;
+        let event = if self.eat_kw("INSERT") {
+            hpql_core::TriggerEvent::Insert
+        } else if self.eat_kw("DELETE") {
+            hpql_core::TriggerEvent::Delete
+        } else if self.eat_kw("UPDATE") {
+            let columns = if self.eat_kw("OF") {
+                let mut cols = vec![self.expect_ident()?];
+                while self.eat_kind(&TokenKind::Comma) {
+                    cols.push(self.expect_ident()?);
+                }
+                Some(cols)
+            } else {
+                None
+            };
+            hpql_core::TriggerEvent::Update { columns }
+        } else {
+            return Err(self.err("expected INSERT, UPDATE, or DELETE after AFTER"));
+        };
+        self.expect_kw("ON")?;
+        let table = self.expect_ident()?;
+        if self.eat_kw("FOR") {
+            self.expect_kw("EACH")?;
+            self.expect_kw("ROW")?;
+        }
+        let when_expr = if self.eat_kw("WHEN") {
+            let start_off = self.peek().map_or(self.input.len(), |t| t.span.start);
+            let _ = self.parse_expr()?;
+            let end_off = self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .map_or(start_off, |t| t.span.end);
+            Some(self.input[start_off..end_off].trim().to_owned())
+        } else {
+            None
+        };
+        self.expect_kw("BEGIN")?;
+        let mut body_statements = Vec::new();
+        while !self.eat_kw("END") {
+            if self.peek().is_none() {
+                return Err(self.err("expected END to close trigger body"));
+            }
+            let stmt_start = self.peek().map_or(self.input.len(), |t| t.span.start);
+            let body_stmt = self.nested(Self::parse_stmt)?;
+            if !matches!(
+                body_stmt,
+                Statement::Put(_) | Statement::Update(_) | Statement::Delete(_)
+            ) {
+                return Err(self.err("trigger body statements must be PUT, UPDATE, or DELETE"));
+            }
+            let stmt_end = self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .map_or(stmt_start, |t| t.span.end);
+            let raw_stmt = self.input[stmt_start..stmt_end].trim().to_owned();
+            if !raw_stmt.is_empty() {
+                body_statements.push(raw_stmt);
+            }
+            if !self.eat_kind(&TokenKind::Semicolon) && !self.is_kw("END") {
+                return Err(self.err("expected `;` after trigger body statement"));
+            }
+        }
+        if body_statements.is_empty() {
+            return Err(self.err("trigger body must contain at least one statement"));
+        }
+        Ok(Statement::CreateTrigger {
+            trigger: hpql_core::TriggerDef {
+                name,
+                table,
+                timing,
+                event,
+                when_expr,
+                body_statements,
+            },
+            if_not_exists,
+        })
     }
 
     fn parse_alter(&mut self) -> Result<Statement, HpqlError> {
@@ -447,8 +533,12 @@ impl<'a> Parser<'a> {
                 host,
                 if_exists,
             })
+        } else if self.eat_kw("TRIGGER") {
+            let if_exists = self.eat_if_exists()?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropTrigger { name, if_exists })
         } else {
-            Err(self.err("expected DATABASE, TABLE, or USER after DROP"))
+            Err(self.err("expected DATABASE, TABLE, USER, or TRIGGER after DROP"))
         }
     }
 
@@ -642,6 +732,7 @@ impl<'a> Parser<'a> {
                 vector_indexes,
                 fulltext_indexes,
                 ttl_column,
+                triggers: Vec::new(),
             },
             if_not_exists,
         })
@@ -850,20 +941,39 @@ impl<'a> Parser<'a> {
         };
         self.expect_kind(&TokenKind::LParen)?;
         let mut columns = Vec::new();
+        let mut key_exprs = Vec::new();
         loop {
-            let col = self.expect_ident()?;
+            let start_off = self.peek().map_or(self.input.len(), |t| t.span.start);
+            let expr = self.parse_expr()?;
+            let end_off = self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .map_or(start_off, |t| t.span.end);
             let order = if self.eat_kw("DESC") {
                 SortOrder::Desc
             } else {
                 let _ = self.eat_kw("ASC");
                 SortOrder::Asc
             };
-            columns.push((col, order));
+            if let Expr::Col(col) = &expr
+                && col.qualifier.is_none()
+            {
+                columns.push((col.name.clone(), order));
+                key_exprs.push(None);
+            } else {
+                let raw = self.input[start_off..end_off].trim().to_owned();
+                columns.push((raw.clone(), order));
+                key_exprs.push(Some(raw));
+            }
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
+        if key_exprs.iter().all(Option::is_none) {
+            key_exprs.clear();
+        }
         let mut include = Vec::new();
         if self.eat_kw("INCLUDE") {
             self.expect_kind(&TokenKind::LParen)?;
@@ -893,6 +1003,7 @@ impl<'a> Parser<'a> {
             unique,
             include,
             where_sql,
+            key_exprs,
         })
     }
 
@@ -992,31 +1103,61 @@ impl<'a> Parser<'a> {
                 self.expect_kw("JOIN")?;
                 JoinKind::Inner
             };
-            let (join_table, subquery) = if self.eat_kind(&TokenKind::LParen) {
+            let (join_table, subquery, table_func) = if self.eat_kind(&TokenKind::LParen) {
                 self.expect_kw("GET")?;
                 let sub = self.nested(Self::parse_get)?;
                 self.expect_kind(&TokenKind::RParen)?;
-                (String::new(), Some(Box::new(sub)))
+                (String::new(), Some(Box::new(sub)), None)
             } else {
-                (self.expect_ident()?, None)
+                let ident = self.expect_ident()?;
+                if self.eat_kind(&TokenKind::LParen) {
+                    let args = self.parse_table_func_args()?;
+                    let tf = crate::ast::TableFunc {
+                        name: ident.to_ascii_lowercase(),
+                        args,
+                    };
+                    (ident, None, Some(tf))
+                } else {
+                    (ident, None, None)
+                }
             };
             let _ = self.eat_kw("AS");
-            let join_alias = if self.is_kw("ON") {
-                None
+            let join_alias =
+                if self.is_kw("ON") || (table_func.is_some() && !self.is_alias_candidate()) {
+                    None
+                } else {
+                    Some(self.expect_ident()?)
+                };
+            let on = if table_func.is_some() && !self.is_kw("ON") {
+                Expr::Bool(true)
             } else {
-                Some(self.expect_ident()?)
+                self.expect_kw("ON")?;
+                self.parse_expr()?
             };
-            self.expect_kw("ON")?;
-            let on = self.parse_expr()?;
             joins.push(JoinClause {
                 kind,
                 table: join_table,
                 subquery,
+                table_func,
                 alias: join_alias,
                 on,
             });
         }
         Ok(joins)
+    }
+
+    fn parse_table_func_args(&mut self) -> Result<Vec<Expr>, HpqlError> {
+        let mut args = Vec::new();
+        if !self.eat_kind(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+        }
+        Ok(args)
     }
 
     fn parse_near(&mut self) -> Result<Option<NearClause>, HpqlError> {
@@ -1200,10 +1341,20 @@ impl<'a> Parser<'a> {
             .eat_kind(&TokenKind::LParen)
             .then(|| self.derived_source().map(Box::new))
             .transpose()?;
-        let table = if let Some(source) = &derived {
-            source.query.table.clone()
+        let (table, table_func) = if let Some(source) = &derived {
+            (source.query.table.clone(), None)
         } else {
-            self.expect_ident()?
+            let ident = self.expect_ident()?;
+            if self.eat_kind(&TokenKind::LParen) {
+                let args = self.parse_table_func_args()?;
+                let tf = crate::ast::TableFunc {
+                    name: ident.to_ascii_lowercase(),
+                    args,
+                };
+                (ident, Some(tf))
+            } else {
+                (ident, None)
+            }
         };
         let mut allow_scan = self.eat_kw("SCAN");
         let alias = if !allow_scan && (self.eat_kw("AS") || self.is_alias_candidate()) {
@@ -1283,6 +1434,7 @@ impl<'a> Parser<'a> {
             with_recursive: false,
             ctes: Vec::new(),
             derived,
+            table_func,
             distinct,
             table,
             alias,
@@ -1669,31 +1821,43 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
-        let left = self.parse_add()?;
+        let left = self.parse_bitor()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
-            self.expect_kw("NULL")?;
-            return Ok(Expr::IsNull {
-                expr: Box::new(left),
-                negated,
+            if self.eat_kw("NULL") {
+                return Ok(Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                });
+            }
+            let right = self.parse_bitor()?;
+            return Ok(Expr::Binary {
+                left: Box::new(left),
+                op: if negated { BinOp::IsNot } else { BinOp::Is },
+                right: Box::new(right),
             });
         }
-        let negated_in = self.is_kw("NOT")
+        let negated_pred = self.is_kw("NOT")
             && matches!(
                 self.peek_n(1),
                 Some(Token {
                     kind: TokenKind::Ident(s),
                     ..
-                }) if s.eq_ignore_ascii_case("IN") || s.eq_ignore_ascii_case("BETWEEN")
+                }) if s.eq_ignore_ascii_case("IN")
+                    || s.eq_ignore_ascii_case("BETWEEN")
+                    || s.eq_ignore_ascii_case("LIKE")
+                    || s.eq_ignore_ascii_case("ILIKE")
+                    || s.eq_ignore_ascii_case("GLOB")
             );
-        if negated_in {
+        if negated_pred {
             self.pos += 1;
         }
         if self.eat_kw("BETWEEN") {
-            let lower = self.parse_add()?;
+            let lower = self.parse_bitor()?;
             self.expect_kw("AND")?;
-            let upper = self.parse_add()?;
+            let upper = self.parse_bitor()?;
             self.count_operator()?;
             self.extend_chain(1)?;
             let range = Expr::FuncCall {
@@ -1701,7 +1865,7 @@ impl<'a> Parser<'a> {
                 distinct: false,
                 args: vec![left, lower, upper],
             };
-            return Ok(if negated_in {
+            return Ok(if negated_pred {
                 Expr::Not(Box::new(range))
             } else {
                 range
@@ -1715,7 +1879,7 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::InSubquery {
                     expr: Box::new(left),
                     subquery: Box::new(sub),
-                    negated: negated_in,
+                    negated: negated_pred,
                 });
             }
             let mut list = vec![self.parse_expr()?];
@@ -1726,7 +1890,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::InList {
                 expr: Box::new(left),
                 list,
-                negated: negated_in,
+                negated: negated_pred,
             });
         }
 
@@ -1748,6 +1912,8 @@ impl<'a> Parser<'a> {
             Some(BinOp::Like)
         } else if self.eat_kw("ILIKE") {
             Some(BinOp::ILike)
+        } else if self.eat_kw("GLOB") {
+            Some(BinOp::Glob)
         } else if self.eat_kw("STARTS") {
             self.expect_kw("WITH")?;
             Some(BinOp::StartsWith)
@@ -1756,15 +1922,72 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(op) = op {
-            let right = self.parse_add()?;
-            Ok(Expr::Binary {
+            let right = self.parse_bitor()?;
+            let cmp = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
+            };
+            Ok(if negated_pred {
+                Expr::Not(Box::new(cmp))
+            } else {
+                cmp
             })
         } else {
             Ok(left)
         }
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_bitand()?;
+        while self.eat_kind(&TokenKind::BitOr) {
+            let right = self.parse_bitand()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::BitOr,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_shift()?;
+        while self.eat_kind(&TokenKind::BitAnd) {
+            let right = self.parse_shift()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinOp::BitAnd,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, HpqlError> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = if self.eat_kind(&TokenKind::Shl) {
+                BinOp::Shl
+            } else if self.eat_kind(&TokenKind::Shr) {
+                BinOp::Shr
+            } else {
+                break;
+            };
+            let right = self.parse_add()?;
+            self.count_operator()?;
+            self.extend_chain(1)?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
     }
 
     fn parse_add(&mut self) -> Result<Expr, HpqlError> {
@@ -1774,10 +1997,12 @@ impl<'a> Parser<'a> {
                 BinOp::Add
             } else if self.eat_kind(&TokenKind::Minus) {
                 BinOp::Sub
+            } else if self.eat_kind(&TokenKind::Concat) {
+                BinOp::Concat
             } else {
                 break;
             };
-            let interval = self.eat_kw("INTERVAL");
+            let interval = op != BinOp::Concat && self.eat_kw("INTERVAL");
             let right = self.parse_mul()?;
             self.count_operator()?;
             self.extend_chain(1)?;
@@ -1805,18 +2030,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mul(&mut self) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_primary()?;
+        let mut left = self.parse_collate()?;
         loop {
             let op = if self.eat_kind(&TokenKind::Star) {
                 BinOp::Mul
             } else if self.eat_kind(&TokenKind::Slash) {
                 BinOp::Div
+            } else if self.eat_kind(&TokenKind::Percent) {
+                BinOp::Mod
             } else if self.eat_kw("FDIV") {
                 BinOp::FloatDiv
             } else {
                 break;
             };
-            let right = self.parse_primary()?;
+            let right = self.parse_collate()?;
             self.count_operator()?;
             self.extend_chain(1)?;
             left = Expr::Binary {
@@ -1826,6 +2053,27 @@ impl<'a> Parser<'a> {
             };
         }
         Ok(left)
+    }
+
+    fn parse_collate(&mut self) -> Result<Expr, HpqlError> {
+        let mut expr = self.parse_primary()?;
+        while self.eat_kw("COLLATE") {
+            let name = self.expect_ident()?;
+            let nocase = if name.eq_ignore_ascii_case("NOCASE") {
+                true
+            } else if name.eq_ignore_ascii_case("BINARY") {
+                false
+            } else {
+                return Err(self.err(format!(
+                    "unsupported collation `{name}` (supported: NOCASE, BINARY)"
+                )));
+            };
+            expr = Expr::Collate {
+                expr: Box::new(expr),
+                nocase,
+            };
+        }
+        Ok(expr)
     }
 
     fn counter(&mut self) -> Result<Expr, HpqlError> {
@@ -1990,11 +2238,37 @@ impl<'a> Parser<'a> {
             if name.eq_ignore_ascii_case("cast") {
                 let arg = self.parse_expr()?;
                 self.expect_kw("AS")?;
-                self.expect_kw("SIGNED")?;
-                self.eat_kw("INTEGER");
+                let ty_raw = self.expect_ident()?;
+                let cast_fn = match ty_raw.to_ascii_uppercase().as_str() {
+                    "SIGNED" => {
+                        let _ = self.eat_kw("INTEGER");
+                        "cast_signed"
+                    }
+                    "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "I64" | "I32" => {
+                        "cast_int"
+                    }
+                    "REAL" | "FLOAT" | "DOUBLE" | "F64" => {
+                        let _ = self.eat_kw("PRECISION");
+                        "cast_real"
+                    }
+                    "TEXT" | "STR" | "VARCHAR" | "CHAR" | "CHARACTER" | "CLOB" => "cast_text",
+                    "BLOB" | "BYTES" | "BINARY" | "VARBINARY" => "cast_blob",
+                    "NUMERIC" | "DECIMAL" => "cast_numeric",
+                    _ => {
+                        return Err(self.err(format!("unsupported CAST target type `{ty_raw}`")));
+                    }
+                };
+                // Skip optional type length/precision e.g. VARCHAR(255) or DECIMAL(10, 2)
+                if self.eat_kind(&TokenKind::LParen) {
+                    let _ = self.expect_usize()?;
+                    if self.eat_kind(&TokenKind::Comma) {
+                        let _ = self.expect_usize()?;
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                }
                 self.expect_kind(&TokenKind::RParen)?;
                 return Ok(Expr::FuncCall {
-                    name: "cast_signed".into(),
+                    name: cast_fn.into(),
                     distinct: false,
                     args: vec![arg],
                 });

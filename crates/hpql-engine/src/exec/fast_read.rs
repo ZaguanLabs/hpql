@@ -64,6 +64,10 @@ pub(crate) enum PosPred {
         values: Vec<Value>,
     },
     ColTruthy(usize),
+    Expr {
+        expr: Arc<Expr>,
+        cols: Vec<(usize, String)>,
+    },
     Const(Option<bool>),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
@@ -119,6 +123,13 @@ impl PosPred {
                     out.push(*col);
                 }
             }
+            Self::Expr { cols, .. } => {
+                for (c, _) in cols {
+                    if !out.contains(c) {
+                        out.push(*c);
+                    }
+                }
+            }
             Self::Const(_) => {}
             Self::Not(inner) => inner.collect_cols(out),
             Self::And(l, r) | Self::Or(l, r) => {
@@ -134,6 +145,7 @@ impl PosPred {
             | Self::IsNull { col, .. }
             | Self::InList { col, .. }
             | Self::ColTruthy(col) => cols.contains(col),
+            Self::Expr { cols: ecols, .. } => ecols.iter().any(|(c, _)| cols.contains(c)),
             Self::Const(_) => false,
             Self::Not(inner) => inner.references_any_col(cols),
             Self::And(l, r) | Self::Or(l, r) => {
@@ -150,6 +162,16 @@ impl PosPred {
             | Self::ColTruthy(col) => {
                 let lhs = row.get(*col).unwrap_or(&Value::Null);
                 self.eval_atom_tribool(lhs)
+            }
+            Self::Expr { expr, cols } => {
+                let mut map = super::RowMap::new();
+                for (ci, cname) in cols {
+                    let v = row.get(*ci).cloned().unwrap_or(Value::Null);
+                    map.insert(cname.clone(), v);
+                }
+                let empty_params = Params::new();
+                let out = eval_expr(expr, Some(&map), &empty_params)?;
+                Ok(crate::eval::as_tribool(&out))
             }
             Self::Const(v) => Ok(*v),
             Self::Not(inner) => Ok(inner.eval_tribool_slice(row)?.map(|b| !b)),
@@ -188,6 +210,16 @@ impl PosPred {
             | Self::ColTruthy(col) => {
                 let lhs = view.decode_col(*col)?;
                 self.eval_atom_tribool(&lhs)
+            }
+            Self::Expr { expr, cols } => {
+                let mut map = super::RowMap::new();
+                for (ci, cname) in cols {
+                    let v = view.decode_col(*ci)?;
+                    map.insert(cname.clone(), v);
+                }
+                let empty_params = Params::new();
+                let out = eval_expr(expr, Some(&map), &empty_params)?;
+                Ok(crate::eval::as_tribool(&out))
             }
             Self::Const(v) => Ok(*v),
             Self::Not(inner) => Ok(inner.eval_tribool_indexed(view)?.map(|b| !b)),
@@ -1100,6 +1132,9 @@ fn build_covering_spec_for_index(
     proj_indices: &[usize],
     residual_preds: &[PredTemplate],
 ) -> Option<CoveringSpec> {
+    if idx.has_expr_keys() {
+        return None;
+    }
     let pk_type = tbl.columns[pk_idx].col_type.clone();
     let pk_decodable = is_decodable_index_type(&pk_type);
     let include_col_indices: Vec<usize> = idx
@@ -1476,11 +1511,23 @@ fn parse_const_literal(expr: &Expr) -> Option<Value> {
     }
 }
 
-/// Compiles a deterministic row-local partial index `WHERE` predicate into a zero-`RowMap`
-/// positional [`PosPred`] tree. Supports `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS NULL`,
-/// `IS NOT NULL`, `IN (...)`, `NOT IN (...)`, `BETWEEN`, `AND`, `OR`, `NOT`, bare boolean
-/// columns, and literal constants; rejects subqueries, `$params`, unknown columns, and
-/// non-deterministic expressions.
+fn compile_partial_expr_fallback(tbl: &TableDef, expr: &Expr) -> Result<PosPred, HpqlError> {
+    let mut col_indices = Vec::new();
+    super::validate_deterministic_row_expr(tbl, expr, "partial index WHERE", &mut col_indices)?;
+    let cols = col_indices
+        .into_iter()
+        .map(|ci| (ci, tbl.columns[ci].name.clone()))
+        .collect();
+    Ok(PosPred::Expr {
+        expr: Arc::new(expr.clone()),
+        cols,
+    })
+}
+
+/// Compiles a deterministic row-local partial index `WHERE` predicate into a [`PosPred`] tree.
+/// Simple column comparisons execute zero-`RowMap`, while general deterministic scalar/JSON
+/// expressions (e.g. `json_valid(payload)`, `lower(email)`, `CASE WHEN ...`) fall back to
+/// `PosPred::Expr`; rejects subqueries, `$params`, unknown columns, and non-deterministic calls.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn compile_partial_where(tbl: &TableDef, expr: &Expr) -> Result<PosPred, HpqlError> {
     match expr {
@@ -1548,104 +1595,83 @@ pub(crate) fn compile_partial_where(tbl: &TableDef, expr: &Expr) -> Result<PosPr
                     rhs: lhs,
                 });
             }
-            Err(HpqlError::Storage(format!(
-                "partial index WHERE comparison on `{}` must compare a table column against a literal constant",
-                tbl.name
-            )))
+            compile_partial_expr_fallback(tbl, expr)
         }
-        Expr::IsNull { expr, negated } => {
-            let Expr::Col(col) = expr.as_ref() else {
-                return Err(HpqlError::Storage(format!(
-                    "partial index WHERE IS [NOT] NULL on `{}` requires a column reference",
-                    tbl.name
-                )));
-            };
-            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
-                HpqlError::Storage(format!(
-                    "partial index WHERE references unknown column `{}` on `{}`",
-                    col.name, tbl.name
-                ))
-            })?;
-            Ok(PosPred::IsNull {
-                col: idx,
-                negated: *negated,
-            })
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            if let Expr::Col(col) = inner.as_ref() {
+                let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "partial index WHERE references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+                return Ok(PosPred::IsNull {
+                    col: idx,
+                    negated: *negated,
+                });
+            }
+            compile_partial_expr_fallback(tbl, expr)
         }
         Expr::InList {
-            expr,
+            expr: inner,
             list,
             negated,
         } => {
-            let Expr::Col(col) = expr.as_ref() else {
-                return Err(HpqlError::Storage(format!(
-                    "partial index WHERE IN on `{}` requires a column reference",
-                    tbl.name
-                )));
-            };
-            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
-                HpqlError::Storage(format!(
-                    "partial index WHERE references unknown column `{}` on `{}`",
-                    col.name, tbl.name
-                ))
-            })?;
-            let mut values = Vec::with_capacity(list.len());
-            for item in list {
-                let Some(v) = parse_const_literal(item) else {
-                    return Err(HpqlError::Storage(format!(
-                        "partial index WHERE IN list on `{}` requires literal constants",
-                        tbl.name
-                    )));
-                };
-                values.push(v);
+            if let Expr::Col(col) = inner.as_ref()
+                && list.iter().all(|item| parse_const_literal(item).is_some())
+            {
+                let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "partial index WHERE references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+                let values = list
+                    .iter()
+                    .filter_map(parse_const_literal)
+                    .collect::<Vec<_>>();
+                return Ok(PosPred::InList {
+                    col: idx,
+                    negated: *negated,
+                    values,
+                });
             }
-            Ok(PosPred::InList {
-                col: idx,
-                negated: *negated,
-                values,
-            })
+            compile_partial_expr_fallback(tbl, expr)
         }
         Expr::FuncCall {
             name,
             distinct: false,
             args,
         } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
-            let Expr::Col(col) = &args[0] else {
-                return Err(HpqlError::Storage(format!(
-                    "partial index WHERE BETWEEN on `{}` requires a column reference",
-                    tbl.name
-                )));
-            };
-            let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
-                HpqlError::Storage(format!(
-                    "partial index WHERE references unknown column `{}` on `{}`",
-                    col.name, tbl.name
-                ))
-            })?;
-            let (Some(lo), Some(hi)) =
-                (parse_const_literal(&args[1]), parse_const_literal(&args[2]))
-            else {
-                return Err(HpqlError::Storage(format!(
-                    "partial index WHERE BETWEEN on `{}` requires literal bounds",
-                    tbl.name
-                )));
-            };
-            Ok(PosPred::And(
-                Box::new(PosPred::Bin {
-                    col: idx,
-                    op: BinOp::GtEq,
-                    rhs: lo,
-                }),
-                Box::new(PosPred::Bin {
-                    col: idx,
-                    op: BinOp::LtEq,
-                    rhs: hi,
-                }),
-            ))
+            if let Expr::Col(col) = &args[0]
+                && let (Some(lo), Some(hi)) =
+                    (parse_const_literal(&args[1]), parse_const_literal(&args[2]))
+            {
+                let idx = col_pos_unaliased(tbl, col).ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "partial index WHERE references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+                return Ok(PosPred::And(
+                    Box::new(PosPred::Bin {
+                        col: idx,
+                        op: BinOp::GtEq,
+                        rhs: lo,
+                    }),
+                    Box::new(PosPred::Bin {
+                        col: idx,
+                        op: BinOp::LtEq,
+                        rhs: hi,
+                    }),
+                ));
+            }
+            compile_partial_expr_fallback(tbl, expr)
         }
-        _ => Err(HpqlError::Storage(format!(
-            "unsupported partial index WHERE expression on `{}` (only deterministic column predicates over literal constants are allowed)",
-            tbl.name
-        ))),
+        _ => compile_partial_expr_fallback(tbl, expr),
     }
 }
 
@@ -2265,6 +2291,7 @@ impl Engine {
             return Ok(None);
         };
         if q.derived.is_some()
+            || q.table_func.is_some()
             || !q.ctes.is_empty()
             || !q.set_ops.is_empty()
             || !q.joins.is_empty()
@@ -2325,6 +2352,9 @@ impl Engine {
             }
             let mut best: Option<CountCandidate> = None;
             for idx in Self::all_indexes(&tbl) {
+                if idx.has_expr_keys() {
+                    continue;
+                }
                 if !super::filter_implies_partial_index(
                     q.filter.as_ref(),
                     idx.where_sql.as_deref(),
@@ -2487,6 +2517,9 @@ impl Engine {
             let all_indexes = Self::all_indexes(&tbl);
             let mut best: Option<(usize, bool, bool, bool, bool, CompiledAccess)> = None;
             for idx in &all_indexes {
+                if idx.has_expr_keys() {
+                    continue;
+                }
                 if !super::filter_implies_partial_index(
                     q.filter.as_ref(),
                     idx.where_sql.as_deref(),
@@ -4123,6 +4156,7 @@ impl Engine {
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
         if q.derived.is_some()
+            || q.table_func.is_some()
             || !q.joins.is_empty()
             || !q.group_by.is_empty()
             || q.having.is_some()

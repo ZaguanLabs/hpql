@@ -346,6 +346,9 @@ impl Engine {
         base: &TableDef,
         join: &JoinClause,
     ) -> Result<Option<(ColRef, ColRef)>, HpqlError> {
+        if join.table_func.is_some() {
+            return Ok(None);
+        }
         let prefix = join.alias.as_deref().unwrap_or(&join.table);
         let right_table_match = if join.alias.is_some() {
             ""

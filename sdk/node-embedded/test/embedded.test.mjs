@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { Database, HpqlError } from '../index.mjs';
+import { Database, HpqlError, PreparedSql, importSqlite } from '../index.mjs';
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'hpql-node-test-'));
@@ -336,5 +337,286 @@ describe('@hpql/embedded', () => {
       ]
     );
     db.close();
+  });
+
+  it('supports Issue #12 polish: positional params, returnArrays/queryValues, safeIntegers, prepared async tx, and atomic executeMany', async () => {
+    const db = Database.inMemory({ strictIndexes: true, safeIntegers: false });
+    db.execute(`
+      TABLE items {
+        id i64 PRIMARY KEY,
+        bucket i64,
+        label str,
+        INDEX idx_bucket (bucket, id) INCLUDE (label)
+      };
+    `);
+
+    const ins = db.prepare('PUT items { id: $1, bucket: $2, label: $3 };');
+    const getById = db.prepare('GET items WHERE id = $1 SELECT id, label;');
+    const getBucket = db.prepare(
+      'GET items WHERE bucket = $1 ORDER BY id ASC SELECT id, label;'
+    );
+
+    // 1. Atomic executeManyAsync with mixed prepared & raw statements + positional params
+    const batchOut = await db.executeManyAsync(
+      [
+        { stmt: ins, params: [1, 10, 'alpha'] },
+        { stmt: ins, params: [2, 10, 'beta'] },
+        { stmt: 'PUT items { id: $1, bucket: $2, label: $3 };', params: [3, 20, 'gamma'] },
+      ],
+      { atomic: true }
+    );
+    assert.equal(batchOut.length, 3);
+    assert.equal(batchOut[0].kind, 'rows');
+
+    // Atomic batch rolls back ALL writes on error (duplicate PK on item #2)
+    await assert.rejects(
+      () =>
+        db.executeManyAsync(
+          [
+            { stmt: ins, params: [99, 10, 'should_rollback'] },
+            { stmt: ins, params: [1, 10, 'dup_pk'] },
+          ],
+          { atomic: true }
+        ),
+      (err) => err.code === 'CONSTRAINT'
+    );
+    assert.equal(getById.queryOne([99]), null);
+
+    // 2. Positional params + returnArrays / queryValues / queryValuesAsync / queryOneValues
+    assert.deepEqual(getById.queryOneValues([1]), [1, 'alpha']);
+    assert.deepEqual(await getById.queryOneValuesAsync([2]), [2, 'beta']);
+    assert.deepEqual(getBucket.queryValues([10]), [
+      [1, 'alpha'],
+      [2, 'beta'],
+    ]);
+    assert.deepEqual(await getBucket.queryValuesAsync([10]), [
+      [1, 'alpha'],
+      [2, 'beta'],
+    ]);
+    assert.deepEqual(
+      db.queryValues('GET items WHERE bucket = $1 ORDER BY id ASC SELECT id, label;', [10]),
+      [
+        [1, 'alpha'],
+        [2, 'beta'],
+      ]
+    );
+
+    // 3. safeIntegers per-query and per-database
+    const safeRow = getById.queryOne([1], { safeIntegers: true });
+    assert.equal(typeof safeRow.id, 'bigint');
+    assert.equal(safeRow.id, 1n);
+    const safeArr = await getById.queryValuesAsync([2], { safeIntegers: true });
+    assert.deepEqual(safeArr, [[2n, 'beta']]);
+
+    const safeDb = Database.inMemory({ safeIntegers: true });
+    safeDb.execute('TABLE nums { id i64 PRIMARY KEY, v i64 };');
+    safeDb.execute('PUT nums { id: 1, v: 42 };');
+    assert.equal(safeDb.queryOne('GET nums WHERE id = 1 SELECT id, v;').v, 42n);
+    assert.deepEqual(safeDb.queryValues('GET nums WHERE id = 1 SELECT id, v;'), [[1n, 42n]]);
+    safeDb.close();
+
+    // 4. Prepared async queries & executions + executeManyAsync inside Transaction
+    await db.transactionAsync(async (tx) => {
+      await tx.executePreparedAsync(ins, [4, 10, 'delta']);
+      const rowsInTx = await tx.queryPreparedAsync(getBucket, [10]);
+      assert.equal(rowsInTx.length, 3);
+      const oneInTx = await tx.queryOnePreparedAsync(getById, [4]);
+      assert.deepEqual(oneInTx, { id: 4, label: 'delta' });
+      const valsInTx = await tx.queryValuesPreparedAsync(getById, [4], { safeIntegers: true });
+      assert.deepEqual(valsInTx, [[4n, 'delta']]);
+      const txBatch = await tx.executeManyAsync([
+        { stmt: ins, params: [5, 10, 'epsilon'] },
+        { stmt: getById, params: [5] },
+      ], { returnArrays: true });
+      assert.deepEqual(txBatch[1].rows, [[5, 'epsilon']]);
+    });
+    assert.equal(getBucket.queryValues([10]).length, 4);
+
+    db.close();
+  });
+
+  it('supports Issue #14 SQLite-SQL compatibility mode (DDL, FTS5, PRAGMAs, sqlite_master, PreparedSql, async tx) and streaming importSqlite', async () => {
+    await withTempDirAsync(async (dir) => {
+      // Part A: Direct SQLite-SQL compatibility mode
+      const db = Database.inMemory({ strictIndexes: true });
+      const n = await db.executeSqlBatchAsync(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          payload TEXT,
+          deleted_at TEXT
+        );
+        CREATE INDEX idx_threads_proj_title ON threads (project_id, lower(title)) WHERE deleted_at IS NULL;
+
+        CREATE TABLE audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          thread_id TEXT NOT NULL,
+          action TEXT NOT NULL
+        );
+
+        CREATE TRIGGER trg_threads_ins AFTER INSERT ON threads
+        BEGIN
+          INSERT INTO audit (thread_id, action) VALUES (NEW.id, 'inserted');
+        END;
+
+        CREATE VIRTUAL TABLE messages_fts USING fts5(title, body, tokenize='trigram');
+      `);
+      assert.ok(n >= 7);
+
+      // PRAGMAs & sqlite_master introspection
+      assert.equal(db.queryOneSql('PRAGMA journal_mode').journal_mode, 'wal');
+      assert.equal(db.queryOneSql('PRAGMA synchronous').synchronous, 1);
+      assert.equal(db.queryOneSql('PRAGMA busy_timeout').busy_timeout, 5000);
+      const tinfo = db.querySql('PRAGMA table_info(threads)');
+      assert.deepEqual(
+        tinfo.map((c) => c.name),
+        ['id', 'project_id', 'title', 'payload', 'deleted_at']
+      );
+      const schemaRows = db.querySql(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY name ASC"
+      );
+      const schemaNames = schemaRows.map((r) => r.name);
+      assert.ok(schemaNames.includes('threads'));
+      assert.ok(schemaNames.includes('idx_threads_proj_title'));
+      assert.ok(schemaNames.includes('trg_threads_ins'));
+
+      // PreparedSql + positional params + executeManyAsync + async tx with savepoint
+      const insThread = db.prepareSql(
+        'INSERT INTO threads (id, project_id, title, payload, deleted_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      assert.ok(insThread instanceof PreparedSql);
+      const insFts = db.prepareSql('INSERT INTO messages_fts (title, body) VALUES (?, ?)');
+      const getByLower = db.prepareSql(
+        'SELECT id, title FROM threads WHERE project_id = ? AND lower(title) = ? AND deleted_at IS NULL'
+      );
+
+      await db.executeManyAsync(
+        [
+          { stmt: insThread, params: ['t1', 'p1', 'Auth OAuth Token', '{"tags":["auth","sec"]}', null] },
+          { stmt: insThread, params: ['t2', 'p1', 'Database Migration', '{"tags":["db"]}', null] },
+          { stmt: insFts, params: ['OAuth Flow', 'Refreshing oauth_token_v3 credentials'] },
+          { stmt: insFts, params: ['Migration', 'Streaming SQLite bulk import pipeline'] },
+        ],
+        { atomic: true }
+      );
+
+      assert.deepEqual(getByLower.queryOneValues(['p1', 'auth oauth token']), [
+        't1',
+        'Auth OAuth Token',
+      ]);
+      assert.equal(
+        (await db.queryOneSqlAsync("SELECT count(*) AS c FROM audit")).c,
+        2
+      );
+
+      // JSON1 + json_each + FTS5 MATCH + bm25()
+      const ftsHits = await db.querySqlAsync(
+        'SELECT rowid, title, bm25(messages_fts) AS rank FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank LIMIT 5',
+        ['oauth_token']
+      );
+      assert.equal(ftsHits.length, 1);
+      assert.equal(ftsHits[0].title, 'OAuth Flow');
+      assert.equal(typeof ftsHits[0].rank, 'number');
+
+      const tagRows = db.querySql(
+        "SELECT t.id, je.value AS tag FROM threads t, json_each(t.payload, '$.tags') je WHERE t.id = ? ORDER BY je.value ASC",
+        ['t1']
+      );
+      assert.deepEqual(
+        tagRows.map((r) => r.tag),
+        ['auth', 'sec']
+      );
+
+      // Async transaction with prepared SQL + savepoint rollback
+      await db.transactionAsync(async (tx) => {
+        await tx.executePreparedSqlAsync(insThread, ['t3', 'p1', 'Kept', '{}', null]);
+        await assert.rejects(async () => {
+          await tx.withSavepointAsync('sp1', async (inner) => {
+            await inner.executePreparedSqlAsync(insThread, ['t4', 'p1', 'RolledBack', '{}', null]);
+            throw new Error('rollback savepoint');
+          });
+        });
+        const cnt = await tx.queryOneSqlAsync('SELECT count(*) AS c FROM threads');
+        assert.equal(cnt.c, 3);
+      });
+
+      assert.equal(db.queryOneSql('SELECT changes() AS c').c >= 1, true);
+      db.executeSql('VACUUM');
+      db.close();
+
+      // Part B: Streaming importSqlite from a real node:sqlite database file
+      const sqPath = join(dir, 'source.sqlite');
+      const hpqlPath = join(dir, 'migrated.hpqldb');
+
+      const src = new DatabaseSync(sqPath);
+      src.exec(`
+        CREATE TABLE accounts (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX idx_accounts_email_lower ON accounts (lower(email)) WHERE active = 1;
+
+        CREATE TABLE notes (
+          title TEXT NOT NULL,
+          body TEXT NOT NULL
+        );
+
+        CREATE TABLE account_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          account_id TEXT NOT NULL
+        );
+
+        CREATE TRIGGER trg_account_log AFTER INSERT ON accounts
+        BEGIN
+          INSERT INTO account_log (account_id) VALUES (NEW.id);
+        END;
+
+        CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, tokenize='trigram');
+      `);
+      src.prepare('INSERT INTO accounts (id, email, active) VALUES (?, ?, ?)').run('a1', 'Alice@Example.COM', 1);
+      src.prepare('INSERT INTO accounts (id, email, active) VALUES (?, ?, ?)').run('a2', 'Bob@Example.COM', 0);
+      src.prepare('INSERT INTO notes (title, body) VALUES (?, ?)').run('Note 1', 'Implicit rowid row');
+      src.prepare('INSERT INTO docs_fts (title, body) VALUES (?, ?)').run('Guide', 'Welcome to streaming_sqlite_importer');
+      src.close();
+
+      const stats = importSqlite(sqPath, hpqlPath);
+      assert.equal(stats.tables, 4);
+      assert.equal(stats.indexes, 1);
+      assert.equal(stats.triggers, 1);
+      // 2 accounts + 2 account_log (from trigger in SQLite) + 1 notes + 1 docs_fts = 6
+      assert.equal(stats.rows, 6);
+
+      const migrated = Database.open(hpqlPath, { encryption: { mode: 'none' } });
+      const foundAcc = migrated.queryOneSql(
+        'SELECT id, email FROM accounts WHERE lower(email) = ? AND active = 1',
+        ['alice@example.com']
+      );
+      assert.deepEqual(foundAcc, { id: 'a1', email: 'Alice@Example.COM' });
+
+      const foundNotes = migrated.querySql('SELECT rowid, title, body FROM notes');
+      assert.equal(foundNotes.length, 1);
+      assert.equal(foundNotes[0].title, 'Note 1');
+
+      const ftsMigrated = migrated.querySql(
+        'SELECT title FROM docs_fts WHERE docs_fts MATCH ?',
+        ['sqlite_importer']
+      );
+      assert.deepEqual(ftsMigrated, [{ title: 'Guide' }]);
+
+      // Migrated trigger fires on new inserts into the migrated HPQL database!
+      migrated.executeSql('INSERT INTO accounts (id, email, active) VALUES (?, ?, ?)', [
+        'a3',
+        'Carol@Example.COM',
+        1,
+      ]);
+      assert.equal(migrated.queryOneSql('SELECT count(*) AS c FROM account_log').c, 3);
+      migrated.close();
+    });
   });
 });

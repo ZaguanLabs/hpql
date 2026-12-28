@@ -38,7 +38,9 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
     match expr {
         Expr::Window { .. } => true,
         Expr::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_has_window(inner),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_has_window(inner)
+        }
         Expr::InList { expr, list, .. } => {
             expr_has_window(expr) || list.iter().any(expr_has_window)
         }
@@ -71,6 +73,8 @@ enum WindowKind {
     CountStar,
     CountExpr,
     Sum,
+    Lag,
+    Lead,
 }
 
 struct WindowPlan<'a> {
@@ -78,10 +82,19 @@ struct WindowPlan<'a> {
     alias: Option<String>,
     kind: WindowKind,
     arg: Option<&'a Expr>,
+    offset_expr: Option<&'a Expr>,
+    default_expr: Option<&'a Expr>,
     over: &'a WindowSpec,
 }
 
-fn parse_window_func(expr: &Expr) -> Result<(WindowKind, Option<&Expr>), HpqlError> {
+type ParsedWinFunc<'a> = (
+    WindowKind,
+    Option<&'a Expr>,
+    Option<&'a Expr>,
+    Option<&'a Expr>,
+);
+
+fn parse_window_func(expr: &Expr) -> Result<ParsedWinFunc<'_>, HpqlError> {
     let Expr::FuncCall {
         name,
         distinct,
@@ -107,7 +120,7 @@ fn parse_window_func(expr: &Expr) -> Result<(WindowKind, Option<&Expr>), HpqlErr
                     message: "ROW_NUMBER() takes no arguments".to_owned(),
                 });
             }
-            Ok((WindowKind::RowNumber, None))
+            Ok((WindowKind::RowNumber, None, None, None))
         }
         "RANK" => {
             if !args.is_empty() {
@@ -116,7 +129,7 @@ fn parse_window_func(expr: &Expr) -> Result<(WindowKind, Option<&Expr>), HpqlErr
                     message: "RANK() takes no arguments".to_owned(),
                 });
             }
-            Ok((WindowKind::Rank, None))
+            Ok((WindowKind::Rank, None, None, None))
         }
         "DENSE_RANK" => {
             if !args.is_empty() {
@@ -125,27 +138,45 @@ fn parse_window_func(expr: &Expr) -> Result<(WindowKind, Option<&Expr>), HpqlErr
                     message: "DENSE_RANK() takes no arguments".to_owned(),
                 });
             }
-            Ok((WindowKind::DenseRank, None))
+            Ok((WindowKind::DenseRank, None, None, None))
         }
         "COUNT" => match args.as_slice() {
-            [Expr::Str(s)] if s == "*" => Ok((WindowKind::CountStar, None)),
-            [arg] => Ok((WindowKind::CountExpr, Some(arg))),
+            [Expr::Str(s)] if s == "*" => Ok((WindowKind::CountStar, None, None, None)),
+            [arg] => Ok((WindowKind::CountExpr, Some(arg), None, None)),
             _ => Err(HpqlError::Syntax {
                 offset: 0,
                 message: "COUNT(...) OVER (...) requires `*` or one expression".to_owned(),
             }),
         },
         "SUM" => match args.as_slice() {
-            [arg] => Ok((WindowKind::Sum, Some(arg))),
+            [arg] => Ok((WindowKind::Sum, Some(arg), None, None)),
             _ => Err(HpqlError::Syntax {
                 offset: 0,
                 message: "SUM(...) OVER (...) requires one expression".to_owned(),
             }),
         },
+        "LAG" => match args.as_slice() {
+            [arg] => Ok((WindowKind::Lag, Some(arg), None, None)),
+            [arg, off] => Ok((WindowKind::Lag, Some(arg), Some(off), None)),
+            [arg, off, def] => Ok((WindowKind::Lag, Some(arg), Some(off), Some(def))),
+            _ => Err(HpqlError::Syntax {
+                offset: 0,
+                message: "LAG(...) OVER (...) requires 1 to 3 arguments".to_owned(),
+            }),
+        },
+        "LEAD" => match args.as_slice() {
+            [arg] => Ok((WindowKind::Lead, Some(arg), None, None)),
+            [arg, off] => Ok((WindowKind::Lead, Some(arg), Some(off), None)),
+            [arg, off, def] => Ok((WindowKind::Lead, Some(arg), Some(off), Some(def))),
+            _ => Err(HpqlError::Syntax {
+                offset: 0,
+                message: "LEAD(...) OVER (...) requires 1 to 3 arguments".to_owned(),
+            }),
+        },
         _ => Err(HpqlError::Syntax {
             offset: 0,
             message: format!(
-                "unsupported window function `{name}` (supported: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM)"
+                "unsupported window function `{name}` (supported: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, LAG, LEAD)"
             ),
         }),
     }
@@ -158,7 +189,7 @@ fn collect_and_rewrite_expr<'a>(
 ) -> Result<Expr, HpqlError> {
     match expr {
         Expr::Window { func, over } => {
-            let (kind, arg) = parse_window_func(func)?;
+            let (kind, arg, offset_expr, default_expr) = parse_window_func(func)?;
             let idx = plans.len();
             let synth_col = format!("__hpql_win_{idx}");
             plans.push(WindowPlan {
@@ -166,6 +197,8 @@ fn collect_and_rewrite_expr<'a>(
                 alias: top_alias.map(str::to_owned),
                 kind,
                 arg,
+                offset_expr,
+                default_expr,
                 over,
             });
             Ok(Expr::Col(ColRef {
@@ -173,6 +206,13 @@ fn collect_and_rewrite_expr<'a>(
                 name: synth_col,
             }))
         }
+        Expr::Collate {
+            expr: inner,
+            nocase,
+        } => Ok(Expr::Collate {
+            expr: Box::new(collect_and_rewrite_expr(inner, None, plans)?),
+            nocase: *nocase,
+        }),
         Expr::Binary { left, op, right } => Ok(Expr::Binary {
             left: Box::new(collect_and_rewrite_expr(left, None, plans)?),
             op: *op,
@@ -371,6 +411,7 @@ pub(super) fn extract_top_n_window_hint(
     let first_over = plans[0].over;
     if !plans.iter().all(|p| {
         p.over == first_over
+            && p.kind != WindowKind::Lead
             && !matches!(
                 (p.kind, p.over.order_by.is_empty()),
                 (
@@ -754,6 +795,51 @@ pub(super) fn evaluate_windows(
                         }
                     }
                 }
+                WindowKind::Lag | WindowKind::Lead => {
+                    let arg = plan.arg.expect("LAG/LEAD requires arg");
+                    for (pos, (row_idx, _)) in entries.iter().enumerate() {
+                        let offset = match plan.offset_expr {
+                            None => 1usize,
+                            Some(off_e) => {
+                                let v = eval_expr(off_e, Some(&rows[*row_idx]), params)?;
+                                let n = match v {
+                                    Value::I64(n) => n,
+                                    Value::I32(n) => i64::from(n),
+                                    Value::Null => {
+                                        computed.push((*row_idx, Value::Null));
+                                        continue;
+                                    }
+                                    other => {
+                                        return Err(HpqlError::TypeMismatch {
+                                            expected: "non-negative integer offset".to_owned(),
+                                            actual: format!("{other:?}"),
+                                        });
+                                    }
+                                };
+                                if n < 0 {
+                                    return Err(HpqlError::Syntax {
+                                        offset: 0,
+                                        message: "LAG/LEAD offset must be non-negative".to_owned(),
+                                    });
+                                }
+                                usize::try_from(n).unwrap_or(usize::MAX)
+                            }
+                        };
+                        let target = if plan.kind == WindowKind::Lag {
+                            pos.checked_sub(offset)
+                        } else {
+                            pos.checked_add(offset).filter(|&t| t < entries.len())
+                        };
+                        let val = if let Some(t_pos) = target {
+                            eval_expr(arg, Some(&rows[entries[t_pos].0]), params)?
+                        } else if let Some(def_e) = plan.default_expr {
+                            eval_expr(def_e, Some(&rows[*row_idx]), params)?
+                        } else {
+                            Value::Null
+                        };
+                        computed.push((*row_idx, val));
+                    }
+                }
             }
         }
 
@@ -789,7 +875,9 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
         Expr::Binary { left, right, .. } => {
             expr_references_table(left, name) || expr_references_table(right, name)
         }
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_references_table(inner, name),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_references_table(inner, name)
+        }
         Expr::InList { expr, list, .. } => {
             expr_references_table(expr, name) || list.iter().any(|e| expr_references_table(e, name))
         }

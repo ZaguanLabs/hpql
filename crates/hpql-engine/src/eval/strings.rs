@@ -1,38 +1,200 @@
 //! String offsets in SQL are one-based. Text positions count characters,
-//! whereas LENGTH returns the byte count, including for binary data.
+//! whereas `LENGTH` / `OCTET_LENGTH` returns byte counts for strings and binary data.
 
-use super::{HpqlError, Value, charge};
+use std::fmt::Write as _;
+
+use super::{HpqlError, Value, charge, float_number};
 
 fn integer(v: &Value) -> Result<i64, HpqlError> {
     match v {
         Value::I64(n) => Ok(*n),
         Value::I32(n) => Ok(i64::from(*n)),
+        Value::Bool(b) => Ok(i64::from(*b)),
         _ => Err(HpqlError::TypeMismatch {
             expected: "integer".into(),
-            actual: "non-integer string position".into(),
+            actual: "non-integer argument".into(),
         }),
     }
 }
 
 fn signed(v: &Value) -> Result<Value, HpqlError> {
-    let Value::Str(s) = v else {
-        return integer(v).map(Value::I64);
-    };
-    charge(0, 1 + s.len() / 64)?;
-    let s = s.trim_start();
-    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    if len == 0 {
-        return Ok(Value::I64(0));
-    }
-    let prefix = &s[..s.len() - digits.len() + len];
-    Ok(Value::I64(prefix.parse().unwrap_or_else(|_| {
-        if prefix.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::I64(n) => Ok(Value::I64(*n)),
+        Value::I32(n) => Ok(Value::I64(i64::from(*n))),
+        Value::Bool(b) => Ok(Value::I64(i64::from(*b))),
+        Value::F64(f) => {
+            #[allow(clippy::cast_possible_truncation)]
+            let n = if f.is_nan() {
+                0
+            } else if *f >= 9_223_372_036_854_775_808.0 {
+                i64::MAX
+            } else if *f <= -9_223_372_036_854_775_808.0 {
+                i64::MIN
+            } else {
+                f.trunc() as i64
+            };
+            Ok(Value::I64(n))
         }
-    })))
+        Value::Decimal { mantissa, scale } => {
+            let div = 10_i128.saturating_pow(u32::from(*scale));
+            let n = if div == 0 { 0 } else { *mantissa / div };
+            Ok(Value::I64(i64::try_from(n).unwrap_or(if n < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            })))
+        }
+        Value::Str(s) | Value::Json(s) => {
+            charge(0, 1 + s.len() / 64)?;
+            let s = s.trim_start();
+            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+            let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+            if len == 0 {
+                return Ok(Value::I64(0));
+            }
+            let prefix = &s[..s.len() - digits.len() + len];
+            Ok(Value::I64(prefix.parse().unwrap_or_else(|_| {
+                if prefix.starts_with('-') {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            })))
+        }
+        Value::Bytes(b) => {
+            let s = String::from_utf8_lossy(b);
+            signed(&Value::Str(s.into_owned()))
+        }
+        _ => integer(v).map(Value::I64),
+    }
+}
+
+fn cast_real(v: &Value) -> Result<Value, HpqlError> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::F64(f) => Ok(Value::F64(*f)),
+        Value::I32(n) => Ok(Value::F64(f64::from(*n))),
+        #[allow(clippy::cast_precision_loss)]
+        Value::I64(n) => Ok(Value::F64(*n as f64)),
+        Value::Bool(b) => Ok(Value::F64(f64::from(u8::from(*b)))),
+        Value::Decimal { .. } => Ok(Value::F64(float_number(v)?)),
+        Value::Str(s) | Value::Json(s) => {
+            charge(0, 1 + s.len() / 64)?;
+            let s = s.trim_start();
+            // SQLite parses the longest leading numeric float prefix, defaulting to 0.0.
+            let bytes = s.as_bytes();
+            let mut i = 0usize;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            let mut has_digit = false;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                has_digit = true;
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    has_digit = true;
+                    i += 1;
+                }
+            }
+            if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                let save = i;
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                let exp_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == exp_start {
+                    i = save;
+                }
+            }
+            if !has_digit {
+                return Ok(Value::F64(0.0));
+            }
+            let val = s[..i].parse::<f64>().unwrap_or(0.0);
+            Ok(Value::F64(if val.is_finite() { val } else { 0.0 }))
+        }
+        Value::Bytes(b) => {
+            let s = String::from_utf8_lossy(b);
+            cast_real(&Value::Str(s.into_owned()))
+        }
+        _ => Ok(Value::F64(0.0)),
+    }
+}
+
+pub(super) fn value_to_text(v: &Value) -> Result<String, HpqlError> {
+    let out = match v {
+        Value::Str(s) | Value::Json(s) => s.clone(),
+        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+        Value::I32(n) => n.to_string(),
+        Value::I64(n) => n.to_string(),
+        Value::F64(f) => format!("{f}"),
+        Value::Decimal { mantissa, scale } => {
+            if *scale == 0 {
+                mantissa.to_string()
+            } else {
+                let sign = if *mantissa < 0 { "-" } else { "" };
+                let digits = mantissa.unsigned_abs().to_string();
+                let s = usize::from(*scale);
+                if digits.len() <= s {
+                    format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
+                } else {
+                    let split = digits.len() - s;
+                    format!("{sign}{}.{}", &digits[..split], &digits[split..])
+                }
+            }
+        }
+        Value::Uuid(u) => u.to_string(),
+        Value::Timestamp(t) => t.to_string(),
+        Value::Date(d) => d.to_string(),
+        Value::Null => String::new(),
+        other => format!("{other:?}"),
+    };
+    charge(out.len(), 1)?;
+    Ok(out)
+}
+
+fn cast_blob(v: &Value) -> Result<Value, HpqlError> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Bytes(b) => {
+            charge(b.len(), 1)?;
+            Ok(Value::Bytes(b.clone()))
+        }
+        other => {
+            let s = value_to_text(other)?;
+            Ok(Value::Bytes(s.into_bytes()))
+        }
+    }
+}
+
+fn cast_numeric(v: &Value) -> Result<Value, HpqlError> {
+    match v {
+        Value::Null | Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. } => {
+            Ok(v.clone())
+        }
+        Value::Bool(b) => Ok(Value::I64(i64::from(*b))),
+        Value::Str(s) | Value::Json(s) => {
+            let trimmed = s.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return Ok(Value::I64(i));
+            }
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                return Ok(Value::F64(f));
+            }
+            cast_real(v)
+        }
+        other => cast_real(other),
+    }
 }
 
 fn substring(s: &str, pos: i64, len: i64) -> Result<Value, HpqlError> {
@@ -61,18 +223,362 @@ fn substring(s: &str, pos: i64, len: i64) -> Result<Value, HpqlError> {
     Ok(Value::Str(tail[..end].to_owned()))
 }
 
+fn trim_str(s: &str, chars: Option<&str>, left: bool, right: bool) -> Result<Value, HpqlError> {
+    charge(s.len(), 1 + s.len() / 64)?;
+    let out = match chars {
+        None => match (left, right) {
+            (true, true) => s.trim(),
+            (true, false) => s.trim_start(),
+            (false, true) => s.trim_end(),
+            (false, false) => s,
+        },
+        Some(set) => {
+            let pat = |c: char| set.contains(c);
+            match (left, right) {
+                (true, true) => s.trim_matches(pat),
+                (true, false) => s.trim_start_matches(pat),
+                (false, true) => s.trim_end_matches(pat),
+                (false, false) => s,
+            }
+        }
+    };
+    Ok(Value::Str(out.to_owned()))
+}
+
+fn replace_str(s: &str, from: &str, to: &str) -> Result<Value, HpqlError> {
+    charge(0, 1 + s.len() / 64)?;
+    if from.is_empty() {
+        charge(s.len(), 0)?;
+        return Ok(Value::Str(s.to_owned()));
+    }
+    // Pre-compute exact output length so pathological expansions fail closed under the budget.
+    let matches = s.matches(from).count();
+    let out_len = s
+        .len()
+        .saturating_sub(matches.saturating_mul(from.len()))
+        .saturating_add(matches.saturating_mul(to.len()));
+    charge(out_len, 1 + matches)?;
+    Ok(Value::Str(s.replace(from, to)))
+}
+
+fn encode_hex(bytes: &[u8]) -> Result<Value, HpqlError> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let out_len = bytes.len().saturating_mul(2);
+    charge(out_len, 1 + bytes.len() / 64)?;
+    let mut out = String::with_capacity(out_len);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    Ok(Value::Str(out))
+}
+
+fn random_blob(n: i64) -> Result<Value, HpqlError> {
+    let len = usize::try_from(n.max(1)).unwrap_or(usize::MAX);
+    charge(len, 1 + len / 64)?;
+    let mut buf = vec![0u8; len];
+    hpql_crypto::fill_random(&mut buf);
+    Ok(Value::Bytes(buf))
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
+    let Some(first) = values.first() else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "printf() expects at least 1 argument".to_owned(),
+        });
+    };
+    if matches!(first, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let fmt = value_to_text(first)?;
+    let args = &values[1..];
+    let mut arg_idx = 0usize;
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = fmt[i..].chars().next().expect("valid char");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            out.push('%');
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        // Parse optional flags: `-`, `+`, ` `, `0`
+        let mut left_align = false;
+        let mut zero_pad = false;
+        let mut plus_sign = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'-' => left_align = true,
+                b'0' => zero_pad = true,
+                b'+' => plus_sign = true,
+                b' ' => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        // Optional width
+        let w_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let width: Option<usize> = if i > w_start {
+            fmt[w_start..i].parse::<usize>().ok().map(|w| w.min(4096))
+        } else {
+            None
+        };
+        // Optional precision
+        let precision: Option<usize> = if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let p_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            Some(fmt[p_start..i].parse::<usize>().unwrap_or(0).min(128))
+        } else {
+            None
+        };
+        // Optional length modifier (`l`, `ll`)
+        while i < bytes.len() && bytes[i] == b'l' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+
+        let val = args.get(arg_idx).unwrap_or(&Value::Null);
+        arg_idx += 1;
+
+        let formatted = match spec {
+            b's' => {
+                let mut s = if matches!(val, Value::Null) {
+                    String::new()
+                } else {
+                    value_to_text(val)?
+                };
+                if let Some(p) = precision {
+                    s = s.chars().take(p).collect();
+                }
+                s
+            }
+            b'd' | b'i' => {
+                let n = match signed(val)? {
+                    Value::I64(n) => n,
+                    _ => 0,
+                };
+                if plus_sign && n >= 0 {
+                    format!("+{n}")
+                } else {
+                    format!("{n}")
+                }
+            }
+            b'x' | b'X' => {
+                let n = match signed(val)? {
+                    Value::I64(n) => n.cast_unsigned(),
+                    _ => 0,
+                };
+                if spec == b'X' {
+                    format!("{n:X}")
+                } else {
+                    format!("{n:x}")
+                }
+            }
+            b'f' | b'F' => {
+                let f = match cast_real(val)? {
+                    Value::F64(f) => f,
+                    _ => 0.0,
+                };
+                let p = precision.unwrap_or(6);
+                if plus_sign && f >= 0.0 {
+                    format!("+{f:.p$}")
+                } else {
+                    format!("{f:.p$}")
+                }
+            }
+            other => {
+                let mut s = String::from("%");
+                s.push(char::from(other));
+                s
+            }
+        };
+
+        if let Some(w) = width {
+            let char_len = formatted.chars().count();
+            if w > char_len {
+                let pad = w - char_len;
+                charge(pad, 0)?;
+                if left_align {
+                    out.push_str(&formatted);
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
+                } else if zero_pad && matches!(spec, b'd' | b'i' | b'x' | b'X' | b'f' | b'F') {
+                    if let Some(rest) = formatted.strip_prefix(['-', '+']) {
+                        let sign = formatted.chars().next().expect("sign");
+                        out.push(sign);
+                        for _ in 0..pad {
+                            out.push('0');
+                        }
+                        out.push_str(rest);
+                    } else {
+                        for _ in 0..pad {
+                            out.push('0');
+                        }
+                        out.push_str(&formatted);
+                    }
+                } else {
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
+                    out.push_str(&formatted);
+                }
+            } else {
+                out.push_str(&formatted);
+            }
+        } else {
+            out.push_str(&formatted);
+        }
+        charge(out.len(), 1)?;
+    }
+
+    Ok(Value::Str(out))
+}
+
+/// Case-sensitive `SQLite` `GLOB` pattern matcher supporting `*`, `?`, and `[...]` / `[^...]` / `[!...]`.
+/// Runs in worst-case O(N * M) time with explicit query budget charging (no exponential backtracking).
+pub(super) fn checked_glob(text: &str, pattern: &str) -> Result<bool, HpqlError> {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    charge(
+        (t.len() + p.len()).saturating_mul(size_of::<char>()),
+        1 + (t.len().saturating_mul(p.len())) / 64,
+    )?;
+
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pat: Option<usize> = None;
+    let mut star_txt = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star_pat = Some(pi);
+                    star_txt = ti;
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((matched, next_pi)) = match_glob_class(&p, pi, t[ti]) {
+                        if matched {
+                            ti += 1;
+                            pi = next_pi;
+                            continue;
+                        }
+                    } else if t[ti] == '[' {
+                        ti += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                c if c == t[ti] => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pat {
+            star_txt += 1;
+            ti = star_txt;
+            pi = sp + 1;
+        } else {
+            return Ok(false);
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    Ok(pi == p.len())
+}
+
+fn match_glob_class(p: &[char], open_idx: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = open_idx + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = matches!(p[i], '^' | '!');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() {
+        if !first && p[i] == ']' {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        let lo = p[i];
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            let hi = p[i + 2];
+            if ch >= lo && ch <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == lo {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError> {
+    if name == "printf" {
+        return eval_printf(values);
+    }
     if values.contains(&Value::Null) {
         return Ok(Value::Null);
     }
     let n = match (name, values) {
-        ("cast_signed", [v]) => return signed(v),
-        ("length", [Value::Str(s)]) => s.len(),
-        ("char_length" | "character_length", [Value::Str(s)]) => {
+        ("cast_signed" | "cast_int", [v]) => return signed(v),
+        ("cast_real", [v]) => return cast_real(v),
+        ("cast_text", [v]) => return Ok(Value::Str(value_to_text(v)?)),
+        ("cast_blob", [v]) => return cast_blob(v),
+        ("cast_numeric", [v]) => return cast_numeric(v),
+        ("length" | "octet_length", [Value::Str(s) | Value::Json(s)]) => s.len(),
+        ("char_length" | "character_length", [Value::Str(s) | Value::Json(s)]) => {
             charge(0, 1 + s.len() / 64)?;
             s.chars().count()
         }
-        ("length" | "char_length" | "character_length", [Value::Bytes(b)]) => b.len(),
+        ("length" | "octet_length" | "char_length" | "character_length", [Value::Bytes(b)]) => {
+            b.len()
+        }
         ("substring" | "substr", [Value::Str(s), pos]) => {
             return substring(s, integer(pos)?, i64::MAX);
         }
@@ -85,6 +591,49 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
                 .find(needle)
                 .map_or(0, |i| haystack[..i].chars().count() + 1)
         }
+        ("instr", [Value::Str(haystack), Value::Str(needle)]) => {
+            charge(0, 1 + (needle.len() + haystack.len()) / 64)?;
+            if needle.is_empty() {
+                1
+            } else {
+                haystack
+                    .find(needle)
+                    .map_or(0, |i| haystack[..i].chars().count() + 1)
+            }
+        }
+        ("instr", [Value::Bytes(haystack), Value::Bytes(needle)]) => {
+            charge(0, 1 + (needle.len() + haystack.len()) / 64)?;
+            if needle.is_empty() {
+                1
+            } else {
+                haystack
+                    .windows(needle.len())
+                    .position(|w| w == needle.as_slice())
+                    .map_or(0, |i| i + 1)
+            }
+        }
+        ("trim", [Value::Str(s)]) => return trim_str(s, None, true, true),
+        ("trim", [Value::Str(s), Value::Str(chars)]) => {
+            return trim_str(s, Some(chars), true, true);
+        }
+        ("ltrim", [Value::Str(s)]) => return trim_str(s, None, true, false),
+        ("ltrim", [Value::Str(s), Value::Str(chars)]) => {
+            return trim_str(s, Some(chars), true, false);
+        }
+        ("rtrim", [Value::Str(s)]) => return trim_str(s, None, false, true),
+        ("rtrim", [Value::Str(s), Value::Str(chars)]) => {
+            return trim_str(s, Some(chars), false, true);
+        }
+        ("replace", [Value::Str(s), Value::Str(from), Value::Str(to)]) => {
+            return replace_str(s, from, to);
+        }
+        ("hex", [Value::Bytes(b)]) => return encode_hex(b),
+        ("hex", [Value::Str(s) | Value::Json(s)]) => return encode_hex(s.as_bytes()),
+        ("hex", [v]) => {
+            let s = value_to_text(v)?;
+            return encode_hex(s.as_bytes());
+        }
+        ("randomblob", [v]) => return random_blob(integer(v)?),
         _ => {
             return Err(HpqlError::Syntax {
                 offset: 0,
@@ -92,5 +641,6 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             });
         }
     };
+    let _ = write!(String::new(), "");
     Ok(Value::I64(i64::try_from(n).unwrap_or(i64::MAX)))
 }

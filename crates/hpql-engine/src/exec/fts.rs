@@ -23,7 +23,7 @@ use hpql_storage::BatchOp;
 use super::row_codec::IndexedRowView;
 use super::{
     Engine, Params, RowMap, decode_key_value_typed, decode_positional_for_table,
-    decode_row_for_table, encode_key_value, encode_key_value_into, eval_expr, is_truthy,
+    decode_row_for_table, encode_key_value_into, eval_expr, is_truthy,
 };
 
 /// Ranked hit returned by [`Engine::fts_search`] / [`Engine::fts_search_with_options`].
@@ -55,6 +55,9 @@ pub struct FtsSearchOptions {
     /// Optional per-term posting scan cap. `None` (default) scans all postings so common terms
     /// never silently omit later-indexed documents.
     pub max_postings_per_term: Option<usize>,
+    /// When `true` in `AND` mode, streams candidates in posting-key order and stops as soon as
+    /// `limit` matching documents are verified (skipping full-corpus BM25F sorting).
+    pub early_stop: bool,
 }
 
 impl FtsSearchOptions {
@@ -65,6 +68,7 @@ impl FtsSearchOptions {
             limit,
             mode: FtsQueryMode::And,
             max_postings_per_term: None,
+            early_stop: false,
         }
     }
 
@@ -79,6 +83,13 @@ impl FtsSearchOptions {
     #[must_use]
     pub const fn max_postings_per_term(mut self, max: Option<usize>) -> Self {
         self.max_postings_per_term = max;
+        self
+    }
+
+    /// Enables or disables sorted-order early-stop once `limit` matching documents are found.
+    #[must_use]
+    pub const fn early_stop(mut self, enabled: bool) -> Self {
+        self.early_stop = enabled;
         self
     }
 }
@@ -1233,11 +1244,42 @@ fn parse_query_terms_code(query: &str) -> Vec<(String, bool)> {
     terms
 }
 
-/// Parses a user FTS query string for `Trigram` substring mode.
+/// Heuristic commonness score for ordering `AND` terms rarest-first.
+/// Lower score = rarer token (non-ASCII, punctuation/underscore, digits, rare consonants).
+fn term_commonness(term: &str, is_prefix: bool) -> u32 {
+    if is_prefix {
+        return u32::MAX;
+    }
+    let mut score = 0u32;
+    for ch in term.chars() {
+        let w = match ch {
+            'e' | 't' | 'a' | 'o' | 'i' | 'n' | 's' | 'r' | 'h' | 'l' | ' ' => 30,
+            'd' | 'c' | 'u' | 'm' | 'f' | 'p' | 'g' | 'w' | 'y' | 'b' => 18,
+            'v' | 'k' | 'x' | 'j' | 'q' | 'z' => 6,
+            '0'..='9' => 5,
+            c if c.is_ascii() => 2, // '_', '/', '-', '.', ':', etc.
+            _ => 1,                 // Non-ASCII / CJK / accented
+        };
+        score += w;
+    }
+    score
+}
+
+/// Parsed FTS query plan: primary intersection terms, optional secondary verification terms
+/// (for stride-3 trigram queries), and folded substring segments for exact row verification.
+struct ParsedFtsQuery {
+    terms: Vec<(String, bool)>,
+    verify_terms: Vec<String>,
+    trigram_segments: Vec<String>,
+}
+
+/// Parses a user FTS query string for `Trigram` substring mode using minimum-cover stride-3
+/// selection (`0, 3, 6, ...` plus `L - 3`) for segments of length `>= 6`, ordered rarest-first.
 ///
 /// Quoted segments (`"hello world"`) preserve internal spaces as trigrams; unquoted text splits
 /// on whitespace into independent substring segments. Segments of length 1–2 become prefix scans.
-fn parse_query_terms_trigram(query: &str) -> Vec<(String, bool)> {
+#[allow(clippy::too_many_lines)]
+fn parse_query_terms_trigram_plan(query: &str, is_and: bool) -> ParsedFtsQuery {
     let mut segments: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -1267,18 +1309,67 @@ fn parse_query_terms_trigram(query: &str) -> Vec<(String, bool)> {
     }
 
     let mut terms = Vec::new();
+    let mut verify_terms = Vec::new();
+    let mut trigram_segments = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_verify = HashSet::new();
     let mut folded = Vec::new();
+
     for seg in segments {
         let stripped = seg.trim_end_matches('*');
         fold_text_for_trigram(stripped, &mut folded);
         if folded.is_empty() {
             continue;
         }
-        if folded.len() < 3 {
+        let seg_str: String = folded.iter().collect();
+        if !seg_str.is_empty() {
+            trigram_segments.push(seg_str);
+        }
+        let flen = folded.len();
+        if flen < 3 {
             let s: String = folded.iter().collect();
             if !s.is_empty() && seen.insert((s.clone(), true)) {
                 terms.push((s, true));
+            }
+        } else if is_and && flen >= 6 {
+            // Minimum-cover non-overlapping stride-3 trigrams plus the final trigram cover every
+            // character of the substring with ~3x fewer posting scans.
+            let mut chosen = vec![false; flen - 2];
+            let mut pos = 0usize;
+            while pos + 3 <= flen {
+                chosen[pos] = true;
+                let mut tri = String::with_capacity(12);
+                tri.push(folded[pos]);
+                tri.push(folded[pos + 1]);
+                tri.push(folded[pos + 2]);
+                if seen.insert((tri.clone(), false)) {
+                    terms.push((tri, false));
+                }
+                pos += 3;
+            }
+            let last = flen - 3;
+            if !chosen[last] {
+                chosen[last] = true;
+                let mut tri = String::with_capacity(12);
+                tri.push(folded[last]);
+                tri.push(folded[last + 1]);
+                tri.push(folded[last + 2]);
+                if seen.insert((tri.clone(), false)) {
+                    terms.push((tri, false));
+                }
+            }
+            // Remaining overlapping trigrams are cheaply verified via zero-alloc point lookups on
+            // the small surviving candidate set (ordered rarest-first so mismatches reject early).
+            for (vpos, &was_chosen) in chosen.iter().enumerate() {
+                if !was_chosen {
+                    let mut tri = String::with_capacity(12);
+                    tri.push(folded[vpos]);
+                    tri.push(folded[vpos + 1]);
+                    tri.push(folded[vpos + 2]);
+                    if !seen.contains(&(tri.clone(), false)) && seen_verify.insert(tri.clone()) {
+                        verify_terms.push(tri);
+                    }
+                }
             }
         } else {
             for win in folded.windows(3) {
@@ -1292,7 +1383,27 @@ fn parse_query_terms_trigram(query: &str) -> Vec<(String, bool)> {
             }
         }
     }
-    terms
+
+    if is_and && terms.len() > 1 {
+        terms.sort_unstable_by(|a, b| {
+            term_commonness(&a.0, a.1)
+                .cmp(&term_commonness(&b.0, b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    if verify_terms.len() > 1 {
+        verify_terms.sort_unstable_by(|a, b| {
+            term_commonness(a, false)
+                .cmp(&term_commonness(b, false))
+                .then_with(|| a.cmp(b))
+        });
+    }
+
+    ParsedFtsQuery {
+        terms,
+        verify_terms,
+        trigram_segments,
+    }
 }
 
 /// Parses a user FTS query string for `UnicodeCjk` mode (CJK bigrams + Latin/code terms).
@@ -1357,12 +1468,82 @@ fn parse_query_terms_cjk(query: &str) -> Vec<(String, bool)> {
     terms
 }
 
-fn parse_query_terms(tokenizer: FulltextTokenizer, query: &str) -> Vec<(String, bool)> {
+fn parse_query_plan(tokenizer: FulltextTokenizer, query: &str, is_and: bool) -> ParsedFtsQuery {
     match tokenizer {
-        FulltextTokenizer::Trigram => parse_query_terms_trigram(query),
-        FulltextTokenizer::UnicodeCjk => parse_query_terms_cjk(query),
-        _ => parse_query_terms_code(query),
+        FulltextTokenizer::Trigram => parse_query_terms_trigram_plan(query, is_and),
+        FulltextTokenizer::UnicodeCjk => {
+            let mut terms = parse_query_terms_cjk(query);
+            if is_and && terms.len() > 1 {
+                terms.sort_unstable_by(|a, b| {
+                    term_commonness(&a.0, a.1)
+                        .cmp(&term_commonness(&b.0, b.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            ParsedFtsQuery {
+                terms,
+                verify_terms: Vec::new(),
+                trigram_segments: Vec::new(),
+            }
+        }
+        _ => {
+            let mut terms = parse_query_terms_code(query);
+            if is_and && terms.len() > 1 {
+                terms.sort_unstable_by(|a, b| {
+                    term_commonness(&a.0, a.1)
+                        .cmp(&term_commonness(&b.0, b.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            ParsedFtsQuery {
+                terms,
+                verify_terms: Vec::new(),
+                trigram_segments: Vec::new(),
+            }
+        }
     }
+}
+
+#[inline]
+fn bm25_score(corpus_n: f64, avgdl: f64, df: usize, wtf_tenths: u16, dlen: u16) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let df_f = df.max(1) as f64;
+    let n_eff = corpus_n.max(df_f);
+    let idf = ((n_eff - df_f + 0.5).max(0.5) / (df_f + 0.5) + 1.0).ln();
+    let tf = f64::from(wtf_tenths) / 10.0;
+    let dl = f64::from(dlen.max(1));
+    idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)))
+}
+
+fn row_matches_trigram_segments(
+    texts: &[Option<&str>],
+    segments: &[String],
+    fold_buf: &mut Vec<char>,
+    folded_str: &mut String,
+) -> bool {
+    if segments.is_empty() {
+        return true;
+    }
+    let mut matched = vec![false; segments.len()];
+    let mut remaining = segments.len();
+    for text in texts.iter().flatten() {
+        if text.is_empty() {
+            continue;
+        }
+        fold_text_for_trigram(text, fold_buf);
+        folded_str.clear();
+        folded_str.extend(fold_buf.iter());
+        for (i, seg) in segments.iter().enumerate() {
+            if !matched[i] && folded_str.contains(seg.as_str()) {
+                matched[i] = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    remaining == 0
 }
 
 impl Engine {
@@ -1421,6 +1602,20 @@ impl Engine {
     ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
         let tbl = self.get_table(db, table)?;
         let _pk_col = Self::pk_col(&tbl)?;
+        let fidx = tbl
+            .fulltext_indexes
+            .iter()
+            .find(|f| f.name == index_name)
+            .ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "fulltext index `{index_name}` not found on table `{table}`"
+                ))
+            })?;
+        let fts_col_indices: Vec<usize> = fidx
+            .columns
+            .iter()
+            .filter_map(|(name, _)| tbl.columns.iter().position(|c| &c.name == name))
+            .collect();
         let (out_cols, proj_indices): (Vec<String>, Vec<usize>) = if select_cols.is_empty() {
             (
                 tbl.columns.iter().map(|c| c.name.clone()).collect(),
@@ -1453,28 +1648,73 @@ impl Engine {
             }
         };
 
-        let candidates = self.score_fts_candidates(db, table, index_name, query, options)?;
+        let is_and = matches!(options.mode, FtsQueryMode::And);
+        let trigram_segments = if is_and && fidx.tokenizer == FulltextTokenizer::Trigram {
+            parse_query_terms_trigram_plan(query, true).trigram_segments
+        } else {
+            Vec::new()
+        };
+        let need_exact_trigram_verify =
+            !trigram_segments.is_empty() && trigram_segments.iter().any(|s| s.chars().count() >= 4);
+        // Disable early-stop when post-filtering could drop hits before reaching `options.limit`.
+        let cand_opts = if filter_expr.is_some() || need_exact_trigram_verify {
+            options.early_stop(false)
+        } else {
+            options
+        };
+
+        let candidates = self.score_fts_candidates_inner(
+            db,
+            table,
+            index_name,
+            query,
+            cand_opts,
+            need_exact_trigram_verify,
+        )?;
         if candidates.is_empty() {
             return Ok((out_cols, Vec::new()));
         }
 
         let data_table = Self::data_table_name(db, &tbl.name);
         let view = self.storage.as_ref();
+        let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
+        let mut pk_buf = Vec::with_capacity(32);
+        let mut fold_buf = Vec::new();
+        let mut folded_str = String::new();
         let mut out = Vec::with_capacity(options.limit.min(candidates.len()));
 
         for hit in candidates {
             if out.len() >= options.limit {
                 break;
             }
-            let pk_bytes = encode_key_value(&hit.pk);
+            pk_buf.clear();
+            encode_key_value_into(&hit.pk, &mut pk_buf);
             let mut matched_row: Option<Row> = None;
-            let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+            let _ = data_cursor.get_with(&pk_buf, &mut |raw| {
                 if use_fast_preds {
                     if let Some(iv) = IndexedRowView::parse(raw) {
                         if !fast_preds.is_empty()
                             && !super::fast_read::eval_delete_preds_indexed(&fast_preds, &iv)?
                         {
                             return Ok(());
+                        }
+                        if need_exact_trigram_verify {
+                            let fts_vals = iv.decode_selected(&fts_col_indices)?;
+                            let texts: Vec<Option<&str>> = fts_vals
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Str(s) => Some(s.as_str()),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !row_matches_trigram_segments(
+                                &texts,
+                                &trigram_segments,
+                                &mut fold_buf,
+                                &mut folded_str,
+                            ) {
+                                return Ok(());
+                            }
                         }
                         let values = iv.decode_selected(&proj_indices)?;
                         matched_row = Some(Row { values });
@@ -1484,6 +1724,23 @@ impl Engine {
                             && !super::fast_read::eval_delete_preds_slice(&fast_preds, &vals)?
                         {
                             return Ok(());
+                        }
+                        if need_exact_trigram_verify {
+                            let texts: Vec<Option<&str>> = fts_col_indices
+                                .iter()
+                                .map(|&ci| match vals.get(ci) {
+                                    Some(Value::Str(s)) => Some(s.as_str()),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !row_matches_trigram_segments(
+                                &texts,
+                                &trigram_segments,
+                                &mut fold_buf,
+                                &mut folded_str,
+                            ) {
+                                return Ok(());
+                            }
                         }
                         let values = proj_indices
                             .iter()
@@ -1495,6 +1752,24 @@ impl Engine {
                     let row_map = decode_row_for_table(&tbl, raw)?;
                     if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
                         return Ok(());
+                    }
+                    if need_exact_trigram_verify {
+                        let texts: Vec<Option<&str>> = fidx
+                            .columns
+                            .iter()
+                            .map(|(cname, _)| match row_map.get(cname) {
+                                Some(Value::Str(s)) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !row_matches_trigram_segments(
+                            &texts,
+                            &trigram_segments,
+                            &mut fold_buf,
+                            &mut folded_str,
+                        ) {
+                            return Ok(());
+                        }
                     }
                     let values = out_cols
                         .iter()
@@ -1511,7 +1786,6 @@ impl Engine {
         Ok((out_cols, out))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn score_fts_candidates(
         &self,
         db: &str,
@@ -1519,6 +1793,19 @@ impl Engine {
         index_name: &str,
         query: &str,
         options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>, HpqlError> {
+        self.score_fts_candidates_inner(db, table, index_name, query, options, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn score_fts_candidates_inner(
+        &self,
+        db: &str,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        skip_verify_terms: bool,
     ) -> Result<Vec<FtsHit>, HpqlError> {
         let tbl = self.get_table(db, table)?;
         let pk_col = Self::pk_col(&tbl)?;
@@ -1537,8 +1824,9 @@ impl Engine {
                     "fulltext index `{index_name}` not found on table `{table}`"
                 ))
             })?;
-        let terms = parse_query_terms(fidx.tokenizer, query);
-        if terms.is_empty() {
+        let is_and = matches!(options.mode, FtsQueryMode::And);
+        let plan = parse_query_plan(fidx.tokenizer, query, is_and);
+        if plan.terms.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -1548,20 +1836,40 @@ impl Engine {
 
         #[allow(clippy::cast_precision_loss)]
         let corpus_n = (view.row_count(&data_tbl)?.max(1)) as f64;
-        let is_and = matches!(options.mode, FtsQueryMode::And);
         let min_should = match options.mode {
-            FtsQueryMode::And => terms.len(),
-            FtsQueryMode::Or { min_should_match } => min_should_match.clamp(1, terms.len()),
+            FtsQueryMode::And => plan.terms.len(),
+            FtsQueryMode::Or { min_should_match } => min_should_match.clamp(1, plan.terms.len()),
+        };
+        let verify_slice: &[String] = if skip_verify_terms || !is_and {
+            &[]
+        } else {
+            &plan.verify_terms
         };
 
         if pk_kind.is_int() {
             return Self::score_fts_int_pk(
-                view, &fts_tbl, &terms, options, pk_kind, corpus_n, is_and, min_should,
+                view,
+                &fts_tbl,
+                &plan.terms,
+                verify_slice,
+                options,
+                pk_kind,
+                corpus_n,
+                is_and,
+                min_should,
             );
         }
 
         Self::score_fts_bytes_pk(
-            view, &fts_tbl, &terms, options, pk_kind, corpus_n, is_and, min_should,
+            view,
+            &fts_tbl,
+            &plan.terms,
+            verify_slice,
+            options,
+            pk_kind,
+            corpus_n,
+            is_and,
+            min_should,
         )
     }
 
@@ -1570,12 +1878,15 @@ impl Engine {
         view: &dyn hpql_storage::StorageEngine,
         fts_tbl: &str,
         terms: &[(String, bool)],
+        verify_terms: &[String],
         options: FtsSearchOptions,
         pk_kind: FtsPkKind,
         corpus_n: f64,
         is_and: bool,
         min_should: usize,
     ) -> Result<Vec<FtsHit>, HpqlError> {
+        const POINT_PROBE_THRESHOLD: usize = 256;
+
         let pk_val_for = |rowid: i64| -> Value {
             if pk_kind == FtsPkKind::I32 {
                 i32::try_from(rowid).map_or(Value::I64(rowid), Value::I32)
@@ -1584,6 +1895,276 @@ impl Engine {
             }
         };
 
+        // Fast streaming early-stop path for `AND` queries when callers want first `limit`
+        // matching documents without scanning/sorting full posting lists.
+        if is_and
+            && options.early_stop
+            && options.max_postings_per_term.is_none()
+            && !terms[0].1
+            && terms[1..].iter().all(|&(_, is_p)| !is_p)
+        {
+            let mut prefix0 = Vec::with_capacity(terms[0].0.len() + 1);
+            prefix0.extend_from_slice(terms[0].0.as_bytes());
+            prefix0.push(0x00);
+
+            let check_terms: Vec<&str> = terms[1..]
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .chain(verify_terms.iter().map(String::as_str))
+                .collect();
+            let mut cursors: Vec<hpql_storage::PointCursor<'_>> =
+                Vec::with_capacity(check_terms.len());
+            for _ in 0..check_terms.len() {
+                cursors.push(hpql_storage::open_point_cursor(view, fts_tbl)?);
+            }
+            let mut probe_key = Vec::with_capacity(72);
+            let mut hits = Vec::with_capacity(options.limit);
+
+            view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                if k.len() < 9 || v.len() < 4 {
+                    return Ok(true);
+                }
+                let doc_bytes = &k[k.len() - 8..];
+                let Some(rowid) = decode_doc_id(doc_bytes) else {
+                    return Ok(true);
+                };
+                let wtf0 = u16::from_le_bytes([v[0], v[1]]);
+                let dlen = u16::from_le_bytes([v[2], v[3]]);
+                let mut score = bm25_score(corpus_n, BM25_DEFAULT_AVGDL, 1, wtf0, dlen);
+                let mut all_ok = true;
+                for (ci, &tok) in check_terms.iter().enumerate() {
+                    probe_key.clear();
+                    probe_key.extend_from_slice(tok.as_bytes());
+                    probe_key.push(0x00);
+                    probe_key.extend_from_slice(doc_bytes);
+                    let mut wtf_i = 0u16;
+                    let found = cursors[ci].get_with(&probe_key, &mut |pv| {
+                        if pv.len() >= 2 {
+                            wtf_i = u16::from_le_bytes([pv[0], pv[1]]);
+                        }
+                        Ok(())
+                    })?;
+                    if !found {
+                        all_ok = false;
+                        break;
+                    }
+                    if ci + 1 < terms.len() {
+                        score += bm25_score(corpus_n, BM25_DEFAULT_AVGDL, 1, wtf_i, dlen);
+                    }
+                }
+                if all_ok {
+                    hits.push(FtsHit {
+                        rowid,
+                        pk: pk_val_for(rowid),
+                        score,
+                    });
+                    if hits.len() >= options.limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            return Ok(hits);
+        }
+
+        // Streaming zero-intermediate-Vec AND intersection.
+        if is_and {
+            struct IntCand {
+                rowid: i64,
+                dlen: u16,
+                score: f64,
+                term_wtf: u16,
+            }
+
+            let (first_term, first_is_prefix) = &terms[0];
+            let mut prefix0 = Vec::with_capacity(first_term.len() + 1);
+            prefix0.extend_from_slice(first_term.as_bytes());
+            if !*first_is_prefix {
+                prefix0.push(0x00);
+            }
+            let mut cands: Vec<IntCand> = Vec::new();
+            let mut dlen_sum: u64 = 0;
+            view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                if let Some(cap) = options.max_postings_per_term
+                    && cands.len() >= cap
+                {
+                    return Ok(false);
+                }
+                if k.len() >= 9 && v.len() >= 4 {
+                    let doc_bytes = &k[k.len() - 8..];
+                    if let Some(rowid) = decode_doc_id(doc_bytes) {
+                        let wtf = u16::from_le_bytes([v[0], v[1]]);
+                        let dlen = u16::from_le_bytes([v[2], v[3]]);
+                        cands.push(IntCand {
+                            rowid,
+                            dlen,
+                            score: 0.0,
+                            term_wtf: wtf,
+                        });
+                    }
+                }
+                Ok(true)
+            })?;
+            if cands.is_empty() {
+                return Ok(Vec::new());
+            }
+            if *first_is_prefix {
+                cands.sort_unstable_by_key(|c| c.rowid);
+                let mut write = 0usize;
+                for read in 0..cands.len() {
+                    if write > 0 && cands[write - 1].rowid == cands[read].rowid {
+                        cands[write - 1].term_wtf = cands[write - 1]
+                            .term_wtf
+                            .saturating_add(cands[read].term_wtf);
+                    } else {
+                        cands.swap(write, read);
+                        write += 1;
+                    }
+                }
+                cands.truncate(write);
+            }
+            for c in &cands {
+                dlen_sum = dlen_sum.saturating_add(u64::from(c.dlen.max(1)));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let avgdl = (dlen_sum as f64 / cands.len().max(1) as f64).max(1.0);
+            let df0 = cands.len();
+            for c in &mut cands {
+                c.score = bm25_score(corpus_n, avgdl, df0, c.term_wtf, c.dlen);
+                c.term_wtf = 0;
+            }
+
+            let mut probe_key = Vec::with_capacity(72);
+            let mut cursor_opt: Option<hpql_storage::PointCursor<'_>> = None;
+
+            for (term, is_prefix, score_term) in terms
+                .iter()
+                .skip(1)
+                .map(|(t, p)| (t.as_str(), *p, true))
+                .chain(verify_terms.iter().map(|t| (t.as_str(), false, false)))
+            {
+                if !is_prefix
+                    && options.max_postings_per_term.is_none()
+                    && cands.len() <= POINT_PROBE_THRESHOLD
+                {
+                    let cursor = match cursor_opt.as_mut() {
+                        Some(c) => c,
+                        None => cursor_opt.insert(hpql_storage::open_point_cursor(view, fts_tbl)?),
+                    };
+                    let mut matched = 0usize;
+                    for c in &mut cands {
+                        probe_key.clear();
+                        probe_key.extend_from_slice(term.as_bytes());
+                        probe_key.push(0x00);
+                        probe_key.extend_from_slice(&encode_doc_id(c.rowid));
+                        let mut wtf_i = 0u16;
+                        let found = cursor.get_with(&probe_key, &mut |pv| {
+                            if pv.len() >= 2 {
+                                wtf_i = u16::from_le_bytes([pv[0], pv[1]]);
+                            }
+                            Ok(())
+                        })?;
+                        if found {
+                            c.term_wtf = wtf_i.max(1);
+                            matched += 1;
+                        }
+                    }
+                    if matched == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let df = matched;
+                    cands.retain_mut(|c| {
+                        if c.term_wtf == 0 {
+                            return false;
+                        }
+                        if score_term {
+                            c.score += bm25_score(corpus_n, avgdl, df, c.term_wtf, c.dlen);
+                        }
+                        c.term_wtf = 0;
+                        true
+                    });
+                } else {
+                    let mut prefix = Vec::with_capacity(term.len() + 1);
+                    prefix.extend_from_slice(term.as_bytes());
+                    if !is_prefix {
+                        prefix.push(0x00);
+                    }
+                    let mut df = 0usize;
+                    let mut pos = 0usize;
+                    let mut scanned = 0usize;
+                    let cap_opt = options.max_postings_per_term;
+                    view.walk_prefix_raw(fts_tbl, &prefix, false, &mut |k, v| {
+                        if let Some(cap) = cap_opt
+                            && scanned >= cap
+                        {
+                            return Ok(false);
+                        }
+                        scanned += 1;
+                        if k.len() >= 9 && v.len() >= 4 {
+                            let doc_bytes = &k[k.len() - 8..];
+                            if let Some(rowid) = decode_doc_id(doc_bytes) {
+                                df += 1;
+                                let wtf = u16::from_le_bytes([v[0], v[1]]);
+                                if is_prefix {
+                                    if let Ok(idx) = cands.binary_search_by_key(&rowid, |c| c.rowid)
+                                    {
+                                        cands[idx].term_wtf =
+                                            cands[idx].term_wtf.saturating_add(wtf.max(1));
+                                    }
+                                } else {
+                                    while pos < cands.len() && cands[pos].rowid < rowid {
+                                        pos += 1;
+                                    }
+                                    if pos >= cands.len() {
+                                        if cap_opt.is_none() {
+                                            return Ok(false);
+                                        }
+                                        return Ok(true);
+                                    }
+                                    if cands[pos].rowid == rowid {
+                                        cands[pos].term_wtf = wtf.max(1);
+                                        pos += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })?;
+                    let df_eff = df.max(1);
+                    cands.retain_mut(|c| {
+                        if c.term_wtf == 0 {
+                            return false;
+                        }
+                        if score_term {
+                            c.score += bm25_score(corpus_n, avgdl, df_eff, c.term_wtf, c.dlen);
+                        }
+                        c.term_wtf = 0;
+                        true
+                    });
+                    if cands.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+
+            let mut scored: Vec<FtsHit> = cands
+                .into_iter()
+                .map(|c| FtsHit {
+                    rowid: c.rowid,
+                    pk: pk_val_for(c.rowid),
+                    score: c.score,
+                })
+                .collect();
+            scored.sort_unstable_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.rowid.cmp(&b.rowid))
+            });
+            return Ok(scored);
+        }
+
+        // OR mode (multi-term union with `min_should_match`).
         let mut term_postings: Vec<Vec<(i64, u16, u16)>> = Vec::with_capacity(terms.len());
         let mut dlen_sum: u64 = 0;
         let mut dlen_cnt: u64 = 0;
@@ -1611,9 +2192,6 @@ impl Engine {
                 Ok(true)
             })?;
             if hits.is_empty() {
-                if is_and {
-                    return Ok(Vec::new());
-                }
                 continue;
             }
             if *is_prefix {
@@ -1641,93 +2219,38 @@ impl Engine {
                 term_postings.push(hits);
             }
         }
-
         if term_postings.len() < min_should {
             return Ok(Vec::new());
         }
-
-        term_postings.sort_unstable_by_key(Vec::len);
-
         #[allow(clippy::cast_precision_loss)]
         let avgdl = if dlen_cnt > 0 {
             (dlen_sum as f64 / dlen_cnt as f64).max(1.0)
         } else {
             BM25_DEFAULT_AVGDL
         };
-
-        let bm25_term = |df: usize, wtf_tenths: u16, dlen: u16| -> f64 {
-            #[allow(clippy::cast_precision_loss)]
-            let df_f = df as f64;
-            let n_eff = corpus_n.max(df_f);
-            let idf = ((n_eff - df_f + 0.5).max(0.5) / (df_f + 0.5) + 1.0).ln();
-            let tf = f64::from(wtf_tenths) / 10.0;
-            let dl = f64::from(dlen.max(1));
-            idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)))
-        };
-
-        let mut scored: Vec<FtsHit> = if term_postings.len() == 1 {
-            let list = &term_postings[0];
+        let est: usize = term_postings.iter().map(Vec::len).max().unwrap_or(0);
+        let mut acc: HashMap<i64, (f64, usize)> = HashMap::with_capacity(est);
+        for list in &term_postings {
             let df = list.len();
-            list.iter()
-                .map(|&(rowid, wtf, dlen)| FtsHit {
-                    rowid,
-                    pk: pk_val_for(rowid),
-                    score: bm25_term(df, wtf, dlen),
-                })
-                .collect()
-        } else if is_and {
-            let first = &term_postings[0];
-            let mut acc: HashMap<i64, (f64, usize)> = HashMap::with_capacity(first.len());
-            let df0 = first.len();
-            for &(rowid, wtf, dlen) in first {
-                acc.insert(rowid, (bm25_term(df0, wtf, dlen), 1));
+            for &(rowid, wtf, dlen) in list {
+                let s = bm25_score(corpus_n, avgdl, df, wtf, dlen);
+                acc.entry(rowid)
+                    .and_modify(|(score, cnt)| {
+                        *score += s;
+                        *cnt += 1;
+                    })
+                    .or_insert((s, 1));
             }
-            for (term_idx, list) in term_postings.iter().enumerate().skip(1) {
-                let df = list.len();
-                let need = term_idx;
-                for &(rowid, wtf, dlen) in list {
-                    if let Some((score, count)) = acc.get_mut(&rowid)
-                        && *count == need
-                    {
-                        *score += bm25_term(df, wtf, dlen);
-                        *count += 1;
-                    }
-                }
-            }
-            let total_terms = term_postings.len();
-            acc.into_iter()
-                .filter(|&(_, (_, count))| count == total_terms)
-                .map(|(rowid, (score, _))| FtsHit {
-                    rowid,
-                    pk: pk_val_for(rowid),
-                    score,
-                })
-                .collect()
-        } else {
-            let est: usize = term_postings.iter().map(Vec::len).max().unwrap_or(0);
-            let mut acc: HashMap<i64, (f64, usize)> = HashMap::with_capacity(est);
-            for list in &term_postings {
-                let df = list.len();
-                for &(rowid, wtf, dlen) in list {
-                    let s = bm25_term(df, wtf, dlen);
-                    acc.entry(rowid)
-                        .and_modify(|(score, cnt)| {
-                            *score += s;
-                            *cnt += 1;
-                        })
-                        .or_insert((s, 1));
-                }
-            }
-            acc.into_iter()
-                .filter(|&(_, (_, count))| count >= min_should)
-                .map(|(rowid, (score, _))| FtsHit {
-                    rowid,
-                    pk: pk_val_for(rowid),
-                    score,
-                })
-                .collect()
-        };
-
+        }
+        let mut scored: Vec<FtsHit> = acc
+            .into_iter()
+            .filter(|&(_, (_, count))| count >= min_should)
+            .map(|(rowid, (score, _))| FtsHit {
+                rowid,
+                pk: pk_val_for(rowid),
+                score,
+            })
+            .collect();
         scored.sort_unstable_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1742,12 +2265,335 @@ impl Engine {
         view: &dyn hpql_storage::StorageEngine,
         fts_tbl: &str,
         terms: &[(String, bool)],
+        verify_terms: &[String],
         options: FtsSearchOptions,
         pk_kind: FtsPkKind,
         corpus_n: f64,
         is_and: bool,
         min_should: usize,
     ) -> Result<Vec<FtsHit>, HpqlError> {
+        const POINT_PROBE_THRESHOLD: usize = 256;
+
+        // Fast streaming early-stop path for `AND` queries: zero intermediate `Vec<u8>`
+        // allocations, probing remaining terms via per-term `PointCursor`s until `limit` hits.
+        if is_and
+            && options.early_stop
+            && options.max_postings_per_term.is_none()
+            && !terms[0].1
+            && terms[1..].iter().all(|&(_, is_p)| !is_p)
+        {
+            let mut prefix0 = Vec::with_capacity(terms[0].0.len() + 1);
+            prefix0.extend_from_slice(terms[0].0.as_bytes());
+            prefix0.push(0x00);
+
+            let check_terms: Vec<&str> = terms[1..]
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .chain(verify_terms.iter().map(String::as_str))
+                .collect();
+            let mut cursors: Vec<hpql_storage::PointCursor<'_>> =
+                Vec::with_capacity(check_terms.len());
+            for _ in 0..check_terms.len() {
+                cursors.push(hpql_storage::open_point_cursor(view, fts_tbl)?);
+            }
+            let mut probe_key = Vec::with_capacity(96);
+            let mut hits = Vec::with_capacity(options.limit);
+
+            view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                if v.len() < 4 || k.len() <= prefix0.len() {
+                    return Ok(true);
+                }
+                let pk_suffix = &k[prefix0.len()..];
+                let wtf0 = u16::from_le_bytes([v[0], v[1]]);
+                let dlen = u16::from_le_bytes([v[2], v[3]]);
+                let mut score = bm25_score(corpus_n, BM25_DEFAULT_AVGDL, 1, wtf0, dlen);
+                let mut all_ok = true;
+                for (ci, &tok) in check_terms.iter().enumerate() {
+                    probe_key.clear();
+                    probe_key.extend_from_slice(tok.as_bytes());
+                    probe_key.push(0x00);
+                    probe_key.extend_from_slice(pk_suffix);
+                    let mut wtf_i = 0u16;
+                    let found = cursors[ci].get_with(&probe_key, &mut |pv| {
+                        if pv.len() >= 2 {
+                            wtf_i = u16::from_le_bytes([pv[0], pv[1]]);
+                        }
+                        Ok(())
+                    })?;
+                    if !found {
+                        all_ok = false;
+                        break;
+                    }
+                    if ci + 1 < terms.len() {
+                        score += bm25_score(corpus_n, BM25_DEFAULT_AVGDL, 1, wtf_i, dlen);
+                    }
+                }
+                if all_ok && let Some((rowid, pk)) = pk_kind.decode_suffix(pk_suffix) {
+                    hits.push(FtsHit { rowid, pk, score });
+                    if hits.len() >= options.limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            return Ok(hits);
+        }
+
+        // Zero-per-posting-allocation streaming AND intersection using a flat PK byte arena
+        // for term 0 and zero-allocation point-probe / two-pointer sorted merge for terms 1..N.
+        if is_and {
+            struct BytesCand {
+                off: u32,
+                len: u16,
+                dlen: u16,
+                score: f64,
+                term_wtf: u16,
+            }
+
+            let (first_term, first_is_prefix) = &terms[0];
+            let mut prefix0 = Vec::with_capacity(first_term.len() + 1);
+            prefix0.extend_from_slice(first_term.as_bytes());
+            if !*first_is_prefix {
+                prefix0.push(0x00);
+            }
+            let mut pk_arena: Vec<u8> = Vec::new();
+            let mut cands: Vec<BytesCand> = Vec::new();
+            let mut dlen_sum: u64 = 0;
+
+            view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                if let Some(cap) = options.max_postings_per_term
+                    && cands.len() >= cap
+                {
+                    return Ok(false);
+                }
+                if v.len() >= 4 {
+                    let suffix = if *first_is_prefix {
+                        k.iter().position(|&b| b == 0x00).map(|nul| &k[nul + 1..])
+                    } else if k.len() > prefix0.len() {
+                        Some(&k[prefix0.len()..])
+                    } else {
+                        None
+                    };
+                    if let Some(pk_suffix) = suffix
+                        && !pk_suffix.is_empty()
+                        && let (Ok(off), Ok(len)) = (
+                            u32::try_from(pk_arena.len()),
+                            u16::try_from(pk_suffix.len()),
+                        )
+                    {
+                        pk_arena.extend_from_slice(pk_suffix);
+                        let wtf = u16::from_le_bytes([v[0], v[1]]);
+                        let dlen = u16::from_le_bytes([v[2], v[3]]);
+                        cands.push(BytesCand {
+                            off,
+                            len,
+                            dlen,
+                            score: 0.0,
+                            term_wtf: wtf,
+                        });
+                    }
+                }
+                Ok(true)
+            })?;
+            if cands.is_empty() {
+                return Ok(Vec::new());
+            }
+            if *first_is_prefix {
+                let arena = pk_arena.as_slice();
+                cands.sort_unstable_by(|a, b| {
+                    let pa = &arena[a.off as usize..a.off as usize + a.len as usize];
+                    let pb = &arena[b.off as usize..b.off as usize + b.len as usize];
+                    pa.cmp(pb)
+                });
+                let mut write = 0usize;
+                for read in 0..cands.len() {
+                    if write > 0 {
+                        let prev = &cands[write - 1];
+                        let cur = &cands[read];
+                        let pa =
+                            &pk_arena[prev.off as usize..prev.off as usize + prev.len as usize];
+                        let pb = &pk_arena[cur.off as usize..cur.off as usize + cur.len as usize];
+                        if pa == pb {
+                            cands[write - 1].term_wtf =
+                                cands[write - 1].term_wtf.saturating_add(cur.term_wtf);
+                            continue;
+                        }
+                    }
+                    cands.swap(write, read);
+                    write += 1;
+                }
+                cands.truncate(write);
+            }
+            for c in &cands {
+                dlen_sum = dlen_sum.saturating_add(u64::from(c.dlen.max(1)));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let avgdl = (dlen_sum as f64 / cands.len().max(1) as f64).max(1.0);
+            let df0 = cands.len();
+            for c in &mut cands {
+                c.score = bm25_score(corpus_n, avgdl, df0, c.term_wtf, c.dlen);
+                c.term_wtf = 0;
+            }
+
+            let mut probe_key = Vec::with_capacity(96);
+            let mut cursor_opt: Option<hpql_storage::PointCursor<'_>> = None;
+
+            for (step_idx, (term, is_prefix)) in terms
+                .iter()
+                .skip(1)
+                .map(|(t, p)| (t.as_str(), *p))
+                .chain(verify_terms.iter().map(|t| (t.as_str(), false)))
+                .enumerate()
+            {
+                let score_term = step_idx + 1 < terms.len();
+                if !is_prefix
+                    && options.max_postings_per_term.is_none()
+                    && cands.len() <= POINT_PROBE_THRESHOLD
+                {
+                    let cursor = match cursor_opt.as_mut() {
+                        Some(c) => c,
+                        None => cursor_opt.insert(hpql_storage::open_point_cursor(view, fts_tbl)?),
+                    };
+                    let mut matched = 0usize;
+                    for c in &mut cands {
+                        let pk_slice = &pk_arena[c.off as usize..c.off as usize + c.len as usize];
+                        probe_key.clear();
+                        probe_key.extend_from_slice(term.as_bytes());
+                        probe_key.push(0x00);
+                        probe_key.extend_from_slice(pk_slice);
+                        let mut wtf_i = 0u16;
+                        let found = cursor.get_with(&probe_key, &mut |pv| {
+                            if pv.len() >= 2 {
+                                wtf_i = u16::from_le_bytes([pv[0], pv[1]]);
+                            }
+                            Ok(())
+                        })?;
+                        if found {
+                            c.term_wtf = wtf_i.max(1);
+                            matched += 1;
+                        }
+                    }
+                    if matched == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let df = matched;
+                    cands.retain_mut(|c| {
+                        if c.term_wtf == 0 {
+                            return false;
+                        }
+                        if score_term {
+                            c.score += bm25_score(corpus_n, avgdl, df, c.term_wtf, c.dlen);
+                        }
+                        c.term_wtf = 0;
+                        true
+                    });
+                } else {
+                    let mut prefix = Vec::with_capacity(term.len() + 1);
+                    prefix.extend_from_slice(term.as_bytes());
+                    if !is_prefix {
+                        prefix.push(0x00);
+                    }
+                    let arena = pk_arena.as_slice();
+                    let mut df = 0usize;
+                    let mut pos = 0usize;
+                    let mut scanned = 0usize;
+                    let cap_opt = options.max_postings_per_term;
+                    view.walk_prefix_raw(fts_tbl, &prefix, false, &mut |k, v| {
+                        if let Some(cap) = cap_opt
+                            && scanned >= cap
+                        {
+                            return Ok(false);
+                        }
+                        scanned += 1;
+                        if v.len() >= 4 {
+                            let suffix = if is_prefix {
+                                k.iter().position(|&b| b == 0x00).map(|nul| &k[nul + 1..])
+                            } else if k.len() > prefix.len() {
+                                Some(&k[prefix.len()..])
+                            } else {
+                                None
+                            };
+                            if let Some(pk_suffix) = suffix
+                                && !pk_suffix.is_empty()
+                            {
+                                df += 1;
+                                let wtf = u16::from_le_bytes([v[0], v[1]]);
+                                if is_prefix {
+                                    if let Ok(idx) = cands.binary_search_by(|c| {
+                                        let slice =
+                                            &arena[c.off as usize..c.off as usize + c.len as usize];
+                                        slice.cmp(pk_suffix)
+                                    }) {
+                                        cands[idx].term_wtf =
+                                            cands[idx].term_wtf.saturating_add(wtf.max(1));
+                                    }
+                                } else {
+                                    while pos < cands.len() {
+                                        let c = &cands[pos];
+                                        let slice =
+                                            &arena[c.off as usize..c.off as usize + c.len as usize];
+                                        match slice.cmp(pk_suffix) {
+                                            std::cmp::Ordering::Less => pos += 1,
+                                            std::cmp::Ordering::Equal => {
+                                                cands[pos].term_wtf = wtf.max(1);
+                                                pos += 1;
+                                                break;
+                                            }
+                                            std::cmp::Ordering::Greater => break,
+                                        }
+                                    }
+                                    if pos >= cands.len() && cap_opt.is_none() {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })?;
+                    let df_eff = df.max(1);
+                    cands.retain_mut(|c| {
+                        if c.term_wtf == 0 {
+                            return false;
+                        }
+                        if score_term {
+                            c.score += bm25_score(corpus_n, avgdl, df_eff, c.term_wtf, c.dlen);
+                        }
+                        c.term_wtf = 0;
+                        true
+                    });
+                    if cands.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+
+            let arena = pk_arena.as_slice();
+            cands.sort_unstable_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        let pa = &arena[a.off as usize..a.off as usize + a.len as usize];
+                        let pb = &arena[b.off as usize..b.off as usize + b.len as usize];
+                        pa.cmp(pb)
+                    })
+            });
+
+            let mut scored = Vec::with_capacity(cands.len());
+            for c in cands {
+                let pk_slice = &pk_arena[c.off as usize..c.off as usize + c.len as usize];
+                if let Some((rowid, pk)) = pk_kind.decode_suffix(pk_slice) {
+                    scored.push(FtsHit {
+                        rowid,
+                        pk,
+                        score: c.score,
+                    });
+                }
+            }
+            return Ok(scored);
+        }
+
+        // OR mode (multi-term union with `min_should_match`).
         let mut term_postings: Vec<Vec<(Vec<u8>, u16, u16)>> = Vec::with_capacity(terms.len());
         let mut dlen_sum: u64 = 0;
         let mut dlen_cnt: u64 = 0;
@@ -1783,9 +2629,6 @@ impl Engine {
                 Ok(true)
             })?;
             if hits.is_empty() {
-                if is_and {
-                    return Ok(Vec::new());
-                }
                 continue;
             }
             if *is_prefix {
@@ -1818,8 +2661,6 @@ impl Engine {
             return Ok(Vec::new());
         }
 
-        term_postings.sort_unstable_by_key(Vec::len);
-
         #[allow(clippy::cast_precision_loss)]
         let avgdl = if dlen_cnt > 0 {
             (dlen_sum as f64 / dlen_cnt as f64).max(1.0)
@@ -1827,70 +2668,26 @@ impl Engine {
             BM25_DEFAULT_AVGDL
         };
 
-        let bm25_term = |df: usize, wtf_tenths: u16, dlen: u16| -> f64 {
-            #[allow(clippy::cast_precision_loss)]
-            let df_f = df as f64;
-            let n_eff = corpus_n.max(df_f);
-            let idf = ((n_eff - df_f + 0.5).max(0.5) / (df_f + 0.5) + 1.0).ln();
-            let tf = f64::from(wtf_tenths) / 10.0;
-            let dl = f64::from(dlen.max(1));
-            idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)))
-        };
-
-        let mut raw_scored: Vec<(Vec<u8>, f64)> = if term_postings.len() == 1 {
-            let list = term_postings.pop().unwrap_or_default();
+        let est: usize = term_postings.iter().map(Vec::len).max().unwrap_or(0);
+        let mut acc: HashMap<Vec<u8>, (f64, usize)> = HashMap::with_capacity(est);
+        for list in term_postings {
             let df = list.len();
-            list.into_iter()
-                .map(|(pk_bytes, wtf, dlen)| (pk_bytes, bm25_term(df, wtf, dlen)))
-                .collect()
-        } else if is_and {
-            let mut iter = term_postings.into_iter();
-            let first = iter.next().unwrap_or_default();
-            let mut acc: HashMap<Vec<u8>, (f64, usize)> = HashMap::with_capacity(first.len());
-            let df0 = first.len();
-            for (pk_bytes, wtf, dlen) in first {
-                acc.insert(pk_bytes, (bm25_term(df0, wtf, dlen), 1));
+            for (pk_bytes, wtf, dlen) in list {
+                let s = bm25_score(corpus_n, avgdl, df, wtf, dlen);
+                acc.entry(pk_bytes)
+                    .and_modify(|(score, cnt)| {
+                        *score += s;
+                        *cnt += 1;
+                    })
+                    .or_insert((s, 1));
             }
-            let mut total_terms = 1usize;
-            for list in iter {
-                let df = list.len();
-                let need = total_terms;
-                for (pk_bytes, wtf, dlen) in list {
-                    if let Some((score, count)) = acc.get_mut(&pk_bytes)
-                        && *count == need
-                    {
-                        *score += bm25_term(df, wtf, dlen);
-                        *count += 1;
-                    }
-                }
-                total_terms += 1;
-            }
-            acc.into_iter()
-                .filter_map(|(pk_bytes, (score, count))| {
-                    (count == total_terms).then_some((pk_bytes, score))
-                })
-                .collect()
-        } else {
-            let est: usize = term_postings.iter().map(Vec::len).max().unwrap_or(0);
-            let mut acc: HashMap<Vec<u8>, (f64, usize)> = HashMap::with_capacity(est);
-            for list in term_postings {
-                let df = list.len();
-                for (pk_bytes, wtf, dlen) in list {
-                    let s = bm25_term(df, wtf, dlen);
-                    acc.entry(pk_bytes)
-                        .and_modify(|(score, cnt)| {
-                            *score += s;
-                            *cnt += 1;
-                        })
-                        .or_insert((s, 1));
-                }
-            }
-            acc.into_iter()
-                .filter_map(|(pk_bytes, (score, count))| {
-                    (count >= min_should).then_some((pk_bytes, score))
-                })
-                .collect()
-        };
+        }
+        let mut raw_scored: Vec<(Vec<u8>, f64)> = acc
+            .into_iter()
+            .filter_map(|(pk_bytes, (score, count))| {
+                (count >= min_should).then_some((pk_bytes, score))
+            })
+            .collect();
 
         raw_scored.sort_unstable_by(|a, b| {
             b.1.partial_cmp(&a.1)

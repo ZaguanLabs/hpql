@@ -2,7 +2,11 @@
 
 //! Expression evaluation, type validation, and value comparison helpers.
 
+mod datetime;
+mod json1;
 mod strings;
+
+pub use json1::{JSON_EACH_COLUMNS, eval_json_each};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -83,6 +87,7 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
                 actual: format!("{other:?}"),
             }),
         },
+        Expr::Collate { expr, .. } => eval_expr(expr, row, params),
         Expr::IsNull { expr, negated } => {
             let is_null = matches!(eval_expr(expr, row, params)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
@@ -92,8 +97,9 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             list,
             negated,
         } => {
+            let nocase = matches!(expr.as_ref(), Expr::Collate { nocase: true, .. });
             let lhs = eval_expr(expr, row, params)?;
-            eval_in_list_with(&lhs, list, *negated, &mut |item| {
+            eval_in_list_collated(&lhs, list, *negated, nocase, &mut |item| {
                 eval_expr(item, row, params)
             })
         }
@@ -173,6 +179,19 @@ pub(crate) fn eval_in_list_with<F>(
 where
     F: FnMut(&Expr) -> Result<Value, HpqlError>,
 {
+    eval_in_list_collated(lhs, list, negated, false, eval)
+}
+
+fn eval_in_list_collated<F>(
+    lhs: &Value,
+    list: &[Expr],
+    negated: bool,
+    nocase: bool,
+    eval: &mut F,
+) -> Result<Value, HpqlError>
+where
+    F: FnMut(&Expr) -> Result<Value, HpqlError>,
+{
     if list.is_empty() {
         return Ok(Value::Bool(negated));
     }
@@ -187,8 +206,15 @@ where
         let rhs = eval(item)?;
         if matches!(rhs, Value::Null) {
             saw_null = true;
-        } else if values_equal(lhs, &rhs) {
-            return Ok(Value::Bool(!negated));
+        } else {
+            let eq = if nocase {
+                values_equal_nocase(lhs, &rhs)?
+            } else {
+                values_equal(lhs, &rhs)
+            };
+            if eq {
+                return Ok(Value::Bool(!negated));
+            }
         }
     }
     if saw_null {
@@ -196,6 +222,29 @@ where
     } else {
         Ok(Value::Bool(negated))
     }
+}
+
+fn expr_collation(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Collate { nocase, .. } => Some(*nocase),
+        _ => None,
+    }
+}
+
+fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlError> {
+    if let (Value::Str(a), Value::Str(b)) = (l, r) {
+        charge(a.len() + b.len(), 1)?;
+        return Ok(a.to_lowercase() == b.to_lowercase());
+    }
+    Ok(values_equal(l, r))
+}
+
+fn sql_compare_nocase(l: &Value, r: &Value) -> Result<Option<Ordering>, HpqlError> {
+    if let (Value::Str(a), Value::Str(b)) = (l, r) {
+        charge(a.len() + b.len(), 1)?;
+        return Ok(Some(a.to_lowercase().cmp(&b.to_lowercase())));
+    }
+    Ok(sql_compare_values(l, r))
 }
 
 pub(crate) fn eval_binary_with<F>(
@@ -234,10 +283,91 @@ where
 
     let l = eval(left)?;
     let r = eval(right)?;
+    let nocase = expr_collation(left)
+        .or_else(|| expr_collation(right))
+        .unwrap_or(false);
+    if nocase
+        && matches!(
+            op,
+            BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Is
+                | BinOp::IsNot
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq
+        )
+    {
+        return eval_binary_values_nocase(&l, op, &r);
+    }
     eval_binary_values(&l, op, &r)
 }
 
+fn eval_binary_values_nocase(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
+    match op {
+        BinOp::Is => match (l, r) {
+            (Value::Null, Value::Null) => Ok(Value::Bool(true)),
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Bool(false)),
+            _ => Ok(Value::Bool(values_equal_nocase(l, r)?)),
+        },
+        BinOp::IsNot => match (l, r) {
+            (Value::Null, Value::Null) => Ok(Value::Bool(false)),
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Bool(true)),
+            _ => Ok(Value::Bool(!values_equal_nocase(l, r)?)),
+        },
+        _ if matches!(l, Value::Null) || matches!(r, Value::Null) => Ok(Value::Null),
+        BinOp::Eq => Ok(Value::Bool(values_equal_nocase(l, r)?)),
+        BinOp::NotEq => Ok(Value::Bool(!values_equal_nocase(l, r)?)),
+        BinOp::Lt => Ok(Value::Bool(
+            sql_compare_nocase(l, r)? == Some(Ordering::Less),
+        )),
+        BinOp::LtEq => Ok(Value::Bool(matches!(
+            sql_compare_nocase(l, r)?,
+            Some(Ordering::Less | Ordering::Equal)
+        ))),
+        BinOp::Gt => Ok(Value::Bool(
+            sql_compare_nocase(l, r)? == Some(Ordering::Greater),
+        )),
+        BinOp::GtEq => Ok(Value::Bool(matches!(
+            sql_compare_nocase(l, r)?,
+            Some(Ordering::Greater | Ordering::Equal)
+        ))),
+        _ => eval_binary_values(l, op, r),
+    }
+}
+
+fn bit_int(v: &Value) -> Result<i64, HpqlError> {
+    match v {
+        Value::I64(n) => Ok(*n),
+        Value::I32(n) => Ok(i64::from(*n)),
+        Value::Bool(b) => Ok(i64::from(*b)),
+        _ => Err(HpqlError::TypeMismatch {
+            expected: "integer".into(),
+            actual: "non-integer bitwise operand".into(),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
+    match op {
+        BinOp::Is => {
+            return Ok(Value::Bool(match (l, r) {
+                (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
+                _ => values_equal(l, r),
+            }));
+        }
+        BinOp::IsNot => {
+            return Ok(Value::Bool(match (l, r) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => !values_equal(l, r),
+            }));
+        }
+        _ => {}
+    }
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
         return Ok(Value::Null);
     }
@@ -276,6 +406,64 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
             _ => Ok(Value::Bool(false)),
         },
+        BinOp::Glob => match (l, r) {
+            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(strings::checked_glob(hay, pat)?)),
+            _ => Ok(Value::Bool(false)),
+        },
+        BinOp::BitAnd => Ok(Value::I64(bit_int(l)? & bit_int(r)?)),
+        BinOp::BitOr => Ok(Value::I64(bit_int(l)? | bit_int(r)?)),
+        BinOp::Shl => {
+            let a = bit_int(l)?;
+            let s = bit_int(r)?;
+            let out = if s >= 64 {
+                0
+            } else if s >= 0 {
+                let shift = u32::try_from(s).unwrap_or(63);
+                (a.cast_unsigned() << shift).cast_signed()
+            } else if s <= -64 {
+                if a < 0 { -1 } else { 0 }
+            } else {
+                let shift = u32::try_from(-s).unwrap_or(63);
+                a >> shift
+            };
+            Ok(Value::I64(out))
+        }
+        BinOp::Shr => {
+            let a = bit_int(l)?;
+            let s = bit_int(r)?;
+            let out = if s >= 64 {
+                if a < 0 { -1 } else { 0 }
+            } else if s >= 0 {
+                let shift = u32::try_from(s).unwrap_or(63);
+                a >> shift
+            } else if s <= -64 {
+                0
+            } else {
+                let shift = u32::try_from(-s).unwrap_or(63);
+                (a.cast_unsigned() << shift).cast_signed()
+            };
+            Ok(Value::I64(out))
+        }
+        BinOp::Mod => {
+            let a = bit_int(l)?;
+            let b = bit_int(r)?;
+            if b == 0 {
+                Ok(Value::Null)
+            } else if a == i64::MIN && b == -1 {
+                Ok(Value::I64(0))
+            } else {
+                Ok(Value::I64(a % b))
+            }
+        }
+        BinOp::Concat => {
+            let ls = strings::value_to_text(l)?;
+            let rs = strings::value_to_text(r)?;
+            charge(ls.len().saturating_add(rs.len()), 1)?;
+            let mut out = String::with_capacity(ls.len() + rs.len());
+            out.push_str(&ls);
+            out.push_str(&rs);
+            Ok(Value::Str(out))
+        }
         BinOp::FloatDiv => {
             let result = float_number(l)? / float_number(r)?;
             Ok(if result.is_finite() {
@@ -285,7 +473,7 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             })
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(l, op, r),
-        BinOp::And | BinOp::Or => unreachable!(),
+        BinOp::And | BinOp::Or | BinOp::Is | BinOp::IsNot => unreachable!(),
     }
 }
 
@@ -560,6 +748,7 @@ fn eval_abs(value: Value) -> Result<Value, HpqlError> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_func(
     name: &str,
     args: &[Expr],
@@ -572,12 +761,45 @@ fn eval_func(
         "unix_timestamp" if args.is_empty() => Ok(Value::I64(now_micros() / 1_000_000)),
         "uuid7" => Ok(Value::Uuid(Uuid::now_v7())),
         "uuid" => Ok(Value::Uuid(Uuid::new_v4())),
-        op @ ("if" | "if_eq_else_value" | "if_lt_else_value") => {
-            eval_conditional(op, args, row, params)
+        op @ ("if" | "iif" | "if_eq_else_value" | "if_lt_else_value") => {
+            eval_conditional(if op == "iif" { "if" } else { op }, args, row, params)
         }
-        op @ ("substring" | "substr" | "length" | "char_length" | "character_length" | "locate"
-        | "cast_signed") => {
-            if args.len() > 3 {
+        "nullif" => {
+            let [a, b] = args else {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "nullif() expects 2 arguments".to_owned(),
+                });
+            };
+            let va = eval_expr(a, row, params)?;
+            let vb = eval_expr(b, row, params)?;
+            if !matches!(va, Value::Null) && !matches!(vb, Value::Null) && values_equal(&va, &vb) {
+                Ok(Value::Null)
+            } else {
+                Ok(va)
+            }
+        }
+        op @ ("julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime") => {
+            let values = args
+                .iter()
+                .map(|arg| eval_expr(arg, row, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            datetime::evaluate(op, &values)
+        }
+        op @ ("json" | "json_valid" | "json_extract" | "json_type" | "json_array_length"
+        | "json_object" | "json_array" | "json_set" | "json_insert" | "json_replace"
+        | "json_remove" | "json_patch" | "json_quote") => {
+            let values = args
+                .iter()
+                .map(|arg| eval_expr(arg, row, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            json1::evaluate(op, &values)
+        }
+        op @ ("substring" | "substr" | "length" | "char_length" | "character_length"
+        | "octet_length" | "locate" | "instr" | "trim" | "ltrim" | "rtrim" | "replace"
+        | "hex" | "printf" | "randomblob" | "cast_signed" | "cast_int" | "cast_real"
+        | "cast_text" | "cast_blob" | "cast_numeric") => {
+            if op != "printf" && args.len() > 3 {
                 return Err(HpqlError::Syntax {
                     offset: 0,
                     message: format!("too many arguments to {op}()"),
@@ -596,6 +818,7 @@ fn eval_func(
                 message: format!("{op}() expects 1 argument"),
             })?;
             match eval_expr(arg, row, params)? {
+                Value::Null => Ok(Value::Null),
                 Value::Str(s) => {
                     charge(s.len().saturating_mul(3), 1)?;
                     Ok(Value::Str(if op == "lower" {
@@ -802,6 +1025,7 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Decimal { mantissa, scale }, Value::Str(s))
         | (Value::Str(s), Value::Decimal { mantissa, scale }) => parse_decimal_exact(s)
             .is_some_and(|(m2, s2)| decimal_cmp(*mantissa, *scale, m2, s2) == Ordering::Equal),
+        (Value::Json(a), Value::Str(b)) | (Value::Str(b), Value::Json(a)) => a == b,
         _ => a == b,
     }
 }
@@ -839,6 +1063,7 @@ pub fn sql_compare_values(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Str(s), Value::Uuid(u)) => Uuid::parse_str(s)
             .ok()
             .map(|p| p.as_bytes().cmp(u.as_bytes())),
+        (Value::Json(a), Value::Str(b)) | (Value::Str(a), Value::Json(b)) => Some(a.cmp(b)),
         _ if value_type_rank(a) == value_type_rank(b) => Some(compare_values(a, b)),
         _ => None,
     }

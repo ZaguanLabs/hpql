@@ -2,7 +2,9 @@
 
 //! Abstract Syntax Tree (AST) for HPQL statements and expressions.
 
-use hpql_core::{ColumnDef, ColumnDefault, IndexDef, SortOrder, TableDef, VectorIndexDef};
+use hpql_core::{
+    ColumnDef, ColumnDefault, IndexDef, SortOrder, TableDef, TriggerDef, VectorIndexDef,
+};
 
 /// Top-level HPQL statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +72,14 @@ pub enum Statement {
         actions: Vec<AlterAction>,
     },
     DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    CreateTrigger {
+        trigger: TriggerDef,
+        if_not_exists: bool,
+    },
+    DropTrigger {
         name: String,
         if_exists: bool,
     },
@@ -143,12 +153,20 @@ pub enum JoinKind {
     Left,
 }
 
-/// Explicit indexed join clause (supports both physical tables and derived subqueries).
+/// Table-valued function call used as a `GET` or `JOIN` source (e.g. `json_each(doc, '$.tags')`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFunc {
+    pub name: String,
+    pub args: Vec<Expr>,
+}
+
+/// Explicit indexed join clause (supports physical tables, derived subqueries, and table functions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinClause {
     pub kind: JoinKind,
     pub table: String,
     pub subquery: Option<Box<GetQuery>>,
+    pub table_func: Option<TableFunc>,
     pub alias: Option<String>,
     pub on: Expr,
 }
@@ -245,6 +263,7 @@ pub struct GetQuery {
     pub with_recursive: bool,
     pub ctes: Vec<CteDef>,
     pub derived: Option<Box<DerivedSource>>,
+    pub table_func: Option<TableFunc>,
     pub distinct: bool,
     pub table: String,
     pub alias: Option<String>,
@@ -318,6 +337,8 @@ pub enum BinOp {
     And,
     Eq,
     NotEq,
+    Is,
+    IsNot,
     Lt,
     LtEq,
     Gt,
@@ -326,10 +347,17 @@ pub enum BinOp {
     StartsWith,
     Like,
     ILike,
+    Glob,
+    BitOr,
+    BitAnd,
+    Shl,
+    Shr,
+    Concat,
     Add,
     Sub,
     Mul,
     Div,
+    Mod,
     FloatDiv,
 }
 
@@ -363,6 +391,10 @@ pub enum Expr {
     Param(String),
     Col(ColRef),
     Not(Box<Expr>),
+    Collate {
+        expr: Box<Expr>,
+        nocase: bool,
+    },
     IsNull {
         expr: Box<Expr>,
         negated: bool,

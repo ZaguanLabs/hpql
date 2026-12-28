@@ -15,12 +15,14 @@
 //!   crash-safe A/B superblocks and per-file salted `Argon2id` passphrase derivation.
 //! - **In-memory** ([`Database::in_memory`]): fast ephemeral database for tests and scratch work.
 
+mod sqlite;
 mod value;
 
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 
 use hpql_core::{HpqlError, Value};
 use hpql_crypto::MasterKey;
@@ -41,6 +43,7 @@ pub use hpql_engine::{
     PreparedTraverseI64 as TraversePlan, RowMap as RawRow,
 };
 pub use hpql_storage::Durability as StorageDurability;
+pub use sqlite::PreparedSql;
 pub use value::{FromValue, IntoValue, RowRef, Rows, value_to_json};
 
 const DEFAULT_EMBEDDED_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -715,6 +718,10 @@ pub struct Database {
     strict_indexes: bool,
     default_db: String,
     write_tx_mu: std::sync::Mutex<()>,
+    last_changes: AtomicU64,
+    last_insert_rowid: AtomicI64,
+    sqlite_busy_timeout_ms: AtomicU64,
+    sqlite_auto_vacuum: AtomicU64,
 }
 
 impl std::fmt::Debug for Database {
@@ -866,6 +873,10 @@ impl Database {
             strict_indexes,
             default_db: database,
             write_tx_mu: std::sync::Mutex::new(()),
+            last_changes: AtomicU64::new(0),
+            last_insert_rowid: AtomicI64::new(0),
+            sqlite_busy_timeout_ms: AtomicU64::new(5000),
+            sqlite_auto_vacuum: AtomicU64::new(0),
         })
     }
 

@@ -5,10 +5,11 @@ Official Node.js / Electron / TypeScript N-API bindings for [`hpql-embedded`](..
 ## Features
 
 - **Single-file storage**: LZ4 block-compressed LSM (`HPQLPK1` unencrypted with CRC32C checksums, or `HPQLPKE1` with `XChaCha20-Poly1305` AEAD + optional `Argon2id` passphrase).
-- **Event-loop safe**: Every query, transaction, bulk flush, FTS search, traversal, and compaction is available in both synchronous and non-blocking `*Async` forms running on the libuv worker thread pool.
-- **Native JS types**: `string`, `number` / `bigint`, `boolean`, `null`, `Uint8Array` (`bytes`), `Float32Array` (`vec<f32, N>`), and JSON objects.
-- **Relational & transactional**: ACID MVCC transactions with nested savepoints (`tx.savepoint` / `tx.withSavepoint`), composite primary keys, general partial & covering indexes, `UNION [ALL]`, `WITH` / `WITH RECURSIVE` CTEs, and window functions.
-- **Full-text search**: Persistent BM25F with `code`, `trigram` (case/diacritic-folded substrings), and `unicode_cjk` (CJK bigrams + Latin) tokenizers across `i32`, `i64`, `uuid`, `uuid7`, and `str` primary keys.
+- **Event-loop safe**: Every query, transaction (including prepared statements and atomic `executeMany`), bulk flush, FTS search, traversal, and compaction is available in both synchronous and non-blocking `*Async` forms running on the libuv worker thread pool.
+- **Native JS types & fast encodings**: `string`, `number` / `bigint` (with opt-in `safeIntegers`), `boolean`, `null`, `Uint8Array` (`bytes`), `Float32Array` (`vec<f32, N>`), and JSON objects; zero-`HashMap` positional `HpqlValue[]` parameters and compact array-row output (`queryValues` / `returnArrays`).
+- **Relational, triggers & JSON1**: ACID MVCC transactions with nested savepoints (`tx.savepoint` / `tx.withSavepoint`), composite primary keys, general partial, covering, and functional/expression indexes, `CREATE TRIGGER` / `DROP TRIGGER`, JSON1 scalar functions + `json_each`, SQL date/time & scalar functions, `UNION [ALL]`, `WITH` / `WITH RECURSIVE` CTEs, and window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `LAG`, `LEAD`).
+- **SQLite-SQL compatibility mode & streaming importer**: Drop-in `executeSql`, `executeSqlBatch`, `querySql`, and `prepareSql` (`PreparedSql`) supporting SQLite DDL, `FTS5` `MATCH` + `bm25()`, `PRAGMA`s, `sqlite_master`/`sqlite_schema`, `VACUUM`, `changes()`, and `last_insert_rowid()`, plus `importSqlite(srcSqlitePath, destHpqlPath)` (and `scripts/import-sqlite.mjs`) for streaming migration from existing SQLite files.
+- **Full-text search**: Persistent BM25F with `code`, `trigram` (case/diacritic-folded substrings with stride-3 minimum cover and `earlyStop`), and `unicode_cjk` (CJK bigrams + Latin) tokenizers across `i32`, `i64`, `uuid`, `uuid7`, and `str` primary keys.
 - **Typed error codes**: `HpqlError.code` cleanly distinguishes `CORRUPT`, `CONFLICT`, `CONSTRAINT`, `STORAGE`, `SYNTAX`, `UNINDEXED`, `TYPE_MISMATCH`, `TX_STATE`, `CRYPTO`, and `RESOURCE_LIMIT`.
 
 ## Building & Testing Locally
@@ -53,10 +54,12 @@ Measured on Linux x86_64 (Node.js v26.13.0, release build, 25,000 rows with seco
 
 | Benchmark | `@hpql/embedded` | `node:sqlite` (`DatabaseSync`) |
 | --- | ---: | ---: |
-| Bulk ingest + FTS (25,000 rows) | 152.0 ms (164,508/s) | 60.6 ms (412,270/s) |
-| Point reads (10,000) | 30.8 ms (324,757/s) | 15.1 ms (662,716/s) |
-| Index range scans (2,000) | 26.9 ms (74,226/s) | 21.3 ms (93,988/s) |
-| FTS queries (500) | **132.5 ms (3,773/s)** | 662.0 ms (755/s) |
+| Bulk ingest + FTS (25,000 rows) | 150.3 ms (166,343/s) | 61.3 ms (407,653/s) |
+| Point reads — object rows (10,000) | 32.6 ms (306,645/s) | 16.4 ms (611,442/s) |
+| Point reads — array rows (10,000) | 23.3 ms (428,944/s) | 14.2 ms (701,979/s) |
+| Index range scans — object rows (2,000) | 28.2 ms (70,993/s) | 22.1 ms (90,601/s) |
+| Index range scans — array rows (2,000) | 17.8 ms (112,353/s) | 14.4 ms (138,715/s) |
+| FTS queries (500) | **88.7 ms (5,636/s)** | 691.6 ms (723/s) |
 | On-disk footprint | **3.09 MiB** | 3.98 MiB |
 
 ## Prebuilt Platform Targets

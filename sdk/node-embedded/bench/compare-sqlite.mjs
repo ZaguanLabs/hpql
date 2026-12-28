@@ -85,6 +85,13 @@ try {
   }
   const hpqlPointMs = performance.now() - tPtH0;
 
+  const hPointPosStmt = hdb.prepare('GET docs WHERE id = $1 SELECT id, title, body;');
+  const tPtHPos0 = performance.now();
+  for (let i = 0; i < POINT_READS; i++) {
+    hPointPosStmt.queryOneValues([(i * 2654435761) % NUM_ROWS]);
+  }
+  const hpqlPointPosMs = performance.now() - tPtHPos0;
+
   const hRangeStmt = hdb.prepare(
     'GET docs WHERE bucket = $b ORDER BY id ASC LIMIT 20 SELECT id, title;'
   );
@@ -93,6 +100,15 @@ try {
     hRangeStmt.query({ b: i % 100 });
   }
   const hpqlRangeMs = performance.now() - tRngH0;
+
+  const hRangePosStmt = hdb.prepare(
+    'GET docs WHERE bucket = $1 ORDER BY id ASC LIMIT 20 SELECT id, title;'
+  );
+  const tRngHPos0 = performance.now();
+  for (let i = 0; i < RANGE_SCANS; i++) {
+    hRangePosStmt.queryValues([i % 100]);
+  }
+  const hpqlRangePosMs = performance.now() - tRngHPos0;
 
   const ftsTerms = ['syntax tree', 'compress lz4', 'auth token', 'worker pool', 'graph traverse'];
   const tFtsH0 = performance.now();
@@ -139,6 +155,14 @@ try {
   }
   const sqPointMs = performance.now() - tPtS0;
 
+  const sPointArrStmt = sdb.prepare('SELECT id, title, body FROM docs WHERE id = ?');
+  sPointArrStmt.setReturnArrays(true);
+  const tPtSArr0 = performance.now();
+  for (let i = 0; i < POINT_READS; i++) {
+    sPointArrStmt.get((i * 2654435761) % NUM_ROWS);
+  }
+  const sqPointArrMs = performance.now() - tPtSArr0;
+
   const sRangeStmt = sdb.prepare(
     'SELECT id, title FROM docs WHERE bucket = ? ORDER BY id ASC LIMIT 20'
   );
@@ -147,6 +171,16 @@ try {
     sRangeStmt.all(i % 100);
   }
   const sqRangeMs = performance.now() - tRngS0;
+
+  const sRangeArrStmt = sdb.prepare(
+    'SELECT id, title FROM docs WHERE bucket = ? ORDER BY id ASC LIMIT 20'
+  );
+  sRangeArrStmt.setReturnArrays(true);
+  const tRngSArr0 = performance.now();
+  for (let i = 0; i < RANGE_SCANS; i++) {
+    sRangeArrStmt.all(i % 100);
+  }
+  const sqRangeArrMs = performance.now() - tRngSArr0;
 
   const sFtsStmt = sdb.prepare(
     'SELECT rowid, bm25(docs_fts) AS score FROM docs_fts WHERE docs_fts MATCH ? ORDER BY score LIMIT 20'
@@ -173,10 +207,16 @@ try {
     `${'Bulk ingest + FTS'.padEnd(24)} ${fmt(hpqlBulkMs, NUM_ROWS).padEnd(28)} ${fmt(sqBulkMs, NUM_ROWS).padEnd(28)}`
   );
   console.log(
-    `${`Point reads (${POINT_READS})`.padEnd(24)} ${fmt(hpqlPointMs, POINT_READS).padEnd(28)} ${fmt(sqPointMs, POINT_READS).padEnd(28)}`
+    `${`Point reads obj (${POINT_READS})`.padEnd(26)} ${fmt(hpqlPointMs, POINT_READS).padEnd(28)} ${fmt(sqPointMs, POINT_READS).padEnd(28)}`
   );
   console.log(
-    `${`Range scans (${RANGE_SCANS})`.padEnd(24)} ${fmt(hpqlRangeMs, RANGE_SCANS).padEnd(28)} ${fmt(sqRangeMs, RANGE_SCANS).padEnd(28)}`
+    `${`Point reads arr (${POINT_READS})`.padEnd(26)} ${fmt(hpqlPointPosMs, POINT_READS).padEnd(28)} ${fmt(sqPointArrMs, POINT_READS).padEnd(28)}`
+  );
+  console.log(
+    `${`Range scans obj (${RANGE_SCANS})`.padEnd(26)} ${fmt(hpqlRangeMs, RANGE_SCANS).padEnd(28)} ${fmt(sqRangeMs, RANGE_SCANS).padEnd(28)}`
+  );
+  console.log(
+    `${`Range scans arr (${RANGE_SCANS})`.padEnd(26)} ${fmt(hpqlRangePosMs, RANGE_SCANS).padEnd(28)} ${fmt(sqRangeArrMs, RANGE_SCANS).padEnd(28)}`
   );
   console.log(
     `${`FTS queries (${FTS_QUERIES})`.padEnd(24)} ${fmt(hpqlFtsMs, FTS_QUERIES).padEnd(28)} ${fmt(sqFtsMs, FTS_QUERIES).padEnd(28)}`

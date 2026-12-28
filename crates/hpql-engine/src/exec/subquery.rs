@@ -133,11 +133,51 @@ pub(super) fn is_uncorrelated(engine: &Engine, db: &str, sub: &GetQuery) -> bool
 }
 
 fn check_query(engine: &Engine, db: &str, q: &GetQuery, scopes: &mut Vec<LocalScope>) -> bool {
-    if q.for_update {
+    if q.for_update || q.derived.is_some() {
         return false;
     }
-    if q.derived.is_some() {
-        return false;
+    if let Some(tf) = &q.table_func {
+        if !q.joins.is_empty() || tf.args.iter().any(expr_has_col_ref) {
+            return false;
+        }
+        if !tf.args.iter().all(|a| check_expr(engine, db, a, scopes)) {
+            return false;
+        }
+        let Ok(cols) = super::table_func_columns(&tf.name) else {
+            return false;
+        };
+        let synth = Arc::new(TableDef {
+            name: q.table.clone(),
+            columns: cols
+                .into_iter()
+                .map(|name| hpql_core::ColumnDef {
+                    name,
+                    col_type: hpql_core::ColumnType::Str { max_len: None },
+                    nullable: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    unique: false,
+                    default_value: None,
+                    foreign_key: None,
+                })
+                .collect(),
+            primary_key_columns: Vec::new(),
+            indexes: Vec::new(),
+            vector_indexes: Vec::new(),
+            fulltext_indexes: Vec::new(),
+            ttl_column: None,
+            triggers: Vec::new(),
+        });
+        let mut tables = HashMap::with_capacity(1);
+        let base_qual = q.alias.as_deref().unwrap_or(&q.table);
+        tables.insert(base_qual.to_owned(), synth);
+        scopes.push(LocalScope {
+            tables,
+            allow_distance: false,
+        });
+        let ok = check_query_clauses(engine, db, q, scopes);
+        scopes.pop();
+        return ok;
     }
     let Ok(base_tbl) = engine.get_table(db, &q.table) else {
         return false;
@@ -146,7 +186,7 @@ fn check_query(engine: &Engine, db: &str, q: &GetQuery, scopes: &mut Vec<LocalSc
     let base_qual = q.alias.as_deref().unwrap_or(&q.table);
     tables.insert(base_qual.to_owned(), base_tbl);
     for join in &q.joins {
-        if join.subquery.is_some() {
+        if join.subquery.is_some() || join.table_func.is_some() {
             return false;
         }
         let Ok(jtbl) = engine.get_table(db, &join.table) else {
@@ -244,7 +284,7 @@ fn check_expr(engine: &Engine, db: &str, expr: &Expr, scopes: &mut Vec<LocalScop
         Expr::Binary { left, right, .. } => {
             check_expr(engine, db, left, scopes) && check_expr(engine, db, right, scopes)
         }
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
             check_expr(engine, db, inner, scopes)
         }
         Expr::InList { expr, list, .. } => {
@@ -278,5 +318,34 @@ fn check_expr(engine: &Engine, db: &str, expr: &Expr, scopes: &mut Vec<LocalScop
         }
         Expr::Exists { .. } => false,
         _ => true,
+    }
+}
+
+fn expr_has_col_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Col(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::ScalarSubquery(_) => true,
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_has_col_ref(inner)
+        }
+        Expr::Binary { left, right, .. } => expr_has_col_ref(left) || expr_has_col_ref(right),
+        Expr::InList { expr, list, .. } => {
+            expr_has_col_ref(expr) || list.iter().any(expr_has_col_ref)
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(expr_has_col_ref),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_has_col_ref(c) || expr_has_col_ref(v))
+                || else_expr.as_deref().is_some_and(expr_has_col_ref)
+        }
+        Expr::GroupConcat(g) => g.expressions().any(expr_has_col_ref),
+        _ => false,
     }
 }

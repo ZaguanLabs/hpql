@@ -534,14 +534,34 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
         validate_dump_ident(&idx.name)?;
         let kw = if idx.unique { "UNIQUE" } else { "INDEX" };
         let mut cols = Vec::with_capacity(idx.columns.len());
-        for (c, ord) in &idx.columns {
-            validate_dump_ident(c)?;
+        for (i, (c, ord)) in idx.columns.iter().enumerate() {
+            let key_text = if let Some(expr_sql) = idx.key_expr_at(i) {
+                expr_sql.to_owned()
+            } else {
+                validate_dump_ident(c)?;
+                format!("`{c}`")
+            };
             cols.push(match ord {
-                SortOrder::Asc => format!("`{c}`"),
-                SortOrder::Desc => format!("`{c}` DESC"),
+                SortOrder::Asc => key_text,
+                SortOrder::Desc => format!("{key_text} DESC"),
             });
         }
-        items.push(format!("  {kw} `{}` ({})", idx.name, cols.join(", ")));
+        let mut line = format!("  {kw} `{}` ({})", idx.name, cols.join(", "));
+        if !idx.include.is_empty() {
+            let mut inc = Vec::with_capacity(idx.include.len());
+            for ic in &idx.include {
+                validate_dump_ident(ic)?;
+                inc.push(format!("`{ic}`"));
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut line,
+                format_args!(" INCLUDE ({})", inc.join(", ")),
+            );
+        }
+        if let Some(where_sql) = &idx.where_sql {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" WHERE {where_sql}"));
+        }
+        items.push(line);
     }
 
     for vidx in &tbl.vector_indexes {
@@ -592,6 +612,42 @@ fn format_table_ddl(tbl: &TableDef) -> Result<String> {
 
     out.push_str(&items.join(",\n"));
     out.push_str("\n};");
+    for tr in &tbl.triggers {
+        validate_dump_ident(&tr.name)?;
+        let event_sql = match &tr.event {
+            hpql_core::TriggerEvent::Delete => "DELETE".to_owned(),
+            hpql_core::TriggerEvent::Update { columns: None } => "UPDATE".to_owned(),
+            hpql_core::TriggerEvent::Update {
+                columns: Some(cols),
+            } => {
+                let mut quoted = Vec::with_capacity(cols.len());
+                for c in cols {
+                    validate_dump_ident(c)?;
+                    quoted.push(format!("`{c}`"));
+                }
+                format!("UPDATE OF {}", quoted.join(", "))
+            }
+            _ => "INSERT".to_owned(),
+        };
+        let when_sql = tr
+            .when_expr
+            .as_deref()
+            .map(|w| format!(" WHEN {w}"))
+            .unwrap_or_default();
+        let body = tr
+            .body_statements
+            .iter()
+            .map(|s| format!("  {};", s.trim_end_matches(';')))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "\nCREATE TRIGGER `{}` AFTER {event_sql} ON `{}` FOR EACH ROW{when_sql} BEGIN\n{body}\nEND;",
+                tr.name, tbl.name
+            ),
+        );
+    }
     Ok(out)
 }
 

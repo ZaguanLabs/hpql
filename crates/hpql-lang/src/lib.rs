@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod mysql;
 pub mod parser;
+pub mod sqlite;
 
 use hpql_core::HpqlError;
 
@@ -26,21 +27,58 @@ pub fn split_statements(input: &str) -> Result<Vec<&str>, HpqlError> {
     let mut out = Vec::new();
     let mut stmt_start: Option<usize> = None;
     let mut stmt_end: usize = 0;
+    let mut saw_create = false;
+    let mut in_trigger_header = false;
+    let mut in_trigger_body = false;
+    let mut case_depth: usize = 0;
 
     for tok in &tokens {
         if tok.kind == TokenKind::Semicolon {
+            if in_trigger_body {
+                stmt_end = tok.span.end;
+                continue;
+            }
             if let Some(start) = stmt_start.take() {
                 let slice = input[start..stmt_end].trim();
                 if !slice.is_empty() {
                     out.push(slice);
                 }
             }
-        } else {
-            if stmt_start.is_none() {
-                stmt_start = Some(tok.span.start);
-            }
-            stmt_end = tok.span.end;
+            saw_create = false;
+            in_trigger_header = false;
+            case_depth = 0;
+            continue;
         }
+
+        if stmt_start.is_none() {
+            stmt_start = Some(tok.span.start);
+            saw_create =
+                matches!(&tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("CREATE"));
+            in_trigger_header = false;
+            in_trigger_body = false;
+            case_depth = 0;
+        } else if saw_create {
+            saw_create = false;
+            if matches!(&tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("TRIGGER")) {
+                in_trigger_header = true;
+            }
+        } else if in_trigger_header {
+            if matches!(&tok.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("BEGIN")) {
+                in_trigger_header = false;
+                in_trigger_body = true;
+            }
+        } else if in_trigger_body && let TokenKind::Ident(s) = &tok.kind {
+            if s.eq_ignore_ascii_case("CASE") {
+                case_depth += 1;
+            } else if s.eq_ignore_ascii_case("END") {
+                if case_depth > 0 {
+                    case_depth -= 1;
+                } else {
+                    in_trigger_body = false;
+                }
+            }
+        }
+        stmt_end = tok.span.end;
     }
     if let Some(start) = stmt_start {
         let slice = input[start..stmt_end].trim();
@@ -83,12 +121,18 @@ pub enum TokenKind {
     Plus,
     Minus,
     Slash,
+    Percent,
     Eq,
     NotEq,
     Lt,
     LtEq,
     Gt,
     GtEq,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    Concat,
     At,
 }
 
@@ -326,6 +370,9 @@ fn lex_operator(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize
             (b'!', b'=') | (b'<', b'>') => Some(TokenKind::NotEq),
             (b'<', b'=') => Some(TokenKind::LtEq),
             (b'>', b'=') => Some(TokenKind::GtEq),
+            (b'<', b'<') => Some(TokenKind::Shl),
+            (b'>', b'>') => Some(TokenKind::Shr),
+            (b'|', b'|') => Some(TokenKind::Concat),
             _ => None,
         };
         if let Some(kind) = two {
@@ -356,9 +403,12 @@ fn lex_operator(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize
         b'+' => TokenKind::Plus,
         b'-' => TokenKind::Minus,
         b'/' => TokenKind::Slash,
+        b'%' => TokenKind::Percent,
         b'=' => TokenKind::Eq,
         b'<' => TokenKind::Lt,
         b'>' => TokenKind::Gt,
+        b'&' => TokenKind::BitAnd,
+        b'|' => TokenKind::BitOr,
         b'@' => TokenKind::At,
         _ => {
             let ch = input[start..].chars().next().unwrap_or('\u{FFFD}');

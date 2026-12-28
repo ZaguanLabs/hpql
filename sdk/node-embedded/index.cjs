@@ -1,6 +1,7 @@
 'use strict';
 
 const native = require('./native-loader.cjs');
+const { importSqlite } = require('./import-sqlite.cjs');
 
 const ERROR_CODE_RE = /^\[HPQL_([A-Z_]+)\]\s*/;
 
@@ -68,7 +69,39 @@ function normalizeOpenOptions(options) {
   if (options.autoCompactSegments !== undefined && options.autoCompactSegments !== null) {
     out.autoCompactSegments = options.autoCompactSegments;
   }
+  if (options.safeIntegers !== undefined) out.safeIntegers = Boolean(options.safeIntegers);
   return out;
+}
+
+function normalizeQueryOptions(options) {
+  if (!options) return undefined;
+  const out = {};
+  if (options.returnArrays !== undefined) out.returnArrays = Boolean(options.returnArrays);
+  if (options.safeIntegers !== undefined) out.safeIntegers = Boolean(options.safeIntegers);
+  return out;
+}
+
+function normalizeExecuteManyOptions(options) {
+  if (!options) return undefined;
+  const out = {};
+  if (options.atomic !== undefined) out.atomic = Boolean(options.atomic);
+  if (options.returnArrays !== undefined) out.returnArrays = Boolean(options.returnArrays);
+  if (options.safeIntegers !== undefined) out.safeIntegers = Boolean(options.safeIntegers);
+  return out;
+}
+
+function splitBatchItems(items) {
+  const stmts = new Array(items.length);
+  const paramsList = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    stmts[i] =
+      item.stmt instanceof PreparedStatement || item.stmt instanceof PreparedSql
+        ? item.stmt._native
+        : item.stmt;
+    paramsList[i] = item.params;
+  }
+  return [stmts, paramsList];
 }
 
 function normalizeFtsOptions(optionsOrLimit) {
@@ -82,6 +115,7 @@ function normalizeFtsOptions(optionsOrLimit) {
   if (opts.maxPostingsPerTerm !== undefined && opts.maxPostingsPerTerm !== null) {
     out.maxPostingsPerTerm = opts.maxPostingsPerTerm;
   }
+  if (opts.earlyStop !== undefined) out.earlyStop = Boolean(opts.earlyStop);
   return out;
 }
 
@@ -98,37 +132,114 @@ class PreparedStatement {
     return this._native.usesIndexCount;
   }
 
-  execute(params) {
-    return syncWrap(() => this._native.execute(params));
+  execute(params, options) {
+    return syncWrap(() => this._native.execute(params, normalizeQueryOptions(options)));
   }
 
-  executeAsync(params) {
-    return asyncWrap(this._native.executeAsync(params));
+  executeAsync(params, options) {
+    return asyncWrap(this._native.executeAsync(params, normalizeQueryOptions(options)));
   }
 
-  query(params) {
-    return syncWrap(() => this._native.query(params));
+  query(params, options) {
+    return syncWrap(() => this._native.query(params, normalizeQueryOptions(options)));
   }
 
-  queryAsync(params) {
-    return asyncWrap(this._native.queryAsync(params));
+  queryAsync(params, options) {
+    return asyncWrap(this._native.queryAsync(params, normalizeQueryOptions(options)));
   }
 
-  queryOne(params) {
-    const rows = this.query(params);
+  queryOne(params, options) {
+    const rows = this.query(params, options);
     return rows.length > 0 ? rows[0] : null;
   }
 
-  async queryOneAsync(params) {
-    const rows = await this.queryAsync(params);
+  async queryOneAsync(params, options) {
+    const rows = await this.queryAsync(params, options);
     return rows.length > 0 ? rows[0] : null;
   }
 
-  queryEach(paramsOrCb, maybeCb) {
+  queryValues(params, options) {
+    return this.query(params, { ...options, returnArrays: true });
+  }
+
+  queryValuesAsync(params, options) {
+    return this.queryAsync(params, { ...options, returnArrays: true });
+  }
+
+  queryOneValues(params, options) {
+    const rows = this.queryValues(params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneValuesAsync(params, options) {
+    const rows = await this.queryValuesAsync(params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryEach(paramsOrCb, maybeCb, maybeOpts) {
     const hasParams = typeof paramsOrCb !== 'function';
     const params = hasParams ? paramsOrCb : undefined;
     const cb = hasParams ? maybeCb : paramsOrCb;
-    return syncWrap(() => this._native.queryEach(params, cb));
+    const opts = hasParams ? maybeOpts : maybeCb;
+    return syncWrap(() => this._native.queryEach(params, cb, normalizeQueryOptions(opts)));
+  }
+}
+
+class PreparedSql {
+  constructor(nativeStmt) {
+    this._native = nativeStmt;
+  }
+
+  get usesCoveringIndex() {
+    return this._native.usesCoveringIndex;
+  }
+
+  get usesIndexCount() {
+    return this._native.usesIndexCount;
+  }
+
+  execute(params, options) {
+    return syncWrap(() => this._native.execute(params, normalizeQueryOptions(options)));
+  }
+
+  executeAsync(params, options) {
+    return asyncWrap(this._native.executeAsync(params, normalizeQueryOptions(options)));
+  }
+
+  query(params, options) {
+    return syncWrap(() => this._native.query(params, normalizeQueryOptions(options)));
+  }
+
+  queryAsync(params, options) {
+    return asyncWrap(this._native.queryAsync(params, normalizeQueryOptions(options)));
+  }
+
+  queryOne(params, options) {
+    const rows = this.query(params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneAsync(params, options) {
+    const rows = await this.queryAsync(params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValues(params, options) {
+    return this.query(params, { ...options, returnArrays: true });
+  }
+
+  queryValuesAsync(params, options) {
+    return this.queryAsync(params, { ...options, returnArrays: true });
+  }
+
+  queryOneValues(params, options) {
+    const rows = this.queryValues(params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneValuesAsync(params, options) {
+    const rows = await this.queryValuesAsync(params, options);
+    return rows.length > 0 ? rows[0] : null;
   }
 }
 
@@ -137,34 +248,170 @@ class Transaction {
     this._native = nativeTx;
   }
 
-  execute(statement, params) {
-    return syncWrap(() => this._native.execute(statement, params));
+  execute(statement, params, options) {
+    return syncWrap(() => this._native.execute(statement, params, normalizeQueryOptions(options)));
   }
 
-  executeAsync(statement, params) {
-    return asyncWrap(this._native.executeAsync(statement, params));
+  executeAsync(statement, params, options) {
+    return asyncWrap(this._native.executeAsync(statement, params, normalizeQueryOptions(options)));
   }
 
-  executePrepared(stmt, params) {
-    return syncWrap(() => this._native.executePrepared(stmt._native, params));
+  executePrepared(stmt, params, options) {
+    return syncWrap(() =>
+      this._native.executePrepared(stmt._native, params, normalizeQueryOptions(options))
+    );
   }
 
-  query(statement, params) {
-    return syncWrap(() => this._native.query(statement, params));
+  executePreparedAsync(stmt, params, options) {
+    return asyncWrap(
+      this._native.executePreparedAsync(stmt._native, params, normalizeQueryOptions(options))
+    );
   }
 
-  queryAsync(statement, params) {
-    return asyncWrap(this._native.queryAsync(statement, params));
+  executeMany(items, options) {
+    const [stmts, paramsList] = splitBatchItems(items);
+    return syncWrap(() =>
+      this._native.executeMany(stmts, paramsList, normalizeQueryOptions(options))
+    );
   }
 
-  queryOne(statement, params) {
-    const rows = this.query(statement, params);
+  executeManyAsync(items, options) {
+    const [stmts, paramsList] = splitBatchItems(items);
+    return asyncWrap(
+      this._native.executeManyAsync(stmts, paramsList, normalizeQueryOptions(options))
+    );
+  }
+
+  query(statement, params, options) {
+    return syncWrap(() => this._native.query(statement, params, normalizeQueryOptions(options)));
+  }
+
+  queryAsync(statement, params, options) {
+    return asyncWrap(this._native.queryAsync(statement, params, normalizeQueryOptions(options)));
+  }
+
+  queryOne(statement, params, options) {
+    const rows = this.query(statement, params, options);
     return rows.length > 0 ? rows[0] : null;
   }
 
-  async queryOneAsync(statement, params) {
-    const rows = await this.queryAsync(statement, params);
+  async queryOneAsync(statement, params, options) {
+    const rows = await this.queryAsync(statement, params, options);
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValues(statement, params, options) {
+    return this.query(statement, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesAsync(statement, params, options) {
+    return this.queryAsync(statement, params, { ...options, returnArrays: true });
+  }
+
+  queryPrepared(stmt, params, options) {
+    return syncWrap(() =>
+      this._native.queryPrepared(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  queryPreparedAsync(stmt, params, options) {
+    return asyncWrap(
+      this._native.queryPreparedAsync(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  queryOnePrepared(stmt, params, options) {
+    const rows = this.queryPrepared(stmt, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOnePreparedAsync(stmt, params, options) {
+    const rows = await this.queryPreparedAsync(stmt, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValuesPrepared(stmt, params, options) {
+    return this.queryPrepared(stmt, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesPreparedAsync(stmt, params, options) {
+    return this.queryPreparedAsync(stmt, params, { ...options, returnArrays: true });
+  }
+
+  executeSql(sql, params, options) {
+    return syncWrap(() => this._native.executeSql(sql, params, normalizeQueryOptions(options)));
+  }
+
+  executeSqlAsync(sql, params, options) {
+    return asyncWrap(this._native.executeSqlAsync(sql, params, normalizeQueryOptions(options)));
+  }
+
+  querySql(sql, params, options) {
+    return syncWrap(() => this._native.querySql(sql, params, normalizeQueryOptions(options)));
+  }
+
+  querySqlAsync(sql, params, options) {
+    return asyncWrap(this._native.querySqlAsync(sql, params, normalizeQueryOptions(options)));
+  }
+
+  queryOneSql(sql, params, options) {
+    const rows = this.querySql(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneSqlAsync(sql, params, options) {
+    const rows = await this.querySqlAsync(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValuesSql(sql, params, options) {
+    return this.querySql(sql, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesSqlAsync(sql, params, options) {
+    return this.querySqlAsync(sql, params, { ...options, returnArrays: true });
+  }
+
+  executePreparedSql(stmt, params, options) {
+    return syncWrap(() =>
+      this._native.executePreparedSql(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  executePreparedSqlAsync(stmt, params, options) {
+    return asyncWrap(
+      this._native.executePreparedSqlAsync(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  queryPreparedSql(stmt, params, options) {
+    return syncWrap(() =>
+      this._native.queryPreparedSql(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  queryPreparedSqlAsync(stmt, params, options) {
+    return asyncWrap(
+      this._native.queryPreparedSqlAsync(stmt._native, params, normalizeQueryOptions(options))
+    );
+  }
+
+  queryOnePreparedSql(stmt, params, options) {
+    const rows = this.queryPreparedSql(stmt, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOnePreparedSqlAsync(stmt, params, options) {
+    const rows = await this.queryPreparedSqlAsync(stmt, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValuesPreparedSql(stmt, params, options) {
+    return this.queryPreparedSql(stmt, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesPreparedSqlAsync(stmt, params, options) {
+    return this.queryPreparedSqlAsync(stmt, params, { ...options, returnArrays: true });
   }
 
   bulkInsertPositional(table, rows) {
@@ -361,12 +608,26 @@ class Database {
     return syncWrap(() => this._native.setAutoCompactSegments(maxSegments ?? null));
   }
 
-  execute(statement, params) {
-    return syncWrap(() => this._native.execute(statement, params));
+  execute(statement, params, options) {
+    return syncWrap(() => this._native.execute(statement, params, normalizeQueryOptions(options)));
   }
 
-  executeAsync(statement, params) {
-    return asyncWrap(this._native.executeAsync(statement, params));
+  executeAsync(statement, params, options) {
+    return asyncWrap(this._native.executeAsync(statement, params, normalizeQueryOptions(options)));
+  }
+
+  executeMany(items, options) {
+    const [stmts, paramsList] = splitBatchItems(items);
+    return syncWrap(() =>
+      this._native.executeMany(stmts, paramsList, normalizeExecuteManyOptions(options))
+    );
+  }
+
+  executeManyAsync(items, options) {
+    const [stmts, paramsList] = splitBatchItems(items);
+    return asyncWrap(
+      this._native.executeManyAsync(stmts, paramsList, normalizeExecuteManyOptions(options))
+    );
   }
 
   executeBatch(script) {
@@ -377,21 +638,39 @@ class Database {
     return asyncWrap(this._native.executeBatchAsync(script));
   }
 
-  query(statement, params) {
-    return syncWrap(() => this._native.query(statement, params));
+  query(statement, params, options) {
+    return syncWrap(() => this._native.query(statement, params, normalizeQueryOptions(options)));
   }
 
-  queryAsync(statement, params) {
-    return asyncWrap(this._native.queryAsync(statement, params));
+  queryAsync(statement, params, options) {
+    return asyncWrap(this._native.queryAsync(statement, params, normalizeQueryOptions(options)));
   }
 
-  queryOne(statement, params) {
-    const rows = this.query(statement, params);
+  queryOne(statement, params, options) {
+    const rows = this.query(statement, params, options);
     return rows.length > 0 ? rows[0] : null;
   }
 
-  async queryOneAsync(statement, params) {
-    const rows = await this.queryAsync(statement, params);
+  async queryOneAsync(statement, params, options) {
+    const rows = await this.queryAsync(statement, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValues(statement, params, options) {
+    return this.query(statement, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesAsync(statement, params, options) {
+    return this.queryAsync(statement, params, { ...options, returnArrays: true });
+  }
+
+  queryOneValues(statement, params, options) {
+    const rows = this.queryValues(statement, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneValuesAsync(statement, params, options) {
+    const rows = await this.queryValuesAsync(statement, params, options);
     return rows.length > 0 ? rows[0] : null;
   }
 
@@ -401,6 +680,62 @@ class Database {
 
   prepare(statement) {
     return syncWrap(() => new PreparedStatement(this._native.prepare(statement)));
+  }
+
+  prepareSql(sql) {
+    return syncWrap(() => new PreparedSql(this._native.prepareSql(sql)));
+  }
+
+  executeSql(sql, params, options) {
+    return syncWrap(() => this._native.executeSql(sql, params, normalizeQueryOptions(options)));
+  }
+
+  executeSqlAsync(sql, params, options) {
+    return asyncWrap(this._native.executeSqlAsync(sql, params, normalizeQueryOptions(options)));
+  }
+
+  executeSqlBatch(script) {
+    return syncWrap(() => this._native.executeSqlBatch(script));
+  }
+
+  executeSqlBatchAsync(script) {
+    return asyncWrap(this._native.executeSqlBatchAsync(script));
+  }
+
+  querySql(sql, params, options) {
+    return syncWrap(() => this._native.querySql(sql, params, normalizeQueryOptions(options)));
+  }
+
+  querySqlAsync(sql, params, options) {
+    return asyncWrap(this._native.querySqlAsync(sql, params, normalizeQueryOptions(options)));
+  }
+
+  queryOneSql(sql, params, options) {
+    const rows = this.querySql(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneSqlAsync(sql, params, options) {
+    const rows = await this.querySqlAsync(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  queryValuesSql(sql, params, options) {
+    return this.querySql(sql, params, { ...options, returnArrays: true });
+  }
+
+  queryValuesSqlAsync(sql, params, options) {
+    return this.querySqlAsync(sql, params, { ...options, returnArrays: true });
+  }
+
+  queryOneValuesSql(sql, params, options) {
+    const rows = this.queryValuesSql(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async queryOneValuesSqlAsync(sql, params, options) {
+    const rows = await this.queryValuesSqlAsync(sql, params, options);
+    return rows.length > 0 ? rows[0] : null;
   }
 
   beginTransaction(options = {}) {
@@ -491,7 +826,8 @@ class Database {
         ftsOpts,
         options.filterSql ?? null,
         options.params ?? null,
-        options.selectCols ?? null
+        options.selectCols ?? null,
+        normalizeQueryOptions(options)
       )
     );
   }
@@ -506,7 +842,8 @@ class Database {
         ftsOpts,
         options.filterSql ?? null,
         options.params ?? null,
-        options.selectCols ?? null
+        options.selectCols ?? null,
+        normalizeQueryOptions(options)
       )
     );
   }
@@ -565,8 +902,10 @@ class Database {
 module.exports = {
   Database,
   PreparedStatement,
+  PreparedSql,
   Transaction,
   BulkLoader,
   TraversePlan,
   HpqlError,
+  importSqlite,
 };

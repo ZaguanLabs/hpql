@@ -187,6 +187,25 @@ pub struct IndexDef {
     /// Optional partial-index filter predicate (`WHERE ...`) stored as HPQL expression text.
     #[serde(default)]
     pub where_sql: Option<String>,
+    /// Optional parallel list of expression SQL strings for functional/expression index keys.
+    /// Empty on plain-column or legacy indexes; when `key_exprs.get(i)` is `Some(Some(sql))`,
+    /// key slot `i` is evaluated from `sql` rather than reading a raw table column.
+    #[serde(default)]
+    pub key_exprs: Vec<Option<String>>,
+}
+
+impl IndexDef {
+    /// Returns `true` when at least one key slot in this index is a functional expression.
+    #[must_use]
+    pub fn has_expr_keys(&self) -> bool {
+        self.key_exprs.iter().any(Option::is_some)
+    }
+
+    /// Returns the expression SQL text for key slot `i`, or `None` if slot `i` is a plain column.
+    #[must_use]
+    pub fn key_expr_at(&self, i: usize) -> Option<&str> {
+        self.key_exprs.get(i).and_then(Option::as_deref)
+    }
 }
 
 /// Native vector index definition.
@@ -228,6 +247,34 @@ pub enum SortOrder {
     Desc,
 }
 
+/// Trigger firing timing relative to the triggering DML event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TriggerTiming {
+    After,
+}
+
+/// Trigger DML event kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TriggerEvent {
+    Insert,
+    Update { columns: Option<Vec<String>> },
+    Delete,
+}
+
+/// Transactional trigger definition persisted on [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerDef {
+    pub name: String,
+    pub table: String,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    #[serde(default)]
+    pub when_expr: Option<String>,
+    pub body_statements: Vec<String>,
+}
+
 /// Full table schema definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableDef {
@@ -242,6 +289,8 @@ pub struct TableDef {
     #[serde(default)]
     pub fulltext_indexes: Vec<FulltextIndexDef>,
     pub ttl_column: Option<String>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerDef>,
 }
 
 impl TableDef {

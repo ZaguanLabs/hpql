@@ -16,6 +16,7 @@ mod sequence;
 mod snapshot;
 mod subquery;
 mod traverse;
+mod trigger;
 pub(crate) mod vector;
 pub use fast_read::{CompiledGet, ParamLookup, StreamRow};
 pub use fts::{FtsHit, FtsQueryMode, FtsSearchOptions};
@@ -105,6 +106,7 @@ pub struct Session {
     pinned: Option<vector::Pinned>,
     stats: Mutex<Option<vector::Stats>>,
     identity: Option<Identity>,
+    trigger_depth: usize,
 }
 
 impl Default for Session {
@@ -118,6 +120,7 @@ impl Default for Session {
             pinned: None,
             stats: Mutex::default(),
             identity: None,
+            trigger_depth: 0,
         }
     }
 }
@@ -379,13 +382,117 @@ fn hash_key_64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[derive(Clone)]
+enum ResolvedIndexKey {
+    Col(usize),
+    Expr {
+        expr: Arc<Expr>,
+        cols: Vec<(usize, String)>,
+    },
+}
+
 struct ResolvedPositionalIndex {
     table: String,
-    cols: Vec<(usize, SortOrder)>,
+    keys: Vec<(ResolvedIndexKey, SortOrder)>,
     include_cols: Vec<usize>,
     where_preds: Option<Vec<fast_read::PosPred>>,
     unique: bool,
     all_cols_non_null: bool,
+}
+
+impl ResolvedPositionalIndex {
+    /// Encodes index key components from a full positional row slice into `out`, returning
+    /// `true` if any key component evaluated to `Value::Null`.
+    fn encode_prefix_from_slice(
+        &self,
+        vals: &[Value],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, HpqlError> {
+        let mut has_null = false;
+        let empty_params = Params::new();
+        for (key, order) in &self.keys {
+            match key {
+                ResolvedIndexKey::Col(col_i) => {
+                    let v = vals.get(*col_i).unwrap_or(&Value::Null);
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(v, *order, out);
+                }
+                ResolvedIndexKey::Expr { expr, cols } => {
+                    let mut map = RowMap::new();
+                    for (ci, cname) in cols {
+                        map.insert(cname.clone(), vals.get(*ci).cloned().unwrap_or(Value::Null));
+                    }
+                    let v = eval_expr(expr, Some(&map), &empty_params)?;
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+            }
+        }
+        Ok(has_null)
+    }
+
+    fn encode_prefix_from_lookup<F>(&self, lookup: &F, out: &mut Vec<u8>) -> Result<bool, HpqlError>
+    where
+        F: Fn(usize) -> Value,
+    {
+        let mut has_null = false;
+        let empty_params = Params::new();
+        for (key, order) in &self.keys {
+            match key {
+                ResolvedIndexKey::Col(col_i) => {
+                    let v = lookup(*col_i);
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::Expr { expr, cols } => {
+                    let mut map = RowMap::new();
+                    for (ci, cname) in cols {
+                        map.insert(cname.clone(), lookup(*ci));
+                    }
+                    let v = eval_expr(expr, Some(&map), &empty_params)?;
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+            }
+        }
+        Ok(has_null)
+    }
+
+    fn key_references_any_col(&self, cols: &[usize]) -> bool {
+        self.keys.iter().any(|(k, _)| match k {
+            ResolvedIndexKey::Col(c) => cols.contains(c),
+            ResolvedIndexKey::Expr { cols: ecols, .. } => {
+                ecols.iter().any(|(c, _)| cols.contains(c))
+            }
+        })
+    }
+
+    fn collect_key_cols(&self, out: &mut Vec<usize>) {
+        for (k, _) in &self.keys {
+            match k {
+                ResolvedIndexKey::Col(c) => {
+                    if !out.contains(c) {
+                        out.push(*c);
+                    }
+                }
+                ResolvedIndexKey::Expr { cols, .. } => {
+                    for (c, _) in cols {
+                        if !out.contains(c) {
+                            out.push(*c);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct StreamingTableBuffer {
@@ -581,14 +688,7 @@ impl StreamingBulkBatch {
                 continue;
             }
             self.key_buf.clear();
-            let mut has_null = false;
-            for &(col_i, order) in &idx.cols {
-                let v = &vals[col_i];
-                if matches!(v, Value::Null) {
-                    has_null = true;
-                }
-                encode_index_component(v, order, &mut self.key_buf);
-            }
+            let has_null = idx.encode_prefix_from_slice(&vals, &mut self.key_buf)?;
             if idx.unique && !idx.all_cols_non_null && !has_null {
                 tb.unique_prefixes[idx_pos].push(&self.key_buf, &[])?;
             }
@@ -1501,6 +1601,7 @@ impl Engine {
                 | Statement::History { .. }
                 | Statement::Traverse { .. }
         ) || matches!(stmt, Get(q) if q.derived.is_some()
+            || q.table_func.is_some()
             || !q.ctes.is_empty()
             || !q.set_ops.is_empty()
             || !q.joins.is_empty()
@@ -1835,6 +1936,7 @@ impl Engine {
         Ok(next_gen)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_inner(
         &self,
         session: &mut Session,
@@ -1882,6 +1984,13 @@ impl Engine {
             }
             Statement::DropTable { name, if_exists } => {
                 self.exec_drop_table(session, name, *if_exists)
+            }
+            Statement::CreateTrigger {
+                trigger,
+                if_not_exists,
+            } => self.exec_create_trigger(session, trigger, *if_not_exists),
+            Statement::DropTrigger { name, if_exists } => {
+                self.exec_drop_trigger(session, name, *if_exists)
             }
             Statement::Get(q) => self.exec_get(session, q, params),
             Statement::Traverse { table, request } => {
@@ -2148,18 +2257,30 @@ impl Engine {
                 )));
             }
             let mut idx_cols = BTreeSet::new();
-            for (name, _) in &index.columns {
-                if !columns.contains_key(name.as_str()) {
-                    return Err(HpqlError::Storage(format!(
-                        "unknown column `{name}` in index `{}`",
-                        index.name
-                    )));
-                }
-                if !idx_cols.insert(name.as_str()) {
-                    return Err(HpqlError::Storage(format!(
-                        "duplicate column `{name}` in index `{}`",
-                        index.name
-                    )));
+            for (slot, (name, _)) in index.columns.iter().enumerate() {
+                if let Some(expr_sql) = index.key_expr_at(slot) {
+                    let expr = cached_partial_where_expr(expr_sql)?;
+                    let mut referenced = Vec::new();
+                    validate_deterministic_row_expr(table, &expr, "index key", &mut referenced)?;
+                    if !idx_cols.insert(expr_sql) {
+                        return Err(HpqlError::Storage(format!(
+                            "duplicate expression `{expr_sql}` in index `{}`",
+                            index.name
+                        )));
+                    }
+                } else {
+                    if !columns.contains_key(name.as_str()) {
+                        return Err(HpqlError::Storage(format!(
+                            "unknown column `{name}` in index `{}`",
+                            index.name
+                        )));
+                    }
+                    if !idx_cols.insert(name.as_str()) {
+                        return Err(HpqlError::Storage(format!(
+                            "duplicate column `{name}` in index `{}`",
+                            index.name
+                        )));
+                    }
                 }
             }
             if let Some(where_sql) = &index.where_sql {
@@ -2415,6 +2536,7 @@ impl Engine {
                         unique: true,
                         include: Vec::new(),
                         where_sql: None,
+                        key_exprs: Vec::new(),
                     });
                 }
             }
@@ -3443,10 +3565,9 @@ impl Engine {
                         continue;
                     }
                     if idx.unique
-                        && idx
-                            .columns
+                        && Self::eval_index_key_values(idx, &row)?
                             .iter()
-                            .all(|(c, _)| !matches!(row.get(c), None | Some(Value::Null)))
+                            .all(|v| !matches!(v, Value::Null))
                     {
                         let tuple = Self::encode_index_key(idx, &row, &[])?;
                         charge(96 + tuple.len(), 1)?;
@@ -3576,6 +3697,87 @@ impl Engine {
             }
         }
         Err(HpqlError::TransactionConflict)
+    }
+
+    fn exec_create_trigger(
+        &self,
+        session: &Session,
+        trigger: &hpql_core::TriggerDef,
+        if_not_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        Self::validate_storage_name(&trigger.name)?;
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let mut next = cat.clone();
+        let db = next.databases.get_mut(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        for existing_tbl in db.tables.values() {
+            if existing_tbl.triggers.iter().any(|t| t.name == trigger.name) {
+                if if_not_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TRIGGER `{}` already exists",
+                        trigger.name
+                    )));
+                }
+                return Err(HpqlError::Storage(format!(
+                    "trigger `{}` already exists in database `{}`",
+                    trigger.name, session.database
+                )));
+            }
+        }
+        let tbl = db.tables.get_mut(&trigger.table).ok_or_else(|| {
+            HpqlError::Storage(format!(
+                "table `{}` does not exist for trigger `{}`",
+                trigger.table, trigger.name
+            ))
+        })?;
+        trigger::validate_trigger_def(tbl, trigger)?;
+        tbl.triggers.push(trigger.clone());
+        self.commit_catalog_locked(&mut cat, next)?;
+        Ok(QueryResult::Message(format!(
+            "TRIGGER `{}` CREATED",
+            trigger.name
+        )))
+    }
+
+    fn exec_drop_trigger(
+        &self,
+        session: &Session,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<QueryResult, HpqlError> {
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let mut next = cat.clone();
+        let db = next.databases.get_mut(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        let mut found = false;
+        for tbl in db.tables.values_mut() {
+            let before = tbl.triggers.len();
+            tbl.triggers.retain(|t| t.name != name);
+            if tbl.triggers.len() != before {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if if_exists {
+                return Ok(QueryResult::Message(format!(
+                    "TRIGGER `{name}` did not exist"
+                )));
+            }
+            return Err(HpqlError::Storage(format!(
+                "trigger `{name}` does not exist"
+            )));
+        }
+        self.commit_catalog_locked(&mut cat, next)?;
+        Ok(QueryResult::Message(format!("TRIGGER `{name}` DROPPED")))
     }
 
     fn exec_drop_table(
@@ -3821,6 +4023,28 @@ impl Engine {
         let range_preds = filter.map_or_else(Vec::new, |f| {
             collect_range_predicates(f, &table.name, alias, outer, params)
         });
+        let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys);
+        let eq_expr_preds = if has_expr_idx {
+            filter.map_or_else(Vec::new, |f| {
+                collect_eq_expr_predicates(f, &table.name, alias, outer, params)
+            })
+        } else {
+            Vec::new()
+        };
+        let in_expr_preds = if has_expr_idx {
+            filter.map_or_else(Vec::new, |f| {
+                collect_in_expr_predicates(f, &table.name, alias, outer, params)
+            })
+        } else {
+            Vec::new()
+        };
+        let range_expr_preds = if has_expr_idx {
+            filter.map_or_else(Vec::new, |f| {
+                collect_range_expr_predicates(f, &table.name, alias, outer, params)
+            })
+        } else {
+            Vec::new()
+        };
 
         charge(0, 0)?;
         let page = get.filter(|q| outer.is_none() && scan::can_stream(q));
@@ -3849,7 +4073,7 @@ impl Engine {
             }
         }
 
-        // 2. Best secondary or unique index (multi-column composite prefix + trailing IN/range + partial index)
+        // 2. Best secondary or unique index (multi-column composite prefix + trailing IN/range + partial/expression index)
         let idx_best = select_best_index_plan(
             table,
             filter,
@@ -3858,6 +4082,9 @@ impl Engine {
             &eq_preds,
             &in_preds,
             &range_preds,
+            &eq_expr_preds,
+            &in_expr_preds,
+            &range_expr_preds,
             page,
         )?;
         let pk_range = if is_composite_pk {
@@ -3927,7 +4154,11 @@ impl Engine {
         charge(256, 1)?;
         match stmt {
             Statement::Get(q) | Statement::Analyze(q) => {
-                if !q.ctes.is_empty() || !q.set_ops.is_empty() || q.derived.is_some() {
+                if !q.ctes.is_empty()
+                    || !q.set_ops.is_empty()
+                    || q.derived.is_some()
+                    || q.table_func.is_some()
+                {
                     let mut lines = Vec::new();
                     for cte in &q.ctes {
                         let rec = if q.with_recursive
@@ -3943,7 +4174,10 @@ impl Engine {
                         let mut first = q.as_ref().clone();
                         first.ctes.clear();
                         first.set_ops.clear();
-                        if q.ctes.iter().any(|c| c.name == first.table) || first.derived.is_some() {
+                        if q.ctes.iter().any(|c| c.name == first.table)
+                            || first.derived.is_some()
+                            || first.table_func.is_some()
+                        {
                             lines.push(format!("BRANCH 0: MATERIALIZED {}", first.table));
                         } else if let Ok(QueryResult::Explain(sub)) =
                             self.exec_explain(session, &Statement::Get(Box::new(first)), params)
@@ -3957,6 +4191,7 @@ impl Engine {
                             };
                             if q.ctes.iter().any(|c| c.name == b.query.table)
                                 || b.query.derived.is_some()
+                                || b.query.table_func.is_some()
                             {
                                 lines.push(format!(
                                     "{op} BRANCH {}: MATERIALIZED {}",
@@ -3973,6 +4208,8 @@ impl Engine {
                         }
                     } else if q.derived.is_some() {
                         lines.push(format!("DERIVED_SCAN ({})", q.table));
+                    } else if q.table_func.is_some() {
+                        lines.push(format!("TABLE_FUNC ({})", q.table));
                     } else if q.ctes.iter().any(|c| c.name == q.table) {
                         lines.push(format!("CTE_SCAN {}", q.table));
                     } else {
@@ -4797,14 +5034,7 @@ impl Engine {
                     continue;
                 }
                 key_buf.clear();
-                let mut has_null = false;
-                for &(col_i, order) in &idx.cols {
-                    let v = &vals[col_i];
-                    if matches!(v, Value::Null) {
-                        has_null = true;
-                    }
-                    encode_index_component(v, order, &mut key_buf);
-                }
+                let has_null = idx.encode_prefix_from_slice(&vals, &mut key_buf)?;
                 if idx.unique && !idx.all_cols_non_null && !has_null {
                     unique_prefixes[idx_pos].push(&key_buf, &[])?;
                 }
@@ -4992,14 +5222,7 @@ impl Engine {
                             continue;
                         }
                         key_buf.clear();
-                        let mut has_null = false;
-                        for &(col_i, order) in &idx.cols {
-                            let v = &vals[col_i];
-                            if matches!(v, Value::Null) {
-                                has_null = true;
-                            }
-                            encode_index_component(v, order, &mut key_buf);
-                        }
+                        let has_null = idx.encode_prefix_from_slice(&vals, &mut key_buf)?;
                         if idx.unique && !has_null {
                             if existing.prefix_exists(&idx.table, &key_buf)? {
                                 return Err(HpqlError::Storage(format!(
@@ -5481,14 +5704,7 @@ impl Engine {
                     continue;
                 }
                 let mut prefix = Vec::with_capacity(32 + pk_bytes.len());
-                let mut has_null = false;
-                for &(col_i, order) in &idx.cols {
-                    let v = &vals[col_i];
-                    if matches!(v, Value::Null) {
-                        has_null = true;
-                    }
-                    encode_index_component(v, order, &mut prefix);
-                }
+                let has_null = idx.encode_prefix_from_slice(&vals, &mut prefix)?;
                 if idx.unique
                     && !has_null
                     && (!seen_unique[idx_pos].insert(prefix.clone())
@@ -5555,19 +5771,31 @@ impl Engine {
         let all_indexes = Self::all_indexes(tbl);
         let mut resolved = Vec::with_capacity(all_indexes.len());
         for idx in &all_indexes {
-            let mut cols = Vec::with_capacity(idx.columns.len());
+            let mut keys = Vec::with_capacity(idx.columns.len());
             let mut all_cols_non_null = true;
-            for (name, order) in &idx.columns {
-                let &idx_pos = col_index.get(name.as_str()).ok_or_else(|| {
-                    HpqlError::Storage(format!(
-                        "index `{}` references unknown column `{name}` on `{}`",
-                        idx.name, tbl.name
-                    ))
-                })?;
-                if tbl.columns[idx_pos].nullable {
+            for (slot, (name, order)) in idx.columns.iter().enumerate() {
+                if let Some(expr_sql) = idx.key_expr_at(slot) {
+                    let expr = cached_partial_where_expr(expr_sql)?;
+                    let mut col_indices = Vec::new();
+                    validate_deterministic_row_expr(tbl, &expr, "index key", &mut col_indices)?;
+                    let cols = col_indices
+                        .into_iter()
+                        .map(|ci| (ci, tbl.columns[ci].name.clone()))
+                        .collect();
                     all_cols_non_null = false;
+                    keys.push((ResolvedIndexKey::Expr { expr, cols }, *order));
+                } else {
+                    let &idx_pos = col_index.get(name.as_str()).ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "index `{}` references unknown column `{name}` on `{}`",
+                            idx.name, tbl.name
+                        ))
+                    })?;
+                    if tbl.columns[idx_pos].nullable {
+                        all_cols_non_null = false;
+                    }
+                    keys.push((ResolvedIndexKey::Col(idx_pos), *order));
                 }
-                cols.push((idx_pos, *order));
             }
             let mut include_cols = Vec::with_capacity(idx.include.len());
             for name in &idx.include {
@@ -5618,7 +5846,7 @@ impl Engine {
             };
             resolved.push(ResolvedPositionalIndex {
                 table: Self::idx_table_name(db, &tbl.name, &idx.name),
-                cols,
+                keys,
                 include_cols,
                 where_preds,
                 unique: idx.unique,
@@ -5811,6 +6039,21 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    fn eval_index_key_values(idx: &IndexDef, row: &RowMap) -> Result<Vec<Value>, HpqlError> {
+        let mut vals = Vec::with_capacity(idx.columns.len());
+        let empty_params = Params::new();
+        for (slot, (col, _)) in idx.columns.iter().enumerate() {
+            let val = if let Some(expr_sql) = idx.key_expr_at(slot) {
+                let expr = cached_partial_where_expr(expr_sql)?;
+                eval_expr(&expr, Some(row), &empty_params)?
+            } else {
+                row.get(col).cloned().unwrap_or(Value::Null)
+            };
+            vals.push(val);
+        }
+        Ok(vals)
+    }
+
     fn encode_index_key(
         idx: &IndexDef,
         row: &RowMap,
@@ -5818,10 +6061,18 @@ impl Engine {
     ) -> Result<Vec<u8>, HpqlError> {
         charge(96 + pk_bytes.len(), idx.columns.len())?;
         let mut key = Vec::new();
-        for (col, order) in &idx.columns {
-            let val = row.get(col).unwrap_or(&Value::Null);
-            charge(16 + heap_bytes(val), 0)?;
-            encode_index_component(val, *order, &mut key);
+        let empty_params = Params::new();
+        for (slot, (col, order)) in idx.columns.iter().enumerate() {
+            if let Some(expr_sql) = idx.key_expr_at(slot) {
+                let expr = cached_partial_where_expr(expr_sql)?;
+                let val = eval_expr(&expr, Some(row), &empty_params)?;
+                charge(16 + heap_bytes(&val), 0)?;
+                encode_index_component(&val, *order, &mut key);
+            } else {
+                let val = row.get(col).unwrap_or(&Value::Null);
+                charge(16 + heap_bytes(val), 0)?;
+                encode_index_component(val, *order, &mut key);
+            }
         }
         key.extend_from_slice(pk_bytes);
         Ok(key)
@@ -5968,6 +6219,7 @@ impl Engine {
         Ok((row, explicit_auto_id))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn put_row(
         &self,
         session: &mut Session,
@@ -6007,43 +6259,51 @@ impl Engine {
             &pk_bytes,
             None,
         )?;
-        let (final_row, old_row, final_pk_bytes) = if let Some(conflict) = existing {
-            let Some(oc) = &q.on_conflict else {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
-            };
-            if !conflict.matches_target(&oc.columns) {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
-            }
-            match &oc.action {
-                ConflictAction::Nothing => return Ok(None),
-                ConflictAction::Update(updates) => {
-                    let merged = self.apply_conflict_updates(
-                        session.view(self),
-                        &session.database,
-                        tbl,
-                        (&conflict.row, &row),
-                        updates,
-                        params,
-                    )?;
-                    (merged, Some(conflict.row), conflict.pk_bytes)
+        let (final_row, old_row, final_pk_bytes, conflict_update_cols) =
+            if let Some(conflict) = existing {
+                let Some(oc) = &q.on_conflict else {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
+                };
+                if !conflict.matches_target(&oc.columns) {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
                 }
-            }
-        } else {
-            // If an expired TTL row physically exists at `pk_bytes`, pass it as `old_row`
-            // so `write_row_with_indexes` atomically purges its stale secondary indexes.
-            let expired_old = if tbl.ttl_column.is_some() {
-                Self::fetch_raw_row_by_pk_bytes(session.view(self), &db, tbl, &pk_bytes)?
+                match &oc.action {
+                    ConflictAction::Nothing => return Ok(None),
+                    ConflictAction::Update(updates) => {
+                        let merged = self.apply_conflict_updates(
+                            session.view(self),
+                            &session.database,
+                            tbl,
+                            (&conflict.row, &row),
+                            updates,
+                            params,
+                        )?;
+                        let updated_cols: Vec<String> =
+                            updates.iter().map(|(c, _)| c.clone()).collect();
+                        (
+                            merged,
+                            Some(conflict.row),
+                            conflict.pk_bytes,
+                            Some(updated_cols),
+                        )
+                    }
+                }
             } else {
-                None
+                // If an expired TTL row physically exists at `pk_bytes`, pass it as `old_row`
+                // so `write_row_with_indexes` atomically purges its stale secondary indexes.
+                let expired_old = if tbl.ttl_column.is_some() {
+                    Self::fetch_raw_row_by_pk_bytes(session.view(self), &db, tbl, &pk_bytes)?
+                } else {
+                    None
+                };
+                (row, expired_old, pk_bytes, None)
             };
-            (row, expired_old, pk_bytes)
-        };
 
         Self::write_row_with_indexes(
             &db,
@@ -6060,6 +6320,26 @@ impl Engine {
                 .entry((db, tbl.name.clone()))
                 .or_insert(id);
             *entry = (*entry).max(id);
+        }
+
+        if let Some(updated_cols) = conflict_update_cols {
+            self.fire_triggers(
+                session,
+                tbl,
+                &trigger::FiredEvent::Update {
+                    updated_cols: &updated_cols,
+                },
+                old_row.as_ref(),
+                Some(&final_row),
+            )?;
+        } else {
+            self.fire_triggers(
+                session,
+                tbl,
+                &trigger::FiredEvent::Insert,
+                None,
+                Some(&final_row),
+            )?;
         }
 
         Ok(Some(final_row))
@@ -6221,14 +6501,17 @@ impl Engine {
                 Some(prev) => Self::index_matches_row_map(&idx, prev)?,
                 None => false,
             };
-            if idx
-                .columns
-                .iter()
-                .any(|(c, _)| matches!(row.get(c), None | Some(Value::Null)))
-                || (old_matched
-                    && old.is_some_and(|prev| {
-                        idx.columns.iter().all(|(c, _)| prev.get(c) == row.get(c))
-                    }))
+            let new_key_vals = Self::eval_index_key_values(&idx, row)?;
+            let old_key_vals = if old_matched {
+                old.map(|prev| Self::eval_index_key_values(&idx, prev))
+                    .transpose()?
+            } else {
+                None
+            };
+            if new_key_vals.iter().any(|v| matches!(v, Value::Null))
+                || old_key_vals
+                    .as_ref()
+                    .is_some_and(|prev| prev == &new_key_vals)
             {
                 continue;
             }
@@ -6240,15 +6523,19 @@ impl Engine {
                 let existing_pk = hpql_storage::index_value_pk(&existing_raw_val);
                 if existing_pk != pk_bytes
                     && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, existing_pk)?
-                    && idx.columns.iter().all(|(c, _)| {
-                        matches!((row.get(c), existing.get(c)), (Some(a), Some(b)) if values_equal(a, b))
-                    })
                 {
-                    return Ok(Some(ConflictMatch {
-                        pk_bytes: existing_pk.to_vec(),
-                        row: existing,
-                        columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
-                    }));
+                    let existing_key_vals = Self::eval_index_key_values(&idx, &existing)?;
+                    if new_key_vals
+                        .iter()
+                        .zip(&existing_key_vals)
+                        .all(|(a, b)| values_equal(a, b))
+                    {
+                        return Ok(Some(ConflictMatch {
+                            pk_bytes: existing_pk.to_vec(),
+                            row: existing,
+                            columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
+                        }));
+                    }
                 }
             }
         }
@@ -6436,6 +6723,20 @@ impl Engine {
             )?;
             return derived::execute(input, q, &source.counters, params);
         }
+        if let Some(tf) = &q.table_func {
+            let (columns, rows) = eval_table_func(tf, outer_row, params)?;
+            let cte = compose::MaterializedCte { columns, rows };
+            return self.exec_cte_query(
+                session,
+                q,
+                &cte,
+                outer_row,
+                params,
+                effective_scan,
+                ctes,
+                top_n_hint,
+            );
+        }
         if let Some(cte) = ctes.get(&q.table) {
             return self.exec_cte_query(
                 session,
@@ -6501,6 +6802,9 @@ impl Engine {
         // Qualify base table columns when an alias, JOIN, or subquery is present.
         let need_table_qual = !q.joins.is_empty()
             || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || q.select.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            )
             || outer_row.is_some();
         if page.is_none() && (q.alias.is_some() || need_table_qual) {
             qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row)?;
@@ -6907,6 +7211,47 @@ impl Engine {
         ctes: &CteEnv,
     ) -> Result<(Vec<RowMap>, JoinedSchema), HpqlError> {
         let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+        if let Some(tf) = &join.table_func {
+            let right_cols = table_func_columns(&tf.name)?;
+            let schema = JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+                columns: right_cols.clone(),
+            };
+            let mut out = Vec::new();
+            for lrow in left_rows {
+                let (_, tf_rows) = eval_table_func(tf, Some(lrow), params)?;
+                let mut matched = false;
+                for tf_row in tf_rows {
+                    let mut rrow = RowMap::new();
+                    for (col_name, val) in right_cols.iter().zip(tf_row.values) {
+                        rrow.insert(col_name.clone(), val);
+                    }
+                    charge_join(lrow, &rrow, right_prefix)?;
+                    let mut combined = lrow.clone();
+                    for (k, v) in rrow {
+                        combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                        combined.entry(k).or_insert(v);
+                    }
+                    if is_truthy(&eval_expr(&join.on, Some(&combined), params)?) {
+                        matched = true;
+                        out.push(combined);
+                    }
+                }
+                if !matched && join.kind == JoinKind::Left {
+                    charge(
+                        row_bytes(lrow) + right_cols.len() * (128 + right_prefix.len()),
+                        1,
+                    )?;
+                    let mut combined = lrow.clone();
+                    for col_name in &right_cols {
+                        combined.insert(format!("{right_prefix}.{col_name}"), Value::Null);
+                    }
+                    out.push(combined);
+                }
+            }
+            return Ok((out, schema));
+        }
         let (right_cols, right_rows) = self.load_join_right_rows(
             session,
             join,
@@ -7763,6 +8108,19 @@ impl Engine {
                 &incoming_fks,
                 0,
             )?;
+            if !tbl.triggers.is_empty() {
+                let updated_cols: Vec<String> =
+                    q.assignments.iter().map(|(c, _)| c.clone()).collect();
+                self.fire_triggers(
+                    session,
+                    &tbl,
+                    &trigger::FiredEvent::Update {
+                        updated_cols: &updated_cols,
+                    },
+                    Some(&old),
+                    Some(&new_row),
+                )?;
+            }
             affected += 1;
             if !q.returning.is_empty() {
                 charge(row_bytes(&new_row), 1)?;
@@ -7853,7 +8211,7 @@ impl Engine {
     }
 
     fn index_affected_by_cols(idx: &ResolvedPositionalIndex, set_cols: &[usize]) -> bool {
-        if idx.cols.iter().any(|(c, _)| set_cols.contains(c)) {
+        if idx.key_references_any_col(set_cols) {
             return true;
         }
         if idx.include_cols.iter().any(|c| set_cols.contains(c)) {
@@ -7900,6 +8258,7 @@ impl Engine {
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
+            || !tbl.triggers.is_empty()
             || expr_has_subquery(&q.filter)
         {
             return Ok(None);
@@ -8021,22 +8380,14 @@ impl Engine {
 
                     old_key_buf.clear();
                     if old_matched {
-                        for &(col_i, order) in &idx.cols {
-                            encode_index_component(&old_vals[col_i], order, &mut old_key_buf);
-                        }
+                        let _ = idx.encode_prefix_from_slice(&old_vals, &mut old_key_buf)?;
                         old_key_buf.extend_from_slice(pk_bytes);
                     }
 
                     new_key_buf.clear();
-                    let mut new_has_null = false;
                     if new_matched {
-                        for &(col_i, order) in &idx.cols {
-                            let v = &new_vals[col_i];
-                            if matches!(v, Value::Null) {
-                                new_has_null = true;
-                            }
-                            encode_index_component(v, order, &mut new_key_buf);
-                        }
+                        let new_has_null =
+                            idx.encode_prefix_from_slice(&new_vals, &mut new_key_buf)?;
                         let new_prefix_len = new_key_buf.len();
                         new_key_buf.extend_from_slice(pk_bytes);
 
@@ -8280,7 +8631,9 @@ impl Engine {
         let mut index_include_only = Vec::with_capacity(affected_indexes.len());
         for idx in &affected_indexes {
             let mut key_or_where_touched = false;
-            for &(c, _) in &idx.cols {
+            let mut kcols = Vec::new();
+            idx.collect_key_cols(&mut kcols);
+            for c in kcols {
                 needed_cols[c] = true;
                 if set_col_indices.contains(&c) {
                     key_or_where_touched = true;
@@ -8442,13 +8795,8 @@ impl Engine {
                         })?;
                         if matched {
                             new_key_buf.clear();
-                            for &(col_i, order) in &idx.cols {
-                                encode_index_component(
-                                    &new_vals_buf[col_i],
-                                    order,
-                                    &mut new_key_buf,
-                                );
-                            }
+                            let _ =
+                                idx.encode_prefix_from_slice(&new_vals_buf, &mut new_key_buf)?;
                             new_key_buf.extend_from_slice(&pk_bytes);
                             if idx.include_cols.is_empty() {
                                 idx_ops[i_pos].push_put(&new_key_buf, &pk_bytes)?;
@@ -8474,22 +8822,14 @@ impl Engine {
 
                     old_key_buf.clear();
                     if old_matched {
-                        for &(col_i, order) in &idx.cols {
-                            encode_index_component(&old_vals_buf[col_i], order, &mut old_key_buf);
-                        }
+                        let _ = idx.encode_prefix_from_slice(&old_vals_buf, &mut old_key_buf)?;
                         old_key_buf.extend_from_slice(&pk_bytes);
                     }
 
                     new_key_buf.clear();
-                    let mut new_has_null = false;
                     if new_matched {
-                        for &(col_i, order) in &idx.cols {
-                            let v = &new_vals_buf[col_i];
-                            if matches!(v, Value::Null) {
-                                new_has_null = true;
-                            }
-                            encode_index_component(v, order, &mut new_key_buf);
-                        }
+                        let new_has_null =
+                            idx.encode_prefix_from_slice(&new_vals_buf, &mut new_key_buf)?;
                         let new_prefix_len = new_key_buf.len();
                         new_key_buf.extend_from_slice(&pk_bytes);
 
@@ -8718,6 +9058,15 @@ impl Engine {
                 &incoming_fks,
                 0,
             )?;
+            if !tbl.triggers.is_empty() {
+                self.fire_triggers(
+                    session,
+                    &tbl,
+                    &trigger::FiredEvent::Delete,
+                    Some(&row),
+                    None,
+                )?;
+            }
             affected += 1;
             if !q.returning.is_empty() {
                 deleted.push(row);
@@ -8763,6 +9112,7 @@ impl Engine {
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
+            || !tbl.triggers.is_empty()
             || expr_has_subquery(&q.filter)
         {
             return Ok(None);
@@ -8803,11 +9153,7 @@ impl Engine {
         // Collect all columns needed to compute index keys (plus partial-index & FTS cols).
         let mut needed_cols: Vec<usize> = Vec::with_capacity(8);
         for idx in &resolved_indexes {
-            for &(c, _) in &idx.cols {
-                if !needed_cols.contains(&c) {
-                    needed_cols.push(c);
-                }
-            }
+            idx.collect_key_cols(&mut needed_cols);
             if let Some(wpreds) = &idx.where_preds {
                 for wp in wpreds {
                     wp.collect_cols(&mut needed_cols);
@@ -8857,9 +9203,7 @@ impl Engine {
                         continue;
                     }
                     let mut key = Vec::with_capacity(32 + pk_bytes.len());
-                    for &(col_i, order) in &idx.cols {
-                        encode_index_component(lookup_col(col_i), order, &mut key);
-                    }
+                    let _ = idx.encode_prefix_from_lookup(&|c| lookup_col(c).clone(), &mut key)?;
                     key.extend_from_slice(pk_bytes);
                     idx_deletes[i_pos].push((key, None));
                 }
@@ -8893,10 +9237,7 @@ impl Engine {
                         continue;
                     }
                     let mut key = Vec::with_capacity(32 + pk_bytes.len());
-                    for &(col_i, order) in &idx.cols {
-                        let v = vals.get(col_i).unwrap_or(&Value::Null);
-                        encode_index_component(v, order, &mut key);
-                    }
+                    let _ = idx.encode_prefix_from_slice(&vals, &mut key)?;
                     key.extend_from_slice(pk_bytes);
                     idx_deletes[i_pos].push((key, None));
                 }
@@ -9414,7 +9755,13 @@ fn sort_rows(
 // Aggregate results and fallback values can have different numeric types.
 fn compare_keys(a: &[Value], b: &[Value], order: &[OrderItem]) -> std::cmp::Ordering {
     for ((left, right), item) in a.iter().zip(b).zip(order) {
-        let ord = compare_values(left, right);
+        let ord = if matches!(item.expr, Expr::Collate { nocase: true, .. })
+            && let (Value::Str(ls), Value::Str(rs)) = (left, right)
+        {
+            ls.to_lowercase().cmp(&rs.to_lowercase())
+        } else {
+            compare_values(left, right)
+        };
         if !ord.is_eq() {
             return if item.order == SortOrder::Desc {
                 ord.reverse()
@@ -9616,6 +9963,8 @@ fn is_ddl_or_admin(stmt: &Statement) -> bool {
     matches!(
         stmt,
         Statement::CreateTable { .. }
+            | Statement::CreateTrigger { .. }
+            | Statement::DropTrigger { .. }
             | Statement::Track { .. }
             | Statement::DropTable { .. }
             | Statement::AlterTable { .. }
@@ -9650,13 +9999,20 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
             || q.derived
                 .as_ref()
                 .is_some_and(|s| query_has_for_update(&s.query))
+            || q.table_func
+                .as_ref()
+                .is_some_and(|tf| tf.args.iter().any(expr_has_for_update))
             || q.ctes.iter().any(|c| query_has_for_update(&c.query))
             || q.set_ops.iter().any(|b| query_has_for_update(&b.query))
         {
             return true;
         }
         if q.joins.iter().any(|j| {
-            j.subquery.as_deref().is_some_and(query_has_for_update) || expr_has_for_update(&j.on)
+            j.subquery.as_deref().is_some_and(query_has_for_update)
+                || j.table_func
+                    .as_ref()
+                    .is_some_and(|tf| tf.args.iter().any(expr_has_for_update))
+                || expr_has_for_update(&j.on)
         }) {
             return true;
         }
@@ -9927,7 +10283,9 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
                 _ => args.iter().any(aggregate),
             },
             Expr::Binary { left, right, .. } => aggregate(left) || aggregate(right),
-            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => aggregate(inner),
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => aggregate(inner),
             Expr::InList { expr, list, .. } => aggregate(expr) || list.iter().any(aggregate),
             Expr::Case {
                 branches,
@@ -10388,6 +10746,35 @@ fn eval_vector_filter(
     Ok(is_truthy(&eval_expr(filter, Some(&qualified), params)?))
 }
 
+pub(super) fn table_func_columns(name: &str) -> Result<Vec<String>, HpqlError> {
+    if name.eq_ignore_ascii_case("json_each") {
+        Ok(crate::eval::JSON_EACH_COLUMNS
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect())
+    } else {
+        Err(HpqlError::Syntax {
+            offset: 0,
+            message: format!("unknown table-valued function `{name}`"),
+        })
+    }
+}
+
+fn eval_table_func(
+    tf: &hpql_lang::ast::TableFunc,
+    outer_row: Option<&RowMap>,
+    params: &Params,
+) -> Result<(Vec<String>, Vec<Row>), HpqlError> {
+    let cols = table_func_columns(&tf.name)?;
+    let args = tf
+        .args
+        .iter()
+        .map(|arg| eval_expr(arg, outer_row, params))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = crate::eval::eval_json_each(&args)?;
+    Ok((cols, rows))
+}
+
 fn expr_has_qualifier(expr: &Expr) -> bool {
     match expr {
         Expr::Col(c) => c.qualifier.is_some(),
@@ -10446,7 +10833,9 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         | Expr::ExistsSubquery { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. } => true,
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_has_subquery(inner),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_has_subquery(inner)
+        }
         Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
         Expr::InList { expr, list, .. } => {
             expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
@@ -10567,6 +10956,320 @@ pub(crate) fn cached_partial_where_expr(where_sql: &str) -> Result<Arc<Expr>, Hp
         guard.insert(where_sql.to_owned(), Arc::clone(&parsed));
     }
     Ok(parsed)
+}
+
+/// Validates that `expr` is a deterministic, row-local expression over `tbl`'s columns
+/// (no subqueries, `$params`, window/aggregate functions, unknown columns, or non-deterministic
+/// functions such as `now()`, `uuid()`, `uuid7()`, `randomblob()`, or `'now'`/`'localtime'`
+/// datetime calls), appending every referenced column index to `out_cols`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn validate_deterministic_row_expr(
+    tbl: &TableDef,
+    expr: &Expr,
+    context: &str,
+    out_cols: &mut Vec<usize>,
+) -> Result<(), HpqlError> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::VecLit(_) => Ok(()),
+        Expr::Param(name) => Err(HpqlError::Storage(format!(
+            "parameter `${name}` is not allowed in {context} on `{}`",
+            tbl.name
+        ))),
+        Expr::Col(col) => {
+            if let Some(q) = &col.qualifier
+                && q != &tbl.name
+            {
+                return Err(HpqlError::Storage(format!(
+                    "{context} references unknown table qualifier `{q}` on `{}`",
+                    tbl.name
+                )));
+            }
+            let pos = tbl
+                .columns
+                .iter()
+                .position(|c| c.name == col.name)
+                .ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "{context} references unknown column `{}` on `{}`",
+                        col.name, tbl.name
+                    ))
+                })?;
+            if !out_cols.contains(&pos) {
+                out_cols.push(pos);
+            }
+            Ok(())
+        }
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            validate_deterministic_row_expr(tbl, inner, context, out_cols)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_deterministic_row_expr(tbl, left, context, out_cols)?;
+            validate_deterministic_row_expr(tbl, right, context, out_cols)
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            validate_deterministic_row_expr(tbl, inner, context, out_cols)?;
+            for item in list {
+                validate_deterministic_row_expr(tbl, item, context, out_cols)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (cond, val) in branches {
+                validate_deterministic_row_expr(tbl, cond, context, out_cols)?;
+                validate_deterministic_row_expr(tbl, val, context, out_cols)?;
+            }
+            if let Some(fallback) = else_expr {
+                validate_deterministic_row_expr(tbl, fallback, context, out_cols)?;
+            }
+            Ok(())
+        }
+        Expr::FuncCall { name, args, .. } => {
+            let low = name.to_ascii_lowercase();
+            match low.as_str() {
+                "now" | "uuid" | "uuid7" | "randomblob" => {
+                    return Err(HpqlError::Storage(format!(
+                        "non-deterministic function `{name}()` is not allowed in {context} on `{}`",
+                        tbl.name
+                    )));
+                }
+                "unix_timestamp" if args.is_empty() => {
+                    return Err(HpqlError::Storage(format!(
+                        "non-deterministic function `{name}()` is not allowed in {context} on `{}`",
+                        tbl.name
+                    )));
+                }
+                "count" | "sum" | "avg" | "min" | "max" | "group_concat" | "row_number"
+                | "rank" | "dense_rank" | "lag" | "lead" => {
+                    return Err(HpqlError::Storage(format!(
+                        "aggregate/window function `{name}()` is not allowed in {context} on `{}`",
+                        tbl.name
+                    )));
+                }
+                "julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime" => {
+                    let ts_idx = usize::from(low == "strftime");
+                    if args.len() <= ts_idx {
+                        return Err(HpqlError::Storage(format!(
+                            "non-deterministic `{name}()` without explicit timestamp is not allowed in {context} on `{}`",
+                            tbl.name
+                        )));
+                    }
+                    if matches!(&args[ts_idx], Expr::Str(s) if s.eq_ignore_ascii_case("now")) {
+                        return Err(HpqlError::Storage(format!(
+                            "non-deterministic `{name}('now')` is not allowed in {context} on `{}`",
+                            tbl.name
+                        )));
+                    }
+                    for modifier in &args[ts_idx + 1..] {
+                        if matches!(modifier, Expr::Str(s) if s.eq_ignore_ascii_case("localtime")) {
+                            return Err(HpqlError::Storage(format!(
+                                "non-deterministic `localtime` modifier in `{name}()` is not allowed in {context} on `{}`",
+                                tbl.name
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for arg in args {
+                validate_deterministic_row_expr(tbl, arg, context, out_cols)?;
+            }
+            Ok(())
+        }
+        Expr::ScalarSubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::Exists { .. } => Err(HpqlError::Storage(format!(
+            "subqueries are not allowed in {context} on `{}`",
+            tbl.name
+        ))),
+        Expr::Window { .. } | Expr::GroupConcat(_) => Err(HpqlError::Storage(format!(
+            "window/aggregate expressions are not allowed in {context} on `{}`",
+            tbl.name
+        ))),
+        _ => Err(HpqlError::Storage(format!(
+            "unsupported expression in {context} on `{}`",
+            tbl.name
+        ))),
+    }
+}
+
+/// Canonicalizes a row-local expression for structural AST matching against expression index
+/// keys and partial index predicates: strips matching table/alias qualifiers, lowercases
+/// function names, and optionally substitutes bound `$params`.
+pub(crate) fn canonicalize_table_expr(
+    expr: &Expr,
+    table: &str,
+    alias: Option<&str>,
+) -> Option<Expr> {
+    canonicalize_table_expr_with_params(expr, table, alias, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn canonicalize_table_expr_with_params(
+    expr: &Expr,
+    table: &str,
+    alias: Option<&str>,
+    params: Option<&Params>,
+) -> Option<Expr> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::VecLit(_) => Some(expr.clone()),
+        Expr::Param(name) => {
+            if let Some(val) = params.and_then(|p| p.get(name)) {
+                match val {
+                    Value::Null => Some(Expr::Null),
+                    Value::Bool(b) => Some(Expr::Bool(*b)),
+                    Value::I32(n) => Some(Expr::Int(i64::from(*n))),
+                    Value::I64(n) => Some(Expr::Int(*n)),
+                    Value::F64(f) => Some(Expr::Float(*f)),
+                    Value::Str(s) => Some(Expr::Str(s.clone())),
+                    _ => Some(expr.clone()),
+                }
+            } else {
+                Some(expr.clone())
+            }
+        }
+        Expr::Col(col) => {
+            if !qualifier_matches_table(col.qualifier.as_deref(), table, alias) {
+                return None;
+            }
+            Some(Expr::Col(ColRef {
+                qualifier: None,
+                name: col.name.clone(),
+            }))
+        }
+        Expr::Not(inner) => Some(Expr::Not(Box::new(canonicalize_table_expr_with_params(
+            inner, table, alias, params,
+        )?))),
+        Expr::Collate {
+            expr: inner,
+            nocase,
+        } => Some(Expr::Collate {
+            expr: Box::new(canonicalize_table_expr_with_params(
+                inner, table, alias, params,
+            )?),
+            nocase: *nocase,
+        }),
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => Some(Expr::IsNull {
+            expr: Box::new(canonicalize_table_expr_with_params(
+                inner, table, alias, params,
+            )?),
+            negated: *negated,
+        }),
+        Expr::Binary { left, op, right } => Some(Expr::Binary {
+            left: Box::new(canonicalize_table_expr_with_params(
+                left, table, alias, params,
+            )?),
+            op: *op,
+            right: Box::new(canonicalize_table_expr_with_params(
+                right, table, alias, params,
+            )?),
+        }),
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => {
+            let ci = canonicalize_table_expr_with_params(inner, table, alias, params)?;
+            let mut clist = Vec::with_capacity(list.len());
+            for item in list {
+                clist.push(canonicalize_table_expr_with_params(
+                    item, table, alias, params,
+                )?);
+            }
+            Some(Expr::InList {
+                expr: Box::new(ci),
+                list: clist,
+                negated: *negated,
+            })
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            let mut cbranches = Vec::with_capacity(branches.len());
+            for (c, v) in branches {
+                cbranches.push((
+                    canonicalize_table_expr_with_params(c, table, alias, params)?,
+                    canonicalize_table_expr_with_params(v, table, alias, params)?,
+                ));
+            }
+            let celse = match else_expr.as_deref() {
+                Some(e) => Some(Box::new(canonicalize_table_expr_with_params(
+                    e, table, alias, params,
+                )?)),
+                None => None,
+            };
+            Some(Expr::Case {
+                branches: cbranches,
+                else_expr: celse,
+            })
+        }
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(canonicalize_table_expr_with_params(
+                    a, table, alias, params,
+                )?);
+            }
+            Some(Expr::FuncCall {
+                name: name.to_ascii_lowercase(),
+                distinct: *distinct,
+                args: cargs,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn normalize_raw_partial(
+    expr: &Expr,
+    table: &str,
+    alias: Option<&str>,
+    params: Option<&Params>,
+) -> NormPred {
+    let canon = canonicalize_table_expr_with_params(expr, table, alias, params)
+        .unwrap_or_else(|| expr.clone());
+    // Treat `json_valid(x) = 1` / `json_valid(x) = true` identically to bare `json_valid(x)`.
+    if let Expr::Binary {
+        left,
+        op: BinOp::Eq,
+        right,
+    } = &canon
+    {
+        if matches!(right.as_ref(), Expr::Bool(true) | Expr::Int(1))
+            && matches!(left.as_ref(), Expr::FuncCall { name, .. } if name == "json_valid")
+        {
+            return NormPred::Raw(left.as_ref().clone());
+        }
+        if matches!(left.as_ref(), Expr::Bool(true) | Expr::Int(1))
+            && matches!(right.as_ref(), Expr::FuncCall { name, .. } if name == "json_valid")
+        {
+            return NormPred::Raw(right.as_ref().clone());
+        }
+    }
+    NormPred::Raw(canon)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10726,7 +11429,7 @@ fn normalize_partial_expr(
                     negated: *negated,
                 });
             }
-            NormPred::Raw(expr.clone())
+            normalize_raw_partial(expr, table, alias, params)
         }
         Expr::Binary { left, op, right }
             if matches!(
@@ -10754,7 +11457,7 @@ fn normalize_partial_expr(
                     val,
                 });
             }
-            NormPred::Raw(expr.clone())
+            normalize_raw_partial(expr, table, alias, params)
         }
         Expr::InList {
             expr: inner,
@@ -10782,7 +11485,7 @@ fn normalize_partial_expr(
                     });
                 }
             }
-            NormPred::Raw(expr.clone())
+            normalize_raw_partial(expr, table, alias, params)
         }
         Expr::FuncCall {
             name,
@@ -10809,9 +11512,9 @@ fn normalize_partial_expr(
                     }),
                 ]);
             }
-            NormPred::Raw(expr.clone())
+            normalize_raw_partial(expr, table, alias, params)
         }
-        _ => NormPred::Raw(expr.clone()),
+        _ => normalize_raw_partial(expr, table, alias, params),
     }
 }
 
@@ -11260,6 +11963,239 @@ fn compute_pk_range_bounds(
     compute_col_range_bounds(&[], pk_col, SortOrder::Asc, true, &pk_bounds)
 }
 
+fn collect_eq_expr_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Vec<(Expr, Value)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_eq_expr_predicates(
+                left, table_name, alias, outer, params,
+            ));
+            out.extend(collect_eq_expr_predicates(
+                right, table_name, alias, outer, params,
+            ));
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if !matches!(left.as_ref(), Expr::Col(_))
+                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
+            {
+                out.push((canon, val));
+            } else if !matches!(right.as_ref(), Expr::Col(_))
+                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
+            {
+                out.push((canon, val));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn collect_in_expr_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Vec<(Expr, Vec<Value>)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_in_expr_predicates(
+                left, table_name, alias, outer, params,
+            ));
+            out.extend(collect_in_expr_predicates(
+                right, table_name, alias, outer, params,
+            ));
+        }
+        Expr::InList {
+            expr: lhs,
+            list,
+            negated: false,
+        } if !matches!(lhs.as_ref(), Expr::Col(_)) => {
+            if let Some(canon) = canonicalize_table_expr(lhs, table_name, alias) {
+                let mut vals = Vec::with_capacity(list.len());
+                let mut all_ok = true;
+                for item in list {
+                    if let Some(v) = probe_value(item, table_name, alias, outer, params) {
+                        vals.push(v);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && !vals.is_empty() {
+                    out.push((canon, vals));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn collect_range_expr_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Vec<(Expr, BinOp, Value)> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            out.extend(collect_range_expr_predicates(
+                left, table_name, alias, outer, params,
+            ));
+            out.extend(collect_range_expr_predicates(
+                right, table_name, alias, outer, params,
+            ));
+        }
+        Expr::Binary { left, op, right }
+            if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) =>
+        {
+            if !matches!(left.as_ref(), Expr::Col(_))
+                && let Some(val) = probe_value(right, table_name, alias, outer, params)
+                && !matches!(val, Value::Null)
+                && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
+            {
+                out.push((canon, *op, val));
+            } else if !matches!(right.as_ref(), Expr::Col(_))
+                && let Some(val) = probe_value(left, table_name, alias, outer, params)
+                && !matches!(val, Value::Null)
+                && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
+            {
+                out.push((canon, flip_cmp_op(*op), val));
+            }
+        }
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between")
+            && args.len() == 3
+            && !matches!(&args[0], Expr::Col(_)) =>
+        {
+            if let Some(canon) = canonicalize_table_expr(&args[0], table_name, alias) {
+                if let Some(lo) = probe_value(&args[1], table_name, alias, outer, params)
+                    && !matches!(lo, Value::Null)
+                {
+                    out.push((canon.clone(), BinOp::GtEq, lo));
+                }
+                if let Some(hi) = probe_value(&args[2], table_name, alias, outer, params)
+                    && !matches!(hi, Value::Null)
+                {
+                    out.push((canon, BinOp::LtEq, hi));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn compute_expr_range_bounds(
+    prefix: &[u8],
+    order: SortOrder,
+    bounds: &[(BinOp, Value)],
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut start: Vec<u8> = prefix.to_vec();
+    let mut end: Option<Vec<u8>> = if prefix.is_empty() {
+        None
+    } else {
+        next_key_prefix(prefix)
+    };
+    let mut has_start = false;
+    let mut has_end = false;
+    let mut any_valid = false;
+
+    for (op, raw_val) in bounds {
+        if matches!(raw_val, Value::Null) {
+            continue;
+        }
+        any_valid = true;
+        let mut full = Vec::with_capacity(prefix.len() + 16);
+        full.extend_from_slice(prefix);
+        encode_index_component(raw_val, order, &mut full);
+        let (is_lower, inclusive) = match (order, op) {
+            (SortOrder::Asc, BinOp::GtEq) | (SortOrder::Desc, BinOp::LtEq) => (true, true),
+            (SortOrder::Asc, BinOp::Gt) | (SortOrder::Desc, BinOp::Lt) => (true, false),
+            (SortOrder::Asc, BinOp::Lt) | (SortOrder::Desc, BinOp::Gt) => (false, false),
+            (SortOrder::Asc, BinOp::LtEq) | (SortOrder::Desc, BinOp::GtEq) => (false, true),
+            _ => continue,
+        };
+        if is_lower {
+            let candidate = if inclusive {
+                full
+            } else {
+                match next_key_prefix(&full) {
+                    Some(k) => k,
+                    None => return Some((vec![0xFF], Some(vec![0x00]))),
+                }
+            };
+            if !has_start || candidate > start {
+                start = candidate;
+                has_start = true;
+            }
+        } else {
+            let candidate = if inclusive {
+                next_key_prefix(&full)
+            } else {
+                Some(full)
+            };
+            if let Some(cand) = candidate
+                && (!has_end || end.as_ref().is_none_or(|cur| cand < *cur))
+            {
+                end = Some(cand);
+                has_end = true;
+            }
+        }
+    }
+    if !any_valid {
+        return None;
+    }
+    if order == SortOrder::Asc && !has_start {
+        let mut non_null_start = Vec::with_capacity(prefix.len() + 1);
+        non_null_start.extend_from_slice(prefix);
+        non_null_start.push(0x01);
+        start = non_null_start;
+    } else if order == SortOrder::Desc && !has_end {
+        let mut non_null_end = Vec::with_capacity(prefix.len() + 1);
+        non_null_end.extend_from_slice(prefix);
+        non_null_end.push(0xFF);
+        if end.as_ref().is_none_or(|cur| non_null_end < *cur) {
+            end = Some(non_null_end);
+        }
+    }
+    Some((start, end))
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn select_best_index_plan(
     table: &TableDef,
@@ -11269,14 +12205,25 @@ fn select_best_index_plan(
     eq_preds: &[(String, Value)],
     in_preds: &[(String, Vec<Value>)],
     range_preds: &[(String, BinOp, Value)],
+    eq_expr_preds: &[(Expr, Value)],
+    in_expr_preds: &[(Expr, Vec<Value>)],
+    range_expr_preds: &[(Expr, BinOp, Value)],
     page: Option<&GetQuery>,
 ) -> Result<Option<AccessPlan>, HpqlError> {
-    // Defer cloning/coercion and IN expansion until we know the winning index.
+    enum MatchedEq<'a> {
+        Col(&'a String, &'a Value),
+        Expr(&'a Value),
+    }
     enum Trailing<'a> {
         None,
-        In(&'a (String, Vec<Value>)),
-        Range {
+        InCol(&'a (String, Vec<Value>)),
+        InExpr(&'a [Value]),
+        RangeCol {
             col_name: String,
+            col_order: SortOrder,
+            bounds: Vec<(BinOp, Value)>,
+        },
+        RangeExpr {
             col_order: SortOrder,
             bounds: Vec<(BinOp, Value)>,
         },
@@ -11285,7 +12232,7 @@ fn select_best_index_plan(
         score: i32,
         name: String,
         orders: Vec<SortOrder>,
-        eq: Vec<&'a (String, Value)>,
+        eq: Vec<MatchedEq<'a>>,
         trailing: Trailing<'a>,
         ordered: Option<SortOrder>,
     }
@@ -11302,11 +12249,38 @@ fn select_best_index_plan(
         }
         let mut eq = Vec::new();
         let mut trailing = Trailing::None;
-        for (col, ord) in &idx.columns {
-            if let Some(predicate) = eq_preds.iter().find(|(c, _)| c == col) {
-                eq.push(predicate);
+        for (slot, (col, ord)) in idx.columns.iter().enumerate() {
+            if let Some(expr_sql) = idx.key_expr_at(slot) {
+                let Ok(parsed) = cached_partial_where_expr(expr_sql) else {
+                    break;
+                };
+                let Some(idx_canon) = canonicalize_table_expr(&parsed, &table.name, None) else {
+                    break;
+                };
+                if let Some((_, val)) = eq_expr_preds.iter().find(|(e, _)| *e == idx_canon) {
+                    eq.push(MatchedEq::Expr(val));
+                } else if let Some((_, vals)) = in_expr_preds.iter().find(|(e, _)| *e == idx_canon)
+                {
+                    trailing = Trailing::InExpr(vals.as_slice());
+                    break;
+                } else {
+                    let expr_bounds: Vec<(BinOp, Value)> = range_expr_preds
+                        .iter()
+                        .filter(|(e, _, _)| *e == idx_canon)
+                        .map(|(_, op, v)| (*op, v.clone()))
+                        .collect();
+                    if !expr_bounds.is_empty() {
+                        trailing = Trailing::RangeExpr {
+                            col_order: *ord,
+                            bounds: expr_bounds,
+                        };
+                    }
+                    break;
+                }
+            } else if let Some((c, v)) = eq_preds.iter().find(|(c, _)| c == col) {
+                eq.push(MatchedEq::Col(c, v));
             } else if let Some(in_pred) = in_preds.iter().find(|(c, _)| c == col) {
-                trailing = Trailing::In(in_pred);
+                trailing = Trailing::InCol(in_pred);
                 break;
             } else {
                 let col_bounds: Vec<(BinOp, Value)> = range_preds
@@ -11321,7 +12295,7 @@ fn select_best_index_plan(
                         .find(|c| &c.name == col)
                         .is_some_and(|cd| is_ordered_column_type(&cd.col_type))
                 {
-                    trailing = Trailing::Range {
+                    trailing = Trailing::RangeCol {
                         col_name: col.clone(),
                         col_order: *ord,
                         bounds: col_bounds,
@@ -11331,18 +12305,26 @@ fn select_best_index_plan(
             }
         }
         let is_partial = idx.where_sql.is_some();
-        let has_trailing_in = matches!(trailing, Trailing::In(_));
-        let has_trailing_range = matches!(trailing, Trailing::Range { .. });
+        let has_trailing_in = matches!(trailing, Trailing::InCol(_) | Trailing::InExpr(_));
+        let has_trailing_range = matches!(
+            trailing,
+            Trailing::RangeCol { .. } | Trailing::RangeExpr { .. }
+        );
         let count = eq.len() + usize::from(has_trailing_in || has_trailing_range);
-        if count == 0 && !is_partial {
-            continue;
-        }
         let order_suffix_start = if has_trailing_range { eq.len() } else { count };
         let ordered = page
             .filter(|_| !has_trailing_in)
-            .and_then(|q| scan::traversal(table, &idx.columns[order_suffix_start..], q));
+            .and_then(|q| scan::traversal_index(table, &idx, order_suffix_start, q));
+        let pure_order_match = count == 0
+            && !is_partial
+            && filter.is_none()
+            && ordered.is_some()
+            && page.is_some_and(|q| !q.order_by.is_empty());
+        if count == 0 && !is_partial && !pure_order_match {
+            continue;
+        }
         let mut score = if count == 0 {
-            50
+            if pure_order_match { 40 } else { 50 }
         } else if has_trailing_range {
             i32::try_from(eq.len()).unwrap_or(0) * 100 + 60
         } else {
@@ -11383,9 +12365,17 @@ fn select_best_index_plan(
         return Ok(None);
     };
     let mut prefix_vals = Vec::with_capacity(choice.eq.len());
-    for (col, val) in choice.eq {
-        charge(size_of::<Value>() + heap_bytes(val), 1)?;
-        prefix_vals.push(coerce_for_table_col(table, col, val));
+    for matched in choice.eq {
+        match matched {
+            MatchedEq::Col(col, val) => {
+                charge(size_of::<Value>() + heap_bytes(val), 1)?;
+                prefix_vals.push(coerce_for_table_col(table, col, val));
+            }
+            MatchedEq::Expr(val) => {
+                charge(size_of::<Value>() + heap_bytes(val), 1)?;
+                prefix_vals.push(val.clone());
+            }
+        }
     }
     match choice.trailing {
         Trailing::None => Ok(Some(AccessPlan::IndexScan {
@@ -11393,7 +12383,7 @@ fn select_best_index_plan(
             ordered: choice.ordered,
             prefix_vals,
         })),
-        Trailing::Range {
+        Trailing::RangeCol {
             col_name,
             col_order,
             bounds,
@@ -11425,7 +12415,29 @@ fn select_best_index_plan(
                 ordered: choice.ordered,
             }))
         }
-        Trailing::In((col, values)) => {
+        Trailing::RangeExpr { col_order, bounds } => {
+            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
+            let Some((start_key, end_key)) = compute_expr_range_bounds(&base, col_order, &bounds)
+            else {
+                return if prefix_vals.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(AccessPlan::IndexScan {
+                        index_name: choice.name,
+                        ordered: choice.ordered,
+                        prefix_vals,
+                    }))
+                };
+            };
+            Ok(Some(AccessPlan::IndexRangeScan {
+                index_name: choice.name,
+                prefix_len: prefix_vals.len(),
+                start_key,
+                end_key,
+                ordered: choice.ordered,
+            }))
+        }
+        Trailing::InCol((col, values)) => {
             let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
             let trailing_order = choice
                 .orders
@@ -11439,6 +12451,35 @@ fn select_best_index_plan(
                 let coerced = coerce_for_table_col(table, col, val);
                 let mut comp = Vec::new();
                 encode_index_component(&coerced, trailing_order, &mut comp);
+                if seen.contains(&comp) {
+                    continue;
+                }
+                let len = base.len() + comp.len();
+                charge(32 + len, 1)?;
+                let mut bytes = Vec::with_capacity(len);
+                bytes.extend_from_slice(&base);
+                bytes.extend_from_slice(&comp);
+                prefixes.push(bytes);
+                seen.insert(comp);
+            }
+            Ok(Some(AccessPlan::IndexMultiScan {
+                index_name: choice.name,
+                prefixes,
+            }))
+        }
+        Trailing::InExpr(values) => {
+            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
+            let trailing_order = choice
+                .orders
+                .get(prefix_vals.len())
+                .copied()
+                .unwrap_or(SortOrder::Asc);
+            let mut seen = std::collections::HashSet::new();
+            let mut prefixes = Vec::new();
+            for val in values {
+                charge(80 + heap_bytes(val), 1)?;
+                let mut comp = Vec::new();
+                encode_index_component(val, trailing_order, &mut comp);
                 if seen.contains(&comp) {
                     continue;
                 }

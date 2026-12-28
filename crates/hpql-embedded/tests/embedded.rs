@@ -5052,3 +5052,1090 @@ fn issue8_union_ctes_recursive_and_window_functions() -> Result<(), Box<dyn std:
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue11_and_issue15_sql_funcs_ops_datetime_and_lag_lead()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .unencrypted()
+        .open(dir.path().join("sql_funcs.hpql"))?;
+
+    db.execute(
+        "TABLE samples {
+            id i64 PRIMARY KEY,
+            grp i64,
+            name str?,
+            raw bytes?,
+            bits i64,
+            ts str?
+        };",
+        &params! {},
+    )?;
+    db.execute(
+        "PUT samples
+            {id: 1, grp: 1, name: NULL,            raw: NULL, bits: 1025, ts: '2026-01-15T12:30:45Z'},
+            {id: 2, grp: 1, name: '  Café  ',      raw: $b1,  bits: 2048, ts: '2026-01-16 00:00:00'},
+            {id: 3, grp: 1, name: 'apple',         raw: $b2,  bits: 3072, ts: '2026-01-17T06:15:00+02:00'},
+            {id: 4, grp: 2, name: 'BANANA',        raw: NULL, bits: 15,   ts: NULL};",
+        &params! {
+            "b1" => Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            "b2" => Value::Bytes(b"hello".to_vec()),
+        },
+    )?;
+
+    // Issue #11: lower(NULL) and upper(NULL) return NULL instead of TypeMismatch!
+    assert_eq!(
+        db.query_scalar::<Option<String>>(
+            "GET samples WHERE id = 1 SELECT lower(name);",
+            &params! {},
+        )?,
+        Some(None)
+    );
+    assert_eq!(
+        db.query_scalar::<Option<String>>(
+            "GET samples WHERE id = 1 SELECT upper(name);",
+            &params! {},
+        )?,
+        Some(None)
+    );
+    // Filter with lower(nullable_col) on rows containing NULL must not error!
+    let low_rows = db.query(
+        "GET samples SCAN WHERE lower(name) = 'banana' SELECT id;",
+        &params! {},
+    )?;
+    assert_eq!(low_rows.len(), 1);
+    assert_eq!(low_rows.first().unwrap().get::<i64>("id")?, 4);
+
+    // Issue #15.1: String & binary functions
+    let r2 = db.query(
+        "GET samples WHERE id = 2 SELECT
+            trim(name) AS t,
+            ltrim(name) AS lt,
+            rtrim(name) AS rt,
+            trim('xxhelloxx', 'x') AS tc,
+            replace('foo-bar-foo', 'foo', 'baz') AS rep,
+            instr('héllo world', 'world') AS pos,
+            instr('hello', 'zzz') AS pos0,
+            octet_length(trim(name)) AS olen,
+            char_length(trim(name)) AS clen,
+            hex(raw) AS h,
+            printf('%s=%04d (%.2f%%)', 'n', 7, 12.5) AS p,
+            octet_length(randomblob(16)) AS rlen;",
+        &params! {},
+    )?;
+    let row2 = r2.first().unwrap();
+    assert_eq!(row2.get::<String>("t")?, "Café");
+    assert_eq!(row2.get::<String>("lt")?, "Café  ");
+    assert_eq!(row2.get::<String>("rt")?, "  Café");
+    assert_eq!(row2.get::<String>("tc")?, "hello");
+    assert_eq!(row2.get::<String>("rep")?, "baz-bar-baz");
+    assert_eq!(row2.get::<i64>("pos")?, 7);
+    assert_eq!(row2.get::<i64>("pos0")?, 0);
+    assert_eq!(row2.get::<i64>("olen")?, 5);
+    assert_eq!(row2.get::<i64>("clen")?, 4);
+    assert_eq!(row2.get::<String>("h")?, "DEADBEEF");
+    assert_eq!(row2.get::<String>("p")?, "n=0007 (12.50%)");
+    assert_eq!(row2.get::<i64>("rlen")?, 16);
+
+    // Issue #15.2 & #15.3: CAST, IIF, NULLIF, GLOB, COLLATE NOCASE, IS/IS NOT, bitwise, ||
+    let exprs = db.query(
+        "GET samples WHERE id = 1 SELECT
+            CAST('42abc' AS INTEGER) AS ci,
+            CAST('3.5x' AS REAL) AS cr,
+            CAST(99 AS TEXT) AS ct,
+            hex(CAST('AB' AS BLOB)) AS cb,
+            CAST('123' AS NUMERIC) AS cn,
+            IIF(bits > 500, 'big', 'small') AS iif_v,
+            NULLIF(10, 10) AS nf_eq,
+            NULLIF(10, 20) AS nf_ne,
+            (name IS NULL) AS is_n,
+            (name IS 'foo') AS is_f,
+            (name IS NOT 'foo') AS isn_f,
+            (bits >> 10) AS shr_v,
+            (1 << 4) AS shl_v,
+            (bits & 1) AS band_v,
+            (8 | 3) AS bor_v,
+            ('ab' || '_' || 'cd') AS cat_v,
+            ('foo123.rs' GLOB 'foo[0-9]*.*') AS glob_t,
+            ('FOO123.rs' GLOB 'foo*') AS glob_f,
+            ('abc' NOT GLOB '[^a]*') AS nglob_t,
+            ('Alpha' COLLATE NOCASE = 'alpha') AS nc_eq;",
+        &params! {},
+    )?;
+    let er = exprs.first().unwrap();
+    assert_eq!(er.get::<i64>("ci")?, 42);
+    assert!((er.get::<f64>("cr")? - 3.5).abs() < 1e-9);
+    assert_eq!(er.get::<String>("ct")?, "99");
+    assert_eq!(er.get::<String>("cb")?, "4142");
+    assert_eq!(er.get::<i64>("cn")?, 123);
+    assert_eq!(er.get::<String>("iif_v")?, "big");
+    assert_eq!(er.get::<Option<i64>>("nf_eq")?, None);
+    assert_eq!(er.get::<i64>("nf_ne")?, 10);
+    assert!(er.get::<bool>("is_n")?);
+    assert!(!er.get::<bool>("is_f")?);
+    assert!(er.get::<bool>("isn_f")?);
+    assert_eq!(er.get::<i64>("shr_v")?, 1);
+    assert_eq!(er.get::<i64>("shl_v")?, 16);
+    assert_eq!(er.get::<i64>("band_v")?, 1);
+    assert_eq!(er.get::<i64>("bor_v")?, 11);
+    assert_eq!(er.get::<String>("cat_v")?, "ab_cd");
+    assert!(er.get::<bool>("glob_t")?);
+    assert!(!er.get::<bool>("glob_f")?);
+    assert!(er.get::<bool>("nglob_t")?);
+    assert!(er.get::<bool>("nc_eq")?);
+
+    // ORDER BY COLLATE NOCASE: 'apple' < 'BANANA'
+    let nc_order = db.query(
+        "GET samples SCAN WHERE id IN (3, 4) ORDER BY name COLLATE NOCASE ASC SELECT name;",
+        &params! {},
+    )?;
+    assert_eq!(nc_order.first().unwrap().get::<String>("name")?, "apple");
+
+    // Issue #15.4: Date / Time functions
+    let dt = db.query(
+        "GET samples WHERE id = 1 SELECT
+            unixepoch('1970-01-01 00:00:00') AS ep0,
+            unixepoch(ts) AS ep1,
+            unixepoch(ts, '+1 day') - unixepoch(ts) AS one_day,
+            julianday('2000-01-01 12:00:00') AS j2k,
+            strftime('%Y-%m-%d %H:%M:%S %w', ts) AS fmt1,
+            strftime('%Y-%m-%d', ts, 'start of month', '+1 month', '-1 day') AS eom,
+            strftime('%Y-%m-%d', 0, 'unixepoch') AS ep_str;",
+        &params! {},
+    )?;
+    let dr = dt.first().unwrap();
+    assert_eq!(dr.get::<i64>("ep0")?, 0);
+    assert_eq!(dr.get::<i64>("ep1")?, 1_768_480_245);
+    assert_eq!(dr.get::<i64>("one_day")?, 86_400);
+    assert!((dr.get::<f64>("j2k")? - 2_451_545.0).abs() < 1e-6);
+    assert_eq!(dr.get::<String>("fmt1")?, "2026-01-15 12:30:45 4");
+    assert_eq!(dr.get::<String>("eom")?, "2026-01-31");
+    assert_eq!(dr.get::<String>("ep_str")?, "1970-01-01");
+
+    // Issue #15.5: LAG / LEAD window functions
+    let win = db.query(
+        "GET samples SCAN WHERE grp = 1 ORDER BY id ASC SELECT
+            id,
+            LAG(bits) OVER (PARTITION BY grp ORDER BY id ASC) AS prev_bits,
+            LAG(bits, 2, -1) OVER (PARTITION BY grp ORDER BY id ASC) AS prev2_bits,
+            LEAD(bits, 1, 9999) OVER (PARTITION BY grp ORDER BY id ASC) AS next_bits;",
+        &params! {},
+    )?;
+    let wrows: Vec<(i64, Option<i64>, i64, i64)> = win
+        .iter()
+        .map(|r| {
+            (
+                r.get::<i64>("id").unwrap(),
+                r.get::<Option<i64>>("prev_bits").unwrap(),
+                r.get::<i64>("prev2_bits").unwrap(),
+                r.get::<i64>("next_bits").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wrows,
+        vec![
+            (1, None, -1, 2048),
+            (2, Some(1025), -1, 3072),
+            (3, Some(2048), 1025, 9999),
+        ]
+    );
+    assert!(
+        db.query(
+            "GET samples SCAN SELECT LAG(bits, -1) OVER (ORDER BY id ASC);",
+            &params! {},
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue10_json1_scalars_and_json_each_tvf() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open_unencrypted(dir.path().join("issue10.hpqldb"))?;
+    db.execute(
+        "CREATE TABLE docs {
+            id i64 PRIMARY KEY,
+            raw_str str?,
+            payload json?
+        };",
+        &params! {},
+    )?;
+    db.execute(
+        r#"PUT docs
+            { id: 1, raw_str: '{"user":{"name":"Ada","age":36,"active":true},"tags":["rust","db"],"nums":[10,20,30]}',
+                     payload: '{"user":{"name":"Ada","age":36,"active":true},"tags":["rust","db"],"nums":[10,20,30]}' },
+            { id: 2, raw_str: '{"user":{"name":"Linus","age":55,"active":false},"tags":[],"nums":[]}',
+                     payload: '{"user":{"name":"Linus","age":55,"active":false},"tags":[],"nums":[]}' },
+            { id: 3, raw_str: '{not valid json', payload: NULL },
+            { id: 4, raw_str: NULL, payload: NULL };"#,
+        &params! {},
+    )?;
+
+    // Scalar JSON1 functions on both str and json columns, plus NULL & malformed handling
+    let res = db.query(
+        r#"GET docs WHERE id = 1 SELECT
+            json_valid(raw_str) AS v_str,
+            json_valid(payload) AS v_json,
+            json_extract(raw_str, '$.user.name') AS name_s,
+            json_extract(payload, '$.user.age') AS age_j,
+            json_extract(payload, '$.user.active') AS active_j,
+            json_extract(payload, '$.nums[1]') AS second_num,
+            json_extract(payload, '$.nums[#-1]') AS last_num,
+            json_extract(payload, '$.missing') AS missing_val,
+            json_extract(payload, '$.user.name', '$.nums[0]') AS multi_ext,
+            json_type(payload, '$.user') AS t_obj,
+            json_type(payload, '$.tags') AS t_arr,
+            json_type(payload, '$.user.age') AS t_int,
+            json_type(payload, '$.user.active') AS t_bool,
+            json_type(payload, '$.user.name') AS t_text,
+            json_array_length(payload, '$.tags') AS tags_len,
+            json_array_length(payload, '$.user') AS obj_len,
+            json_array_length(payload, '$.missing') AS missing_len,
+            json_object('k', 'v', 'arr', json_array(1, true, NULL)) AS built_obj,
+            json_set(payload, '$.user.age', 37, '$.tags[#]', 'fts') AS set_doc,
+            json_insert(payload, '$.user.age', 99, '$.role', 'admin') AS ins_doc,
+            json_replace(payload, '$.user.age', 40, '$.role', 'ignored') AS rep_doc,
+            json_remove(payload, '$.tags[0]', '$.user.active') AS rem_doc,
+            json_patch('{"a":1,"b":{"c":2,"d":3}}', '{"b":{"c":null,"e":4},"f":5}') AS patched,
+            json_quote(NULL) AS q_null,
+            json_quote('hi') AS q_str;"#,
+        &params! {},
+    )?;
+    let r = res.first().unwrap();
+    assert_eq!(r.get::<i64>("v_str")?, 1);
+    assert_eq!(r.get::<i64>("v_json")?, 1);
+    assert_eq!(r.get::<String>("name_s")?, "Ada");
+    assert_eq!(r.get::<i64>("age_j")?, 36);
+    assert!(r.get::<bool>("active_j")?);
+    assert_eq!(r.get::<i64>("second_num")?, 20);
+    assert_eq!(r.get::<i64>("last_num")?, 30);
+    assert_eq!(r.get::<Option<String>>("missing_val")?, None);
+    assert_eq!(r.get::<String>("multi_ext")?, r#"["Ada",10]"#);
+    assert_eq!(r.get::<String>("t_obj")?, "object");
+    assert_eq!(r.get::<String>("t_arr")?, "array");
+    assert_eq!(r.get::<String>("t_int")?, "integer");
+    assert_eq!(r.get::<String>("t_bool")?, "true");
+    assert_eq!(r.get::<String>("t_text")?, "text");
+    assert_eq!(r.get::<i64>("tags_len")?, 2);
+    assert_eq!(r.get::<i64>("obj_len")?, 0);
+    assert_eq!(r.get::<Option<i64>>("missing_len")?, None);
+    assert_eq!(
+        r.get::<String>("built_obj")?,
+        r#"{"arr":[1,true,null],"k":"v"}"#
+    );
+    let set_doc = r.get::<String>("set_doc")?;
+    assert!(set_doc.contains(r#""age":37"#) && set_doc.contains(r#"["rust","db","fts"]"#));
+    let ins_doc = r.get::<String>("ins_doc")?;
+    assert!(ins_doc.contains(r#""age":36"#) && ins_doc.contains(r#""role":"admin""#));
+    let rep_doc = r.get::<String>("rep_doc")?;
+    assert!(rep_doc.contains(r#""age":40"#) && !rep_doc.contains("ignored"));
+    let removed_doc = r.get::<String>("rem_doc")?;
+    assert!(removed_doc.contains(r#"["db"]"#) && !removed_doc.contains("active"));
+    assert_eq!(
+        r.get::<String>("patched")?,
+        r#"{"a":1,"b":{"d":3,"e":4},"f":5}"#
+    );
+    assert_eq!(r.get::<String>("q_null")?, "null");
+    assert_eq!(r.get::<String>("q_str")?, r#""hi""#);
+
+    // Malformed JSON fails on direct json_extract, but CASE WHEN json_valid(x) is lazy!
+    assert!(
+        db.query(
+            "GET docs WHERE id = 3 SELECT json_extract(raw_str, '$.user.name');",
+            &params! {},
+        )
+        .is_err()
+    );
+    let lazy = db.query(
+        "GET docs SCAN ORDER BY id ASC SELECT
+            id,
+            json_valid(raw_str) AS valid,
+            CASE WHEN json_valid(raw_str) = 1 THEN json_extract(raw_str, '$.user.name') ELSE NULL END AS safe_name;",
+        &params! {},
+    )?;
+    let lazy_rows: Vec<(i64, Option<i64>, Option<String>)> = lazy
+        .iter()
+        .map(|row| {
+            (
+                row.get::<i64>("id").unwrap(),
+                row.get::<Option<i64>>("valid").unwrap(),
+                row.get::<Option<String>>("safe_name").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lazy_rows,
+        vec![
+            (1, Some(1), Some("Ada".to_owned())),
+            (2, Some(1), Some("Linus".to_owned())),
+            (3, Some(0), None),
+            (4, None, None),
+        ]
+    );
+
+    // Standalone json_each($param)
+    let standalone = db.query(
+        "GET json_each($arr) ORDER BY key ASC SELECT key, value, type, fullkey, path;",
+        &params! { "arr" => r#"["alpha", 42, true]"# },
+    )?;
+    assert_eq!(standalone.len(), 3);
+    assert_eq!(standalone.first().unwrap().get::<i64>("key")?, 0);
+    assert_eq!(standalone.first().unwrap().get::<String>("value")?, "alpha");
+    assert_eq!(standalone.first().unwrap().get::<String>("type")?, "text");
+    assert_eq!(
+        standalone.first().unwrap().get::<String>("fullkey")?,
+        "$[0]"
+    );
+    assert_eq!(standalone.first().unwrap().get::<String>("path")?, "$");
+
+    // IN (GET json_each($ids) SELECT value) dynamic parameter list (uncorrelated cached!)
+    let in_res = db.query(
+        "GET docs SCAN WHERE id IN (GET json_each($ids) SELECT value) ORDER BY id ASC SELECT id;",
+        &params! { "ids" => "[1, 3]" },
+    )?;
+    let ids: Vec<i64> = in_res
+        .iter()
+        .map(|row| row.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(ids, vec![1, 3]);
+
+    // Correlated INNER JOIN and LEFT JOIN json_each(d.payload, '$.tags') AS tag
+    let joined = db.query(
+        "GET docs AS d SCAN
+         INNER JOIN json_each(d.payload, '$.tags') AS tag
+         ORDER BY d.id ASC, tag.key ASC
+         SELECT d.id, tag.key, tag.value, tag.fullkey;",
+        &params! {},
+    )?;
+    assert_eq!(joined.len(), 2);
+    assert_eq!(joined.first().unwrap().get::<i64>("id")?, 1);
+    assert_eq!(joined.first().unwrap().get::<String>("value")?, "rust");
+    assert_eq!(
+        joined.first().unwrap().get::<String>("fullkey")?,
+        "$.tags[0]"
+    );
+
+    let left_joined = db.query(
+        "GET docs AS d SCAN
+         LEFT JOIN json_each(d.payload, '$.tags') AS tag
+         ORDER BY d.id ASC, tag.key ASC
+         SELECT d.id, tag.value;",
+        &params! {},
+    )?;
+    // id=1 has 2 tags, id=2 has 0 tags (1 NULL row), id=3 has NULL payload (1 NULL row), id=4 NULL (1 NULL row)
+    assert_eq!(left_joined.len(), 5);
+
+    // Correlated EXISTS (GET json_each(d.payload, '$.tags') WHERE value = 'db' SELECT 1)
+    let exists_res = db.query(
+        "GET docs AS d SCAN
+         WHERE EXISTS (GET json_each(d.payload, '$.tags') WHERE value = 'db' SELECT 1)
+         SELECT d.id;",
+        &params! {},
+    )?;
+    assert_eq!(exists_res.len(), 1);
+    assert_eq!(exists_res.first().unwrap().get::<i64>("id")?, 1);
+    Ok(())
+}
+
+#[test]
+fn issue16_fts_multi_trigram_str_pk_and_early_stop() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open_unencrypted(dir.path().join("issue16.hpqldb"))?;
+    db.execute(
+        "CREATE TABLE messages {
+            id str PRIMARY KEY,
+            thread_id str,
+            body str,
+            FULLTEXT INDEX idx_tri (body) TOKENIZER trigram,
+            FULLTEXT INDEX idx_cjk (body) TOKENIZER unicode_cjk
+        };",
+        &params! {},
+    )?;
+
+    // Bulk load 2,000 realistic 1 KiB messages with str PKs + known needles + near-miss decoy
+    {
+        let filler = "The quick brown fox jumps over the lazy dog while processing requests in orchestration pipelines. ".repeat(10);
+        let mut rows = Vec::with_capacity(2_000);
+        for i in 0..2_000_i64 {
+            let id = format!("msg-{i:06}");
+            let thread = format!("thr-{}", i % 20);
+            let body = if i % 200 == 7 {
+                format!("{filler} verify authentication_token and checkpoint_rollback handling.")
+            } else if i % 200 == 8 {
+                // Near-miss decoy containing disconnected pieces: must NOT match exact substring!
+                format!("{filler} authentication_extra_middle_token decoy without exact phrase.")
+            } else if i % 250 == 13 {
+                format!("{filler} 日本語のデータベース全文検索エンジンテスト")
+            } else {
+                format!("{filler} regular message number {i} with status ok.")
+            };
+            rows.push(vec![Value::Str(id), Value::Str(thread), Value::Str(body)]);
+        }
+        db.bulk_load_sorted(vec![("messages".to_owned(), rows)])?;
+    }
+
+    // 1. Long 20-char trigram query ("authentication_token"): 10 true hits, 0 false negatives,
+    //    and decoy rows must be rejected!
+    let hits = db.fts_search("messages", "idx_tri", "authentication_token", 50)?;
+    assert_eq!(hits.len(), 10);
+    for h in &hits {
+        let Value::Str(pk) = &h.pk else {
+            panic!("expected str pk");
+        };
+        let num: i64 = pk.strip_prefix("msg-").unwrap().parse()?;
+        assert_eq!(num % 200, 7);
+    }
+
+    // 2. fts_search_rows with exact substring verification + filter pushdown
+    let (row_hits, rows) = db.fts_search_rows(
+        "messages",
+        "idx_tri",
+        "checkpoint_rollback",
+        FtsSearchOptions::new(5),
+        Some("thread_id = $tid"),
+        &params! { "tid" => "thr-7" },
+        &["id", "thread_id"],
+    )?;
+    assert_eq!(row_hits.len(), 5);
+    assert_eq!(rows.len(), 5);
+    for r in rows.iter() {
+        assert_eq!(r.get::<String>("thread_id")?, "thr-7");
+    }
+
+    // 3. Sorted-order early_stop mode stops after exactly `limit` matches
+    let early = db.fts_search_with_options(
+        "messages",
+        "idx_tri",
+        "orchestration_pipelines",
+        FtsSearchOptions::new(3).early_stop(true),
+    )?;
+    assert!(early.is_empty()); // underscore isn't in "orchestration pipelines"
+    let early_ok = db.fts_search_with_options(
+        "messages",
+        "idx_tri",
+        "\"orchestration pipelines\"",
+        FtsSearchOptions::new(5).early_stop(true),
+    )?;
+    assert_eq!(early_ok.len(), 5);
+
+    // 4. Unicode CJK str-PK query
+    let cjk = db.fts_search("messages", "idx_cjk", "データベース全文検索", 25)?;
+    assert_eq!(cjk.len(), 8);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue9_functional_expression_indexes_dml_bulk_alter_and_planner()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = OpenOptions::new()
+        .strict_indexes(true)
+        .unencrypted()
+        .open(dir.path().join("issue9.hpqldb"))?;
+
+    // 1. Non-deterministic expressions must be rejected at DDL time (both keys and WHERE)
+    for bad_ddl in [
+        "CREATE TABLE bad1 { id i64 PRIMARY KEY, x str, INDEX idx_bad (now()) };",
+        "CREATE TABLE bad2 { id i64 PRIMARY KEY, x str, INDEX idx_bad (uuid()) };",
+        "CREATE TABLE bad3 { id i64 PRIMARY KEY, x str, INDEX idx_bad (randomblob(8)) };",
+        "CREATE TABLE bad4 { id i64 PRIMARY KEY, x str, INDEX idx_bad (x) WHERE unixepoch('now') > 0 };",
+        "CREATE TABLE bad5 { id i64 PRIMARY KEY, x str, INDEX idx_bad (lower(missing_col)) };",
+    ] {
+        assert!(
+            db.execute(bad_ddl, &params! {}).is_err(),
+            "expected error for {bad_ddl}"
+        );
+    }
+
+    // 2. Case-insensitive UNIQUE functional index: UNIQUE INDEX idx_email_lower (lower(email))
+    db.execute(
+        "CREATE TABLE users {
+            id i64 PRIMARY KEY,
+            email str?,
+            UNIQUE INDEX idx_email_lower (lower(email))
+        };",
+        &params! {},
+    )?;
+    db.execute(
+        "PUT users { id: 1, email: 'Alice@Example.com' }, { id: 2, email: NULL }, { id: 3, email: NULL };",
+        &params! {},
+    )?;
+    // Case-insensitive duplicate rejected on PUT
+    assert!(
+        db.execute(
+            "PUT users { id: 4, email: 'alice@example.com' };",
+            &params! {},
+        )
+        .is_err()
+    );
+    db.execute(
+        "PUT users { id: 4, email: 'Bob@Example.com' };",
+        &params! {},
+    )?;
+    // Case-insensitive duplicate rejected on UPDATE
+    assert!(
+        db.execute(
+            "UPDATE users WHERE id = 4 SET email = 'ALICE@example.com';",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // Planner uses idx_email_lower under strict_indexes=true (EXPLAIN + query + IN list)
+    let exp_eq = db.execute(
+        "EXPLAIN GET users WHERE lower(email) = 'alice@example.com' SELECT id;",
+        &params! {},
+    )?;
+    let hpql_embedded::ExecOutcome::Explain(plan_eq) = exp_eq else {
+        panic!("expected Explain");
+    };
+    assert!(
+        plan_eq.contains("INDEX_SCAN USING idx_email_lower"),
+        "unexpected plan: {plan_eq}"
+    );
+    let found = db.query(
+        "GET users WHERE lower(email) = 'alice@example.com' SELECT id, email;",
+        &params! {},
+    )?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found.first().unwrap().get::<i64>("id")?, 1);
+
+    let in_found = db.query(
+        "GET users WHERE lower(email) IN ('alice@example.com', 'bob@example.com') ORDER BY id ASC SELECT id;",
+        &params! {},
+    )?;
+    assert_eq!(in_found.len(), 2);
+
+    // Update email changes computed index key cleanly; old key stops matching, new key matches
+    db.execute(
+        "UPDATE users WHERE id = 1 SET email = 'Ada@Example.com';",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query(
+            "GET users WHERE lower(email) = 'alice@example.com' SELECT id;",
+            &params! {},
+        )?
+        .len(),
+        0
+    );
+    assert_eq!(
+        db.query(
+            "GET users WHERE lower(email) = 'ada@example.com' SELECT id;",
+            &params! {},
+        )?
+        .len(),
+        1
+    );
+    // Delete removes index entry cleanly
+    db.execute("DELETE users WHERE id = 1;", &params! {})?;
+    assert_eq!(
+        db.query(
+            "GET users WHERE lower(email) = 'ada@example.com' SELECT id;",
+            &params! {},
+        )?
+        .len(),
+        0
+    );
+
+    // 3. Partial + JSON expression index AND NULL-first composite ordering expression index
+    db.execute(
+        "CREATE TABLE runs {
+            id i64 PRIMARY KEY,
+            thread_id str,
+            status str,
+            completed_at i64?,
+            ordinal i64,
+            payload_json str?,
+            INDEX idx_runs_started (thread_id, json_extract(payload_json, '$.startedAt'), ordinal)
+                WHERE status = 'completed' AND json_valid(payload_json),
+            INDEX idx_last_executed (thread_id, (completed_at IS NULL) DESC, completed_at DESC, ordinal DESC)
+        };",
+        &params! {},
+    )?;
+    // Bulk load rows including valid JSON, invalid JSON (safely skipped by json_valid), active (NULL completed_at), completed
+    db.bulk_load_sorted(vec![(
+        "runs".to_owned(),
+        vec![
+            vec![
+                Value::I64(1),
+                Value::Str("t1".into()),
+                Value::Str("completed".into()),
+                Value::I64(100),
+                Value::I64(1),
+                Value::Str(r#"{"startedAt":1000}"#.into()),
+            ],
+            vec![
+                Value::I64(2),
+                Value::Str("t1".into()),
+                Value::Str("completed".into()),
+                Value::I64(200),
+                Value::I64(2),
+                Value::Str(r#"{"startedAt":2500}"#.into()),
+            ],
+            vec![
+                Value::I64(3),
+                Value::Str("t1".into()),
+                Value::Str("completed".into()),
+                Value::I64(300),
+                Value::I64(3),
+                Value::Str("{bad json".into()),
+            ],
+            vec![
+                Value::I64(4),
+                Value::Str("t1".into()),
+                Value::Str("running".into()),
+                Value::Null,
+                Value::I64(4),
+                Value::Str(r#"{"startedAt":5000}"#.into()),
+            ],
+        ],
+    )])?;
+
+    // Partial + JSON expression range scan under strict_indexes=true
+    let exp_range = db.execute(
+        "EXPLAIN GET runs WHERE thread_id = 't1' AND status = 'completed' AND json_valid(payload_json) AND json_extract(payload_json, '$.startedAt') >= 2000 SELECT id;",
+        &params! {},
+    )?;
+    let hpql_embedded::ExecOutcome::Explain(plan_range) = exp_range else {
+        panic!("expected Explain");
+    };
+    assert!(
+        plan_range.contains("INDEX_RANGE_SCAN USING idx_runs_started"),
+        "unexpected range plan: {plan_range}"
+    );
+    let range_rows = db.query(
+        "GET runs WHERE thread_id = 't1' AND status = 'completed' AND json_valid(payload_json) AND json_extract(payload_json, '$.startedAt') >= 2000 SELECT id;",
+        &params! {},
+    )?;
+    assert_eq!(range_rows.len(), 1);
+    assert_eq!(range_rows.first().unwrap().get::<i64>("id")?, 2);
+
+    // Ordering expression index: NULL completed_at FIRST, then highest completed_at DESC
+    let exp_ord = db.execute(
+        "EXPLAIN GET runs WHERE thread_id = 't1' ORDER BY (completed_at IS NULL) DESC, completed_at DESC, ordinal DESC LIMIT 2 SELECT id;",
+        &params! {},
+    )?;
+    let hpql_embedded::ExecOutcome::Explain(plan_ord) = exp_ord else {
+        panic!("expected Explain");
+    };
+    assert!(
+        plan_ord.contains("idx_last_executed"),
+        "expected idx_last_executed in plan: {plan_ord}"
+    );
+    let ordered_rows = db.query(
+        "GET runs WHERE thread_id = 't1' ORDER BY (completed_at IS NULL) DESC, completed_at DESC, ordinal DESC LIMIT 3 SELECT id;",
+        &params! {},
+    )?;
+    let ord_ids: Vec<i64> = ordered_rows
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(ord_ids, vec![4, 3, 2]);
+
+    // 4. ALTER TABLE ADD UNIQUE INDEX with expression key on existing rows
+    db.execute(
+        "CREATE TABLE tags { id i64 PRIMARY KEY, name str };",
+        &params! {},
+    )?;
+    db.execute(
+        "PUT tags { id: 1, name: 'Rust' }, { id: 2, name: 'DB' };",
+        &params! {},
+    )?;
+    db.execute(
+        "ALTER TABLE tags ADD UNIQUE INDEX idx_tag_lower (lower(name));",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query(
+            "GET tags WHERE lower(name) = 'rust' SELECT id;",
+            &params! {}
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("id")?,
+        1
+    );
+    assert!(
+        db.execute("PUT tags { id: 3, name: 'RUST' };", &params! {})
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue13_triggers_insert_update_of_delete_cascade_savepoint_and_reopen()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("issue13.hpqldb");
+
+    {
+        let db = OpenOptions::new()
+            .strict_indexes(true)
+            .unencrypted()
+            .open(&db_path)?;
+
+        db.execute_batch(
+            "CREATE TABLE parents { id i64 PRIMARY KEY, total i64 DEFAULT 0, cnt i64 DEFAULT 0 };
+             CREATE TABLE items { id i64 PRIMARY KEY, parent_id i64, amount i64, note str? };
+             CREATE TABLE audit { id i64 PRIMARY KEY AUTO_INCREMENT, msg str };
+
+             PUT parents { id: 1, total: 0, cnt: 0 }, { id: 2, total: 0, cnt: 0 };
+
+             CREATE TRIGGER trg_items_ins AFTER INSERT ON items FOR EACH ROW
+             WHEN NEW.amount > 0
+             BEGIN
+                 UPDATE parents WHERE id = NEW.parent_id SET total = total + NEW.amount, cnt = cnt + 1;
+                 PUT audit { msg: 'ins:' || CAST(NEW.id AS TEXT) };
+             END;
+
+             CREATE TRIGGER trg_items_upd_amt AFTER UPDATE OF amount ON items FOR EACH ROW
+             WHEN NEW.amount != OLD.amount
+             BEGIN
+                 UPDATE parents WHERE id = NEW.parent_id SET total = total + (NEW.amount - OLD.amount);
+                 PUT audit { msg: 'upd:' || CAST(NEW.id AS TEXT) };
+             END;
+
+             CREATE TRIGGER trg_items_del AFTER DELETE ON items FOR EACH ROW
+             BEGIN
+                 UPDATE parents WHERE id = OLD.parent_id SET total = total - OLD.amount, cnt = cnt - 1;
+                 PUT audit { msg: 'del:' || CAST(OLD.id AS TEXT) };
+             END;
+
+             CREATE TRIGGER trg_parents_cascade AFTER UPDATE OF total ON parents FOR EACH ROW
+             WHEN NEW.total >= 100
+             BEGIN
+                 PUT audit { msg: 'high:' || CAST(NEW.id AS TEXT) || ':' || CAST(NEW.total AS TEXT) };
+             END;",
+        )?;
+
+        // Invalid trigger references rejected at DDL time
+        assert!(
+            db.execute(
+                "CREATE TRIGGER bad_old AFTER INSERT ON items BEGIN PUT audit { msg: CAST(OLD.id AS TEXT) }; END;",
+                &params! {},
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "CREATE TRIGGER bad_new AFTER DELETE ON items BEGIN PUT audit { msg: CAST(NEW.id AS TEXT) }; END;",
+                &params! {},
+            )
+            .is_err()
+        );
+
+        // 1. AFTER INSERT with WHEN guard (amount=0 skipped, amount=40 fires)
+        db.execute(
+            "PUT items { id: 10, parent_id: 1, amount: 0, note: 'zero' },
+                       { id: 11, parent_id: 1, amount: 40, note: 'a' };",
+            &params! {},
+        )?;
+        let p1 = db.query("GET parents WHERE id = 1 SELECT total, cnt;", &params! {})?;
+        assert_eq!(p1.first().unwrap().get::<i64>("total")?, 40);
+        assert_eq!(p1.first().unwrap().get::<i64>("cnt")?, 1);
+
+        // 2. UPDATE OF note must NOT fire trg_items_upd_amt; UPDATE OF amount MUST fire + cascade!
+        db.execute(
+            "UPDATE items WHERE id = 11 SET note = 'renamed';",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_scalar::<i64>("GET audit SCAN SELECT count(*);", &params! {})?,
+            Some(1)
+        );
+        db.execute("UPDATE items WHERE id = 11 SET amount = 120;", &params! {})?;
+        let p1_after = db.query("GET parents WHERE id = 1 SELECT total, cnt;", &params! {})?;
+        assert_eq!(p1_after.first().unwrap().get::<i64>("total")?, 120);
+        // Audit should have: ins:11, upd:11, AND cascaded high:1:120!
+        let audit_msgs: Vec<String> = db
+            .query("GET audit SCAN ORDER BY id ASC SELECT msg;", &params! {})?
+            .iter()
+            .map(|r| r.get::<String>("msg").unwrap())
+            .collect();
+        // Statement 1 (`UPDATE parents`) cascades `high:1:120` before Statement 2 (`upd:11`).
+        assert_eq!(audit_msgs, vec!["ins:11", "high:1:120", "upd:11"]);
+
+        // 3. ON CONFLICT UPDATE fires UPDATE trigger on conflict, INSERT trigger on fresh row
+        db.execute(
+            "PUT items { id: 11, parent_id: 1, amount: 150, note: 'upserted' }
+             ON CONFLICT (id) UPDATE { amount: 150 };",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_scalar::<i64>("GET parents WHERE id = 1 SELECT total;", &params! {})?,
+            Some(150)
+        );
+
+        // 4. AFTER DELETE reverts rollup atomically
+        db.execute("DELETE items WHERE id = 11;", &params! {})?;
+        let p1_del = db.query("GET parents WHERE id = 1 SELECT total, cnt;", &params! {})?;
+        assert_eq!(p1_del.first().unwrap().get::<i64>("total")?, 0);
+        assert_eq!(p1_del.first().unwrap().get::<i64>("cnt")?, 0);
+
+        // 5. SAVEPOINT + ROLLBACK TO SAVEPOINT reverts BOTH DML and trigger side effects!
+        db.transaction(|tx| {
+            tx.execute(
+                "PUT items { id: 20, parent_id: 2, amount: 50, note: 'kept' };",
+                &params! {},
+            )?;
+            tx.savepoint("sp1")?;
+            tx.execute(
+                "PUT items { id: 21, parent_id: 2, amount: 75, note: 'reverted' };",
+                &params! {},
+            )?;
+            assert_eq!(
+                tx.query_scalar::<i64>("GET parents WHERE id = 2 SELECT total;", &params! {})?,
+                Some(125)
+            );
+            tx.rollback_to_savepoint("sp1")?;
+            assert_eq!(
+                tx.query_scalar::<i64>("GET parents WHERE id = 2 SELECT total;", &params! {})?,
+                Some(50)
+            );
+            Ok(())
+        })?;
+        assert_eq!(
+            db.query_scalar::<i64>("GET parents WHERE id = 2 SELECT total;", &params! {})?,
+            Some(50)
+        );
+
+        // 6. Infinite trigger recursion hits MAX_TRIGGER_DEPTH (16) and rolls back cleanly!
+        db.execute_batch(
+            "CREATE TABLE ping { id i64 PRIMARY KEY, n i64 };
+             PUT ping { id: 1, n: 0 };
+             CREATE TRIGGER trg_loop AFTER UPDATE ON ping FOR EACH ROW
+             BEGIN
+                 UPDATE ping WHERE id = NEW.id SET n = NEW.n + 1;
+             END;",
+        )?;
+        let loop_err = db.execute("UPDATE ping WHERE id = 1 SET n = 1;", &params! {});
+        assert!(loop_err.is_err());
+        assert_eq!(
+            db.query_scalar::<i64>("GET ping WHERE id = 1 SELECT n;", &params! {})?,
+            Some(0)
+        );
+
+        // 7. DROP TRIGGER IF EXISTS works cleanly
+        db.execute("DROP TRIGGER trg_loop;", &params! {})?;
+        db.execute("DROP TRIGGER IF EXISTS trg_loop;", &params! {})?;
+        db.execute("UPDATE ping WHERE id = 1 SET n = 7;", &params! {})?;
+        assert_eq!(
+            db.query_scalar::<i64>("GET ping WHERE id = 1 SELECT n;", &params! {})?,
+            Some(7)
+        );
+    }
+
+    // 8. Reopen database from disk: persisted triggers still fire!
+    {
+        let db = OpenOptions::new()
+            .strict_indexes(true)
+            .unencrypted()
+            .open(&db_path)?;
+        db.execute(
+            "PUT items { id: 30, parent_id: 2, amount: 25, note: 'after_reopen' };",
+            &params! {},
+        )?;
+        assert_eq!(
+            db.query_scalar::<i64>("GET parents WHERE id = 2 SELECT total;", &params! {})?,
+            Some(75)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue14_sqlite_compat_mode_fts5_pragmas_and_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open_unencrypted(dir.path().join("issue14.hpqldb"))?;
+
+    // 1. Multi-statement SQLite DDL migration: tables, composite PK, expression index, partial index,
+    //    trigger with SQLite DML body, and FTS5 virtual table!
+    db.execute_sql_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 3000;
+
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            meta TEXT,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (lower(email));
+        CREATE INDEX IF NOT EXISTS idx_users_active ON users (active, id) WHERE active = 1;
+
+        CREATE TABLE user_log (
+            msg TEXT NOT NULL
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_user_ins AFTER INSERT ON users FOR EACH ROW
+        BEGIN
+            INSERT INTO user_log (msg) VALUES ('added:' || NEW.email);
+        END;
+
+        CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, tokenize='trigram');
+        ",
+    )?;
+
+    // 2. PRAGMA verification (table_info, database_list, journal_mode, synchronous, busy_timeout, wal_checkpoint, VACUUM)
+    let info = db.query_sql("PRAGMA table_info('users')", &params! {})?;
+    let col_names: Vec<String> = info
+        .iter()
+        .map(|r| r.get::<String>("name").unwrap())
+        .collect();
+    assert_eq!(col_names, vec!["id", "email", "meta", "active"]);
+
+    assert_eq!(
+        db.query_sql("PRAGMA journal_mode", &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("journal_mode")?,
+        "wal"
+    );
+    assert_eq!(
+        db.query_sql("PRAGMA synchronous", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("synchronous")?,
+        1
+    );
+    assert_eq!(
+        db.query_sql("PRAGMA busy_timeout", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("busy_timeout")?,
+        3000
+    );
+    assert_eq!(
+        db.query_sql("PRAGMA database_list", &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("name")?,
+        "main"
+    );
+
+    // 3. INSERT with positional `?`, RETURNING, ON CONFLICT DO UPDATE (with excluded.col),
+    //    changes(), last_insert_rowid(), and implicit rowid table!
+    let ins =
+        db.prepare_sql("INSERT INTO users (email, meta) VALUES (?, ?) RETURNING id, email;")?;
+    let r1 = db
+        .execute_prepared_sql(
+            &ins,
+            &params! { "1" => "Alice@Example.com", "2" => r#"{"role":"admin","tags":["rust","sql"]}"# },
+        )?
+        .into_rows()?;
+    assert_eq!(r1.first().unwrap().get::<i64>("id")?, 1);
+    assert_eq!(
+        db.query_sql("SELECT last_insert_rowid() AS lid", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("lid")?,
+        1
+    );
+    assert_eq!(
+        db.query_sql("SELECT changes() AS ch", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("ch")?,
+        1
+    );
+
+    // Trigger fired on SQLite INSERT into implicit-rowid table `user_log`!
+    let logs = db.query_sql(
+        "SELECT rowid, msg FROM user_log ORDER BY rowid ASC",
+        &params! {},
+    )?;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(
+        logs.first().unwrap().get::<String>("msg")?,
+        "added:Alice@Example.com"
+    );
+
+    // ON CONFLICT DO UPDATE with excluded.*
+    db.execute_sql(
+        "INSERT INTO users (id, email, meta) VALUES (?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET meta = excluded.meta;",
+        &params! { "1" => 1_i64, "2" => "Alice@Example.com", "3" => r#"{"role":"owner","tags":["rust","hpql"]}"# },
+    )?;
+
+    // 4. prepare_sql reuses CompiledGet fast path + JSON arrow operators (`->>`) + comma-join json_each
+    let by_id = db.prepare_sql("SELECT id, email FROM users WHERE id = ?")?;
+    let got = db.query_prepared_sql_1(&by_id, "1", &Value::I64(1))?;
+    assert_eq!(
+        got.first().unwrap().get::<String>("email")?,
+        "Alice@Example.com"
+    );
+
+    let role = db.query_sql(
+        "SELECT meta ->> '$.role' AS role FROM users WHERE id = :id",
+        &params! { "id" => 1_i64 },
+    )?;
+    assert_eq!(role.first().unwrap().get::<String>("role")?, "owner");
+
+    let tags = db.query_sql(
+        "SELECT u.id, tag.value AS tag FROM users AS u, json_each(u.meta, '$.tags') AS tag ORDER BY tag.key ASC",
+        &params! {},
+    )?;
+    let tag_vals: Vec<String> = tags
+        .iter()
+        .map(|r| r.get::<String>("tag").unwrap())
+        .collect();
+    assert_eq!(tag_vals, vec!["rust", "hpql"]);
+
+    // 5. Virtual sqlite_master / sqlite_schema reflects live tables, indexes, triggers, FTS5
+    let schema_rows = db.query_sql(
+        "SELECT type, name, tbl_name FROM sqlite_master ORDER BY type ASC, name ASC",
+        &params! {},
+    )?;
+    let kinds_names: Vec<(String, String)> = schema_rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String>("type").unwrap(),
+                r.get::<String>("name").unwrap(),
+            )
+        })
+        .collect();
+    assert!(kinds_names.contains(&("table".into(), "users".into())));
+    assert!(kinds_names.contains(&("table".into(), "docs_fts".into())));
+    assert!(kinds_names.contains(&("index".into(), "idx_users_email_lower".into())));
+    assert!(kinds_names.contains(&("trigger".into(), "trg_user_ins".into())));
+
+    // 6. FTS5 virtual table INSERT + MATCH + bm25() ranking
+    db.execute_sql(
+        "INSERT INTO docs_fts (title, body) VALUES (?, ?), (?, ?)",
+        &params! {
+            "1" => "Auth Guide",
+            "2" => "Verify authentication_token before issuing session",
+            "3" => "Storage Notes",
+            "4" => "Compressed segments with LZ4 blocks"
+        },
+    )?;
+    let fts_stmt = db.prepare_sql(
+        "SELECT rowid, title, bm25(docs_fts) AS score FROM docs_fts WHERE docs_fts MATCH ? LIMIT 5",
+    )?;
+    let fts_res = db.query_prepared_sql(&fts_stmt, &params! { "1" => "authentication_token" })?;
+    assert_eq!(fts_res.len(), 1);
+    assert_eq!(
+        fts_res.first().unwrap().get::<String>("title")?,
+        "Auth Guide"
+    );
+    assert!(fts_res.first().unwrap().get::<f64>("score")? < 0.0);
+
+    // 7. Maintenance PRAGMAs & VACUUM
+    db.execute_sql("PRAGMA wal_checkpoint(TRUNCATE)", &params! {})?;
+    db.execute_sql("PRAGMA incremental_vacuum", &params! {})?;
+    db.execute_sql("VACUUM", &params! {})?;
+    Ok(())
+}

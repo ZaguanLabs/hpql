@@ -98,8 +98,120 @@ pub(super) fn traversal(
     None
 }
 
+#[allow(clippy::too_many_lines)]
+pub(super) fn traversal_index(
+    table: &TableDef,
+    idx: &hpql_core::IndexDef,
+    prefix_len: usize,
+    q: &GetQuery,
+) -> Option<SortOrder> {
+    if !idx.has_expr_keys() {
+        return traversal(table, idx.columns.get(prefix_len..)?, q);
+    }
+    if q.order_by.is_empty() {
+        return Some(SortOrder::Asc);
+    }
+    let pk_cols = Engine::pk_cols(table).ok()?;
+    let suffix_len = idx.columns.len().saturating_sub(prefix_len);
+    let full_key_len = suffix_len + pk_cols.len();
+    for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
+        if reverse && q.order_by.len() != full_key_len {
+            continue;
+        }
+        let mut matched = true;
+        for (i, item) in q.order_by.iter().enumerate() {
+            let slot = prefix_len + i;
+            if slot < idx.columns.len() {
+                let (ref col_name, idx_order) = idx.columns[slot];
+                let effective = if reverse {
+                    flip_order(idx_order)
+                } else {
+                    idx_order
+                };
+                if item.order != effective {
+                    matched = false;
+                    break;
+                }
+                if let Some(expr_sql) = idx.key_expr_at(slot) {
+                    let Ok(parsed) = super::cached_partial_where_expr(expr_sql) else {
+                        matched = false;
+                        break;
+                    };
+                    let Some(idx_canon) =
+                        super::canonicalize_table_expr(&parsed, &table.name, None)
+                    else {
+                        matched = false;
+                        break;
+                    };
+                    let Some(item_canon) =
+                        super::canonicalize_table_expr(&item.expr, &table.name, q.alias.as_deref())
+                    else {
+                        matched = false;
+                        break;
+                    };
+                    if idx_canon != item_canon {
+                        matched = false;
+                        break;
+                    }
+                } else {
+                    let Expr::Col(col) = &item.expr else {
+                        matched = false;
+                        break;
+                    };
+                    if !qualifier_matches_table(
+                        col.qualifier.as_deref(),
+                        &table.name,
+                        q.alias.as_deref(),
+                    ) || col.name != *col_name
+                    {
+                        matched = false;
+                        break;
+                    }
+                    let Some(def) = table.columns.iter().find(|c| c.name == *col_name) else {
+                        matched = false;
+                        break;
+                    };
+                    if !super::is_ordered_column_type(&def.col_type) {
+                        matched = false;
+                        break;
+                    }
+                }
+            } else if let Some(&pk_def) = pk_cols.get(i.saturating_sub(suffix_len)) {
+                let effective = if reverse {
+                    SortOrder::Desc
+                } else {
+                    SortOrder::Asc
+                };
+                let Expr::Col(col) = &item.expr else {
+                    matched = false;
+                    break;
+                };
+                if !qualifier_matches_table(
+                    col.qualifier.as_deref(),
+                    &table.name,
+                    q.alias.as_deref(),
+                ) || col.name != pk_def.name
+                    || item.order != effective
+                    || !super::is_ordered_column_type(&pk_def.col_type)
+                {
+                    matched = false;
+                    break;
+                }
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(direction);
+        }
+    }
+    None
+}
+
 pub(super) fn can_stream(q: &GetQuery) -> bool {
     q.limit.is_some()
+        && q.table_func.is_none()
         && q.ctes.is_empty()
         && q.set_ops.is_empty()
         && !q.for_update
@@ -198,7 +310,8 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         if idx.where_sql.is_some() {
             continue;
         }
-        if let Some((first_col, idx_ord)) = idx.columns.first()
+        if idx.key_expr_at(0).is_none()
+            && let Some((first_col, idx_ord)) = idx.columns.first()
             && first_col == &col.name
         {
             let reverse = is_max ^ (*idx_ord == SortOrder::Desc);

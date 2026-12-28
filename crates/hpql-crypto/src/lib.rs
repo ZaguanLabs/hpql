@@ -25,6 +25,11 @@ pub const MASTER_KEY_LEN: usize = 32;
 /// Size of an `XChaCha20-Poly1305` nonce in bytes.
 pub const NONCE_LEN: usize = 24;
 
+/// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_random(dest: &mut [u8]) {
+    OsRng.fill_bytes(dest);
+}
+
 /// Streaming AEAD encryptor used for authenticated backup archives.
 pub type ArchiveEncryptor = EncryptorBE32<XChaCha20Poly1305>;
 /// Streaming AEAD decryptor used for authenticated backup archives.
