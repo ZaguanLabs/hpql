@@ -1333,7 +1333,58 @@ pub struct CompiledGet {
     order: Vec<(usize, SortOrder)>,
     pk_idx: usize,
     offset: usize,
+    offset_param: Option<String>,
     limit: Option<usize>,
+    limit_param: Option<String>,
+}
+
+fn resolve_compiled_limit_offset(
+    plan: &CompiledGet,
+    params: &(impl ParamLookup + ?Sized),
+) -> Result<(usize, Option<usize>), HpqlError> {
+    let offset = if let Some(pname) = &plan.offset_param {
+        match params.get_param(pname) {
+            Some(Value::I64(n)) => usize::try_from((*n).max(0)).unwrap_or(usize::MAX),
+            Some(Value::I32(n)) => usize::try_from((*n).max(0)).unwrap_or(usize::MAX),
+            Some(Value::Null) => 0,
+            Some(other) => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "integer".into(),
+                    actual: format!("{other:?}"),
+                });
+            }
+            None => {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("unbound parameter `${pname}`"),
+                });
+            }
+        }
+    } else {
+        plan.offset
+    };
+    let limit = if let Some(pname) = &plan.limit_param {
+        match params.get_param(pname) {
+            Some(Value::I64(n)) if *n >= 0 => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            Some(Value::I32(n)) if *n >= 0 => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            Some(Value::I64(_) | Value::I32(_) | Value::Null) => None,
+            Some(other) => {
+                return Err(HpqlError::TypeMismatch {
+                    expected: "integer".into(),
+                    actual: format!("{other:?}"),
+                });
+            }
+            None => {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("unbound parameter `${pname}`"),
+                });
+            }
+        }
+    } else {
+        plan.limit
+    };
+    Ok((offset, limit))
 }
 
 impl CompiledGet {
@@ -2307,6 +2358,17 @@ impl Engine {
             return Ok(None);
         }
 
+        let limit_param = match &q.limit_expr {
+            None => None,
+            Some(Expr::Param(p)) => Some(p.clone()),
+            Some(_) => return Ok(None),
+        };
+        let offset_param = match &q.offset_expr {
+            None => None,
+            Some(Expr::Param(p)) => Some(p.clone()),
+            Some(_) => return Ok(None),
+        };
+
         let schema_gen = self.schema_generation();
         let Ok(tbl) = self.get_table(db, &q.table) else {
             return Ok(None);
@@ -2338,7 +2400,9 @@ impl Engine {
                     order: Vec::new(),
                     pk_idx,
                     offset: q.offset.unwrap_or_default(),
+                    offset_param,
                     limit: q.limit,
+                    limit_param,
                 }));
             }
             let filter = q.filter.as_ref().expect("filter is_some");
@@ -2453,7 +2517,9 @@ impl Engine {
                 order: Vec::new(),
                 pk_idx,
                 offset: q.offset.unwrap_or_default(),
+                offset_param,
                 limit: q.limit,
+                limit_param,
             }));
         }
 
@@ -2727,7 +2793,9 @@ impl Engine {
             order,
             pk_idx,
             offset: q.offset.unwrap_or_default(),
+            offset_param,
             limit: q.limit,
+            limit_param,
         }))
     }
 
@@ -2762,6 +2830,9 @@ impl Engine {
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        if session.has_pending_catalog() {
+            return Ok(None);
+        }
         self.execute_compiled_get_fast_on_view(
             session.view(self),
             session.strict_indexes,
@@ -2800,6 +2871,9 @@ impl Engine {
         params: &(impl ParamLookup + ?Sized),
         callback: &mut RowStreamCallback<'_>,
     ) -> Result<bool, HpqlError> {
+        if session.has_pending_catalog() {
+            return Ok(false);
+        }
         self.execute_compiled_get_each_on_view(
             session.view(self),
             session.strict_indexes,
@@ -2834,8 +2908,7 @@ impl Engine {
             return Ok(false);
         }
         let tbl = &plan.table;
-        let offset = plan.offset;
-        let limit = plan.limit;
+        let (offset, limit) = resolve_compiled_limit_offset(plan, params)?;
         if limit == Some(0) {
             return Ok(true);
         }
@@ -3345,8 +3418,7 @@ impl Engine {
             return Ok(None);
         }
         let tbl = &plan.table;
-        let offset = plan.offset;
-        let limit = plan.limit;
+        let (offset, limit) = resolve_compiled_limit_offset(plan, params)?;
 
         match &plan.access {
             CompiledAccess::TableCount { .. } => {

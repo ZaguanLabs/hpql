@@ -228,9 +228,16 @@ fn schema_change_invalidates_old_transactions() {
     run(&db, &mut a, CREATE);
     run(&db, &mut a, "BEGIN;");
     run(&db, &mut a, INSERT);
+    // Database-level admin commands still require autocommit.
     assert!(
-        db.execute_str(&mut a, "DROP TABLE items;", &Params::new())
+        db.execute_str(&mut a, "CREATE DATABASE in_tx_admin;", &Params::new())
             .is_err()
+    );
+    // Table DDL is transactional, and still conflicts cleanly if another session changes schema.
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE in_tx_tbl { id i64 PRIMARY KEY };",
     );
     run(&db, &mut b, "DROP TABLE items;");
     run(&db, &mut b, CREATE);
@@ -239,6 +246,10 @@ fn schema_change_invalidates_old_transactions() {
         Err(hpql_core::HpqlError::TransactionConflict)
     ));
     assert!(values(&db, &mut b, GET).is_empty());
+    assert!(
+        db.execute_str(&mut b, "GET in_tx_tbl SCAN SELECT id;", &Params::new())
+            .is_err()
+    );
 }
 
 #[test]

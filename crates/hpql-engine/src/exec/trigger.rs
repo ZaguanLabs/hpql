@@ -13,6 +13,63 @@ use hpql_lang::ast::{
 
 use super::{Engine, Params, RowMap, Session, cached_partial_where_expr, eval_expr, is_truthy};
 
+fn is_rowid_alias(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
+/// Resolves a column reference on `OLD` or `NEW` during trigger execution, including
+/// `SQLite`'s implicit `rowid` / `_rowid_` / `oid` pseudo-column on non-`WITHOUT ROWID` tables.
+fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<Value, HpqlError> {
+    if let Some(v) = row.get(col_name) {
+        return Ok(v.clone());
+    }
+    if let Some(real) = tbl
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+    {
+        return Ok(row.get(&real.name).cloned().unwrap_or(Value::Null));
+    }
+    if is_rowid_alias(col_name) {
+        if !tbl.is_composite_pk()
+            && let Ok(pk_col) = Engine::pk_col(tbl)
+            && matches!(
+                pk_col.col_type,
+                hpql_core::ColumnType::I16
+                    | hpql_core::ColumnType::I32
+                    | hpql_core::ColumnType::I64
+                    | hpql_core::ColumnType::U32
+            )
+        {
+            match row.get(&pk_col.name) {
+                Some(Value::I64(n)) => return Ok(Value::I64(*n)),
+                Some(Value::I32(n)) => return Ok(Value::I64(i64::from(*n))),
+                _ => {}
+            }
+        }
+        // Deterministic positive 63-bit synthetic rowid derived from the row's primary key bytes
+        // so `OLD.rowid` and `NEW.rowid` match stably across INSERT, UPDATE, and DELETE.
+        let pk_bytes = Engine::encode_pk_from_row(tbl, row)?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &pk_bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        // SplitMix64 finalizer for strong avalanche.
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        let positive = (h & 0x7FFF_FFFF_FFFF_FFFF).max(1);
+        #[allow(clippy::cast_possible_wrap)]
+        return Ok(Value::I64(positive as i64));
+    }
+    Ok(Value::Null)
+}
+
 /// Maximum nested trigger firing depth before failing closed with [`HpqlError::ResourceLimit`].
 pub(super) const MAX_TRIGGER_DEPTH: usize = 16;
 
@@ -198,7 +255,13 @@ fn validate_trigger_refs_expr(
                         col.name
                     )));
                 }
-                if (is_old || is_new) && !tbl.columns.iter().any(|c| c.name == col.name) {
+                if (is_old || is_new)
+                    && !tbl
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+                    && !is_rowid_alias(&col.name)
+                {
                     return Err(HpqlError::Storage(format!(
                         "trigger `{trigger_name}` references unknown column `{q}.{}` on `{}`",
                         col.name, tbl.name
@@ -268,6 +331,7 @@ fn validate_trigger_refs_expr(
 }
 
 struct TriggerBinder<'a> {
+    tbl: &'a TableDef,
     old: Option<&'a RowMap>,
     new: Option<&'a RowMap>,
     params: Params,
@@ -275,8 +339,9 @@ struct TriggerBinder<'a> {
 }
 
 impl<'a> TriggerBinder<'a> {
-    fn new(old: Option<&'a RowMap>, new: Option<&'a RowMap>) -> Self {
+    fn new(tbl: &'a TableDef, old: Option<&'a RowMap>, new: Option<&'a RowMap>) -> Self {
         Self {
+            tbl,
             old,
             new,
             params: Params::new(),
@@ -304,9 +369,8 @@ impl<'a> TriggerBinder<'a> {
                                 col.name
                             )));
                         };
-                        return Ok(
-                            self.bind_value(row.get(&col.name).cloned().unwrap_or(Value::Null))
-                        );
+                        let val = resolve_trigger_col(self.tbl, row, &col.name)?;
+                        return Ok(self.bind_value(val));
                     }
                     if q.eq_ignore_ascii_case("NEW") {
                         let Some(row) = self.new else {
@@ -315,9 +379,8 @@ impl<'a> TriggerBinder<'a> {
                                 col.name
                             )));
                         };
-                        return Ok(
-                            self.bind_value(row.get(&col.name).cloned().unwrap_or(Value::Null))
-                        );
+                        let val = resolve_trigger_col(self.tbl, row, &col.name)?;
+                        return Ok(self.bind_value(val));
                     }
                 }
                 Ok(expr.clone())
@@ -525,6 +588,16 @@ impl<'a> TriggerBinder<'a> {
             .map(|e| self.rewrite_expr(e))
             .transpose()?;
         out.order_by = self.rewrite_order_list(&q.order_by)?;
+        out.limit_expr = q
+            .limit_expr
+            .as_ref()
+            .map(|e| self.rewrite_expr(e))
+            .transpose()?;
+        out.offset_expr = q
+            .offset_expr
+            .as_ref()
+            .map(|e| self.rewrite_expr(e))
+            .transpose()?;
         out.select = self.rewrite_select_items(&q.select)?;
         out.set_ops = q
             .set_ops
@@ -537,12 +610,26 @@ impl<'a> TriggerBinder<'a> {
             })
             .collect::<Result<Vec<_>, HpqlError>>()?;
         out.set_order_by = self.rewrite_order_list(&q.set_order_by)?;
+        out.set_limit_expr = q
+            .set_limit_expr
+            .as_ref()
+            .map(|e| self.rewrite_expr(e))
+            .transpose()?;
+        out.set_offset_expr = q
+            .set_offset_expr
+            .as_ref()
+            .map(|e| self.rewrite_expr(e))
+            .transpose()?;
         Ok(out)
     }
 
     fn rewrite_stmt(&mut self, stmt: &Statement) -> Result<Statement, HpqlError> {
         match stmt {
             Statement::Put(q) => {
+                let mut ctes = q.ctes.clone();
+                for cte in &mut ctes {
+                    cte.query = self.rewrite_get(&cte.query)?;
+                }
                 let mut rows = Vec::with_capacity(q.rows.len());
                 for r in &q.rows {
                     let mut fields = Vec::with_capacity(r.len());
@@ -575,6 +662,8 @@ impl<'a> TriggerBinder<'a> {
                     None => None,
                 };
                 Ok(Statement::Put(PutQuery {
+                    with_recursive: q.with_recursive,
+                    ctes,
                     table: q.table.clone(),
                     rows,
                     source,
@@ -583,11 +672,17 @@ impl<'a> TriggerBinder<'a> {
                 }))
             }
             Statement::Update(q) => {
+                let mut ctes = q.ctes.clone();
+                for cte in &mut ctes {
+                    cte.query = self.rewrite_get(&cte.query)?;
+                }
                 let mut assignments = Vec::with_capacity(q.assignments.len());
                 for (c, e) in &q.assignments {
                     assignments.push((c.clone(), self.rewrite_expr(e)?));
                 }
                 Ok(Statement::Update(UpdateQuery {
+                    with_recursive: q.with_recursive,
+                    ctes,
                     table: q.table.clone(),
                     allow_scan: q.allow_scan,
                     filter: self.rewrite_expr(&q.filter)?,
@@ -595,12 +690,20 @@ impl<'a> TriggerBinder<'a> {
                     returning: self.rewrite_select_items(&q.returning)?,
                 }))
             }
-            Statement::Delete(q) => Ok(Statement::Delete(DeleteQuery {
-                table: q.table.clone(),
-                allow_scan: q.allow_scan,
-                filter: self.rewrite_expr(&q.filter)?,
-                returning: self.rewrite_select_items(&q.returning)?,
-            })),
+            Statement::Delete(q) => {
+                let mut ctes = q.ctes.clone();
+                for cte in &mut ctes {
+                    cte.query = self.rewrite_get(&cte.query)?;
+                }
+                Ok(Statement::Delete(DeleteQuery {
+                    with_recursive: q.with_recursive,
+                    ctes,
+                    table: q.table.clone(),
+                    allow_scan: q.allow_scan,
+                    filter: self.rewrite_expr(&q.filter)?,
+                    returning: self.rewrite_select_items(&q.returning)?,
+                }))
+            }
             other => Ok(other.clone()),
         }
     }
@@ -651,7 +754,7 @@ impl Engine {
             for tr in matching {
                 if let Some(when_sql) = &tr.when_expr {
                     let parsed_when = cached_partial_where_expr(when_sql)?;
-                    let mut when_binder = TriggerBinder::new(old, new);
+                    let mut when_binder = TriggerBinder::new(tbl, old, new);
                     let bound_when = when_binder.rewrite_expr(&parsed_when)?;
                     let cond = eval_expr(&bound_when, None, &when_binder.params)?;
                     if !is_truthy(&cond) {
@@ -660,7 +763,7 @@ impl Engine {
                 }
                 for body_sql in &tr.body_statements {
                     let parsed_stmt = cached_trigger_stmt(body_sql)?;
-                    let mut binder = TriggerBinder::new(old, new);
+                    let mut binder = TriggerBinder::new(tbl, old, new);
                     let bound_stmt = binder.rewrite_stmt(&parsed_stmt)?;
                     let _ = self.execute_inner(session, &bound_stmt, &binder.params)?;
                 }

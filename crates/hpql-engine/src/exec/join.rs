@@ -372,7 +372,7 @@ impl Engine {
         {
             return Ok(None);
         }
-        let right = self.get_table(&session.database, &join.table)?;
+        let right = self.session_table(session, &session.database, &join.table)?;
         let pk = Self::pk_col(&right)?;
         let integer = |t: &ColumnType| {
             matches!(
@@ -403,7 +403,7 @@ impl Engine {
         if join.subquery.is_none()
             && let Some((_, right)) = self.join_equality(session, q, base, join)?
         {
-            let table = self.get_table(&session.database, &join.table)?;
+            let table = self.session_table(session, &session.database, &join.table)?;
             if let Some((access, _)) = lookup_any(&table, &right.name) {
                 let key = match access {
                     Lookup::Primary => "PRIMARY".into(),

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hpql_core::HpqlError;
 use hpql_storage::Transaction;
+use hpql_storage::vector::FlatVectorIndex;
 
+use crate::catalog::Catalog;
 use crate::locks::RowLockManager;
 
 #[derive(Debug)]
@@ -71,6 +73,8 @@ pub(crate) struct EngineSavepoint {
     pub untracked: std::collections::BTreeSet<String>,
     pub ordinals: BTreeMap<String, u64>,
     pub sequence_advances: BTreeMap<(String, String), i64>,
+    pub pending_catalog: Option<Catalog>,
+    pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
 }
 
 #[derive(Debug)]
@@ -84,6 +88,10 @@ pub(crate) struct ActiveTx {
     pub pinned: crate::exec::vector::Pinned,
     /// Deferred explicit-PK `AUTO_INCREMENT` high-water marks, applied only after commit succeeds.
     pub sequence_advances: BTreeMap<(String, String), i64>,
+    /// Transaction-local staged catalog when DDL runs inside an explicit transaction.
+    pub pending_catalog: Option<Catalog>,
+    /// Deferred vector index additions (`Some`) or removals (`None`) from transactional DDL.
+    pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
     pub savepoints: Vec<EngineSavepoint>,
     pub budget: Option<hpql_core::budget::Budget>,
     pub failed: bool,
@@ -106,6 +114,8 @@ impl ActiveTx {
             untracked: std::collections::BTreeSet::new(),
             ordinals: BTreeMap::new(),
             sequence_advances: BTreeMap::new(),
+            pending_catalog: None,
+            pending_vector_defs: BTreeMap::new(),
             savepoints: Vec::new(),
             budget: None,
             failed: false,

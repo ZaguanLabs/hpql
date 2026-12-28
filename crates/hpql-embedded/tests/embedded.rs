@@ -6139,3 +6139,449 @@ fn issue14_sqlite_compat_mode_fts5_pragmas_and_catalog() -> Result<(), Box<dyn s
     db.execute_sql("VACUUM", &params! {})?;
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_17_18_19_20_21_sqlite_parity_and_engine_features()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("issues_17_21.hpqldb");
+    let db = std::sync::Arc::new(OpenOptions::new().unencrypted().open(&db_path)?);
+
+    // --- Issue #18: backslash literals ('\'), inline -- and /* */ comments in DDL, unary +col ---
+    db.execute_sql_batch(
+        r"
+        CREATE TABLE paths (
+          id INTEGER PRIMARY KEY,
+          -- inline line comment inside CREATE TABLE
+          a INTEGER NOT NULL,
+          /* block comment inside CREATE TABLE */
+          b TEXT NOT NULL DEFAULT '\'
+        );
+        CREATE INDEX idx_paths_a_id ON paths (
+          -- comment inside CREATE INDEX
+          a ASC,
+          id ASC
+        );
+        ",
+    )?;
+    db.execute_sql(
+        r"INSERT INTO paths (id, a, b) VALUES (1, 10, 'C:\Users\alice\repo'), (2, 10, 'C:\temp\file');",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO paths (id, a) VALUES (3, 20);", &params! {})?;
+
+    // Backslash literal `'\'` replaces Windows path separators cleanly without unterminated string error
+    let norm = db.query_sql(
+        r"SELECT id, replace(b, '\', '/') AS p FROM paths WHERE id = 1",
+        &params! {},
+    )?;
+    assert_eq!(
+        norm.first().unwrap().get::<String>("p")?,
+        "C:/Users/alice/repo"
+    );
+    // Default `'\'` stored literally as a single backslash
+    let def_b = db.query_sql("SELECT b FROM paths WHERE id = 3", &params! {})?;
+    assert_eq!(def_b.first().unwrap().get::<String>("b")?, "\\");
+
+    // Unary `+col` parses cleanly as a no-op identity expression in WHERE and ORDER BY
+    let plus_rows = db.query_sql(
+        "SELECT id FROM paths WHERE +a = ? ORDER BY +id ASC",
+        &params! { "1" => 10_i64 },
+    )?;
+    let plus_ids: Vec<i64> = plus_rows
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(plus_ids, vec![1, 2]);
+
+    // --- Issue #17: Row-value tuple comparisons (a, id) > (?, ?) + composite index range plan ---
+    db.execute_sql(
+        "INSERT INTO paths (id, a, b) VALUES (4, 20, 'd'), (5, 30, 'e'), (6, 30, 'f');",
+        &params! {},
+    )?;
+    let explain_tuple = db.explain(
+        "GET paths WHERE (a, id) > ($1, $2) ORDER BY a ASC, id ASC LIMIT 3 SELECT id;",
+        &params! { "1" => 10_i64, "2" => 1_i64 },
+    )?;
+    assert!(
+        explain_tuple.contains("INDEX_RANGE_SCAN") && explain_tuple.contains("idx_paths_a_id"),
+        "expected composite index range scan for tuple keyset pagination, got: {explain_tuple}"
+    );
+    let keyset = db.query_sql(
+        "SELECT id FROM paths WHERE (a, id) > (?, ?) ORDER BY a ASC, id ASC LIMIT ?",
+        &params! { "1" => 10_i64, "2" => 1_i64, "3" => 3_i64 },
+    )?;
+    let keyset_ids: Vec<i64> = keyset.iter().map(|r| r.get::<i64>("id").unwrap()).collect();
+    assert_eq!(keyset_ids, vec![2, 3, 4]);
+
+    let keyset_le = db.query_sql(
+        "SELECT id FROM paths WHERE (a, id) <= (?, ?) ORDER BY a ASC, id ASC",
+        &params! { "1" => 20_i64, "2" => 3_i64 },
+    )?;
+    let le_ids: Vec<i64> = keyset_le
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(le_ids, vec![1, 2, 3]);
+
+    // Expressions inside tuples + = / != / 3-arity tuple
+    let eq_tup = db.query_sql(
+        "SELECT id FROM paths WHERE (COALESCE(a, 0), id, b) = (?, ?, ?)",
+        &params! { "1" => 30_i64, "2" => 5_i64, "3" => "e" },
+    )?;
+    assert_eq!(eq_tup.len(), 1);
+    assert_eq!(eq_tup.first().unwrap().get::<i64>("id")?, 5);
+    let neq_tup = db.query_sql(
+        "SELECT COUNT(*) AS c FROM paths WHERE (a, id) <> (?, ?)",
+        &params! { "1" => 30_i64, "2" => 5_i64 },
+    )?;
+    assert_eq!(neq_tup.first().unwrap().get::<i64>("c")?, 5);
+
+    // --- Issue #21: Parameterized LIMIT/OFFSET, INSERT INTO ... SELECT, writable CTEs ---
+    let paged_stmt = db.prepare_sql("SELECT id FROM paths ORDER BY id ASC LIMIT ? OFFSET ?")?;
+    let p1 = db.query_prepared_sql(&paged_stmt, &params! { "1" => 2_i64, "2" => 1_i64 })?;
+    let p1_ids: Vec<i64> = p1.iter().map(|r| r.get::<i64>("id").unwrap()).collect();
+    assert_eq!(p1_ids, vec![2, 3]);
+    let p2 = db.query_prepared_sql(&paged_stmt, &params! { "1" => 2_i64, "2" => 4_i64 })?;
+    let p2_ids: Vec<i64> = p2.iter().map(|r| r.get::<i64>("id").unwrap()).collect();
+    assert_eq!(p2_ids, vec![5, 6]);
+    // Native HPQL parameterized LIMIT/OFFSET
+    let hpql_lim =
+        db.prepare("GET paths SCAN ORDER BY id ASC LIMIT $lim OFFSET $off SELECT id;")?;
+    let p3 = db.query_prepared(&hpql_lim, &params! { "lim" => 2_i64, "off" => 2_i64 })?;
+    let p3_ids: Vec<i64> = p3.iter().map(|r| r.get::<i64>("id").unwrap()).collect();
+    assert_eq!(p3_ids, vec![3, 4]);
+
+    // INSERT [OR IGNORE] INTO ... SELECT ... [ON CONFLICT DO UPDATE]
+    db.execute_sql(
+        "CREATE TABLE paths_copy (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b TEXT NOT NULL);",
+        &params! {},
+    )?;
+    db.execute_sql(
+        "INSERT INTO paths_copy (id, a, b) SELECT id, a, b FROM paths WHERE a >= 20;",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS c FROM paths_copy", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        4
+    );
+    // INSERT OR IGNORE skips existing PKs and inserts new ones
+    db.execute_sql(
+        "INSERT OR IGNORE INTO paths_copy (id, a, b) SELECT id, a, b FROM paths;",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS c FROM paths_copy", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        6
+    );
+    // INSERT INTO ... SELECT ... ON CONFLICT DO UPDATE
+    db.execute_sql(
+        "INSERT INTO paths_copy (id, a, b) SELECT id, a + 100, b FROM paths WHERE id = 1
+         ON CONFLICT (id) DO UPDATE SET a = excluded.a;",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql("SELECT a FROM paths_copy WHERE id = 1", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("a")?,
+        110
+    );
+
+    // Writable CTEs: WITH cte AS (...) UPDATE / INSERT / DELETE
+    db.execute_sql(
+        "WITH targets AS (SELECT id FROM paths_copy WHERE a >= 30)
+         UPDATE paths_copy SET b = 'bumped' WHERE id IN (SELECT id FROM targets);",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT COUNT(*) AS c FROM paths_copy WHERE b = 'bumped'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("c")?,
+        3 // id=1 (a=110), id=5 (a=30), id=6 (a=30)
+    );
+    db.execute_sql(
+        "WITH src AS (SELECT id + 100 AS id, a, b FROM paths_copy WHERE id <= 2)
+         INSERT INTO paths_copy (id, a, b) SELECT id, a, b FROM src;",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS c FROM paths_copy", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        8
+    );
+    db.execute_sql(
+        "WITH doomed AS (SELECT id FROM paths_copy WHERE id > 100)
+         DELETE FROM paths_copy WHERE id IN (SELECT id FROM doomed);",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS c FROM paths_copy", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        6
+    );
+
+    // --- Issue #19: Transactional DDL + rollback + savepoint + DEFAULT CURRENT_TIMESTAMP + ALTER TABLE RENAME TO ---
+    // 1. Rollback discards DDL cleanly
+    {
+        let mut tx = db.begin_write_transaction_owned()?;
+        tx.execute_sql(
+            "CREATE TABLE rolled_back (id INTEGER PRIMARY KEY, v TEXT);",
+            &params! {},
+        )?;
+        tx.execute_sql(
+            "INSERT INTO rolled_back VALUES (1, 'ephemeral');",
+            &params! {},
+        )?;
+        assert_eq!(
+            tx.query_sql("SELECT v FROM rolled_back WHERE id = 1", &params! {})?
+                .first()
+                .unwrap()
+                .get::<String>("v")?,
+            "ephemeral"
+        );
+        tx.rollback()?;
+    }
+    assert!(
+        db.query_sql("SELECT * FROM rolled_back", &params! {})
+            .is_err()
+    );
+
+    // 2. Effect Migrator pattern inside a transaction: DEFAULT CURRENT_TIMESTAMP, DEFAULT (datetime('now')),
+    //    table rebuild + DROP old + ALTER TABLE new RENAME TO old + CREATE INDEX + savepoint rollback!
+    {
+        let mut tx = db.begin_write_transaction_owned()?;
+        tx.execute_sql(
+            "CREATE TABLE IF NOT EXISTS effect_sql_migrations (
+                migration_id INTEGER PRIMARY KEY NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                name VARCHAR(255) NOT NULL
+            );",
+            &params! {},
+        )?;
+        tx.execute_sql(
+            "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?);",
+            &params! { "1" => 1_i64, "2" => "001_init" },
+        )?;
+        // Savepoint rollback of DDL inside transaction
+        tx.savepoint("sp_ddl")?;
+        tx.execute_sql(
+            "CREATE TABLE temp_sp (id INTEGER PRIMARY KEY);",
+            &params! {},
+        )?;
+        tx.rollback_to_savepoint("sp_ddl")?;
+        tx.release_savepoint("sp_ddl")?;
+
+        // Table rebuild + RENAME TO inside transaction
+        tx.execute_sql(
+            "CREATE TABLE outbox_next (id TEXT PRIMARY KEY, payload TEXT NOT NULL);",
+            &params! {},
+        )?;
+        tx.execute_sql(
+            "INSERT INTO outbox_next (id, payload) VALUES ('e1', 'hello'), ('e2', 'world');",
+            &params! {},
+        )?;
+        tx.execute_sql("ALTER TABLE outbox_next RENAME TO outbox;", &params! {})?;
+        tx.execute_sql(
+            "CREATE INDEX idx_outbox_payload ON outbox (payload);",
+            &params! {},
+        )?;
+
+        // pragma_table_info inside tx sees uncommitted renamed table!
+        let cols_in_tx = tx.query_sql(
+            "SELECT name FROM pragma_table_info('outbox') ORDER BY cid",
+            &params! {},
+        )?;
+        let col_names: Vec<String> = cols_in_tx
+            .iter()
+            .map(|r| r.get::<String>("name").unwrap())
+            .collect();
+        assert_eq!(col_names, vec!["id", "payload"]);
+
+        tx.commit()?;
+    }
+
+    assert!(db.query_sql("SELECT * FROM temp_sp", &params! {}).is_err());
+    let mig = db.query_sql(
+        "SELECT migration_id, created_at, updated_at, name FROM effect_sql_migrations WHERE migration_id = 1",
+        &params! {},
+    )?;
+    assert_eq!(mig.first().unwrap().get::<String>("name")?, "001_init");
+    assert_eq!(mig.first().unwrap().get::<String>("created_at")?.len(), 19);
+    assert_eq!(mig.first().unwrap().get::<String>("updated_at")?.len(), 19);
+    assert_eq!(
+        db.query_sql("SELECT id FROM outbox WHERE payload = 'world'", &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("id")?,
+        "e2"
+    );
+
+    // --- Issue #20: pragma_* TVFs, trigger OLD.rowid/NEW.rowid, FTS5 'delete-all' & 'rebuild' ---
+    let p_cols = db.query_sql(
+        "SELECT name FROM pragma_table_info('effect_sql_migrations') WHERE pk > 0",
+        &params! {},
+    )?;
+    assert_eq!(
+        p_cols.first().unwrap().get::<String>("name")?,
+        "migration_id"
+    );
+    let p_param_cols = db.query_sql(
+        "SELECT COUNT(*) AS c FROM pragma_table_info(?)",
+        &params! { "1" => "effect_sql_migrations" },
+    )?;
+    assert_eq!(p_param_cols.first().unwrap().get::<i64>("c")?, 4);
+
+    let p_dblist = db.query_sql("SELECT name FROM pragma_database_list", &params! {})?;
+    assert_eq!(p_dblist.first().unwrap().get::<String>("name")?, "main");
+
+    let p_size = db.query_sql(
+        "SELECT (SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size) AS db_bytes,
+                (SELECT freelist_count FROM pragma_freelist_count) AS fl",
+        &params! {},
+    )?;
+    assert!(p_size.first().unwrap().get::<i64>("db_bytes")? >= 4096);
+    assert_eq!(p_size.first().unwrap().get::<i64>("fl")?, 0);
+
+    // Trigger OLD.rowid / NEW.rowid on TEXT PRIMARY KEY table syncing FTS5
+    db.execute_sql_batch(
+        "
+        CREATE TABLE messages (
+          message_id TEXT PRIMARY KEY,
+          body TEXT NOT NULL,
+          streaming INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE VIRTUAL TABLE messages_fts USING fts5(body, tokenize='trigram');
+        CREATE TRIGGER tr_msg_ins AFTER INSERT ON messages WHEN NEW.streaming = 0 BEGIN
+          INSERT INTO messages_fts (rowid, body) VALUES (NEW.rowid, NEW.body);
+        END;
+        CREATE TRIGGER tr_msg_del AFTER DELETE ON messages WHEN OLD.streaming = 0 BEGIN
+          DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+        END;
+        CREATE TRIGGER tr_msg_upd AFTER UPDATE OF body ON messages WHEN NEW.streaming = 0 BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', OLD.rowid, OLD.body);
+          INSERT INTO messages_fts (rowid, body) VALUES (NEW.rowid, NEW.body);
+        END;
+        ",
+    )?;
+    db.execute_sql(
+        "INSERT INTO messages (message_id, body, streaming) VALUES ('m1', 'alpha_keyset_token', 0), ('m2', 'beta_streaming_draft', 1);",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?",
+            &params! { "1" => "keyset_tok", "2" => 5_i64 },
+        )?
+        .len(),
+        1
+    );
+    // Update fires OLD.rowid 'delete' + NEW.rowid insert
+    db.execute_sql(
+        "UPDATE messages SET body = 'gamma_reindexed_token' WHERE message_id = 'm1';",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ?",
+            &params! { "1" => "keyset_tok" },
+        )?
+        .len(),
+        0
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ?",
+            &params! { "1" => "reindexed_tok" },
+        )?
+        .len(),
+        1
+    );
+    // Delete fires tr_msg_del using OLD.rowid
+    db.execute_sql("DELETE FROM messages WHERE message_id = 'm1';", &params! {})?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ?",
+            &params! { "1" => "reindexed_tok" },
+        )?
+        .len(),
+        0
+    );
+
+    // FTS5 'rebuild' and 'delete-all' special maintenance commands
+    db.execute_sql(
+        "INSERT INTO messages_fts (rowid, body) VALUES (101, 'first_rebuild_doc'), (102, 'second_rebuild_doc');",
+        &params! {},
+    )?;
+    db.execute_sql(
+        "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ?",
+            &params! { "1" => "rebuild_doc" },
+        )?
+        .len(),
+        2
+    );
+    db.execute_sql(
+        "INSERT INTO messages_fts(messages_fts) VALUES ('delete-all');",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH ?",
+            &params! { "1" => "rebuild_doc" },
+        )?
+        .len(),
+        0
+    );
+    assert_eq!(
+        db.query_sql("SELECT COUNT(*) AS c FROM messages_fts", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        0
+    );
+
+    // Persistence across close & reopen (transactional DDL + rename + defaults survived!)
+    drop(db);
+    let reopened = OpenOptions::new().unencrypted().open(&db_path)?;
+    assert_eq!(
+        reopened
+            .query_sql("SELECT id FROM outbox WHERE payload = 'hello'", &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("id")?,
+        "e1"
+    );
+    assert_eq!(
+        reopened
+            .query_sql(
+                "SELECT COUNT(*) AS c FROM effect_sql_migrations",
+                &params! {}
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("c")?,
+        1
+    );
+    Ok(())
+}

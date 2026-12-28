@@ -137,6 +137,8 @@ pub enum AlterAction {
     AddVectorIndex(VectorIndexDef),
     DropColumn(String),
     DropIndex(String),
+    RenameTable(String),
+    RenameColumn(String, String),
 }
 
 /// Column reference (`col` or `table_alias.col`).
@@ -277,13 +279,17 @@ pub struct GetQuery {
     pub order_by: Vec<OrderItem>,
     pub after: Option<CursorSpec>,
     pub limit: Option<usize>,
+    pub limit_expr: Option<Expr>,
     pub offset: Option<usize>,
+    pub offset_expr: Option<Expr>,
     pub for_update: bool,
     pub select: Vec<SelectItem>,
     pub set_ops: Vec<SetOpBranch>,
     pub set_order_by: Vec<OrderItem>,
     pub set_limit: Option<usize>,
+    pub set_limit_expr: Option<Expr>,
     pub set_offset: Option<usize>,
+    pub set_offset_expr: Option<Expr>,
 }
 
 /// Conflict resolution strategy for `PUT ... ON CONFLICT`.
@@ -303,6 +309,8 @@ pub struct OnConflict {
 /// `PUT` (insert / upsert) statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PutQuery {
+    pub with_recursive: bool,
+    pub ctes: Vec<CteDef>,
     pub table: String,
     pub rows: Vec<Vec<(String, Expr)>>,
     /// An alternative to literal rows. The query runs in the write transaction.
@@ -314,6 +322,8 @@ pub struct PutQuery {
 /// `UPDATE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateQuery {
+    pub with_recursive: bool,
+    pub ctes: Vec<CteDef>,
     pub table: String,
     pub allow_scan: bool,
     pub filter: Expr,
@@ -324,6 +334,8 @@ pub struct UpdateQuery {
 /// `DELETE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteQuery {
+    pub with_recursive: bool,
+    pub ctes: Vec<CteDef>,
     pub table: String,
     pub allow_scan: bool,
     pub filter: Expr,

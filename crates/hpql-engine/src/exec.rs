@@ -143,6 +143,16 @@ impl Session {
         self.tx.is_some()
     }
 
+    pub(crate) fn has_pending_catalog(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.pending_catalog.is_some())
+    }
+
+    pub(crate) fn pending_catalog(&self) -> Option<&Catalog> {
+        self.tx.as_ref().and_then(|tx| tx.pending_catalog.as_ref())
+    }
+
     fn view<'a>(&'a self, engine: &'a Engine) -> &'a dyn ReadView {
         match (&self.tx, &self.snapshot) {
             (Some(tx), _) => &tx.data,
@@ -1334,6 +1344,15 @@ impl Engine {
     // invalidate concurrent sessions without blocking on row locks.
     fn authorize(&self, session: &Session, stmt: &Statement) -> Result<(), HpqlError> {
         if let Some(identity) = &session.identity {
+            if let Some(pending) = session.pending_catalog() {
+                Access {
+                    catalog: pending,
+                    user: identity.current(pending)?,
+                    db: &session.database,
+                }
+                .check(stmt)?;
+                return Ok(());
+            }
             let cat = self
                 .catalog
                 .read()
@@ -1346,6 +1365,100 @@ impl Engine {
             .check(stmt)?;
         }
         Ok(())
+    }
+
+    /// Clears all rows, secondary index entries, and full-text postings for `table`
+    /// (used by `SQLite` FTS5 `'delete-all'` commands). Works both inside and outside transactions.
+    pub fn fts_delete_all(&self, session: &mut Session, table: &str) -> Result<(), HpqlError> {
+        let db = session.database.clone();
+        let tbl = self.session_table(session, &db, table)?;
+        if session.in_transaction() {
+            let mut ops = Vec::new();
+            let tx = session.writer()?;
+            Self::stage_purge_in_tx(&tx.data, &tx.data, &db, &tbl, &mut ops)?;
+            tx.data.stage(ops)?;
+            return Ok(());
+        }
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            let mut ops = Vec::new();
+            Self::stage_purge_in_tx(&tx, tx.snapshot(), &db, &tbl, &mut ops)?;
+            tx.stage(ops)?;
+            match self.storage.commit(tx) {
+                Ok(()) => return Ok(()),
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(HpqlError::TransactionConflict)
+    }
+
+    /// Rebuilds all `FULLTEXT INDEX` postings on `table` from its current table rows
+    /// (used by `SQLite` FTS5 `'rebuild'` commands). Works both inside and outside transactions.
+    pub fn fts_rebuild(&self, session: &mut Session, table: &str) -> Result<(), HpqlError> {
+        let db = session.database.clone();
+        let tbl = self.session_table(session, &db, table)?;
+        if tbl.fulltext_indexes.is_empty() {
+            return Ok(());
+        }
+        let pk_col = Self::pk_col(&tbl)?;
+        let data_tbl = Self::data_table_name(&db, &tbl.name);
+
+        let build_ops = |tx: &hpql_storage::Transaction,
+                         view: &dyn ReadView|
+         -> Result<Vec<BatchOp>, HpqlError> {
+            let mut ops = Vec::new();
+            tx.watch_prefix(&data_tbl, &[])?;
+            for fidx in &tbl.fulltext_indexes {
+                let fts_tbl = fts::fts_table_name(&db, &tbl.name, &fidx.name);
+                tx.watch_prefix(&fts_tbl, &[])?;
+                Self::stage_clear(view, &fts_tbl, &mut ops)?;
+            }
+            let now = now_micros();
+            view.visit(&data_tbl, &mut |_key, raw| {
+                let row = decode_row_for_table(&tbl, raw)?;
+                if !Self::is_expired(&tbl, &row, now)
+                    && let Some(pk_val) = row.get(&pk_col.name)
+                {
+                    fts::emit_fts_put_ops_map(&db, &tbl, pk_val, &row, None, &mut ops);
+                }
+                Ok(())
+            })?;
+            Ok(ops)
+        };
+
+        if session.in_transaction() {
+            let tx = session.writer()?;
+            let ops = build_ops(&tx.data, &tx.data)?;
+            tx.data.stage(ops)?;
+            return Ok(());
+        }
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            let ops = build_ops(&tx, tx.snapshot())?;
+            tx.stage(ops)?;
+            match self.storage.commit(tx) {
+                Ok(()) => return Ok(()),
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(HpqlError::TransactionConflict)
+    }
+
+    /// Returns the effective [`Catalog`] snapshot visible to `session`, including any uncommitted
+    /// transactional DDL staged inside `session`'s active transaction.
+    pub fn session_catalog_snapshot(&self, session: &Session) -> Result<Catalog, HpqlError> {
+        if let Some(pending) = session.pending_catalog() {
+            return Ok(pending.clone());
+        }
+        self.catalog_snapshot()
     }
 
     /// Parses and executes a single HPQL statement string.
@@ -1453,6 +1566,8 @@ impl Engine {
             untracked: tx.untracked.clone(),
             ordinals: tx.ordinals.clone(),
             sequence_advances: tx.sequence_advances.clone(),
+            pending_catalog: tx.pending_catalog.clone(),
+            pending_vector_defs: tx.pending_vector_defs.clone(),
         });
         tx.first_statement = false;
         Ok(())
@@ -1521,6 +1636,8 @@ impl Engine {
         tx.untracked.clone_from(&sp.untracked);
         tx.ordinals.clone_from(&sp.ordinals);
         tx.sequence_advances.clone_from(&sp.sequence_advances);
+        tx.pending_catalog.clone_from(&sp.pending_catalog);
+        tx.pending_vector_defs.clone_from(&sp.pending_vector_defs);
         tx.savepoints.truncate(pos + 1);
         tx.failed = false;
         Ok(())
@@ -1549,6 +1666,9 @@ impl Engine {
             return Ok(QueryResult::Message("TX ROLLBACK".into()));
         }
         if is_ddl_or_admin(stmt) {
+            if session.in_transaction() && is_transactional_ddl(stmt) {
+                return self.execute_in_tx(session, stmt, params, true, false);
+            }
             return self.execute_ddl(session, stmt, params);
         }
         if matches!(stmt, Begin) {
@@ -1877,12 +1997,84 @@ impl Engine {
         Ok(ActiveTx::new(data, locks, expected_gen, pinned))
     }
 
-    fn commit(&self, tx: ActiveTx) -> Result<(), HpqlError> {
+    #[allow(clippy::too_many_lines)]
+    fn commit(&self, mut tx: ActiveTx) -> Result<(), HpqlError> {
         charge(0, 0)?;
         if tx.failed {
             return Err(HpqlError::TransactionState(
                 "failed transaction rolled back",
             ));
+        }
+        if let Some(mut next_cat) = tx.pending_catalog.take() {
+            let _ddl = self
+                .ddl_mu
+                .lock()
+                .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            if tx.generation != self.schema_generation.load(Ordering::Acquire) {
+                return Err(HpqlError::TransactionConflict);
+            }
+            // Fold deferred explicit-PK sequence advances directly into the staged catalog.
+            for ((db, table), id) in &tx.sequence_advances {
+                if let Some(db_meta) = next_cat.databases.get_mut(db)
+                    && db_meta.tables.contains_key(table)
+                {
+                    let entry = db_meta.sequences.entry(table.clone()).or_insert(0);
+                    if *id > *entry {
+                        *entry = *id;
+                    }
+                }
+            }
+            let next_gen = tx.generation + 1;
+            next_cat.stage_in_tx(&mut tx.data, Some(next_gen))?;
+            drop(tx.pinned);
+            let writing = tx.data.has_writes();
+            if writing {
+                self.scopes
+                    .lock()
+                    .map_err(vector::poisoned)?
+                    .start_write(&tx.data);
+            }
+            let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
+            let publish_res = self.publish(tx.data, tx.vectors);
+            if writing {
+                self.scopes.lock().map_err(vector::poisoned)?.end_write();
+            }
+            publish_res?;
+            if !tx.pending_vector_defs.is_empty() {
+                let mut vecs = self
+                    .vectors
+                    .write()
+                    .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                for (key, maybe_idx) in tx.pending_vector_defs {
+                    if let Some(idx) = maybe_idx {
+                        vecs.insert(key, idx);
+                    } else {
+                        vecs.remove(&key);
+                    }
+                }
+            }
+            let has_fks = next_cat.databases.values().any(|db| {
+                db.tables
+                    .values()
+                    .any(|t| t.columns.iter().any(|c| c.foreign_key.is_some()))
+            });
+            self.any_foreign_keys.store(has_fks, Ordering::Release);
+            let dbs: Vec<String> = next_cat.databases.keys().cloned().collect();
+            *cat = next_cat;
+            self.schema_generation.store(next_gen, Ordering::Release);
+            for db in &dbs {
+                self.invalidate_table_cache(db, None);
+            }
+            drop(seq_guard);
+            drop(cat);
+            for db in &dbs {
+                self.sequences.invalidate(db, None);
+            }
+            return Ok(());
         }
         if tx.generation != self.schema_generation.load(Ordering::Acquire) {
             return Err(HpqlError::TransactionConflict);
@@ -2565,6 +2757,44 @@ impl Engine {
         }
     }
 
+    pub(super) fn session_table(
+        &self,
+        session: &Session,
+        db: &str,
+        table: &str,
+    ) -> Result<Arc<TableDef>, HpqlError> {
+        if let Some(pending) = session.pending_catalog() {
+            let db_meta = pending
+                .databases
+                .get(db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
+                HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
+            })?;
+            return Ok(Arc::new(tbl));
+        }
+        self.get_table(db, table)
+    }
+
+    fn get_table_in_cat(
+        &self,
+        cat: Option<&Catalog>,
+        db: &str,
+        table: &str,
+    ) -> Result<Arc<TableDef>, HpqlError> {
+        if let Some(pending) = cat {
+            let db_meta = pending
+                .databases
+                .get(db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
+                HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
+            })?;
+            return Ok(Arc::new(tbl));
+        }
+        self.get_table(db, table)
+    }
+
     fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
         let seq_before = self.quiescent_seq()?;
         if let Ok(cache) = self.table_cache.read()
@@ -2741,13 +2971,14 @@ impl Engine {
     // conflicts cleanly and triggers a DDL retry rather than losing writes.
     fn stage_purge_in_tx(
         tx: &hpql_storage::Transaction,
+        view: &dyn ReadView,
         db: &str,
         tbl: &TableDef,
         ops: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
         let mut purge = |table: String| -> Result<(), HpqlError> {
             tx.watch_prefix(&table, &[])?;
-            Self::stage_clear(tx.snapshot(), &table, ops)
+            Self::stage_clear(view, &table, ops)
         };
         purge(Self::data_table_name(db, &tbl.name))?;
         purge(changes::name(db, &tbl.name))?;
@@ -2756,6 +2987,73 @@ impl Engine {
         }
         for fidx in &tbl.fulltext_indexes {
             purge(fts::fts_table_name(db, &tbl.name, &fidx.name))?;
+        }
+        Ok(())
+    }
+
+    fn stage_move_table(
+        tx: &hpql_storage::Transaction,
+        view: &dyn ReadView,
+        src: &str,
+        dst: &str,
+        ops: &mut Vec<BatchOp>,
+    ) -> Result<(), HpqlError> {
+        tx.watch_prefix(src, &[])?;
+        tx.watch_prefix(dst, &[])?;
+        view.visit(src, &mut |key, val| {
+            charge(128 + key.len() + val.len() + src.len() + dst.len(), 1)?;
+            ops.push(BatchOp::Put {
+                table: dst.to_owned(),
+                key: key.to_vec(),
+                value: val.to_vec(),
+            });
+            ops.push(BatchOp::Delete {
+                table: src.to_owned(),
+                key: key.to_vec(),
+            });
+            Ok(())
+        })
+    }
+
+    fn stage_rename_in_tx(
+        tx: &hpql_storage::Transaction,
+        view: &dyn ReadView,
+        db: &str,
+        tbl: &TableDef,
+        new_name: &str,
+        ops: &mut Vec<BatchOp>,
+    ) -> Result<(), HpqlError> {
+        Self::stage_move_table(
+            tx,
+            view,
+            &Self::data_table_name(db, &tbl.name),
+            &Self::data_table_name(db, new_name),
+            ops,
+        )?;
+        Self::stage_move_table(
+            tx,
+            view,
+            &changes::name(db, &tbl.name),
+            &changes::name(db, new_name),
+            ops,
+        )?;
+        for idx in Self::all_indexes(tbl) {
+            Self::stage_move_table(
+                tx,
+                view,
+                &Self::idx_table_name(db, &tbl.name, &idx.name),
+                &Self::idx_table_name(db, new_name, &idx.name),
+                ops,
+            )?;
+        }
+        for fidx in &tbl.fulltext_indexes {
+            Self::stage_move_table(
+                tx,
+                view,
+                &fts::fts_table_name(db, &tbl.name, &fidx.name),
+                &fts::fts_table_name(db, new_name, &fidx.name),
+                ops,
+            )?;
         }
         Ok(())
     }
@@ -2818,7 +3116,7 @@ impl Engine {
             let mut tx = self.storage.begin_transaction()?;
             let mut ops = Vec::new();
             for tbl in &tables {
-                Self::stage_purge_in_tx(&tx, name, tbl, &mut ops)?;
+                Self::stage_purge_in_tx(&tx, tx.snapshot(), name, tbl, &mut ops)?;
             }
             tx.stage(ops)?;
             let mut cat = self
@@ -2895,10 +3193,7 @@ impl Engine {
     }
 
     fn exec_show_tables(&self, session: &Session) -> Result<QueryResult, HpqlError> {
-        let cat = self
-            .catalog
-            .read()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let cat = self.session_catalog_snapshot(session)?;
         let db = cat.databases.get(&session.database).ok_or_else(|| {
             HpqlError::Storage(format!("database `{}` does not exist", session.database))
         })?;
@@ -2950,7 +3245,7 @@ impl Engine {
     }
 
     fn exec_show_indexes(&self, session: &Session, table: &str) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, table)?;
+        let tbl = self.session_table(session, &session.database, table)?;
         let mut rows = Vec::new();
         for idx in Self::all_indexes(&tbl) {
             let cols = idx
@@ -2986,7 +3281,7 @@ impl Engine {
     }
 
     fn exec_show_columns(&self, session: &Session, table: &str) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, table)?;
+        let tbl = self.session_table(session, &session.database, table)?;
         let rows = tbl
             .columns
             .iter()
@@ -3300,7 +3595,7 @@ impl Engine {
 
     fn exec_create_table(
         &self,
-        session: &Session,
+        session: &mut Session,
         table: &TableDef,
         if_not_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
@@ -3310,6 +3605,42 @@ impl Engine {
         for vidx in &table.vector_indexes {
             let index = Self::build_vector_index(table, &vidx.column, vidx.metric, &[])?;
             new_vectors.push((vidx.column.clone(), index));
+        }
+
+        if session.in_transaction() {
+            let db_name = session.database.clone();
+            let mut next = self.session_catalog_snapshot(session)?;
+            let db = next.databases.get(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            if db.tables.contains_key(&table.name) {
+                if if_not_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TABLE `{}` already exists",
+                        table.name
+                    )));
+                }
+                return Err(HpqlError::Storage(format!(
+                    "table `{}` already exists",
+                    table.name
+                )));
+            }
+            Self::validate_table_fks(db, table)?;
+            next.databases
+                .get_mut(&db_name)
+                .expect("database checked above")
+                .tables
+                .insert(table.name.clone(), table.clone());
+            let tx = session.writer()?;
+            tx.pending_catalog = Some(next);
+            for (column, index) in new_vectors {
+                tx.pending_vector_defs
+                    .insert((db_name.clone(), table.name.clone(), column), Some(index));
+            }
+            return Ok(QueryResult::Message(format!(
+                "CREATED TABLE `{}`",
+                table.name
+            )));
         }
 
         let mut cat = self
@@ -3362,13 +3693,208 @@ impl Engine {
         )))
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn exec_rename_table(
+        &self,
+        session: &mut Session,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<QueryResult, HpqlError> {
+        Self::validate_storage_name(new_name)?;
+        if old_name == new_name {
+            return Ok(QueryResult::Message(format!(
+                "RENAMED TABLE `{old_name}` TO `{new_name}`"
+            )));
+        }
+        let db_name = session.database.clone();
+
+        if session.in_transaction() {
+            let mut next = self.session_catalog_snapshot(session)?;
+            let db_meta = next.databases.get_mut(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            if db_meta.tables.contains_key(new_name) {
+                return Err(HpqlError::Storage(format!(
+                    "table `{new_name}` already exists"
+                )));
+            }
+            let old_tbl = db_meta
+                .tables
+                .remove(old_name)
+                .ok_or_else(|| HpqlError::Storage(format!("table `{old_name}` does not exist")))?;
+            let mut renamed_tbl = old_tbl.clone();
+            new_name.clone_into(&mut renamed_tbl.name);
+            for tr in &mut renamed_tbl.triggers {
+                new_name.clone_into(&mut tr.table);
+            }
+            db_meta.tables.insert(new_name.to_owned(), renamed_tbl);
+            if let Some(seq) = db_meta.sequences.remove(old_name) {
+                db_meta.sequences.insert(new_name.to_owned(), seq);
+            }
+            for other in db_meta.tables.values_mut() {
+                for col in &mut other.columns {
+                    if let Some(fk) = &mut col.foreign_key
+                        && fk.target_table == old_name
+                    {
+                        new_name.clone_into(&mut fk.target_table);
+                    }
+                }
+            }
+            let mut ops = Vec::new();
+            {
+                let tx = session.writer()?;
+                Self::stage_rename_in_tx(
+                    &tx.data, &tx.data, &db_name, &old_tbl, new_name, &mut ops,
+                )?;
+                tx.data.stage(ops)?;
+                if let Some(adv) = tx
+                    .sequence_advances
+                    .remove(&(db_name.clone(), old_name.to_owned()))
+                {
+                    tx.sequence_advances
+                        .insert((db_name.clone(), new_name.to_owned()), adv);
+                }
+                let old_vec_entries: Vec<_> = tx
+                    .vectors
+                    .keys()
+                    .filter(|(d, t, _, _)| d == &db_name && t == old_name)
+                    .cloned()
+                    .collect();
+                for k in old_vec_entries {
+                    if let Some(v) = tx.vectors.remove(&k) {
+                        tx.vectors.insert((k.0, new_name.to_owned(), k.2, k.3), v);
+                    }
+                }
+                if !old_tbl.vector_indexes.is_empty() {
+                    let live_vecs = self
+                        .vectors
+                        .read()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                    for vidx in &old_tbl.vector_indexes {
+                        let old_key = (db_name.clone(), old_name.to_owned(), vidx.column.clone());
+                        let new_key = (db_name.clone(), new_name.to_owned(), vidx.column.clone());
+                        let existing = tx
+                            .pending_vector_defs
+                            .remove(&old_key)
+                            .flatten()
+                            .or_else(|| live_vecs.get(&old_key).cloned());
+                        tx.pending_vector_defs.insert(old_key, None);
+                        if let Some(idx) = existing {
+                            tx.pending_vector_defs.insert(new_key, Some(idx));
+                        }
+                    }
+                }
+                tx.pending_catalog = Some(next);
+            }
+            return Ok(QueryResult::Message(format!(
+                "RENAMED TABLE `{old_name}` TO `{new_name}`"
+            )));
+        }
+
+        let old_tbl = (*self.get_table(&db_name, old_name)?).clone();
+        for attempt in 0..8u64 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+            }
+            let mut tx = self.storage.begin_transaction()?;
+            let mut ops = Vec::new();
+            Self::stage_rename_in_tx(&tx, tx.snapshot(), &db_name, &old_tbl, new_name, &mut ops)?;
+            tx.stage(ops)?;
+            let mut cat = self
+                .catalog
+                .write()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let mut next = cat.clone();
+            let db_meta = next.databases.get_mut(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            if db_meta.tables.contains_key(new_name) {
+                return Err(HpqlError::Storage(format!(
+                    "table `{new_name}` already exists"
+                )));
+            }
+            let mut renamed_tbl = db_meta
+                .tables
+                .remove(old_name)
+                .ok_or_else(|| HpqlError::Storage(format!("table `{old_name}` does not exist")))?;
+            new_name.clone_into(&mut renamed_tbl.name);
+            for tr in &mut renamed_tbl.triggers {
+                new_name.clone_into(&mut tr.table);
+            }
+            db_meta.tables.insert(new_name.to_owned(), renamed_tbl);
+            if let Some(seq) = db_meta.sequences.remove(old_name) {
+                db_meta.sequences.insert(new_name.to_owned(), seq);
+            }
+            for other in db_meta.tables.values_mut() {
+                for col in &mut other.columns {
+                    if let Some(fk) = &mut col.foreign_key
+                        && fk.target_table == old_name
+                    {
+                        new_name.clone_into(&mut fk.target_table);
+                    }
+                }
+            }
+            let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
+            next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
+            match self.storage.commit(tx) {
+                Ok(()) => {
+                    *cat = next;
+                    self.schema_generation.store(next_gen, Ordering::Release);
+                    self.invalidate_table_cache(&db_name, None);
+                    if !old_tbl.vector_indexes.is_empty() {
+                        let mut vecs = self
+                            .vectors
+                            .write()
+                            .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                        for vidx in &old_tbl.vector_indexes {
+                            if let Some(idx) = vecs.remove(&(
+                                db_name.clone(),
+                                old_name.to_owned(),
+                                vidx.column.clone(),
+                            )) {
+                                vecs.insert(
+                                    (db_name.clone(), new_name.to_owned(), vidx.column.clone()),
+                                    idx,
+                                );
+                            }
+                        }
+                    }
+                    drop(seq_guard);
+                    drop(cat);
+                    self.sequences.invalidate(&db_name, Some(old_name));
+                    self.sequences.invalidate(&db_name, Some(new_name));
+                    return Ok(QueryResult::Message(format!(
+                        "RENAMED TABLE `{old_name}` TO `{new_name}`"
+                    )));
+                }
+                Err(HpqlError::TransactionConflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(HpqlError::TransactionConflict)
+    }
+
     fn exec_alter_table(
         &self,
-        session: &Session,
+        session: &mut Session,
         table_name: &str,
         actions: &[AlterAction],
     ) -> Result<QueryResult, HpqlError> {
-        let old_tbl = (*self.get_table(&session.database, table_name)?).clone();
+        if let [AlterAction::RenameTable(new_name)] = actions {
+            return self.exec_rename_table(session, table_name, new_name);
+        }
+        if actions
+            .iter()
+            .any(|a| matches!(a, AlterAction::RenameTable(_)))
+        {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "ALTER TABLE RENAME TO cannot be combined with other ALTER actions"
+                    .to_owned(),
+            });
+        }
+        let old_tbl = (*self.session_table(session, &session.database, table_name)?).clone();
         let mut tbl = old_tbl.clone();
         let mut plan = AlterPlan::default();
 
@@ -3377,26 +3903,47 @@ impl Engine {
         }
 
         Self::validate_table(&tbl)?;
-        self.verify_alter_fks(&session.database, table_name, &tbl, &plan.dropped_cols)?;
+        self.verify_alter_fks(
+            session,
+            &session.database,
+            table_name,
+            &tbl,
+            &plan.dropped_cols,
+        )?;
         if !plan.dropped_cols.is_empty() {
             self.check_tracking(&session.database, table_name, &plan.dropped_cols)?;
         }
 
-        self.publish_alter(
-            &session.database,
-            &old_tbl,
-            &tbl,
-            &plan.changed_indexes,
-            &plan.backfill,
-            plan.non_null_no_default.as_deref(),
-            plan.rebuild_vectors
-                || (!tbl.vector_indexes.is_empty() && old_tbl.columns != tbl.columns),
-        )?;
+        let rebuild_vectors = plan.rebuild_vectors
+            || (!tbl.vector_indexes.is_empty() && old_tbl.columns != tbl.columns);
+
+        if session.in_transaction() {
+            self.stage_alter_in_active_tx(
+                session,
+                &old_tbl,
+                &tbl,
+                &plan.changed_indexes,
+                &plan.backfill,
+                plan.non_null_no_default.as_deref(),
+                rebuild_vectors,
+            )?;
+        } else {
+            self.publish_alter(
+                &session.database,
+                &old_tbl,
+                &tbl,
+                &plan.changed_indexes,
+                &plan.backfill,
+                plan.non_null_no_default.as_deref(),
+                rebuild_vectors,
+            )?;
+        }
         Ok(QueryResult::Message(format!(
             "ALTERED TABLE `{table_name}`"
         )))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_alter_action(
         table_name: &str,
         tbl: &mut TableDef,
@@ -3477,6 +4024,56 @@ impl Engine {
                     )));
                 }
             }
+            AlterAction::RenameColumn(old_col, new_col) => {
+                Self::validate_storage_name(new_col)?;
+                if tbl.columns.iter().any(|c| &c.name == new_col) {
+                    return Err(HpqlError::Storage(format!(
+                        "column `{new_col}` already exists on `{table_name}`"
+                    )));
+                }
+                let col = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| &c.name == old_col)
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "column `{old_col}` does not exist on `{table_name}`"
+                        ))
+                    })?;
+                col.name.clone_from(new_col);
+                for pk in &mut tbl.primary_key_columns {
+                    if pk == old_col {
+                        pk.clone_from(new_col);
+                    }
+                }
+                for idx in &mut tbl.indexes {
+                    for (c, _) in &mut idx.columns {
+                        if c == old_col {
+                            c.clone_from(new_col);
+                        }
+                    }
+                    for inc in &mut idx.include {
+                        if inc == old_col {
+                            inc.clone_from(new_col);
+                        }
+                    }
+                }
+                for vidx in &mut tbl.vector_indexes {
+                    if &vidx.column == old_col {
+                        vidx.column.clone_from(new_col);
+                    }
+                }
+                for fidx in &mut tbl.fulltext_indexes {
+                    for (c, _) in &mut fidx.columns {
+                        if c == old_col {
+                            c.clone_from(new_col);
+                        }
+                    }
+                }
+                if tbl.ttl_column.as_deref() == Some(old_col.as_str()) {
+                    tbl.ttl_column = Some(new_col.clone());
+                }
+            }
             _ => {
                 return Err(HpqlError::Syntax {
                     offset: 0,
@@ -3489,15 +4086,13 @@ impl Engine {
 
     fn verify_alter_fks(
         &self,
+        session: &Session,
         db: &str,
         table_name: &str,
         tbl: &TableDef,
         dropped_cols: &BTreeSet<String>,
     ) -> Result<(), HpqlError> {
-        let cat = self
-            .catalog
-            .read()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let cat = self.session_catalog_snapshot(session)?;
         let db_meta = cat
             .databases
             .get(db)
@@ -3526,7 +4121,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn stage_alter_rows(
         &self,
-        tx: &hpql_storage::Transaction,
+        view: &dyn ReadView,
+        cat_override: Option<&Catalog>,
         db: &str,
         old: &TableDef,
         tbl: &TableDef,
@@ -3538,7 +4134,7 @@ impl Engine {
         let data = Self::data_table_name(db, &tbl.name);
         let mut seen_unique = BTreeSet::new();
         let has_fk_backfill = backfill.values().flatten().any(|c| c.foreign_key.is_some());
-        tx.snapshot().visit(&data, &mut |key, raw| {
+        view.visit(&data, &mut |key, raw| {
             let mut row = decode_row_for_table(old, raw)?;
             if !backfill.is_empty() {
                 for (field, col) in backfill {
@@ -3549,7 +4145,7 @@ impl Engine {
                     }
                 }
                 if has_fk_backfill {
-                    self.verify_foreign_keys(tx, db, tbl, &row)?;
+                    self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &row)?;
                 }
                 let value = encode_row_for_table(tbl, &row)?;
                 charge(96 + key.len() + value.len(), 1)?;
@@ -3597,6 +4193,87 @@ impl Engine {
             }
             Ok(())
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_alter_in_active_tx(
+        &self,
+        session: &mut Session,
+        old: &TableDef,
+        tbl: &TableDef,
+        changed_indexes: &BTreeSet<String>,
+        backfill: &BTreeMap<String, Option<ColumnDef>>,
+        non_null_no_default: Option<&str>,
+        rebuild_vectors: bool,
+    ) -> Result<(), HpqlError> {
+        let db = session.database.clone();
+        let name = tbl.name.clone();
+        let data = Self::data_table_name(&db, &name);
+        let mut new_indexes = Self::all_indexes(tbl);
+        new_indexes.retain(|idx| changed_indexes.contains(&idx.name));
+        let needs_row_scan = !backfill.is_empty() || !new_indexes.is_empty() || rebuild_vectors;
+
+        let mut additions = Vec::new();
+        if rebuild_vectors {
+            for index in &tbl.vector_indexes {
+                additions.push((
+                    index.column.clone(),
+                    Self::build_vector_index(tbl, &index.column, index.metric, &[])?,
+                ));
+            }
+        }
+        let mut next = self.session_catalog_snapshot(session)?;
+        let mut ops = Vec::new();
+        {
+            let tx = session.writer()?;
+            if non_null_no_default.is_some() || needs_row_scan {
+                tx.data.watch_prefix(&data, &[])?;
+            }
+            if let Some(col_name) = non_null_no_default {
+                let mut has_any = false;
+                tx.data.visit(&data, &mut |_, _| {
+                    has_any = true;
+                    Ok(())
+                })?;
+                if has_any {
+                    return Err(HpqlError::Storage(format!(
+                        "cannot add non-nullable column `{col_name}` without DEFAULT to non-empty table `{name}`"
+                    )));
+                }
+            }
+            for index in changed_indexes {
+                let idx_tbl = Self::idx_table_name(&db, &name, index);
+                tx.data.watch_prefix(&idx_tbl, &[])?;
+                Self::stage_clear(&tx.data, &idx_tbl, &mut ops)?;
+            }
+            if needs_row_scan {
+                self.stage_alter_rows(
+                    &tx.data,
+                    Some(&next),
+                    &db,
+                    old,
+                    tbl,
+                    &new_indexes,
+                    backfill,
+                    &additions,
+                    &mut ops,
+                )?;
+            }
+            tx.data.stage(ops)?;
+            next.databases
+                .get_mut(&db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
+                .tables
+                .insert(name.clone(), tbl.clone());
+            tx.pending_catalog = Some(next);
+            if rebuild_vectors {
+                for (column, index) in additions {
+                    tx.pending_vector_defs
+                        .insert((db.clone(), name.clone(), column), Some(index));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3649,7 +4326,8 @@ impl Engine {
             }
             if needs_row_scan {
                 self.stage_alter_rows(
-                    &tx,
+                    tx.snapshot(),
+                    None,
                     db,
                     old,
                     tbl,
@@ -3701,11 +4379,46 @@ impl Engine {
 
     fn exec_create_trigger(
         &self,
-        session: &Session,
+        session: &mut Session,
         trigger: &hpql_core::TriggerDef,
         if_not_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
         Self::validate_storage_name(&trigger.name)?;
+        if session.in_transaction() {
+            let db_name = session.database.clone();
+            let mut next = self.session_catalog_snapshot(session)?;
+            let db = next.databases.get_mut(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            for existing_tbl in db.tables.values() {
+                if existing_tbl.triggers.iter().any(|t| t.name == trigger.name) {
+                    if if_not_exists {
+                        return Ok(QueryResult::Message(format!(
+                            "TRIGGER `{}` already exists",
+                            trigger.name
+                        )));
+                    }
+                    return Err(HpqlError::Storage(format!(
+                        "trigger `{}` already exists in database `{db_name}`",
+                        trigger.name
+                    )));
+                }
+            }
+            let tbl = db.tables.get_mut(&trigger.table).ok_or_else(|| {
+                HpqlError::Storage(format!(
+                    "table `{}` does not exist for trigger `{}`",
+                    trigger.table, trigger.name
+                ))
+            })?;
+            trigger::validate_trigger_def(tbl, trigger)?;
+            tbl.triggers.push(trigger.clone());
+            session.writer()?.pending_catalog = Some(next);
+            return Ok(QueryResult::Message(format!(
+                "TRIGGER `{}` CREATED",
+                trigger.name
+            )));
+        }
+
         let mut cat = self
             .catalog
             .write()
@@ -3745,10 +4458,39 @@ impl Engine {
 
     fn exec_drop_trigger(
         &self,
-        session: &Session,
+        session: &mut Session,
         name: &str,
         if_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
+        if session.in_transaction() {
+            let db_name = session.database.clone();
+            let mut next = self.session_catalog_snapshot(session)?;
+            let db = next.databases.get_mut(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            let mut found = false;
+            for tbl in db.tables.values_mut() {
+                let before = tbl.triggers.len();
+                tbl.triggers.retain(|t| t.name != name);
+                if tbl.triggers.len() != before {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TRIGGER `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!(
+                    "trigger `{name}` does not exist"
+                )));
+            }
+            session.writer()?.pending_catalog = Some(next);
+            return Ok(QueryResult::Message(format!("TRIGGER `{name}` DROPPED")));
+        }
+
         let mut cat = self
             .catalog
             .write()
@@ -3780,12 +4522,68 @@ impl Engine {
         Ok(QueryResult::Message(format!("TRIGGER `{name}` DROPPED")))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn exec_drop_table(
         &self,
-        session: &Session,
+        session: &mut Session,
         name: &str,
         if_exists: bool,
     ) -> Result<QueryResult, HpqlError> {
+        if session.in_transaction() {
+            let db_name = session.database.clone();
+            let mut next = self.session_catalog_snapshot(session)?;
+            let db = next.databases.get(&db_name).ok_or_else(|| {
+                HpqlError::Storage(format!("database `{db_name}` does not exist"))
+            })?;
+            let Some(tbl) = db.tables.get(name).cloned() else {
+                if if_exists {
+                    return Ok(QueryResult::Message(format!(
+                        "TABLE `{name}` did not exist"
+                    )));
+                }
+                return Err(HpqlError::Storage(format!("table `{name}` does not exist")));
+            };
+            for (other_name, other_tbl) in &db.tables {
+                if other_name == name {
+                    continue;
+                }
+                if let Some(ref_col) = other_tbl.columns.iter().find(|c| {
+                    c.foreign_key
+                        .as_ref()
+                        .is_some_and(|fk| fk.target_table == name)
+                }) {
+                    return Err(HpqlError::Storage(format!(
+                        "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
+                        other_tbl.name, ref_col.name
+                    )));
+                }
+            }
+            let db_meta = next
+                .databases
+                .get_mut(&db_name)
+                .expect("database checked above");
+            db_meta.tables.remove(name);
+            db_meta.sequences.remove(name);
+            let mut ops = Vec::new();
+            {
+                let tx = session.writer()?;
+                Self::stage_purge_in_tx(&tx.data, &tx.data, &db_name, &tbl, &mut ops)?;
+                tx.data.stage(ops)?;
+                tx.sequence_advances
+                    .remove(&(db_name.clone(), name.to_owned()));
+                tx.vectors
+                    .retain(|(d, t, _, _), _| d != &db_name || t != name);
+                for vidx in &tbl.vector_indexes {
+                    tx.pending_vector_defs.insert(
+                        (db_name.clone(), name.to_owned(), vidx.column.clone()),
+                        None,
+                    );
+                }
+                tx.pending_catalog = Some(next);
+            }
+            return Ok(QueryResult::Message(format!("DROPPED TABLE `{name}`")));
+        }
+
         let tbl = {
             let cat = self
                 .catalog
@@ -3826,7 +4624,7 @@ impl Engine {
             }
             let mut tx = self.storage.begin_transaction()?;
             let mut ops = Vec::new();
-            Self::stage_purge_in_tx(&tx, &session.database, &tbl, &mut ops)?;
+            Self::stage_purge_in_tx(&tx, tx.snapshot(), &session.database, &tbl, &mut ops)?;
             tx.stage(ops)?;
             let mut cat = self
                 .catalog
@@ -4223,7 +5021,7 @@ impl Engine {
                     }
                     return Ok(QueryResult::Explain(lines.join(" | ")));
                 }
-                let tbl = self.get_table(&session.database, &q.table)?;
+                let tbl = self.session_table(session, &session.database, &q.table)?;
                 let mut plan = Self::plan_access(
                     &tbl,
                     None,
@@ -6095,8 +6893,21 @@ impl Engine {
         q: &PutQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, &q.table)?;
+        let tbl = self.session_table(session, &session.database, &q.table)?;
         let pk_col = Self::pk_col(&tbl)?;
+
+        let ctes = if q.ctes.is_empty() {
+            CteEnv::new()
+        } else {
+            self.eval_ctes(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                params,
+                true,
+                &CteEnv::new(),
+            )?
+        };
 
         let mut returned = Vec::new();
         let mut affected = 0;
@@ -6104,7 +6915,15 @@ impl Engine {
         // Materialize the source before writing, including for self-inserts.
         // Conflicts and row validation use the ordinary transactional PUT path.
         let selected = if let Some((targets, source)) = &q.source {
-            let QueryResult::Rows { columns, rows, .. } = self.exec_get(session, source, params)?
+            let QueryResult::Rows { columns, rows, .. } = self.exec_get_with_context(
+                session,
+                source,
+                None,
+                params,
+                source.allow_scan,
+                &ctes,
+                None,
+            )?
             else {
                 return Err(HpqlError::Storage("expected rows for PUT source".into()));
             };
@@ -6120,28 +6939,34 @@ impl Engine {
         } else {
             None
         };
-        let literals = q.rows.iter().map(|fields| {
+        let empty_row = RowMap::new();
+        let mut literals = Vec::with_capacity(q.rows.len());
+        for fields in &q.rows {
             let mut incoming = RowMap::new();
             for (name, expr) in fields {
-                if incoming
-                    .insert(name.clone(), eval_expr(expr, None, params)?)
-                    .is_some()
-                {
+                let val = if expr_has_subquery(expr) {
+                    self.eval_expr_with_subquery_and_ctes(
+                        session, expr, &empty_row, params, true, None, &ctes,
+                    )?
+                } else {
+                    eval_expr(expr, None, params)?
+                };
+                if incoming.insert(name.clone(), val).is_some() {
                     return Err(HpqlError::Storage(format!(
                         "duplicate column `{name}` in PUT on table `{}`",
                         tbl.name
                     )));
                 }
             }
-            Ok(incoming)
-        });
+            literals.push(incoming);
+        }
         let projected = selected.into_iter().flat_map(|(targets, rows)| {
             rows.into_iter().map(move |row| {
                 charge(targets.len() * 96, targets.len())?;
                 Ok(targets.iter().cloned().zip(row.values).collect::<RowMap>())
             })
         });
-        for incoming in literals.chain(projected) {
+        for incoming in literals.into_iter().map(Ok).chain(projected) {
             if let Some(row) = self.put_row(session, &tbl, q, incoming?, params)? {
                 if affected == 0 && !tbl.is_composite_pk() {
                     last_insert_id = match row.get(&pk_col.name) {
@@ -6248,7 +7073,13 @@ impl Engine {
             }
         }
 
-        self.verify_foreign_keys(session.view(self), &db, tbl, &row)?;
+        self.verify_foreign_keys_in_cat(
+            session.view(self),
+            session.pending_catalog(),
+            &db,
+            tbl,
+            &row,
+        )?;
 
         // Check PK / unique conflicts.
         let existing = Self::find_conflict_pk(
@@ -6278,6 +7109,7 @@ impl Engine {
                     ConflictAction::Update(updates) => {
                         let merged = self.apply_conflict_updates(
                             session.view(self),
+                            session.pending_catalog(),
                             &session.database,
                             tbl,
                             (&conflict.row, &row),
@@ -6345,9 +7177,11 @@ impl Engine {
         Ok(Some(final_row))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_conflict_updates(
         &self,
         view: &dyn ReadView,
+        cat_override: Option<&Catalog>,
         db: &str,
         tbl: &TableDef,
         (old, incoming): (&RowMap, &RowMap),
@@ -6389,7 +7223,7 @@ impl Engine {
             }
             merged.insert(col_name.clone(), coerced);
         }
-        self.verify_foreign_keys(view, db, tbl, &merged)?;
+        self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &merged)?;
         Ok(merged)
     }
 
@@ -6442,12 +7276,23 @@ impl Engine {
         tbl: &TableDef,
         row: &RowMap,
     ) -> Result<(), HpqlError> {
+        self.verify_foreign_keys_in_cat(view, None, db, tbl, row)
+    }
+
+    fn verify_foreign_keys_in_cat(
+        &self,
+        view: &dyn ReadView,
+        cat_override: Option<&Catalog>,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+    ) -> Result<(), HpqlError> {
         for col in &tbl.columns {
             if let Some(fk) = &col.foreign_key
                 && let Some(val) = row.get(&col.name)
                 && !matches!(val, Value::Null)
             {
-                let parent_tbl = self.get_table(db, &fk.target_table)?;
+                let parent_tbl = self.get_table_in_cat(cat_override, db, &fk.target_table)?;
                 let parent_pk = Self::pk_col(&parent_tbl)?;
                 let exists = if !parent_tbl.is_composite_pk() && parent_pk.name == fk.target_column
                 {
@@ -6690,9 +7535,18 @@ impl Engine {
         ctes: &CteEnv,
         top_n_hint: Option<(&str, usize)>,
     ) -> Result<QueryResult, HpqlError> {
+        let resolved_q = resolve_query_limits(q, outer_row, params)?;
+        let q = resolved_q.as_ref();
         let effective_scan = q.allow_scan || outer_allow_scan;
         if !q.ctes.is_empty() {
-            let local_ctes = self.eval_ctes(session, q, params, effective_scan, ctes)?;
+            let local_ctes = self.eval_ctes(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                params,
+                effective_scan,
+                ctes,
+            )?;
             let mut body = q.clone();
             body.ctes.clear();
             body.with_recursive = false;
@@ -6749,7 +7603,7 @@ impl Engine {
                 top_n_hint,
             );
         }
-        let tbl = self.get_table(&session.database, &q.table)?;
+        let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut plan = Self::plan_access(
             &tbl,
             outer_row,
@@ -7167,7 +8021,7 @@ impl Engine {
             }
             Ok((cte.columns.clone(), maps))
         } else {
-            let right_tbl = self.get_table(&session.database, &join.table)?;
+            let right_tbl = self.session_table(session, &session.database, &join.table)?;
             let cols = right_tbl.columns.iter().map(|c| c.name.clone()).collect();
             let view = session.view(self);
             if let Some((left, right)) = equality {
@@ -7689,19 +8543,6 @@ impl Engine {
         }
     }
 
-    fn eval_expr_with_subquery(
-        &self,
-        session: &Session,
-        expr: &Expr,
-        row: &RowMap,
-        params: &Params,
-        allow_scan: bool,
-        cache: Option<&mut subquery::SubqueryCache>,
-    ) -> Result<Value, HpqlError> {
-        let empty = CteEnv::new();
-        self.eval_expr_with_subquery_and_ctes(session, expr, row, params, allow_scan, cache, &empty)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn eval_expr_with_subquery_and_ctes(
         &self,
@@ -8049,14 +8890,27 @@ impl Engine {
 
     // --- UPDATE ---
 
+    #[allow(clippy::too_many_lines)]
     fn exec_update(
         &self,
         session: &mut Session,
         q: &UpdateQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, &q.table)?;
+        let tbl = self.session_table(session, &session.database, &q.table)?;
         let _ = Self::pk_cols(&tbl)?;
+        let ctes = if q.ctes.is_empty() {
+            CteEnv::new()
+        } else {
+            self.eval_ctes(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                params,
+                q.allow_scan,
+                &CteEnv::new(),
+            )?
+        };
         let plan = Self::plan_access(
             &tbl,
             None,
@@ -8066,7 +8920,10 @@ impl Engine {
             session.strict_indexes,
             params,
         )?;
-        if let Some(fast) = self.try_exec_fast_update(session, &tbl, q, &plan, params)? {
+        if q.ctes.is_empty()
+            && !session.has_pending_catalog()
+            && let Some(fast) = self.try_exec_fast_update(session, &tbl, q, &plan, params)?
+        {
             return Ok(fast);
         }
         let candidates = self.fetch_candidates(session, &tbl, &plan, None, true, params)?;
@@ -8078,17 +8935,32 @@ impl Engine {
         let incoming_fks = if candidates.is_empty() {
             HashMap::new()
         } else {
-            self.incoming_fks_map(&session.database)?
+            self.incoming_fks_map_for_session(session, &session.database)?
         };
         for old in candidates {
-            if !self.eval_filter(session, &tbl, &q.filter, &old, params, q.allow_scan, None)? {
+            if !self.eval_filter_with_ctes(
+                session,
+                &tbl,
+                &q.filter,
+                &old,
+                params,
+                q.allow_scan,
+                None,
+                &ctes,
+            )? {
                 continue;
             }
             let pk_bytes = Self::encode_pk_from_row(&tbl, &old)?;
             let (new_row, assigned_id) =
-                self.apply_update_assignments(session, &tbl, &old, q, params)?;
+                self.apply_update_assignments(session, &tbl, &old, q, params, &ctes)?;
             last_insert_id = assigned_id.or(last_insert_id);
-            self.verify_foreign_keys(session.view(self), &session.database, &tbl, &new_row)?;
+            self.verify_foreign_keys_in_cat(
+                session.view(self),
+                session.pending_catalog(),
+                &session.database,
+                &tbl,
+                &new_row,
+            )?;
             let db = session.database.clone();
             Self::write_row_with_indexes(
                 &db,
@@ -8163,6 +9035,7 @@ impl Engine {
         old: &RowMap,
         q: &UpdateQuery,
         params: &Params,
+        ctes: &CteEnv,
     ) -> Result<(RowMap, Option<i64>), HpqlError> {
         let mut new_row = old.clone();
         let mut last_insert_id = None;
@@ -8194,13 +9067,21 @@ impl Engine {
                 };
                 last_insert_id = Some(id);
                 Value::I64(id)
-            } else if matches!(expr, Expr::ScalarSubquery(_)) {
+            } else if expr_has_subquery(expr) {
                 // Qualify the outer columns separately. They must never be
                 // written to the row, and the query must see staged changes.
                 charge(row_bytes(&new_row), 1)?;
                 let mut outer = new_row.clone();
                 qualify_base_rows(std::slice::from_mut(&mut outer), &tbl.name, None, None)?;
-                self.eval_expr_with_subquery(session, expr, &outer, params, q.allow_scan, None)?
+                self.eval_expr_with_subquery_and_ctes(
+                    session,
+                    expr,
+                    &outer,
+                    params,
+                    q.allow_scan,
+                    None,
+                    ctes,
+                )?
             } else {
                 eval_expr(expr, Some(&new_row), params)?
             };
@@ -8255,11 +9136,13 @@ impl Engine {
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
         if !q.returning.is_empty()
+            || !q.ctes.is_empty()
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
             || !tbl.triggers.is_empty()
             || expr_has_subquery(&q.filter)
+            || q.assignments.iter().any(|(_, e)| expr_has_subquery(e))
         {
             return Ok(None);
         }
@@ -8586,7 +9469,13 @@ impl Engine {
                     let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
                     new_row.insert(cdef.name.clone(), coerced);
                 }
-                self.verify_foreign_keys(session.view(self), &db, &tbl, &new_row)?;
+                self.verify_foreign_keys_in_cat(
+                    session.view(self),
+                    session.pending_catalog(),
+                    &db,
+                    &tbl,
+                    &new_row,
+                )?;
                 Self::write_row_with_indexes(
                     &db,
                     &tbl,
@@ -9019,7 +9908,19 @@ impl Engine {
         q: &DeleteQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&session.database, &q.table)?;
+        let tbl = self.session_table(session, &session.database, &q.table)?;
+        let ctes = if q.ctes.is_empty() {
+            CteEnv::new()
+        } else {
+            self.eval_ctes(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                params,
+                q.allow_scan,
+                &CteEnv::new(),
+            )?
+        };
         let plan = Self::plan_access(
             &tbl,
             None,
@@ -9030,7 +9931,10 @@ impl Engine {
             params,
         )?;
 
-        if let Some(fast) = self.try_exec_fast_delete(session, &tbl, q, &plan, params)? {
+        if q.ctes.is_empty()
+            && !session.has_pending_catalog()
+            && let Some(fast) = self.try_exec_fast_delete(session, &tbl, q, &plan, params)?
+        {
             return Ok(fast);
         }
 
@@ -9042,11 +9946,20 @@ impl Engine {
         let incoming_fks = if candidates.is_empty() {
             HashMap::new()
         } else {
-            self.incoming_fks_map(&session.database)?
+            self.incoming_fks_map_for_session(session, &session.database)?
         };
         let db = session.database.clone();
         for row in candidates {
-            if !self.eval_filter(session, &tbl, &q.filter, &row, params, q.allow_scan, None)? {
+            if !self.eval_filter_with_ctes(
+                session,
+                &tbl,
+                &q.filter,
+                &row,
+                params,
+                q.allow_scan,
+                None,
+                &ctes,
+            )? {
                 continue;
             }
             Self::delete_row_with_fk(
@@ -9109,6 +10022,7 @@ impl Engine {
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
         if !q.returning.is_empty()
+            || !q.ctes.is_empty()
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
@@ -9344,14 +10258,29 @@ impl Engine {
         }))
     }
 
+    fn incoming_fks_map_for_session(
+        &self,
+        session: &Session,
+        db: &str,
+    ) -> Result<HashMap<String, Vec<IncomingFk>>, HpqlError> {
+        if let Some(pending) = session.pending_catalog() {
+            return Ok(Self::build_incoming_fks_map(pending, db));
+        }
+        self.incoming_fks_map(db)
+    }
+
     fn incoming_fks_map(&self, db: &str) -> Result<HashMap<String, Vec<IncomingFk>>, HpqlError> {
         let cat = self
             .catalog
             .read()
             .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        Ok(Self::build_incoming_fks_map(&cat, db))
+    }
+
+    fn build_incoming_fks_map(cat: &Catalog, db: &str) -> HashMap<String, Vec<IncomingFk>> {
         let mut map: HashMap<String, Vec<IncomingFk>> = HashMap::new();
         let Some(db_meta) = cat.databases.get(db) else {
-            return Ok(map);
+            return map;
         };
         for child_def in db_meta.tables.values() {
             if !child_def.columns.iter().any(|c| c.foreign_key.is_some()) {
@@ -9373,7 +10302,7 @@ impl Engine {
                     });
             }
         }
-        Ok(map)
+        map
     }
 
     fn session_user_snapshot(&self, session: &Session) -> Result<Option<UserRecord>, HpqlError> {
@@ -9526,15 +10455,73 @@ impl Engine {
     }
 }
 
+fn eval_column_default(col: &ColumnDef, default: &ColumnDefault) -> Result<Value, HpqlError> {
+    match default {
+        ColumnDefault::Text(s) => {
+            charge(s.len(), 0)?;
+            Ok(Value::Str(s.clone()))
+        }
+        ColumnDefault::CurrentTimestamp => {
+            if matches!(col.col_type, ColumnType::Timestamp) {
+                Ok(Value::Timestamp(now_micros()))
+            } else {
+                Ok(default.value())
+            }
+        }
+        ColumnDefault::CurrentDate => {
+            if matches!(col.col_type, ColumnType::Date) {
+                let days = i32::try_from(now_micros().div_euclid(86_400_000_000)).unwrap_or(0);
+                Ok(Value::Date(days))
+            } else {
+                Ok(default.value())
+            }
+        }
+        ColumnDefault::Expr(sql) => {
+            let expr = cached_partial_where_expr(sql)?;
+            if expr_has_subquery(&expr) || expr_references_any_col(&expr) {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!(
+                        "DEFAULT expression `({sql})` cannot reference columns or subqueries"
+                    ),
+                });
+            }
+            eval_expr(&expr, None, &Params::new())
+        }
+        other => Ok(other.value()),
+    }
+}
+
+fn expr_references_any_col(expr: &Expr) -> bool {
+    match expr {
+        Expr::Col(_) | Expr::Param(_) => true,
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_references_any_col(e)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_references_any_col(left) || expr_references_any_col(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_references_any_col(expr) || list.iter().any(expr_references_any_col)
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(expr_references_any_col),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, t)| expr_references_any_col(c) || expr_references_any_col(t))
+                || else_expr.as_deref().is_some_and(expr_references_any_col)
+        }
+        _ => false,
+    }
+}
+
 fn input_value(col: &ColumnDef, input: Option<Value>) -> Result<Value, HpqlError> {
     let value = match (input, &col.default_value) {
         (Some(value), _) => value,
-        (None, Some(default)) => {
-            if let ColumnDefault::Text(s) = default {
-                charge(s.len(), 0)?;
-            }
-            default.value()
-        }
+        (None, Some(default)) => eval_column_default(col, default)?,
         (None, None) => Value::Null,
     };
     coerce_value(value, &col.col_type, col.nullable, &col.name)
@@ -9957,6 +10944,17 @@ fn host_matches(pattern: &str, client_host: &str) -> bool {
         return client_ref.starts_with(prefix);
     }
     false
+}
+
+fn is_transactional_ddl(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::CreateTable { .. }
+            | Statement::CreateTrigger { .. }
+            | Statement::DropTrigger { .. }
+            | Statement::DropTable { .. }
+            | Statement::AlterTable { .. }
+    )
 }
 
 fn is_ddl_or_admin(stmt: &Statement) -> bool {
@@ -12196,6 +13194,181 @@ fn compute_expr_range_bounds(
     Some((start, end))
 }
 
+/// Recognizes desugared row-value tuple lexicographic predicates of the form
+/// `(e0 > v0) OR (e0 = v0 AND ((e1 > v1) OR ...))` inside top-level `AND` conjuncts,
+/// returning `(terms, final_op)` so composite index scans can seek directly to `(v0, v1, ...)`.
+fn extract_keyset_tuple_chains(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    params: &Params,
+) -> Vec<(Vec<(Expr, Value)>, BinOp)> {
+    fn parse_chain(
+        e: &Expr,
+        table_name: &str,
+        alias: Option<&str>,
+        params: &Params,
+        expected_strict: Option<BinOp>,
+        out: &mut Vec<(Expr, Value)>,
+    ) -> Option<BinOp> {
+        if let Expr::Binary {
+            left,
+            op: BinOp::Or,
+            right,
+        } = e
+            && let Expr::Binary {
+                left: sl,
+                op: sop,
+                right: sr,
+            } = left.as_ref()
+            && matches!(sop, BinOp::Lt | BinOp::Gt)
+            && expected_strict.is_none_or(|exp| exp == *sop)
+            && let Expr::Binary {
+                left: eq_expr,
+                op: BinOp::And,
+                right: tail,
+            } = right.as_ref()
+            && let Expr::Binary {
+                left: el,
+                op: BinOp::Eq,
+                right: er,
+            } = eq_expr.as_ref()
+            && sl == el
+            && sr == er
+            && let Some(val) = probe_value(sr, table_name, alias, None, params)
+            && !matches!(val, Value::Null)
+            && let Some(canon) = canonicalize_table_expr(sl, table_name, alias)
+        {
+            out.push((canon, val));
+            return parse_chain(tail, table_name, alias, params, Some(*sop), out);
+        }
+        if let Some(strict) = expected_strict
+            && let Expr::Binary { left, op, right } = e
+            && ((strict == BinOp::Gt && matches!(op, BinOp::Gt | BinOp::GtEq))
+                || (strict == BinOp::Lt && matches!(op, BinOp::Lt | BinOp::LtEq)))
+            && let Some(val) = probe_value(right, table_name, alias, None, params)
+            && !matches!(val, Value::Null)
+            && let Some(canon) = canonicalize_table_expr(left, table_name, alias)
+        {
+            out.push((canon, val));
+            return Some(*op);
+        }
+        None
+    }
+
+    let mut chains = Vec::new();
+    if let Expr::Binary {
+        left,
+        op: BinOp::And,
+        right,
+    } = expr
+    {
+        chains.extend(extract_keyset_tuple_chains(left, table_name, alias, params));
+        chains.extend(extract_keyset_tuple_chains(
+            right, table_name, alias, params,
+        ));
+    } else {
+        let mut terms = Vec::new();
+        if let Some(final_op) = parse_chain(expr, table_name, alias, params, None, &mut terms)
+            && terms.len() >= 2
+        {
+            chains.push((terms, final_op));
+        }
+    }
+    chains
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tighten_keyset_range_bounds(
+    table: &TableDef,
+    idx: &IndexDef,
+    prefix_len: usize,
+    base_prefix: &[u8],
+    filter: Option<&Expr>,
+    alias: Option<&str>,
+    params: Option<&Params>,
+    start_key: &mut Vec<u8>,
+    end_key: &mut Option<Vec<u8>>,
+) {
+    let (Some(flt), Some(p)) = (filter, params) else {
+        return;
+    };
+    let chains = extract_keyset_tuple_chains(flt, &table.name, alias, p);
+    for (terms, final_op) in chains {
+        if prefix_len + terms.len() > idx.columns.len() {
+            continue;
+        }
+        let Some(&(_, first_ord)) = idx.columns.get(prefix_len) else {
+            continue;
+        };
+        // All matched tuple columns must share a uniform sort direction in the index.
+        let mut full = Vec::with_capacity(base_prefix.len() + terms.len() * 16);
+        full.extend_from_slice(base_prefix);
+        let mut matched_all = true;
+        for (offset, (term_expr, val)) in terms.iter().enumerate() {
+            let slot = prefix_len + offset;
+            let (col_name, ord) = &idx.columns[slot];
+            if *ord != first_ord {
+                matched_all = false;
+                break;
+            }
+            if let Some(expr_sql) = idx.key_expr_at(slot) {
+                let Ok(parsed) = cached_partial_where_expr(expr_sql) else {
+                    matched_all = false;
+                    break;
+                };
+                let Some(idx_canon) = canonicalize_table_expr(&parsed, &table.name, None) else {
+                    matched_all = false;
+                    break;
+                };
+                if idx_canon != *term_expr {
+                    matched_all = false;
+                    break;
+                }
+                encode_index_component(val, *ord, &mut full);
+            } else {
+                let col_match = matches!(
+                    term_expr,
+                    Expr::Col(c) if c.qualifier.is_none() && c.name == *col_name
+                );
+                if !col_match {
+                    matched_all = false;
+                    break;
+                }
+                let coerced = coerce_for_table_col(table, col_name, val);
+                encode_index_component(&coerced, *ord, &mut full);
+            }
+        }
+        if !matched_all {
+            continue;
+        }
+        let (is_lower, inclusive) = match (first_ord, final_op) {
+            (SortOrder::Asc, BinOp::GtEq) | (SortOrder::Desc, BinOp::LtEq) => (true, true),
+            (SortOrder::Asc, BinOp::Gt) | (SortOrder::Desc, BinOp::Lt) => (true, false),
+            (SortOrder::Asc, BinOp::Lt) | (SortOrder::Desc, BinOp::Gt) => (false, false),
+            (SortOrder::Asc, BinOp::LtEq) | (SortOrder::Desc, BinOp::GtEq) => (false, true),
+            _ => continue,
+        };
+        if is_lower {
+            if let Some(cand) = if inclusive {
+                Some(full)
+            } else {
+                next_key_prefix(&full)
+            } && cand > *start_key
+            {
+                *start_key = cand;
+            }
+        } else if let Some(cand) = if inclusive {
+            next_key_prefix(&full)
+        } else {
+            Some(full)
+        } && end_key.as_ref().is_none_or(|cur| cand < *cur)
+        {
+            *end_key = Some(cand);
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn select_best_index_plan(
     table: &TableDef,
@@ -12230,7 +13403,7 @@ fn select_best_index_plan(
     }
     struct Candidate<'a> {
         score: i32,
-        name: String,
+        idx: IndexDef,
         orders: Vec<SortOrder>,
         eq: Vec<MatchedEq<'a>>,
         trailing: Trailing<'a>,
@@ -12352,7 +13525,7 @@ fn select_best_index_plan(
             let orders = idx.columns.iter().map(|(_, o)| *o).collect();
             best = Some(Candidate {
                 score,
-                name: idx.name,
+                idx,
                 orders,
                 eq,
                 trailing,
@@ -12377,9 +13550,10 @@ fn select_best_index_plan(
             }
         }
     }
+    let choice_name = choice.idx.name.clone();
     match choice.trailing {
         Trailing::None => Ok(Some(AccessPlan::IndexScan {
-            index_name: choice.name,
+            index_name: choice_name,
             ordered: choice.ordered,
             prefix_vals,
         })),
@@ -12394,21 +13568,32 @@ fn select_best_index_plan(
                 .iter()
                 .find(|c| c.name == col_name)
                 .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
-            let Some((start_key, end_key)) =
+            let Some((mut start_key, mut end_key)) =
                 compute_col_range_bounds(&base, col_def, col_order, false, &bounds)
             else {
                 return if prefix_vals.is_empty() {
                     Ok(None)
                 } else {
                     Ok(Some(AccessPlan::IndexScan {
-                        index_name: choice.name,
+                        index_name: choice_name,
                         ordered: choice.ordered,
                         prefix_vals,
                     }))
                 };
             };
+            tighten_keyset_range_bounds(
+                table,
+                &choice.idx,
+                prefix_vals.len(),
+                &base,
+                filter,
+                alias,
+                params,
+                &mut start_key,
+                &mut end_key,
+            );
             Ok(Some(AccessPlan::IndexRangeScan {
-                index_name: choice.name,
+                index_name: choice_name,
                 prefix_len: prefix_vals.len(),
                 start_key,
                 end_key,
@@ -12417,20 +13602,32 @@ fn select_best_index_plan(
         }
         Trailing::RangeExpr { col_order, bounds } => {
             let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
-            let Some((start_key, end_key)) = compute_expr_range_bounds(&base, col_order, &bounds)
+            let Some((mut start_key, mut end_key)) =
+                compute_expr_range_bounds(&base, col_order, &bounds)
             else {
                 return if prefix_vals.is_empty() {
                     Ok(None)
                 } else {
                     Ok(Some(AccessPlan::IndexScan {
-                        index_name: choice.name,
+                        index_name: choice_name,
                         ordered: choice.ordered,
                         prefix_vals,
                     }))
                 };
             };
+            tighten_keyset_range_bounds(
+                table,
+                &choice.idx,
+                prefix_vals.len(),
+                &base,
+                filter,
+                alias,
+                params,
+                &mut start_key,
+                &mut end_key,
+            );
             Ok(Some(AccessPlan::IndexRangeScan {
-                index_name: choice.name,
+                index_name: choice_name,
                 prefix_len: prefix_vals.len(),
                 start_key,
                 end_key,
@@ -12463,7 +13660,7 @@ fn select_best_index_plan(
                 seen.insert(comp);
             }
             Ok(Some(AccessPlan::IndexMultiScan {
-                index_name: choice.name,
+                index_name: choice_name,
                 prefixes,
             }))
         }
@@ -12492,11 +13689,71 @@ fn select_best_index_plan(
                 seen.insert(comp);
             }
             Ok(Some(AccessPlan::IndexMultiScan {
-                index_name: choice.name,
+                index_name: choice_name,
                 prefixes,
             }))
         }
     }
+}
+
+fn eval_limit_expr(
+    expr: &Expr,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Result<Option<usize>, HpqlError> {
+    match eval_expr(expr, outer, params)? {
+        Value::I64(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        Value::I32(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        Value::I64(_) | Value::I32(_) | Value::Null => Ok(None),
+        other => Err(HpqlError::TypeMismatch {
+            expected: "integer".into(),
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+fn eval_offset_expr(
+    expr: &Expr,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Result<Option<usize>, HpqlError> {
+    match eval_expr(expr, outer, params)? {
+        Value::I64(n) => Ok(Some(usize::try_from(n.max(0)).unwrap_or(usize::MAX))),
+        Value::I32(n) => Ok(Some(usize::try_from(n.max(0)).unwrap_or(usize::MAX))),
+        Value::Null => Ok(None),
+        other => Err(HpqlError::TypeMismatch {
+            expected: "integer".into(),
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+fn resolve_query_limits<'a>(
+    q: &'a GetQuery,
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> Result<std::borrow::Cow<'a, GetQuery>, HpqlError> {
+    if q.limit_expr.is_none()
+        && q.offset_expr.is_none()
+        && q.set_limit_expr.is_none()
+        && q.set_offset_expr.is_none()
+    {
+        return Ok(std::borrow::Cow::Borrowed(q));
+    }
+    let mut out = q.clone();
+    if let Some(expr) = out.limit_expr.take() {
+        out.limit = eval_limit_expr(&expr, outer, params)?;
+    }
+    if let Some(expr) = out.offset_expr.take() {
+        out.offset = eval_offset_expr(&expr, outer, params)?;
+    }
+    if let Some(expr) = out.set_limit_expr.take() {
+        out.set_limit = eval_limit_expr(&expr, outer, params)?;
+    }
+    if let Some(expr) = out.set_offset_expr.take() {
+        out.set_offset = eval_offset_expr(&expr, outer, params)?;
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 fn column_selectivity_bonus(col_name: &str) -> i32 {

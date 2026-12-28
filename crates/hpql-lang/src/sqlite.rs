@@ -15,6 +15,21 @@ pub enum SessionScalarKind {
     LastInsertRowid,
 }
 
+/// Special maintenance command issued via `INSERT INTO <fts>(<fts>) VALUES ('<cmd>')`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fts5Command {
+    DeleteAll,
+    Rebuild,
+}
+
+/// Table-valued `pragma_*` reference extracted from a `SQLite` `SELECT` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PragmaTableSpec {
+    pub virtual_table: String,
+    pub pragma: String,
+    pub arg_expr: Option<String>,
+}
+
 /// Execution plan produced by [`translate_sqlite`] / [`translate_sqlite_with_schema`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -54,6 +69,12 @@ pub enum SqlitePlan {
     RollbackToSavepoint(String),
     /// Query reading `sqlite_schema` or `sqlite_master` translated to HPQL over virtual catalog rows.
     SqliteSchemaQuery { hpql: String },
+    /// Query referencing `pragma_*` table-valued functions (and optionally `sqlite_schema`).
+    VirtualMetaQuery {
+        hpql: String,
+        include_sqlite_schema: bool,
+        pragmas: Vec<PragmaTableSpec>,
+    },
     /// `SELECT changes()` or `SELECT last_insert_rowid()`.
     SessionScalar {
         kind: SessionScalarKind,
@@ -68,13 +89,16 @@ pub enum SqlitePlan {
         content_table: Option<String>,
         content_rowid: Option<String>,
     },
-    /// `SELECT ... FROM <fts> WHERE <fts> MATCH <expr> [AND ...] [ORDER BY ...] [LIMIT n]`.
+    /// `INSERT INTO <fts>(<fts>) VALUES ('delete-all' | 'rebuild')`.
+    Fts5Command { table: String, command: Fts5Command },
+    /// `SELECT ... FROM <fts> WHERE <fts> MATCH <expr> [AND ...] [ORDER BY ...] [LIMIT n|$p]`.
     Fts5MatchQuery {
         table: String,
         query_expr: String,
         select_cols: Vec<String>,
         extra_filter_sql: Option<String>,
         limit: usize,
+        limit_expr: Option<String>,
     },
     /// No-op statement (e.g., `ANALYZE`, `FTS5 rebuild`, or comment-only input).
     NoOp,
@@ -217,7 +241,8 @@ fn translate_sqlite_dyn(
     sql: &str,
     table_columns: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Result<SqlitePlan, HpqlError> {
-    let cleaned = strip_leading_comments(sql).trim();
+    let stripped = strip_sql_comments(sql);
+    let cleaned = stripped.trim();
     let cleaned = cleaned.strip_suffix(';').unwrap_or(cleaned).trim();
     if cleaned.is_empty() {
         return Ok(SqlitePlan::NoOp);
@@ -278,7 +303,7 @@ fn translate_sqlite_dyn(
     let norm = normalize_sqlite_tokens(cleaned, &mut param_counter);
 
     match first.as_str() {
-        "SELECT" | "WITH" => translate_select_or_with(&norm),
+        "SELECT" | "WITH" => translate_select_or_with(&norm, table_columns),
         "INSERT" | "REPLACE" => translate_insert(&norm, table_columns),
         "UPDATE" => translate_update(&norm),
         "DELETE" => translate_delete(&norm),
@@ -307,25 +332,73 @@ fn scan_quoted_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn strip_leading_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if s.starts_with("--") {
-            if let Some(nl) = s.find('\n') {
-                s = &s[nl + 1..];
-                continue;
-            }
-            return "";
+/// Strips `-- ...` line comments and `/* ... */` block comments outside quoted strings/identifiers.
+fn strip_sql_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let end = scan_quoted_end(bytes, i);
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
         }
-        if s.starts_with("/*") {
-            if let Some(end) = s.find("*/") {
-                s = &s[end + 2..];
-                continue;
+        if b == b'[' {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b']' {
+                end += 1;
             }
-            return "";
+            end = (end + 1).min(bytes.len());
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
         }
-        return s;
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out
+}
+
+/// Emits a `SQLite` single-quoted string literal (`'...'` where `\` is literal and only `''`
+/// escapes a quote) escaped for HPQL's lexer (which treats `\` as an escape introducer).
+fn push_escaped_sqlite_string(out: &mut String, quoted: &str) {
+    if !quoted.contains('\\') {
+        out.push_str(quoted);
+        return;
+    }
+    for ch in quoted.chars() {
+        if ch == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn escape_sqlite_string(quoted: &str) -> String {
+    let mut out = String::with_capacity(quoted.len());
+    push_escaped_sqlite_string(&mut out, quoted);
+    out
 }
 
 fn first_keyword(s: &str) -> &str {
@@ -509,10 +582,10 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
             out.push(' ');
             continue;
         }
-        // Single-quoted string literal (preserve verbatim!)
+        // Single-quoted string literal: escape `\` as `\\` so HPQL preserves ANSI/SQLite literal backslashes.
         if b == b'\'' {
             let end = scan_quoted_end(bytes, i);
-            out.push_str(&input[i..end]);
+            push_escaped_sqlite_string(&mut out, &input[i..end]);
             i = end;
             continue;
         }
@@ -877,7 +950,26 @@ fn rewrite_subqueries_in_expr(expr: &str) -> Result<String, HpqlError> {
 
 // ---------- SELECT / WITH translation ----------
 
-fn translate_select_or_with(sql: &str) -> Result<SqlitePlan, HpqlError> {
+fn translate_select_or_with(
+    sql: &str,
+    table_columns: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Result<SqlitePlan, HpqlError> {
+    // Check writable CTE (`WITH [RECURSIVE] ... UPDATE/INSERT/REPLACE/DELETE ...`)
+    if let Some((cte_prefix, tail)) = split_sqlite_with_prefix(sql)? {
+        let tail_kw = first_keyword(tail).to_ascii_uppercase();
+        if matches!(tail_kw.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE") {
+            let plan = match tail_kw.as_str() {
+                "INSERT" | "REPLACE" => translate_insert(tail, table_columns)?,
+                "UPDATE" => translate_update(tail)?,
+                _ => translate_delete(tail)?,
+            };
+            return match plan {
+                SqlitePlan::Hpql(hpql) => Ok(SqlitePlan::Hpql(format!("{cte_prefix} {hpql}"))),
+                other => Ok(other),
+            };
+        }
+    }
+
     // Check session scalar shortcuts (`SELECT changes()`, `SELECT last_insert_rowid()`)
     if let Some(scalar) = try_match_session_scalar(sql) {
         return Ok(scalar);
@@ -887,15 +979,169 @@ fn translate_select_or_with(sql: &str) -> Result<SqlitePlan, HpqlError> {
         return Ok(fts_plan);
     }
 
-    let is_sqlite_schema = references_sqlite_schema(sql);
-    let hpql_body = translate_select_to_hpql_body(sql)?;
-    if is_sqlite_schema {
+    let (rewritten_sql, pragmas) = extract_pragma_table_funcs(sql);
+    let is_sqlite_schema = references_sqlite_schema(&rewritten_sql);
+    let hpql_body = translate_select_to_hpql_body(&rewritten_sql)?;
+    if !pragmas.is_empty() {
+        Ok(SqlitePlan::VirtualMetaQuery {
+            hpql: format!("{hpql_body};"),
+            include_sqlite_schema: is_sqlite_schema,
+            pragmas,
+        })
+    } else if is_sqlite_schema {
         Ok(SqlitePlan::SqliteSchemaQuery {
             hpql: format!("{hpql_body};"),
         })
     } else {
         Ok(SqlitePlan::Hpql(format!("{hpql_body};")))
     }
+}
+
+/// Scans `sql` outside quoted literals for `SQLite` table-valued `pragma_*` functions
+/// (`pragma_table_info('t')`, `pragma_table_xinfo('t')`, `pragma_database_list`,
+/// `pragma_page_size`, `pragma_page_count`, `pragma_freelist_count`), rewriting them
+/// into virtual table identifiers and returning their specs for materialization.
+fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut specs: Vec<PragmaTableSpec> = Vec::new();
+    let mut seen_noarg: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let end = scan_quoted_end(bytes, i);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            let lower = word.to_ascii_lowercase();
+            let prev_dot = start > 0 && bytes[start - 1] == b'.';
+            if !prev_dot {
+                match lower.as_str() {
+                    "pragma_table_info" | "pragma_table_xinfo" => {
+                        let after = sql[i..].trim_start();
+                        if after.starts_with('(') {
+                            let paren_off = sql.len() - after.len();
+                            if let Some(close) = find_matching_paren(sql, paren_off) {
+                                let arg_expr = sql[paren_off + 1..close].trim().to_owned();
+                                let vtbl = format!("__pragma_ti_{}", specs.len());
+                                let pragma_name = if lower == "pragma_table_xinfo" {
+                                    "table_xinfo"
+                                } else {
+                                    "table_info"
+                                };
+                                specs.push(PragmaTableSpec {
+                                    virtual_table: vtbl.clone(),
+                                    pragma: pragma_name.to_owned(),
+                                    arg_expr: Some(arg_expr),
+                                });
+                                out.push_str(&vtbl);
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    "pragma_database_list"
+                    | "pragma_page_size"
+                    | "pragma_page_count"
+                    | "pragma_freelist_count" => {
+                        let (vtbl, pragma_name) = match lower.as_str() {
+                            "pragma_database_list" => ("pragma_database_list", "database_list"),
+                            "pragma_page_size" => ("pragma_page_size", "page_size"),
+                            "pragma_page_count" => ("pragma_page_count", "page_count"),
+                            _ => ("pragma_freelist_count", "freelist_count"),
+                        };
+                        // Consume optional empty `()` after no-arg pragma TVF
+                        let after = sql[i..].trim_start();
+                        if after.starts_with('(') {
+                            let paren_off = sql.len() - after.len();
+                            if let Some(close) = find_matching_paren(sql, paren_off)
+                                && sql[paren_off + 1..close].trim().is_empty()
+                            {
+                                i = close + 1;
+                            }
+                        }
+                        if seen_noarg.insert(vtbl) {
+                            specs.push(PragmaTableSpec {
+                                virtual_table: vtbl.to_owned(),
+                                pragma: pragma_name.to_owned(),
+                                arg_expr: None,
+                            });
+                        }
+                        out.push_str(vtbl);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(word);
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, specs)
+}
+
+/// If `sql` starts with `WITH [RECURSIVE] ...`, translates the CTE header into HPQL
+/// `WITH [RECURSIVE] name [(cols)] AS (...), ...` and returns `(cte_prefix, trailing_stmt)`.
+fn split_sqlite_with_prefix(sql: &str) -> Result<Option<(String, &str)>, HpqlError> {
+    let Some(after_with) = strip_kw_prefix(sql.trim(), "WITH") else {
+        return Ok(None);
+    };
+    let mut rest = after_with.trim_start();
+    let recursive = if let Some(after_rec) = strip_kw_prefix(rest, "RECURSIVE") {
+        rest = after_rec.trim_start();
+        true
+    } else {
+        false
+    };
+    let mut out = String::from("WITH ");
+    if recursive {
+        out.push_str("RECURSIVE ");
+    }
+    let mut cte_parts = Vec::new();
+    loop {
+        let as_pos = find_top_level_kw(rest, "AS").ok_or_else(|| HpqlError::Syntax {
+            offset: 0,
+            message: "expected AS in WITH CTE definition".to_owned(),
+        })?;
+        let header = rest[..as_pos].trim();
+        let after_as = rest[as_pos + 2..].trim_start();
+        let after_as = strip_kw_prefix(after_as, "NOT")
+            .and_then(|r| strip_kw_prefix(r.trim_start(), "MATERIALIZED"))
+            .or_else(|| strip_kw_prefix(after_as, "MATERIALIZED"))
+            .map_or(after_as, str::trim_start);
+        if !after_as.starts_with('(') {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "expected `(` after CTE AS".to_owned(),
+            });
+        }
+        let close = find_matching_paren(after_as, 0).ok_or_else(|| HpqlError::Syntax {
+            offset: 0,
+            message: "unterminated CTE subquery".to_owned(),
+        })?;
+        let cte_body = translate_select_to_hpql_body(&after_as[1..close])?;
+        cte_parts.push(format!("{header} AS ({cte_body})"));
+        rest = after_as[close + 1..].trim_start();
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma.trim_start();
+        } else {
+            break;
+        }
+    }
+    out.push_str(&cte_parts.join(", "));
+    Ok(Some((out, rest)))
 }
 
 fn try_match_session_scalar(sql: &str) -> Option<SqlitePlan> {
@@ -975,6 +1221,7 @@ fn try_match_fts5_select(sql: &str) -> Option<SqlitePlan> {
     let query_expr = query_expr?;
 
     let mut limit = 100usize;
+    let mut limit_expr = None;
     if let Some(lpos) = limit_pos {
         let lim_str = after_where[lpos + 5..]
             .split_whitespace()
@@ -982,6 +1229,8 @@ fn try_match_fts5_select(sql: &str) -> Option<SqlitePlan> {
             .unwrap_or("100");
         if let Ok(n) = lim_str.parse::<usize>() {
             limit = n;
+        } else if !lim_str.is_empty() {
+            limit_expr = Some(lim_str.to_owned());
         }
     }
 
@@ -1006,6 +1255,7 @@ fn try_match_fts5_select(sql: &str) -> Option<SqlitePlan> {
         select_cols,
         extra_filter_sql,
         limit,
+        limit_expr,
     })
 }
 
@@ -1434,15 +1684,54 @@ fn translate_insert(
             .into_iter()
             .map(unquote_ident)
             .collect();
-        // Recognize FTS5 rebuild command: `INSERT INTO fts(fts) VALUES('rebuild')`
-        if cols.len() == 1
-            && cols[0].eq_ignore_ascii_case(&table_name)
-            && rest[close + 1..].to_ascii_lowercase().contains("'rebuild'")
+        let after_cols = rest[close + 1..].trim_start();
+        // Recognize FTS5 special maintenance commands:
+        // - `INSERT INTO fts(fts) VALUES ('delete-all')` / `('rebuild')` / `('optimize')`
+        // - `INSERT INTO fts(fts, rowid, ...) VALUES ('delete', old.rowid, ...)`
+        if cols
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&table_name))
+            && let Some(after_vals) = strip_kw_prefix(after_cols, "VALUES")
+            && let Ok(tuples) = split_value_tuples(after_vals.trim())
+            && tuples.len() == 1
         {
-            return Ok(SqlitePlan::NoOp);
+            let first_val = tuples[0]
+                .first()
+                .map(|s| s.trim().trim_matches('\'').to_ascii_lowercase())
+                .unwrap_or_default();
+            if cols.len() == 1 {
+                match first_val.as_str() {
+                    "delete-all" => {
+                        return Ok(SqlitePlan::Fts5Command {
+                            table: table_name,
+                            command: Fts5Command::DeleteAll,
+                        });
+                    }
+                    "rebuild" => {
+                        return Ok(SqlitePlan::Fts5Command {
+                            table: table_name,
+                            command: Fts5Command::Rebuild,
+                        });
+                    }
+                    "optimize" | "integrity-check" | "merge" | "automerge" | "crisismerge" => {
+                        return Ok(SqlitePlan::NoOp);
+                    }
+                    _ => {}
+                }
+            } else if first_val == "delete"
+                && cols.len() >= 2
+                && cols[1].eq_ignore_ascii_case("rowid")
+                && let Some(rowid_expr) = tuples[0].get(1)
+            {
+                let rowid_hpql = rewrite_subqueries_in_expr(rowid_expr.trim())?;
+                return Ok(SqlitePlan::Hpql(format!(
+                    "DELETE {} WHERE rowid = {rowid_hpql};",
+                    quote_hpql_ident(&table_name)
+                )));
+            }
         }
         explicit_cols = Some(cols);
-        rest = rest[close + 1..].trim_start();
+        rest = after_cols;
     }
 
     // Split off trailing `RETURNING ...` and `ON CONFLICT ...`
@@ -1505,12 +1794,25 @@ fn translate_insert(
         let cols: Vec<String> = if let Some(ec) = explicit_cols {
             ec
         } else {
-            table_columns(&table_name).ok_or_else(|| HpqlError::Syntax {
+            let mut schema_cols = table_columns(&table_name).ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
                 message: format!(
                     "INSERT INTO `{table_name}` SELECT requires column list or schema"
                 ),
-            })?
+            })?;
+            if let Some(after_sel) = strip_kw_prefix(source_part, "SELECT")
+                && let Some(fp) = find_top_level_kw(after_sel, "FROM")
+            {
+                let proj = after_sel[..fp].trim();
+                let proj_items = split_top_level_commas(proj);
+                if proj != "*"
+                    && schema_cols.len() == proj_items.len() + 1
+                    && schema_cols.first().is_some_and(|c| c == "rowid")
+                {
+                    schema_cols.remove(0);
+                }
+            }
+            schema_cols
         };
         resolved_cols_for_replace.clone_from(&cols);
         let col_list = cols
@@ -1519,7 +1821,7 @@ fn translate_insert(
             .collect::<Vec<_>>()
             .join(", ");
         let sel_hpql = translate_select_to_hpql_body(source_part)?;
-        let _ = write!(out, "({col_list}) {sel_hpql}");
+        let _ = write!(out, "({col_list}) FROM {sel_hpql}");
     } else if strip_kw_prefix(source_part, "DEFAULT").is_some() {
         out.push_str("{}");
     } else {
@@ -2287,6 +2589,26 @@ fn translate_alter(sql: &str) -> Result<SqlitePlan, HpqlError> {
             quote_hpql_ident(col_tok)
         )));
     }
+    if let Some(after_rename) = strip_kw_prefix(action, "RENAME") {
+        let r = after_rename.trim_start();
+        if let Some(after_to) = strip_kw_prefix(r, "TO") {
+            let (new_tok, _) = take_ident_token(after_to.trim_start())?;
+            return Ok(SqlitePlan::Hpql(format!(
+                "ALTER TABLE {table} RENAME TO {};",
+                quote_hpql_ident(new_tok)
+            )));
+        }
+        let col_spec = strip_kw_prefix(r, "COLUMN").unwrap_or(r).trim_start();
+        let (old_col, after_old) = take_ident_token(col_spec)?;
+        if let Some(after_to) = strip_kw_prefix(after_old.trim_start(), "TO") {
+            let (new_col, _) = take_ident_token(after_to.trim_start())?;
+            return Ok(SqlitePlan::Hpql(format!(
+                "ALTER TABLE {table} RENAME COLUMN {} TO {};",
+                quote_hpql_ident(old_col),
+                quote_hpql_ident(new_col)
+            )));
+        }
+    }
     Err(HpqlError::Syntax {
         offset: 0,
         message: format!("unsupported ALTER TABLE action: `{sql}`"),
@@ -2417,18 +2739,41 @@ fn take_default_literal(s: &str) -> (Option<String>, &str) {
     let bytes = s.as_bytes();
     if bytes[0] == b'\'' {
         let end = scan_quoted_end(bytes, 0);
-        return (Some(s[..end].to_owned()), &s[end..]);
+        return (Some(escape_sqlite_string(&s[..end])), &s[end..]);
     }
     if bytes[0] == b'('
         && let Some(end) = find_matching_paren(s, 0)
     {
         let inner = s[1..end].trim();
-        let (val, _) = take_default_literal(inner);
-        return (val, &s[end + 1..]);
+        if let (Some(lit), rest) = take_default_literal(inner)
+            && rest.trim().is_empty()
+        {
+            return (Some(lit), &s[end + 1..]);
+        }
+        let mut dummy = 0;
+        let norm = normalize_sqlite_tokens(inner, &mut dummy);
+        if norm.is_empty() {
+            return (None, &s[end + 1..]);
+        }
+        return (Some(format!("({norm})")), &s[end + 1..]);
+    }
+    // Support optional leading `-` or `+` before a numeric literal (`DEFAULT -1`)
+    if matches!(bytes[0], b'-' | b'+') {
+        let rest_num = s[1..].trim_start();
+        let (num_tok, after_num) = take_any_token(rest_num);
+        if num_tok.parse::<i64>().is_ok() || num_tok.parse::<f64>().is_ok() {
+            let sign = if bytes[0] == b'-' { "-" } else { "" };
+            return (Some(format!("{sign}{num_tok}")), after_num);
+        }
     }
     let (tok, rest) = take_any_token(s);
     let up = tok.to_ascii_uppercase();
-    if up == "NULL" || up == "TRUE" || up == "FALSE" || tok.parse::<i64>().is_ok() {
+    if matches!(
+        up.as_str(),
+        "NULL" | "TRUE" | "FALSE" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME"
+    ) || tok.parse::<i64>().is_ok()
+        || tok.parse::<f64>().is_ok()
+    {
         (Some(tok.to_owned()), rest)
     } else {
         (None, rest)

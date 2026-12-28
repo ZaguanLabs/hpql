@@ -619,4 +619,113 @@ describe('@hpql/embedded', () => {
       migrated.close();
     });
   });
+
+  it('supports Issues #17-#21: backslash literals, DDL comments, unary +, tuple keyset pagination, param LIMIT/OFFSET, INSERT SELECT, writable CTEs, transactional DDL/RENAME/DEFAULT CURRENT_TIMESTAMP, pragma_* TVFs, trigger OLD/NEW.rowid, and FTS5 delete-all/rebuild', async () => {
+    const db = Database.inMemory({ strictIndexes: true });
+
+    // Transactional Effect-style migration with comments, DEFAULT CURRENT_TIMESTAMP, RENAME TO, pragma_table_info
+    await db.writeTransactionAsync(async (tx) => {
+      await tx.executeSqlAsync(`
+        CREATE TABLE effect_sql_migrations (
+          migration_id INTEGER PRIMARY KEY NOT NULL,
+          -- inline comment inside CREATE TABLE
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          /* block comment */
+          name VARCHAR(255) NOT NULL
+        )
+      `);
+      await tx.executeSqlAsync(
+        'INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?)',
+        [1, '001_initial']
+      );
+
+      await tx.executeSqlAsync(`
+        CREATE TABLE items_next (
+          id INTEGER PRIMARY KEY,
+          grp INTEGER NOT NULL,
+          path TEXT NOT NULL DEFAULT '\\'
+        )
+      `);
+      await tx.executeSqlAsync(
+        "INSERT INTO items_next (id, grp, path) VALUES (1, 10, 'C:\\a\\b'), (2, 10, 'C:\\c\\d'), (3, 20, 'C:\\e\\f')"
+      );
+      await tx.executeSqlAsync('ALTER TABLE items_next RENAME TO items');
+      await tx.executeSqlAsync('CREATE INDEX idx_items_grp_id ON items (grp ASC, id ASC)');
+
+      const cols = await tx.querySqlAsync("SELECT name FROM pragma_table_info('items') ORDER BY cid");
+      assert.deepEqual(
+        cols.map((c) => c.name),
+        ['id', 'grp', 'path']
+      );
+    });
+
+    // Rollback of transactional DDL leaves no trace
+    await assert.rejects(async () => {
+      await db.writeTransactionAsync(async (tx) => {
+        await tx.executeSqlAsync('CREATE TABLE ephemeral_tx (id INTEGER PRIMARY KEY)');
+        throw new Error('rollback ddl');
+      });
+    });
+    assert.throws(() => db.querySql('SELECT * FROM ephemeral_tx'));
+
+    // Backslash literal + unary +col
+    assert.equal(
+      db.queryOneSql("SELECT replace(path, '\\', '/') AS p FROM items WHERE +id = ?", [1]).p,
+      'C:/a/b'
+    );
+
+    // Row-value tuple keyset pagination + parameterized LIMIT / OFFSET
+    const keysetStmt = db.prepareSql(
+      'SELECT id FROM items WHERE (grp, id) > (?, ?) ORDER BY grp ASC, id ASC LIMIT ? OFFSET ?'
+    );
+    assert.deepEqual(keysetStmt.queryValues([10, 1, 2, 0]), [[2], [3]]);
+
+    // INSERT INTO ... SELECT + writable CTEs
+    db.executeSql('CREATE TABLE items_bak (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, path TEXT NOT NULL)');
+    db.executeSql('INSERT INTO items_bak (id, grp, path) SELECT id, grp, path FROM items');
+    db.executeSql(`
+      WITH target AS (SELECT id FROM items_bak WHERE grp = 10)
+      UPDATE items_bak SET grp = 99 WHERE id IN (SELECT id FROM target)
+    `);
+    assert.equal(db.queryOneSql('SELECT COUNT(*) AS c FROM items_bak WHERE grp = 99').c, 2);
+
+    // pragma_* TVFs
+    assert.equal(db.queryOneSql('SELECT name FROM pragma_database_list').name, 'main');
+    const bytesRow = db.queryOneSql(
+      'SELECT (SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size) AS b'
+    );
+    assert.ok(bytesRow.b >= 4096);
+
+    // Trigger OLD.rowid / NEW.rowid on TEXT PK + FTS5 'delete-all' / 'rebuild'
+    db.executeSqlBatch(`
+      CREATE TABLE msgs (message_id TEXT PRIMARY KEY, body TEXT NOT NULL, streaming INTEGER NOT NULL DEFAULT 0);
+      CREATE VIRTUAL TABLE msgs_fts USING fts5(body, tokenize='trigram');
+      CREATE TRIGGER tr_ins AFTER INSERT ON msgs WHEN NEW.streaming = 0 BEGIN
+        INSERT INTO msgs_fts (rowid, body) VALUES (NEW.rowid, NEW.body);
+      END;
+      CREATE TRIGGER tr_del AFTER DELETE ON msgs WHEN OLD.streaming = 0 BEGIN
+        DELETE FROM msgs_fts WHERE rowid = OLD.rowid;
+      END;
+    `);
+    db.executeSql("INSERT INTO msgs (message_id, body, streaming) VALUES ('m1', 'hello_trigram_sync', 0)");
+    assert.equal(
+      db.querySql('SELECT body FROM msgs_fts WHERE msgs_fts MATCH ? LIMIT ?', ['trigram_sync', 5]).length,
+      1
+    );
+    db.executeSql("INSERT INTO msgs_fts(msgs_fts) VALUES ('rebuild')");
+    assert.equal(
+      db.querySql('SELECT body FROM msgs_fts WHERE msgs_fts MATCH ?', ['trigram_sync']).length,
+      1
+    );
+    db.executeSql("DELETE FROM msgs WHERE message_id = 'm1'");
+    assert.equal(
+      db.querySql('SELECT body FROM msgs_fts WHERE msgs_fts MATCH ?', ['trigram_sync']).length,
+      0
+    );
+    db.executeSql("INSERT INTO msgs_fts (rowid, body) VALUES (7, 'to_clear_all')");
+    db.executeSql("INSERT INTO msgs_fts(msgs_fts) VALUES ('delete-all')");
+    assert.equal(db.queryOneSql('SELECT COUNT(*) AS c FROM msgs_fts').c, 0);
+
+    db.close();
+  });
 });

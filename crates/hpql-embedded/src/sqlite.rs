@@ -13,7 +13,8 @@ use hpql_core::{
 };
 use hpql_engine::{FtsSearchOptions, Session};
 use hpql_lang::sqlite::{
-    SessionScalarKind, SqlitePlan, split_sqlite_statements, translate_sqlite_with_schema,
+    Fts5Command, PragmaTableSpec, SessionScalarKind, SqlitePlan, split_sqlite_statements,
+    translate_sqlite_with_schema,
 };
 
 use crate::{
@@ -181,7 +182,11 @@ fn eval_fts_query_expr(expr: &str, params: &Params) -> Result<String, HpqlError>
             }),
         }
     } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+        if let Ok(hpql_lang::ast::Expr::Str(s)) = hpql_lang::parse_expr(trimmed) {
+            Ok(s)
+        } else {
+            Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+        }
     } else {
         Ok(trimmed.to_owned())
     }
@@ -395,8 +400,11 @@ impl Database {
                 if_not_exists,
                 hpql,
             } => {
+                let cat = match tx_session.as_deref() {
+                    Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
+                    None => self.engine()?.catalog_snapshot()?,
+                };
                 if *if_not_exists
-                    && let Ok(cat) = self.engine()?.catalog_snapshot()
                     && let Some(tbl) = cat
                         .databases
                         .get(&self.default_db)
@@ -407,13 +415,23 @@ impl Database {
                         "INDEX `{index_name}` already exists"
                     )));
                 }
+                if let Some(sess) = tx_session {
+                    let prev = sess.strict_indexes;
+                    sess.strict_indexes = false;
+                    let res = self.engine()?.execute_str(sess, hpql, params);
+                    sess.strict_indexes = prev;
+                    return Ok(map_query_result(res?));
+                }
                 let mut sess = self.new_sqlite_session();
                 Ok(map_query_result(
                     self.engine()?.execute_str(&mut sess, hpql, params)?,
                 ))
             }
             SqlitePlan::DropIndex { name, if_exists } => {
-                let cat = self.engine()?.catalog_snapshot()?;
+                let cat = match tx_session.as_deref() {
+                    Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
+                    None => self.engine()?.catalog_snapshot()?,
+                };
                 let owner = cat.databases.get(&self.default_db).and_then(|db| {
                     db.tables
                         .values()
@@ -428,15 +446,25 @@ impl Database {
                     }
                     return Err(HpqlError::Storage(format!("index `{name}` does not exist")));
                 };
+                let ddl = format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;");
+                if let Some(sess) = tx_session {
+                    let prev = sess.strict_indexes;
+                    sess.strict_indexes = false;
+                    let res = self.engine()?.execute_str(sess, &ddl, params);
+                    sess.strict_indexes = prev;
+                    return Ok(map_query_result(res?));
+                }
                 let mut sess = self.new_sqlite_session();
-                Ok(map_query_result(self.engine()?.execute_str(
-                    &mut sess,
-                    &format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;"),
-                    params,
-                )?))
+                Ok(map_query_result(
+                    self.engine()?.execute_str(&mut sess, &ddl, params)?,
+                ))
             }
             SqlitePlan::Pragma { name, arg, is_set } => {
-                self.exec_sqlite_pragma(name, arg.as_deref(), *is_set)
+                let cat = match tx_session.as_deref() {
+                    Some(sess) => Some(self.engine()?.session_catalog_snapshot(sess)?),
+                    None => None,
+                };
+                self.exec_sqlite_pragma(name, arg.as_deref(), *is_set, cat.as_ref())
             }
             SqlitePlan::Vacuum => {
                 let _ = self.compact()?;
@@ -493,7 +521,40 @@ impl Database {
                 };
                 Ok(single_row_outcome(alias, val))
             }
-            SqlitePlan::SqliteSchemaQuery { hpql } => self.exec_sqlite_schema_query(hpql, params),
+            SqlitePlan::SqliteSchemaQuery { hpql } => {
+                let cat = match tx_session.as_deref() {
+                    Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
+                    None => self.engine()?.catalog_snapshot()?,
+                };
+                self.exec_virtual_meta_query(hpql, true, &[], params, &cat)
+            }
+            SqlitePlan::VirtualMetaQuery {
+                hpql,
+                include_sqlite_schema,
+                pragmas,
+            } => {
+                let cat = match tx_session.as_deref() {
+                    Some(sess) => self.engine()?.session_catalog_snapshot(sess)?,
+                    None => self.engine()?.catalog_snapshot()?,
+                };
+                self.exec_virtual_meta_query(hpql, *include_sqlite_schema, pragmas, params, &cat)
+            }
+            SqlitePlan::Fts5Command { table, command } => {
+                let engine = self.engine()?;
+                if let Some(sess) = tx_session {
+                    match command {
+                        Fts5Command::DeleteAll => engine.fts_delete_all(sess, table)?,
+                        Fts5Command::Rebuild => engine.fts_rebuild(sess, table)?,
+                    }
+                } else {
+                    let mut sess = self.new_sqlite_session();
+                    match command {
+                        Fts5Command::DeleteAll => engine.fts_delete_all(&mut sess, table)?,
+                        Fts5Command::Rebuild => engine.fts_rebuild(&mut sess, table)?,
+                    }
+                }
+                Ok(empty_rows_outcome())
+            }
             SqlitePlan::CreateFts5 {
                 table,
                 if_not_exists,
@@ -518,6 +579,13 @@ impl Database {
                     fts_cols.join(", ")
                 ));
                 let ddl = format!("CREATE TABLE {ine}`{table}` {{ {} }};", defs.join(", "));
+                if let Some(sess) = tx_session {
+                    let prev = sess.strict_indexes;
+                    sess.strict_indexes = false;
+                    let res = self.engine()?.execute_str(sess, &ddl, &Params::new());
+                    sess.strict_indexes = prev;
+                    return Ok(map_query_result(res?));
+                }
                 let mut sess = self.new_sqlite_session();
                 Ok(map_query_result(self.engine()?.execute_str(
                     &mut sess,
@@ -531,14 +599,37 @@ impl Database {
                 select_cols,
                 extra_filter_sql,
                 limit,
-            } => self.exec_fts5_match_query(
-                table,
-                query_expr,
-                select_cols,
-                extra_filter_sql.as_deref(),
-                *limit,
-                params,
-            ),
+                limit_expr,
+            } => {
+                let resolved_limit = if let Some(lexpr) = limit_expr {
+                    let trimmed = lexpr.trim();
+                    if let Some(pname) = trimmed.strip_prefix('$') {
+                        match params.get(pname) {
+                            Some(Value::I64(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
+                            Some(Value::I32(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
+                            Some(Value::I64(_) | Value::I32(_)) => 10_000,
+                            _ => {
+                                return Err(HpqlError::TypeMismatch {
+                                    expected: "integer".to_owned(),
+                                    actual: format!("invalid FTS5 LIMIT parameter `${pname}`"),
+                                });
+                            }
+                        }
+                    } else {
+                        trimmed.parse::<usize>().unwrap_or(*limit)
+                    }
+                } else {
+                    *limit
+                };
+                self.exec_fts5_match_query(
+                    table,
+                    query_expr,
+                    select_cols,
+                    extra_filter_sql.as_deref(),
+                    resolved_limit,
+                    params,
+                )
+            }
             _ => Err(HpqlError::Storage("unsupported SQLite plan".into())),
         }
     }
@@ -549,6 +640,7 @@ impl Database {
         name: &str,
         arg: Option<&str>,
         is_set: bool,
+        cat_override: Option<&hpql_engine::Catalog>,
     ) -> Result<ExecOutcome, HpqlError> {
         match name {
             "table_info" | "table_xinfo" => {
@@ -556,7 +648,13 @@ impl Database {
                     offset: 0,
                     message: format!("PRAGMA {name} requires a table name"),
                 })?;
-                let cat = self.engine()?.catalog_snapshot()?;
+                let owned_cat;
+                let cat = if let Some(c) = cat_override {
+                    c
+                } else {
+                    owned_cat = self.engine()?.catalog_snapshot()?;
+                    &owned_cat
+                };
                 let Some(tbl) = cat
                     .databases
                     .get(&self.default_db)
@@ -717,72 +815,123 @@ impl Database {
         }
     }
 
-    fn exec_sqlite_schema_query(
+    #[allow(clippy::too_many_lines)]
+    fn exec_virtual_meta_query(
         &self,
         hpql: &str,
+        include_sqlite_schema: bool,
+        pragmas: &[PragmaTableSpec],
         params: &Params,
+        cat: &hpql_engine::Catalog,
     ) -> Result<ExecOutcome, HpqlError> {
-        let cat = self.engine()?.catalog_snapshot()?;
         let mem = crate::OpenOptions::new()
             .strict_indexes(false)
             .open_in_memory()?;
-        mem.execute(
-            "CREATE TABLE sqlite_schema {
-                id i64 PRIMARY KEY AUTO_INCREMENT,
-                type str,
-                name str,
-                tbl_name str,
-                rootpage i64,
-                sql str?
-            };",
-            &Params::new(),
-        )?;
-        let mut rootpage = 2_i64;
-        if let Some(db_meta) = cat.databases.get(&self.default_db) {
-            let mut rows = Vec::new();
-            let mut next_id = 1_i64;
-            for tbl in db_meta.tables.values() {
-                rows.push(vec![
-                    Value::I64(next_id),
-                    Value::Str("table".into()),
-                    Value::Str(tbl.name.clone()),
-                    Value::Str(tbl.name.clone()),
-                    Value::I64(rootpage),
-                    Value::Str(format_sqlite_table_sql(tbl)),
-                ]);
-                next_id += 1;
-                rootpage += 1;
 
-                for idx in &tbl.indexes {
+        if include_sqlite_schema {
+            mem.execute(
+                "CREATE TABLE sqlite_schema {
+                    id i64 PRIMARY KEY AUTO_INCREMENT,
+                    type str,
+                    name str,
+                    tbl_name str,
+                    rootpage i64,
+                    sql str?
+                };",
+                &Params::new(),
+            )?;
+            let mut rootpage = 2_i64;
+            if let Some(db_meta) = cat.databases.get(&self.default_db) {
+                let mut rows = Vec::new();
+                let mut next_id = 1_i64;
+                for tbl in db_meta.tables.values() {
                     rows.push(vec![
                         Value::I64(next_id),
-                        Value::Str("index".into()),
-                        Value::Str(idx.name.clone()),
+                        Value::Str("table".into()),
+                        Value::Str(tbl.name.clone()),
                         Value::Str(tbl.name.clone()),
                         Value::I64(rootpage),
-                        Value::Str(format_sqlite_index_sql(tbl, idx)),
+                        Value::Str(format_sqlite_table_sql(tbl)),
                     ]);
                     next_id += 1;
                     rootpage += 1;
+
+                    for idx in &tbl.indexes {
+                        rows.push(vec![
+                            Value::I64(next_id),
+                            Value::Str("index".into()),
+                            Value::Str(idx.name.clone()),
+                            Value::Str(tbl.name.clone()),
+                            Value::I64(rootpage),
+                            Value::Str(format_sqlite_index_sql(tbl, idx)),
+                        ]);
+                        next_id += 1;
+                        rootpage += 1;
+                    }
+                    for tr in &tbl.triggers {
+                        rows.push(vec![
+                            Value::I64(next_id),
+                            Value::Str("trigger".into()),
+                            Value::Str(tr.name.clone()),
+                            Value::Str(tbl.name.clone()),
+                            Value::I64(0),
+                            Value::Str(format_sqlite_trigger_sql(tbl, tr)),
+                        ]);
+                        next_id += 1;
+                    }
                 }
-                for tr in &tbl.triggers {
-                    rows.push(vec![
-                        Value::I64(next_id),
-                        Value::Str("trigger".into()),
-                        Value::Str(tr.name.clone()),
-                        Value::Str(tbl.name.clone()),
-                        Value::I64(0),
-                        Value::Str(format_sqlite_trigger_sql(tbl, tr)),
-                    ]);
-                    next_id += 1;
+                if !rows.is_empty() {
+                    mem.bulk_load_sorted(vec![("sqlite_schema".to_owned(), rows)])?;
                 }
-            }
-            if !rows.is_empty() {
-                mem.bulk_load_sorted(vec![("sqlite_schema".to_owned(), rows)])?;
             }
         }
-        // Rewrite `SELECT *` to omit internal synthetic `id` column so `sqlite_schema` has exact 5 SQLite columns!
-        let adjusted = if let Some(prefix) = hpql.strip_suffix("SELECT *;") {
+
+        for spec in pragmas {
+            let arg_val = match &spec.arg_expr {
+                Some(expr) => Some(eval_fts_query_expr(expr, params)?),
+                None => None,
+            };
+            let outcome =
+                self.exec_sqlite_pragma(&spec.pragma, arg_val.as_deref(), false, Some(cat))?;
+            let pragma_rows = outcome.into_rows()?;
+            let ddl = match spec.pragma.as_str() {
+                "table_info" | "table_xinfo" => format!(
+                    "CREATE TABLE `{}` {{ cid i64 PRIMARY KEY, name str, type str, notnull i64, dflt_value str?, pk i64 }};",
+                    spec.virtual_table
+                ),
+                "database_list" => format!(
+                    "CREATE TABLE `{}` {{ seq i64 PRIMARY KEY, name str, file str }};",
+                    spec.virtual_table
+                ),
+                "page_size" => format!(
+                    "CREATE TABLE `{}` {{ page_size i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "page_count" => format!(
+                    "CREATE TABLE `{}` {{ page_count i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "freelist_count" => format!(
+                    "CREATE TABLE `{}` {{ freelist_count i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                _ => continue,
+            };
+            mem.execute(&ddl, &Params::new())?;
+            let mut bulk_rows = Vec::new();
+            for row in pragma_rows.iter() {
+                bulk_rows.push(row.values().to_vec());
+            }
+            if !bulk_rows.is_empty() {
+                mem.bulk_load_sorted(vec![(spec.virtual_table.clone(), bulk_rows)])?;
+            }
+        }
+
+        // Rewrite `SELECT *` on pure `sqlite_schema` queries to omit internal synthetic `id` column.
+        let adjusted = if include_sqlite_schema
+            && pragmas.is_empty()
+            && let Some(prefix) = hpql.strip_suffix("SELECT *;")
+        {
             format!("{prefix}SELECT type, name, tbl_name, rootpage, sql;")
         } else {
             hpql.to_owned()
@@ -899,8 +1048,9 @@ impl Database {
 
 impl EmbeddedTx<'_> {
     /// Executes a single `SQLite` SQL statement inside this transaction.
+    #[allow(clippy::too_many_lines)]
     pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
-        let cat = self.engine.catalog_snapshot()?;
+        let cat = self.engine.session_catalog_snapshot(&self.session)?;
         let db_name = self.session.database.clone();
         let plan = translate_sqlite_with_schema(sql, |tbl| {
             cat.databases
@@ -916,6 +1066,94 @@ impl EmbeddedTx<'_> {
                 let res = self.engine.execute_str(&mut self.session, &hpql, params);
                 self.session.strict_indexes = prev;
                 Ok(map_query_result(res?))
+            }
+            SqlitePlan::CreateIndex {
+                table,
+                index_name,
+                if_not_exists,
+                hpql,
+            } => {
+                if if_not_exists
+                    && let Some(tbl) = cat
+                        .databases
+                        .get(&db_name)
+                        .and_then(|d| d.tables.get(&table))
+                    && tbl.indexes.iter().any(|i| i.name == index_name)
+                {
+                    return Ok(ExecOutcome::Message(format!(
+                        "INDEX `{index_name}` already exists"
+                    )));
+                }
+                let prev = self.session.strict_indexes;
+                self.session.strict_indexes = false;
+                let res = self.engine.execute_str(&mut self.session, &hpql, params);
+                self.session.strict_indexes = prev;
+                Ok(map_query_result(res?))
+            }
+            SqlitePlan::DropIndex { name, if_exists } => {
+                let owner = cat.databases.get(&db_name).and_then(|db| {
+                    db.tables
+                        .values()
+                        .find(|t| t.indexes.iter().any(|i| i.name == name))
+                        .map(|t| t.name.clone())
+                });
+                let Some(tbl_name) = owner else {
+                    if if_exists {
+                        return Ok(ExecOutcome::Message(format!(
+                            "INDEX `{name}` did not exist"
+                        )));
+                    }
+                    return Err(HpqlError::Storage(format!("index `{name}` does not exist")));
+                };
+                let ddl = format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;");
+                let prev = self.session.strict_indexes;
+                self.session.strict_indexes = false;
+                let res = self.engine.execute_str(&mut self.session, &ddl, params);
+                self.session.strict_indexes = prev;
+                Ok(map_query_result(res?))
+            }
+            SqlitePlan::CreateFts5 {
+                table,
+                if_not_exists,
+                columns,
+                tokenizer,
+                ..
+            } => {
+                let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
+                let tok = match tokenizer {
+                    FulltextTokenizer::Trigram => " TOKENIZER trigram",
+                    FulltextTokenizer::UnicodeCjk => " TOKENIZER unicode_cjk",
+                    _ => "",
+                };
+                let mut defs = vec!["rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned()];
+                let mut fts_cols = Vec::with_capacity(columns.len());
+                for c in columns {
+                    defs.push(format!("`{c}` str?"));
+                    fts_cols.push(format!("`{c}`"));
+                }
+                defs.push(format!(
+                    "FULLTEXT INDEX idx_fts5 ({}){tok}",
+                    fts_cols.join(", ")
+                ));
+                let ddl = format!("CREATE TABLE {ine}`{table}` {{ {} }};", defs.join(", "));
+                let prev = self.session.strict_indexes;
+                self.session.strict_indexes = false;
+                let res = self
+                    .engine
+                    .execute_str(&mut self.session, &ddl, &Params::new());
+                self.session.strict_indexes = prev;
+                Ok(map_query_result(res?))
+            }
+            SqlitePlan::Fts5Command { table, command } => {
+                match command {
+                    Fts5Command::DeleteAll => {
+                        self.engine.fts_delete_all(&mut self.session, &table)?;
+                    }
+                    Fts5Command::Rebuild => {
+                        self.engine.fts_rebuild(&mut self.session, &table)?;
+                    }
+                }
+                Ok(empty_rows_outcome())
             }
             SqlitePlan::Savepoint(name) => {
                 self.savepoint(&name)?;
@@ -946,8 +1184,17 @@ impl EmbeddedTx<'_> {
 impl OwnedEmbeddedTx {
     /// Executes a single `SQLite` SQL statement inside this owned transaction.
     pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
-        let prep = self.db.prepare_sql(sql)?;
-        self.execute_prepared_sql(&prep, params)
+        let engine = self.db.engine()?;
+        let cat = engine.session_catalog_snapshot(&self.session)?;
+        let db_name = self.session.database.clone();
+        let plan = translate_sqlite_with_schema(sql, |tbl| {
+            cat.databases
+                .get(&db_name)
+                .and_then(|d| d.tables.get(tbl))
+                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+        })?;
+        self.db
+            .exec_sqlite_plan(&plan, params, Some(&mut self.session))
     }
 
     /// Executes a `SQLite` SQL query inside this owned transaction and returns its [`Rows`].

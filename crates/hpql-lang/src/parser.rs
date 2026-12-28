@@ -290,7 +290,7 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Get(Box::new(self.parse_get()?)));
         }
         if self.eat_kw("WITH") {
-            return Ok(Statement::Get(Box::new(self.parse_with_get()?)));
+            return self.parse_with_stmt();
         }
         if self.eat_kw("PUT") {
             return Ok(Statement::Put(self.parse_put()?));
@@ -506,8 +506,18 @@ impl<'a> Parser<'a> {
                     None
                 };
                 actions.push(AlterAction::AlterDefault(name, default));
+            } else if self.eat_kw("RENAME") {
+                if self.eat_kw("TO") {
+                    actions.push(AlterAction::RenameTable(self.expect_ident()?));
+                } else {
+                    let _ = self.eat_kw("COLUMN");
+                    let old_col = self.expect_ident()?;
+                    self.expect_kw("TO")?;
+                    let new_col = self.expect_ident()?;
+                    actions.push(AlterAction::RenameColumn(old_col, new_col));
+                }
             } else {
-                return Err(self.err("expected ADD, ALTER or DROP in ALTER TABLE"));
+                return Err(self.err("expected ADD, ALTER, RENAME or DROP in ALTER TABLE"));
             }
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
@@ -739,14 +749,51 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_default(&mut self) -> Result<ColumnDefault, HpqlError> {
+        if self.eat_kw("CURRENT_TIMESTAMP") {
+            return Ok(ColumnDefault::CurrentTimestamp);
+        }
+        if self.eat_kw("CURRENT_DATE") {
+            return Ok(ColumnDefault::CurrentDate);
+        }
+        if self.eat_kw("CURRENT_TIME") {
+            return Ok(ColumnDefault::CurrentTime);
+        }
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+            let start_tok = self.bump().expect("checked LParen");
+            let inner_start = start_tok.span.end;
+            let expr = self.parse_expr()?;
+            let end_tok = self
+                .peek()
+                .ok_or_else(|| self.err("unterminated DEFAULT expression"))?;
+            if end_tok.kind != TokenKind::RParen {
+                return Err(self.err("expected `)` closing DEFAULT expression"));
+            }
+            let inner_end = end_tok.span.start;
+            self.pos += 1;
+            return match expr {
+                Expr::Null => Ok(ColumnDefault::Null),
+                Expr::Bool(value) => Ok(ColumnDefault::Bool {
+                    value,
+                    uppercase: false,
+                }),
+                Expr::Int(n) => Ok(ColumnDefault::Integer(n)),
+                Expr::Str(s) => Ok(ColumnDefault::Text(s)),
+                _ => Ok(ColumnDefault::Expr(
+                    self.input[inner_start..inner_end].trim().to_owned(),
+                )),
+            };
+        }
         let uppercase = matches!(self.peek().map(|t| &t.kind),
             Some(TokenKind::Ident(s)) if s == "TRUE" || s == "FALSE");
         match self.parse_expr()? {
             Expr::Null => Ok(ColumnDefault::Null),
             Expr::Bool(value) => Ok(ColumnDefault::Bool { value, uppercase }),
             Expr::Int(n) => Ok(ColumnDefault::Integer(n)),
+            Expr::Float(f) => Ok(ColumnDefault::Expr(f.to_string())),
             Expr::Str(s) => Ok(ColumnDefault::Text(s)),
-            _ => Err(self.err("DEFAULT requires a null, boolean, integer or string literal")),
+            _ => Err(self.err(
+                "DEFAULT requires a literal, CURRENT_TIMESTAMP/DATE/TIME, or parenthesized scalar expression",
+            )),
         }
     }
 
@@ -1254,7 +1301,18 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_with_get(&mut self) -> Result<GetQuery, HpqlError> {
+    fn parse_limit_or_offset(&mut self) -> Result<(Option<usize>, Option<Expr>), HpqlError> {
+        let expr = self.parse_add()?;
+        if let Expr::Int(n) = expr
+            && n >= 0
+            && let Ok(u) = usize::try_from(n)
+        {
+            return Ok((Some(u), None));
+        }
+        Ok((None, Some(expr)))
+    }
+
+    fn parse_cte_header(&mut self) -> Result<(bool, Vec<crate::ast::CteDef>), HpqlError> {
         let with_recursive = self.eat_kw("RECURSIVE");
         let mut ctes = Vec::new();
         loop {
@@ -1287,6 +1345,40 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        Ok((with_recursive, ctes))
+    }
+
+    fn parse_with_stmt(&mut self) -> Result<Statement, HpqlError> {
+        let (with_recursive, ctes) = self.parse_cte_header()?;
+        if self.eat_kw("GET") {
+            let mut main = self.parse_get()?;
+            main.with_recursive = with_recursive;
+            main.ctes = ctes;
+            return Ok(Statement::Get(Box::new(main)));
+        }
+        if self.eat_kw("PUT") {
+            let mut q = self.parse_put()?;
+            q.with_recursive = with_recursive;
+            q.ctes = ctes;
+            return Ok(Statement::Put(q));
+        }
+        if self.eat_kw("UPDATE") {
+            let mut q = self.parse_update()?;
+            q.with_recursive = with_recursive;
+            q.ctes = ctes;
+            return Ok(Statement::Update(q));
+        }
+        if self.eat_kw("DELETE") {
+            let mut q = self.parse_delete()?;
+            q.with_recursive = with_recursive;
+            q.ctes = ctes;
+            return Ok(Statement::Delete(q));
+        }
+        Err(self.err("expected GET, PUT, UPDATE, or DELETE after WITH CTE"))
+    }
+
+    fn parse_with_get(&mut self) -> Result<GetQuery, HpqlError> {
+        let (with_recursive, ctes) = self.parse_cte_header()?;
         self.expect_kw("GET")?;
         let mut main = self.parse_get()?;
         main.with_recursive = with_recursive;
@@ -1322,13 +1414,19 @@ impl<'a> Parser<'a> {
             first.set_ops = set_ops;
             first.set_order_by = self.parse_order_by()?;
             if self.eat_kw("LIMIT") {
-                first.set_limit = Some(self.expect_usize()?);
+                let (lit, expr) = self.parse_limit_or_offset()?;
+                first.set_limit = lit;
+                first.set_limit_expr = expr;
             }
             if self.eat_kw("OFFSET") {
-                first.set_offset = Some(self.expect_usize()?);
+                let (lit, expr) = self.parse_limit_or_offset()?;
+                first.set_offset = lit;
+                first.set_offset_expr = expr;
             }
-            if first.set_limit.is_none() && self.eat_kw("LIMIT") {
-                first.set_limit = Some(self.expect_usize()?);
+            if first.set_limit.is_none() && first.set_limit_expr.is_none() && self.eat_kw("LIMIT") {
+                let (lit, expr) = self.parse_limit_or_offset()?;
+                first.set_limit = lit;
+                first.set_limit_expr = expr;
             }
         }
         Ok(first)
@@ -1383,15 +1481,15 @@ impl<'a> Parser<'a> {
 
         let mut order_by = self.parse_order_by()?;
         let mut after = self.parse_after()?;
-        let mut limit = if self.eat_kw("LIMIT") {
-            Some(self.expect_usize()?)
+        let (mut limit, mut limit_expr) = if self.eat_kw("LIMIT") {
+            self.parse_limit_or_offset()?
         } else {
-            None
+            (None, None)
         };
-        let mut offset = if self.eat_kw("OFFSET") {
-            Some(self.expect_usize()?)
+        let (mut offset, mut offset_expr) = if self.eat_kw("OFFSET") {
+            self.parse_limit_or_offset()?
         } else {
-            None
+            (None, None)
         };
         let mut for_update = if self.eat_kw("FOR") {
             self.expect_kw("UPDATE")?;
@@ -1418,11 +1516,11 @@ impl<'a> Parser<'a> {
             if after.is_none() {
                 after = self.parse_after()?;
             }
-            if limit.is_none() && self.eat_kw("LIMIT") {
-                limit = Some(self.expect_usize()?);
+            if limit.is_none() && limit_expr.is_none() && self.eat_kw("LIMIT") {
+                (limit, limit_expr) = self.parse_limit_or_offset()?;
             }
-            if offset.is_none() && self.eat_kw("OFFSET") {
-                offset = Some(self.expect_usize()?);
+            if offset.is_none() && offset_expr.is_none() && self.eat_kw("OFFSET") {
+                (offset, offset_expr) = self.parse_limit_or_offset()?;
             }
             if !for_update && self.eat_kw("FOR") {
                 self.expect_kw("UPDATE")?;
@@ -1448,13 +1546,17 @@ impl<'a> Parser<'a> {
             order_by,
             after,
             limit,
+            limit_expr,
             offset,
+            offset_expr,
             for_update,
             select,
             set_ops: Vec::new(),
             set_order_by: Vec::new(),
             set_limit: None,
+            set_limit_expr: None,
             set_offset: None,
+            set_offset_expr: None,
         })
     }
 
@@ -1635,27 +1737,27 @@ impl<'a> Parser<'a> {
 
     fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
         let table = self.expect_ident()?;
-        if self.eat_kind(&TokenKind::LParen) {
+        let (rows, source) = if self.eat_kind(&TokenKind::LParen) {
             let mut columns = vec![self.expect_ident()?];
             while self.eat_kind(&TokenKind::Comma) {
                 columns.push(self.expect_ident()?);
             }
             self.expect_kind(&TokenKind::RParen)?;
-            self.expect_kw("FROM")?;
-            self.expect_kw("GET")?;
-            let source = self.nested(Self::parse_get)?;
-            return Ok(PutQuery {
-                table,
-                rows: Vec::new(),
-                source: Some((columns, Box::new(source))),
-                on_conflict: None,
-                returning: Vec::new(),
-            });
-        }
-        let mut rows = vec![self.parse_field_block()?];
-        while self.eat_kind(&TokenKind::Comma) {
-            rows.push(self.parse_field_block()?);
-        }
+            let _ = self.eat_kw("FROM");
+            let source_query = if self.eat_kw("WITH") {
+                self.nested(Self::parse_with_get)?
+            } else {
+                self.expect_kw("GET")?;
+                self.nested(Self::parse_get)?
+            };
+            (Vec::new(), Some((columns, Box::new(source_query))))
+        } else {
+            let mut rows = vec![self.parse_field_block()?];
+            while self.eat_kind(&TokenKind::Comma) {
+                rows.push(self.parse_field_block()?);
+            }
+            (rows, None)
+        };
 
         let on_conflict = if self.eat_kw("ON") {
             self.expect_kw("CONFLICT")?;
@@ -1685,9 +1787,11 @@ impl<'a> Parser<'a> {
         };
 
         Ok(PutQuery {
+            with_recursive: false,
+            ctes: Vec::new(),
             table,
             rows,
-            source: None,
+            source,
             on_conflict,
             returning,
         })
@@ -1730,6 +1834,8 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         Ok(UpdateQuery {
+            with_recursive: false,
+            ctes: Vec::new(),
             table,
             allow_scan,
             filter,
@@ -1749,6 +1855,8 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         Ok(DeleteQuery {
+            with_recursive: false,
+            ctes: Vec::new(),
             table,
             allow_scan,
             filter,
@@ -1821,8 +1929,209 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn is_tuple_ahead(&self) -> bool {
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+            return false;
+        }
+        if matches!(
+            self.peek_n(1).map(|t| &t.kind),
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("GET") || s.eq_ignore_ascii_case("SELECT")
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut idx = self.pos;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => return true,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    fn parse_tuple_exprs(&mut self) -> Result<Vec<Expr>, HpqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut items = vec![self.parse_expr()?];
+        while self.eat_kind(&TokenKind::Comma) {
+            items.push(self.parse_expr()?);
+            if items.len() > 16 {
+                return Err(self.err("row-value tuple exceeds maximum arity of 16"));
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(items)
+    }
+
+    fn desugar_tuple_cmp(
+        &self,
+        lhs: Vec<Expr>,
+        op: BinOp,
+        rhs: Vec<Expr>,
+    ) -> Result<Expr, HpqlError> {
+        if lhs.len() != rhs.len() || lhs.len() < 2 {
+            return Err(self.err("row-value tuple comparison requires matching arity >= 2"));
+        }
+        let k = lhs.len();
+        match op {
+            BinOp::Eq | BinOp::Is => {
+                let mut iter = lhs.into_iter().zip(rhs);
+                let (l0, r0) = iter.next().expect("arity >= 2");
+                let mut acc = Expr::Binary {
+                    left: Box::new(l0),
+                    op,
+                    right: Box::new(r0),
+                };
+                for (l, r) in iter {
+                    acc = Expr::Binary {
+                        left: Box::new(acc),
+                        op: BinOp::And,
+                        right: Box::new(Expr::Binary {
+                            left: Box::new(l),
+                            op,
+                            right: Box::new(r),
+                        }),
+                    };
+                }
+                Ok(acc)
+            }
+            BinOp::NotEq | BinOp::IsNot => {
+                let mut iter = lhs.into_iter().zip(rhs);
+                let (l0, r0) = iter.next().expect("arity >= 2");
+                let mut acc = Expr::Binary {
+                    left: Box::new(l0),
+                    op,
+                    right: Box::new(r0),
+                };
+                for (l, r) in iter {
+                    acc = Expr::Binary {
+                        left: Box::new(acc),
+                        op: BinOp::Or,
+                        right: Box::new(Expr::Binary {
+                            left: Box::new(l),
+                            op,
+                            right: Box::new(r),
+                        }),
+                    };
+                }
+                Ok(acc)
+            }
+            BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let (strict, loose) = match op {
+                    BinOp::Lt | BinOp::LtEq => (BinOp::Lt, BinOp::LtEq),
+                    _ => (BinOp::Gt, BinOp::GtEq),
+                };
+                let leading_bound = Expr::Binary {
+                    left: Box::new(lhs[0].clone()),
+                    op: loose,
+                    right: Box::new(rhs[0].clone()),
+                };
+                let mut acc = Expr::Binary {
+                    left: Box::new(lhs[k - 1].clone()),
+                    op,
+                    right: Box::new(rhs[k - 1].clone()),
+                };
+                for i in (0..k - 1).rev() {
+                    let strict_cmp = Expr::Binary {
+                        left: Box::new(lhs[i].clone()),
+                        op: strict,
+                        right: Box::new(rhs[i].clone()),
+                    };
+                    let eq_cmp = Expr::Binary {
+                        left: Box::new(lhs[i].clone()),
+                        op: BinOp::Eq,
+                        right: Box::new(rhs[i].clone()),
+                    };
+                    acc = Expr::Binary {
+                        left: Box::new(strict_cmp),
+                        op: BinOp::Or,
+                        right: Box::new(Expr::Binary {
+                            left: Box::new(eq_cmp),
+                            op: BinOp::And,
+                            right: Box::new(acc),
+                        }),
+                    };
+                }
+                // Conjoin the implied leading bound (`l0 >= r0` or `l0 <= r0`), which is
+                // 3VL-equivalent and immediately enables index range scanning on `(l0, ...)`.
+                Ok(Expr::Binary {
+                    left: Box::new(leading_bound),
+                    op: BinOp::And,
+                    right: Box::new(acc),
+                })
+            }
+            _ => Err(self.err("unsupported operator for row-value tuple comparison")),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
+        if self.is_tuple_ahead() {
+            let lhs = self.parse_tuple_exprs()?;
+            if self.eat_kw("IS") {
+                let negated = self.eat_kw("NOT");
+                let rhs = self.parse_tuple_exprs()?;
+                let op = if negated { BinOp::IsNot } else { BinOp::Is };
+                return self.desugar_tuple_cmp(lhs, op, rhs);
+            }
+            let negated_in = self.is_kw("NOT")
+                && matches!(
+                    self.peek_n(1),
+                    Some(Token {
+                        kind: TokenKind::Ident(s),
+                        ..
+                    }) if s.eq_ignore_ascii_case("IN")
+                );
+            if negated_in {
+                self.pos += 1;
+            }
+            if self.eat_kw("IN") {
+                self.expect_kind(&TokenKind::LParen)?;
+                let first_rhs = self.parse_tuple_exprs()?;
+                let mut acc = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, first_rhs)?;
+                while self.eat_kind(&TokenKind::Comma) {
+                    let next_rhs = self.parse_tuple_exprs()?;
+                    let term = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, next_rhs)?;
+                    acc = Expr::Binary {
+                        left: Box::new(acc),
+                        op: BinOp::Or,
+                        right: Box::new(term),
+                    };
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(if negated_in {
+                    Expr::Not(Box::new(acc))
+                } else {
+                    acc
+                });
+            }
+            let op = if self.eat_kind(&TokenKind::Eq) {
+                BinOp::Eq
+            } else if self.eat_kind(&TokenKind::NotEq) {
+                BinOp::NotEq
+            } else if self.eat_kind(&TokenKind::Lt) {
+                BinOp::Lt
+            } else if self.eat_kind(&TokenKind::LtEq) {
+                BinOp::LtEq
+            } else if self.eat_kind(&TokenKind::Gt) {
+                BinOp::Gt
+            } else if self.eat_kind(&TokenKind::GtEq) {
+                BinOp::GtEq
+            } else {
+                return Err(self.err("expected comparison operator after row-value tuple"));
+            };
+            let rhs = self.parse_tuple_exprs()?;
+            return self.desugar_tuple_cmp(lhs, op, rhs);
+        }
+
         let left = self.parse_bitor()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
@@ -2123,6 +2432,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kind(&TokenKind::Minus) {
             return self.parse_unary_minus();
+        }
+        if self.eat_kind(&TokenKind::Plus) {
+            return self.nested(Self::parse_primary);
         }
         if self.eat_kw("TRUE") {
             return Ok(Expr::Bool(true));

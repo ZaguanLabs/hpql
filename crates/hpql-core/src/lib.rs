@@ -123,14 +123,47 @@ pub struct ForeignKeyDef {
     pub on_update: FkAction,
 }
 
-/// A constant schema default. Expressions are never evaluated on behalf
-/// of another session when inserting rows.
+/// A schema column default (constant literal, SQL current date/time, or deterministic scalar expression).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnDefault {
     Null,
     Bool { value: bool, uppercase: bool },
     Integer(i64),
     Text(String),
+    CurrentTimestamp,
+    CurrentDate,
+    CurrentTime,
+    Expr(String),
+}
+
+fn utc_now_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = u32::try_from(rem / 3600).unwrap_or(0);
+    let mm = u32::try_from((rem % 3600) / 60).unwrap_or(0);
+    let ss = u32::try_from(rem % 60).unwrap_or(0);
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (
+        i32::try_from(year).unwrap_or(1970),
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+        hh,
+        mm,
+        ss,
+    )
 }
 
 impl ColumnDefault {
@@ -146,15 +179,31 @@ impl ColumnDefault {
             Self::Bool { value, .. } => value.to_string(),
             Self::Integer(n) => n.to_string(),
             Self::Text(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+            Self::CurrentTimestamp => "CURRENT_TIMESTAMP".into(),
+            Self::CurrentDate => "CURRENT_DATE".into(),
+            Self::CurrentTime => "CURRENT_TIME".into(),
+            Self::Expr(expr) => format!("({expr})"),
         }
     }
 
     pub fn value(&self) -> Value {
         match self {
-            Self::Null => Value::Null,
+            Self::Null | Self::Expr(_) => Value::Null,
             Self::Bool { value, .. } => Value::Bool(*value),
             Self::Integer(n) => Value::I64(*n),
             Self::Text(s) => Value::Str(s.clone()),
+            Self::CurrentTimestamp => {
+                let (y, m, d, hh, mm, ss) = utc_now_ymdhms();
+                Value::Str(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+            }
+            Self::CurrentDate => {
+                let (y, m, d, _, _, _) = utc_now_ymdhms();
+                Value::Str(format!("{y:04}-{m:02}-{d:02}"))
+            }
+            Self::CurrentTime => {
+                let (_, _, _, hh, mm, ss) = utc_now_ymdhms();
+                Value::Str(format!("{hh:02}:{mm:02}:{ss:02}"))
+            }
         }
     }
 }

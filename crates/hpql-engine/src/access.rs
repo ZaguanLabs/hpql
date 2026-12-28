@@ -194,8 +194,14 @@ impl Access<'_> {
             Statement::AlterTable { table, actions } => {
                 self.require(table, Ddl)?;
                 for action in actions {
-                    if let AlterAction::AddColumn(col) = action {
-                        self.foreign_key(table, col)?;
+                    match action {
+                        AlterAction::AddColumn(col) => {
+                            self.foreign_key(table, col)?;
+                        }
+                        AlterAction::RenameTable(new_name) => {
+                            self.require(new_name, Ddl)?;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
@@ -256,13 +262,30 @@ impl Access<'_> {
         }
     }
 
+    fn authorize_dml_ctes(
+        &self,
+        with_recursive: bool,
+        cte_defs: &[hpql_lang::ast::CteDef],
+    ) -> Result<std::collections::HashSet<String>, HpqlError> {
+        let mut ctes = std::collections::HashSet::new();
+        for cte in cte_defs {
+            if with_recursive {
+                ctes.insert(cte.name.clone());
+            }
+            self.get_with_ctes(&cte.query, &mut ctes)?;
+            ctes.insert(cte.name.clone());
+        }
+        Ok(ctes)
+    }
+
     fn put(&self, q: &hpql_lang::ast::PutQuery) -> Result<(), HpqlError> {
+        let mut ctes = self.authorize_dml_ctes(q.with_recursive, &q.ctes)?;
         self.require(&q.table, Privilege::Write)?;
         if let Some((_, source)) = &q.source {
-            self.get(source)?;
+            self.get_with_ctes(source, &mut ctes)?;
         }
         for (_, expr) in q.rows.iter().flatten() {
-            self.expr(&q.table, expr)?;
+            self.expr_with_ctes(&q.table, expr, &mut ctes)?;
         }
         if let Some(conflict) = &q.on_conflict
             && let ConflictAction::Update(assignments) = &conflict.action
@@ -271,23 +294,24 @@ impl Access<'_> {
                 self.require(&q.table, Privilege::Read)?;
             }
             for (_, expr) in assignments {
-                self.expr(&q.table, expr)?;
+                self.expr_with_ctes(&q.table, expr, &mut ctes)?;
             }
         }
-        self.projection(&q.table, &q.returning)
+        self.projection_with_ctes(&q.table, &q.returning, &mut ctes)
     }
 
     fn update(&self, q: &hpql_lang::ast::UpdateQuery) -> Result<(), HpqlError> {
+        let mut ctes = self.authorize_dml_ctes(q.with_recursive, &q.ctes)?;
         self.require(&q.table, Privilege::Write)?;
         if expr_reads_columns(&q.filter) || q.assignments.iter().any(|(_, e)| expr_reads_columns(e))
         {
             self.require(&q.table, Privilege::Read)?;
         }
-        self.expr(&q.table, &q.filter)?;
+        self.expr_with_ctes(&q.table, &q.filter, &mut ctes)?;
         for (_, expr) in &q.assignments {
-            self.expr(&q.table, expr)?;
+            self.expr_with_ctes(&q.table, expr, &mut ctes)?;
         }
-        self.projection(&q.table, &q.returning)?;
+        self.projection_with_ctes(&q.table, &q.returning, &mut ctes)?;
         self.update_cascade_targets(&q.table, &q.assignments)
     }
 
@@ -328,12 +352,13 @@ impl Access<'_> {
     }
 
     fn delete(&self, q: &hpql_lang::ast::DeleteQuery) -> Result<(), HpqlError> {
+        let mut ctes = self.authorize_dml_ctes(q.with_recursive, &q.ctes)?;
         self.require(&q.table, Privilege::Write)?;
         if expr_reads_columns(&q.filter) {
             self.require(&q.table, Privilege::Read)?;
         }
-        self.expr(&q.table, &q.filter)?;
-        self.projection(&q.table, &q.returning)?;
+        self.expr_with_ctes(&q.table, &q.filter, &mut ctes)?;
+        self.projection_with_ctes(&q.table, &q.returning, &mut ctes)?;
         self.cascade_targets(&q.table)
     }
 
@@ -430,6 +455,10 @@ impl Access<'_> {
                 .chain(&q.having)
                 .chain(&q.group_by)
                 .chain(q.near.iter().map(|n| &n.query_vec))
+                .chain(&q.limit_expr)
+                .chain(&q.offset_expr)
+                .chain(&q.set_limit_expr)
+                .chain(&q.set_offset_expr)
             {
                 self.expr_with_ctes(&q.table, expr, ctes)?;
             }
@@ -458,11 +487,16 @@ impl Access<'_> {
         Ok(())
     }
 
-    fn projection(&self, table: &str, items: &[SelectItem]) -> Result<(), HpqlError> {
+    fn projection_with_ctes(
+        &self,
+        table: &str,
+        items: &[SelectItem],
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
         if !items.is_empty() {
             self.require(table, Privilege::Read)?;
         }
-        self.items(table, items)
+        self.items_with_ctes(table, items, ctes)
     }
 
     fn relation(&self, table: &str, name: &str) -> Result<&str, HpqlError> {
@@ -473,11 +507,6 @@ impl Access<'_> {
             .target;
         self.require(target, Privilege::Read)?;
         Ok(target)
-    }
-
-    fn items(&self, table: &str, items: &[SelectItem]) -> Result<(), HpqlError> {
-        let mut ctes = std::collections::HashSet::new();
-        self.items_with_ctes(table, items, &mut ctes)
     }
 
     fn items_with_ctes(

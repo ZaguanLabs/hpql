@@ -977,14 +977,15 @@ impl Engine {
     pub(super) fn eval_ctes(
         &self,
         session: &Session,
-        q: &GetQuery,
+        with_recursive: bool,
+        ctes: &[hpql_lang::ast::CteDef],
         params: &Params,
         allow_scan: bool,
         outer_ctes: &CteEnv,
     ) -> Result<CteEnv, HpqlError> {
         let mut local = outer_ctes.clone();
-        for cte in &q.ctes {
-            let is_recursive = q.with_recursive && query_references_table(&cte.query, &cte.name);
+        for cte in ctes {
+            let is_recursive = with_recursive && query_references_table(&cte.query, &cte.name);
             if !is_recursive {
                 let QueryResult::Rows { columns, rows, .. } = self.exec_get_with_context(
                     session, &cte.query, None, params, allow_scan, &local, None,
@@ -1016,7 +1017,9 @@ impl Engine {
             let rec_branch = anchor_q.set_ops.remove(0);
             anchor_q.set_order_by.clear();
             anchor_q.set_limit = None;
+            anchor_q.set_limit_expr = None;
             anchor_q.set_offset = None;
+            anchor_q.set_offset_expr = None;
 
             let QueryResult::Rows {
                 columns: anchor_cols,
@@ -1111,16 +1114,24 @@ impl Engine {
             }
 
             // Apply outer ORDER BY / LIMIT / OFFSET if specified on the CTE query itself.
+            let cte_set_limit = match &cte.query.set_limit_expr {
+                Some(e) => super::eval_limit_expr(e, None, params)?,
+                None => cte.query.set_limit,
+            };
+            let cte_set_offset = match &cte.query.set_offset_expr {
+                Some(e) => super::eval_offset_expr(e, None, params)?,
+                None => cte.query.set_offset,
+            };
             if !cte.query.set_order_by.is_empty()
-                || cte.query.set_offset.is_some()
-                || cte.query.set_limit.is_some()
+                || cte_set_offset.is_some()
+                || cte_set_limit.is_some()
             {
                 apply_outer_set_modifiers(
                     &columns,
                     &mut all_rows,
                     &cte.query.set_order_by,
-                    cte.query.set_offset,
-                    cte.query.set_limit,
+                    cte_set_offset,
+                    cte_set_limit,
                     params,
                 )?;
             }

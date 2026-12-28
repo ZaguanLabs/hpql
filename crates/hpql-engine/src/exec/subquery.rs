@@ -102,6 +102,8 @@ pub(super) fn exists_plan(sub: &GetQuery) -> Cow<'_, GetQuery> {
         || sub.having.is_some()
         || has_aggregates(&sub.select)
         || sub.limit == Some(0)
+        || sub.limit_expr.is_some()
+        || sub.offset_expr.is_some()
     {
         return Cow::Borrowed(sub);
     }
