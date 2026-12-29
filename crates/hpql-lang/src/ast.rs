@@ -162,6 +162,15 @@ pub struct TableFunc {
     pub args: Vec<Expr>,
 }
 
+/// Explicit SQLite-compatible index hint (`INDEXED BY <name>` or `NOT INDEXED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexHint {
+    /// Force the planner to use the named secondary/unique index (`INDEXED BY <name>`).
+    IndexedBy(String),
+    /// Suppress secondary index selection (`NOT INDEXED`).
+    NotIndexed,
+}
+
 /// Explicit indexed join clause (supports physical tables, derived subqueries, and table functions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinClause {
@@ -170,6 +179,7 @@ pub struct JoinClause {
     pub subquery: Option<Box<GetQuery>>,
     pub table_func: Option<TableFunc>,
     pub alias: Option<String>,
+    pub index_hint: Option<IndexHint>,
     pub on: Expr,
     /// Column names specified via `JOIN ... USING (c1, c2, ...)` (deduplicated in `SELECT *`).
     pub using_cols: Vec<String>,
@@ -289,6 +299,7 @@ pub struct GetQuery {
     pub distinct: bool,
     pub table: String,
     pub alias: Option<String>,
+    pub index_hint: Option<IndexHint>,
     pub allow_scan: bool,
     pub joins: Vec<JoinClause>,
     pub filter: Option<Expr>,

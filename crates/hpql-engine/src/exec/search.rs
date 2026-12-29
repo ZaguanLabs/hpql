@@ -148,6 +148,8 @@ pub(super) fn source(
         &[],
         &[],
         None,
+        None,
+        None,
     )?
     .unwrap_or(AccessPlan::FullScan))
 }

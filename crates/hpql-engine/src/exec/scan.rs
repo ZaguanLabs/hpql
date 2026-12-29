@@ -239,9 +239,13 @@ pub(super) struct MinMaxSpec {
     pub(super) reverse: bool,
 }
 
-/// Detects an unfiltered `SELECT MIN(col)` or `SELECT MAX(col)` that can be answered in O(1)
-/// by reading the first non-null key from the primary key or a non-partial secondary index.
-pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> {
+/// Extracts `(output_col_name, col_idx, col_name, is_max)` when `q` is a single-aggregate
+/// `SELECT MIN(col)` or `SELECT MAX(col)` without `GROUP BY`, `HAVING`, `JOIN`, `ORDER BY`,
+/// `NEAR`, `AFTER`, `FOR UPDATE`, `TTL`, or subquery predicates, on an ordered column.
+pub(super) fn single_minmax_target(
+    q: &GetQuery,
+    table: &TableDef,
+) -> Option<(String, usize, String, bool)> {
     let [
         SelectItem::Expr {
             expr:
@@ -266,7 +270,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
     let [Expr::Col(col)] = args.as_slice() else {
         return None;
     };
-    if q.filter.is_some()
+    if q.filter.as_ref().is_some_and(expr_has_subquery)
         || table.ttl_column.is_some()
         || q.near.is_some()
         || q.for_update
@@ -287,10 +291,56 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
     let out_col = alias
         .clone()
         .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
+    Some((out_col, col_idx, col_def.name.clone(), is_max))
+}
+
+/// Detects an unfiltered `SELECT MIN(col)` or `SELECT MAX(col)` that can be answered in O(1)
+/// by reading the first non-null key from the primary key or a non-partial secondary index.
+pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> {
+    if q.filter.is_some() {
+        return None;
+    }
+    let (out_col, col_idx, col_name, is_max) = single_minmax_target(q, table)?;
     let is_leading_pk = table
         .pk_column_names()
         .first()
-        .is_some_and(|first| *first == col_def.name);
+        .is_some_and(|first| *first == col_name);
+
+    match q.index_hint.as_ref() {
+        Some(hpql_lang::ast::IndexHint::NotIndexed) => {
+            if is_leading_pk {
+                return Some(MinMaxSpec {
+                    column: out_col,
+                    col_idx,
+                    index_name: None,
+                    reverse: is_max,
+                });
+            }
+            return None;
+        }
+        Some(hpql_lang::ast::IndexHint::IndexedBy(hint_name)) => {
+            for idx in Engine::all_indexes(table) {
+                if idx.name != *hint_name || idx.where_sql.is_some() {
+                    continue;
+                }
+                if idx.key_expr_at(0).is_none()
+                    && let Some((first_col, idx_ord)) = idx.columns.first()
+                    && first_col == &col_name
+                {
+                    let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
+                    return Some(MinMaxSpec {
+                        column: out_col,
+                        col_idx,
+                        index_name: Some(idx.name),
+                        reverse,
+                    });
+                }
+            }
+            return None;
+        }
+        None => {}
+    }
+
     if is_leading_pk {
         return Some(MinMaxSpec {
             column: out_col,
@@ -305,7 +355,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         }
         if idx.key_expr_at(0).is_none()
             && let Some((first_col, idx_ord)) = idx.columns.first()
-            && first_col == &col_def.name
+            && first_col == &col_name
         {
             let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
             return Some(MinMaxSpec {
@@ -322,70 +372,37 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
 pub(super) struct FilteredMinMaxSpec {
     pub column: String,
     pub col_name: String,
+    pub col_idx: usize,
+    pub is_max: bool,
     pub reverse: bool,
 }
 
 /// Detects a filtered `SELECT MIN(col)` or `SELECT MAX(col)` whose `AccessPlan` streams
-/// candidate rows in strict `col` order (`PkRangeScan`, `IndexRangeScan`, or `IndexScan`
-/// whose next key column is `col`), allowing O(log N) early stop on the first matching row.
+/// candidate rows in strict `col` order (`FullScan` on leading PK, `PkRangeScan`,
+/// `IndexRangeScan`, or `IndexScan` whose next key column is `col`), allowing O(log N)
+/// early stop on the first matching row.
 pub(super) fn filtered_minmax_spec(
     q: &GetQuery,
     table: &TableDef,
     plan: &AccessPlan,
 ) -> Option<FilteredMinMaxSpec> {
-    let filter = q.filter.as_ref()?;
-    if expr_has_subquery(filter)
-        || table.ttl_column.is_some()
-        || q.near.is_some()
-        || q.for_update
-        || !q.joins.is_empty()
-        || !q.group_by.is_empty()
-        || q.having.is_some()
-        || q.after.is_some()
-        || !q.order_by.is_empty()
-    {
-        return None;
-    }
-    let [
-        SelectItem::Expr {
-            expr:
-                Expr::FuncCall {
-                    name,
-                    distinct: false,
-                    args,
-                },
-            alias,
-        },
-    ] = q.select.as_slice()
-    else {
-        return None;
-    };
-    let is_max = if name.eq_ignore_ascii_case("max") {
-        true
-    } else if name.eq_ignore_ascii_case("min") {
-        false
-    } else {
-        return None;
-    };
-    let [Expr::Col(col)] = args.as_slice() else {
-        return None;
-    };
-    if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref()) {
-        return None;
-    }
-    let col_idx = table.resolve_column_index(&col.name)?;
-    let col_def = &table.columns[col_idx];
-    if !super::is_ordered_column_type(&col_def.col_type) {
-        return None;
-    }
-    let out_col = alias
-        .clone()
-        .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
+    let _ = q.filter.as_ref()?;
+    let (out_col, col_idx, col_name, is_max) = single_minmax_target(q, table)?;
 
     let reverse = match plan {
+        AccessPlan::FullScan => {
+            let is_leading_pk = table
+                .pk_column_names()
+                .first()
+                .is_some_and(|first| *first == col_name);
+            if !is_leading_pk {
+                return None;
+            }
+            is_max
+        }
         AccessPlan::PkRangeScan { .. } if !table.is_composite_pk() => {
             let pk = Engine::pk_col(table).ok()?;
-            if pk.name != col_def.name {
+            if pk.name != col_name {
                 return None;
             }
             is_max
@@ -402,7 +419,7 @@ pub(super) fn filtered_minmax_spec(
                 return None;
             }
             let (slot_col, slot_ord) = idx.columns.get(*prefix_len)?;
-            if slot_col != &col_def.name {
+            if slot_col != &col_name {
                 return None;
             }
             is_max ^ (*slot_ord == SortOrder::Desc)
@@ -420,7 +437,7 @@ pub(super) fn filtered_minmax_spec(
                 return None;
             }
             let (slot_col, slot_ord) = idx.columns.get(slot)?;
-            if slot_col != &col_def.name {
+            if slot_col != &col_name {
                 return None;
             }
             is_max ^ (*slot_ord == SortOrder::Desc)
@@ -430,7 +447,9 @@ pub(super) fn filtered_minmax_spec(
 
     Some(FilteredMinMaxSpec {
         column: out_col,
-        col_name: col_def.name.clone(),
+        col_name,
+        col_idx,
+        is_max,
         reverse,
     })
 }
@@ -543,7 +562,7 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn table_filtered_minmax(
         &self,
         session: &Session,
@@ -563,6 +582,13 @@ impl Engine {
             let data = Self::data_table_name(&session.database, &tbl.name);
             let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
                 hpql_core::budget::temporary(|| {
+                    // Fast NULL check before allocating a RowMap or evaluating residual predicates:
+                    // NULL sorts at the end of MAX scans (stop immediately) and the start of MIN scans (skip).
+                    if let Some(iv) = IndexedRowView::parse(raw)
+                        && matches!(iv.decode_col(spec.col_idx)?, Value::Null)
+                    {
+                        return Ok(!spec.is_max);
+                    }
                     let mut row = decode_row_for_table(tbl, raw)?;
                     super::attach_rowid_alias(tbl, &mut row);
                     if q.alias.is_some() || outer_row.is_some() {
@@ -578,13 +604,23 @@ impl Engine {
                     }
                     let val = row.get(&spec.col_name).cloned().unwrap_or(Value::Null);
                     if matches!(val, Value::Null) {
-                        return Ok(true);
+                        return Ok(!spec.is_max);
                     }
                     result = val;
                     Ok(false)
                 })
             };
             match plan {
+                AccessPlan::FullScan => {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: None,
+                            reverse: spec.reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
                 AccessPlan::PkRangeScan {
                     start_key, end_key, ..
                 } => {

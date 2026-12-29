@@ -1207,6 +1207,7 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.expect_ident()?)
             };
+            let index_hint = self.parse_index_hint()?;
             let mut using_cols = Vec::new();
             let on = if self.eat_kw("ON") {
                 self.parse_expr()?
@@ -1254,6 +1255,7 @@ impl<'a> Parser<'a> {
                 subquery,
                 table_func,
                 alias: join_alias,
+                index_hint,
                 on,
                 using_cols,
             });
@@ -1531,6 +1533,10 @@ impl<'a> Parser<'a> {
         if !allow_scan {
             allow_scan = self.eat_kw("SCAN");
         }
+        let index_hint = self.parse_index_hint()?;
+        if !allow_scan {
+            allow_scan = self.eat_kw("SCAN");
+        }
 
         let joins = self.parse_joins()?;
         let filter = if self.eat_kw("WHERE") {
@@ -1604,6 +1610,7 @@ impl<'a> Parser<'a> {
             distinct,
             table,
             alias,
+            index_hint,
             allow_scan,
             joins,
             filter,
@@ -1628,6 +1635,37 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_index_hint(&mut self) -> Result<Option<crate::ast::IndexHint>, HpqlError> {
+        if self.is_kw("INDEXED")
+            && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind: TokenKind::Ident(s),
+                    ..
+                }) if s.eq_ignore_ascii_case("BY")
+            )
+        {
+            self.bump();
+            self.bump();
+            let idx_name = self.expect_ident()?;
+            return Ok(Some(crate::ast::IndexHint::IndexedBy(idx_name)));
+        }
+        if self.is_kw("NOT")
+            && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind: TokenKind::Ident(s),
+                    ..
+                }) if s.eq_ignore_ascii_case("INDEXED")
+            )
+        {
+            self.bump();
+            self.bump();
+            return Ok(Some(crate::ast::IndexHint::NotIndexed));
+        }
+        Ok(None)
+    }
+
     fn is_alias_candidate(&self) -> bool {
         let Some(tok) = self.peek() else {
             return false;
@@ -1637,9 +1675,21 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => s,
             _ => return false,
         };
+        if s.eq_ignore_ascii_case("NOT")
+            && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind: TokenKind::Ident(next),
+                    ..
+                }) if next.eq_ignore_ascii_case("INDEXED")
+            )
+        {
+            return false;
+        }
         !matches!(
             s.to_ascii_uppercase().as_str(),
             "SCAN"
+                | "INDEXED"
                 | "INNER"
                 | "LEFT"
                 | "CROSS"

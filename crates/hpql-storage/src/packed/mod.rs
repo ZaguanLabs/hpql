@@ -2636,24 +2636,32 @@ impl PackedInner {
         Ok(delta.into_iter().collect())
     }
 
-    /// Returns `Some((base_opt, overlay_segs))` when `segments[0]` is a clean base segment
-    /// (no tombstones) and `segments[1..]` has at most 4 small delta segments, enabling
-    /// zero-allocation streaming merges even after WAL flushes.
+    /// Returns `Some((base_opt, overlay_segs))` when the oldest segment containing `table` is a
+    /// clean base segment (no tombstones) and at most 4 small delta segments (`< 16` blocks each)
+    /// overlay it, enabling zero-allocation streaming merges even after WAL flushes.
+    /// Larger overlays fall through to the true O(K)-memory streaming k-way merge.
     fn base_and_small_overlay<'a>(
         segments: &'a [Arc<Segment>],
         table: &str,
     ) -> Option<(Option<&'a TableSegment>, &'a [Arc<Segment>])> {
-        if segments.is_empty() {
+        let Some(first_idx) = segments.iter().position(|s| s.tables.contains_key(table)) else {
             return Some((None, &[]));
+        };
+        let overlay = &segments[first_idx + 1..];
+        let mut overlay_with_table = 0usize;
+        for seg in overlay {
+            if let Some(t) = seg.tables.get(table) {
+                overlay_with_table += 1;
+                if overlay_with_table > 4 || t.num_blocks() >= 16 {
+                    return None;
+                }
+            }
         }
-        if segments.len() > 5 {
+        let base = segments[first_idx].tables.get(table)?;
+        if base.has_tombstones {
             return None;
         }
-        let base = segments[0].tables.get(table);
-        if base.is_some_and(|t| t.has_tombstones) {
-            return None;
-        }
-        Some((base, &segments[1..]))
+        Some((Some(base), overlay))
     }
 
     /// Streams raw `(key, value)` pairs for `(table, prefix)` without any secondary data-table lookup.

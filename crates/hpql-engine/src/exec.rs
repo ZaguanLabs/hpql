@@ -5277,11 +5277,16 @@ impl Engine {
         params: &Params,
     ) -> Result<AccessPlan, HpqlError> {
         let alias = table_alias.or_else(|| get.and_then(|query| query.alias.as_deref()));
+        let index_hint = get.and_then(|query| query.index_hint.as_ref());
+        let force_named_index = matches!(index_hint, Some(hpql_lang::ast::IndexHint::IndexedBy(_)));
+        let disable_secondary_indexes =
+            matches!(index_hint, Some(hpql_lang::ast::IndexHint::NotIndexed));
         let pk_cols = Self::pk_cols(table)?;
         let pk_col = pk_cols[0];
         let is_composite_pk = pk_cols.len() > 1;
         // Avoid building predicate vectors and cloning values for single-column PK point reads.
-        if !is_composite_pk
+        if !force_named_index
+            && !is_composite_pk
             && let Some(Expr::Binary {
                 left,
                 op: BinOp::Eq,
@@ -5352,69 +5357,79 @@ impl Engine {
 
         charge(0, 0)?;
         let page = get.filter(|q| scan::can_stream(q));
+        let minmax_target = get.and_then(|q| scan::single_minmax_target(q, table));
         let mut composite_pk_plan: Option<(usize, AccessPlan)> = None;
 
-        if is_composite_pk {
-            if let Some((matched, plan)) =
-                Self::plan_composite_pk_access(table, &pk_cols, &eq_preds, &range_preds, page)
-            {
-                if matches!(plan, AccessPlan::CompositePkLookup { .. }) {
-                    return Ok(plan);
-                }
-                composite_pk_plan = Some((matched, plan));
-            }
-        } else {
-            // 1. Single-column primary key exact or IN-list lookup
-            if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
-                let probed = crate::eval::apply_sqlite_numeric_affinity(val, &pk_col.col_type)
-                    .unwrap_or_else(|| val.clone());
-                if matches!(probed, Value::Null)
-                    || coerce_value(probed.clone(), &pk_col.col_type, false, &pk_col.name).is_ok()
+        if !force_named_index {
+            if is_composite_pk {
+                if let Some((matched, plan)) =
+                    Self::plan_composite_pk_access(table, &pk_cols, &eq_preds, &range_preds, page)
                 {
-                    return Ok(AccessPlan::PkLookup { key_val: probed });
+                    if matches!(plan, AccessPlan::CompositePkLookup { .. }) {
+                        return Ok(plan);
+                    }
+                    composite_pk_plan = Some((matched, plan));
                 }
-                // A non-coercible probe across incompatible type families (e.g. json_extract
-                // returning an integer or bool for a TEXT PK) can never match any row; avoid
-                // both spurious TypeMismatch errors and FullScan fallbacks.
-                if !matches!(
-                    (&pk_col.col_type, &probed),
-                    (
-                        ColumnType::I16
-                            | ColumnType::U32
-                            | ColumnType::I32
-                            | ColumnType::I64
-                            | ColumnType::F64
-                            | ColumnType::Decimal { .. },
-                        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
-                    )
-                ) {
-                    return Ok(AccessPlan::PkLookup {
-                        key_val: Value::Null,
+            } else {
+                // 1. Single-column primary key exact or IN-list lookup
+                if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
+                    let probed = crate::eval::apply_sqlite_numeric_affinity(val, &pk_col.col_type)
+                        .unwrap_or_else(|| val.clone());
+                    if matches!(probed, Value::Null)
+                        || coerce_value(probed.clone(), &pk_col.col_type, false, &pk_col.name)
+                            .is_ok()
+                    {
+                        return Ok(AccessPlan::PkLookup { key_val: probed });
+                    }
+                    // A non-coercible probe across incompatible type families (e.g. json_extract
+                    // returning an integer or bool for a TEXT PK) can never match any row; avoid
+                    // both spurious TypeMismatch errors and FullScan fallbacks.
+                    if !matches!(
+                        (&pk_col.col_type, &probed),
+                        (
+                            ColumnType::I16
+                                | ColumnType::U32
+                                | ColumnType::I32
+                                | ColumnType::I64
+                                | ColumnType::F64
+                                | ColumnType::Decimal { .. },
+                            Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
+                        )
+                    ) {
+                        return Ok(AccessPlan::PkLookup {
+                            key_val: Value::Null,
+                        });
+                    }
+                }
+                if let Some((_, vals)) = in_preds.iter().find(|(col, _)| col == &pk_col.name) {
+                    return Ok(AccessPlan::PkMultiLookup {
+                        key_vals: vals.clone(),
                     });
                 }
-            }
-            if let Some((_, vals)) = in_preds.iter().find(|(col, _)| col == &pk_col.name) {
-                return Ok(AccessPlan::PkMultiLookup {
-                    key_vals: vals.clone(),
-                });
             }
         }
 
         // 2. Best secondary or unique index (multi-column composite prefix + trailing IN/range + partial/expression index)
-        let idx_best = select_best_index_plan(
-            table,
-            filter,
-            alias,
-            Some(params),
-            &eq_preds,
-            &in_preds,
-            &range_preds,
-            &eq_expr_preds,
-            &in_expr_preds,
-            &range_expr_preds,
-            page,
-        )?;
-        let pk_range = if is_composite_pk {
+        let idx_best = if disable_secondary_indexes {
+            None
+        } else {
+            select_best_index_plan(
+                table,
+                filter,
+                alias,
+                Some(params),
+                &eq_preds,
+                &in_preds,
+                &range_preds,
+                &eq_expr_preds,
+                &in_expr_preds,
+                &range_expr_preds,
+                page,
+                index_hint,
+                minmax_target.as_ref().map(|(_, _, col, _)| col.as_str()),
+            )?
+        };
+        let pk_range = if is_composite_pk || force_named_index {
             None
         } else {
             compute_pk_range_bounds(pk_col, &range_preds).map(|(start_key, end_key)| {
@@ -5441,12 +5456,15 @@ impl Engine {
             return Ok(pk_plan);
         }
         if let Some(best) = idx_best {
-            // Prefer PK range over a 0-equality partial scan when PK has explicit range bounds.
-            let is_zero_eq_partial = matches!(
+            if force_named_index {
+                return Ok(best);
+            }
+            // Prefer PK range over a 0-equality partial/minmax scan when PK has explicit range bounds.
+            let is_zero_eq_scan = matches!(
                 &best,
                 AccessPlan::IndexScan { prefix_vals, .. } if prefix_vals.is_empty()
             );
-            if is_zero_eq_partial && let Some(pkr) = pk_range {
+            if is_zero_eq_scan && let Some(pkr) = pk_range {
                 return Ok(pkr);
             }
             return Ok(best);
@@ -5623,6 +5641,11 @@ impl Engine {
                     }
                 } else if scan::minmax_spec(q, &tbl).is_some() {
                     lines[0] = format!("ACCESS {}: TABLE_MIN_MAX", tbl.name);
+                } else if let Some(fspec) = scan::filtered_minmax_spec(q, &tbl, &plan) {
+                    lines.push(format!(
+                        "STREAM MIN_MAX {}",
+                        if fspec.reverse { "Desc" } else { "Asc" }
+                    ));
                 } else if let Some(order) = scan::page_order(q, &tbl, &plan) {
                     lines.push(format!("STREAM PAGE {order:?}"));
                 } else if !q.order_by.is_empty() {
@@ -9967,11 +9990,9 @@ impl Engine {
             .is_some_and(|c| c.correlated.contains(&key));
         let cacheable = !known_correlated
             && cache.is_some()
-            && ctes.is_empty()
-            && subquery::is_uncorrelated(self, &session.database, plan);
+            && subquery::is_uncorrelated(self, &session.database, plan, ctes);
         if !cacheable
             && !known_correlated
-            && ctes.is_empty()
             && let Some(c) = cache.as_deref_mut()
         {
             c.correlated.insert(key);
@@ -10023,11 +10044,9 @@ impl Engine {
             .is_some_and(|c| c.correlated.contains(&key));
         let cacheable = !known_correlated
             && cache.is_some()
-            && ctes.is_empty()
-            && subquery::is_uncorrelated(self, &session.database, subquery);
+            && subquery::is_uncorrelated(self, &session.database, subquery, ctes);
         if !cacheable
             && !known_correlated
-            && ctes.is_empty()
             && let Some(c) = cache.as_deref_mut()
         {
             c.correlated.insert(key);
@@ -10276,11 +10295,9 @@ impl Engine {
                     .is_some_and(|c| c.correlated.contains(&key));
                 let cacheable = !known_correlated
                     && cache.is_some()
-                    && ctes.is_empty()
-                    && subquery::is_uncorrelated(self, &session.database, sub);
+                    && subquery::is_uncorrelated(self, &session.database, sub, ctes);
                 if !cacheable
                     && !known_correlated
-                    && ctes.is_empty()
                     && let Some(c) = cache.as_deref_mut()
                 {
                     c.correlated.insert(key);
@@ -15725,6 +15742,8 @@ fn select_best_index_plan(
     in_expr_preds: &[(Expr, Vec<Value>)],
     range_expr_preds: &[(Expr, BinOp, Value)],
     page: Option<&GetQuery>,
+    index_hint: Option<&hpql_lang::ast::IndexHint>,
+    minmax_col: Option<&str>,
 ) -> Result<Option<AccessPlan>, HpqlError> {
     enum MatchedEq<'a> {
         Col(&'a String, &'a Value),
@@ -15752,8 +15771,20 @@ fn select_best_index_plan(
         trailing: Trailing<'a>,
         ordered: Option<SortOrder>,
     }
+    let forced_name = match index_hint {
+        Some(hpql_lang::ast::IndexHint::IndexedBy(name)) => Some(name.as_str()),
+        Some(hpql_lang::ast::IndexHint::NotIndexed) => return Ok(None),
+        None => None,
+    };
+    let mut forced_found = false;
     let mut best: Option<Candidate<'_>> = None;
     for idx in Engine::all_indexes(table) {
+        if let Some(hint) = forced_name {
+            if idx.name != hint {
+                continue;
+            }
+            forced_found = true;
+        }
         if !filter_implies_partial_index(
             filter,
             idx.where_sql.as_deref(),
@@ -15761,6 +15792,9 @@ fn select_best_index_plan(
             alias,
             params,
         ) {
+            if let Some(hint) = forced_name {
+                return Err(HpqlError::Storage(format!("cannot use index: {hint}")));
+            }
             continue;
         }
         let mut eq = Vec::new();
@@ -15835,16 +15869,35 @@ fn select_best_index_plan(
         let ordered = page
             .filter(|_| !has_trailing_in)
             .and_then(|q| scan::traversal_index(table, &idx, order_suffix_start, q));
+        let minmax_ordered = minmax_col.is_some_and(|mc| {
+            !has_trailing_in
+                && idx.key_expr_at(order_suffix_start).is_none()
+                && idx
+                    .columns
+                    .get(order_suffix_start)
+                    .is_some_and(|(col, _)| col == mc)
+        });
         let pure_order_match = count == 0
             && !is_partial
             && filter.is_none()
             && ordered.is_some()
             && page.is_some_and(|q| !q.order_by.is_empty());
-        if count == 0 && !is_partial && !pure_order_match {
+        if forced_name.is_none()
+            && count == 0
+            && !is_partial
+            && !pure_order_match
+            && !minmax_ordered
+        {
             continue;
         }
         let mut score = if count == 0 {
-            if pure_order_match { 40 } else { 50 }
+            if minmax_ordered {
+                45
+            } else if pure_order_match {
+                40
+            } else {
+                50
+            }
         } else if has_trailing_range {
             i32::try_from(eq.len()).unwrap_or(0) * 100 + 60
         } else {
@@ -15858,6 +15911,9 @@ fn select_best_index_plan(
         }
         if ordered.is_some() && page.is_some_and(|q| !q.order_by.is_empty()) {
             score += 80;
+        }
+        if count > 0 && minmax_ordered {
+            score += 120;
         }
         if idx.unique && !has_trailing_range && count == idx.columns.len() {
             score += 50;
@@ -15879,6 +15935,12 @@ fn select_best_index_plan(
                 ordered,
             });
         }
+    }
+
+    if let Some(hint) = forced_name
+        && !forced_found
+    {
+        return Err(HpqlError::Storage(format!("no such index: {hint}")));
     }
 
     let Some(choice) = best else {
@@ -15918,7 +15980,7 @@ fn select_best_index_plan(
             let Some((mut start_key, mut end_key)) =
                 compute_col_range_bounds(&base, col_def, col_order, false, &bounds)
             else {
-                return if prefix_vals.is_empty() {
+                return if prefix_vals.is_empty() && forced_name.is_none() {
                     Ok(None)
                 } else {
                     Ok(Some(AccessPlan::IndexScan {
@@ -15952,7 +16014,7 @@ fn select_best_index_plan(
             let Some((mut start_key, mut end_key)) =
                 compute_expr_range_bounds(&base, col_order, &bounds)
             else {
-                return if prefix_vals.is_empty() {
+                return if prefix_vals.is_empty() && forced_name.is_none() {
                     Ok(None)
                 } else {
                     Ok(Some(AccessPlan::IndexScan {

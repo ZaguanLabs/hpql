@@ -2383,6 +2383,7 @@ impl Engine {
             || q.for_update
             || q.after.is_some()
             || q.near.is_some()
+            || q.index_hint.is_some()
             || super::has_window_functions(&q.select)
             || q.filter.as_ref().is_some_and(expr_has_subquery)
         {

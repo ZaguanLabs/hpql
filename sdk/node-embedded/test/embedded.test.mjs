@@ -1898,4 +1898,120 @@ describe('@hpql/embedded', () => {
       }
     });
   });
+
+  it('supports Issue #49: uncorrelated CTE/derived/UNION subquery caching and INDEXED BY + streaming MIN/MAX index seek', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // 1. Uncorrelated IN (WITH ... UNION ALL ...) cached once in SubqueryCache across 1,000 outer rows
+    db.executeSqlBatch(`
+      CREATE TABLE threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT);
+      CREATE TABLE ev_a (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+      CREATE TABLE ev_b (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+      CREATE INDEX idx_eva_status ON ev_a (status);
+      CREATE INDEX idx_evb_status ON ev_b (status);
+    `);
+    const loader1 = db.bulkLoader();
+    const threads = [];
+    const evA = [];
+    const evB = [];
+    for (let i = 1; i <= 1000; i++) {
+      threads.push([`th-${String(i).padStart(4, '0')}`, i % 20 === 0 ? '2026-01-01' : null, null]);
+      evA.push([i, `th-${String(i).padStart(4, '0')}`, i === 13 || i === 55 ? 'pending' : 'done']);
+      evB.push([i, `th-${String(i).padStart(4, '0')}`, i === 77 ? 'pending' : 'done']);
+    }
+    loader1.extend('threads', threads);
+    loader1.extend('ev_a', evA);
+    loader1.extend('ev_b', evB);
+    loader1.finish();
+
+    const tSub = performance.now();
+    const matchedThreads = db.querySql(`
+      SELECT thread_id FROM threads
+      WHERE deleted_at IS NULL
+        AND thread_id IN (
+          WITH a AS (SELECT thread_id FROM ev_a WHERE status = 'pending'),
+               b AS (SELECT thread_id FROM ev_b WHERE status = 'pending')
+          SELECT thread_id FROM a
+          UNION ALL
+          SELECT thread_id FROM b
+        )
+      ORDER BY thread_id
+    `);
+    const subMs = performance.now() - tSub;
+    assert.deepEqual(
+      matchedThreads.map((r) => r.thread_id),
+      ['th-0013', 'th-0055', 'th-0077']
+    );
+    assert.ok(subMs < 100, `expected <100ms for cached CTE+UNION IN subquery, got ${subMs.toFixed(1)}ms`);
+
+    // 2. INDEXED BY + streaming MAX(sequence) / MIN(sequence) across 20,000 events
+    db.executeSqlBatch(`
+      CREATE TABLE orchestration_events (
+        event_id TEXT PRIMARY KEY,
+        application_event_version INTEGER NOT NULL,
+        aggregate_kind TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        sequence INTEGER
+      );
+      CREATE INDEX idx_orch_events_stream_version
+        ON orchestration_events (aggregate_kind, stream_id);
+      CREATE INDEX idx_orchestration_events_application_sequence
+        ON orchestration_events (application_event_version, sequence);
+    `);
+    const loader2 = db.bulkLoader();
+    const evRows = [];
+    for (let i = 1; i <= 20_000; i++) {
+      evRows.push([
+        `ev-${String(i).padStart(6, '0')}`,
+        i % 2 === 0 ? 2 : 1,
+        i % 5 === 0 ? 'project' : 'thread',
+        `stream-${i % 100}`,
+        i <= 10 || i > 19_990 ? null : i,
+        null,
+      ]);
+    }
+    loader2.extend('orchestration_events', evRows);
+    loader2.finish();
+
+    const qHinted = `
+      SELECT MAX(sequence) AS sequence
+      FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+    `;
+    const eqp = db
+      .querySql(`EXPLAIN QUERY PLAN ${qHinted}`)
+      .map((r) => r.detail)
+      .join('\n');
+    assert.match(eqp, /idx_orchestration_events_application_sequence/);
+    assert.match(eqp, /STREAM MIN_MAX Desc/);
+
+    const tMax = performance.now();
+    const maxRow = db.queryOneSql(qHinted);
+    const maxMs = performance.now() - tMax;
+    assert.deepEqual(maxRow, { sequence: 19_988 });
+    assert.ok(maxMs < 20, `expected <20ms for streaming MAX(sequence), got ${maxMs.toFixed(2)}ms`);
+
+    // Also works automatically WITHOUT INDEXED BY and via PreparedSql
+    const autoRow = db.queryOneSql(`
+      SELECT MAX(sequence) AS sequence
+      FROM orchestration_events
+      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+    `);
+    assert.deepEqual(autoRow, { sequence: 19_988 });
+
+    const psMin = db.prepareSql(`
+      SELECT MIN(sequence) AS sequence
+      FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+      WHERE application_event_version = ? AND aggregate_kind = ?
+    `);
+    assert.deepEqual(psMin.queryOne([2, 'thread']), { sequence: 12 });
+
+    // Unknown INDEXED BY index raises error cleanly
+    assert.throws(
+      () => db.querySql('SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_no_such_index'),
+      /no such index/i
+    );
+
+    db.close();
+  });
 });

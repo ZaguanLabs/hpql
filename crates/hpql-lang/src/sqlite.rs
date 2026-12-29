@@ -553,7 +553,6 @@ fn parse_pragma(sql: &str) -> SqlitePlan {
 /// - `X'hex'` -> `unhex('hex')`
 /// - `CURRENT_TIMESTAMP` -> `strftime('%Y-%m-%d %H:%M:%S', 'now')`
 /// - `a ->> '$.p'` / `a -> '$.p'` -> `json_extract(a, '$.p')`
-/// - Strips `INDEXED BY <idx>` and `NOT INDEXED`
 #[allow(clippy::too_many_lines)]
 fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
     let bytes = input.as_bytes();
@@ -688,35 +687,6 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
             if word.eq_ignore_ascii_case("CURRENT_TIME") {
                 out.push_str("time('now')");
                 continue;
-            }
-            // Strip `INDEXED BY <name>`
-            if word.eq_ignore_ascii_case("INDEXED") {
-                let rest = &input[i..];
-                if let Some(after_by) = strip_kw_prefix(rest, "BY") {
-                    let trimmed_start = input.len() - after_by.trim_start().len();
-                    let mut end = trimmed_start;
-                    if end < bytes.len() && matches!(bytes[end], b'"' | b'`') {
-                        end = scan_quoted_end(bytes, end);
-                    } else {
-                        while end < bytes.len()
-                            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                        {
-                            end += 1;
-                        }
-                    }
-                    i = end;
-                    out.push(' ');
-                    continue;
-                }
-            }
-            // Strip `NOT INDEXED`
-            if word.eq_ignore_ascii_case("NOT") {
-                let rest = &input[i..];
-                if let Some(after_idx) = strip_kw_prefix(rest, "INDEXED") {
-                    i = input.len() - after_idx.len();
-                    out.push(' ');
-                    continue;
-                }
             }
             out.push_str(word);
             continue;
@@ -2139,12 +2109,29 @@ fn rewrite_excluded_refs(s: &str) -> String {
     out
 }
 
+fn strip_dml_index_hint(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if let Some(after_indexed) = strip_kw_prefix(trimmed, "INDEXED")
+        && let Some(after_by) = strip_kw_prefix(after_indexed.trim_start(), "BY")
+        && let Ok((_, rest)) = take_ident_token(after_by.trim_start())
+    {
+        return rest.trim_start();
+    }
+    if let Some(after_not) = strip_kw_prefix(trimmed, "NOT")
+        && let Some(after_indexed) = strip_kw_prefix(after_not.trim_start(), "INDEXED")
+    {
+        return after_indexed.trim_start();
+    }
+    trimmed
+}
+
 fn split_dml_table_and_alias(spec: &str) -> Result<(String, Option<String>), HpqlError> {
     let trimmed = spec.trim();
     let (table_tok, rem) = take_ident_token(trimmed)?;
     let table = quote_hpql_ident(table_tok);
-    let rem = rem.trim_start();
+    let rem = strip_dml_index_hint(rem);
     let rem = strip_kw_prefix(rem, "AS").map_or(rem, str::trim_start);
+    let rem = strip_dml_index_hint(rem);
     let alias = if rem.is_empty() {
         None
     } else {

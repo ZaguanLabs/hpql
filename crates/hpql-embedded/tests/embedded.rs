@@ -9940,3 +9940,473 @@ fn issue48_parallel_bulk_json_cache_compaction_and_bulk_fts5_insert_select()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue49_uncorrelated_cte_subquery_cache_and_indexed_by_minmax()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+
+    // --- #49.1: Uncorrelated IN / EXISTS / scalar subqueries with CTEs, derived tables, and UNION ALL ---
+    db.execute_sql_batch(
+        "CREATE TABLE threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT);
+         CREATE TABLE events_a (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+         CREATE TABLE events_b (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+         CREATE INDEX idx_ea_status ON events_a (status);
+         CREATE INDEX idx_eb_status ON events_b (status);
+         CREATE INDEX idx_ea_tid ON events_a (thread_id);
+         CREATE INDEX idx_eb_tid ON events_b (thread_id);",
+    )?;
+    {
+        let mut loader = db.bulk_loader();
+        let threads: Vec<Vec<Value>> = (1_i64..=800)
+            .map(|i| {
+                vec![
+                    Value::Str(format!("th-{i:04}")),
+                    if i % 10 == 0 {
+                        Value::Str("2026-01-01".to_owned())
+                    } else {
+                        Value::Null
+                    },
+                    Value::Null,
+                ]
+            })
+            .collect();
+        loader.extend("threads", threads);
+
+        let ev_a: Vec<Vec<Value>> = (1_i64..=800)
+            .map(|i| {
+                vec![
+                    Value::I64(i),
+                    Value::Str(format!("th-{i:04}")),
+                    Value::Str(if i == 7 || i == 42 { "pending" } else { "done" }.to_owned()),
+                ]
+            })
+            .collect();
+        loader.extend("events_a", ev_a);
+
+        let ev_b: Vec<Vec<Value>> = (1_i64..=800)
+            .map(|i| {
+                vec![
+                    Value::I64(i),
+                    Value::Str(format!("th-{i:04}")),
+                    Value::Str(
+                        if i == 99 || i == 420 {
+                            "pending"
+                        } else {
+                            "done"
+                        }
+                        .to_owned(),
+                    ),
+                ]
+            })
+            .collect();
+        loader.extend("events_b", ev_b);
+        loader.finish()?;
+    }
+
+    // Exact T3-Code pattern: IN (WITH ... SELECT ... UNION ALL SELECT ...)
+    // th-0420 has deleted_at != NULL so expected live matches are th-0007, th-0042, th-0099.
+    let cte_union_ids: Vec<String> = db
+        .query_sql(
+            "SELECT thread_id FROM threads
+             WHERE deleted_at IS NULL
+               AND thread_id IN (
+                 WITH active_a AS (SELECT thread_id FROM events_a WHERE status = 'pending'),
+                      active_b AS (SELECT thread_id FROM events_b WHERE status = 'pending')
+                 SELECT thread_id FROM active_a
+                 UNION ALL
+                 SELECT thread_id FROM active_b
+               )
+             ORDER BY thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(cte_union_ids, vec!["th-0007", "th-0042", "th-0099"]);
+
+    // Uncorrelated derived table inside IN (...)
+    let derived_ids: Vec<String> = db
+        .query_sql(
+            "SELECT thread_id FROM threads
+             WHERE deleted_at IS NULL
+               AND thread_id IN (
+                 SELECT d.thread_id FROM (
+                   SELECT thread_id FROM events_a WHERE status = 'pending'
+                 ) AS d
+               )
+             ORDER BY thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(derived_ids, vec!["th-0007", "th-0042"]);
+
+    // Uncorrelated EXISTS (WITH ...) and scalar (WITH ...) + outer WITH CTE
+    let outer_cte_rows = db.query_sql(
+        "WITH live AS (SELECT thread_id FROM threads WHERE deleted_at IS NULL)
+         SELECT thread_id,
+                (WITH c AS (SELECT COUNT(*) AS n FROM events_a WHERE status = 'pending')
+                 SELECT n FROM c) AS pending_a
+         FROM live
+         WHERE EXISTS (WITH b AS (SELECT 1 FROM events_b WHERE status = 'pending') SELECT 1 FROM b)
+           AND thread_id IN (WITH a AS (SELECT thread_id FROM events_a WHERE status = 'pending') SELECT thread_id FROM a)
+         ORDER BY thread_id",
+        &params! {},
+    )?;
+    assert_eq!(outer_cte_rows.len(), 2);
+    assert_eq!(
+        outer_cte_rows.first().unwrap().get::<String>("thread_id")?,
+        "th-0007"
+    );
+    assert_eq!(outer_cte_rows.first().unwrap().get::<i64>("pending_a")?, 2);
+
+    // Uncorrelated WITH RECURSIVE inside IN (...)
+    let rec_ids: Vec<String> = db
+        .query_sql(
+            "SELECT thread_id FROM threads
+             WHERE thread_id IN (
+               WITH RECURSIVE nums(n) AS (
+                 SELECT 1
+                 UNION ALL
+                 SELECT n + 1 FROM nums WHERE n < 3
+               )
+               SELECT 'th-000' || CAST(n AS TEXT) FROM nums
+             )
+             ORDER BY thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(rec_ids, vec!["th-0001", "th-0002", "th-0003"]);
+
+    // Soundness: correlated UNION ALL branch must NOT be falsely cached across outer rows!
+    let corr_union: Vec<String> = db
+        .query_sql(
+            "SELECT t.thread_id FROM threads AS t
+             WHERE t.deleted_at IS NULL
+               AND t.thread_id IN (
+                 SELECT thread_id FROM events_a WHERE status = 'nonexistent'
+                 UNION ALL
+                 SELECT events_b.thread_id FROM events_b
+                 WHERE events_b.thread_id = t.thread_id AND events_b.status = 'pending'
+               )
+             ORDER BY t.thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(corr_union, vec!["th-0099"]);
+
+    // Soundness: correlated WITH CTE & correlated derived table must NOT be falsely cached!
+    let corr_cte: Vec<String> = db
+        .query_sql(
+            "SELECT t.thread_id FROM threads AS t
+             WHERE t.deleted_at IS NULL
+               AND EXISTS (
+                 WITH matched AS (
+                   SELECT events_a.thread_id FROM events_a
+                   WHERE events_a.thread_id = t.thread_id AND events_a.status = 'pending'
+                 )
+                 SELECT 1 FROM matched
+               )
+             ORDER BY t.thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(corr_cte, vec!["th-0007", "th-0042"]);
+
+    let corr_derived: Vec<String> = db
+        .query_sql(
+            "SELECT t.thread_id FROM threads AS t
+             WHERE t.deleted_at IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM (
+                   SELECT events_b.thread_id FROM events_b
+                   WHERE events_b.thread_id = t.thread_id AND events_b.status = 'pending'
+                 ) AS d
+               )
+             ORDER BY t.thread_id",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(corr_derived, vec!["th-0099"]);
+
+    // --- #49.2: INDEXED BY, NOT INDEXED, and streaming MIN/MAX index seek ---
+    db.execute_sql_batch(
+        "CREATE TABLE orchestration_events (
+           event_id TEXT PRIMARY KEY,
+           application_event_version INTEGER NOT NULL,
+           aggregate_kind TEXT NOT NULL,
+           stream_id TEXT NOT NULL,
+           sequence INTEGER
+         );
+         CREATE INDEX idx_orch_events_stream_version
+           ON orchestration_events (aggregate_kind, stream_id);
+         CREATE INDEX idx_orchestration_events_application_sequence
+           ON orchestration_events (application_event_version, sequence);
+         CREATE INDEX idx_orch_seq_desc
+           ON orchestration_events (application_event_version, sequence DESC);
+         CREATE INDEX idx_orch_partial
+           ON orchestration_events (application_event_version, sequence)
+           WHERE aggregate_kind = 'thread';
+         CREATE TABLE int_pk_items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);",
+    )?;
+    {
+        let mut loader = db.bulk_loader();
+        let mut rows = Vec::with_capacity(4_000);
+        for i in 1_i64..=4_000 {
+            let ver = if i % 2 == 0 { 2 } else { 1 };
+            let kind = if i % 5 == 0 { "project" } else { "thread" };
+            // Include NULL sequence values (must be ignored by both MIN and MAX!)
+            let seq = if i <= 20 || i > 3_990 {
+                Value::Null
+            } else {
+                Value::I64(i * 10)
+            };
+            rows.push(vec![
+                Value::Str(format!("ev-{i:05}")),
+                Value::I64(ver),
+                Value::Str(kind.to_owned()),
+                Value::Str(format!("stream-{}", i % 100)),
+                seq,
+                Value::Null,
+            ]);
+        }
+        loader.extend("orchestration_events", rows);
+        let pk_rows: Vec<Vec<Value>> = (1_i64..=500)
+            .map(|i| {
+                vec![
+                    Value::I64(i),
+                    Value::Str(if i % 7 == 0 { "hot" } else { "cold" }.to_owned()),
+                ]
+            })
+            .collect();
+        loader.extend("int_pk_items", pk_rows);
+        loader.finish()?;
+    }
+
+    // Expected: ver=2 (even), kind='thread' (not divisible by 5), non-null (21..=3990).
+    // Max even in 21..=3990 not divisible by 5: 3988 -> seq = 39880.
+    // Min even in 21..=3990 not divisible by 5: 22 -> seq = 220.
+    let q_max_hinted = "SELECT MAX(sequence) AS sequence
+         FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+         WHERE application_event_version = 2 AND aggregate_kind = 'thread'";
+    let eqp_hinted: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_max_hinted}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_hinted.contains("idx_orchestration_events_application_sequence"),
+        "expected hinted index in EXPLAIN, got: {eqp_hinted}"
+    );
+    assert!(
+        eqp_hinted.contains("STREAM MIN_MAX Desc"),
+        "expected STREAM MIN_MAX Desc in EXPLAIN, got: {eqp_hinted}"
+    );
+    assert_eq!(
+        db.query_sql(q_max_hinted, &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("sequence")?,
+        39_880
+    );
+
+    // Same query via PreparedSql
+    let ps_max = db.prepare_sql(
+        "SELECT MAX(sequence) AS sequence
+         FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+         WHERE application_event_version = ? AND aggregate_kind = ?",
+    )?;
+    assert_eq!(
+        db.query_prepared_sql(&ps_max, &params! { "1" => 2_i64, "2" => "thread" })?
+            .first()
+            .unwrap()
+            .get::<i64>("sequence")?,
+        39_880
+    );
+
+    // Without INDEXED BY: planner still picks an index ordered by `sequence` + STREAM MIN_MAX!
+    let q_max_auto = "SELECT MAX(sequence) AS sequence
+         FROM orchestration_events
+         WHERE application_event_version = 2 AND aggregate_kind = 'thread'";
+    let eqp_auto: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_max_auto}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_auto.contains("STREAM MIN_MAX"),
+        "expected automatic STREAM MIN_MAX without INDEXED BY, got: {eqp_auto}"
+    );
+    assert_eq!(
+        db.query_sql(q_max_auto, &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("sequence")?,
+        39_880
+    );
+
+    // MIN(sequence) with ASC index (skips NULLs at low end!) and DESC index
+    assert_eq!(
+        db.query_sql(
+            "SELECT MIN(sequence) AS sequence
+             FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+             WHERE application_event_version = 2 AND aggregate_kind = 'thread'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("sequence")?,
+        220
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(sequence) AS sequence
+             FROM orchestration_events INDEXED BY idx_orch_seq_desc
+             WHERE application_event_version = 2 AND aggregate_kind = 'thread'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("sequence")?,
+        39_880
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MIN(sequence) AS sequence
+             FROM orchestration_events INDEXED BY idx_orch_seq_desc
+             WHERE application_event_version = 2 AND aggregate_kind = 'thread'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("sequence")?,
+        220
+    );
+
+    // Empty result returns single row with NULL
+    let empty_row = db.query_sql(
+        "SELECT MAX(sequence) AS sequence
+         FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence
+         WHERE application_event_version = 2 AND aggregate_kind = 'nonexistent'",
+        &params! {},
+    )?;
+    assert_eq!(empty_row.len(), 1);
+    assert!(matches!(
+        empty_row.first().unwrap().value("sequence"),
+        Some(Value::Null)
+    ));
+
+    // NOT INDEXED suppresses secondary indexes
+    let eqp_not_indexed: String = db
+        .query_sql(
+            "EXPLAIN QUERY PLAN SELECT MAX(sequence) AS sequence
+             FROM orchestration_events NOT INDEXED
+             WHERE application_event_version = 2 AND aggregate_kind = 'thread'",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_not_indexed.contains("FULL_SCAN"),
+        "expected FULL_SCAN with NOT INDEXED, got: {eqp_not_indexed}"
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(sequence) AS sequence
+             FROM orchestration_events NOT INDEXED
+             WHERE application_event_version = 2 AND aggregate_kind = 'thread'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("sequence")?,
+        39_880
+    );
+
+    // Invalid / incompatible INDEXED BY hints fail cleanly like SQLite
+    let missing_err = db
+        .query_sql(
+            "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_does_not_exist",
+            &params! {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing_err.contains("no such index"),
+        "expected `no such index`, got: {missing_err}"
+    );
+    let partial_err = db
+        .query_sql(
+            "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orch_partial
+             WHERE application_event_version = 2 AND aggregate_kind = 'project'",
+            &params! {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        partial_err.contains("cannot use index"),
+        "expected `cannot use index`, got: {partial_err}"
+    );
+
+    // Reverse PK scan for filtered MAX(pk) on FullScan (max multiple of 7 <= 500 is 497)
+    let eqp_pk_max: String = db
+        .query_sql(
+            "EXPLAIN QUERY PLAN SELECT MAX(id) AS m FROM int_pk_items WHERE tag = 'hot'",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_pk_max.contains("STREAM MIN_MAX Desc"),
+        "expected STREAM MIN_MAX Desc on PK FullScan, got: {eqp_pk_max}"
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(id) AS m FROM int_pk_items WHERE tag = 'hot'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("m")?,
+        497
+    );
+
+    // UPDATE / DELETE / JOIN with INDEXED BY & NOT INDEXED continue to parse & execute cleanly
+    db.execute_sql(
+        "UPDATE int_pk_items INDEXED BY idx_missing_ignored SET tag = 'warm' WHERE id = 497",
+        &params! {},
+    )?;
+    db.execute_sql(
+        "DELETE FROM int_pk_items NOT INDEXED WHERE id = 497",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(id) AS m FROM int_pk_items WHERE tag = 'hot'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("m")?,
+        490
+    );
+
+    Ok(())
+}

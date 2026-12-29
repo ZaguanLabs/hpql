@@ -584,6 +584,7 @@ impl<'a> TriggerBinder<'a> {
                         .map(|tf| self.rewrite_table_func(tf))
                         .transpose()?,
                     alias: j.alias.clone(),
+                    index_hint: j.index_hint.clone(),
                     on: self.rewrite_expr(&j.on)?,
                     using_cols: j.using_cols.clone(),
                 })
