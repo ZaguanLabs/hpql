@@ -13163,3 +13163,222 @@ fn issue_65_ordered_derived_and_cte_preserve_order_before_window_and_aggregates(
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn embedded_storage_stats_clean_compact_noop_and_compact_if_needed_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hpql_embedded::CompactPolicy;
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("stats_policy.hpqldb");
+
+    // 1. In-memory DB: `file_bytes == 0`, `dead_bytes == 0`, `compact_if_needed` -> Ok(false).
+    {
+        let mem_db = Database::in_memory()?;
+        mem_db.execute_batch("TABLE t { id i64 PRIMARY KEY, val str };")?;
+        mem_db.execute("PUT t { id: 1, val: 'a' };", &params! {})?;
+        let s = mem_db.storage_stats()?;
+        assert_eq!(s.file_bytes, 0);
+        assert_eq!(s.dead_bytes, 0);
+        assert!(s.dead_ratio().abs() < f64::EPSILON);
+        assert!(!mem_db.compact_if_needed(CompactPolicy {
+            force: true,
+            ..CompactPolicy::default()
+        })?);
+    }
+
+    // 2. On-disk DB: clean `compact()` short-circuit, accurate `storage_stats()`, and
+    //    `compact_if_needed()` threshold gating.
+    let no_triggers = CompactPolicy {
+        min_dead_bytes: None,
+        min_dead_ratio: None,
+        max_segments: None,
+        min_wal_bytes: None,
+        reclaim_tombstones: false,
+        upgrade_format: false,
+        force: false,
+    };
+
+    {
+        let db = Database::builder().unencrypted().open(&db_path)?;
+        db.execute_batch(
+            "TABLE docs {
+                id i64 PRIMARY KEY,
+                grp i64,
+                body str,
+                INDEX idx_grp (grp)
+            };",
+        )?;
+        let mut loader = db.bulk_loader();
+        // ~480 KiB incompressible payloads so 64 KiB WAL prealloc stays < 15% dead_ratio.
+        let mut st = 0x517C_C1B7_2722_0A95_u64;
+        let mut pad = vec![0u8; 320];
+        let rows: Vec<Vec<Value>> = (1_i64..=1_500)
+            .map(|i| {
+                for b in &mut pad {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    *b = b'a' + ((st % 26) as u8);
+                }
+                let body = std::str::from_utf8(&pad).expect("ascii").to_owned();
+                vec![Value::I64(i), Value::I64(i % 25), Value::Str(body)]
+            })
+            .collect();
+        loader.extend("docs", rows);
+        loader.finish()?;
+
+        // First compact merges schema + bulk segment into a single optimal file.
+        let _ = db.compact()?;
+        let clean = db.storage_stats()?;
+        assert_eq!(clean.segment_count, 1);
+        assert_eq!(clean.file_bytes, clean.live_bytes);
+        assert!(clean.file_bytes >= 400 * 1024);
+        assert_eq!(clean.dead_bytes, 0);
+        assert!(clean.dead_ratio().abs() < f64::EPSILON);
+        assert_eq!(clean.wal_bytes, 0);
+        assert_eq!(clean.mem_bytes, 0);
+        assert_eq!(clean.tombstone_tables, 0);
+        assert!(clean.zonemap_bytes > 0);
+        assert!(!clean.needs_format_upgrade);
+
+        // Clean `compact()` must return Ok(false) without rewriting the file (same inode).
+        #[cfg(unix)]
+        let ino_clean = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&db_path)?.ino()
+        };
+        assert!(!db.compact()?);
+        assert!(!db.compact_if_needed(CompactPolicy::default())?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&db_path)?.ino(), ino_clean);
+        }
+
+        // Small incremental edit (2 rows -> tiny WAL, ~11% dead_ratio from 64 KiB WAL prealloc,
+        // below all thresholds in Bit Lantern's conservative policy).
+        db.execute(
+            "UPDATE docs WHERE id = 1 SET body = 'updated_small_1';",
+            &params! {},
+        )?;
+        db.execute(
+            "UPDATE docs WHERE id = 2 SET body = 'updated_small_2';",
+            &params! {},
+        )?;
+        let after_edit = db.storage_stats()?;
+        assert!(after_edit.wal_bytes > 0);
+        assert!(after_edit.mem_bytes > 0);
+        assert!(after_edit.dead_ratio() < 0.20);
+
+        let conservative_policy = CompactPolicy {
+            min_dead_bytes: Some(8 * 1024 * 1024),
+            min_dead_ratio: Some(0.20),
+            max_segments: Some(4),
+            min_wal_bytes: Some(4 * 1024 * 1024),
+            reclaim_tombstones: false,
+            upgrade_format: true,
+            force: false,
+        };
+        assert!(
+            !db.compact_if_needed(conservative_policy)?,
+            "small incremental edit below all thresholds must skip compaction (stats={after_edit:?})"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&db_path)?.ino(), ino_clean);
+        }
+
+        // Lowering `min_wal_bytes` triggers compaction and resets WAL/dead bytes to 0.
+        assert!(db.compact_if_needed(CompactPolicy {
+            min_wal_bytes: Some(1),
+            ..no_triggers
+        })?);
+        let post_wal = db.storage_stats()?;
+        assert_eq!(post_wal.wal_bytes, 0);
+        assert_eq!(post_wal.dead_bytes, 0);
+        assert_eq!(post_wal.segment_count, 1);
+
+        // Another small edit: lowering `min_dead_ratio` below current dead_ratio triggers too!
+        db.execute(
+            "UPDATE docs WHERE id = 4 SET body = 'updated_ratio_trigger';",
+            &params! {},
+        )?;
+        assert!(db.compact_if_needed(CompactPolicy {
+            min_dead_ratio: Some(0.05),
+            ..no_triggers
+        })?);
+        assert_eq!(db.storage_stats()?.dead_bytes, 0);
+
+        // Delete a row and flush to create a 2nd segment with tombstones.
+        db.execute("DELETE docs WHERE id = 3;", &params! {})?;
+        db.flush()?;
+        let with_tomb = db.storage_stats()?;
+        assert_eq!(with_tomb.segment_count, 2);
+        assert!(with_tomb.tombstone_tables >= 1);
+        assert!(with_tomb.dead_bytes > 0);
+
+        // `max_segments: Some(4)` and `reclaim_tombstones: false` skips.
+        assert!(!db.compact_if_needed(CompactPolicy {
+            max_segments: Some(4),
+            reclaim_tombstones: false,
+            ..no_triggers
+        })?);
+        // `reclaim_tombstones: true` triggers compaction and reclaims tombstones.
+        assert!(db.compact_if_needed(CompactPolicy {
+            reclaim_tombstones: true,
+            ..no_triggers
+        })?);
+        let post_tomb = db.storage_stats()?;
+        assert_eq!(post_tomb.segment_count, 1);
+        assert_eq!(post_tomb.tombstone_tables, 0);
+        assert_eq!(post_tomb.dead_bytes, 0);
+
+        // `force: true` rewrites even when completely clean.
+        #[cfg(unix)]
+        let ino_before_force = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&db_path)?.ino()
+        };
+        assert!(db.compact_if_needed(CompactPolicy {
+            force: true,
+            ..no_triggers
+        })?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(std::fs::metadata(&db_path)?.ino(), ino_before_force);
+        }
+    }
+
+    // 3. Reopen with `zone_maps(false)` -> `needs_format_upgrade == true` -> `upgrade_format`
+    //    strips zone maps and clears `needs_format_upgrade`.
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .zone_maps(false)
+            .open(&db_path)?;
+        let st = db.storage_stats()?;
+        assert!(st.needs_format_upgrade);
+        assert!(st.zonemap_bytes > 0);
+        assert!(db.compact_if_needed(CompactPolicy {
+            upgrade_format: true,
+            ..no_triggers
+        })?);
+        let after = db.storage_stats()?;
+        assert!(!after.needs_format_upgrade);
+        assert_eq!(after.zonemap_bytes, 0);
+        assert_eq!(after.dead_bytes, 0);
+        assert!(!db.compact()?);
+        let count: i64 = db
+            .query("GET docs SCAN SELECT COUNT(*) AS c;", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(count, 1_499);
+    }
+
+    Ok(())
+}

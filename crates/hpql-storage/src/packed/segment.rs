@@ -817,6 +817,16 @@ impl Segment {
         !matches!(self.zonemaps, LazyZoneMaps::None)
     }
 
+    /// Returns `true` if this segment uses a legacy inline (`SEG_FOOTER_V2`) or unflushed
+    /// `Pending` zone-map layout that should be upgraded to out-of-line `SEG_FOOTER_V3`.
+    #[inline]
+    pub(crate) fn has_legacy_or_pending_zonemaps(&self) -> bool {
+        matches!(
+            self.zonemaps,
+            LazyZoneMaps::LegacyInline { .. } | LazyZoneMaps::Pending(_)
+        )
+    }
+
     /// Returns the on-disk `(offset, len)` of an already-sealed out-of-line zone-map block,
     /// or `None` if this segment has no out-of-line zone-map block.
     #[inline]

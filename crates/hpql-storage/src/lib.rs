@@ -27,8 +27,8 @@ pub use multi_db::{
 };
 pub use packed::{
     AlpFloatCodec, BitpackIntCodec, BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary,
-    FlatTableZoneMaps, HeaderFeatures, PackedStorage, PruneStats, ZoneMapVerdict, ZonePredicate,
-    byte_shuffle_4, byte_unshuffle_4, inspect_packed_magic,
+    CompactPolicy, FlatTableZoneMaps, HeaderFeatures, PackedStorage, PruneStats, StorageStats,
+    ZoneMapVerdict, ZonePredicate, byte_shuffle_4, byte_unshuffle_4, inspect_packed_magic,
 };
 pub use redb_backend::{Durability, RedbStorage};
 pub use vector::FlatVectorIndex;

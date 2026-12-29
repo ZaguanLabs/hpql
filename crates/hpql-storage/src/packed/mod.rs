@@ -193,6 +193,120 @@ impl HeaderFeatures {
     }
 }
 
+/// Read-only storage telemetry for a [`PackedStorage`] database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StorageStats {
+    /// Current on-disk file length in bytes (`0` for in-memory databases).
+    pub file_bytes: u64,
+    /// Bytes occupied by live header, blocks, zone maps, segment footers, and manifest.
+    pub live_bytes: u64,
+    /// Reclaimable slack: superseded segments, old manifests/footers, WAL, and preallocation.
+    pub dead_bytes: u64,
+    /// Active WAL bytes (`wal_end - data_end`).
+    pub wal_bytes: u64,
+    /// Unflushed in-memory memtable bytes.
+    pub mem_bytes: usize,
+    /// Active immutable segment count.
+    pub segment_count: usize,
+    /// Number of table-segments carrying deletion tombstones.
+    pub tombstone_tables: usize,
+    /// Sealed bytes occupied by out-of-line zone maps across active segments.
+    pub zonemap_bytes: u64,
+    /// `true` if any segment uses a legacy layout (inline V1/V2 manifest or `SEG_FOOTER_V2`)
+    /// or disagrees with the current `zone_maps` / header-feature setting.
+    pub needs_format_upgrade: bool,
+}
+
+impl StorageStats {
+    /// Fraction of `file_bytes` that is dead/reclaimable (`0.0..=1.0`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn dead_ratio(&self) -> f64 {
+        if self.file_bytes == 0 {
+            0.0
+        } else {
+            ((self.dead_bytes as f64) / (self.file_bytes as f64)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Policy thresholds controlling [`PackedStorage::compact_if_needed`] and
+/// `Database::compact_if_needed`.
+///
+/// Compaction runs when `force` is `true` or when **any** enabled threshold condition is met
+/// by the current [`StorageStats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactPolicy {
+    /// Trigger if `dead_bytes > 0 && dead_bytes >= min_dead_bytes` (default: `Some(4 MiB)`).
+    pub min_dead_bytes: Option<u64>,
+    /// Trigger if `dead_bytes > 0 && dead_ratio() >= min_dead_ratio` (default: `Some(0.20)`).
+    pub min_dead_ratio: Option<f64>,
+    /// Trigger if `segment_count > max_segments` (default: `Some(2)`).
+    pub max_segments: Option<usize>,
+    /// Trigger if `wal_bytes > 0 && wal_bytes >= min_wal_bytes` (default: `Some(4 MiB)`).
+    pub min_wal_bytes: Option<u64>,
+    /// Trigger if any table-segment carries deletion tombstones (default: `false`).
+    pub reclaim_tombstones: bool,
+    /// Trigger if `needs_format_upgrade` is `true` (default: `true`).
+    pub upgrade_format: bool,
+    /// Bypass clean-file checks and unconditionally rewrite the file (default: `false`).
+    pub force: bool,
+}
+
+impl Default for CompactPolicy {
+    fn default() -> Self {
+        Self {
+            min_dead_bytes: Some(4 * 1024 * 1024),
+            min_dead_ratio: Some(0.20),
+            max_segments: Some(2),
+            min_wal_bytes: Some(4 * 1024 * 1024),
+            reclaim_tombstones: false,
+            upgrade_format: true,
+            force: false,
+        }
+    }
+}
+
+impl CompactPolicy {
+    /// Returns `true` if `stats` satisfies any trigger condition configured in this policy.
+    #[must_use]
+    pub fn should_compact(&self, stats: &StorageStats) -> bool {
+        if self.force {
+            return true;
+        }
+        if self.upgrade_format && stats.needs_format_upgrade {
+            return true;
+        }
+        if self.reclaim_tombstones && stats.tombstone_tables > 0 {
+            return true;
+        }
+        if let Some(min_dead) = self.min_dead_bytes
+            && stats.dead_bytes > 0
+            && stats.dead_bytes >= min_dead
+        {
+            return true;
+        }
+        if let Some(min_ratio) = self.min_dead_ratio
+            && stats.dead_bytes > 0
+            && stats.dead_ratio() >= min_ratio
+        {
+            return true;
+        }
+        if let Some(max_segs) = self.max_segments
+            && stats.segment_count > max_segs
+        {
+            return true;
+        }
+        if let Some(min_wal) = self.min_wal_bytes
+            && stats.wal_bytes > 0
+            && stats.wal_bytes >= min_wal
+        {
+            return true;
+        }
+        false
+    }
+}
+
 const HEADER_LEN: u64 = 4096;
 const SLOT_A_OFFSET: u64 = 4096;
 const SLOT_B_OFFSET: u64 = 8192;
@@ -4998,6 +5112,34 @@ impl PackedStorage {
             .map_or(0, |guard| guard.manifest_len)
     }
 
+    /// Returns read-only `O(segments)` storage telemetry (live vs. dead bytes, WAL bytes,
+    /// segment count, tombstones, zone-map bytes, and format-upgrade status).
+    ///
+    /// Performs at most a single `fstat` for `file_bytes` on file-backed stores (`0` for
+    /// in-memory stores) with zero disk reads. Works on both read-only and read-write handles.
+    pub fn storage_stats(&self) -> Result<StorageStats, HpqlError> {
+        let zm_enabled = self.inner.zone_maps_enabled.load(Ordering::Acquire);
+        let guard = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        let file_bytes = if self.inner.path.is_some() {
+            guard
+                .store
+                .len()
+                .map_err(|e| HpqlError::Storage(format!("storage_stats stat failed: {e}")))?
+        } else {
+            0
+        };
+        Ok(compute_storage_stats(
+            &guard,
+            file_bytes,
+            zm_enabled,
+            guard.features,
+        ))
+    }
+
     /// Configures an optional automatic L0 compaction threshold (`Some(n)` runs size-tiered
     /// minor compaction whenever active segments exceed `n` after a flush, bulk publish, or
     /// commit; `None` falls back to the built-in 32-segment minor compaction safety ceiling on
@@ -5603,22 +5745,117 @@ impl PackedStorage {
     /// Online crash-safe in-place compaction (`&self`) with zero exclusive-lock gap.
     ///
     /// Acquires `write_mu` (serializing writers while concurrent reads continue against the old
-    /// `Arc<BackingStore>`), streams all segments and WAL into a locked sibling temp file using
-    /// the same `db_id` and ciphers, atomically renames over the original path, and swaps the
-    /// active store and segment manifest. Returns `Ok(false)` for in-memory databases.
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    /// `Arc<BackingStore>`). When the database is already a single clean segment with zero
+    /// pending memtable/WAL bytes, zero tombstones, matching format/zone-map settings, and zero
+    /// dead space, returns `Ok(false)` in `O(1)` with zero disk writes, no cache eviction, and
+    /// unchanged `file_epoch`/inode (or truncates trailing WAL preallocation slack in `O(1)` and
+    /// returns `Ok(true)`).
+    ///
+    /// Otherwise streams all segments and WAL into a locked sibling temp file using the same
+    /// `db_id` and ciphers, atomically renames over the original path, and swaps the active
+    /// store and segment manifest. Returns `Ok(true)` if the on-disk file shrank, or `Ok(false)`
+    /// for in-memory databases, already-clean files, or non-shrinking rewrites.
     pub fn compact_in_place(&self) -> Result<bool, HpqlError> {
+        match self.compact_in_place_inner(false)? {
+            CompactOutcome::Skipped => Ok(false),
+            CompactOutcome::Truncated => Ok(true),
+            CompactOutcome::Rewritten { shrank } => Ok(shrank),
+        }
+    }
+
+    /// Policy-gated online in-place compaction (`&self`).
+    ///
+    /// Evaluates [`Self::storage_stats`] against `policy` and skips compaction with zero disk
+    /// writes when below all configured thresholds (unless `policy.force` is `true`). Returns
+    /// `Ok(true)` if compaction ran (full rewrite or `O(1)` trailing-slack truncation), or
+    /// `Ok(false)` if skipped or called on an in-memory database.
+    pub fn compact_if_needed(&self, policy: CompactPolicy) -> Result<bool, HpqlError> {
+        self.require_writable()?;
+        if self.inner.path.is_none() {
+            return Ok(false);
+        }
+        if !policy.force {
+            let stats = self.storage_stats()?;
+            if !policy.should_compact(&stats) {
+                return Ok(false);
+            }
+        }
+        match self.compact_in_place_inner(policy.force)? {
+            CompactOutcome::Skipped => Ok(false),
+            CompactOutcome::Truncated | CompactOutcome::Rewritten { .. } => Ok(true),
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn compact_in_place_inner(&self, force: bool) -> Result<CompactOutcome, HpqlError> {
         self.require_writable()?;
         let Some(path) = self.inner.path.as_deref() else {
-            return Ok(false);
+            return Ok(CompactOutcome::Skipped);
         };
         let _w = self
             .inner
             .write_mu
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        let zm_enabled = self.inner.zone_maps_enabled.load(Ordering::Acquire);
+
+        // O(1) clean-file short-circuit before cloning TableSegments, creating a sibling temp
+        // file, spawning worker threads, evicting caches, or bumping `file_epoch`/inode.
+        let (old_store, prev_file_len, cur_features) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let store = Arc::clone(&guard.store);
+            let file_len = store
+                .len()
+                .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?;
+            let cur_features = guard.features;
+            if !force {
+                let stats = compute_storage_stats(&guard, file_len, zm_enabled, cur_features);
+                let mem_is_empty = guard.mem.values().all(BTreeMap::is_empty);
+                let has_empty_tables = guard
+                    .segments
+                    .iter()
+                    .any(|seg| seg.tables.values().any(TableSegment::is_empty));
+                let is_structurally_clean = guard.segments.len() <= 1
+                    && mem_is_empty
+                    && stats.wal_bytes == 0
+                    && !stats.needs_format_upgrade
+                    && stats.tombstone_tables == 0
+                    && !has_empty_tables;
+                if is_structurally_clean {
+                    if file_len <= stats.live_bytes {
+                        return Ok(CompactOutcome::Skipped);
+                    }
+                    if guard.wal_end == stats.live_bytes {
+                        // Only trailing WAL preallocation slack exists beyond `wal_end`:
+                        // truncate in O(1) without rewriting the file or evicting caches.
+                        drop(guard);
+                        let durability =
+                            Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
+                        store.set_len(stats.live_bytes).map_err(|e| {
+                            HpqlError::Storage(format!("compact truncate failed: {e}"))
+                        })?;
+                        if durability != Durability::None {
+                            store.sync_data().map_err(|e| {
+                                HpqlError::Storage(format!("compact truncate sync failed: {e}"))
+                            })?;
+                        }
+                        let mut wguard =
+                            self.inner.state.write().map_err(|_| {
+                                HpqlError::Storage("packed state lock poisoned".into())
+                            })?;
+                        wguard.allocated_len = stats.live_bytes;
+                        return Ok(CompactOutcome::Truncated);
+                    }
+                }
+            }
+            (store, file_len, cur_features)
+        };
+
         let (
-            old_store,
             old_db_id,
             old_slot,
             old_gen,
@@ -5652,7 +5889,6 @@ impl PackedStorage {
                 names.insert(name.clone());
             }
             (
-                Arc::clone(&guard.store),
                 guard.db_id,
                 guard.active_slot,
                 guard.generation,
@@ -5663,10 +5899,6 @@ impl PackedStorage {
                 names,
             )
         };
-
-        let prev_file_len = old_store
-            .len()
-            .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?;
 
         // Open and exclusively lock the sibling temp file BEFORE rename so there is zero lock gap.
         let tmp_path = sibling_temp_path(path);
@@ -5683,7 +5915,6 @@ impl PackedStorage {
             io_mu: Mutex::new(()),
         };
         let is_encrypted = self.inner.cipher.is_some();
-        let cur_features = self.header_features();
         let mut prefix = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(12_288)];
         let magic = if is_encrypted { MAGIC_ENC } else { MAGIC_PLAIN };
         prefix[0..8].copy_from_slice(magic);
@@ -5695,7 +5926,6 @@ impl PackedStorage {
             .write_all_at(0, &prefix)
             .map_err(|e| HpqlError::Storage(format!("compact header write failed: {e}")))?;
 
-        let zm_enabled = self.inner.zone_maps_enabled.load(Ordering::Acquire);
         let next_file_off = Mutex::new(DATA_START_OFFSET);
         let table_names: Vec<String> = all_table_names.into_iter().collect();
 
@@ -5715,11 +5945,18 @@ impl PackedStorage {
                 PackedInner::collect_mem_prefix_from_state(&guard, cur_seq, &name, &[])
             };
             let want_bloom = table_uses_bloom(&name);
+            let need_build_zonemaps = zm_enabled
+                && table_uses_zonemap(&name)
+                && !tbl_segs
+                    .iter()
+                    .all(|(seg_idx, _)| old_segs[*seg_idx].has_zonemaps());
 
             // FAST PATH: If all source segments for this table have zero tombstones, zero
-            // memtable overrides, and strictly disjoint key ranges (`seg[i].last < seg[i+1].first`),
-            // pass pre-compressed blocks straight through with ZERO BlockBuilder & ZERO LZ4 compression!
+            // memtable overrides, strictly disjoint key ranges (`seg[i].last < seg[i+1].first`),
+            // and do not need zone maps built from scratch (e.g. legacy SEG_FOOTER_V1 upgrade),
+            // pass pre-compressed blocks straight through with ZERO BlockBuilder & ZERO LZ4!
             if mem_entries.is_empty()
+                && !need_build_zonemaps
                 && !tbl_segs.is_empty()
                 && tbl_segs
                     .iter()
@@ -6404,7 +6641,9 @@ impl PackedStorage {
         self.inner.cache.clear();
         self.inner.row_cache.clear();
         drop(old_store);
-        Ok(new_len < prev_file_len)
+        Ok(CompactOutcome::Rewritten {
+            shrank: new_len < prev_file_len,
+        })
     }
 
     fn open_internal(
@@ -7097,6 +7336,68 @@ fn read_unsealed_record(
     unseal_raw(&sealed, offset, cipher)
 }
 
+enum CompactOutcome {
+    Skipped,
+    Truncated,
+    Rewritten { shrank: bool },
+}
+
+fn compute_storage_stats(
+    guard: &MutableState,
+    file_bytes: u64,
+    zm_enabled: bool,
+    cur_features: HeaderFeatures,
+) -> StorageStats {
+    let mut seg_live_bytes: u64 = 0;
+    let mut zonemap_bytes: u64 = 0;
+    let mut tombstone_tables: usize = 0;
+    let mut needs_format_upgrade = guard.features != cur_features;
+
+    for seg in guard.segments.iter() {
+        let zm_len = u64::from(seg.out_of_line_zonemap_ref().map_or(0, |(_, len)| len));
+        zonemap_bytes = zonemap_bytes.saturating_add(zm_len);
+        seg_live_bytes = seg_live_bytes
+            .saturating_add(seg.data_bytes)
+            .saturating_add(zm_len)
+            .saturating_add(u64::from(seg.footer_len));
+
+        let mut seg_has_data_tables = false;
+        for (name, tbl) in &seg.tables {
+            if tbl.has_tombstones {
+                tombstone_tables += 1;
+            }
+            if !tbl.is_empty() && table_uses_zonemap(name) {
+                seg_has_data_tables = true;
+            }
+        }
+        if seg.footer_len == 0
+            || seg.has_legacy_or_pending_zonemaps()
+            || (!zm_enabled && seg.has_zonemaps())
+            || (zm_enabled && seg_has_data_tables && !seg.has_zonemaps())
+        {
+            needs_format_upgrade = true;
+        }
+    }
+
+    let live_bytes = DATA_START_OFFSET
+        .saturating_add(seg_live_bytes)
+        .saturating_add(u64::from(guard.manifest_len));
+    let dead_bytes = file_bytes.saturating_sub(live_bytes);
+    let wal_bytes = guard.wal_end.saturating_sub(guard.data_end);
+
+    StorageStats {
+        file_bytes,
+        live_bytes,
+        dead_bytes,
+        wal_bytes,
+        mem_bytes: guard.mem_bytes,
+        segment_count: guard.segments.len(),
+        tombstone_tables,
+        zonemap_bytes,
+        needs_format_upgrade,
+    }
+}
+
 enum CompactTableZoneMaps {
     None,
     Encoded(Vec<u8>),
@@ -7105,9 +7406,14 @@ enum CompactTableZoneMaps {
     PassThrough(Vec<(usize, usize)>),
 }
 
+const RESEAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Copies a sealed metadata record from `(old_store, old_offset, old_len)` to
 /// `(dst_store, new_offset)` by verifying its CRC32C / AEAD tag and re-sealing the already-
 /// compressed `(flag, body)` at `new_offset` — zero LZ4 decompression and zero recompression.
+///
+/// For unencrypted databases, streams in a fixed `64 KiB` buffer (`O(64 KiB)` peak RAM
+/// regardless of record size) and patches the 4-byte CRC header after verifying the source.
 fn reseal_raw_record(
     old_store: &BackingStore,
     dst_store: &BackingStore,
@@ -7125,46 +7431,89 @@ fn reseal_raw_record(
     if old_offset < DATA_START_OFFSET || end > file_len {
         return Err(HpqlError::Corrupt("record pointer out of bounds".into()));
     }
-    let mut sealed = vec![0u8; old_len as usize];
-    old_store
-        .read_exact_at(old_offset, &mut sealed)
-        .map_err(|e| HpqlError::Storage(format!("failed to read record at {old_offset}: {e}")))?;
-    let resealed = if let Some(c) = cipher {
+    let total = old_len as usize;
+    if let Some(c) = cipher {
+        let mut sealed = vec![0u8; total];
+        old_store
+            .read_exact_at(old_offset, &mut sealed)
+            .map_err(|e| {
+                HpqlError::Storage(format!("failed to read record at {old_offset}: {e}"))
+            })?;
         let plain = c.decrypt_page(old_offset, &sealed)?;
         if plain.is_empty() {
             return Err(HpqlError::Corrupt("empty encrypted record".into()));
         }
         drop(sealed);
-        c.encrypt_page(new_offset, &plain)?
-    } else {
-        if sealed.len() < 5 {
-            return Err(HpqlError::Corrupt("truncated record".into()));
-        }
-        let flag = sealed[0];
-        let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
-        let body = &sealed[5..];
-        let mut old_crc = crc32fast::Hasher::new();
-        old_crc.update(&[flag]);
-        old_crc.update(&old_offset.to_le_bytes());
-        old_crc.update(body);
+        let resealed = c.encrypt_page(new_offset, &plain)?;
+        let new_len = u32::try_from(resealed.len())
+            .map_err(|_| HpqlError::Storage("resealed record exceeds 4 GiB".into()))?;
+        dst_store
+            .write_all_at(new_offset, &resealed)
+            .map_err(|e| HpqlError::Storage(format!("resealed record write failed: {e}")))?;
+        return Ok(new_len);
+    }
+
+    if total < 5 {
+        return Err(HpqlError::Corrupt("truncated record".into()));
+    }
+    let first_len = total.min(RESEAL_STREAM_CHUNK_BYTES);
+    let mut buf = vec![0u8; first_len];
+    old_store
+        .read_exact_at(old_offset, &mut buf)
+        .map_err(|e| HpqlError::Storage(format!("failed to read record at {old_offset}: {e}")))?;
+    let flag = buf[0];
+    let expected_crc = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let mut old_crc = crc32fast::Hasher::new();
+    old_crc.update(&[flag]);
+    old_crc.update(&old_offset.to_le_bytes());
+    old_crc.update(&buf[5..]);
+
+    let mut new_crc = crc32fast::Hasher::new();
+    new_crc.update(&[flag]);
+    new_crc.update(&new_offset.to_le_bytes());
+    new_crc.update(&buf[5..]);
+
+    if first_len == total {
         if old_crc.finalize() != expected_crc {
             return Err(HpqlError::Corrupt(format!(
                 "record checksum mismatch at offset {old_offset} (corruption detected)"
             )));
         }
-        let mut new_crc = crc32fast::Hasher::new();
-        new_crc.update(&[flag]);
-        new_crc.update(&new_offset.to_le_bytes());
-        new_crc.update(body);
-        sealed[1..5].copy_from_slice(&new_crc.finalize().to_le_bytes());
-        sealed
-    };
-    let new_len = u32::try_from(resealed.len())
-        .map_err(|_| HpqlError::Storage("resealed record exceeds 4 GiB".into()))?;
+        buf[1..5].copy_from_slice(&new_crc.finalize().to_le_bytes());
+        dst_store
+            .write_all_at(new_offset, &buf)
+            .map_err(|e| HpqlError::Storage(format!("resealed record write failed: {e}")))?;
+        return Ok(old_len);
+    }
+
     dst_store
-        .write_all_at(new_offset, &resealed)
+        .write_all_at(new_offset, &buf)
         .map_err(|e| HpqlError::Storage(format!("resealed record write failed: {e}")))?;
-    Ok(new_len)
+    let mut pos = first_len;
+    while pos < total {
+        let n = (total - pos).min(buf.len());
+        let off_delta = pos as u64;
+        old_store
+            .read_exact_at(old_offset + off_delta, &mut buf[..n])
+            .map_err(|e| {
+                HpqlError::Storage(format!("failed to read record at {old_offset}: {e}"))
+            })?;
+        old_crc.update(&buf[..n]);
+        new_crc.update(&buf[..n]);
+        dst_store
+            .write_all_at(new_offset + off_delta, &buf[..n])
+            .map_err(|e| HpqlError::Storage(format!("resealed record write failed: {e}")))?;
+        pos += n;
+    }
+    if old_crc.finalize() != expected_crc {
+        return Err(HpqlError::Corrupt(format!(
+            "record checksum mismatch at offset {old_offset} (corruption detected)"
+        )));
+    }
+    dst_store
+        .write_all_at(new_offset + 1, &new_crc.finalize().to_le_bytes())
+        .map_err(|e| HpqlError::Storage(format!("resealed record crc patch failed: {e}")))?;
+    Ok(old_len)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9026,9 +9375,28 @@ mod tests {
         }
         drop(ro_before);
 
-        // 2. Fast Path A: Whole-segment pass-through `compact_in_place` across parallel workers
-        //    must raw-reseal the out-of-line ZM block with 0 decode and 0 pinned RAM.
-        let _ = store.compact_in_place()?;
+        // 2. Clean short-circuit AND Fast Path A forced raw re-seal:
+        //    - Regular `compact_in_place()` on an already-clean single-segment DB short-circuits
+        //      in O(1) (`Ok(false)`) without bumping `file_epoch`.
+        //    - Forced `compact_if_needed(force: true)` exercises Fast Path A across parallel
+        //      workers, raw-resealing the out-of-line ZM block with 0 decode and 0 pinned RAM.
+        let epoch_before_noop = store.inner.state.read().unwrap().file_epoch;
+        assert!(
+            !store.compact_in_place()?,
+            "clean single-segment DB must short-circuit without rewriting"
+        );
+        assert_eq!(
+            store.inner.state.read().unwrap().file_epoch,
+            epoch_before_noop
+        );
+        assert!(store.compact_if_needed(CompactPolicy {
+            force: true,
+            ..CompactPolicy::default()
+        })?);
+        assert_eq!(
+            store.inner.state.read().unwrap().file_epoch,
+            epoch_before_noop + 1
+        );
         {
             let guard = store.inner.state.read().unwrap();
             assert_eq!(guard.segments.len(), 1);
@@ -9332,8 +9700,12 @@ mod tests {
                 (t_a.to_owned(), make_rows(0, 600)),
                 (t_b.to_owned(), make_rows(0, 600)),
             ])?;
-            // Fast Path A: encrypted whole-segment raw re-seal (AEAD re-encrypt at new offset).
-            let _ = enc.compact_in_place()?;
+            // Fast Path A: encrypted clean no-op short-circuit + forced AEAD raw re-seal.
+            assert!(!enc.compact_in_place()?);
+            assert!(enc.compact_if_needed(CompactPolicy {
+                force: true,
+                ..CompactPolicy::default()
+            })?);
             {
                 let g = enc.inner.state.read().unwrap();
                 assert!(!g.segments[0].is_zonemaps_loaded());
@@ -9420,6 +9792,222 @@ mod tests {
         )?;
         assert_eq!(h_b, 10);
         assert!(s_b.blocks_skipped > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clean_compact_noop_o1_truncate_storage_stats_policy_and_streaming_reseal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clean_compact_stats.hpqldb");
+        let table = ":tbl:default:records";
+        let make_rows = |start: i64, count: i64| -> Vec<(Vec<u8>, Vec<u8>)> {
+            (start..start + count)
+                .map(|i| {
+                    (
+                        format!("k_{i:06}").into_bytes(),
+                        encode_test_zm_row(i, &format!("record_payload_{i:06}_abcdefghijkl")),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. Clean single-segment DB: `compact_in_place()` short-circuits in O(1) with 0 temp
+        //    files, unchanged `file_epoch`/inode, and warm `BlockCache` preserved.
+        {
+            let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, true)?;
+            store.bulk_put_sorted(vec![(table.to_owned(), make_rows(0, 600))])?;
+
+            let stats = store.storage_stats()?;
+            assert_eq!(stats.segment_count, 1);
+            assert_eq!(stats.file_bytes, stats.live_bytes);
+            assert_eq!(stats.dead_bytes, 0);
+            assert!(stats.dead_ratio().abs() < f64::EPSILON);
+            assert_eq!(stats.wal_bytes, 0);
+            assert_eq!(stats.mem_bytes, 0);
+            assert_eq!(stats.tombstone_tables, 0);
+            assert!(stats.zonemap_bytes > 0);
+            assert!(!stats.needs_format_upgrade);
+
+            // Warm BlockCache with a point lookup.
+            assert!(store.get(table, b"k_000010")?.is_some());
+            let (epoch_before, blk0_off) = {
+                let g = store.inner.state.read().unwrap();
+                let off = g.segments[0].tables[table].block_ref(0).offset;
+                (g.file_epoch, off)
+            };
+            assert!(store.inner.cache.get(epoch_before, blk0_off).is_some());
+            #[cfg(unix)]
+            let ino_before = std::fs::metadata(&path)?.ino();
+
+            let t0 = std::time::Instant::now();
+            assert!(
+                !store.compact_in_place()?,
+                "already-clean DB must short-circuit and return Ok(false)"
+            );
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(50),
+                "clean no-op compact took unexpectedly long: {:?}",
+                t0.elapsed()
+            );
+            assert!(!sibling_temp_path(&path).exists());
+            assert_eq!(store.inner.state.read().unwrap().file_epoch, epoch_before);
+            #[cfg(unix)]
+            assert_eq!(std::fs::metadata(&path)?.ino(), ino_before);
+            assert!(
+                store.inner.cache.get(epoch_before, blk0_off).is_some(),
+                "clean no-op compact must NOT evict BlockCache"
+            );
+
+            // 2. Trailing WAL preallocation slack only (`wal_end == live_bytes && file_len > live_bytes`):
+            //    `compact_in_place()` truncates in O(1) (`Ok(true)`) without rewriting or evicting cache!
+            let slack: u64 = 256 * 1024;
+            {
+                let g = store.inner.state.read().unwrap();
+                g.store.set_len(stats.live_bytes + slack)?;
+            }
+            let slack_stats = store.storage_stats()?;
+            assert_eq!(slack_stats.dead_bytes, slack);
+            assert!(slack_stats.dead_ratio() > 0.0);
+            assert!(
+                store.compact_in_place()?,
+                "trailing-slack O(1) truncate must return Ok(true)"
+            );
+            assert_eq!(store.inner.state.read().unwrap().file_epoch, epoch_before);
+            #[cfg(unix)]
+            assert_eq!(std::fs::metadata(&path)?.ino(), ino_before);
+            assert!(
+                store.inner.cache.get(epoch_before, blk0_off).is_some(),
+                "O(1) trailing truncate must NOT evict BlockCache"
+            );
+            let post_trunc = store.storage_stats()?;
+            assert_eq!(post_trunc.dead_bytes, 0);
+            assert_eq!(post_trunc.file_bytes, post_trunc.live_bytes);
+        }
+
+        // 3. Reopening an existing SEG_FOOTER_V3 DB with `zone_maps(false)` must report
+        //    `needs_format_upgrade == true` and rewrite on `compact_in_place()` to strip zone maps.
+        {
+            let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, false)?;
+            store.set_zone_maps_enabled(false);
+            let stats = store.storage_stats()?;
+            assert!(stats.needs_format_upgrade);
+            assert!(stats.zonemap_bytes > 0);
+            let epoch_before = store.inner.state.read().unwrap().file_epoch;
+            assert!(store.compact_in_place()?);
+            assert_eq!(
+                store.inner.state.read().unwrap().file_epoch,
+                epoch_before + 1
+            );
+            let after = store.storage_stats()?;
+            assert!(!after.needs_format_upgrade);
+            assert_eq!(after.zonemap_bytes, 0);
+            assert_eq!(after.dead_bytes, 0);
+            {
+                let g = store.inner.state.read().unwrap();
+                let seg = &g.segments[0];
+                let footer =
+                    read_unsealed_record(&g.store, None, seg.footer_offset, seg.footer_len)?;
+                assert!(footer.starts_with(b"\xffS1"));
+            }
+            // Second compact is now a clean no-op!
+            assert!(!store.compact_in_place()?);
+        }
+
+        // 4. Reopening that SEG_FOOTER_V1 DB with default `zone_maps(true)` must report
+        //    `needs_format_upgrade == true` and upgrade to SEG_FOOTER_V3 with built zone maps.
+        {
+            let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, false)?;
+            let stats = store.storage_stats()?;
+            assert!(stats.needs_format_upgrade);
+            assert_eq!(stats.zonemap_bytes, 0);
+            assert!(store.compact_if_needed(CompactPolicy {
+                min_dead_bytes: None,
+                min_dead_ratio: None,
+                max_segments: None,
+                min_wal_bytes: None,
+                reclaim_tombstones: false,
+                upgrade_format: true,
+                force: false,
+            })?);
+            let after = store.storage_stats()?;
+            assert!(!after.needs_format_upgrade);
+            assert!(after.zonemap_bytes > 0);
+            assert_eq!(after.dead_bytes, 0);
+            let mut hits = 0usize;
+            let ps = store.walk_rows_pruned(
+                RowScan {
+                    data: table,
+                    index: None,
+                    reverse: false,
+                },
+                &ZonePredicate::IntRange {
+                    col: 0,
+                    lo: Some((200, true)),
+                    hi: Some((209, true)),
+                },
+                &mut |_k, raw| {
+                    let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    if (200..=209).contains(&id) {
+                        hits += 1;
+                    }
+                    Ok(true)
+                },
+            )?;
+            assert_eq!(hits, 10);
+            assert!(ps.blocks_skipped > 0);
+            assert!(!store.compact_in_place()?);
+        }
+
+        // 5. Unencrypted chunked `> 64 KiB` streaming `reseal_raw_record()` (3 * 64 KiB chunks)
+        //    must verify CRC, stream in fixed 64 KiB chunks, re-seal at new offset, and reject bit flips.
+        {
+            let mut payload = vec![0u8; 192 * 1024 + 137];
+            let mut st = 0x1357_9BDF_2468_ACE0_u64;
+            for b in &mut payload {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *b = (st & 0xff) as u8;
+            }
+            let src_store = BackingStore::Memory(RwLock::new(Vec::new()));
+            let dst_store = BackingStore::Memory(RwLock::new(Vec::new()));
+            let old_off = DATA_START_OFFSET;
+            let new_off = DATA_START_OFFSET + 4_096;
+            let sealed = seal_raw_uncompressed(&payload, old_off, None)?;
+            assert!(sealed.len() > RESEAL_STREAM_CHUNK_BYTES * 2);
+            src_store.write_all_at(old_off, &sealed)?;
+
+            let resealed_len = reseal_raw_record(
+                &src_store,
+                &dst_store,
+                None,
+                old_off,
+                u32::try_from(sealed.len()).unwrap(),
+                new_off,
+            )?;
+            assert_eq!(resealed_len as usize, sealed.len());
+            let decoded = read_unsealed_record(&dst_store, None, new_off, resealed_len)?;
+            assert_eq!(decoded, payload);
+
+            // Flip 1 bit deep in the 3rd chunk (byte 150_000) -> must fail closed with Corrupt.
+            let mut corrupt = sealed;
+            corrupt[150_000] ^= 0x01;
+            src_store.write_all_at(old_off, &corrupt)?;
+            assert!(matches!(
+                reseal_raw_record(
+                    &src_store,
+                    &dst_store,
+                    None,
+                    old_off,
+                    u32::try_from(corrupt.len()).unwrap(),
+                    new_off,
+                ),
+                Err(HpqlError::Corrupt(_))
+            ));
+        }
+
         Ok(())
     }
 }

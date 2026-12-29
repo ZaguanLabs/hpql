@@ -43,7 +43,7 @@ pub use hpql_engine::{
     FtsHit as FulltextHit, FtsQueryMode, FtsSearchOptions, Params as QueryParams,
     PreparedTraverseI64 as TraversePlan, RowMap as RawRow,
 };
-pub use hpql_storage::Durability as StorageDurability;
+pub use hpql_storage::{CompactPolicy, Durability as StorageDurability, StorageStats};
 pub use sqlite::PreparedSql;
 pub use sqlite_import::{SqliteImportOptions, SqliteImportStats};
 pub use value::{FromValue, IntoValue, RowRef, Rows, value_to_json};
@@ -1349,6 +1349,16 @@ impl Database {
         Ok(self.storage_ref()?.manifest_len())
     }
 
+    /// Returns read-only `O(segments)` storage telemetry (`file_bytes`, `live_bytes`,
+    /// `dead_bytes`, `wal_bytes`, `mem_bytes`, `segment_count`, `tombstone_tables`,
+    /// `zonemap_bytes`, and `needs_format_upgrade`).
+    ///
+    /// Performs at most a single `fstat` for `file_bytes` on file-backed databases (`0` for
+    /// in-memory databases) with zero disk reads. Works on both read-write and read-only handles.
+    pub fn storage_stats(&self) -> Result<StorageStats, HpqlError> {
+        self.storage_ref()?.storage_stats()
+    }
+
     /// Runs one size-tiered L0→L1 minor compaction pass, merging similarly sized segments
     /// without rewriting a much larger base segment.
     pub fn compact_minor(&self) -> Result<bool, HpqlError> {
@@ -1723,9 +1733,24 @@ impl Database {
     ///
     /// Takes `&self` so callers holding `Arc<Database>` can compact online without dropping
     /// prepared statements or reopening the engine. Serializes writes internally while keeping
-    /// the exclusive OS file lock across the atomic rename. Returns `Ok(false)` for in-memory databases.
+    /// the exclusive OS file lock across the atomic rename.
+    ///
+    /// Short-circuits in `O(1)` (returning `Ok(false)` with zero disk writes, no cache eviction,
+    /// and unchanged inode) when the database is already a single clean segment with zero dead
+    /// space, or truncates trailing WAL preallocation slack in `O(1)` (`Ok(true)`). For
+    /// threshold-gated maintenance, see [`Self::compact_if_needed`] and [`Self::storage_stats`].
     pub fn compact(&self) -> Result<bool, HpqlError> {
         self.storage_ref()?.compact_in_place()
+    }
+
+    /// Policy-gated online in-place compaction.
+    ///
+    /// Evaluates [`Self::storage_stats`] against `policy` and skips compaction with zero disk
+    /// writes when below all configured thresholds (unless `policy.force` is `true`). Returns
+    /// `Ok(true)` if compaction ran (full rewrite or `O(1)` trailing-slack truncation), or
+    /// `Ok(false)` if skipped or called on an in-memory database.
+    pub fn compact_if_needed(&self, policy: CompactPolicy) -> Result<bool, HpqlError> {
+        self.storage_ref()?.compact_if_needed(policy)
     }
 
     /// Starts an owned (`'static + Send`) ACID transaction backed by `Arc<Database>`.
