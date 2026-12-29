@@ -607,3 +607,57 @@ pub(crate) fn decode_selected_columns(
         .map(|&idx| all.get(idx).cloned().unwrap_or(Value::Null))
         .collect())
 }
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn row_codec_v5_wire_bytes_are_pinned_both_directions() -> Result<(), HpqlError> {
+        let values = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::I32(42),
+            Value::I64(0x0102_0304_0506_0708),
+            Value::Str("hi".to_owned()),
+            Value::Date(100),
+            Value::Timestamp(1_000_000),
+        ];
+        // Frozen `0x05` compact-u16 offset-indexed wire representation (encode + decode pin):
+        let frozen: &[u8] = &[
+            0x05, // ROW_CODEC_INDEXED_U16
+            0x08, 0x00, // num_cols = 8
+            // cumulative end offsets (u16 LE * 8):
+            0x01, 0x00, // col 0: Null (1B) -> 1
+            0x02, 0x00, // col 1: Bool(false) (1B) -> 2
+            0x03, 0x00, // col 2: Bool(true) (1B) -> 3
+            0x08, 0x00, // col 3: I32 (5B) -> 8
+            0x11, 0x00, // col 4: I64 (9B) -> 17
+            0x14, 0x00, // col 5: Str("hi") (3B) -> 20
+            0x19, 0x00, // col 6: Date (5B) -> 25
+            0x22, 0x00, // col 7: Timestamp (9B) -> 34
+            // payload:
+            0x00, // TAG_NULL
+            0x01, // TAG_FALSE
+            0x02, // TAG_TRUE
+            0x03, 0x2a, 0x00, 0x00, 0x00, // TAG_I32 + 42 LE
+            0x04, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // TAG_I64
+            0x06, b'h', b'i', // TAG_STR + "hi"
+            0x0a, 0x64, 0x00, 0x00, 0x00, // TAG_DATE + 100 LE
+            0x09, 0x40, 0x42, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, // TAG_TIMESTAMP + 1_000_000
+        ];
+
+        let mut encoded = Vec::new();
+        encode_indexed_values_into(&values, &mut encoded)?;
+        assert_eq!(
+            encoded.as_slice(),
+            frozen,
+            "row_codec 0x05 wire format drifted"
+        );
+
+        let view = IndexedRowView::parse(frozen).expect("frozen 0x05 bytes parse");
+        assert_eq!(view.decode_all(values.len())?, values);
+        Ok(())
+    }
+}

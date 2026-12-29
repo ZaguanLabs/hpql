@@ -2156,7 +2156,7 @@ impl Engine {
         q: &GetQuery,
         outer_row: Option<&RowMap>,
     ) -> GetQuery {
-        if q.ctes.is_empty() {
+        if q.ctes.is_empty() || !crate::opt::plan_opt_enabled() {
             return q.clone();
         }
         let mut ctes = q.ctes.clone();
@@ -2318,7 +2318,8 @@ impl Engine {
         q: &mut GetQuery,
         ctes: &CteEnv,
     ) -> bool {
-        if q.joins.is_empty()
+        if !crate::opt::plan_opt_enabled()
+            || q.joins.is_empty()
             || q.select
                 .iter()
                 .any(|item| matches!(item, SelectItem::Star | SelectItem::Nested(_)))

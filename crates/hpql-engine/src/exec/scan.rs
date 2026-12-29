@@ -701,7 +701,9 @@ impl Engine {
                     reverse: spec.reverse,
                 },
                 &mut |_, raw| {
-                    let val = if let Some(iv) = IndexedRowView::parse(raw) {
+                    let val = if !tbl.has_virtual_generated_columns()
+                        && let Some(iv) = IndexedRowView::parse(raw)
+                    {
                         iv.decode_col(spec.col_idx)?
                     } else {
                         decode_positional_for_table(tbl, raw)?
@@ -767,7 +769,8 @@ impl Engine {
                 hpql_core::budget::temporary(|| {
                     // Fast NULL check before allocating a RowMap or evaluating residual predicates:
                     // NULL sorts at the end of MAX scans (stop immediately) and the start of MIN scans (skip).
-                    if let Some(iv) = IndexedRowView::parse(raw)
+                    if !tbl.has_virtual_generated_columns()
+                        && let Some(iv) = IndexedRowView::parse(raw)
                         && matches!(iv.decode_col(spec.col_idx)?, Value::Null)
                     {
                         return Ok(!spec.is_max);
@@ -1119,6 +1122,7 @@ impl Engine {
     /// Reject rows outside a leading base-table range before expanding joins.
     /// Only deterministic comparisons on real columns are pushed. The original
     /// WHERE still runs on the completed join, including all residual terms.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn prefilter(
         &self,
         session: &Session,
@@ -1182,7 +1186,9 @@ impl Engine {
         let mut rows = Vec::new();
         self.walk_candidates(session, tbl, plan, &mut |_, raw| {
             let matched = hpql_core::budget::temporary(|| {
-                if let Some(iv) = IndexedRowView::parse(raw) {
+                if !tbl.has_virtual_generated_columns()
+                    && let Some(iv) = IndexedRowView::parse(raw)
+                {
                     for (col_idx, _, op, v) in &tests {
                         charge(0, 1)?;
                         let value = iv.decode_col(*col_idx)?;
@@ -1432,7 +1438,7 @@ impl Engine {
         plan: &AccessPlan,
         ctes: &super::CteEnv,
     ) -> Result<Option<LeftPkJoinStreamSpec>, HpqlError> {
-        if q.joins.is_empty() {
+        if q.joins.is_empty() || !crate::opt::plan_opt_enabled() {
             return Ok(None);
         }
         let Some(order) = page_order_for_base(q, base_tbl, plan) else {
@@ -1904,7 +1910,8 @@ fn decode_selected_or_full(
     raw: &[u8],
     needed_cols: Option<&[usize]>,
 ) -> Result<RowMap, HpqlError> {
-    if let Some(cols) = needed_cols
+    if !tbl.has_virtual_generated_columns()
+        && let Some(cols) = needed_cols
         && let Some(iv) = IndexedRowView::parse(raw)
     {
         let mut row = RowMap::new();

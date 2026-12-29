@@ -7,6 +7,8 @@ pub mod mysql;
 pub mod parser;
 pub mod sqlite;
 
+use std::borrow::Cow;
+
 use hpql_core::HpqlError;
 
 pub use ast::{CursorSpec, Statement};
@@ -148,6 +150,102 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, HpqlError> {
     tokenize_limited(input, usize::MAX)
 }
 
+/// Returns `true` for non-ASCII Unicode whitespace and invisible paste characters
+/// (NBSP, thin/em/ideographic spaces, zero-width spaces, word joiner, UTF-8 BOM)
+/// that should be treated as whitespace outside literals and comments.
+#[inline]
+fn is_ignorable_unicode_space(ch: char) -> bool {
+    !ch.is_ascii()
+        && (ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            ))
+}
+
+/// Replaces non-ASCII Unicode whitespace and zero-width paste artifacts outside quotes and
+/// comments with the exact same UTF-8 byte count of ASCII spaces, preserving byte offsets.
+///
+/// Returns `Cow::Borrowed` with zero allocations on the common ASCII-only fast path.
+#[must_use]
+pub fn scrub_unicode_whitespace(input: &str) -> Cow<'_, str> {
+    if input.is_ascii() || !input.chars().any(is_ignorable_unicode_space) {
+        return Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve line comments verbatim.
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        // Preserve block comments verbatim.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        // Preserve quoted string literals and quoted identifiers verbatim.
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if quote == b'\'' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if b < 0x80 {
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            let len = ch.len_utf8();
+            if is_ignorable_unicode_space(ch) {
+                for _ in 0..len {
+                    out.push(' ');
+                }
+            } else {
+                out.push(ch);
+            }
+            i += len;
+        } else {
+            break;
+        }
+    }
+
+    Cow::Owned(out)
+}
+
 fn tokenize_limited(input: &str, limit: usize) -> Result<Vec<Token>, HpqlError> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -156,6 +254,13 @@ fn tokenize_limited(input: &str, limit: usize) -> Result<Vec<Token>, HpqlError> 
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if bytes[i] >= 0x80
+            && let Some(ch) = input[i..].chars().next()
+            && is_ignorable_unicode_space(ch)
+        {
+            i += ch.len_utf8();
             continue;
         }
         if let Some(next_i) = skip_comment(bytes, i)? {
@@ -526,7 +631,64 @@ mod tests {
         let err = tokenize("€").unwrap_err().to_string();
         assert!(err.contains('€'), "{err}");
 
-        assert!(parse_statement("TABLE t { id i64 PRIMARY KEY, x i64 CHECK (x > 0) };").is_err());
+        let parsed_chk = parse_statement(
+            "TABLE t { id i64 PRIMARY KEY, x i64 CHECK (x > 0), y i64 GENERATED ALWAYS AS (x * 2) STORED, CONSTRAINT c_pos CHECK (y >= x) };",
+        )
+        .unwrap();
+        let Statement::CreateTable { table, .. } = parsed_chk else {
+            panic!("expected CreateTable");
+        };
+        assert_eq!(table.check_constraints.len(), 2);
+        assert!(table.columns[2].is_stored_generated());
+        assert!(parse_statement("TABLE t { id i64 PRIMARY KEY, x i64 CHECK () };").is_err());
         assert!(parse_program("BEGIN COMMIT").is_err());
+    }
+
+    #[test]
+    fn unicode_whitespace_scrubbing_preserves_byte_offsets_and_literals() {
+        let query = "\u{FEFF}GET\u{00A0}users\u{200B} WHERE name = 'a\u{00A0}b' SELECT id;";
+        let scrubbed = scrub_unicode_whitespace(query);
+        assert_eq!(scrubbed.len(), query.len());
+        assert!(scrubbed.contains("'a\u{00A0}b'"));
+        let tokens = tokenize(query).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Ident("GET".to_owned()));
+        assert_eq!(tokens[0].span.start, "\u{FEFF}".len());
+        let stmt = parse_statement(query).unwrap();
+        assert!(matches!(stmt, Statement::Get(_)));
+
+        // Fast ASCII path borrows without allocating.
+        let ascii = "GET users WHERE id = 1 SELECT id;";
+        assert!(matches!(scrub_unicode_whitespace(ascii), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn sql_habit_recovery_hints_explain_native_hpql_clause_order() {
+        let cases = [
+            ("SELECT id FROM users;", "table-first"),
+            ("INSERT INTO users VALUES (1);", "PUT"),
+            (
+                "UPDATE users SET name = 'a' WHERE id = 1;",
+                "WHERE` before `SET",
+            ),
+            ("DELETE FROM users WHERE id = 1;", "omits `FROM`"),
+            ("PUT INTO users { id: 1 };", "omits `INTO`"),
+            (
+                "GET users SELECT id WHERE id = 1;",
+                "`WHERE` comes before `SELECT`",
+            ),
+            ("PUT users { id: 1 } RETURNING id;", "`RETURN <cols>`"),
+            (
+                "UPDATE users WHERE id = 1 SET name = 'a' RETURNING id;",
+                "`RETURN <cols>`",
+            ),
+            ("DELETE users WHERE id = 1 RETURNING id;", "`RETURN <cols>`"),
+        ];
+        for (sql, expected_hint) in cases {
+            let err = parse_statement(sql).unwrap_err().to_string();
+            assert!(
+                err.contains(expected_hint),
+                "query `{sql}` gave unexpected error: {err}"
+            );
+        }
     }
 }

@@ -60,6 +60,7 @@ impl From<OldCatalog> for Catalog {
                         hidden: false,
                         foreign_key: c.foreign_key,
                         default_value: None,
+                        generated: None,
                     })
                     .collect();
                 tables.insert(
@@ -73,6 +74,7 @@ impl From<OldCatalog> for Catalog {
                         fulltext_indexes: Vec::new(),
                         ttl_column: table.ttl_column,
                         triggers: Vec::new(),
+                        check_constraints: Vec::new(),
                     },
                 );
             }

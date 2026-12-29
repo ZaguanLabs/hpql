@@ -478,7 +478,7 @@ fn format_strftime(fmt: &str, t: UtcTime) -> Result<String, HpqlError> {
     Ok(out)
 }
 
-pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError> {
+pub(crate) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError> {
     charge(0, 1 + values.len())?;
     match name {
         "julianday" => Ok(match resolve_datetime(values)? {

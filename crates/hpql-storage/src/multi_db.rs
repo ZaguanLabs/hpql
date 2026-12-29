@@ -31,13 +31,16 @@ pub const LEGACY_DB_FILE: &str = "hpql.hpqldb";
 const SYSTEM_CACHE_CAP: usize = 8 * 1024 * 1024;
 const MIN_DB_CACHE: usize = 4 * 1024 * 1024;
 
-/// Routes a logical storage table name (`db:<name>:tbl:...` or `db:<name>:idx:...`)
-/// to its logical database name, or `None` for internal system tables (`__hpql_meta`).
+/// Routes a logical storage table name (`db:<name>:tbl:...`, `db:<name>:idx:...`, or
+/// `db:<name>:fts:...`) to its logical database name, or `None` for internal system tables
+/// (`__hpql_meta`).
 #[must_use]
 pub fn storage_table_db(table: &str) -> Option<&str> {
     let rest = table.strip_prefix("db:")?;
     let (db, suffix) = rest.split_once(':')?;
-    if db.is_empty() || !(suffix.starts_with("tbl:") || suffix.starts_with("idx:")) {
+    if db.is_empty()
+        || !(suffix.starts_with("tbl:") || suffix.starts_with("idx:") || suffix.starts_with("fts:"))
+    {
         return None;
     }
     Some(db)

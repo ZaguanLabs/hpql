@@ -4,6 +4,7 @@
 
 pub mod budget;
 pub mod search;
+pub mod suggest;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -220,6 +221,33 @@ pub fn is_rowid_alias(name: &str) -> bool {
         || name.eq_ignore_ascii_case("oid")
 }
 
+/// Storage mode for a `GENERATED ALWAYS AS (expr)` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GeneratedStorage {
+    /// Recomputed dynamically on read; persisted as `NULL` in the row slot.
+    #[default]
+    Virtual,
+    /// Materialized and persisted on write (`PUT`, `UPDATE`, `ALTER TABLE`).
+    Stored,
+}
+
+/// Generated / computed column definition persisted on [`ColumnDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedColumnDef {
+    pub expr_sql: String,
+    #[serde(default)]
+    pub storage: GeneratedStorage,
+}
+
+/// Table- or column-level `CHECK (expr)` validation constraint persisted on [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConstraintDef {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub expr_sql: String,
+}
+
 /// Column definition within a table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -239,6 +267,41 @@ pub struct ColumnDef {
     pub foreign_key: Option<ForeignKeyDef>,
     #[serde(default)]
     pub default_value: Option<ColumnDefault>,
+    /// Optional `GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]` definition.
+    #[serde(default)]
+    pub generated: Option<GeneratedColumnDef>,
+}
+
+impl ColumnDef {
+    /// Returns `true` if this column is computed (`GENERATED ALWAYS AS (...)`).
+    #[must_use]
+    pub const fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// Returns `true` if this column is a `VIRTUAL` generated column.
+    #[must_use]
+    pub const fn is_virtual_generated(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColumnDef {
+                storage: GeneratedStorage::Virtual,
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` if this column is a `STORED` generated column.
+    #[must_use]
+    pub const fn is_stored_generated(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColumnDef {
+                storage: GeneratedStorage::Stored,
+                ..
+            })
+        )
+    }
 }
 
 /// Secondary B-tree index definition.
@@ -358,9 +421,28 @@ pub struct TableDef {
     pub ttl_column: Option<String>,
     #[serde(default)]
     pub triggers: Vec<TriggerDef>,
+    #[serde(default)]
+    pub check_constraints: Vec<CheckConstraintDef>,
 }
 
 impl TableDef {
+    /// Returns `true` if any column in this table is a generated column.
+    #[must_use]
+    pub fn has_generated_columns(&self) -> bool {
+        self.columns.iter().any(ColumnDef::is_generated)
+    }
+
+    /// Returns `true` if any column in this table is a `VIRTUAL` generated column.
+    #[must_use]
+    pub fn has_virtual_generated_columns(&self) -> bool {
+        self.columns.iter().any(ColumnDef::is_virtual_generated)
+    }
+
+    /// Returns `true` if this table defines any `CHECK (...)` constraints.
+    #[must_use]
+    pub fn has_check_constraints(&self) -> bool {
+        !self.check_constraints.is_empty()
+    }
     /// Returns the ordered primary key column names for this table.
     #[must_use]
     pub fn pk_column_names(&self) -> Vec<&str> {

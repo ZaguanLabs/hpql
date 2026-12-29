@@ -2369,6 +2369,9 @@ impl Engine {
         db: &str,
         stmt: &hpql_lang::Statement,
     ) -> Result<Option<CompiledGet>, HpqlError> {
+        if !crate::opt::fast_read_enabled() {
+            return Ok(None);
+        }
         let hpql_lang::Statement::Get(q) = stmt else {
             return Ok(None);
         };
@@ -2405,6 +2408,9 @@ impl Engine {
         let Ok(tbl) = self.get_table(db, &q.table) else {
             return Ok(None);
         };
+        if tbl.has_virtual_generated_columns() {
+            return Ok(None);
+        }
         if tbl.ttl_column.is_some() {
             return Ok(None);
         }
@@ -4327,7 +4333,9 @@ impl Engine {
         need_cursor: bool,
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
-        if q.derived.is_some()
+        if !crate::opt::fast_read_enabled()
+            || tbl.has_virtual_generated_columns()
+            || q.derived.is_some()
             || q.table_func.is_some()
             || !q.joins.is_empty()
             || !q.group_by.is_empty()

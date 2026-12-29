@@ -78,6 +78,10 @@ fn canonical_numeric_hash_bits(v: &Value) -> Option<u64> {
 
 impl Hash for DistinctValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        if crate::opt::force_hash_zero() {
+            0_u64.hash(state);
+            return;
+        }
         if let Some(bits) = canonical_numeric_hash_bits(&self.0) {
             1_u8.hash(state);
             bits.hash(state);
@@ -109,6 +113,10 @@ impl<T: PartialEq> Eq for Key<T> {}
 
 impl<T: AsRef<[Value]>> Hash for Key<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        if crate::opt::force_hash_zero() {
+            0_u64.hash(state);
+            return;
+        }
         hash_values(self.0.as_ref(), state);
     }
 }

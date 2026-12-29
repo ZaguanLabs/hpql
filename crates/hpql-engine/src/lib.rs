@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod eval;
 pub mod exec;
 pub mod locks;
+pub mod opt;
 mod transaction;
 
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
@@ -16,6 +17,7 @@ pub use exec::{
     PreparedTraverseI64, QueryResult, Session, StreamRow, StreamingBulkBatch,
     statement_has_for_update,
 };
+pub use opt::{VerifyFlags, VerifyScope};
 
 #[cfg(test)]
 mod tests {

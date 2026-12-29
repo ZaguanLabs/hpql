@@ -12130,3 +12130,97 @@ fn issue57_and_58_dead_left_join_derived_flatten_join_cte_expr_probe_and_need_cu
 
     Ok(())
 }
+
+#[test]
+fn stage1_sqlite_check_generated_pragmas_unicode_and_suggestions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+
+    // SQLite CREATE TABLE with column CHECK, table CHECK, STORED & VIRTUAL generated columns,
+    // plus NBSP/BOM Unicode whitespace pasted from docs/chat.
+    db.execute_sql(
+        "\u{FEFF}CREATE\u{00A0}TABLE invoices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            qty INTEGER NOT NULL CHECK (qty > 0),
+            price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+            subtotal_cents INTEGER GENERATED ALWAYS AS (qty * price_cents) STORED,
+            label TEXT GENERATED ALWAYS AS ('inv#' || id || ':' || subtotal_cents) VIRTUAL,
+            CONSTRAINT min_order CHECK (subtotal_cents >= 100)
+        );",
+        &params! {},
+    )?;
+
+    // Column-list-free INSERT skips generated columns automatically.
+    db.execute_sql("INSERT INTO invoices VALUES (1, 3, 250);", &params! {})?;
+    let rows = db.query_sql(
+        "SELECT id, subtotal_cents, label FROM invoices WHERE id = 1;",
+        &params! {},
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.get(0).unwrap().get::<i64>("subtotal_cents")?, 750);
+    assert_eq!(rows.get(0).unwrap().get::<String>("label")?, "inv#1:750");
+
+    // CHECK constraints fail closed on invalid inserts and updates.
+    assert!(
+        db.execute_sql(
+            "INSERT INTO invoices (qty, price_cents) VALUES (0, 500);",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("CHECK constraint failed")
+    );
+    assert!(
+        db.execute_sql(
+            "INSERT INTO invoices (qty, price_cents) VALUES (1, 50);",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("min_order")
+    );
+
+    // PRAGMA table_info omits generated columns; PRAGMA table_xinfo exposes hidden = 2 (virtual), 3 (stored).
+    let info = db.query_sql("PRAGMA table_info(invoices);", &params! {})?;
+    let info_names: Vec<String> = info
+        .iter()
+        .map(|r| r.get::<String>("name").unwrap())
+        .collect();
+    assert_eq!(info_names, vec!["id", "qty", "price_cents"]);
+
+    let xinfo = db.query_sql("PRAGMA table_xinfo(invoices);", &params! {})?;
+    let xinfo_modes: Vec<(String, i64)> = xinfo
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String>("name").unwrap(),
+                r.get::<i64>("hidden").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        xinfo_modes,
+        vec![
+            ("id".into(), 0),
+            ("qty".into(), 0),
+            ("price_cents".into(), 0),
+            ("subtotal_cents".into(), 3),
+            ("label".into(), 2),
+        ]
+    );
+
+    // Jaro-Winkler "Did you mean?" hints on unknown table and unknown function.
+    let tbl_err = db
+        .query("GET invoces SCAN SELECT id;", &params! {})
+        .unwrap_err()
+        .to_string();
+    assert!(tbl_err.contains("did you mean `invoices`"), "{tbl_err}");
+
+    let fn_err = db
+        .query("GET invoices SCAN SELECT lowr(label);", &params! {})
+        .unwrap_err()
+        .to_string();
+    assert!(fn_err.contains("did you mean `lower`"), "{fn_err}");
+
+    Ok(())
+}

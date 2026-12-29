@@ -1311,3 +1311,161 @@ fn issue_45_correlated_expr_folding_exists_early_exit_and_reverse_streaming_fit_
     let expected: Vec<i64> = (526..=600).rev().collect();
     assert_eq!(numbers(rev_res), expected);
 }
+
+#[test]
+fn sargability_passes_monotone_preimage_factoring_or_merge_and_like_prefix() {
+    use hpql_engine::{VerifyFlags, VerifyScope};
+
+    let db = Engine::open(Arc::new(RedbStorage::in_memory().unwrap())).unwrap();
+    let mut s = Session::default();
+    run(
+        &db,
+        &mut s,
+        "TABLE events {
+            id i64 PRIMARY KEY,
+            user_id i64,
+            status str,
+            score f64,
+            created_at timestamp,
+            created_unix i64,
+            name str,
+            INDEX idx_user (user_id),
+            INDEX idx_score (score),
+            INDEX idx_ts (created_at),
+            INDEX idx_unix (created_unix),
+            INDEX idx_name (name)
+        };",
+    );
+    // 2026-06-15 00:00:00 UTC = 1_781_481_600s; 2026-06-16 00:00:00 UTC = 1_781_568_000s; 2026-07-01 = 1_782_864_000s
+    let rows = [
+        (1_i64, 10_i64, "paid", 2.5_f64, 1_781_481_600_i64, "alice"),
+        (2, 10, "pending", 3.2, 1_781_500_000, "alicia"),
+        (3, 20, "paid", 3.9, 1_781_568_000, "bob"),
+        (4, 20, "pending", 4.1, 1_782_864_000, "carol"),
+        (5, 30, "refunded", 15.0, 1_782_900_000, "albert"),
+        (6, 40, "paid", 25.0, 1_783_000_000, "dave"),
+    ];
+    for (id, uid, status, score, unix_s, name) in rows {
+        let us = unix_s * 1_000_000;
+        run(
+            &db,
+            &mut s,
+            &format!(
+                "PUT events {{ id: {id}, user_id: {uid}, status: '{status}', score: {score}, created_at: {us}, created_unix: {unix_s}, name: '{name}' }};"
+            ),
+        );
+    }
+
+    // 1. MonotonePreimage: date(created_at) = '2026-06-15' -> INDEX_RANGE_SCAN in strict mode!
+    let q_date = "GET events WHERE date(created_at) = '2026-06-15' ORDER BY id SELECT id;";
+    let p_date = plan(&db, q_date);
+    assert!(p_date.contains("INDEX_RANGE_SCAN USING idx_ts"), "{p_date}");
+    assert_eq!(numbers(run(&db, &mut s, q_date)), [1, 2]);
+
+    // 2. MonotonePreimage: strftime('%Y-%m', created_unix, 'unixepoch') = '2026-06' -> INDEX_RANGE_SCAN!
+    let q_unix = "GET events WHERE strftime('%Y-%m', created_unix, 'unixepoch') = '2026-06' ORDER BY id SELECT id;";
+    let p_unix = plan(&db, q_unix);
+    assert!(
+        p_unix.contains("INDEX_RANGE_SCAN USING idx_unix"),
+        "{p_unix}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_unix)), [1, 2, 3]);
+
+    // 3. MonotonePreimage: floor(score) = 3 on f64 -> INDEX_RANGE_SCAN!
+    let q_floor = "GET events WHERE floor(score) = 3 ORDER BY id SELECT id;";
+    let p_floor = plan(&db, q_floor);
+    assert!(
+        p_floor.contains("INDEX_RANGE_SCAN USING idx_score"),
+        "{p_floor}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_floor)), [2, 3]);
+
+    // 4. MonotonePreimage: integer division id / 2 = 2 -> PK_RANGE_SCAN!
+    let q_div = "GET events WHERE id / 2 = 2 ORDER BY id SELECT id;";
+    let p_div = plan(&db, q_div);
+    assert!(p_div.contains("PK_RANGE_SCAN"), "{p_div}");
+    assert_eq!(numbers(run(&db, &mut s, q_div)), [4, 5]);
+
+    // 5. PredicateFactoring: (user_id = 10 AND status = 'paid') OR (user_id = 20 AND status = 'pending') -> INDEX_MULTI_SCAN!
+    let q_fact = "GET events WHERE (user_id = 10 AND status = 'paid') OR (user_id = 20 AND status = 'pending') ORDER BY id SELECT id;";
+    let p_fact = plan(&db, q_fact);
+    assert!(
+        p_fact.contains("INDEX_MULTI_SCAN USING idx_user"),
+        "{p_fact}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_fact)), [1, 4]);
+
+    // 6. OrRangeMerge: adjacent/overlapping ranges -> INDEX_RANGE_SCAN!
+    let q_or_rng = "GET events WHERE (score >= 10.0 AND score <= 20.0) OR (score >= 20.0 AND score <= 30.0) ORDER BY id SELECT id;";
+    let p_or_rng = plan(&db, q_or_rng);
+    assert!(
+        p_or_rng.contains("INDEX_RANGE_SCAN USING idx_score"),
+        "{p_or_rng}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_or_rng)), [5, 6]);
+
+    // 7. LikePrefix & StartsWith & wildcard-free LIKE equality!
+    let q_like_pfx = "GET events WHERE name LIKE 'ali%' ORDER BY id SELECT id;";
+    let p_like_pfx = plan(&db, q_like_pfx);
+    assert!(
+        p_like_pfx.contains("INDEX_RANGE_SCAN USING idx_name"),
+        "{p_like_pfx}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_like_pfx)), [1, 2]);
+
+    let q_like_eq = "GET events WHERE name LIKE 'alice' SELECT id;";
+    let p_like_eq = plan(&db, q_like_eq);
+    assert!(
+        p_like_eq.contains("INDEX_SCAN USING idx_name"),
+        "{p_like_eq}"
+    );
+    assert_eq!(numbers(run(&db, &mut s, q_like_eq)), [1]);
+
+    let q_sw = "GET events WHERE name STARTS WITH 'al' ORDER BY id SELECT id;";
+    let p_sw = plan(&db, q_sw);
+    assert!(p_sw.contains("INDEX_RANGE_SCAN USING idx_name"), "{p_sw}");
+    assert_eq!(numbers(run(&db, &mut s, q_sw)), [1, 2, 5]);
+
+    // 8. Equivalence check: every query produces identical results with sargable opt disabled under SCAN.
+    let _guard = VerifyScope::enter(VerifyFlags::DISABLE_SARGABLE_OPT);
+    for (q, expected) in [
+        (
+            "GET events SCAN WHERE date(created_at) = '2026-06-15' ORDER BY id SELECT id;",
+            vec![1, 2],
+        ),
+        (
+            "GET events SCAN WHERE strftime('%Y-%m', created_unix, 'unixepoch') = '2026-06' ORDER BY id SELECT id;",
+            vec![1, 2, 3],
+        ),
+        (
+            "GET events SCAN WHERE floor(score) = 3 ORDER BY id SELECT id;",
+            vec![2, 3],
+        ),
+        (
+            "GET events SCAN WHERE id / 2 = 2 ORDER BY id SELECT id;",
+            vec![4, 5],
+        ),
+        (
+            "GET events SCAN WHERE (user_id = 10 AND status = 'paid') OR (user_id = 20 AND status = 'pending') ORDER BY id SELECT id;",
+            vec![1, 4],
+        ),
+        (
+            "GET events SCAN WHERE (score >= 10.0 AND score <= 20.0) OR (score >= 20.0 AND score <= 30.0) ORDER BY id SELECT id;",
+            vec![5, 6],
+        ),
+        (
+            "GET events SCAN WHERE name LIKE 'ali%' ORDER BY id SELECT id;",
+            vec![1, 2],
+        ),
+        (
+            "GET events SCAN WHERE name LIKE 'alice' SELECT id;",
+            vec![1],
+        ),
+        (
+            "GET events SCAN WHERE name STARTS WITH 'al' ORDER BY id SELECT id;",
+            vec![1, 2, 5],
+        ),
+    ] {
+        assert_eq!(numbers(run(&db, &mut s, q)), expected, "mismatch for {q}");
+    }
+}

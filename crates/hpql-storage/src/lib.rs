@@ -9,6 +9,7 @@
 mod disk;
 pub use disk::DiskReserve;
 pub mod encrypted;
+pub mod keyspace;
 pub mod multi_db;
 pub mod packed;
 pub mod redb_backend;
@@ -20,10 +21,11 @@ pub use transaction::Transaction;
 use hpql_core::HpqlError;
 
 pub use encrypted::{EncryptedFileBackend, ReplacementGuard, has_encrypted_magic};
+pub use keyspace::{StorageNamespace, describe_storage_key};
 pub use multi_db::{
     DATABASES_DIR, LEGACY_DB_FILE, MultiDbStorage, SYSTEM_DB_FILE, storage_table_db,
 };
-pub use packed::{PackedStorage, inspect_packed_magic};
+pub use packed::{HeaderFeatures, PackedStorage, inspect_packed_magic};
 pub use redb_backend::{Durability, RedbStorage};
 pub use vector::FlatVectorIndex;
 

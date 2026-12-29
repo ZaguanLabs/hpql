@@ -2,7 +2,7 @@
 
 //! Expression evaluation, type validation, and value comparison helpers.
 
-mod datetime;
+pub(crate) mod datetime;
 mod json1;
 mod strings;
 
@@ -1186,12 +1186,89 @@ fn eval_func<R: RowLookup + Copy>(
                 }),
             }
         }
-        _ => Err(HpqlError::Syntax {
-            offset: 0,
-            message: format!("unknown function `{name}`"),
-        }),
+        _ => {
+            let hint = hpql_core::suggest::format_did_you_mean(
+                name,
+                KNOWN_SCALAR_FUNCTIONS.iter().copied(),
+            );
+            Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!("unknown function `{name}`{hint}"),
+            })
+        }
     }
 }
+
+const KNOWN_SCALAR_FUNCTIONS: &[&str] = &[
+    "abs",
+    "add_seconds",
+    "between",
+    "cast_blob",
+    "cast_int",
+    "cast_numeric",
+    "cast_real",
+    "cast_signed",
+    "cast_text",
+    "changes",
+    "char",
+    "char_length",
+    "character_length",
+    "coalesce",
+    "concat",
+    "crc32",
+    "date",
+    "datetime",
+    "floor",
+    "hex",
+    "hour",
+    "if",
+    "ifnull",
+    "iif",
+    "instr",
+    "json",
+    "json_array",
+    "json_array_length",
+    "json_extract",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+    "json_type",
+    "json_valid",
+    "julianday",
+    "last_insert_rowid",
+    "length",
+    "locate",
+    "lower",
+    "ltrim",
+    "max",
+    "min",
+    "now",
+    "nullif",
+    "octet_length",
+    "printf",
+    "raise",
+    "randomblob",
+    "replace",
+    "round",
+    "rtrim",
+    "strftime",
+    "sub_seconds",
+    "substr",
+    "substring",
+    "time",
+    "total_changes",
+    "trim",
+    "unhex",
+    "unix_timestamp",
+    "unixepoch",
+    "upper",
+    "uuid",
+    "uuid7",
+];
 
 fn eval_char<R: RowLookup + Copy>(
     args: &[Expr],

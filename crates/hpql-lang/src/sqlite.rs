@@ -242,7 +242,8 @@ fn translate_sqlite_dyn(
     sql: &str,
     table_columns: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Result<SqlitePlan, HpqlError> {
-    let stripped = strip_sql_comments(sql);
+    let scrubbed = crate::scrub_unicode_whitespace(sql);
+    let stripped = strip_sql_comments(&scrubbed);
     let cleaned = stripped.trim();
     let cleaned = cleaned.strip_suffix(';').unwrap_or(cleaned).trim();
     if cleaned.is_empty() {
@@ -2277,6 +2278,7 @@ struct ParsedSqliteCol {
     auto_increment: bool,
     unique: bool,
     default_sql: Option<String>,
+    generated_sql: Option<String>,
     fk_sql: Option<String>,
 }
 
@@ -2322,6 +2324,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     let mut cols: Vec<ParsedSqliteCol> = Vec::new();
     let mut table_pk: Vec<String> = Vec::new();
     let mut extra_indexes: Vec<String> = Vec::new();
+    let mut table_checks: Vec<(Option<String>, String)> = Vec::new();
     let mut table_fks: Vec<(String, String)> = Vec::new();
 
     for item in split_top_level_commas(body) {
@@ -2330,8 +2333,10 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             continue;
         }
         // Optional `CONSTRAINT <name>`
+        let mut table_constraint_name: Option<String> = None;
         if let Some(after_c) = strip_kw_prefix(it, "CONSTRAINT") {
-            let (_, after_name) = take_ident_token(after_c.trim_start())?;
+            let (cname, after_name) = take_ident_token(after_c.trim_start())?;
+            table_constraint_name = Some(unquote_ident(cname));
             it = after_name.trim_start();
         }
         if let Some(after_pk) =
@@ -2373,7 +2378,12 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             }
             continue;
         }
-        if strip_kw_prefix(it, "CHECK").is_some() {
+        if let Some(after_chk) = strip_kw_prefix(it, "CHECK") {
+            let r = after_chk.trim_start();
+            if let Some(end) = find_matching_paren(r, 0) {
+                let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                table_checks.push((table_constraint_name, expr));
+            }
             continue;
         }
 
@@ -2392,13 +2402,15 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         let mut auto_increment = false;
         let mut unique = false;
         let mut default_sql: Option<String> = None;
+        let mut generated_sql: Option<String> = None;
         let mut fk_sql: Option<String> = None;
 
         while !rem.is_empty() {
+            let mut col_constraint_name: Option<String> = None;
             if let Some(a) = strip_kw_prefix(rem, "CONSTRAINT") {
-                let (_, after_n) = take_ident_token(a.trim_start())?;
+                let (cname, after_n) = take_ident_token(a.trim_start())?;
+                col_constraint_name = Some(unquote_ident(cname));
                 rem = after_n.trim_start();
-                continue;
             }
             if let Some(a) =
                 strip_kw_prefix(rem, "PRIMARY").and_then(|r| strip_kw_prefix(r.trim_start(), "KEY"))
@@ -2449,7 +2461,36 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             if let Some(a) = strip_kw_prefix(rem, "CHECK") {
                 let r = a.trim_start();
                 if let Some(end) = find_matching_paren(r, 0) {
+                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                    table_checks.push((col_constraint_name, expr));
                     rem = r[end + 1..].trim_start();
+                    continue;
+                }
+            }
+            if let Some(after_gen) = strip_kw_prefix(rem, "GENERATED")
+                .map(|r| {
+                    strip_kw_prefix(r.trim_start(), "ALWAYS")
+                        .unwrap_or(r)
+                        .trim_start()
+                })
+                .and_then(|r| strip_kw_prefix(r, "AS"))
+                .or_else(|| strip_kw_prefix(rem, "AS"))
+            {
+                let r = after_gen.trim_start();
+                if let Some(end) = find_matching_paren(r, 0) {
+                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                    let mut after_p = r[end + 1..].trim_start();
+                    let mode = if let Some(rest_s) = strip_kw_prefix(after_p, "STORED") {
+                        after_p = rest_s.trim_start();
+                        "STORED"
+                    } else {
+                        if let Some(rest_v) = strip_kw_prefix(after_p, "VIRTUAL") {
+                            after_p = rest_v.trim_start();
+                        }
+                        "VIRTUAL"
+                    };
+                    generated_sql = Some(format!("GENERATED ALWAYS AS ({expr}) {mode}"));
+                    rem = after_p;
                     continue;
                 }
             }
@@ -2476,6 +2517,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             auto_increment,
             unique,
             default_sql,
+            generated_sql,
             fk_sql,
         });
     }
@@ -2526,6 +2568,9 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         if let Some(def) = &c.default_sql {
             let _ = write!(line, " DEFAULT {def}");
         }
+        if let Some(gen_sql) = &c.generated_sql {
+            let _ = write!(line, " {gen_sql}");
+        }
         if let Some(fk) = &c.fk_sql {
             let _ = write!(line, " {fk}");
         }
@@ -2546,6 +2591,16 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             .collect::<Vec<_>>()
             .join(", ");
         hpql_items.push(format!("PRIMARY KEY ({pk_list})"));
+    }
+    for (cname, expr) in table_checks {
+        if let Some(n) = cname {
+            hpql_items.push(format!(
+                "CONSTRAINT {} CHECK ({expr})",
+                quote_hpql_ident(&n)
+            ));
+        } else {
+            hpql_items.push(format!("CHECK ({expr})"));
+        }
     }
     hpql_items.extend(extra_indexes);
 

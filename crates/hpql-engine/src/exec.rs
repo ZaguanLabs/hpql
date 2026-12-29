@@ -2794,6 +2794,74 @@ impl Engine {
                 )));
             }
         }
+        Self::validate_generated_and_checks(table)?;
+        Ok(())
+    }
+
+    /// Validates generated column expressions (enforcing an acyclic production DAG) and
+    /// `CHECK` constraints (validation-only, permitted to reference any column including
+    /// generated columns and cross-column invariants).
+    fn validate_generated_and_checks(table: &TableDef) -> Result<(), HpqlError> {
+        let mut prod_deps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, col) in table.columns.iter().enumerate() {
+            let Some(gen_def) = &col.generated else {
+                continue;
+            };
+            if col.primary_key {
+                return Err(HpqlError::Storage(format!(
+                    "generated column `{}.{}` cannot be part of PRIMARY KEY",
+                    table.name, col.name
+                )));
+            }
+            if col.auto_increment {
+                return Err(HpqlError::Storage(format!(
+                    "generated column `{}.{}` cannot be AUTO_INCREMENT",
+                    table.name, col.name
+                )));
+            }
+            if col.default_value.is_some() {
+                return Err(HpqlError::Storage(format!(
+                    "generated column `{}.{}` cannot also specify DEFAULT",
+                    table.name, col.name
+                )));
+            }
+            let expr = hpql_lang::parse_expr(&gen_def.expr_sql).map_err(|e| {
+                HpqlError::Storage(format!(
+                    "invalid generated column expression on `{}.{}`: {e}",
+                    table.name, col.name
+                ))
+            })?;
+            let mut refs = Vec::new();
+            validate_deterministic_row_expr(
+                table,
+                &expr,
+                &format!("generated column `{}`", col.name),
+                &mut refs,
+            )?;
+            if refs.contains(&idx) {
+                return Err(HpqlError::Storage(format!(
+                    "generated column `{}.{}` cannot reference itself",
+                    table.name, col.name
+                )));
+            }
+            prod_deps.insert(idx, refs);
+        }
+
+        // Verify the production dependency graph is a DAG (no cycles among generated columns).
+        let _ = generated_topo_order_from_deps(table, &prod_deps)?;
+
+        // Validate CHECK constraints after production columns (may cross-reference any columns).
+        for (ci, chk) in table.check_constraints.iter().enumerate() {
+            let label = chk.name.as_deref().map_or_else(
+                || format!("CHECK constraint #{ci}"),
+                |n| format!("CHECK `{n}`"),
+            );
+            let expr = hpql_lang::parse_expr(&chk.expr_sql).map_err(|e| {
+                HpqlError::Storage(format!("invalid {label} on `{}`: {e}", table.name))
+            })?;
+            let mut refs = Vec::new();
+            validate_deterministic_row_expr(table, &expr, &label, &mut refs)?;
+        }
         Ok(())
     }
 
@@ -3288,7 +3356,11 @@ impl Engine {
                 .get(db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
             let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
-                HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
+                let hint = hpql_core::suggest::format_did_you_mean(
+                    table,
+                    db_meta.tables.keys().map(String::as_str),
+                );
+                HpqlError::Storage(format!("table `{db}.{table}` does not exist{hint}"))
             })?;
             return Ok(Arc::new(tbl));
         }
@@ -3307,7 +3379,11 @@ impl Engine {
                 .get(db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
             let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
-                HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
+                let hint = hpql_core::suggest::format_did_you_mean(
+                    table,
+                    db_meta.tables.keys().map(String::as_str),
+                );
+                HpqlError::Storage(format!("table `{db}.{table}` does not exist{hint}"))
             })?;
             return Ok(Arc::new(tbl));
         }
@@ -3332,7 +3408,11 @@ impl Engine {
                 .get(db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
             let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
-                HpqlError::Storage(format!("table `{db}.{table}` does not exist"))
+                let hint = hpql_core::suggest::format_did_you_mean(
+                    table,
+                    db_meta.tables.keys().map(String::as_str),
+                );
+                HpqlError::Storage(format!("table `{db}.{table}` does not exist{hint}"))
             })?;
             let seq = self.schema_commit_seq.load(Ordering::Acquire);
             (seq, Arc::new(tbl))
@@ -4490,10 +4570,13 @@ impl Engine {
                 if col.unique && !col.primary_key {
                     plan.changed_indexes.insert(format!("__uq_{}", col.name));
                 }
-                if !col.nullable && col.default_value.is_none() {
+                if !col.nullable && col.default_value.is_none() && !col.is_generated() {
                     plan.non_null_no_default = Some(col.name.clone());
                 }
-                if col.default_value.is_some() || plan.backfill.contains_key(&col.name) {
+                if col.default_value.is_some()
+                    || col.is_stored_generated()
+                    || plan.backfill.contains_key(&col.name)
+                {
                     plan.backfill.insert(col.name.clone(), Some(col.clone()));
                 }
                 tbl.columns.push(col.clone());
@@ -4533,8 +4616,12 @@ impl Engine {
                     false
                 });
                 if tbl.columns.len() == before {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        col_name,
+                        tbl.columns.iter().map(|c| c.name.as_str()),
+                    );
                     return Err(HpqlError::Storage(format!(
-                        "column `{col_name}` does not exist on `{table_name}`"
+                        "column `{col_name}` does not exist on `{table_name}`{hint}"
                     )));
                 }
                 if plan.non_null_no_default.as_deref() == Some(col_name.as_str()) {
@@ -4548,8 +4635,12 @@ impl Engine {
                 let before = tbl.indexes.len();
                 tbl.indexes.retain(|i| &i.name != idx_name);
                 if tbl.indexes.len() == before {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        idx_name,
+                        tbl.indexes.iter().map(|i| i.name.as_str()),
+                    );
                     return Err(HpqlError::Storage(format!(
-                        "index `{idx_name}` does not exist on `{table_name}`"
+                        "index `{idx_name}` does not exist on `{table_name}`{hint}"
                     )));
                 }
             }
@@ -4560,13 +4651,17 @@ impl Engine {
                         "column `{new_col}` already exists on `{table_name}`"
                     )));
                 }
+                let col_hint = hpql_core::suggest::format_did_you_mean(
+                    old_col,
+                    tbl.columns.iter().map(|c| c.name.as_str()),
+                );
                 let col = tbl
                     .columns
                     .iter_mut()
                     .find(|c| &c.name == old_col)
                     .ok_or_else(|| {
                         HpqlError::Storage(format!(
-                            "column `{old_col}` does not exist on `{table_name}`"
+                            "column `{old_col}` does not exist on `{table_name}`{col_hint}"
                         ))
                     })?;
                 col.name.clone_from(new_col);
@@ -4668,10 +4763,18 @@ impl Engine {
             if !backfill.is_empty() {
                 for (field, col) in backfill {
                     if let Some(col) = col {
-                        row.insert(field.clone(), input_value(col, None)?);
+                        if !col.is_generated() {
+                            row.insert(field.clone(), input_value(col, None)?);
+                        }
                     } else {
                         row.remove(field);
                     }
+                }
+                if tbl.has_generated_columns() {
+                    materialize_generated_columns(tbl, &mut row)?;
+                }
+                if tbl.has_check_constraints() {
+                    verify_check_constraints(tbl, &row)?;
                 }
                 if has_fk_backfill {
                     self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &row)?;
@@ -5372,6 +5475,20 @@ impl Engine {
         let mut range_preds = filter.map_or_else(Vec::new, |f| {
             collect_range_predicates(f, &table.name, alias, joins, outer, params)
         });
+        if let Some(f) = filter {
+            let derived = crate::opt::derive_sargables(table, alias, f, joins, outer, params);
+            for (c, v) in derived.eqs {
+                if !eq_preds.iter().any(|(ec, _)| ec == &c) {
+                    eq_preds.push((c, v));
+                }
+            }
+            for (c, vs) in derived.ins {
+                if !in_preds.iter().any(|(ic, _)| ic == &c) {
+                    in_preds.push((c, vs));
+                }
+            }
+            range_preds.extend(derived.ranges);
+        }
         if let Some(rowid_col) = table.rowid_column_name() {
             let normalize_col = |c: &mut String| {
                 if !table.columns.iter().any(|col| col.name == *c) && hpql_core::is_rowid_alias(c) {
@@ -7504,6 +7621,15 @@ impl Engine {
                     hidden_rowid_col = Some(col);
                     continue;
                 }
+                if col.is_generated() {
+                    if incoming.remove(&col.name).is_some() {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot write directly to generated column `{}.{}`",
+                            tbl.name, col.name
+                        )));
+                    }
+                    continue;
+                }
                 let coerced = input_value(col, incoming.remove(&col.name))?;
                 row.insert(col.name.clone(), coerced);
             }
@@ -7521,8 +7647,12 @@ impl Engine {
                 })
             });
             if let Some((unknown, _)) = incoming.into_iter().next() {
+                let hint = hpql_core::suggest::format_did_you_mean(
+                    &unknown,
+                    tbl.columns.iter().map(|c| c.name.as_str()),
+                );
                 return Err(HpqlError::Storage(format!(
-                    "unknown column `{unknown}` on table `{table_name}`"
+                    "unknown column `{unknown}` on table `{table_name}`{hint}"
                 )));
             }
             for (pk_col, pk_input) in pk_inputs {
@@ -7542,6 +7672,12 @@ impl Engine {
                 {
                     max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
                 }
+            }
+            if tbl.has_generated_columns() {
+                materialize_generated_columns(&tbl, &mut row)?;
+            }
+            if tbl.has_check_constraints() {
+                verify_check_constraints(&tbl, &row)?;
             }
             let pk_bytes = Self::encode_pk_from_row(&tbl, &row)?;
             if check_foreign_keys {
@@ -7987,6 +8123,15 @@ impl Engine {
                 hidden_rowid_col = Some(col);
                 continue;
             }
+            if col.is_generated() {
+                if incoming.remove(&col.name).is_some() {
+                    return Err(HpqlError::Storage(format!(
+                        "cannot write directly to generated column `{}.{}`",
+                        tbl.name, col.name
+                    )));
+                }
+                continue;
+            }
             let coerced = input_value(col, incoming.remove(&col.name))?;
             row.insert(col.name.clone(), coerced);
         }
@@ -8004,8 +8149,12 @@ impl Engine {
             })
         });
         if let Some((unknown, _)) = incoming.into_iter().next() {
+            let hint = hpql_core::suggest::format_did_you_mean(
+                &unknown,
+                tbl.columns.iter().map(|c| c.name.as_str()),
+            );
             return Err(HpqlError::Storage(format!(
-                "unknown column `{unknown}` on table `{}`",
+                "unknown column `{unknown}` on table `{}`{hint}",
                 tbl.name
             )));
         }
@@ -8032,6 +8181,12 @@ impl Engine {
             if let Some(id) = self.populate_pk(db, tbl, hcol, h_in, &mut row, tx, sqlite_mode)? {
                 explicit_auto_id = Some(id);
             }
+        }
+        if tbl.has_generated_columns() {
+            materialize_generated_columns(tbl, &mut row)?;
+        }
+        if tbl.has_check_constraints() {
+            verify_check_constraints(tbl, &row)?;
         }
         Ok((row, explicit_auto_id))
     }
@@ -8293,6 +8448,12 @@ impl Engine {
                 .iter()
                 .find(|c| &c.name == col_name)
                 .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+            if col_def.is_generated() {
+                return Err(HpqlError::Storage(format!(
+                    "cannot update generated column `{}.{col_name}`",
+                    tbl.name
+                )));
+            }
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
             if col_def.primary_key && old.get(col_name) != Some(&coerced) {
                 return Err(HpqlError::Storage(
@@ -8300,6 +8461,12 @@ impl Engine {
                 ));
             }
             merged.insert(col_name.clone(), coerced);
+        }
+        if tbl.has_generated_columns() {
+            materialize_generated_columns(tbl, &mut merged)?;
+        }
+        if tbl.has_check_constraints() {
+            verify_check_constraints(tbl, &merged)?;
         }
         self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &merged)?;
         Ok(merged)
@@ -10678,18 +10845,30 @@ impl Engine {
         allow_scan: bool,
         ctes: &CteEnv,
     ) -> Result<Vec<RowMap>, HpqlError> {
+        #[derive(PartialEq, Eq)]
+        struct JoinHashKey(Vec<u8>);
+        impl std::hash::Hash for JoinHashKey {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                if crate::opt::force_hash_zero() {
+                    0_u64.hash(state);
+                } else {
+                    self.0.hash(state);
+                }
+            }
+        }
         charge(right_rows.len().saturating_mul(96), right_rows.len())?;
         let right_unqual = ColRef {
             qualifier: None,
             name: right_col.name.clone(),
         };
-        let mut hash_map: HashMap<Vec<u8>, Vec<&RowMap>> = HashMap::with_capacity(right_rows.len());
+        let mut hash_map: HashMap<JoinHashKey, Vec<&RowMap>> =
+            HashMap::with_capacity(right_rows.len());
         for rrow in right_rows {
             let rv = resolve_col(&right_unqual, Some(rrow));
             if !matches!(rv, Value::Null) {
                 let hkey = join::hash_key(&rv);
                 charge(48 + hkey.len(), 1)?;
-                hash_map.entry(hkey).or_default().push(rrow);
+                hash_map.entry(JoinHashKey(hkey)).or_default().push(rrow);
             }
         }
 
@@ -10699,7 +10878,7 @@ impl Engine {
             let lv = resolve_col(left_col, Some(lrow));
             let mut matched = false;
             if !matches!(lv, Value::Null)
-                && let Some(bucket) = hash_map.get(&join::hash_key(&lv))
+                && let Some(bucket) = hash_map.get(&JoinHashKey(join::hash_key(&lv)))
             {
                 for rrow in bucket {
                     charge_join(lrow, rrow, right_prefix)?;
@@ -11934,7 +12113,19 @@ impl Engine {
                 .columns
                 .iter()
                 .find(|c| &c.name == col_name)
-                .ok_or_else(|| HpqlError::Storage(format!("unknown column `{col_name}`")))?;
+                .ok_or_else(|| {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        col_name,
+                        tbl.columns.iter().map(|c| c.name.as_str()),
+                    );
+                    HpqlError::Storage(format!("unknown column `{col_name}`{hint}"))
+                })?;
+            if col_def.is_generated() {
+                return Err(HpqlError::Storage(format!(
+                    "cannot update generated column `{}.{col_name}`",
+                    tbl.name
+                )));
+            }
             // Standard SQL / SQLite evaluate all SET RHS expressions against the pre-update row
             // (`eval_old`) rather than observing sequential mutations from earlier SET clauses.
             let val = if let Expr::FuncCall {
@@ -11972,6 +12163,12 @@ impl Engine {
             };
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
             new_row.insert(col_name.clone(), coerced);
+        }
+        if tbl.has_generated_columns() {
+            materialize_generated_columns(tbl, &mut new_row)?;
+        }
+        if tbl.has_check_constraints() {
+            verify_check_constraints(tbl, &new_row)?;
         }
         Ok((new_row, last_insert_id))
     }
@@ -12020,12 +12217,15 @@ impl Engine {
         plan: &AccessPlan,
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
-        if !q.returning.is_empty()
+        if !crate::opt::fast_read_enabled()
+            || !q.returning.is_empty()
             || !q.ctes.is_empty()
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
             || !tbl.triggers.is_empty()
+            || tbl.has_generated_columns()
+            || tbl.has_check_constraints()
             || expr_has_subquery(&q.filter)
             || q.assignments.iter().any(|(_, e)| expr_has_subquery(e))
         {
@@ -13035,12 +13235,14 @@ impl Engine {
         plan: &AccessPlan,
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
-        if !q.returning.is_empty()
+        if !crate::opt::fast_read_enabled()
+            || !q.returning.is_empty()
             || !q.ctes.is_empty()
             || tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
             || !tbl.triggers.is_empty()
+            || tbl.has_virtual_generated_columns()
             || expr_has_subquery(&q.filter)
         {
             return Ok(None);
@@ -13574,11 +13776,19 @@ const LZ4_MIN_ROW_BYTES: usize = 256;
 
 /// Encodes a row positionally in `tbl.columns` order using `0x04` (offset-indexed)
 /// or transparent LZ4 (`0x03`) for large blobs (`>= 4 KiB`).
+///
+/// `VIRTUAL` generated columns are persisted as `NULL` (1 byte) and recomputed on decode.
 pub(crate) fn encode_row_for_table(tbl: &TableDef, row: &RowMap) -> Result<Vec<u8>, HpqlError> {
     let values: Vec<&Value> = tbl
         .columns
         .iter()
-        .map(|col| row.get(&col.name).unwrap_or(&Value::Null))
+        .map(|col| {
+            if col.is_virtual_generated() {
+                &Value::Null
+            } else {
+                row.get(&col.name).unwrap_or(&Value::Null)
+            }
+        })
         .collect();
     let indexed = row_codec::encode_indexed_refs(&values)?;
     if indexed.len() >= 4096 {
@@ -13605,42 +13815,57 @@ pub(crate) fn decode_positional_for_table(
         32 + bytes.len() + tbl.columns.len() * 24,
         tbl.columns.len().max(1),
     )?;
-    if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
-        return iv.decode_all(tbl.columns.len());
-    }
-    if let Some((&tag, rest)) = bytes.split_first() {
+    let mut vals = if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
+        iv.decode_all(tbl.columns.len())?
+    } else if let Some((&tag, rest)) = bytes.split_first() {
         match tag {
             ROW_CODEC_POS_RAW => {
-                let mut vals: Vec<Value> = postcard::from_bytes(rest).map_err(|e| {
+                let mut v: Vec<Value> = postcard::from_bytes(rest).map_err(|e| {
                     HpqlError::Storage(format!("positional row decode failed: {e}"))
                 })?;
-                if vals.len() < tbl.columns.len() {
-                    vals.resize(tbl.columns.len(), Value::Null);
+                if v.len() < tbl.columns.len() {
+                    v.resize(tbl.columns.len(), Value::Null);
                 }
-                return Ok(vals);
+                v
             }
             ROW_CODEC_POS_LZ4 => {
                 charge_decompression(rest)?;
                 let plain = lz4_flex::decompress_size_prepended(rest).map_err(|e| {
                     HpqlError::Storage(format!("lz4 positional row decompression failed: {e}"))
                 })?;
-                let mut vals: Vec<Value> = postcard::from_bytes(&plain).map_err(|e| {
+                let mut v: Vec<Value> = postcard::from_bytes(&plain).map_err(|e| {
                     HpqlError::Storage(format!("lz4 positional row decode failed: {e}"))
                 })?;
-                if vals.len() < tbl.columns.len() {
-                    vals.resize(tbl.columns.len(), Value::Null);
+                if v.len() < tbl.columns.len() {
+                    v.resize(tbl.columns.len(), Value::Null);
                 }
-                return Ok(vals);
+                v
             }
-            _ => {}
+            _ => {
+                let map = decode_row_payload(bytes)?;
+                tbl.columns
+                    .iter()
+                    .map(|col| map.get(&col.name).cloned().unwrap_or(Value::Null))
+                    .collect()
+            }
         }
+    } else {
+        let map = decode_row_payload(bytes)?;
+        tbl.columns
+            .iter()
+            .map(|col| map.get(&col.name).cloned().unwrap_or(Value::Null))
+            .collect()
+    };
+    if tbl.has_virtual_generated_columns() {
+        let mut row = hydrate_positional_row(tbl, vals);
+        materialize_generated_columns(tbl, &mut row)?;
+        vals = tbl
+            .columns
+            .iter()
+            .map(|col| row.remove(&col.name).unwrap_or(Value::Null))
+            .collect();
     }
-    let map = decode_row_payload(bytes)?;
-    Ok(tbl
-        .columns
-        .iter()
-        .map(|col| map.get(&col.name).cloned().unwrap_or(Value::Null))
-        .collect())
+    Ok(vals)
 }
 
 /// Decodes a row stored with `0x04`, `0x02`/`0x03`, or legacy map codecs (`0x00`/`0x01`).
@@ -13649,17 +13874,16 @@ pub(crate) fn decode_row_for_table(tbl: &TableDef, bytes: &[u8]) -> Result<RowMa
         64 + bytes.len() + tbl.columns.len() * 128,
         tbl.columns.len().max(1),
     )?;
-    if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
+    let mut row = if let Some(iv) = row_codec::IndexedRowView::parse(bytes) {
         let vals = iv.decode_all(tbl.columns.len())?;
-        return Ok(hydrate_positional_row(tbl, vals));
-    }
-    if let Some((&tag, rest)) = bytes.split_first() {
+        hydrate_positional_row(tbl, vals)
+    } else if let Some((&tag, rest)) = bytes.split_first() {
         match tag {
             ROW_CODEC_POS_RAW => {
                 let vals: Vec<Value> = postcard::from_bytes(rest).map_err(|e| {
                     HpqlError::Storage(format!("positional row decode failed: {e}"))
                 })?;
-                return Ok(hydrate_positional_row(tbl, vals));
+                hydrate_positional_row(tbl, vals)
             }
             ROW_CODEC_POS_LZ4 => {
                 charge_decompression(rest)?;
@@ -13669,12 +13893,128 @@ pub(crate) fn decode_row_for_table(tbl: &TableDef, bytes: &[u8]) -> Result<RowMa
                 let vals: Vec<Value> = postcard::from_bytes(&plain).map_err(|e| {
                     HpqlError::Storage(format!("lz4 positional row decode failed: {e}"))
                 })?;
-                return Ok(hydrate_positional_row(tbl, vals));
+                hydrate_positional_row(tbl, vals)
             }
-            _ => {}
+            _ => decode_row_payload(bytes)?,
+        }
+    } else {
+        decode_row_payload(bytes)?
+    };
+    if tbl.has_virtual_generated_columns() {
+        materialize_generated_columns(tbl, &mut row)?;
+    }
+    Ok(row)
+}
+
+/// Computes topological evaluation order for generated columns, failing closed on cycles.
+fn generated_topo_order_from_deps(
+    tbl: &TableDef,
+    deps: &HashMap<usize, Vec<usize>>,
+) -> Result<Vec<usize>, HpqlError> {
+    let mut gen_cols: Vec<usize> = deps.keys().copied().collect();
+    gen_cols.sort_unstable();
+    let mut in_degree: HashMap<usize, usize> = gen_cols.iter().map(|&c| (c, 0)).collect();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (&col_idx, refs) in deps {
+        for &dep in refs {
+            if in_degree.contains_key(&dep) {
+                *in_degree.entry(col_idx).or_default() += 1;
+                dependents.entry(dep).or_default().push(col_idx);
+            }
         }
     }
-    decode_row_payload(bytes)
+    let mut ready: BTreeSet<usize> = in_degree
+        .iter()
+        .filter_map(|(&c, &deg)| (deg == 0).then_some(c))
+        .collect();
+    let mut order = Vec::with_capacity(gen_cols.len());
+    while let Some(next) = ready.pop_first() {
+        order.push(next);
+        if let Some(children) = dependents.get(&next) {
+            for &child in children {
+                let deg = in_degree.entry(child).or_default();
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    ready.insert(child);
+                }
+            }
+        }
+    }
+    if order.len() != gen_cols.len() {
+        let cycle_names: Vec<&str> = gen_cols
+            .iter()
+            .filter(|c| !order.contains(c))
+            .map(|&c| tbl.columns[c].name.as_str())
+            .collect();
+        return Err(HpqlError::Storage(format!(
+            "cyclic generated column dependency on `{}` involving: {}",
+            tbl.name,
+            cycle_names.join(", ")
+        )));
+    }
+    Ok(order)
+}
+
+/// Evaluates all `GENERATED ALWAYS AS (...)` columns in topological dependency order.
+pub(crate) fn materialize_generated_columns(
+    tbl: &TableDef,
+    row: &mut RowMap,
+) -> Result<(), HpqlError> {
+    let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut parsed: HashMap<usize, Arc<Expr>> = HashMap::new();
+    for (idx, col) in tbl.columns.iter().enumerate() {
+        if let Some(gen_def) = &col.generated {
+            let expr = cached_partial_where_expr(&gen_def.expr_sql)?;
+            let mut refs = Vec::new();
+            validate_deterministic_row_expr(
+                tbl,
+                &expr,
+                &format!("generated column `{}`", col.name),
+                &mut refs,
+            )?;
+            deps.insert(idx, refs);
+            parsed.insert(idx, expr);
+        }
+    }
+    if deps.is_empty() {
+        return Ok(());
+    }
+    let order = generated_topo_order_from_deps(tbl, &deps)?;
+    let empty_params = Params::new();
+    for col_idx in order {
+        let col = &tbl.columns[col_idx];
+        let expr = &parsed[&col_idx];
+        let val = eval_expr(expr, Some(row), &empty_params)?;
+        let coerced = coerce_value(val, &col.col_type, col.nullable, &col.name)?;
+        row.insert(col.name.clone(), coerced);
+    }
+    Ok(())
+}
+
+/// Enforces all table- and column-level `CHECK (...)` constraints against a materialized row.
+///
+/// Follows SQL / `SQLite` 3VL semantics: a check passes when it evaluates to truthy or `NULL`,
+/// and fails only when it evaluates to `false` or numeric `0`.
+pub(crate) fn verify_check_constraints(tbl: &TableDef, row: &RowMap) -> Result<(), HpqlError> {
+    if tbl.check_constraints.is_empty() {
+        return Ok(());
+    }
+    let empty_params = Params::new();
+    for chk in &tbl.check_constraints {
+        let expr = cached_partial_where_expr(&chk.expr_sql)?;
+        let val = eval_expr(&expr, Some(row), &empty_params)?;
+        if !matches!(val, Value::Null) && !is_truthy(&val) {
+            let label = chk
+                .name
+                .as_deref()
+                .map_or_else(|| chk.expr_sql.clone(), ToOwned::to_owned);
+            return Err(HpqlError::Storage(format!(
+                "CHECK constraint failed on `{}`: {label}",
+                tbl.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 const MAX_DECOMPRESSED_ROW_BYTES: usize = 64 * 1024 * 1024;
@@ -15412,8 +15752,12 @@ pub(crate) fn validate_deterministic_row_expr(
                 .iter()
                 .position(|c| c.name == col.name)
                 .ok_or_else(|| {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        &col.name,
+                        tbl.columns.iter().map(|c| c.name.as_str()),
+                    );
                     HpqlError::Storage(format!(
-                        "{context} references unknown column `{}` on `{}`",
+                        "{context} references unknown column `{}` on `{}`{hint}",
                         col.name, tbl.name
                     ))
                 })?;

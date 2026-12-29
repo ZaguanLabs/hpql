@@ -548,3 +548,176 @@ fn restored_sequence_does_not_reuse_deleted_ids() {
     }
     assert_eq!(generated(&open(), &mut s), 3);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_constraints_and_generated_columns_enforce_dag_and_invariants() {
+    let db = engine();
+    let mut s = Session::default();
+
+    // 1. Cycle detection rejects self-referencing and mutually cyclic generated columns.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "TABLE bad_self { id i64 PRIMARY KEY, a i64 GENERATED ALWAYS AS (a + 1) STORED };",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reference itself")
+    );
+    assert!(
+        db.execute_str(
+            &mut s,
+            "TABLE bad_cycle {
+                id i64 PRIMARY KEY,
+                a i64 GENERATED ALWAYS AS (b + 1) STORED,
+                b i64 GENERATED ALWAYS AS (a + 1) STORED
+            };",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cyclic generated column dependency")
+    );
+
+    // 2. Acyclic multi-hop generated DAG (stored -> virtual) + column/table CHECK referencing generated columns.
+    run(
+        &db,
+        &mut s,
+        "TABLE line_items {
+            id i64 PRIMARY KEY,
+            qty i64 CHECK (qty > 0),
+            unit_cents i64 CHECK (unit_cents >= 0),
+            discount_cents i64? DEFAULT NULL,
+            subtotal_cents i64 GENERATED ALWAYS AS (qty * unit_cents) STORED,
+            net_cents i64 GENERATED ALWAYS AS (subtotal_cents - COALESCE(discount_cents, 0)) VIRTUAL,
+            CONSTRAINT net_non_negative CHECK (net_cents >= 0),
+            CHECK (discount_cents >= 0),
+            INDEX idx_sub (subtotal_cents)
+        };",
+    );
+
+    // Valid insert with NULL discount (SQL CHECK passes on NULL) computes STORED and VIRTUAL columns.
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "PUT line_items { id: 1, qty: 3, unit_cents: 500 } RETURN id, subtotal_cents, net_cents;",
+    ) else {
+        panic!("expected returned rows");
+    };
+    assert_eq!(
+        rows[0].values,
+        [Value::I64(1), Value::I64(1500), Value::I64(1500)]
+    );
+
+    // Indexed lookup on STORED generated column and read-time recomputation of VIRTUAL column.
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET line_items WHERE subtotal_cents = 1500 SELECT id, subtotal_cents, net_cents;",
+    ) else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        rows[0].values,
+        [Value::I64(1), Value::I64(1500), Value::I64(1500)]
+    );
+
+    // Direct writes to generated columns are rejected on PUT and UPDATE.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT line_items { id: 2, qty: 1, unit_cents: 100, subtotal_cents: 999 };",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cannot write directly to generated column")
+    );
+    assert!(
+        db.execute_str(
+            &mut s,
+            "UPDATE line_items WHERE id = 1 SET net_cents = 0;",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cannot update generated column")
+    );
+
+    // CHECK violations fail closed on PUT, UPDATE, and ON CONFLICT UPDATE.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT line_items { id: 2, qty: 0, unit_cents: 100 };",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("CHECK constraint failed")
+    );
+    assert!(
+        db.execute_str(
+            &mut s,
+            "PUT line_items { id: 2, qty: 2, unit_cents: 100, discount_cents: 250 };",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("net_non_negative")
+    );
+    assert!(
+        db.execute_str(
+            &mut s,
+            "UPDATE line_items WHERE id = 1 SET discount_cents = 2000;",
+            &Params::new(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("net_non_negative")
+    );
+
+    // Valid UPDATE recomputes STORED + VIRTUAL columns and updates secondary index.
+    run(
+        &db,
+        &mut s,
+        "UPDATE line_items WHERE id = 1 SET qty = 4, discount_cents = 200;",
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET line_items WHERE subtotal_cents = 2000 SELECT id, subtotal_cents, net_cents;",
+    ) else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        rows[0].values,
+        [Value::I64(1), Value::I64(2000), Value::I64(1800)]
+    );
+
+    // ALTER TABLE DROP COLUMN referenced by a generated column or CHECK fails closed.
+    assert!(
+        db.execute_str(
+            &mut s,
+            "ALTER TABLE line_items DROP COLUMN qty;",
+            &Params::new(),
+        )
+        .is_err()
+    );
+
+    // ALTER TABLE ADD COLUMN STORED generated column backfills existing rows.
+    run(
+        &db,
+        &mut s,
+        "ALTER TABLE line_items ADD tax_cents i64 GENERATED ALWAYS AS (net_cents / 10) STORED;",
+    );
+    let QueryResult::Rows { rows, .. } = run(
+        &db,
+        &mut s,
+        "GET line_items WHERE id = 1 SELECT id, tax_cents;",
+    ) else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows[0].values, [Value::I64(1), Value::I64(180)]);
+}

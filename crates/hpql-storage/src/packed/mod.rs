@@ -55,6 +55,129 @@ const MAGIC_PLAIN: &[u8; 8] = b"HPQLPK1\0";
 const MAGIC_ENC: &[u8; 8] = b"HPQLPKE1";
 const WAL_MAGIC: &[u8; 4] = b"HPWL";
 const WAL_MAGIC_V2: &[u8; 4] = b"HPW2";
+const FEATURE_BLOCK_MAGIC: &[u8; 8] = b"HPQLFT01";
+const FEATURE_BLOCK_OFFSET: usize = 28;
+const FEATURE_BLOCK_END: usize = 52;
+
+/// Bit-classed forward/backward-compatibility feature flags persisted in the `PackedStorage`
+/// file header (`HPQLFT01` block at bytes `28..52`).
+///
+/// - `compat`: optional features safe for older binaries to ignore on both reads and writes.
+/// - `ro_compat`: features safe for older binaries to ignore on `read_only` opens, but rejected
+///   on read-write opens to prevent silent format degradation.
+/// - `incompat`: features requiring a newer binary for *both* read-only and read-write opens.
+///
+/// When all masks are `0` ([`HeaderFeatures::ZERO`]), bytes `28..4096` remain all zeros so files
+/// remain 100% byte-compatible with pre-feature-flag `v0.6.x`–`v0.7.x` binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeaderFeatures {
+    pub compat: u32,
+    pub ro_compat: u32,
+    pub incompat: u32,
+}
+
+impl HeaderFeatures {
+    /// Default zero feature set (byte-identical to `v0.6.x`–`v0.7.x` headers).
+    pub const ZERO: Self = Self {
+        compat: 0,
+        ro_compat: 0,
+        incompat: 0,
+    };
+
+    /// Bitmask of `ro_compat` features understood by this binary.
+    pub const KNOWN_RO_COMPAT: u32 = 0;
+
+    /// Bitmask of `incompat` features understood by this binary.
+    pub const KNOWN_INCOMPAT: u32 = 0;
+
+    /// Returns `true` when no feature bits are set.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.compat == 0 && self.ro_compat == 0 && self.incompat == 0
+    }
+
+    /// Writes the feature block into a 4 KiB header buffer (no-op when [`Self::is_zero`]).
+    pub fn encode_into_header(self, header: &mut [u8]) {
+        if self.is_zero() || header.len() < FEATURE_BLOCK_END {
+            return;
+        }
+        header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 8].copy_from_slice(FEATURE_BLOCK_MAGIC);
+        header[FEATURE_BLOCK_OFFSET + 8..FEATURE_BLOCK_OFFSET + 12]
+            .copy_from_slice(&self.compat.to_le_bytes());
+        header[FEATURE_BLOCK_OFFSET + 12..FEATURE_BLOCK_OFFSET + 16]
+            .copy_from_slice(&self.ro_compat.to_le_bytes());
+        header[FEATURE_BLOCK_OFFSET + 16..FEATURE_BLOCK_OFFSET + 20]
+            .copy_from_slice(&self.incompat.to_le_bytes());
+        let crc = crc32fast::hash(&header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 20]);
+        header[FEATURE_BLOCK_OFFSET + 20..FEATURE_BLOCK_END].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Decodes and authenticates the optional feature block from a 4 KiB file header.
+    pub fn decode_from_header(header: &[u8]) -> Result<Self, HpqlError> {
+        if header.len() < FEATURE_BLOCK_END {
+            return Err(HpqlError::Corrupt(
+                "truncated packed database header".into(),
+            ));
+        }
+        if header[FEATURE_BLOCK_OFFSET..].iter().all(|&b| b == 0) {
+            return Ok(Self::ZERO);
+        }
+        if &header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 8] != FEATURE_BLOCK_MAGIC {
+            return Err(HpqlError::Corrupt(
+                "corrupt packed database header trailing bytes".into(),
+            ));
+        }
+        let expected_crc = u32::from_le_bytes([
+            header[FEATURE_BLOCK_OFFSET + 20],
+            header[FEATURE_BLOCK_OFFSET + 21],
+            header[FEATURE_BLOCK_OFFSET + 22],
+            header[FEATURE_BLOCK_OFFSET + 23],
+        ]);
+        let actual_crc = crc32fast::hash(&header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 20]);
+        if actual_crc != expected_crc || header[FEATURE_BLOCK_END..].iter().any(|&b| b != 0) {
+            return Err(HpqlError::Corrupt(
+                "corrupt packed database feature block checksum".into(),
+            ));
+        }
+        Ok(Self {
+            compat: u32::from_le_bytes([
+                header[FEATURE_BLOCK_OFFSET + 8],
+                header[FEATURE_BLOCK_OFFSET + 9],
+                header[FEATURE_BLOCK_OFFSET + 10],
+                header[FEATURE_BLOCK_OFFSET + 11],
+            ]),
+            ro_compat: u32::from_le_bytes([
+                header[FEATURE_BLOCK_OFFSET + 12],
+                header[FEATURE_BLOCK_OFFSET + 13],
+                header[FEATURE_BLOCK_OFFSET + 14],
+                header[FEATURE_BLOCK_OFFSET + 15],
+            ]),
+            incompat: u32::from_le_bytes([
+                header[FEATURE_BLOCK_OFFSET + 16],
+                header[FEATURE_BLOCK_OFFSET + 17],
+                header[FEATURE_BLOCK_OFFSET + 18],
+                header[FEATURE_BLOCK_OFFSET + 19],
+            ]),
+        })
+    }
+
+    /// Validates whether this binary may safely open a file carrying these feature flags.
+    pub fn validate_open(self, read_only: bool) -> Result<(), HpqlError> {
+        let unknown_incompat = self.incompat & !Self::KNOWN_INCOMPAT;
+        if unknown_incompat != 0 {
+            return Err(HpqlError::Storage(format!(
+                "database requires unsupported incompatible feature flags 0x{unknown_incompat:08x}; upgrade hpql"
+            )));
+        }
+        let unknown_ro_compat = self.ro_compat & !Self::KNOWN_RO_COMPAT;
+        if !read_only && unknown_ro_compat != 0 {
+            return Err(HpqlError::Storage(format!(
+                "database uses unsupported read-only-compatible feature flags 0x{unknown_ro_compat:08x}; open read-only or upgrade hpql"
+            )));
+        }
+        Ok(())
+    }
+}
 
 const HEADER_LEN: u64 = 4096;
 const SLOT_A_OFFSET: u64 = 4096;
@@ -932,6 +1055,7 @@ type WalOp = (String, Vec<u8>, Option<Vec<u8>>);
 struct MutableState {
     store: Arc<BackingStore>,
     db_id: [u8; 16],
+    features: HeaderFeatures,
     file_epoch: u64,
     segments: SegmentList,
     mem: MemTables,
@@ -4330,13 +4454,13 @@ impl PackedStorage {
                 ));
             }
             let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-            if crc32fast::hash(&header[0..24]) != expected_crc
-                || header[28..].iter().any(|&b| b != 0)
-            {
+            if crc32fast::hash(&header[0..24]) != expected_crc {
                 return Err(HpqlError::Corrupt(
                     "corrupt packed database header checksum".into(),
                 ));
             }
+            let features = HeaderFeatures::decode_from_header(&header)?;
+            features.validate_open(self.inner.read_only)?;
             let mut new_db_id = [0u8; 16];
             new_db_id.copy_from_slice(&header[8..24]);
             if is_encrypted_file && new_db_id != cur_db_id {
@@ -4359,6 +4483,7 @@ impl PackedStorage {
             let mut next_state = MutableState {
                 store: new_store,
                 db_id: new_db_id,
+                features,
                 file_epoch: 0,
                 segments: Arc::new(segments),
                 mem: HashMap::new(),
@@ -4444,19 +4569,20 @@ impl PackedStorage {
         }
 
         // Superblock generation advanced (or file length shrank after tail truncation): reload manifest + WAL.
-        let prev_segments = {
+        let (prev_segments, prev_features) = {
             let guard = self
                 .inner
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            Arc::clone(&guard.segments)
+            (Arc::clone(&guard.segments), guard.features)
         };
         let segments =
             Self::load_manifest(&cur_store, &sb, self.inner.cipher.as_ref(), &prev_segments)?;
         let mut next_state = MutableState {
             store: cur_store,
             db_id: cur_db_id,
+            features: prev_features,
             file_epoch: 0,
             segments: Arc::new(segments),
             mem: HashMap::new(),
@@ -4528,6 +4654,15 @@ impl PackedStorage {
             self.inner.flush_mem_locked()?;
         }
         self.maybe_auto_compact()
+    }
+
+    /// Returns the bit-classed format feature flags stored in this database's file header.
+    #[must_use]
+    pub fn header_features(&self) -> HeaderFeatures {
+        self.inner
+            .state
+            .read()
+            .map_or(HeaderFeatures::ZERO, |g| g.features)
     }
 
     /// Returns the number of immutable compressed segments currently active in this store.
@@ -5161,12 +5296,14 @@ impl PackedStorage {
             io_mu: Mutex::new(()),
         };
         let is_encrypted = self.inner.cipher.is_some();
+        let cur_features = self.header_features();
         let mut prefix = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(12_288)];
         let magic = if is_encrypted { MAGIC_ENC } else { MAGIC_PLAIN };
         prefix[0..8].copy_from_slice(magic);
         prefix[8..24].copy_from_slice(&old_db_id);
         let hdr_crc = crc32fast::hash(&prefix[0..24]);
         prefix[24..28].copy_from_slice(&hdr_crc.to_le_bytes());
+        cur_features.encode_into_header(&mut prefix[..usize::try_from(HEADER_LEN).unwrap_or(4096)]);
         dst_store
             .write_all_at(0, &prefix)
             .map_err(|e| HpqlError::Storage(format!("compact header write failed: {e}")))?;
@@ -5876,6 +6013,7 @@ impl PackedStorage {
             state: RwLock::new(MutableState {
                 store: Arc::new(store),
                 db_id,
+                features: HeaderFeatures::ZERO,
                 file_epoch: 0,
                 segments: Arc::new(Vec::new()),
                 mem: HashMap::new(),
@@ -6118,11 +6256,13 @@ impl PackedStorage {
         }
 
         let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-        if crc32fast::hash(&header[0..24]) != expected_crc || header[28..].iter().any(|&b| b != 0) {
+        if crc32fast::hash(&header[0..24]) != expected_crc {
             return Err(HpqlError::Corrupt(
                 "corrupt packed database header checksum".into(),
             ));
         }
+        let features = HeaderFeatures::decode_from_header(&header)?;
+        features.validate_open(read_only)?;
 
         let mut db_id = [0u8; 16];
         db_id.copy_from_slice(&header[8..24]);
@@ -6149,6 +6289,7 @@ impl PackedStorage {
         let mut state = MutableState {
             store: Arc::clone(&store),
             db_id,
+            features,
             file_epoch: 0,
             segments: Arc::new(segments),
             mem: HashMap::new(),
@@ -7279,6 +7420,142 @@ mod tests {
             ));
         }
         assert_eq!(store.get("t", b"hot")?, Some(b"final_val".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn superblock_wire_layout_is_byte_pinned() {
+        let sb = Superblock {
+            generation: 7,
+            manifest_offset: 0x0000_0000_0001_2345,
+            manifest_len: 0x0000_0400,
+            next_seg_id: 9,
+            data_end: 0x0000_0000_0002_0000,
+            wal_start: 0x0000_0000_0002_0000,
+            commit_seq: 42,
+        };
+        let frozen: [u8; SB_PLAIN_LEN] = [
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // generation = 7
+            0x45, 0x23, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // manifest_offset
+            0x00, 0x04, 0x00, 0x00, // manifest_len = 1024
+            0x09, 0x00, 0x00, 0x00, // next_seg_id = 9
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // data_end
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // wal_start
+            0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // commit_seq = 42
+        ];
+        assert_eq!(sb.encode_plain(), frozen);
+        let decoded = Superblock::decode_plain(&frozen).expect("frozen superblock decodes");
+        assert_eq!(decoded.generation, 7);
+        assert_eq!(decoded.manifest_offset, 0x1_2345);
+        assert_eq!(decoded.manifest_len, 1024);
+        assert_eq!(decoded.next_seg_id, 9);
+        assert_eq!(decoded.data_end, 0x2_0000);
+        assert_eq!(decoded.wal_start, 0x2_0000);
+        assert_eq!(decoded.commit_seq, 42);
+    }
+
+    #[test]
+    fn header_feature_flags_enforce_compat_ro_compat_incompat_and_crc() -> Result<(), HpqlError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feat.hpqldb");
+
+        {
+            let store = PackedStorage::open_unencrypted(&path, 0, Durability::None, true)?;
+            store.put("db:default:tbl:t", b"k1", b"v1")?;
+            store.flush()?;
+            assert_eq!(store.header_features(), HeaderFeatures::ZERO);
+        }
+
+        let stamp_features = |feat: HeaderFeatures| {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut hdr = vec![0u8; 4096];
+            f.read_exact(&mut hdr).unwrap();
+            hdr[28..].fill(0);
+            feat.encode_into_header(&mut hdr);
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.flush().unwrap();
+        };
+
+        // 1. Unknown `compat` bit: BOTH read-write and read-only opens succeed, and features persist.
+        let compat_feat = HeaderFeatures {
+            compat: 0x0000_0001,
+            ro_compat: 0,
+            incompat: 0,
+        };
+        stamp_features(compat_feat);
+        {
+            let rw = PackedStorage::open_unencrypted(&path, 0, Durability::None, false)?;
+            assert_eq!(rw.header_features(), compat_feat);
+            assert_eq!(rw.get("db:default:tbl:t", b"k1")?, Some(b"v1".to_vec()));
+            rw.compact_in_place()?;
+            assert_eq!(rw.header_features(), compat_feat);
+        }
+        {
+            let ro = PackedStorage::open_unencrypted_read_only(&path, 0)?;
+            assert_eq!(ro.header_features(), compat_feat);
+            assert_eq!(ro.get("db:default:tbl:t", b"k1")?, Some(b"v1".to_vec()));
+        }
+
+        // 2. Unknown `ro_compat` bit: read-only SUCCEEDS, read-write FAILS CLOSED.
+        stamp_features(HeaderFeatures {
+            compat: 0,
+            ro_compat: 0x0000_0004,
+            incompat: 0,
+        });
+        {
+            let ro = PackedStorage::open_unencrypted_read_only(&path, 0)?;
+            assert_eq!(ro.get("db:default:tbl:t", b"k1")?, Some(b"v1".to_vec()));
+        }
+        let rw_err = PackedStorage::open_unencrypted(&path, 0, Durability::None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rw_err.contains("read-only-compatible feature flags 0x00000004"),
+            "{rw_err}"
+        );
+
+        // 3. Unknown `incompat` bit: BOTH read-only and read-write FAIL CLOSED.
+        stamp_features(HeaderFeatures {
+            compat: 0,
+            ro_compat: 0,
+            incompat: 0x0000_0010,
+        });
+        let read_only_err = PackedStorage::open_unencrypted_read_only(&path, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            read_only_err.contains("incompatible feature flags 0x00000010"),
+            "{read_only_err}"
+        );
+        let read_write_err = PackedStorage::open_unencrypted(&path, 0, Durability::None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            read_write_err.contains("incompatible feature flags 0x00000010"),
+            "{read_write_err}"
+        );
+
+        // 4. Corrupt feature-block CRC fails with HpqlError::Corrupt.
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            f.seek(SeekFrom::Start(40)).unwrap();
+            f.write_all(&[0xFF]).unwrap();
+        }
+        assert!(matches!(
+            PackedStorage::open_unencrypted_read_only(&path, 0),
+            Err(HpqlError::Corrupt(_))
+        ));
         Ok(())
     }
 }

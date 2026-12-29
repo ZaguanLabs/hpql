@@ -3,8 +3,9 @@
 //! Recursive-descent parser for HPQL statements.
 
 use hpql_core::{
-    ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef, FulltextIndexDef,
-    FulltextTokenizer, HpqlError, IndexDef, SortOrder, TableDef, VectorIndexDef, VectorMetric,
+    CheckConstraintDef, ColumnDef, ColumnDefault, ColumnType, FkAction, ForeignKeyDef,
+    FulltextIndexDef, FulltextTokenizer, GeneratedColumnDef, GeneratedStorage, HpqlError, IndexDef,
+    SortOrder, TableDef, VectorIndexDef, VectorMetric,
 };
 
 use crate::ast::{
@@ -354,6 +355,21 @@ impl<'a> Parser<'a> {
             let inner = self.nested(Self::parse_stmt)?;
             return Ok(Statement::Explain(Box::new(inner)));
         }
+        if self.is_kw("SELECT") {
+            return Err(self.err(
+                "unexpected `SELECT` at start of statement (hint: native HPQL is table-first: `GET <table> [WHERE ...] SELECT ...`, or use SQLite-SQL mode)",
+            ));
+        }
+        if self.is_kw("INSERT") {
+            return Err(self.err(
+                "unexpected `INSERT` (hint: native HPQL uses `PUT <table> { col: val }` or `PUT <table> (cols) FROM GET ...`)",
+            ));
+        }
+        if self.is_kw("PRAGMA") {
+            return Err(self.err(
+                "unexpected `PRAGMA` in native HPQL (hint: PRAGMA statements are supported in SQLite-SQL mode via `execute_sql`/`query_sql`)",
+            ));
+        }
         Err(self.err("expected statement keyword"))
     }
 
@@ -501,7 +517,14 @@ impl<'a> Parser<'a> {
                     actions.push(AlterAction::AddVectorIndex(self.parse_vector_index_def()?));
                 } else {
                     let _ = self.eat_kw("COLUMN");
-                    actions.push(AlterAction::AddColumn(self.parse_column_def()?));
+                    let mut col_checks = Vec::new();
+                    let col = self.parse_column_def(&mut col_checks)?;
+                    if !col_checks.is_empty() {
+                        return Err(self.err(
+                            "column-level CHECK constraints are not supported in ALTER TABLE ADD COLUMN",
+                        ));
+                    }
+                    actions.push(AlterAction::AddColumn(col));
                 }
             } else if self.eat_kw("DROP") {
                 if self.eat_kw("COLUMN") {
@@ -694,6 +717,7 @@ impl<'a> Parser<'a> {
         let mut indexes = Vec::new();
         let mut vector_indexes = Vec::new();
         let mut fulltext_indexes = Vec::new();
+        let mut check_constraints = Vec::new();
         let mut ttl_column = None;
 
         while !self.eat_kind(&TokenKind::RBrace) {
@@ -720,10 +744,24 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("FULLTEXT") {
                 self.expect_kw("INDEX")?;
                 fulltext_indexes.push(self.parse_fulltext_index_def()?);
+            } else if self.eat_kw("CONSTRAINT") {
+                let cname = self.expect_ident()?;
+                self.expect_kw("CHECK")?;
+                let expr_sql = self.parse_paren_expr_sql("CHECK")?;
+                check_constraints.push(CheckConstraintDef {
+                    name: Some(cname),
+                    expr_sql,
+                });
+            } else if self.eat_kw("CHECK") {
+                let expr_sql = self.parse_paren_expr_sql("CHECK")?;
+                check_constraints.push(CheckConstraintDef {
+                    name: None,
+                    expr_sql,
+                });
             } else if self.eat_kw("TTL") {
                 ttl_column = Some(self.expect_ident()?);
             } else {
-                columns.push(self.parse_column_def()?);
+                columns.push(self.parse_column_def(&mut check_constraints)?);
             }
             let _ = self.eat_kind(&TokenKind::Comma);
         }
@@ -760,9 +798,33 @@ impl<'a> Parser<'a> {
                 fulltext_indexes,
                 ttl_column,
                 triggers: Vec::new(),
+                check_constraints,
             },
             if_not_exists,
         })
+    }
+
+    fn parse_paren_expr_sql(&mut self, context: &str) -> Result<String, HpqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let open_end = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(0, |t| t.span.end);
+        let _ = self.parse_expr()?;
+        let close_tok = self
+            .peek()
+            .ok_or_else(|| self.err(format!("unterminated {context} expression")))?;
+        if close_tok.kind != TokenKind::RParen {
+            return Err(self.err(format!("expected `)` closing {context} expression")));
+        }
+        let close_start = close_tok.span.start;
+        self.pos += 1;
+        let sql = self.input[open_end..close_start].trim().to_owned();
+        if sql.is_empty() {
+            return Err(self.err(format!("empty {context} expression")));
+        }
+        Ok(sql)
     }
 
     fn parse_default(&mut self) -> Result<ColumnDefault, HpqlError> {
@@ -814,7 +876,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_column_def(&mut self) -> Result<ColumnDef, HpqlError> {
+    fn parse_column_def(
+        &mut self,
+        check_constraints: &mut Vec<CheckConstraintDef>,
+    ) -> Result<ColumnDef, HpqlError> {
         let name = self.expect_ident()?;
         let col_type = self.parse_type_spec()?;
         let nullable = self.eat_kind(&TokenKind::Question);
@@ -824,8 +889,14 @@ impl<'a> Parser<'a> {
         let mut hidden = false;
         let mut foreign_key = None;
         let mut default_value = None;
+        let mut generated = None;
 
         loop {
+            let constraint_name = if self.eat_kw("CONSTRAINT") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
             if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 primary_key = true;
@@ -840,10 +911,42 @@ impl<'a> Parser<'a> {
                     return Err(self.err("duplicate DEFAULT"));
                 }
                 default_value = Some(self.parse_default()?);
+            } else if self.eat_kw("GENERATED") {
+                if generated.is_some() {
+                    return Err(self.err("duplicate GENERATED column clause"));
+                }
+                let _ = self.eat_kw("ALWAYS");
+                self.expect_kw("AS")?;
+                let expr_sql = self.parse_paren_expr_sql("GENERATED AS")?;
+                let storage = if self.eat_kw("STORED") {
+                    GeneratedStorage::Stored
+                } else {
+                    let _ = self.eat_kw("VIRTUAL");
+                    GeneratedStorage::Virtual
+                };
+                generated = Some(GeneratedColumnDef { expr_sql, storage });
+            } else if self.eat_kw("AS") {
+                if generated.is_some() {
+                    return Err(self.err("duplicate GENERATED column clause"));
+                }
+                let expr_sql = self.parse_paren_expr_sql("GENERATED AS")?;
+                let storage = if self.eat_kw("STORED") {
+                    GeneratedStorage::Stored
+                } else {
+                    let _ = self.eat_kw("VIRTUAL");
+                    GeneratedStorage::Virtual
+                };
+                generated = Some(GeneratedColumnDef { expr_sql, storage });
             } else if self.eat_kw("CHECK") {
-                return Err(self.err("CHECK constraints are not supported"));
+                let expr_sql = self.parse_paren_expr_sql("CHECK")?;
+                check_constraints.push(CheckConstraintDef {
+                    name: constraint_name,
+                    expr_sql,
+                });
             } else if self.eat_kw("REFERENCES") {
                 foreign_key = Some(self.parse_fk_def()?);
+            } else if constraint_name.is_some() {
+                return Err(self.err("expected constraint clause after CONSTRAINT name"));
             } else {
                 break;
             }
@@ -859,6 +962,7 @@ impl<'a> Parser<'a> {
             hidden,
             foreign_key,
             default_value,
+            generated,
         })
     }
 
@@ -1592,6 +1696,28 @@ impl<'a> Parser<'a> {
         };
         self.counters = previous;
 
+        // Detect common SQL-habit clause misordering right after SELECT.
+        if self.is_kw("WHERE") {
+            return Err(self.err(
+                "unexpected `WHERE` after `SELECT` (hint: in native HPQL, `WHERE` comes before `SELECT`: `GET <table> WHERE ... SELECT ...`)",
+            ));
+        }
+        if self.is_kw("FROM") {
+            return Err(self.err(
+                "unexpected `FROM` after `SELECT` (hint: native HPQL places the table right after `GET`: `GET <table> [WHERE ...] SELECT ...`)",
+            ));
+        }
+        if self.is_kw("GROUP") {
+            return Err(self.err(
+                "unexpected `GROUP` after `SELECT` (hint: in native HPQL, `GROUP BY` comes before `SELECT`)",
+            ));
+        }
+        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("LEFT") || self.is_kw("CROSS") {
+            return Err(self.err(
+                "unexpected `JOIN` after `SELECT` (hint: in native HPQL, `JOIN` clauses come before `WHERE` and `SELECT`)",
+            ));
+        }
+
         if allow_trailing_modifiers {
             if order_by.is_empty() {
                 order_by = self.parse_order_by()?;
@@ -1865,6 +1991,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
+        if self.is_kw("INTO")
+            && matches!(
+                self.peek_n(1).map(|t| &t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::QuotedIdent(_))
+            )
+        {
+            return Err(self.err(
+                "unexpected `INTO` after `PUT` (hint: native HPQL omits `INTO`: `PUT <table> { col: val }`)",
+            ));
+        }
         let table = self.expect_ident()?;
         let (rows, source) = if self.eat_kind(&TokenKind::LParen) {
             let mut columns = vec![self.expect_ident()?];
@@ -1920,6 +2056,10 @@ impl<'a> Parser<'a> {
 
         let returning = if self.eat_kw("RETURN") {
             self.parse_select_list()?
+        } else if self.is_kw("RETURNING") {
+            return Err(self.err(
+                "unexpected `RETURNING` (hint: native HPQL uses `RETURN <cols>` instead of `RETURNING`)",
+            ));
         } else {
             Vec::new()
         };
@@ -1973,6 +2113,11 @@ impl<'a> Parser<'a> {
             None
         };
         let allow_scan = self.eat_kw("SCAN");
+        if self.is_kw("SET") {
+            return Err(self.err(
+                "expected `WHERE` before `SET` in UPDATE (hint: native HPQL syntax is `UPDATE <table> WHERE <cond> SET col = val`)",
+            ));
+        }
         self.expect_kw("WHERE")?;
         let filter = self.parse_expr()?;
         self.expect_kw("SET")?;
@@ -1988,6 +2133,10 @@ impl<'a> Parser<'a> {
         }
         let returning = if self.eat_kw("RETURN") {
             self.parse_select_list()?
+        } else if self.is_kw("RETURNING") {
+            return Err(self.err(
+                "unexpected `RETURNING` (hint: native HPQL uses `RETURN <cols>` instead of `RETURNING`)",
+            ));
         } else {
             Vec::new()
         };
@@ -2004,6 +2153,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_delete(&mut self) -> Result<DeleteQuery, HpqlError> {
+        if self.is_kw("FROM")
+            && matches!(
+                self.peek_n(1).map(|t| &t.kind),
+                Some(TokenKind::Ident(s))
+                    if !s.eq_ignore_ascii_case("WHERE")
+                        && !s.eq_ignore_ascii_case("SCAN")
+                        && !s.eq_ignore_ascii_case("AS")
+            )
+            || (self.is_kw("FROM")
+                && matches!(
+                    self.peek_n(1).map(|t| &t.kind),
+                    Some(TokenKind::QuotedIdent(_))
+                ))
+        {
+            return Err(self.err(
+                "unexpected `FROM` after `DELETE` (hint: native HPQL omits `FROM`: `DELETE <table> WHERE <cond>`)",
+            ));
+        }
         let table = self.expect_ident()?;
         let alias = if self.eat_kw("AS") || self.is_dml_alias_candidate() {
             Some(self.expect_ident()?)
@@ -2015,6 +2182,10 @@ impl<'a> Parser<'a> {
         let filter = self.parse_expr()?;
         let returning = if self.eat_kw("RETURN") {
             self.parse_select_list()?
+        } else if self.is_kw("RETURNING") {
+            return Err(self.err(
+                "unexpected `RETURNING` (hint: native HPQL uses `RETURN <cols>` instead of `RETURNING`)",
+            ));
         } else {
             Vec::new()
         };

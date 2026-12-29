@@ -253,7 +253,7 @@ impl Database {
         Some(
             tbl.columns
                 .iter()
-                .filter(|c| !c.hidden)
+                .filter(|c| !c.hidden && !c.is_generated())
                 .map(|c| c.name.clone())
                 .collect(),
         )
@@ -765,9 +765,15 @@ impl Database {
                         None,
                     )));
                 };
+                let is_xinfo = name == "table_xinfo";
                 let pk_names = tbl.pk_column_names();
                 let mut rows = Vec::with_capacity(tbl.columns.len());
-                for (cid, col) in tbl.columns.iter().filter(|c| !c.hidden).enumerate() {
+                for (cid, col) in tbl
+                    .columns
+                    .iter()
+                    .filter(|c| !c.hidden && (is_xinfo || !c.is_generated()))
+                    .enumerate()
+                {
                     let pk_pos = pk_names
                         .iter()
                         .position(|&p| p == col.name)
@@ -776,31 +782,38 @@ impl Database {
                         .default_value
                         .as_ref()
                         .map_or(Value::Null, |d| Value::Str(d.literal()));
-                    rows.push(Row {
-                        values: vec![
-                            Value::I64(i64::try_from(cid).unwrap_or(0)),
-                            Value::Str(col.name.clone()),
-                            Value::Str(sqlite_type_name(&col.col_type).to_owned()),
-                            Value::I64(i64::from(!col.nullable)),
-                            dflt,
-                            Value::I64(pk_pos),
-                        ],
-                    });
+                    let mut values = vec![
+                        Value::I64(i64::try_from(cid).unwrap_or(0)),
+                        Value::Str(col.name.clone()),
+                        Value::Str(sqlite_type_name(&col.col_type).to_owned()),
+                        Value::I64(i64::from(!col.nullable)),
+                        dflt,
+                        Value::I64(pk_pos),
+                    ];
+                    if is_xinfo {
+                        let hidden_code = if col.is_virtual_generated() {
+                            2_i64
+                        } else if col.is_stored_generated() {
+                            3_i64
+                        } else {
+                            0_i64
+                        };
+                        values.push(Value::I64(hidden_code));
+                    }
+                    rows.push(Row { values });
                 }
-                Ok(ExecOutcome::Rows(Rows::new(
-                    vec![
-                        "cid".into(),
-                        "name".into(),
-                        "type".into(),
-                        "notnull".into(),
-                        "dflt_value".into(),
-                        "pk".into(),
-                    ],
-                    rows,
-                    None,
-                    0,
-                    None,
-                )))
+                let mut cols = vec![
+                    "cid".into(),
+                    "name".into(),
+                    "type".into(),
+                    "notnull".into(),
+                    "dflt_value".into(),
+                    "pk".into(),
+                ];
+                if is_xinfo {
+                    cols.push("hidden".into());
+                }
+                Ok(ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None)))
             }
             "database_list" => {
                 let file = self
@@ -1179,7 +1192,7 @@ impl EmbeddedTx<'_> {
                 .map(|t| {
                     t.columns
                         .iter()
-                        .filter(|c| !c.hidden)
+                        .filter(|c| !c.hidden && !c.is_generated())
                         .map(|c| c.name.clone())
                         .collect()
                 })
@@ -1337,7 +1350,7 @@ impl OwnedEmbeddedTx {
                 .map(|t| {
                     t.columns
                         .iter()
-                        .filter(|c| !c.hidden)
+                        .filter(|c| !c.hidden && !c.is_generated())
                         .map(|c| c.name.clone())
                         .collect()
                 })
