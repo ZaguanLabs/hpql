@@ -3,6 +3,7 @@
 //! Core domain types, schema definitions, values, and error taxonomy for `hpql`.
 
 pub mod budget;
+pub mod observe;
 pub mod search;
 pub mod suggest;
 

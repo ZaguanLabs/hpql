@@ -39,7 +39,10 @@ pub fn storage_table_db(table: &str) -> Option<&str> {
     let rest = table.strip_prefix("db:")?;
     let (db, suffix) = rest.split_once(':')?;
     if db.is_empty()
-        || !(suffix.starts_with("tbl:") || suffix.starts_with("idx:") || suffix.starts_with("fts:"))
+        || !(suffix.starts_with("tbl:")
+            || suffix.starts_with("idx:")
+            || suffix.starts_with("fts:")
+            || suffix.starts_with("vec:"))
     {
         return None;
     }

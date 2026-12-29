@@ -10,6 +10,7 @@ pub mod fast_read;
 mod fts;
 mod group;
 mod join;
+pub(crate) mod live;
 mod row_codec;
 mod runtime_filter;
 mod scan;
@@ -18,13 +19,18 @@ mod sequence;
 mod snapshot;
 mod spill;
 mod subquery;
+pub(crate) mod sys_tables;
 mod traverse;
 mod trigger;
 pub(crate) mod vector;
 pub use fast_read::{CompiledGet, ParamLookup, StreamRow};
 pub use fts::{FtsHit, FtsQueryMode, FtsSearchOptions};
+pub use live::{
+    FieldDiff, LiveEvent, LiveHub, LiveMessage, LiveOp, LiveSubscription, LiveSubscriptionInfo,
+    compute_row_diff,
+};
 pub use snapshot::Snapshot;
-pub use traverse::PreparedTraverseI64;
+pub use traverse::{PreparedTraverseI64, TraverseCacheStats};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1168,9 +1174,13 @@ pub struct Engine {
     ddl_mu: Mutex<()>,
     schema_generation: AtomicU64,
     schema_commit_seq: AtomicU64,
+    data_write_generation: AtomicU64,
     any_foreign_keys: AtomicBool,
     any_change_tracked: AtomicBool,
     sequences: sequence::Sequences,
+    observer: RwLock<Arc<dyn hpql_core::observe::ExecutionObserver>>,
+    observer_active: AtomicBool,
+    live_hub: LiveHub,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1223,9 +1233,13 @@ impl Engine {
             ddl_mu: Mutex::new(()),
             schema_generation: AtomicU64::new(generation),
             schema_commit_seq: AtomicU64::new(0),
+            data_write_generation: AtomicU64::new(1),
             any_foreign_keys: AtomicBool::new(any_fk),
             any_change_tracked: AtomicBool::new(any_tracked),
             sequences: sequence::Sequences::default(),
+            observer: RwLock::new(Arc::new(hpql_core::observe::NoopObserver)),
+            observer_active: AtomicBool::new(false),
+            live_hub: LiveHub::new(),
         };
         if engine.storage.is_multi_db() {
             let degraded: BTreeSet<String> = engine
@@ -1293,6 +1307,7 @@ impl Engine {
         let prev = self.schema_generation.load(Ordering::Acquire);
         self.schema_generation
             .store(generation.max(prev.saturating_add(1)), Ordering::Release);
+        self.bump_write_generation();
         self.rebuild_vector_indexes()?;
         Ok(())
     }
@@ -1701,7 +1716,10 @@ impl Engine {
             Self::stage_purge_in_tx(&tx, tx.snapshot(), &db, &tbl, &mut ops)?;
             tx.stage(ops)?;
             match self.storage.commit(tx) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.bump_write_generation();
+                    return Ok(());
+                }
                 Err(HpqlError::TransactionConflict) => {}
                 Err(e) => return Err(e),
             }
@@ -1883,6 +1901,7 @@ impl Engine {
             pending_catalog: tx.pending_catalog.clone(),
             pending_created_tables: tx.pending_created_tables.clone(),
             pending_vector_defs: tx.pending_vector_defs.clone(),
+            live_events_len: tx.live_events.len(),
         });
         tx.first_statement = false;
         Ok(())
@@ -1956,6 +1975,7 @@ impl Engine {
         tx.pending_created_tables
             .clone_from(&sp.pending_created_tables);
         tx.pending_vector_defs.clone_from(&sp.pending_vector_defs);
+        tx.live_events.truncate(sp.live_events_len);
         tx.savepoints.truncate(pos + 1);
         tx.failed = false;
         Ok(())
@@ -1970,8 +1990,115 @@ impl Engine {
             .unwrap_or(0))
     }
 
+    /// Installs a custom [`hpql_core::observe::ExecutionObserver`] on this engine.
+    /// Installing a [`hpql_core::observe::NoopObserver`] disables timing overhead completely.
+    pub fn set_observer(&self, observer: Arc<dyn hpql_core::observe::ExecutionObserver>) {
+        let active = !observer.is_noop();
+        if let Ok(mut guard) = self.observer.write() {
+            *guard = observer;
+            self.observer_active.store(active, Ordering::Release);
+        }
+    }
+
+    /// Returns the currently installed [`hpql_core::observe::ExecutionObserver`].
+    #[must_use]
+    pub fn observer(&self) -> Arc<dyn hpql_core::observe::ExecutionObserver> {
+        self.observer.read().map_or_else(
+            |_| {
+                Arc::new(hpql_core::observe::NoopObserver)
+                    as Arc<dyn hpql_core::observe::ExecutionObserver>
+            },
+            |g| Arc::clone(&g),
+        )
+    }
+
+    /// Returns a reference to this engine's off-write [`LiveHub`].
+    #[must_use]
+    pub fn live_hub(&self) -> &LiveHub {
+        &self.live_hub
+    }
+
+    /// Subscribes to committed row diffs on `(db, table)` with a bounded non-blocking queue.
+    #[must_use]
+    pub fn subscribe_live(&self, db: &str, table: &str, capacity: usize) -> LiveSubscription {
+        self.live_hub.subscribe(db, table, capacity)
+    }
+
+    #[inline]
+    fn record_observer_event(&self, event: hpql_core::observe::ObserverEvent) {
+        if self.observer_active.load(Ordering::Relaxed)
+            && let Ok(guard) = self.observer.read()
+        {
+            guard.record(event);
+        }
+    }
+
+    fn publish_live_events(&self, events: Vec<live::PendingLiveEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let dropped = self.live_hub.publish_committed(events);
+        if dropped > 0 {
+            self.record_observer_event(hpql_core::observe::ObserverEvent::LiveDropped {
+                count: dropped,
+            });
+        }
+    }
+
+    fn classify_statement_plan(stmt: &Statement) -> hpql_core::observe::PlanKind {
+        use hpql_core::observe::PlanKind;
+        match stmt {
+            Statement::Get(q) => {
+                if q.table.starts_with("_hpql_") {
+                    PlanKind::VirtualSystem
+                } else if q.near.is_some() {
+                    PlanKind::VectorSearch
+                } else {
+                    PlanKind::Read
+                }
+            }
+            Statement::Put(_) | Statement::Update(_) | Statement::Delete(_) => PlanKind::Write,
+            Statement::Traverse { .. } => PlanKind::Traverse,
+            Statement::Search { .. } => PlanKind::FulltextSearch,
+            Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::RollbackToSavepoint { .. } => PlanKind::TransactionControl,
+            _ if is_ddl_or_admin(stmt) => PlanKind::Ddl,
+            _ => PlanKind::Read,
+        }
+    }
+
     /// Executes a parsed [`Statement`].
     pub fn execute(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        if !self.observer_active.load(Ordering::Relaxed) {
+            return self.execute_dispatched(session, stmt, params);
+        }
+        let started = std::time::Instant::now();
+        let res = self.execute_dispatched(session, stmt, params);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let rows = match &res {
+            Ok(QueryResult::Rows { rows, affected, .. }) => (rows.len() as u64).max(*affected),
+            _ => 0,
+        };
+        self.record_observer_event(hpql_core::observe::ObserverEvent::QueryCompleted {
+            phase: hpql_core::observe::QueryPhase::Execute,
+            plan: Self::classify_statement_plan(stmt),
+            elapsed_us,
+            rows,
+            ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn execute_dispatched(
         &self,
         session: &mut Session,
         stmt: &Statement,
@@ -2353,7 +2480,13 @@ impl Engine {
         if self.schema_generation.load(Ordering::Acquire) != expected_gen {
             return Err(HpqlError::TransactionConflict);
         }
-        Ok(ActiveTx::new(data, locks, expected_gen, pinned))
+        Ok(ActiveTx::new(
+            data,
+            locks,
+            expected_gen,
+            pinned,
+            self.live_hub.clone(),
+        ))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2455,11 +2588,13 @@ impl Engine {
             for db in &dbs {
                 self.sequences.invalidate(db, None);
             }
+            self.publish_live_events(tx.live_events);
             return Ok(());
         }
         if tx.generation != self.schema_generation.load(Ordering::Acquire) {
             return Err(HpqlError::TransactionConflict);
         }
+        let live_events = tx.live_events;
         drop(tx.pinned);
         let writing = tx.data.has_writes();
         if writing {
@@ -2472,7 +2607,26 @@ impl Engine {
         if writing {
             self.scopes.lock().map_err(vector::poisoned)?.end_write();
         }
+        if result.is_ok() {
+            self.publish_live_events(live_events);
+        }
         result
+    }
+
+    #[inline]
+    pub(crate) fn write_generation(&self) -> u64 {
+        self.data_write_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_write_generation(&self) {
+        self.data_write_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Invalidates all sticky traversal adjacency caches attached to prepared
+    /// [`PreparedTraverseI64`] plans on this engine.
+    pub fn invalidate_traverse_caches(&self) {
+        self.bump_write_generation();
     }
 
     fn publish(
@@ -2480,14 +2634,35 @@ impl Engine {
         data: hpql_storage::Transaction,
         changes: crate::transaction::VectorChanges,
     ) -> Result<(), HpqlError> {
+        let observe = self.observer_active.load(Ordering::Relaxed);
+        let started = observe.then(std::time::Instant::now);
         if changes.is_empty() {
-            return self.storage.commit(data);
+            let res = self.storage.commit(data);
+            if let Some(t0) = started {
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
+                    elapsed_us,
+                    ok: res.is_ok(),
+                });
+            }
+            res?;
+            self.bump_write_generation();
+            return Ok(());
         }
         // Publish immediately after row durability, even if a later sequence
         // checkpoint fails. Snapshot capture holds the matching read lock.
         let _publication = self.publication.write().map_err(vector::poisoned)?;
         let targets = self.vectors.read().map_err(vector::poisoned)?;
-        self.storage.commit(data)?;
+        let res = self.storage.commit(data);
+        if let Some(t0) = started {
+            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
+                elapsed_us,
+                ok: res.is_ok(),
+            });
+        }
+        res?;
+        self.bump_write_generation();
         for ((db, table, col, pk), vector) in changes {
             if let Some(index) = targets.get(&(db, table, col)) {
                 if let Some(v) = vector {
@@ -3543,6 +3718,12 @@ impl Engine {
                     return Err(err);
                 }
                 for (column, index) in indexes {
+                    if let Ok(ns) =
+                        hpql_storage::StorageNamespace::hnsw_graph(db_name, tbl_name, &column)
+                        && let Ok(snap) = index.snapshot()
+                    {
+                        let _ = snap.load_persisted_graph(tx.snapshot(), &ns.encode(), b"hnsw_v1");
+                    }
                     rebuilt.insert((db_name.clone(), tbl_name.clone(), column), index);
                 }
             }
@@ -3552,6 +3733,34 @@ impl Engine {
             .write()
             .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))? = rebuilt;
         Ok(())
+    }
+
+    /// Persists all built HNSW graphs for `db` into `db:<db>:vec:<table>:<column>`
+    /// so subsequent restarts warm-load graphs without cold rebuilds.
+    ///
+    /// Returns the number of HNSW graphs persisted.
+    pub fn persist_vector_graphs(&self, db: &str) -> Result<usize, HpqlError> {
+        let snapshots: Vec<(String, String, hpql_storage::vector::VectorSnapshot)> = {
+            let guard = self
+                .vectors
+                .read()
+                .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?;
+            let mut list = Vec::new();
+            for ((database, table, column), index) in &*guard {
+                if database == db {
+                    list.push((table.clone(), column.clone(), index.snapshot()?));
+                }
+            }
+            list
+        };
+        let mut persisted = 0usize;
+        for (table, column, snap) in snapshots {
+            let ns = hpql_storage::StorageNamespace::hnsw_graph(db, &table, &column)?.encode();
+            if snap.persist_graph(self.storage.as_ref(), &ns, b"hnsw_v1")? {
+                persisted += 1;
+            }
+        }
+        Ok(persisted)
     }
 
     // --- Admin & DDL ---
@@ -5819,6 +6028,12 @@ impl Engine {
         params: &Params,
         ctes: &CteEnv,
     ) -> Result<QueryResult, HpqlError> {
+        if sys_tables::is_virtual_system_table(&q.table) {
+            return Ok(QueryResult::Explain(format!(
+                "VIRTUAL_SYSTEM_TABLE ({})",
+                q.table
+            )));
+        }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut explain_q = std::borrow::Cow::Borrowed(q);
         if !q.joins.is_empty() {
@@ -6507,6 +6722,7 @@ impl Engine {
                 }
                 let _pub = self.publication.write().map_err(vector::poisoned)?;
                 self.storage.bulk_put_flat_sorted_ref(&refs)?;
+                self.bump_write_generation();
                 self.advance_sequences_after_bulk(&sequence_advances)?;
                 if let Ok(mut scopes) = self.scopes.lock() {
                     scopes.invalidate_all();
@@ -6593,6 +6809,7 @@ impl Engine {
             if !sorted_tables.is_empty() {
                 let _pub = self.publication.write().map_err(vector::poisoned)?;
                 self.storage.bulk_put_flat_sorted(sorted_tables)?;
+                self.bump_write_generation();
                 self.advance_sequences_after_bulk(&sequence_advances)?;
                 if let Ok(mut scopes) = self.scopes.lock() {
                     scopes.invalidate_all();
@@ -7935,6 +8152,9 @@ impl Engine {
             && !tbl.columns.iter().any(|c| c.foreign_key.is_some())
             && tbl.ttl_column.is_none()
             && tbl.vector_indexes.is_empty()
+            && !self
+                .live_hub
+                .has_subscribers_for(&session.database, &tbl.name)
             && !(self.any_change_tracked.load(Ordering::Acquire)
                 && changes::is_tracked(session.view(self), &session.database, &tbl.name)?)
             && let Some(target_indices) = targets
@@ -8878,6 +9098,7 @@ impl Engine {
             fts::emit_fts_put_ops_map(db, tbl, pk_val, new_row, old_row, &mut ops);
         }
         changes::record(tx, db, tbl, pk_bytes, old_row, Some(new_row))?;
+        tx.record_live_change(db, tbl, old_row, Some(new_row));
         tx.data.stage(ops)?;
         for vidx in &tbl.vector_indexes {
             let key = (
@@ -9103,6 +9324,18 @@ impl Engine {
                 session,
                 q,
                 cte,
+                outer_row,
+                params,
+                effective_scan,
+                ctes,
+                top_n_hint,
+            );
+        }
+        if let Some(sys_cte) = self.eval_virtual_system_table(session, &q.table)? {
+            return self.exec_cte_query(
+                session,
+                q,
+                &sys_cte,
                 outer_row,
                 params,
                 effective_scan,
@@ -9826,6 +10059,21 @@ impl Engine {
                 maps.push(m);
             }
             Ok((cte.columns.clone(), maps))
+        } else if let Some(sys_cte) = self.eval_virtual_system_table(session, &join.table)? {
+            let mut maps = Vec::with_capacity(sys_cte.rows.len());
+            for r in &sys_cte.rows {
+                charge(
+                    64 + sys_cte.columns.len().saturating_mul(96),
+                    sys_cte.columns.len().max(1),
+                )?;
+                let mut m = RowMap::new();
+                for (c, v) in sys_cte.columns.iter().zip(&r.values) {
+                    charge(heap_bytes(v), 0)?;
+                    m.insert(c.clone(), v.clone());
+                }
+                maps.push(m);
+            }
+            Ok((sys_cte.columns, maps))
         } else {
             let right_tbl = self.session_table(session, &session.database, &join.table)?;
             let resolved_hint = Self::resolve_index_hint(&right_tbl, join.index_hint.as_ref())?;
@@ -9990,6 +10238,17 @@ impl Engine {
                 .take(cte.visible_cols.min(cte.columns.len()))
                 .filter(|c| !join.using_cols.contains(c))
                 .cloned()
+                .collect();
+            return Ok(Some(JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+                columns: cols,
+            }));
+        }
+        if let Some(sys_cols) = sys_tables::virtual_system_columns(&join.table) {
+            let cols: Vec<String> = sys_cols
+                .into_iter()
+                .filter(|c| !join.using_cols.contains(c))
                 .collect();
             return Ok(Some(JoinedSchema {
                 qualifier: right_prefix.to_owned(),
@@ -12690,8 +12949,9 @@ impl Engine {
             return Ok(None);
         }
         let db = session.database.clone();
-        if self.any_change_tracked.load(Ordering::Acquire)
-            && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?
+        if self.live_hub.has_subscribers_for(&db, &tbl.name)
+            || (self.any_change_tracked.load(Ordering::Acquire)
+                && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?)
         {
             return Ok(None);
         }
@@ -12984,6 +13244,7 @@ impl Engine {
             || (self.any_foreign_keys.load(Ordering::Acquire)
                 && (tbl.columns.iter().any(|c| c.foreign_key.is_some())
                     || self.has_incoming_fk(&db, &tbl.name)?))
+            || self.live_hub.has_subscribers_for(&db, &tbl.name)
             || (self.any_change_tracked.load(Ordering::Acquire)
                 && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?);
 
@@ -13709,8 +13970,9 @@ impl Engine {
         if self.has_incoming_fk(&db, &tbl.name)? {
             return Ok(None);
         }
-        if self.any_change_tracked.load(Ordering::Acquire)
-            && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?
+        if self.live_hub.has_subscribers_for(&db, &tbl.name)
+            || (self.any_change_tracked.load(Ordering::Acquire)
+                && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?)
         {
             return Ok(None);
         }
@@ -14047,6 +14309,7 @@ impl Engine {
         }
         tx.lock(db, &tbl.name, &pk_bytes)?;
         changes::record(tx, db, tbl, &pk_bytes, Some(row), None)?;
+        tx.record_live_change(db, tbl, Some(row), None);
         tx.data.stage(ops)?;
         for vidx in &tbl.vector_indexes {
             hpql_core::budget::retain(96 + pk_bytes.len())?;

@@ -25,6 +25,8 @@ use hpql_crypto::PageCipher;
 pub(crate) const TARGET_BLOCK_BYTES: usize = 4 * 1024;
 const RESTART_INTERVAL: usize = 8;
 const FLAG_LZ4: u8 = 0x01;
+const FLAG_SHUFFLE_LZ4: u8 = 0x02;
+const KNOWN_BLOCK_FLAGS: u8 = FLAG_LZ4 | FLAG_SHUFFLE_LZ4;
 
 #[inline]
 pub(crate) fn encode_varint(mut n: usize, out: &mut Vec<u8>) {
@@ -164,19 +166,42 @@ impl BlockBuilder {
     }
 }
 
-/// LZ4-compresses `raw` into reusable `comp_buf` (with 4-byte LE uncompressed size prefix).
-/// Returns `(FLAG_LZ4, &comp_buf[..len])` when compression shrinks the payload, or `(0, raw)`.
+/// Adaptive LZ4 / 4-byte-shuffled LZ4 block compression into reusable `comp_buf`
+/// (with 4-byte LE uncompressed size prefix).
+///
+/// Only tests 4-byte lane transposition when `raw.len() >= 1024` AND plain LZ4 achieved
+/// `< 40%` reduction (typical of dense float/vector/numeric blocks), emitting
+/// `FLAG_SHUFFLE_LZ4` only when it shrinks plain LZ4 by at least 12%.
 pub(crate) fn compress_block_into<'a>(raw: &'a [u8], comp_buf: &'a mut Vec<u8>) -> (u8, &'a [u8]) {
     let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
     comp_buf.resize(4 + max_out, 0);
     let raw_len_u32 = u32::try_from(raw.len()).unwrap_or(u32::MAX);
     comp_buf[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
-    if let Ok(written) = lz4_flex::block::compress_into(raw, &mut comp_buf[4..]) {
-        let total = 4 + written;
-        if total < raw.len() {
-            comp_buf.truncate(total);
-            return (FLAG_LZ4, comp_buf.as_slice());
+    let plain_total = lz4_flex::block::compress_into(raw, &mut comp_buf[4..])
+        .ok()
+        .map(|w| 4 + w)
+        .filter(|&t| t < raw.len());
+
+    // Fast path: skip shuffle probe on small blocks or already-well-compressed text/index blocks.
+    let probe_shuffle = raw.len() >= 1024 && plain_total.is_none_or(|t| t * 10 > raw.len() * 6);
+    if probe_shuffle {
+        let shuffled = super::codec::byte_shuffle_4(raw);
+        let mut shuf_buf = vec![0u8; 4 + max_out];
+        shuf_buf[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
+        if let Ok(written) = lz4_flex::block::compress_into(&shuffled, &mut shuf_buf[4..]) {
+            let shuf_total = 4 + written;
+            let baseline = plain_total.unwrap_or(raw.len());
+            if shuf_total < raw.len() && shuf_total * 100 <= baseline * 88 {
+                shuf_buf.truncate(shuf_total);
+                *comp_buf = shuf_buf;
+                return (FLAG_SHUFFLE_LZ4, comp_buf.as_slice());
+            }
         }
+    }
+
+    if let Some(total) = plain_total {
+        comp_buf.truncate(total);
+        return (FLAG_LZ4, comp_buf.as_slice());
     }
     (0, raw)
 }
@@ -187,12 +212,8 @@ pub(crate) fn seal_block(
     offset: u64,
     cipher: Option<&PageCipher>,
 ) -> Result<Vec<u8>, HpqlError> {
-    let compressed = lz4_flex::compress_prepend_size(raw);
-    let (flag, body): (u8, &[u8]) = if compressed.len() < raw.len() {
-        (FLAG_LZ4, &compressed)
-    } else {
-        (0, raw)
-    };
+    let mut comp_buf = Vec::new();
+    let (flag, body) = compress_block_into(raw, &mut comp_buf);
 
     if let Some(c) = cipher {
         let mut plain = Vec::with_capacity(1 + body.len());
@@ -245,7 +266,17 @@ pub(crate) fn unseal_block(
         (flag, body)
     };
 
-    let raw = if (flag & FLAG_LZ4) != 0 {
+    if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
+        return Err(HpqlError::Corrupt(format!(
+            "unsupported block compression flags 0x{flag:02x}"
+        )));
+    }
+    let raw = if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+        let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
+            HpqlError::Corrupt(format!("block shuffle-LZ4 decompression failed: {e}"))
+        })?;
+        super::codec::byte_unshuffle_4(&shuffled)
+    } else if (flag & FLAG_LZ4) != 0 {
         lz4_flex::decompress_size_prepended(body)
             .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?
     } else {
@@ -727,8 +758,18 @@ impl ReusableBlockCursor {
 
     /// Decompresses an already-verified `(flag, body)` directly into this cursor's reusable buffer.
     pub(crate) fn load_body(&mut self, flag: u8, body: &[u8]) -> Result<(), HpqlError> {
+        if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
+            return Err(HpqlError::Corrupt(format!(
+                "unsupported block compression flags 0x{flag:02x}"
+            )));
+        }
         self.raw.clear();
-        if (flag & FLAG_LZ4) != 0 {
+        if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+            let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
+                HpqlError::Corrupt(format!("block shuffle-LZ4 decompression failed: {e}"))
+            })?;
+            super::codec::byte_unshuffle_4_into(&shuffled, &mut self.raw);
+        } else if (flag & FLAG_LZ4) != 0 {
             if body.len() < 4 {
                 return Err(HpqlError::Corrupt("truncated LZ4 block header".into()));
             }
@@ -959,5 +1000,83 @@ impl BlockStreamCursor {
     #[inline]
     pub(crate) fn val(&self) -> Option<&[u8]> {
         self.cur_val_range.map(|(s, e)| &self.block.raw[s..e])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpql_crypto::MasterKey;
+
+    #[test]
+    fn adaptive_shuffle_lz4_compresses_float_blocks_and_roundtrips_plain_and_encrypted()
+    -> Result<(), HpqlError> {
+        let mut builder = BlockBuilder::new();
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        for row_idx in 0..8_u32 {
+            // 128 f32 embedding floats per row -> 512 bytes of high-entropy mantissas with shared exponents.
+            let mut val = Vec::with_capacity(512);
+            for _ in 0..128 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let frac = f32::from(((state >> 48) as u16) & 0x3FFF) / 16384.0;
+                let f = 0.25_f32 + frac * 0.25_f32; // shared exponent lane, random low mantissa bytes
+                val.extend_from_slice(&f.to_le_bytes());
+            }
+            builder.add(&row_idx.to_be_bytes(), Some(&val));
+        }
+        let (_, raw) = builder.finish();
+
+        let mut comp_buf = Vec::new();
+        let (flag, comp) = compress_block_into(&raw, &mut comp_buf);
+        assert_eq!(
+            flag, FLAG_SHUFFLE_LZ4,
+            "expected adaptive 4-byte shuffle+LZ4 on float-heavy block"
+        );
+        let plain_lz4 = lz4_flex::compress_prepend_size(&raw);
+        assert!(
+            comp.len() * 100 <= plain_lz4.len() * 88,
+            "expected >= 12% savings over plain LZ4: shuffle={} vs plain={}",
+            comp.len(),
+            plain_lz4.len()
+        );
+
+        // Plaintext seal -> unseal + ReusableBlockCursor parity.
+        let sealed_plain = seal_block(&raw, 4096, None)?;
+        assert_eq!(sealed_plain[0], FLAG_SHUFFLE_LZ4);
+        let parsed_plain = unseal_block(&sealed_plain, 4096, None)?;
+        assert_eq!(parsed_plain.raw.as_ref(), raw.as_slice());
+
+        let mut cursor = ReusableBlockCursor::with_capacity(4096);
+        cursor.load_sealed(&sealed_plain, 4096, None)?;
+        let mut seen = 0u32;
+        while cursor.is_valid() {
+            assert_eq!(cursor.key(), &seen.to_be_bytes());
+            assert_eq!(cursor.val().map(<[u8]>::len), Some(512));
+            seen += 1;
+            cursor.advance()?;
+        }
+        assert_eq!(seen, 8);
+
+        // Encrypted AEAD seal -> unseal parity.
+        let cipher = PageCipher::new(&MasterKey::generate());
+        let sealed_enc = seal_block(&raw, 8192, Some(&cipher))?;
+        let parsed_enc = unseal_block(&sealed_enc, 8192, Some(&cipher))?;
+        assert_eq!(parsed_enc.raw.as_ref(), raw.as_slice());
+
+        // Unknown compression flag bits fail closed.
+        let mut bad = sealed_plain.clone();
+        bad[0] = 0x80;
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&[bad[0]]);
+        hasher.update(&4096_u64.to_le_bytes());
+        hasher.update(&bad[5..]);
+        bad[1..5].copy_from_slice(&hasher.finalize().to_le_bytes());
+        assert!(matches!(
+            unseal_block(&bad, 4096, None),
+            Err(HpqlError::Corrupt(_))
+        ));
+        Ok(())
     }
 }

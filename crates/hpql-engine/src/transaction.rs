@@ -77,6 +77,7 @@ pub(crate) struct EngineSavepoint {
     pub pending_catalog: Option<Catalog>,
     pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
+    pub live_events_len: usize,
 }
 
 #[derive(Debug)]
@@ -100,6 +101,8 @@ pub(crate) struct ActiveTx {
     pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     /// Deferred vector index additions (`Some`) or removals (`None`) from transactional DDL.
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
+    pub live_hub: crate::exec::live::LiveHub,
+    pub live_events: Vec<crate::exec::live::PendingLiveEvent>,
     pub savepoints: Vec<EngineSavepoint>,
     pub budget: Option<hpql_core::budget::Budget>,
     pub failed: bool,
@@ -112,6 +115,7 @@ impl ActiveTx {
         locks: Arc<Locks>,
         generation: u64,
         pinned: crate::exec::vector::Pinned,
+        live_hub: crate::exec::live::LiveHub,
     ) -> Self {
         Self {
             data,
@@ -126,11 +130,67 @@ impl ActiveTx {
             pending_catalog: None,
             pending_created_tables: std::collections::BTreeSet::new(),
             pending_vector_defs: BTreeMap::new(),
+            live_hub,
+            live_events: Vec::new(),
             savepoints: Vec::new(),
             budget: None,
             failed: false,
             first_statement: true,
         }
+    }
+
+    /// Stages a live change-stream diff event when at least one subscriber watches `(db, tbl)`.
+    /// Pays only a single relaxed atomic check (~0.5 ns) when no subscribers are active.
+    pub(crate) fn record_live_change(
+        &mut self,
+        db: &str,
+        tbl: &hpql_core::TableDef,
+        old_row: Option<&crate::eval::RowMap>,
+        new_row: Option<&crate::eval::RowMap>,
+    ) {
+        if !self.live_hub.has_subscribers_for(db, &tbl.name) {
+            return;
+        }
+        let op = match (old_row, new_row) {
+            (None, Some(_)) => crate::exec::live::LiveOp::Insert,
+            (Some(_), Some(_)) => crate::exec::live::LiveOp::Update,
+            (Some(_), None) => crate::exec::live::LiveOp::Delete,
+            (None, None) => return,
+        };
+        let diff = crate::exec::live::compute_row_diff(old_row, new_row);
+        if op == crate::exec::live::LiveOp::Update && diff.is_empty() {
+            return;
+        }
+        let source = new_row.or(old_row);
+        let pk_cols: Vec<&str> = tbl
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.as_str())
+            .collect();
+        let pk = if pk_cols.len() == 1 {
+            source
+                .and_then(|r| r.get(pk_cols[0]))
+                .cloned()
+                .unwrap_or(hpql_core::Value::Null)
+        } else {
+            let parts: Vec<String> = pk_cols
+                .iter()
+                .map(|c| {
+                    source
+                        .and_then(|r| r.get(*c))
+                        .map_or_else(|| "NULL".to_owned(), |v| format!("{v:?}"))
+                })
+                .collect();
+            hpql_core::Value::Str(parts.join("|"))
+        };
+        self.live_events.push(crate::exec::live::PendingLiveEvent {
+            database: db.to_owned(),
+            table: tbl.name.clone(),
+            op,
+            pk,
+            diff,
+        });
     }
 
     pub(crate) fn lock(&self, db: &str, table: &str, pk: &[u8]) -> Result<(), HpqlError> {

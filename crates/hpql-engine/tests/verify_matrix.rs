@@ -20,14 +20,15 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use hpql_core::observe::{ExecutionObserver, MetricsObserver};
 use hpql_core::{HpqlError, Value};
 use hpql_crypto::MasterKey;
 use hpql_engine::opt::hoist_literals_to_params;
 use hpql_engine::{
-    Engine, Params, QueryResult, Session, VerifyFlags, VerifyScope, reset_zonemap_stats,
-    zonemap_stats,
+    Engine, LiveMessage, LiveOp, Params, QueryResult, Session, VerifyFlags, VerifyScope,
+    reset_zonemap_stats, zonemap_stats,
 };
-use hpql_lang::{Statement, parse_statement};
+use hpql_lang::{Statement, parse_statement, sqlite};
 use hpql_storage::{Durability, PackedStorage};
 
 fn run_rows(
@@ -457,6 +458,230 @@ fn stage2_zonemap_pruning_top_n_decorrelation_and_compact_hash_parity() -> Resul
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stage3_persistent_hnsw_traverse_codecs_live_and_sys_tables_reopen() -> Result<(), HpqlError> {
+    let dir = tempfile::tempdir().unwrap();
+    for encrypted in [false, true] {
+        let path = dir.path().join(if encrypted {
+            "stage3_enc.hpqldb"
+        } else {
+            "stage3_plain.hpqldb"
+        });
+        let key = MasterKey::generate();
+
+        // Phase 1: create vector + graph tables, populate float-heavy vectors (exercising
+        // adaptive shuffle+LZ4 blocks), build & persist HNSW graph to db:default:vec:..., flush.
+        {
+            let store = Arc::new(if encrypted {
+                PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::None, true)?
+            } else {
+                PackedStorage::open_unencrypted(&path, 1 << 20, Durability::None, true)?
+            });
+            let engine = Engine::open(Arc::clone(&store) as Arc<dyn hpql_storage::StorageEngine>)?;
+            let mut s = Session::default();
+            let p = Params::new();
+
+            engine.execute_str(
+                &mut s,
+                "TABLE docs {
+                    id i64 PRIMARY KEY,
+                    emb vec<f32, 4>,
+                    VECTOR INDEX idx_emb (emb) USING HNSW METRIC l2
+                };",
+                &p,
+            )?;
+            engine.execute_str(
+                &mut s,
+                "TABLE links {
+                    id i64 PRIMARY KEY,
+                    src i64,
+                    dst i64,
+                    kind str,
+                    INDEX idx_src (src) INCLUDE (dst, kind)
+                };",
+                &p,
+            )?;
+
+            for i in 1..=96_i64 {
+                let f0 = format!("{:.2}", f64::from(i32::try_from(i).unwrap()));
+                let f1 = format!("{:.2}", f64::from(i32::try_from(i % 9).unwrap()));
+                engine.execute_str(
+                    &mut s,
+                    &format!("PUT docs {{ id: {i}, emb: [{f0}, {f1}, 0.5, 1.0] }};"),
+                    &p,
+                )?;
+            }
+            for i in 1..=10_i64 {
+                engine.execute_str(
+                    &mut s,
+                    &format!(
+                        "PUT links {{ id: {i}, src: {i}, dst: {}, kind: 'next' }};",
+                        i + 1
+                    ),
+                    &p,
+                )?;
+            }
+
+            // Build HNSW graph via explicit ANN search, then persist it to PackedStorage.
+            let mut sp = Params::new();
+            sp.insert(
+                "r".into(),
+                Value::Json(
+                    serde_json::json!({
+                        "inputs": [{"id": "q1", "vector": [50.0, 5.0, 0.5, 1.0]}],
+                        "column": "emb",
+                        "limit": 5,
+                        "mode": "approximate"
+                    })
+                    .to_string(),
+                ),
+            );
+            let QueryResult::Rows { rows, .. } =
+                engine.execute_str(&mut s, "SEARCH docs $r;", &sp)?
+            else {
+                panic!("expected search result");
+            };
+            let Value::Json(ref built_raw) = rows[0].values[0] else {
+                panic!("expected json search payload");
+            };
+            let built_json: serde_json::Value = serde_json::from_str(built_raw).unwrap();
+            assert!(
+                built_json["build_comparisons"].as_u64().unwrap_or(0) > 0,
+                "expected cold HNSW build before persistence"
+            );
+            assert_eq!(built_json["results"][0]["hits"][0]["id"], 50);
+
+            let persisted = engine.persist_vector_graphs("default")?;
+            assert_eq!(
+                persisted, 1,
+                "expected persist_vector_graphs to persist the built HNSW graph"
+            );
+            store.flush()?;
+        }
+
+        // Phase 2: cold reopen from disk — verify warm-reloaded HPQLHN01 HNSW graph
+        // (`build_comparisons == 0`), HnswContinuity after append, traverse frontier cache,
+        // MetricsObserver, LiveHub, and both native & SQLite-mode `_hpql_*` virtual tables!
+        let store = Arc::new(if encrypted {
+            PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::None, false)?
+        } else {
+            PackedStorage::open_unencrypted(&path, 1 << 20, Durability::None, false)?
+        });
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn hpql_storage::StorageEngine>)?;
+        let metrics = Arc::new(MetricsObserver::new());
+        engine.set_observer(Arc::clone(&metrics) as Arc<dyn ExecutionObserver>);
+
+        let mut s = Session::default();
+        let p = Params::new();
+
+        // 1. Cold reopen serves ANN search from persisted HNSW with ZERO cold rebuild!
+        let mut sp = Params::new();
+        sp.insert(
+            "r".into(),
+            Value::Json(
+                serde_json::json!({
+                    "inputs": [{"id": "q1", "vector": [50.0, 5.0, 0.5, 1.0]}],
+                    "column": "emb",
+                    "limit": 3,
+                    "mode": "approximate"
+                })
+                .to_string(),
+            ),
+        );
+        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, "SEARCH docs $r;", &sp)?
+        else {
+            panic!("expected search result");
+        };
+        let Value::Json(ref reopen_raw) = rows[0].values[0] else {
+            panic!("expected json search payload");
+        };
+        let reopen_json: serde_json::Value = serde_json::from_str(reopen_raw).unwrap();
+        assert_eq!(
+            reopen_json["build_comparisons"].as_u64(),
+            Some(0),
+            "expected Engine::open to warm-load persisted HNSW graph without rebuild (encrypted={encrypted})"
+        );
+        assert_eq!(reopen_json["results"][0]["hits"][0]["id"], 50);
+
+        // Append a new nearest vector -> HnswContinuity serves it with build_comparisons == 0!
+        engine.execute_str(
+            &mut s,
+            "PUT docs { id: 999, emb: [50.01, 5.0, 0.5, 1.0] };",
+            &p,
+        )?;
+        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, "SEARCH docs $r;", &sp)?
+        else {
+            panic!("expected search result");
+        };
+        let Value::Json(ref cont_raw) = rows[0].values[0] else {
+            panic!("expected json search payload");
+        };
+        let cont_json: serde_json::Value = serde_json::from_str(cont_raw).unwrap();
+        assert_eq!(cont_json["build_comparisons"].as_u64(), Some(0));
+        assert_eq!(cont_json["results"][0]["hits"][1]["id"], 999);
+
+        // 2. PreparedTraverseI64 with sorted frontier batching + StickyAdjacencyCache + invalidation.
+        let plan = engine.prepare_traverse_i64("default", "links", "src", "dst", Some("kind"))?;
+        let hops = engine.execute_traverse_i64(&plan, 1, Some("next"), 4, 16, 64)?;
+        assert_eq!(hops, vec![(2, 1), (3, 2), (4, 3), (5, 4)]);
+        assert!(plan.cache_stats().inline_nodes >= 4);
+
+        // 3. Off-write LiveHub emits committed diff + invalidates traverse cache.
+        let sub = engine.subscribe_live("default", "links", 16);
+        engine.execute_str(
+            &mut s,
+            "PUT links { id: 99, src: 2, dst: 42, kind: 'next' };",
+            &p,
+        )?;
+        let Some(LiveMessage::Event(ev)) = sub.try_recv() else {
+            panic!("expected live event after commit");
+        };
+        assert_eq!(ev.op, LiveOp::Insert);
+        assert_eq!(ev.pk, Value::I64(99));
+        let hops_after = engine.execute_traverse_i64(&plan, 1, Some("next"), 2, 16, 64)?;
+        assert!(hops_after.contains(&(42, 2)));
+
+        // 4. Queryable `_hpql_*` virtual system tables in BOTH native HPQL and SQLite-SQL syntax!
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET _hpql_indexes WHERE index_kind = 'vector' SELECT table_name, index_name;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::Str("docs".into()));
+        assert_eq!(rows[0].values[1], Value::Str("idx_emb".into()));
+
+        let sqlite::SqlitePlan::Hpql(translated) = sqlite::translate_sqlite(
+            "SELECT table_name FROM _hpql_tables ORDER BY table_name ASC;",
+        )?
+        else {
+            panic!("expected translated HPQL query");
+        };
+        let QueryResult::Rows { rows, .. } = engine.execute_str(&mut s, &translated, &p)? else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values[0], Value::Str("docs".into()));
+        assert_eq!(rows[1].values[0], Value::Str("links".into()));
+
+        let QueryResult::Rows { rows, .. } = engine.execute_str(
+            &mut s,
+            "GET _hpql_metrics WHERE metric = 'observer_active' SELECT value;",
+            &p,
+        )?
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0].values[0], Value::I64(1));
+        drop(sub);
     }
     Ok(())
 }

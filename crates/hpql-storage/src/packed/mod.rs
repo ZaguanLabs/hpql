@@ -14,9 +14,14 @@
 mod block;
 mod bloom;
 mod cache;
+pub mod codec;
 mod segment;
 pub mod zonemap;
 
+pub use codec::{
+    AlpFloatCodec, BitpackIntCodec, byte_shuffle_4, byte_shuffle_4_into, byte_unshuffle_4,
+    byte_unshuffle_4_into,
+};
 pub use zonemap::{
     BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary, PruneStats, ZoneMapVerdict,
     ZonePredicate,

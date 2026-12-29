@@ -411,6 +411,25 @@ impl Access<'_> {
         self.get_with_ctes(q, &mut ctes)
     }
 
+    fn authorize_virtual_system_table(&self, table: &str) -> Result<(), HpqlError> {
+        if crate::exec::sys_tables::requires_metrics_privilege(table) {
+            if Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Metrics).is_ok()
+                || Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Admin).is_ok()
+            {
+                return Ok(());
+            }
+            return Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks Metrics or Admin privilege for virtual table `{table}`",
+                self.user.username, self.user.host
+            )));
+        }
+        if crate::exec::sys_tables::is_catalog_scoped(table) {
+            return Engine::authorize_db_access(self.user, self.db);
+        }
+        // Session-local tables such as `_hpql_budget` are visible to any authenticated caller.
+        Ok(())
+    }
+
     fn get_with_ctes(
         &self,
         q: &GetQuery,
@@ -442,9 +461,19 @@ impl Access<'_> {
                     self.expr_with_ctes(&q.table, arg, ctes)?;
                 }
             } else if !ctes.contains(&q.table) {
-                self.require(&q.table, Privilege::Read)?;
-                if q.for_update {
-                    self.require(&q.table, Privilege::Write)?;
+                if crate::exec::sys_tables::is_virtual_system_table(&q.table) {
+                    if q.for_update {
+                        return Err(HpqlError::PermissionDenied(format!(
+                            "virtual system table `{}` is read-only",
+                            q.table
+                        )));
+                    }
+                    self.authorize_virtual_system_table(&q.table)?;
+                } else {
+                    self.require(&q.table, Privilege::Read)?;
+                    if q.for_update {
+                        self.require(&q.table, Privilege::Write)?;
+                    }
                 }
             }
             for join in &q.joins {
@@ -460,7 +489,11 @@ impl Access<'_> {
                         self.expr_with_ctes(&q.table, arg, ctes)?;
                     }
                 } else if !ctes.contains(&join.table) {
-                    self.require(&join.table, Privilege::Read)?;
+                    if crate::exec::sys_tables::is_virtual_system_table(&join.table) {
+                        self.authorize_virtual_system_table(&join.table)?;
+                    } else {
+                        self.require(&join.table, Privilege::Read)?;
+                    }
                 }
                 self.expr_with_ctes(&q.table, &join.on, ctes)?;
             }

@@ -574,8 +574,13 @@ impl FlatVectorIndex {
             graph,
         } = &mut *writer;
         *generation = generation.wrapping_add(1);
+        let next_len = if positions.contains_key(key) {
+            positions.len()
+        } else {
+            positions.len() + 1
+        };
         if Arc::strong_count(graph) > 1 || graph.cached() {
-            *graph = Arc::default();
+            *graph = graph.carry_continuity(next_len);
         }
         let previous = positions
             .get(key)

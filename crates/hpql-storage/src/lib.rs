@@ -26,8 +26,9 @@ pub use multi_db::{
     DATABASES_DIR, LEGACY_DB_FILE, MultiDbStorage, SYSTEM_DB_FILE, storage_table_db,
 };
 pub use packed::{
-    BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary, HeaderFeatures, PackedStorage,
-    PruneStats, ZoneMapVerdict, ZonePredicate, inspect_packed_magic,
+    AlpFloatCodec, BitpackIntCodec, BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary,
+    HeaderFeatures, PackedStorage, PruneStats, ZoneMapVerdict, ZonePredicate, byte_shuffle_4,
+    byte_unshuffle_4, inspect_packed_magic,
 };
 pub use redb_backend::{Durability, RedbStorage};
 pub use vector::FlatVectorIndex;

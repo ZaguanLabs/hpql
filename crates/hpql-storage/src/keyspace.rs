@@ -55,6 +55,12 @@ pub enum StorageNamespace {
         table: String,
         index: String,
     },
+    /// Persisted HNSW vector graph (`db:<db>:vec:<table>:<index>`).
+    HnswGraph {
+        db: String,
+        table: String,
+        index: String,
+    },
 }
 
 impl StorageNamespace {
@@ -107,6 +113,18 @@ impl StorageNamespace {
         })
     }
 
+    /// Constructs a validated persisted HNSW vector-graph namespace.
+    pub fn hnsw_graph(db: &str, table: &str, index: &str) -> Result<Self, HpqlError> {
+        validate_component(db, "database")?;
+        validate_component(table, "table")?;
+        validate_component(index, "vector index")?;
+        Ok(Self::HnswGraph {
+            db: db.to_owned(),
+            table: table.to_owned(),
+            index: index.to_owned(),
+        })
+    }
+
     /// Formats this namespace into its canonical storage table name.
     #[must_use]
     pub fn encode(&self) -> String {
@@ -118,6 +136,7 @@ impl StorageNamespace {
                 format!("db:{db}:idx:{table}:{INTERNAL_CHANGES_SUFFIX}")
             }
             Self::FulltextIndex { db, table, index } => format!("db:{db}:fts:{table}:{index}"),
+            Self::HnswGraph { db, table, index } => format!("db:{db}:vec:{table}:{index}"),
         }
     }
 
@@ -129,7 +148,8 @@ impl StorageNamespace {
             Self::TableData { db, .. }
             | Self::SecondaryIndex { db, .. }
             | Self::ChangeJournal { db, .. }
-            | Self::FulltextIndex { db, .. } => Some(db.as_str()),
+            | Self::FulltextIndex { db, .. }
+            | Self::HnswGraph { db, .. } => Some(db.as_str()),
         }
     }
 
@@ -184,6 +204,17 @@ impl StorageNamespace {
                 index: index.to_owned(),
             });
         }
+        if let Some(vec_rest) = tail.strip_prefix("vec:") {
+            let (table, index) = vec_rest.split_once(':')?;
+            if table.is_empty() || index.is_empty() || index.contains(':') {
+                return None;
+            }
+            return Some(Self::HnswGraph {
+                db: db.to_owned(),
+                table: table.to_owned(),
+                index: index.to_owned(),
+            });
+        }
         None
     }
 }
@@ -226,6 +257,9 @@ pub fn describe_storage_key(table: &str, key: &[u8]) -> String {
                 format!("Fulltext({db}.{table}.{index}, raw={}B)", key.len())
             }
         }
+        Some(StorageNamespace::HnswGraph { db, table, index }) => {
+            format!("HnswGraph({db}.{table}.{index}, key={}B)", key.len())
+        }
         None => format!("UnknownTable(`{table}`, key={}B)", key.len()),
     }
 }
@@ -254,6 +288,10 @@ pub const TABLE_NAMESPACE_FAMILIES: &[KeyFamily] = &[
     KeyFamily {
         name: "db_fulltext_index",
         prefix: b"db:<db>:fts:",
+    },
+    KeyFamily {
+        name: "db_hnsw_graph",
+        prefix: b"db:<db>:vec:",
     },
 ];
 
@@ -338,6 +376,7 @@ mod tests {
             StorageNamespace::secondary_index("app", "users", "idx_email").unwrap(),
             StorageNamespace::change_journal("app", "users").unwrap(),
             StorageNamespace::fulltext_index("app", "docs", "idx_body").unwrap(),
+            StorageNamespace::hnsw_graph("app", "docs", "idx_emb").unwrap(),
         ];
         for ns in cases {
             let encoded = ns.encode();
