@@ -40,6 +40,8 @@ impl VerifyFlags {
     pub const DISABLE_PLAN_OPT: Self = Self(1 << 2);
     /// Force hash buckets in join/group/distinct tables to `0` to stress collision chains.
     pub const FORCE_HASH_ZERO: Self = Self(1 << 3);
+    /// Force external merge-sort spilling into tiny multi-run temp files even on small inputs.
+    pub const FORCE_EXTERNAL_SPILL: Self = Self(1 << 4);
 
     /// Combines two flag sets.
     #[must_use]
@@ -56,6 +58,31 @@ impl VerifyFlags {
 
 thread_local! {
     static VERIFY_FLAGS: Cell<u8> = const { Cell::new(0) };
+    static ZONEMAP_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Resets the current thread's block zone-map pruning counters `(blocks_total, blocks_skipped)`.
+pub fn reset_zonemap_stats() {
+    ZONEMAP_STATS.with(|c| c.set((0, 0)));
+}
+
+/// Returns `(blocks_total, blocks_skipped)` accumulated by pruned scans on the current thread.
+#[must_use]
+pub fn zonemap_stats() -> (u64, u64) {
+    ZONEMAP_STATS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn record_zonemap_stats(stats: hpql_storage::PruneStats) {
+    if stats.blocks_total > 0 || stats.blocks_skipped > 0 {
+        ZONEMAP_STATS.with(|c| {
+            let (t, s) = c.get();
+            c.set((
+                t.saturating_add(stats.blocks_total),
+                s.saturating_add(stats.blocks_skipped),
+            ));
+        });
+    }
 }
 
 /// RAII guard activating [`VerifyFlags`] for the current thread until dropped.
@@ -108,6 +135,11 @@ pub(crate) fn plan_opt_enabled() -> bool {
 #[inline]
 pub(crate) fn force_hash_zero() -> bool {
     current_verify_flags().contains(VerifyFlags::FORCE_HASH_ZERO)
+}
+
+#[inline]
+pub(crate) fn force_external_spill() -> bool {
+    current_verify_flags().contains(VerifyFlags::FORCE_EXTERNAL_SPILL)
 }
 
 /// Automatically hoists scalar literal constants inside `WHERE` and `HAVING` predicates of a

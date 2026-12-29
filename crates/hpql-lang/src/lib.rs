@@ -3,6 +3,7 @@
 //! Lexer, parser, and AST for the HPQL query language.
 
 pub mod ast;
+pub mod dialect;
 pub mod mysql;
 pub mod parser;
 pub mod sqlite;
@@ -12,6 +13,7 @@ use std::borrow::Cow;
 use hpql_core::HpqlError;
 
 pub use ast::{CursorSpec, Statement};
+pub use dialect::{DialectKind, DialectPolicy};
 pub use parser::{parse_expr, parse_program, parse_statement};
 
 const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;

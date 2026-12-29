@@ -4,6 +4,7 @@
 
 pub(crate) mod datetime;
 mod json1;
+pub mod jsonb;
 mod strings;
 
 pub(crate) use json1::{

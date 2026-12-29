@@ -6,15 +6,45 @@ use std::sync::Arc;
 
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, TableDef, Value};
-use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
+use hpql_lang::ast::{BinOp, ColRef, Expr, GetQuery, Grouping, SelectItem};
 
 use super::compose::CteEnv;
 use super::group::DistinctValue;
-use super::{Engine, has_aggregates, join};
+use super::{
+    AggCtx, Engine, Params, QueryResult, RowMap, Session, eval_aggregate_expr, eval_expr,
+    expr_has_subquery, has_aggregates, heap_bytes, join,
+};
+
+/// Number of correlated outer-row probes before upgrading an indexed correlated
+/// subquery into an amortized `O(N + M)` single-pass decorrelated hash lookup.
+pub(super) const DECORRELATE_INDEXED_THRESHOLD: usize = 32;
+
+/// Cached decorrelated lookup table for correlated `EXISTS` / `NOT EXISTS`.
+pub(super) enum DecorrelatedExistsState {
+    Ineligible,
+    Ready {
+        outer_expr: Expr,
+        /// `None` when inner scan returned 0 non-null keys (always false).
+        family: Option<u8>,
+        keys: HashSet<DistinctValue>,
+    },
+}
+
+/// Cached decorrelated lookup table for correlated scalar aggregate subqueries
+/// (`COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)`, `AVG(x)`, etc.).
+pub(super) enum DecorrelatedScalarState {
+    Ineligible,
+    Ready {
+        outer_expr: Expr,
+        family: Option<u8>,
+        values: HashMap<DistinctValue, Value>,
+        empty_default: Value,
+    },
+}
 
 /// Per-query cache for uncorrelated `IN`, `EXISTS`, and scalar subqueries evaluated
-/// across outer rows of a read-only `GET` query, plus memoized correlation checks and
-/// `EXISTS` plans for correlated subqueries.
+/// across outer rows of a read-only `GET` query, plus memoized correlation checks,
+/// `EXISTS` plans, and decorrelated hash tables for correlated subqueries.
 #[derive(Default)]
 pub(super) struct SubqueryCache {
     pub(super) in_sets: HashMap<usize, CachedInSubquery>,
@@ -22,6 +52,9 @@ pub(super) struct SubqueryCache {
     pub(super) scalars: HashMap<usize, Value>,
     pub(super) correlated: HashSet<usize>,
     pub(super) exists_plans: HashMap<usize, Option<Arc<GetQuery>>>,
+    pub(super) corr_probe_counts: HashMap<usize, usize>,
+    pub(super) decorr_exists: HashMap<usize, DecorrelatedExistsState>,
+    pub(super) decorr_scalars: HashMap<usize, DecorrelatedScalarState>,
 }
 
 pub(super) struct CachedInSubquery {
@@ -648,4 +681,507 @@ fn expr_has_col_ref(expr: &Expr) -> bool {
         Expr::FilteredAgg { agg, filter } => expr_has_col_ref(agg) || expr_has_col_ref(filter),
         _ => false,
     }
+}
+
+/// Extracted single-key equijoin correlation from an inner subquery `WHERE` clause:
+/// `inner_col = outer_expr [AND residual_inner_filter]`.
+struct CorrelatedEqPlan {
+    inner_col: ColRef,
+    outer_expr: Expr,
+    residual_filter: Option<Expr>,
+    inner_col_indexed: bool,
+}
+
+fn collect_and_parts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            collect_and_parts(left, out);
+            collect_and_parts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn expr_refs_inner_scope(
+    expr: &Expr,
+    inner_qual: &str,
+    inner_tbl_name: &str,
+    has_col: &dyn Fn(&str) -> bool,
+) -> bool {
+    match expr {
+        Expr::Col(c) => match c.qualifier.as_deref() {
+            Some(q) => q == inner_qual || q == inner_tbl_name,
+            None => has_col(&c.name),
+        },
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_refs_inner_scope(e, inner_qual, inner_tbl_name, has_col)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_refs_inner_scope(left, inner_qual, inner_tbl_name, has_col)
+                || expr_refs_inner_scope(right, inner_qual, inner_tbl_name, has_col)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_refs_inner_scope(expr, inner_qual, inner_tbl_name, has_col)
+                || list
+                    .iter()
+                    .any(|i| expr_refs_inner_scope(i, inner_qual, inner_tbl_name, has_col))
+        }
+        Expr::FuncCall { args, .. } => args
+            .iter()
+            .any(|a| expr_refs_inner_scope(a, inner_qual, inner_tbl_name, has_col)),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches.iter().any(|(c, v)| {
+                expr_refs_inner_scope(c, inner_qual, inner_tbl_name, has_col)
+                    || expr_refs_inner_scope(v, inner_qual, inner_tbl_name, has_col)
+            }) || else_expr
+                .as_deref()
+                .is_some_and(|e| expr_refs_inner_scope(e, inner_qual, inner_tbl_name, has_col))
+        }
+        Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_inner_plain_col(
+    expr: &Expr,
+    inner_qual: &str,
+    inner_tbl_name: &str,
+    has_alias: bool,
+    has_col: &dyn Fn(&str) -> bool,
+) -> Option<ColRef> {
+    let Expr::Col(c) = expr else {
+        return None;
+    };
+    let matches_inner = match c.qualifier.as_deref() {
+        Some(q) => q == inner_qual || (!has_alias && q == inner_tbl_name),
+        None => has_col(&c.name),
+    };
+    (matches_inner && has_col(&c.name)).then(|| c.clone())
+}
+
+fn analyze_single_corr_eq(
+    engine: &Engine,
+    db: &str,
+    sub: &GetQuery,
+    ctes: &CteEnv,
+) -> Option<CorrelatedEqPlan> {
+    if !sub.joins.is_empty()
+        || !sub.ctes.is_empty()
+        || !sub.set_ops.is_empty()
+        || sub.derived.is_some()
+        || sub.table_func.is_some()
+        || sub.for_update
+        || sub.near.is_some()
+        || sub.after.is_some()
+        || sub.offset.is_some()
+        || sub.offset_expr.is_some()
+        || sub.limit_expr.is_some()
+        || !sub.group_by.is_empty()
+        || sub.having.is_some()
+    {
+        return None;
+    }
+    let filter = sub.filter.as_ref()?;
+    let inner_qual = sub.alias.as_deref().unwrap_or(&sub.table);
+    let has_alias = sub.alias.is_some();
+
+    let phys_tbl = if ctes.contains_key(&sub.table) {
+        None
+    } else {
+        Some(engine.get_table(db, &sub.table).ok()?)
+    };
+    let cte_cols: Option<HashSet<String>> = ctes
+        .get(&sub.table)
+        .map(|m| m.columns.iter().take(m.visible_cols).cloned().collect());
+
+    let has_col = |name: &str| -> bool {
+        if let Some(ref t) = phys_tbl {
+            t.columns.iter().any(|c| c.name == name)
+        } else if let Some(ref cols) = cte_cols {
+            cols.contains(name)
+        } else {
+            false
+        }
+    };
+
+    let mut parts = Vec::new();
+    collect_and_parts(filter, &mut parts);
+
+    let mut found_idx: Option<(usize, ColRef, Expr)> = None;
+    for (i, part) in parts.iter().enumerate() {
+        let Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } = part
+        else {
+            continue;
+        };
+        let pair = if let Some(icol) =
+            is_inner_plain_col(left, inner_qual, &sub.table, has_alias, &has_col)
+            && !expr_refs_inner_scope(right, inner_qual, &sub.table, &has_col)
+            && expr_has_col_ref(right)
+            && !expr_has_subquery(right)
+        {
+            Some((icol, (**right).clone()))
+        } else if let Some(icol) =
+            is_inner_plain_col(right, inner_qual, &sub.table, has_alias, &has_col)
+            && !expr_refs_inner_scope(left, inner_qual, &sub.table, &has_col)
+            && expr_has_col_ref(left)
+            && !expr_has_subquery(left)
+        {
+            Some((icol, (**left).clone()))
+        } else {
+            None
+        };
+        if let Some((icol, oexpr)) = pair {
+            if found_idx.is_some() {
+                // Multiple correlated equalities: fall back to row-by-row path.
+                return None;
+            }
+            found_idx = Some((i, icol, oexpr));
+        }
+    }
+    let (corr_i, inner_col, outer_expr) = found_idx?;
+
+    let mut residual: Option<Expr> = None;
+    for (i, part) in parts.into_iter().enumerate() {
+        if i == corr_i {
+            continue;
+        }
+        residual = Some(match residual {
+            None => part.clone(),
+            Some(prev) => Expr::Binary {
+                left: Box::new(prev),
+                op: BinOp::And,
+                right: Box::new(part.clone()),
+            },
+        });
+    }
+
+    let inner_col_indexed = phys_tbl
+        .as_deref()
+        .is_some_and(|t| join::has_index(t, &inner_col.name));
+
+    Some(CorrelatedEqPlan {
+        inner_col,
+        outer_expr,
+        residual_filter: residual,
+        inner_col_indexed,
+    })
+}
+
+fn combine_not_null_filter(inner_col: &ColRef, residual: Option<Expr>) -> Expr {
+    let not_null = Expr::IsNull {
+        expr: Box::new(Expr::Col(inner_col.clone())),
+        negated: true,
+    };
+    match residual {
+        None => not_null,
+        Some(res) => Expr::Binary {
+            left: Box::new(res),
+            op: BinOp::And,
+            right: Box::new(not_null),
+        },
+    }
+}
+
+/// Attempts to evaluate a correlated `EXISTS` / `NOT EXISTS` subquery in `O(1)`
+/// via a cached single-pass decorrelated key set. Returns `Ok(Some(exists))`
+/// when answered via the decorrelated hash set, or `Ok(None)` to run the
+/// regular row-by-row correlated path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_eval_decorrelated_exists(
+    engine: &Engine,
+    session: &Session,
+    sub: &GetQuery,
+    key: usize,
+    row: &RowMap,
+    params: &Params,
+    allow_scan: bool,
+    cache: &mut SubqueryCache,
+    ctes: &CteEnv,
+) -> Result<Option<bool>, HpqlError> {
+    if !crate::opt::plan_opt_enabled() || !allow_scan || sub.limit == Some(0) {
+        return Ok(None);
+    }
+
+    if !cache.decorr_exists.contains_key(&key) {
+        let Some(plan) = analyze_single_corr_eq(engine, &session.database, sub, ctes) else {
+            cache
+                .decorr_exists
+                .insert(key, DecorrelatedExistsState::Ineligible);
+            return Ok(None);
+        };
+        if plan.inner_col_indexed {
+            let hits = cache.corr_probe_counts.entry(key).or_insert(0);
+            *hits += 1;
+            if *hits < DECORRELATE_INDEXED_THRESHOLD {
+                return Ok(None);
+            }
+        }
+        // Rewrite `EXISTS (GET inner WHERE residual AND inner_col = outer_expr)` into a
+        // single uncorrelated query `GET inner WHERE residual AND inner_col IS NOT NULL SELECT inner_col`.
+        let mut rewritten = sub.clone();
+        rewritten.filter = Some(combine_not_null_filter(
+            &plan.inner_col,
+            plan.residual_filter,
+        ));
+        rewritten.select = vec![SelectItem::Expr {
+            expr: Expr::Col(plan.inner_col),
+            alias: None,
+        }];
+        rewritten.order_by.clear();
+        rewritten.limit = None;
+        rewritten.distinct = false;
+
+        if !is_uncorrelated(engine, &session.database, &rewritten, ctes) {
+            cache
+                .decorr_exists
+                .insert(key, DecorrelatedExistsState::Ineligible);
+            return Ok(None);
+        }
+
+        let QueryResult::Rows { rows, .. } = engine.exec_get_inner(
+            session, &rewritten, None, params, allow_scan, ctes, None, false,
+        )?
+        else {
+            cache
+                .decorr_exists
+                .insert(key, DecorrelatedExistsState::Ineligible);
+            return Ok(None);
+        };
+
+        let mut family: Option<u8> = None;
+        let mut keys = HashSet::with_capacity(rows.len().min(4096));
+        let mut valid = true;
+        for mut r in rows {
+            let val = r.values.pop().unwrap_or(Value::Null);
+            if matches!(val, Value::Null) {
+                continue;
+            }
+            let f = join::hash_family(&val);
+            if f > 9 || family.is_some_and(|prev| prev != f) {
+                valid = false;
+                break;
+            }
+            family = Some(f);
+            charge(48 + heap_bytes(&val), 1)?;
+            let Some(dv) = DistinctValue::new(val) else {
+                valid = false;
+                break;
+            };
+            keys.insert(dv);
+        }
+        let state = if valid {
+            DecorrelatedExistsState::Ready {
+                outer_expr: plan.outer_expr,
+                family,
+                keys,
+            }
+        } else {
+            DecorrelatedExistsState::Ineligible
+        };
+        cache.decorr_exists.insert(key, state);
+    }
+
+    let Some(DecorrelatedExistsState::Ready {
+        outer_expr,
+        family,
+        keys,
+    }) = cache.decorr_exists.get(&key)
+    else {
+        return Ok(None);
+    };
+
+    let outer_val = eval_expr(outer_expr, Some(row), params)?;
+    if matches!(outer_val, Value::Null) {
+        return Ok(Some(false));
+    }
+    let Some(fam) = *family else {
+        // Inner scan yielded 0 non-null matching keys -> EXISTS is always false!
+        return Ok(Some(false));
+    };
+    if join::hash_family(&outer_val) != fam {
+        // Cross-type affinity probe: fall back to row-by-row for exact SQLite affinity semantics.
+        return Ok(None);
+    }
+    charge(0, 1)?;
+    let found = DistinctValue::new(outer_val).is_some_and(|dv| keys.contains(&dv));
+    Ok(Some(found))
+}
+
+/// Attempts to evaluate a correlated scalar aggregate subquery
+/// (`SELECT COUNT(*)/SUM(...)/MIN(...)/MAX(...)/AVG(...) FROM inner WHERE inner.fk = outer.pk`)
+/// in `O(1)` via a single-pass `GROUP BY inner.fk` hash map with exact empty-group defaults.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn try_eval_decorrelated_scalar_agg(
+    engine: &Engine,
+    session: &Session,
+    sub: &GetQuery,
+    key: usize,
+    row: &RowMap,
+    params: &Params,
+    allow_scan: bool,
+    cache: &mut SubqueryCache,
+    ctes: &CteEnv,
+) -> Result<Option<Value>, HpqlError> {
+    if !crate::opt::plan_opt_enabled()
+        || !allow_scan
+        || sub.select.len() != 1
+        || sub.limit.is_some()
+        || !has_aggregates(&sub.select)
+    {
+        return Ok(None);
+    }
+    let SelectItem::Expr { expr: agg_expr, .. } = &sub.select[0] else {
+        return Ok(None);
+    };
+    if expr_has_subquery(agg_expr) {
+        return Ok(None);
+    }
+
+    if !cache.decorr_scalars.contains_key(&key) {
+        let Some(plan) = analyze_single_corr_eq(engine, &session.database, sub, ctes) else {
+            cache
+                .decorr_scalars
+                .insert(key, DecorrelatedScalarState::Ineligible);
+            return Ok(None);
+        };
+        if plan.inner_col_indexed {
+            let hits = cache.corr_probe_counts.entry(key).or_insert(0);
+            *hits += 1;
+            if *hits < DECORRELATE_INDEXED_THRESHOLD {
+                return Ok(None);
+            }
+        }
+
+        // Compute the exact empty-group default (e.g. COUNT(*) -> 0, SUM -> NULL, COALESCE(SUM, 0) -> 0).
+        let mut empty_sub_cache = SubqueryCache::default();
+        let mut empty_ctx = AggCtx {
+            engine,
+            session,
+            params,
+            allow_scan,
+            ctes,
+            cache: &mut empty_sub_cache,
+        };
+        let Ok(empty_default) = eval_aggregate_expr(agg_expr, &[], &mut empty_ctx) else {
+            cache
+                .decorr_scalars
+                .insert(key, DecorrelatedScalarState::Ineligible);
+            return Ok(None);
+        };
+
+        // Rewrite into a single uncorrelated GROUP BY query:
+        // GET inner WHERE residual AND inner_col IS NOT NULL GROUP BY inner_col SELECT inner_col, <agg_expr>
+        let mut rewritten = sub.clone();
+        rewritten.filter = Some(combine_not_null_filter(
+            &plan.inner_col,
+            plan.residual_filter,
+        ));
+        rewritten.group_by = vec![Expr::Col(plan.inner_col.clone())];
+        rewritten.grouping = Grouping::Ordinary;
+        rewritten.select = vec![
+            SelectItem::Expr {
+                expr: Expr::Col(plan.inner_col),
+                alias: None,
+            },
+            SelectItem::Expr {
+                expr: agg_expr.clone(),
+                alias: None,
+            },
+        ];
+        rewritten.order_by.clear();
+        rewritten.distinct = false;
+
+        if !is_uncorrelated(engine, &session.database, &rewritten, ctes) {
+            cache
+                .decorr_scalars
+                .insert(key, DecorrelatedScalarState::Ineligible);
+            return Ok(None);
+        }
+
+        let QueryResult::Rows { rows, .. } = engine.exec_get_inner(
+            session, &rewritten, None, params, allow_scan, ctes, None, false,
+        )?
+        else {
+            cache
+                .decorr_scalars
+                .insert(key, DecorrelatedScalarState::Ineligible);
+            return Ok(None);
+        };
+
+        let mut family: Option<u8> = None;
+        let mut values = HashMap::with_capacity(rows.len().min(4096));
+        let mut valid = true;
+        for r in rows {
+            let mut it = r.values.into_iter();
+            let group_key = it.next().unwrap_or(Value::Null);
+            let agg_val = it.next().unwrap_or(Value::Null);
+            if matches!(group_key, Value::Null) {
+                continue;
+            }
+            let f = join::hash_family(&group_key);
+            if f > 9 || family.is_some_and(|prev| prev != f) {
+                valid = false;
+                break;
+            }
+            family = Some(f);
+            charge(64 + heap_bytes(&group_key) + heap_bytes(&agg_val), 1)?;
+            let Some(dv) = DistinctValue::new(group_key) else {
+                valid = false;
+                break;
+            };
+            values.insert(dv, agg_val);
+        }
+        let state = if valid {
+            DecorrelatedScalarState::Ready {
+                outer_expr: plan.outer_expr,
+                family,
+                values,
+                empty_default,
+            }
+        } else {
+            DecorrelatedScalarState::Ineligible
+        };
+        cache.decorr_scalars.insert(key, state);
+    }
+
+    let Some(DecorrelatedScalarState::Ready {
+        outer_expr,
+        family,
+        values,
+        empty_default,
+    }) = cache.decorr_scalars.get(&key)
+    else {
+        return Ok(None);
+    };
+
+    let outer_val = eval_expr(outer_expr, Some(row), params)?;
+    if matches!(outer_val, Value::Null) {
+        return Ok(Some(empty_default.clone()));
+    }
+    let Some(fam) = *family else {
+        return Ok(Some(empty_default.clone()));
+    };
+    if join::hash_family(&outer_val) != fam {
+        return Ok(None);
+    }
+    charge(0, 1)?;
+    let res = DistinctValue::new(outer_val)
+        .and_then(|dv| values.get(&dv))
+        .cloned()
+        .unwrap_or_else(|| empty_default.clone());
+    Ok(Some(res))
 }

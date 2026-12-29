@@ -11,13 +11,14 @@ pub mod opt;
 mod transaction;
 
 pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
+pub use eval::jsonb::Jsonb;
 pub use eval::{Params, RowMap};
 pub use exec::{
     BulkUniqueTracker, CompiledGet, Engine, FtsHit, FtsQueryMode, FtsSearchOptions, ParamLookup,
     PreparedTraverseI64, QueryResult, Session, StreamRow, StreamingBulkBatch,
     statement_has_for_update,
 };
-pub use opt::{VerifyFlags, VerifyScope};
+pub use opt::{VerifyFlags, VerifyScope, reset_zonemap_stats, zonemap_stats};
 
 #[cfg(test)]
 mod tests {

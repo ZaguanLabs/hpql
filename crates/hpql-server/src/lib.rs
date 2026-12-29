@@ -1110,6 +1110,7 @@ const fn error_code(err: &HpqlError) -> u16 {
         HpqlError::Resnapshot => 410,
         HpqlError::ResourceLimit(_) => 413,
         HpqlError::UnindexedQuery { .. } => 422,
+        HpqlError::CommitOutcomeUnknown(_) => 504,
         _ => 500,
     }
 }

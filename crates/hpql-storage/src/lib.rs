@@ -25,7 +25,10 @@ pub use keyspace::{StorageNamespace, describe_storage_key};
 pub use multi_db::{
     DATABASES_DIR, LEGACY_DB_FILE, MultiDbStorage, SYSTEM_DB_FILE, storage_table_db,
 };
-pub use packed::{HeaderFeatures, PackedStorage, inspect_packed_magic};
+pub use packed::{
+    BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary, HeaderFeatures, PackedStorage,
+    PruneStats, ZoneMapVerdict, ZonePredicate, inspect_packed_magic,
+};
 pub use redb_backend::{Durability, RedbStorage};
 pub use vector::FlatVectorIndex;
 
@@ -795,6 +798,38 @@ pub trait ReadView: Send + Sync {
     /// index and data rows must come from the same snapshot.
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
         scan.materialized(self, visitor)
+    }
+
+    /// Walks rows in `scan` while pruning entire data blocks whose persisted
+    /// [`BlockZoneMap`] evaluates `pred` to [`ZoneMapVerdict::AlwaysFalse`]
+    /// before disk I/O and LZ4 decompression. Backends without block zone maps
+    /// transparently fall back to [`Self::walk_rows`].
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        _pred: &ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        self.walk_rows(scan, visitor)?;
+        Ok(PruneStats::default())
+    }
+
+    /// Walks primary data-table blocks in [`BlockReorderer`] priority order for
+    /// `sort_col` (`ASC` / `DESC`), skipping blocks rejected by `pred` or by the
+    /// live Top-N cutoff callback `can_skip_block(&BlockZoneMap)` before I/O and
+    /// LZ4 decompression. Backends without block zone maps fall back to
+    /// [`Self::walk_rows`].
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        _sort_col: usize,
+        _desc: bool,
+        _pred: Option<&ZonePredicate>,
+        _can_skip_block: &mut dyn FnMut(&BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        self.walk_rows(scan, visitor)?;
+        Ok(PruneStats::default())
     }
 
     /// Streams rows whose source key lies in `[scan.start_key, scan.end_key)` in storage order

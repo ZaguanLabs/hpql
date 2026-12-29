@@ -41,6 +41,9 @@ pub enum HpqlError {
     #[error("transaction conflict, retry the transaction")]
     TransactionConflict,
 
+    #[error("commit outcome unknown: {0}")]
+    CommitOutcomeUnknown(String),
+
     #[error("transaction state error: {0}")]
     TransactionState(&'static str),
 

@@ -1,12 +1,14 @@
 //! Shortcuts that can finish before materializing the entire candidate set.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Row, SortOrder, TableDef, Value};
 use hpql_lang::ast::{BinOp, ColRef, Expr, GetQuery, JoinKind, SelectItem};
-use hpql_storage::{RowRangeScan, RowScan};
+use hpql_storage::packed::zonemap::{MAX_ZONEMAP_COLS, str_prefix8_lo};
+use hpql_storage::{BlockZoneMap, ColZoneBounds, RowRangeScan, RowScan, ZonePredicate};
 
 use super::row_codec::IndexedRowView;
 use super::{
@@ -963,7 +965,8 @@ impl Engine {
                 Ok(true)
             })
         };
-        self.walk_candidates(session, tbl, plan, &mut visit)?;
+        let zone_pred = Self::extract_zone_predicate(tbl, alias, filter, params, true);
+        self.walk_candidates(session, tbl, plan, zone_pred.as_ref(), &mut visit)?;
         Ok(count)
     }
 
@@ -1026,16 +1029,47 @@ impl Engine {
         true
     }
 
+    /// Extracts a sound, zero-false-negative [`ZonePredicate`] from `expr` for
+    /// pre-decompression `PackedStorage` block pruning on full-table scans.
+    pub(super) fn extract_zone_predicate(
+        tbl: &TableDef,
+        alias: Option<&str>,
+        expr: &Expr,
+        params: &Params,
+        single_table: bool,
+    ) -> Option<ZonePredicate> {
+        if !crate::opt::plan_opt_enabled() || tbl.has_virtual_generated_columns() {
+            return None;
+        }
+        extract_zone_pred_inner(tbl, alias, expr, params, single_table)
+    }
+
     fn walk_candidates(
         &self,
         session: &Session,
         tbl: &TableDef,
         plan: &AccessPlan,
+        zone_pred: Option<&ZonePredicate>,
         visit: &mut hpql_storage::RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
         let view = session.view(self);
         let data = Self::data_table_name(&session.database, &tbl.name);
-        let mut walk = |index: Option<(&str, &[u8])>| {
+        let mut walk = |index: Option<(&str, &[u8])>| -> Result<(), HpqlError> {
+            if index.is_none()
+                && let Some(pred) = zone_pred
+            {
+                let stats = view.walk_rows_pruned(
+                    RowScan {
+                        data: &data,
+                        index: None,
+                        reverse: false,
+                    },
+                    pred,
+                    visit,
+                )?;
+                crate::opt::record_zonemap_stats(stats);
+                return Ok(());
+            }
             view.walk_rows(
                 RowScan {
                     data: &data,
@@ -1184,7 +1218,10 @@ impl Engine {
         }
         let now = now_micros();
         let mut rows = Vec::new();
-        self.walk_candidates(session, tbl, plan, &mut |_, raw| {
+        let zone_pred = q.filter.as_ref().and_then(|f| {
+            Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, q.joins.is_empty())
+        });
+        self.walk_candidates(session, tbl, plan, zone_pred.as_ref(), &mut |_, raw| {
             let matched = hpql_core::budget::temporary(|| {
                 if !tbl.has_virtual_generated_columns()
                     && let Some(iv) = IndexedRowView::parse(raw)
@@ -1235,6 +1272,416 @@ impl Engine {
             Ok(true)
         })?;
         Ok(Some(rows))
+    }
+
+    /// Late-materialized bounded Top-N execution for unindexed single-table
+    /// `ORDER BY <col> [ASC|DESC] LIMIT k [OFFSET m]` queries.
+    ///
+    /// Maintains an `O(k)` max-heap of `(sort_key, scan_seq, payload)` entries
+    /// and rejects incoming rows against the live `TopNBoundary` by decoding
+    /// ONLY the 1 sort column from `IndexedRowView` (`0x04`/`0x05`). Wide
+    /// `SELECT` columns are hydrated ONLY for the final `<= limit` winning rows
+    /// (skipping `OFFSET` rows completely).
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::items_after_statements
+    )]
+    pub(super) fn try_exec_top_n_scan(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        plan: &AccessPlan,
+        effective_scan: bool,
+        ctes: &super::CteEnv,
+        need_cursor: bool,
+        params: &Params,
+    ) -> Result<Option<Vec<RowMap>>, HpqlError> {
+        const MAX_TOP_N_WINDOW: usize = 4096;
+        const WIDE_ROW_LATE_FETCH_BYTES: usize = 512;
+
+        if !crate::opt::plan_opt_enabled()
+            || !can_stream(q)
+            || q.order_by.len() != 1
+            || tbl.has_virtual_generated_columns()
+            || !matches!(
+                plan,
+                AccessPlan::FullScan
+                    | AccessPlan::IndexScan { .. }
+                    | AccessPlan::IndexMultiScan { .. }
+                    | AccessPlan::PkPrefixScan { .. }
+                    | AccessPlan::PkRangeScan { .. }
+                    | AccessPlan::IndexRangeScan { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let Some(limit) = q.limit else {
+            return Ok(None);
+        };
+        let offset = q.offset.unwrap_or_default();
+        let take = offset
+            .saturating_add(limit)
+            .saturating_add(usize::from(need_cursor));
+        if take > MAX_TOP_N_WINDOW {
+            return Ok(None);
+        }
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let order_item = &q.order_by[0];
+        let Expr::Col(order_col) = &order_item.expr else {
+            return Ok(None);
+        };
+        if !qualifier_matches_table(
+            order_col.qualifier.as_deref(),
+            &tbl.name,
+            q.alias.as_deref(),
+        ) {
+            return Ok(None);
+        }
+        let Some(sort_col_idx) = tbl.resolve_column_index(&order_col.name) else {
+            return Ok(None);
+        };
+        if q.filter.as_ref().is_some_and(expr_has_subquery)
+            || q.select.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            )
+        {
+            return Ok(None);
+        }
+
+        let desc = order_item.order == SortOrder::Desc;
+        let can_late_fetch_by_pk = matches!(
+            plan,
+            AccessPlan::FullScan | AccessPlan::PkPrefixScan { .. } | AccessPlan::PkRangeScan { .. }
+        );
+
+        // Determine if WHERE filter is completely pure/infallible so we can safely check
+        // the live TopNBoundary BEFORE decoding or evaluating filter columns.
+        let mut filter_conjuncts = Vec::new();
+        let filter_is_pure = match &q.filter {
+            None => true,
+            Some(f) => {
+                super::runtime_filter::flatten_and_conjuncts(f, &mut filter_conjuncts);
+                filter_conjuncts
+                    .iter()
+                    .all(|c| super::runtime_filter::is_pure_reorderable_conjunct(c))
+            }
+        };
+
+        // Precompute minimal column subset needed to evaluate WHERE + TTL.
+        let filter_cols: Option<Vec<usize>> = if q.filter.is_some() || tbl.ttl_column.is_some() {
+            let mut cols = Vec::new();
+            let mut complete = true;
+            if let Some(ref ttl) = tbl.ttl_column
+                && let Some(idx) = tbl.resolve_column_index(ttl)
+            {
+                cols.push(idx);
+            }
+            if let Some(f) = &q.filter
+                && !collect_table_col_indices(f, tbl, q.alias.as_deref(), false, &mut cols)
+            {
+                complete = false;
+            }
+            if complete && cols.len() < tbl.columns.len() {
+                Some(cols)
+            } else {
+                None
+            }
+        } else {
+            Some(Vec::new())
+        };
+
+        enum WinnerPayload {
+            InlineRaw(Vec<u8>),
+            PkKey(Vec<u8>),
+        }
+
+        enum TieKey {
+            Seq(u64),
+            Pk(Vec<u8>),
+        }
+
+        struct TopNEntry {
+            sort_val: Value,
+            tie: TieKey,
+            desc: bool,
+            payload: WinnerPayload,
+        }
+
+        impl TopNEntry {
+            #[inline]
+            fn cmp_order(&self, other: &Self) -> Ordering {
+                let ord = crate::eval::compare_values(&self.sort_val, &other.sort_val);
+                let directed = if self.desc { ord.reverse() } else { ord };
+                directed.then_with(|| match (&self.tie, &other.tie) {
+                    (TieKey::Seq(a), TieKey::Seq(b)) => a.cmp(b),
+                    (TieKey::Pk(a), TieKey::Pk(b)) => a.cmp(b),
+                    _ => Ordering::Equal,
+                })
+            }
+
+            #[inline]
+            fn beats_with_tie(&self, cand_val: &Value, cand_pk: Option<&[u8]>) -> bool {
+                let ord = crate::eval::compare_values(cand_val, &self.sort_val);
+                let directed = if self.desc { ord.reverse() } else { ord };
+                match directed {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => match (&self.tie, cand_pk) {
+                        (TieKey::Pk(worst_pk), Some(cpk)) => cpk < worst_pk.as_slice(),
+                        // Monotonic scan sequence is always strictly greater than worst.seq.
+                        _ => false,
+                    },
+                }
+            }
+        }
+
+        impl PartialEq for TopNEntry {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp_order(other) == Ordering::Equal
+            }
+        }
+        impl Eq for TopNEntry {}
+        impl PartialOrd for TopNEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for TopNEntry {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.cmp_order(other)
+            }
+        }
+
+        let now = now_micros();
+        let need_qual = q.alias.is_some();
+        let use_reordered_full_scan = matches!(plan, AccessPlan::FullScan)
+            && sort_col_idx < MAX_ZONEMAP_COLS
+            && filter_is_pure;
+        let zone_pred = q
+            .filter
+            .as_ref()
+            .and_then(|f| Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true));
+        let heap = std::cell::RefCell::new(BinaryHeap::<TopNEntry>::with_capacity(take + 1));
+        let mut seq = 0u64;
+        let mut adaptive = if filter_is_pure && filter_conjuncts.len() >= 2 {
+            Some(super::runtime_filter::AdaptiveFilter::new(
+                &filter_conjuncts,
+            ))
+        } else {
+            None
+        };
+
+        let mut visit_row = |key: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+            charge(32, 1)?;
+            let row_seq = seq;
+            seq = seq.saturating_add(1);
+
+            let maybe_entry: Option<TopNEntry> = hpql_core::budget::temporary(|| {
+                let iv_opt = IndexedRowView::parse(raw);
+
+                let mut eval_ttl_and_filter =
+                    |iv_ref: Option<&IndexedRowView<'_>>| -> Result<bool, HpqlError> {
+                        if q.filter.is_none() && tbl.ttl_column.is_none() {
+                            return Ok(true);
+                        }
+                        let mut frow =
+                            if let (Some(iv), Some(fcols)) = (iv_ref, filter_cols.as_deref()) {
+                                let mut m = RowMap::new();
+                                for &cidx in fcols {
+                                    if let Some(cdef) = tbl.columns.get(cidx) {
+                                        m.insert(cdef.name.clone(), iv.decode_col(cidx)?);
+                                    }
+                                }
+                                m
+                            } else {
+                                decode_row_for_table(tbl, raw)?
+                            };
+                        if Self::is_expired(tbl, &frow, now) {
+                            return Ok(false);
+                        }
+                        if let Some(filter) = &q.filter {
+                            super::attach_rowid_alias(tbl, &mut frow);
+                            if need_qual {
+                                qualify_base_rows(
+                                    std::slice::from_mut(&mut frow),
+                                    &tbl.name,
+                                    q.alias.as_deref(),
+                                    None,
+                                )?;
+                            }
+                            if let Some(af) = adaptive.as_mut() {
+                                return af.eval_row(|cid| {
+                                    self.eval_filter_with_ctes(
+                                        session,
+                                        tbl,
+                                        filter_conjuncts[cid],
+                                        &frow,
+                                        params,
+                                        effective_scan,
+                                        None,
+                                        ctes,
+                                    )
+                                });
+                            }
+                            return self.eval_filter_with_ctes(
+                                session,
+                                tbl,
+                                filter,
+                                &frow,
+                                params,
+                                effective_scan,
+                                None,
+                                ctes,
+                            );
+                        }
+                        Ok(true)
+                    };
+
+                let cand_pk = use_reordered_full_scan.then_some(key);
+                let sort_val = if filter_is_pure {
+                    let sv = if let Some(ref iv) = iv_opt {
+                        iv.decode_col(sort_col_idx)?
+                    } else {
+                        let full = decode_row_for_table(tbl, raw)?;
+                        full.get(&tbl.columns[sort_col_idx].name)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    {
+                        let h = heap.borrow();
+                        if h.len() == take
+                            && let Some(worst) = h.peek()
+                            && !worst.beats_with_tie(&sv, cand_pk)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if !eval_ttl_and_filter(iv_opt.as_ref())? {
+                        return Ok(None);
+                    }
+                    sv
+                } else {
+                    if !eval_ttl_and_filter(iv_opt.as_ref())? {
+                        return Ok(None);
+                    }
+                    let sv = if let Some(ref iv) = iv_opt {
+                        iv.decode_col(sort_col_idx)?
+                    } else {
+                        let full = decode_row_for_table(tbl, raw)?;
+                        full.get(&tbl.columns[sort_col_idx].name)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    {
+                        let h = heap.borrow();
+                        if h.len() == take
+                            && let Some(worst) = h.peek()
+                            && !worst.beats_with_tie(&sv, cand_pk)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    sv
+                };
+
+                let payload = if can_late_fetch_by_pk && raw.len() > WIDE_ROW_LATE_FETCH_BYTES {
+                    WinnerPayload::PkKey(key.to_vec())
+                } else {
+                    WinnerPayload::InlineRaw(raw.to_vec())
+                };
+                let tie = if use_reordered_full_scan {
+                    TieKey::Pk(key.to_vec())
+                } else {
+                    TieKey::Seq(row_seq)
+                };
+                Ok(Some(TopNEntry {
+                    sort_val,
+                    tie,
+                    desc,
+                    payload,
+                }))
+            })?;
+
+            if let Some(entry) = maybe_entry {
+                let mut h = heap.borrow_mut();
+                if h.len() == take {
+                    let _ = h.pop();
+                }
+                charge(64 + super::heap_bytes(&entry.sort_val), 1)?;
+                h.push(entry);
+            }
+            Ok(true)
+        };
+
+        if use_reordered_full_scan {
+            let view = session.view(self);
+            let data = Self::data_table_name(&session.database, &tbl.name);
+            let mut can_skip_block = |zm: &BlockZoneMap| -> bool {
+                let h = heap.borrow();
+                if h.len() < take {
+                    return false;
+                }
+                let Some(worst) = h.peek() else {
+                    return false;
+                };
+                block_strictly_worse_than_cutoff(zm, sort_col_idx, desc, &worst.sort_val)
+            };
+            let stats = view.walk_rows_top_n_ordered(
+                RowScan {
+                    data: &data,
+                    index: None,
+                    reverse: false,
+                },
+                sort_col_idx,
+                desc,
+                zone_pred.as_ref(),
+                &mut can_skip_block,
+                &mut visit_row,
+            )?;
+            crate::opt::record_zonemap_stats(stats);
+        } else {
+            self.walk_candidates(session, tbl, plan, zone_pred.as_ref(), &mut visit_row)?;
+        }
+
+        let mut winners = heap.into_inner().into_sorted_vec();
+        let drop_n = offset.min(winners.len());
+        winners.drain(..drop_n);
+
+        // Late-materialize ONLY the final <= limit (+1 for cursor) winning rows!
+        let needed_cols = compute_needed_table_cols(tbl, q, q.alias.as_deref(), true);
+        let view = session.view(self);
+        let data = Self::data_table_name(&session.database, &tbl.name);
+        let mut out_rows = Vec::with_capacity(winners.len());
+        for entry in winners {
+            let mut row = match entry.payload {
+                WinnerPayload::InlineRaw(raw) => {
+                    decode_selected_or_full(tbl, &raw, needed_cols.as_deref())?
+                }
+                WinnerPayload::PkKey(pk_bytes) => {
+                    let Some(raw) = view.get(&data, &pk_bytes)? else {
+                        continue;
+                    };
+                    decode_selected_or_full(tbl, &raw, needed_cols.as_deref())?
+                }
+            };
+            super::attach_rowid_alias(tbl, &mut row);
+            if need_qual {
+                qualify_base_rows(
+                    std::slice::from_mut(&mut row),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    None,
+                )?;
+            }
+            charge(size_of::<RowMap>() + super::row_bytes(&row), 0)?;
+            out_rows.push(row);
+        }
+        Ok(Some(out_rows))
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1413,14 +1860,30 @@ impl Engine {
                 }
             }
             _ => {
-                view.walk_rows(
-                    RowScan {
-                        data: &data,
-                        index: None,
-                        reverse,
-                    },
-                    &mut visit,
-                )?;
+                let zone_pred = q.filter.as_ref().and_then(|f| {
+                    Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true)
+                });
+                if let Some(pred) = zone_pred {
+                    let stats = view.walk_rows_pruned(
+                        RowScan {
+                            data: &data,
+                            index: None,
+                            reverse,
+                        },
+                        &pred,
+                        &mut visit,
+                    )?;
+                    crate::opt::record_zonemap_stats(stats);
+                } else {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: None,
+                            reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
             }
         }
         Ok(rows)
@@ -1891,17 +2354,349 @@ impl Engine {
                 }
             }
             _ => {
-                view.walk_rows(
-                    RowScan {
-                        data: &data,
-                        index: None,
-                        reverse,
-                    },
-                    &mut visit,
-                )?;
+                let zone_pred = q.filter.as_ref().and_then(|f| {
+                    Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true)
+                });
+                if let Some(pred) = zone_pred {
+                    let stats = view.walk_rows_pruned(
+                        RowScan {
+                            data: &data,
+                            index: None,
+                            reverse,
+                        },
+                        &pred,
+                        &mut visit,
+                    )?;
+                    crate::opt::record_zonemap_stats(stats);
+                } else {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: None,
+                            reverse,
+                        },
+                        &mut visit,
+                    )?;
+                }
             }
         }
         Ok((rows, schemas))
+    }
+}
+
+/// Returns `true` ONLY when every row in `zm` is guaranteed to sort STRICTLY worse
+/// than `worst_val` for `sort_col` (`ASC` / `DESC`), allowing safe pre-decompression
+/// block skipping during Top-N execution without dropping tie-breaking winners.
+fn block_strictly_worse_than_cutoff(
+    zm: &BlockZoneMap,
+    sort_col: usize,
+    desc: bool,
+    worst_val: &Value,
+) -> bool {
+    let Some(c) = zm.col(sort_col) else {
+        return false;
+    };
+    if desc {
+        // DESC: NULL sorts largest/last. If worst_val is NULL, nothing is strictly worse.
+        if matches!(worst_val, Value::Null) {
+            return false;
+        }
+        if !c.has_non_null {
+            return true;
+        }
+        match (&c.bounds, worst_val) {
+            (ColZoneBounds::Int { max, .. }, Value::I64(w) | Value::Timestamp(w)) => *max < *w,
+            (ColZoneBounds::Int { max, .. }, Value::I32(w) | Value::Date(w)) => {
+                *max < i64::from(*w)
+            }
+            (ColZoneBounds::Float { max, .. }, Value::F64(w)) => !w.is_nan() && *max < *w,
+            (ColZoneBounds::StrPrefix { max, .. }, Value::Str(w)) => {
+                *max < str_prefix8_lo(w.as_bytes())
+            }
+            _ => false,
+        }
+    } else {
+        // ASC: NULL sorts smallest. If block has any NULL, it cannot be strictly worse.
+        if c.has_null || !c.has_non_null {
+            return false;
+        }
+        match (&c.bounds, worst_val) {
+            (ColZoneBounds::Int { min, .. }, Value::I64(w) | Value::Timestamp(w)) => *min > *w,
+            (ColZoneBounds::Int { min, .. }, Value::I32(w) | Value::Date(w)) => {
+                *min > i64::from(*w)
+            }
+            (ColZoneBounds::Float { min, .. }, Value::F64(w)) => !w.is_nan() && *min > *w,
+            (ColZoneBounds::StrPrefix { min, .. }, Value::Str(w)) => {
+                *min > str_prefix8_lo(w.as_bytes())
+            }
+            _ => false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_zone_pred_inner(
+    tbl: &TableDef,
+    alias: Option<&str>,
+    expr: &Expr,
+    params: &Params,
+    single_table: bool,
+) -> Option<ZonePredicate> {
+    let resolve_col_for_zm = |c: &ColRef| -> Option<(usize, &ColumnType)> {
+        if !single_table && c.qualifier.is_none() {
+            return None;
+        }
+        if !qualifier_matches_table(c.qualifier.as_deref(), &tbl.name, alias) {
+            return None;
+        }
+        let idx = tbl.resolve_column_index(&c.name)?;
+        if idx >= MAX_ZONEMAP_COLS {
+            return None;
+        }
+        let cdef = tbl.columns.get(idx)?;
+        if cdef.is_virtual_generated() {
+            return None;
+        }
+        Some((idx, &cdef.col_type))
+    };
+
+    match expr {
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            let Expr::Col(c) = inner.as_ref() else {
+                return None;
+            };
+            let (col, _) = resolve_col_for_zm(c)?;
+            Some(if *negated {
+                ZonePredicate::IsNotNull { col }
+            } else {
+                ZonePredicate::IsNull { col }
+            })
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            let l = extract_zone_pred_inner(tbl, alias, left, params, single_table);
+            let r = extract_zone_pred_inner(tbl, alias, right, params, single_table);
+            match (l, r) {
+                (Some(a), Some(b)) => Some(ZonePredicate::And(vec![a, b])),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Or,
+            right,
+        } => {
+            let l = extract_zone_pred_inner(tbl, alias, left, params, single_table)?;
+            let r = extract_zone_pred_inner(tbl, alias, right, params, single_table)?;
+            Some(ZonePredicate::Or(vec![l, r]))
+        }
+        Expr::InList {
+            expr: inner,
+            list,
+            negated: false,
+        } if !list.is_empty() && list.len() <= 64 => {
+            let Expr::Col(c) = inner.as_ref() else {
+                return None;
+            };
+            let (col, ctype) = resolve_col_for_zm(c)?;
+            let mut branches = Vec::with_capacity(list.len());
+            for item in list {
+                let val = super::eval_expr(item, None, params).ok()?;
+                if matches!(val, Value::Null) {
+                    continue;
+                }
+                branches.push(make_cmp_zone_pred(col, ctype, BinOp::Eq, &val)?);
+            }
+            if branches.is_empty() {
+                None
+            } else if branches.len() == 1 {
+                branches.pop()
+            } else {
+                Some(ZonePredicate::Or(branches))
+            }
+        }
+        Expr::Binary { left, op, right } => {
+            let (col, ctype, eff_op, rhs_expr) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Col(c), rhs) => {
+                    let (idx, ct) = resolve_col_for_zm(c)?;
+                    (idx, ct, *op, rhs)
+                }
+                (lhs, Expr::Col(c)) => {
+                    let flipped = match op {
+                        BinOp::Eq => BinOp::Eq,
+                        BinOp::Lt => BinOp::Gt,
+                        BinOp::LtEq => BinOp::GtEq,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::GtEq => BinOp::LtEq,
+                        _ => return None,
+                    };
+                    let (idx, ct) = resolve_col_for_zm(c)?;
+                    (idx, ct, flipped, lhs)
+                }
+                _ => return None,
+            };
+            if !matches!(
+                rhs_expr,
+                Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Param(_)
+            ) {
+                return None;
+            }
+            let val = super::eval_expr(rhs_expr, None, params).ok()?;
+            make_cmp_zone_pred(col, ctype, eff_op, &val)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn make_cmp_zone_pred(
+    col: usize,
+    ctype: &ColumnType,
+    op: BinOp,
+    val: &Value,
+) -> Option<ZonePredicate> {
+    match ctype {
+        ColumnType::I16
+        | ColumnType::U32
+        | ColumnType::I32
+        | ColumnType::I64
+        | ColumnType::Date
+        | ColumnType::Timestamp
+        | ColumnType::Bool => {
+            let iv = match (ctype, val) {
+                (
+                    ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
+                    Value::I32(n),
+                )
+                | (ColumnType::Date, Value::Date(n)) => i64::from(*n),
+                (
+                    ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
+                    Value::I64(n),
+                )
+                | (ColumnType::Timestamp, Value::Timestamp(n)) => *n,
+                (ColumnType::Bool, Value::Bool(b)) => i64::from(*b),
+                _ => return None,
+            };
+            match op {
+                BinOp::Eq => Some(ZonePredicate::IntEq { col, val: iv }),
+                BinOp::Gt => Some(ZonePredicate::IntRange {
+                    col,
+                    lo: Some((iv, false)),
+                    hi: None,
+                }),
+                BinOp::GtEq => Some(ZonePredicate::IntRange {
+                    col,
+                    lo: Some((iv, true)),
+                    hi: None,
+                }),
+                BinOp::Lt => Some(ZonePredicate::IntRange {
+                    col,
+                    lo: None,
+                    hi: Some((iv, false)),
+                }),
+                BinOp::LtEq => Some(ZonePredicate::IntRange {
+                    col,
+                    lo: None,
+                    hi: Some((iv, true)),
+                }),
+                _ => None,
+            }
+        }
+        ColumnType::F64 => {
+            let fv = match val {
+                Value::F64(f) if f.is_finite() => *f,
+                Value::I32(n) => f64::from(*n),
+                _ => return None,
+            };
+            match op {
+                BinOp::Eq => Some(ZonePredicate::FloatRange {
+                    col,
+                    lo: Some((fv, true)),
+                    hi: Some((fv, true)),
+                }),
+                BinOp::Gt => Some(ZonePredicate::FloatRange {
+                    col,
+                    lo: Some((fv, false)),
+                    hi: None,
+                }),
+                BinOp::GtEq => Some(ZonePredicate::FloatRange {
+                    col,
+                    lo: Some((fv, true)),
+                    hi: None,
+                }),
+                BinOp::Lt => Some(ZonePredicate::FloatRange {
+                    col,
+                    lo: None,
+                    hi: Some((fv, false)),
+                }),
+                BinOp::LtEq => Some(ZonePredicate::FloatRange {
+                    col,
+                    lo: None,
+                    hi: Some((fv, true)),
+                }),
+                _ => None,
+            }
+        }
+        ColumnType::Str { .. }
+        | ColumnType::Char(_)
+        | ColumnType::MediumText
+        | ColumnType::LongText
+        | ColumnType::Enum(_) => {
+            let Value::Str(s) = val else {
+                return None;
+            };
+            match op {
+                BinOp::Eq => Some(ZonePredicate::StrRange {
+                    col,
+                    lo: Some((s.as_bytes().to_vec(), true)),
+                    hi: Some((s.as_bytes().to_vec(), true)),
+                }),
+                BinOp::Gt => Some(ZonePredicate::StrRange {
+                    col,
+                    lo: Some((s.as_bytes().to_vec(), false)),
+                    hi: None,
+                }),
+                BinOp::GtEq => Some(ZonePredicate::StrRange {
+                    col,
+                    lo: Some((s.as_bytes().to_vec(), true)),
+                    hi: None,
+                }),
+                BinOp::Lt => Some(ZonePredicate::StrRange {
+                    col,
+                    lo: None,
+                    hi: Some((s.as_bytes().to_vec(), false)),
+                }),
+                BinOp::LtEq => Some(ZonePredicate::StrRange {
+                    col,
+                    lo: None,
+                    hi: Some((s.as_bytes().to_vec(), true)),
+                }),
+                BinOp::StartsWith => Some(ZonePredicate::StrPrefix {
+                    col,
+                    prefix: s.as_bytes().to_vec(),
+                }),
+                BinOp::Like if !crate::eval::is_sqlite_mode() => {
+                    let prefix_end = s
+                        .as_bytes()
+                        .iter()
+                        .position(|&b| b == b'%' || b == b'_')
+                        .unwrap_or(s.len());
+                    (prefix_end > 0).then(|| ZonePredicate::StrPrefix {
+                        col,
+                        prefix: s.as_bytes()[..prefix_end].to_vec(),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

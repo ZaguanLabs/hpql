@@ -4,7 +4,8 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::HpqlError;
 
@@ -24,6 +25,13 @@ impl QueryLimits {
         }
     }
 
+    /// Creates an unbounded memory/work budget suitable for enforcing only a
+    /// cooperative deadline or cancellation token on embedded queries.
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self::new(usize::MAX / 2, usize::MAX / 4, usize::MAX / 4)
+    }
+
     pub fn start(&self) -> Budget {
         Budget {
             limits: self.clone(),
@@ -32,6 +40,10 @@ impl QueryLimits {
             retained: 0,
             work: 0,
             failure: None,
+            deadline: None,
+            cancelled: None,
+            interrupt_tick: 0,
+            suppress_interrupts: 0,
         }
     }
 }
@@ -44,6 +56,10 @@ pub struct Budget {
     retained: usize,
     work: usize,
     failure: Option<&'static str>,
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+    interrupt_tick: u8,
+    suppress_interrupts: u16,
 }
 
 impl Drop for Budget {
@@ -74,7 +90,92 @@ impl Drop for Scope {
     }
 }
 
+/// RAII guard that defers cooperative deadline and cancellation interrupts
+/// across irreversible commit/WAL-sync phases on the active thread-local budget.
+#[derive(Debug)]
+pub struct SuppressInterrupts {
+    active: bool,
+}
+
+impl Drop for SuppressInterrupts {
+    fn drop(&mut self) {
+        if self.active {
+            CURRENT.with_borrow_mut(|current| {
+                if let Some(budget) = current {
+                    budget.suppress_interrupts = budget.suppress_interrupts.saturating_sub(1);
+                }
+            });
+        }
+    }
+}
+
+/// Temporarily suppresses cooperative deadline/cancellation checks on the current
+/// thread until the returned guard is dropped.
+///
+/// Memory and work limits remain enforced; only deadline/cancellation interrupts
+/// are deferred so irreversible commit writes are never abandoned mid-flight.
+#[inline]
+#[must_use]
+pub fn suppress_interrupts() -> SuppressInterrupts {
+    let active = CURRENT.with_borrow_mut(|current| {
+        if let Some(budget) = current {
+            budget.suppress_interrupts = budget.suppress_interrupts.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    });
+    SuppressInterrupts { active }
+}
+
+/// Throttled cooperative interrupt check (no-op outside an active budget).
+#[inline]
+pub fn check_interrupt() -> Result<(), HpqlError> {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(budget) = current
+            && let Err(reason) = budget.poll_interrupt_throttled()
+        {
+            budget.failure = Some(reason);
+            return Err(HpqlError::ResourceLimit(reason.into()));
+        }
+        Ok(())
+    })
+}
+
 impl Budget {
+    /// Attaches a monotonic wall-clock deadline checked cooperatively every 256 charges.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Attaches a relative timeout from now checked cooperatively every 256 charges.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Instant::now().checked_add(timeout);
+        self
+    }
+
+    /// Attaches an external cancellation flag checked cooperatively every 256 charges.
+    #[must_use]
+    pub fn with_cancel(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    /// Updates or clears the deadline on an existing transaction budget.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+        self.interrupt_tick = 0;
+    }
+
+    /// Updates or clears the external cancellation flag on an existing budget.
+    pub fn set_cancel(&mut self, cancelled: Option<Arc<AtomicBool>>) {
+        self.cancelled = cancelled;
+        self.interrupt_tick = 0;
+    }
+
     /// Returns ownership so a transaction keeps its reservations between calls.
     pub fn run<T>(
         self,
@@ -83,8 +184,21 @@ impl Budget {
         let _scope = Scope(CURRENT.replace(Some(self)));
         let result = execute();
         // Some optimizer probes intentionally disregard ordinary evaluation errors.
-        // Never allow them to suppress an exhausted budget.
-        let result = charge(0, 0).and(result);
+        // Never allow them to suppress an exhausted budget or pending interrupt.
+        let result = CURRENT
+            .with_borrow_mut(|current| {
+                if let Some(budget) = current {
+                    if let Some(reason) = budget.failure {
+                        return Err(HpqlError::ResourceLimit(reason.into()));
+                    }
+                    if let Err(reason) = budget.check_interrupt_now() {
+                        budget.failure = Some(reason);
+                        return Err(HpqlError::ResourceLimit(reason.into()));
+                    }
+                }
+                Ok(())
+            })
+            .and(result);
         (CURRENT.take().expect("active query budget"), result)
     }
 
@@ -99,12 +213,44 @@ impl Budget {
         self.reserved = self.retained;
         self.work = 0;
         self.failure = None;
+        self.interrupt_tick = 0;
+    }
+
+    #[inline]
+    fn check_interrupt_now(&self) -> Result<(), &'static str> {
+        if self.suppress_interrupts != 0 {
+            return Ok(());
+        }
+        if let Some(ref flag) = self.cancelled
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err("query cancelled");
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err("query deadline exceeded");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn poll_interrupt_throttled(&mut self) -> Result<(), &'static str> {
+        // Fast path: 255 out of 256 charges only execute one wrapping u8 add + branch,
+        // avoiding vDSO `Instant::now()` and atomic reads inside tight scan loops.
+        let tick = self.interrupt_tick;
+        self.interrupt_tick = tick.wrapping_add(1);
+        if tick == 0 {
+            return self.check_interrupt_now();
+        }
+        Ok(())
     }
 
     fn debit(&mut self, bytes: usize, work: usize) -> Result<(), &'static str> {
         if let Some(reason) = self.failure {
             return Err(reason);
         }
+        self.poll_interrupt_throttled()?;
         if work > self.limits.work - self.work {
             return Err("query work limit exceeded");
         }
@@ -136,7 +282,8 @@ pub fn limit_kind(reason: &str) -> &'static str {
     match reason {
         "query work limit exceeded" => "work",
         "query memory limit exceeded" | "shared query memory limit exceeded" => "memory",
-        "search deadline exceeded" => "deadline",
+        "search deadline exceeded" | "query deadline exceeded" => "deadline",
+        "query cancelled" => "cancelled",
         _ if reason.contains("frame limit") => "frame",
         _ => "other",
     }
@@ -289,5 +436,43 @@ mod tests {
         drop(first);
         pool.start().run(|| charge(10, 4)).1.unwrap();
         charge(usize::MAX, usize::MAX).unwrap();
+    }
+
+    #[test]
+    fn throttled_cancellation_and_suppress_guard_work() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget = QueryLimits::unlimited()
+            .start()
+            .with_cancel(Arc::clone(&cancel));
+        let (_, res) = budget.run(|| {
+            // Initial charge passes while cancel is false.
+            charge(8, 1)?;
+            // Trigger cancel while inside SuppressInterrupts: must NOT abort until dropped.
+            {
+                let _guard = suppress_interrupts();
+                cancel.store(true, Ordering::Relaxed);
+                for _ in 0..300 {
+                    charge(8, 1)?;
+                }
+            }
+            // Once the guard drops, throttled checking triggers within <= 256 charges.
+            for _ in 0..300 {
+                charge(8, 1)?;
+            }
+            Ok(())
+        });
+        let err = res.expect_err("expected query cancellation after suppress guard dropped");
+        assert_eq!(err.limit_kind(), Some("cancelled"));
+    }
+
+    #[test]
+    fn expired_deadline_fails_closed_with_deadline_kind() {
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or_else(Instant::now);
+        let budget = QueryLimits::unlimited().start().with_deadline(past);
+        let (_, res) = budget.run(|| charge(8, 1));
+        let err = res.expect_err("expected expired deadline error");
+        assert_eq!(err.limit_kind(), Some("deadline"));
     }
 }

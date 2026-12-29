@@ -4782,59 +4782,76 @@ impl Engine {
                 let mut last_pk_val: Option<Value> = None;
                 let mut has_more = false;
                 if limit != Some(0) {
-                    view.walk_rows(
-                        RowScan {
-                            data: &data_tbl,
-                            index: None,
-                            reverse,
-                        },
-                        &mut |_, raw| {
-                            if let Some(iv) = IndexedRowView::parse(raw) {
-                                if !matches_preds_indexed(&preds, &iv)? {
-                                    return Ok(true);
-                                }
-                                if skip > 0 {
-                                    skip -= 1;
-                                    return Ok(true);
-                                }
-                                if let Some(lim) = limit
-                                    && out_rows.len() == lim
-                                {
-                                    has_more = true;
-                                    return Ok(false);
-                                }
-                                if limit.is_some() {
-                                    last_pk_val = Some(iv.decode_col(pk_idx)?);
-                                }
-                                let values = iv.decode_selected(&proj.indices)?;
-                                charge_row_mem(&values)?;
-                                out_rows.push(Row { values });
-                                Ok(out_rows.len() < want)
-                            } else {
-                                let vals = decode_positional_for_table(tbl, raw)?;
-                                if !matches_preds_slice(&preds, &vals)? {
-                                    return Ok(true);
-                                }
-                                if skip > 0 {
-                                    skip -= 1;
-                                    return Ok(true);
-                                }
-                                if let Some(lim) = limit
-                                    && out_rows.len() == lim
-                                {
-                                    has_more = true;
-                                    return Ok(false);
-                                }
-                                if limit.is_some() {
-                                    last_pk_val = vals.get(pk_idx).cloned();
-                                }
-                                let row = proj.project(vals);
-                                charge_row_mem(&row.values)?;
-                                out_rows.push(row);
-                                Ok(out_rows.len() < want)
+                    let zone_pred = q.filter.as_ref().and_then(|f| {
+                        Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true)
+                    });
+                    let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !matches_preds_indexed(&preds, &iv)? {
+                                return Ok(true);
                             }
-                        },
-                    )?;
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = Some(iv.decode_col(pk_idx)?);
+                            }
+                            let values = iv.decode_selected(&proj.indices)?;
+                            charge_row_mem(&values)?;
+                            out_rows.push(Row { values });
+                            Ok(out_rows.len() < want)
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !matches_preds_slice(&preds, &vals)? {
+                                return Ok(true);
+                            }
+                            if skip > 0 {
+                                skip -= 1;
+                                return Ok(true);
+                            }
+                            if let Some(lim) = limit
+                                && out_rows.len() == lim
+                            {
+                                has_more = true;
+                                return Ok(false);
+                            }
+                            if limit.is_some() {
+                                last_pk_val = vals.get(pk_idx).cloned();
+                            }
+                            let row = proj.project(vals);
+                            charge_row_mem(&row.values)?;
+                            out_rows.push(row);
+                            Ok(out_rows.len() < want)
+                        }
+                    };
+                    if let Some(ref pred) = zone_pred {
+                        let stats = view.walk_rows_pruned(
+                            RowScan {
+                                data: &data_tbl,
+                                index: None,
+                                reverse,
+                            },
+                            pred,
+                            &mut visit,
+                        )?;
+                        crate::opt::record_zonemap_stats(stats);
+                    } else {
+                        view.walk_rows(
+                            RowScan {
+                                data: &data_tbl,
+                                index: None,
+                                reverse,
+                            },
+                            &mut visit,
+                        )?;
+                    }
                 }
                 let next_cursor = if has_more {
                     last_pk_val.as_ref().map(format_cursor_value)
@@ -4848,6 +4865,14 @@ impl Engine {
                     affected: 0,
                     last_insert_id: None,
                 }));
+            }
+            // Yield unindexed single-column Top-N queries (or forced external spill tests)
+            // to the Late-Materialized Top-N Heap + BlockReorderer / spill path instead of
+            // decoding and sorting all N rows in memory.
+            if (crate::opt::plan_opt_enabled() && limit.is_some() && order.len() == 1)
+                || crate::opt::force_external_spill()
+            {
+                return Ok(None);
             }
         }
 
@@ -4967,21 +4992,38 @@ impl Engine {
                 )?;
             }
             AccessPlan::FullScan => {
-                view.walk_rows(
-                    RowScan {
-                        data: &data_tbl,
-                        index: None,
-                        reverse: false,
-                    },
-                    &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if matches_preds_slice(&preds, &vals)? {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
-                        }
-                        Ok(true)
-                    },
-                )?;
+                let zone_pred = q.filter.as_ref().and_then(|f| {
+                    Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true)
+                });
+                let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+                    let vals = decode_positional_for_table(tbl, raw)?;
+                    if matches_preds_slice(&preds, &vals)? {
+                        charge(size_of::<Vec<Value>>(), 0)?;
+                        matched.push(vals);
+                    }
+                    Ok(true)
+                };
+                if let Some(ref pred) = zone_pred {
+                    let stats = view.walk_rows_pruned(
+                        RowScan {
+                            data: &data_tbl,
+                            index: None,
+                            reverse: false,
+                        },
+                        pred,
+                        &mut visit,
+                    )?;
+                    crate::opt::record_zonemap_stats(stats);
+                } else {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data_tbl,
+                            index: None,
+                            reverse: false,
+                        },
+                        &mut visit,
+                    )?;
+                }
             }
             _ => unreachable!(),
         }

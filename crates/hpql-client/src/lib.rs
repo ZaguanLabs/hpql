@@ -157,6 +157,7 @@ fn decode_server_error(err: ErrorResponse) -> HpqlError {
             hint: err.message,
         },
         500 => HpqlError::Storage(err.message),
+        504 => HpqlError::CommitOutcomeUnknown(err.message),
         _ => HpqlError::Wire(err.message),
     }
 }

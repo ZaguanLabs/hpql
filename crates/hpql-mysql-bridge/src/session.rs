@@ -1433,6 +1433,7 @@ fn hpql_err_code_and_state(err: &HpqlError) -> (u16, &'static str) {
         HpqlError::InvalidIdentifier(_) => (1103, "42000"),
         HpqlError::TypeMismatch { .. } => (1366, "HY000"),
         HpqlError::TransactionConflict => (1213, "40001"),
+        HpqlError::CommitOutcomeUnknown(_) => (1180, "HY000"),
         HpqlError::ResourceLimit(_) => (1226, "42000"),
         HpqlError::Storage(s) if s.contains("conflict") => (1062, "23000"),
         HpqlError::Storage(s) if s.contains("does not exist") => (1146, "42S02"),

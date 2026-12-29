@@ -103,7 +103,7 @@ pub const JSON_EACH_COLUMNS: [&str; 8] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PathSeg {
+pub(super) enum PathSeg {
     Field(String),
     Index(usize),
     FromEnd(usize),
@@ -275,6 +275,11 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
         Value::Null => Ok(Value::Null),
         Value::Json(s) | Value::Str(s) => {
             charge(s.len(), 1 + s.len() / 64)?;
+            if crate::opt::plan_opt_enabled()
+                && matches!(stream_scan_json(s, &[]), StreamScan::Matched(_))
+            {
+                return Ok(Value::I64(1));
+            }
             let valid = serde_json::from_str::<JsonValue>(s).is_ok();
             Ok(Value::I64(i64::from(valid)))
         }
@@ -288,6 +293,34 @@ fn eval_json_extract(args: &[Value]) -> Result<Value, HpqlError> {
             offset: 0,
             message: "json_extract() expects at least 2 arguments".to_owned(),
         });
+    }
+    if args.len() == 2
+        && crate::opt::plan_opt_enabled()
+        && let Value::Json(raw) | Value::Str(raw) = &args[0]
+        && !scoped_json_cache_active()
+    {
+        let Some(raw_path) = expect_path_str(&args[1])? else {
+            // Still validate JSON input on NULL path? SQLite returns NULL directly once
+            // JSON is validated; check validity via streaming scanner first.
+            charge(raw.len(), 1 + raw.len() / 64)?;
+            if matches!(stream_scan_json(raw, &[]), StreamScan::Matched(_)) {
+                return Ok(Value::Null);
+            }
+            let _ = parse_json_input(&args[0])?;
+            return Ok(Value::Null);
+        };
+        let segs = parse_path(raw_path)?;
+        if segs
+            .iter()
+            .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(_)))
+        {
+            charge(raw.len(), 1 + raw.len() / 64)?;
+            match stream_scan_json(raw, &segs) {
+                StreamScan::Matched(span) => return decode_json_slice(&raw[span.start..span.end]),
+                StreamScan::NotFound => return Ok(Value::Null),
+                StreamScan::Fallback => {}
+            }
+        }
     }
     let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
@@ -325,6 +358,39 @@ fn eval_json_type(args: &[Value]) -> Result<Value, HpqlError> {
             message: "json_type() expects 1 or 2 arguments".to_owned(),
         });
     }
+    if crate::opt::plan_opt_enabled()
+        && let Value::Json(raw) | Value::Str(raw) = &args[0]
+        && !scoped_json_cache_active()
+    {
+        let segs = if let Some(path_arg) = args.get(1) {
+            let Some(raw_path) = expect_path_str(path_arg)? else {
+                charge(raw.len(), 1 + raw.len() / 64)?;
+                if matches!(stream_scan_json(raw, &[]), StreamScan::Matched(_)) {
+                    return Ok(Value::Null);
+                }
+                let _ = parse_json_input(&args[0])?;
+                return Ok(Value::Null);
+            };
+            parse_path(raw_path)?
+        } else {
+            Vec::new()
+        };
+        if segs
+            .iter()
+            .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(_)))
+        {
+            charge(raw.len(), 1 + raw.len() / 64)?;
+            match stream_scan_json(raw, &segs) {
+                StreamScan::Matched(span) => {
+                    if let Some(name) = json_slice_type_name(&raw[span.start..span.end]) {
+                        return Ok(Value::Str(name.to_owned()));
+                    }
+                }
+                StreamScan::NotFound => return Ok(Value::Null),
+                StreamScan::Fallback => {}
+            }
+        }
+    }
     let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
     };
@@ -349,6 +415,39 @@ fn eval_json_array_length(args: &[Value]) -> Result<Value, HpqlError> {
             offset: 0,
             message: "json_array_length() expects 1 or 2 arguments".to_owned(),
         });
+    }
+    if crate::opt::plan_opt_enabled()
+        && let Value::Json(raw) | Value::Str(raw) = &args[0]
+        && !scoped_json_cache_active()
+    {
+        let segs = if let Some(path_arg) = args.get(1) {
+            let Some(raw_path) = expect_path_str(path_arg)? else {
+                charge(raw.len(), 1 + raw.len() / 64)?;
+                if matches!(stream_scan_json(raw, &[]), StreamScan::Matched(_)) {
+                    return Ok(Value::Null);
+                }
+                let _ = parse_json_input(&args[0])?;
+                return Ok(Value::Null);
+            };
+            parse_path(raw_path)?
+        } else {
+            Vec::new()
+        };
+        if segs
+            .iter()
+            .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(_)))
+        {
+            charge(raw.len(), 1 + raw.len() / 64)?;
+            match stream_scan_json(raw, &segs) {
+                StreamScan::Matched(span) => {
+                    if let Some(len) = json_slice_array_len(&raw[span.start..span.end]) {
+                        return Ok(Value::I64(i64::try_from(len).unwrap_or(i64::MAX)));
+                    }
+                }
+                StreamScan::NotFound => return Ok(Value::Null),
+                StreamScan::Fallback => {}
+            }
+        }
     }
     let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
@@ -562,7 +661,7 @@ fn expect_path_str(v: &Value) -> Result<Option<&str>, HpqlError> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
+pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
     let bytes = path.as_bytes();
     if bytes.first() != Some(&b'$') {
         return Err(HpqlError::Syntax {
@@ -953,4 +1052,469 @@ pub(crate) fn serialize_json_value(v: &JsonValue) -> Result<Value, HpqlError> {
         .map_err(|e| HpqlError::Storage(format!("JSON serialization failed: {e}")))?;
     charge(serialized.len(), 1)?;
     Ok(Value::Json(serialized))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-DOM single-pass validating streaming JSON scanner
+// ---------------------------------------------------------------------------
+
+const MAX_STREAM_JSON_DEPTH: usize = 96;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteSpan {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamScan {
+    Matched(ByteSpan),
+    NotFound,
+    /// Encountered malformed JSON, `\uXXXX` escapes, deep nesting, or extreme
+    /// exponents; caller falls back to `serde_json` for identical semantics.
+    Fallback,
+}
+
+#[inline]
+fn scoped_json_cache_active() -> bool {
+    SCOPED_JSON_CACHE.with(|c| c.borrow().is_some())
+}
+
+struct JsonStreamScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonStreamScanner<'a> {
+    #[inline]
+    const fn new(raw: &'a str) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    /// Scans and validates a JSON string literal `"..."`. Returns `Some((inner_start, inner_end, has_escape))`.
+    /// Falls back on `\uXXXX` escapes so `serde_json` performs strict UTF-16 surrogate checks.
+    #[inline]
+    fn scan_string(&mut self) -> Option<(usize, usize, bool)> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let inner_start = self.pos;
+        let mut has_escape = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let inner_end = self.pos;
+                self.pos += 1;
+                return Some((inner_start, inner_end, has_escape));
+            }
+            if b == b'\\' {
+                has_escape = true;
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.pos += 1,
+                    // Delegate `\uXXXX` (including surrogate pair validation) to serde_json.
+                    _ => return None,
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return None;
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    /// Scans and validates an RFC 8259 JSON number. Falls back on extreme exponents
+    /// (`> 3` exponent digits) or oversized integer literals so `serde_json` handles range errors.
+    fn scan_number(&mut self) -> Option<()> {
+        let len = self.bytes.len();
+        if self.pos < len && self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        let first = *self.bytes.get(self.pos)?;
+        if first == b'0' {
+            self.pos += 1;
+        } else if first.is_ascii_digit() {
+            self.pos += 1;
+            let int_start = self.pos;
+            while self.pos < len && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos - int_start > 17 {
+                // Near/beyond i64::MAX: delegate exact overflow semantics to serde_json.
+                return None;
+            }
+        } else {
+            return None;
+        }
+        if self.pos < len && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < len && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if self.pos < len && matches!(self.bytes[self.pos], b'e' | b'E') {
+            self.pos += 1;
+            if self.pos < len && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < len && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            let exp_digits = self.pos - exp_start;
+            if exp_digits == 0 || exp_digits > 2 {
+                // Delegate large exponents (e.g. 1e400 overflow) to serde_json.
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Validates a single JSON value while descending along `segs` (if `active`).
+    /// Returns `Some(found_span)` if the value is valid RFC 8259 JSON, or `None` to fall back.
+    #[allow(clippy::too_many_lines, clippy::option_option)]
+    fn scan_value(
+        &mut self,
+        segs: &[PathSeg],
+        active: bool,
+        depth: usize,
+    ) -> Option<Option<ByteSpan>> {
+        if depth > MAX_STREAM_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        let start = self.pos;
+        let first = *self.bytes.get(self.pos)?;
+        let record_self = active && segs.is_empty();
+        let mut found: Option<ByteSpan> = None;
+
+        match first {
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                let target_field = if active {
+                    match segs.first() {
+                        Some(PathSeg::Field(name)) => Some(name.as_bytes()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        self.skip_ws();
+                        let (kstart, kend, has_esc) = self.scan_string()?;
+                        let key_matches = if let Some(target) = target_field {
+                            if has_esc {
+                                return None;
+                            }
+                            &self.bytes[kstart..kend] == target
+                        } else {
+                            false
+                        };
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return None;
+                        }
+                        self.pos += 1;
+                        let child_res = if key_matches {
+                            self.scan_value(&segs[1..], true, depth + 1)?
+                        } else {
+                            self.scan_value(&[], false, depth + 1)?
+                        };
+                        if key_matches {
+                            // Keep last matching key's result to match `serde_json::Map` semantics.
+                            found = child_res;
+                        }
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b'}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                let target_idx = if active {
+                    match segs.first() {
+                        Some(PathSeg::Index(idx)) => Some(*idx),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                } else {
+                    let mut idx = 0usize;
+                    loop {
+                        let elem_matches = target_idx == Some(idx);
+                        let child_res = if elem_matches {
+                            self.scan_value(&segs[1..], true, depth + 1)?
+                        } else {
+                            self.scan_value(&[], false, depth + 1)?
+                        };
+                        if elem_matches {
+                            found = child_res;
+                        }
+                        idx += 1;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b']') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            b'"' => {
+                self.scan_string()?;
+            }
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) != Some(b"true") {
+                    return None;
+                }
+                self.pos += 4;
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) != Some(b"false") {
+                    return None;
+                }
+                self.pos += 5;
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) != Some(b"null") {
+                    return None;
+                }
+                self.pos += 4;
+            }
+            b'-' | b'0'..=b'9' => {
+                self.scan_number()?;
+            }
+            _ => return None,
+        }
+
+        if record_self {
+            found = Some(ByteSpan {
+                start,
+                end: self.pos,
+            });
+        }
+        Some(found)
+    }
+}
+
+fn stream_scan_json(raw: &str, segs: &[PathSeg]) -> StreamScan {
+    let mut scanner = JsonStreamScanner::new(raw);
+    let Some(found) = scanner.scan_value(segs, true, 0) else {
+        return StreamScan::Fallback;
+    };
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return StreamScan::Fallback;
+    }
+    match found {
+        Some(span) => StreamScan::Matched(span),
+        None => StreamScan::NotFound,
+    }
+}
+
+fn decode_json_slice(slice: &str) -> Result<Value, HpqlError> {
+    let bytes = slice.as_bytes();
+    match bytes.first().copied() {
+        Some(b'n') => Ok(Value::Null),
+        Some(b't') => Ok(Value::Bool(true)),
+        Some(b'f') => Ok(Value::Bool(false)),
+        Some(b'"') => {
+            let inner = &slice[1..slice.len() - 1];
+            if !inner.as_bytes().contains(&b'\\') {
+                charge(inner.len(), 0)?;
+                return Ok(Value::Str(inner.to_owned()));
+            }
+            let parsed: String =
+                serde_json::from_str(slice).map_err(|e| HpqlError::TypeMismatch {
+                    expected: "valid JSON".to_owned(),
+                    actual: format!("malformed JSON: {e}"),
+                })?;
+            charge(parsed.len(), 0)?;
+            Ok(Value::Str(parsed))
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            if !bytes.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'))
+                && let Ok(i) = slice.parse::<i64>()
+            {
+                return Ok(Value::I64(i));
+            }
+            if let Ok(f) = slice.parse::<f64>()
+                && f.is_finite()
+            {
+                return Ok(Value::F64(f));
+            }
+            let jv: JsonValue =
+                serde_json::from_str(slice).map_err(|e| HpqlError::TypeMismatch {
+                    expected: "valid JSON".to_owned(),
+                    actual: format!("malformed JSON: {e}"),
+                })?;
+            json_to_hpql_value(&jv)
+        }
+        Some(b'{' | b'[') => {
+            let jv: JsonValue =
+                serde_json::from_str(slice).map_err(|e| HpqlError::TypeMismatch {
+                    expected: "valid JSON".to_owned(),
+                    actual: format!("malformed JSON: {e}"),
+                })?;
+            json_to_hpql_value(&jv)
+        }
+        _ => Err(HpqlError::TypeMismatch {
+            expected: "valid JSON".to_owned(),
+            actual: "malformed JSON".to_owned(),
+        }),
+    }
+}
+
+fn json_slice_type_name(slice: &str) -> Option<&'static str> {
+    let bytes = slice.as_bytes();
+    match bytes.first().copied()? {
+        b'n' => Some("null"),
+        b't' => Some("true"),
+        b'f' => Some("false"),
+        b'"' => Some("text"),
+        b'[' => Some("array"),
+        b'{' => Some("object"),
+        b'-' | b'0'..=b'9' => {
+            if !bytes.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'))
+                && slice.parse::<i64>().is_ok()
+            {
+                Some("integer")
+            } else {
+                Some("real")
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_slice_array_len(slice: &str) -> Option<usize> {
+    let mut scanner = JsonStreamScanner::new(slice);
+    scanner.skip_ws();
+    if scanner.bytes.get(scanner.pos) != Some(&b'[') {
+        return Some(0);
+    }
+    scanner.pos += 1;
+    scanner.skip_ws();
+    if scanner.bytes.get(scanner.pos) == Some(&b']') {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    loop {
+        scanner.scan_value(&[], false, 0)?;
+        count += 1;
+        scanner.skip_ws();
+        match scanner.bytes.get(scanner.pos) {
+            Some(&b',') => scanner.pos += 1,
+            Some(&b']') => return Some(count),
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opt::{VerifyFlags, VerifyScope};
+
+    #[test]
+    fn zero_dom_streaming_matches_serde_dom_across_edge_cases() -> Result<(), HpqlError> {
+        let docs = [
+            r#"{"a":1,"b":"hello","c":{"d":[10,20,30],"flag":true,"nil":null,"pi":3.5}}"#,
+            r#"{"dup":1,"dup":2,"nested":{"dup":"first","dup":"second"}}"#,
+            r#"{"esc":"line1\nline2\"q\"\\","arr":[[1,2],{},[]],"neg":-42,"sci":1.25e2}"#,
+            r#"{"unicode":"こんにちは","space key":"ok"}"#,
+            r#"{"escaped_key\n":7,"u":"\u0041"}"#,
+        ];
+        let paths = [
+            "$",
+            "$.a",
+            "$.b",
+            "$.c",
+            "$.c.d",
+            "$.c.d[1]",
+            "$.c.d[9]",
+            "$.c.flag",
+            "$.c.nil",
+            "$.c.pi",
+            "$.dup",
+            "$.nested.dup",
+            "$.esc",
+            "$.arr[0][1]",
+            "$.arr[1]",
+            "$.neg",
+            "$.sci",
+            "$.unicode",
+            "$.\"space key\"",
+            "$.u",
+            "$.missing",
+        ];
+
+        for doc in docs {
+            let v_doc = Value::Str(doc.to_owned());
+            let fast_valid = evaluate("json_valid", std::slice::from_ref(&v_doc))?;
+            let dom_valid = {
+                let _s = VerifyScope::enter(VerifyFlags::DISABLE_PLAN_OPT);
+                evaluate("json_valid", std::slice::from_ref(&v_doc))?
+            };
+            assert_eq!(fast_valid, dom_valid);
+            assert_eq!(fast_valid, Value::I64(1));
+
+            for path in paths {
+                let v_path = Value::Str(path.to_owned());
+                for func in ["json_extract", "json_type", "json_array_length"] {
+                    let fast = evaluate(func, &[v_doc.clone(), v_path.clone()])?;
+                    let dom = {
+                        let _s = VerifyScope::enter(VerifyFlags::DISABLE_PLAN_OPT);
+                        evaluate(func, &[v_doc.clone(), v_path.clone()])?
+                    };
+                    assert_eq!(fast, dom, "mismatch on {func}({doc}, {path})");
+                }
+            }
+        }
+
+        // Malformed JSON must still fail identically even when target key appears early!
+        let bad_doc = Value::Str(r#"{"a": 1, BAD}"#.to_owned());
+        let p = Value::Str("$.a".to_owned());
+        assert!(evaluate("json_extract", &[bad_doc.clone(), p]).is_err());
+        assert_eq!(evaluate("json_valid", &[bad_doc])?, Value::I64(0));
+        Ok(())
+    }
 }

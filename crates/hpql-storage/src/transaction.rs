@@ -1191,6 +1191,56 @@ impl ReadView for Transaction {
         })
     }
 
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        pred: &crate::ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
+        if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
+            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            return self.snapshot.walk_rows_pruned(scan, pred, &mut |key, raw| {
+                if scan.index.is_some() {
+                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                }
+                visitor(key, raw)
+            });
+        }
+        self.walk_rows(scan, visitor)?;
+        Ok(crate::PruneStats::default())
+    }
+
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&crate::ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&crate::BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
+        if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
+            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            return self.snapshot.walk_rows_top_n_ordered(
+                scan,
+                sort_col,
+                desc,
+                pred,
+                can_skip_block,
+                &mut |key, raw| {
+                    if scan.index.is_some() {
+                        self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                    }
+                    visitor(key, raw)
+                },
+            );
+        }
+        self.walk_rows(scan, visitor)?;
+        Ok(crate::PruneStats::default())
+    }
+
     fn walk_rows_range(
         &self,
         scan: crate::RowRangeScan<'_>,

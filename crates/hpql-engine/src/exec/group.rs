@@ -7,9 +7,12 @@ use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, Value};
 use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
 
+use super::compact::{
+    CompactStr, EMPTY_SLOT, PerfectHashIndex, SaltedHashTable, StringArena, hash_bytes_salted,
+};
 use super::{
     AggCtx, CteEnv, Engine, Params, QueryResult, RowMap, Session, compare_keys,
-    eval_aggregate_expr, eval_having_expr, heap_bytes, subquery, values_equal,
+    eval_aggregate_expr, eval_having_expr, heap_bytes, resolve_col, subquery, values_equal,
 };
 
 /// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
@@ -175,6 +178,218 @@ pub(super) fn deduplicate(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleColDomain {
+    I64,
+    I32,
+    Date,
+    Timestamp,
+    Str,
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_fast_single_col_buckets<'a>(
+    rows: &'a [RowMap],
+    expr: &Expr,
+    params: &Params,
+) -> Result<Option<Vec<Vec<&'a RowMap>>>, HpqlError> {
+    if !crate::opt::plan_opt_enabled() || rows.len() < 16 {
+        return Ok(None);
+    }
+    let col_ref = match expr {
+        Expr::Col(c) => Some(c),
+        _ => None,
+    };
+
+    let mut domain: Option<SingleColDomain> = None;
+    let mut min_i64 = i64::MAX;
+    let mut max_i64 = i64::MIN;
+    let mut evaluated: Vec<Value> = if col_ref.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(rows.len())
+    };
+    let mut has_int = false;
+
+    for row in rows {
+        charge(size_of::<Value>(), 1)?;
+        let val_ref_owned;
+        let val: &Value = if let Some(c) = col_ref {
+            val_ref_owned = resolve_col(c, Some(row));
+            &val_ref_owned
+        } else {
+            let v = super::eval_expr(expr, Some(row), params)?;
+            charge(heap_bytes(&v), 0)?;
+            evaluated.push(v);
+            evaluated.last().expect("pushed value")
+        };
+
+        let cur_dom = match val {
+            Value::Null => None,
+            Value::I64(n) => {
+                min_i64 = min_i64.min(*n);
+                max_i64 = max_i64.max(*n);
+                has_int = true;
+                Some(SingleColDomain::I64)
+            }
+            Value::I32(n) => {
+                let k = i64::from(*n);
+                min_i64 = min_i64.min(k);
+                max_i64 = max_i64.max(k);
+                has_int = true;
+                Some(SingleColDomain::I32)
+            }
+            Value::Date(n) => {
+                let k = i64::from(*n);
+                min_i64 = min_i64.min(k);
+                max_i64 = max_i64.max(k);
+                has_int = true;
+                Some(SingleColDomain::Date)
+            }
+            Value::Timestamp(n) => {
+                min_i64 = min_i64.min(*n);
+                max_i64 = max_i64.max(*n);
+                has_int = true;
+                Some(SingleColDomain::Timestamp)
+            }
+            Value::Str(_) => Some(SingleColDomain::Str),
+            _ => return Ok(None),
+        };
+        if let Some(d) = cur_dom {
+            if let Some(prev) = domain {
+                if prev != d {
+                    return Ok(None);
+                }
+            } else {
+                domain = Some(d);
+            }
+        }
+    }
+
+    match domain {
+        None => {
+            charge(112, 1)?;
+            Ok(Some(vec![rows.iter().collect()]))
+        }
+        Some(
+            SingleColDomain::I64
+            | SingleColDomain::I32
+            | SingleColDomain::Date
+            | SingleColDomain::Timestamp,
+        ) => {
+            if !has_int {
+                return Ok(None);
+            }
+            let Some(span) = PerfectHashIndex::span_if_eligible(min_i64, max_i64, rows.len())
+            else {
+                return Ok(None);
+            };
+            charge(span.saturating_mul(size_of::<u32>()), 1)?;
+            let mut slot_to_group = vec![EMPTY_SLOT; span];
+            let mut null_group = EMPTY_SLOT;
+            let mut groups: Vec<Vec<&RowMap>> = Vec::new();
+
+            for (i, row) in rows.iter().enumerate() {
+                let key_opt = if let Some(c) = col_ref {
+                    match resolve_col(c, Some(row)) {
+                        Value::Null => None,
+                        Value::I64(n) | Value::Timestamp(n) => Some(n),
+                        Value::I32(n) | Value::Date(n) => Some(i64::from(n)),
+                        _ => unreachable!("verified homogeneous integer domain"),
+                    }
+                } else {
+                    match &evaluated[i] {
+                        Value::Null => None,
+                        Value::I64(n) | Value::Timestamp(n) => Some(*n),
+                        Value::I32(n) | Value::Date(n) => Some(i64::from(*n)),
+                        _ => unreachable!("verified homogeneous integer domain"),
+                    }
+                };
+                let gidx = if let Some(k) = key_opt {
+                    let slot =
+                        usize::try_from(k.abs_diff(min_i64)).expect("slot validated within span");
+                    let existing = slot_to_group[slot];
+                    if existing == EMPTY_SLOT {
+                        let new_idx = groups.len();
+                        let new_u32 = u32::try_from(new_idx)
+                            .map_err(|_| HpqlError::ResourceLimit("too many groups".into()))?;
+                        slot_to_group[slot] = new_u32;
+                        charge(112, 1)?;
+                        groups.push(Vec::new());
+                        new_idx
+                    } else {
+                        existing as usize
+                    }
+                } else if null_group == EMPTY_SLOT {
+                    let new_idx = groups.len();
+                    let new_u32 = u32::try_from(new_idx)
+                        .map_err(|_| HpqlError::ResourceLimit("too many groups".into()))?;
+                    null_group = new_u32;
+                    charge(112, 1)?;
+                    groups.push(Vec::new());
+                    new_idx
+                } else {
+                    null_group as usize
+                };
+                groups[gidx].push(row);
+            }
+            Ok(Some(groups))
+        }
+        Some(SingleColDomain::Str) => {
+            let mut arena = StringArena::new();
+            let mut keys: Vec<(CompactStr, u64)> = Vec::new();
+            let mut table = SaltedHashTable::with_capacity(rows.len().min(4096));
+            let mut null_group = EMPTY_SLOT;
+            let mut groups: Vec<Vec<&RowMap>> = Vec::new();
+
+            for (i, row) in rows.iter().enumerate() {
+                let owned_val;
+                let str_opt: Option<&str> = if let Some(c) = col_ref {
+                    owned_val = resolve_col(c, Some(row));
+                    match &owned_val {
+                        Value::Null => None,
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => unreachable!("verified homogeneous Str domain"),
+                    }
+                } else {
+                    match &evaluated[i] {
+                        Value::Null => None,
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => unreachable!("verified homogeneous Str domain"),
+                    }
+                };
+                let gidx = if let Some(s) = str_opt {
+                    let bytes = s.as_bytes();
+                    let h = hash_bytes_salted(bytes);
+                    if let Some(existing) = table.find(h, |ei| keys[ei].0.eq_bytes(bytes, &arena)) {
+                        existing
+                    } else {
+                        let cs = arena.intern(bytes);
+                        let idx = groups.len();
+                        keys.push((cs, h));
+                        table.insert_unique(h, idx, |ei| keys[ei].1);
+                        charge(112 + bytes.len(), 1)?;
+                        groups.push(Vec::new());
+                        idx
+                    }
+                } else if null_group == EMPTY_SLOT {
+                    let new_idx = groups.len();
+                    let new_u32 = u32::try_from(new_idx)
+                        .map_err(|_| HpqlError::ResourceLimit("too many groups".into()))?;
+                    null_group = new_u32;
+                    charge(112, 1)?;
+                    groups.push(Vec::new());
+                    new_idx
+                } else {
+                    null_group as usize
+                };
+                groups[gidx].push(row);
+            }
+            Ok(Some(groups))
+        }
+    }
+}
+
 fn buckets<'a>(
     rows: &'a [RowMap],
     columns: &[&Expr],
@@ -184,6 +399,11 @@ fn buckets<'a>(
     if columns.is_empty() {
         // COUNT and friends have a single bucket even for empty input.
         return Ok(vec![rows.iter().collect()]);
+    }
+    if let [single] = columns
+        && let Some(fast_groups) = try_fast_single_col_buckets(rows, single, params)?
+    {
+        return Ok(fast_groups);
     }
     let mut positions = HashMap::new();
     let mut groups: Vec<Vec<&RowMap>> = Vec::new();

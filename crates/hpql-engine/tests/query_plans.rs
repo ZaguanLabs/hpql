@@ -1313,6 +1313,7 @@ fn issue_45_correlated_expr_folding_exists_early_exit_and_reverse_streaming_fit_
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn sargability_passes_monotone_preimage_factoring_or_merge_and_like_prefix() {
     use hpql_engine::{VerifyFlags, VerifyScope};
 

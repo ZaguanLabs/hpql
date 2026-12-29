@@ -544,6 +544,29 @@ impl ReadView for MultiSnapshot {
         self.with_view(scan.data, |v| v.walk_rows(scan, visitor))
     }
 
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        pred: &crate::ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        self.with_view(scan.data, |v| v.walk_rows_pruned(scan, pred, visitor))
+    }
+
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&crate::ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&crate::BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        self.with_view(scan.data, |v| {
+            v.walk_rows_top_n_ordered(scan, sort_col, desc, pred, can_skip_block, visitor)
+        })
+    }
+
     fn walk_rows_range(
         &self,
         scan: crate::RowRangeScan<'_>,
@@ -648,6 +671,31 @@ impl ReadView for MultiDbStorage {
         self.inner
             .store_for_table(scan.data, true)?
             .walk_rows(scan, visitor)
+    }
+
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        pred: &crate::ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        self.inner
+            .store_for_table(scan.data, true)?
+            .walk_rows_pruned(scan, pred, visitor)
+    }
+
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&crate::ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&crate::BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<crate::PruneStats, HpqlError> {
+        self.inner
+            .store_for_table(scan.data, true)?
+            .walk_rows_top_n_ordered(scan, sort_col, desc, pred, can_skip_block, visitor)
     }
 
     fn walk_rows_range(

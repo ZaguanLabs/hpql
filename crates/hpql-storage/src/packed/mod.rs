@@ -15,6 +15,12 @@ mod block;
 mod bloom;
 mod cache;
 mod segment;
+pub mod zonemap;
+
+pub use zonemap::{
+    BlockReorderer, BlockZoneMap, ColZoneBounds, ColZoneSummary, PruneStats, ZoneMapVerdict,
+    ZonePredicate,
+};
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -48,8 +54,9 @@ use cache::{BlockCache, RowCache};
 use segment::{
     BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, build_segment_direct_flat,
     build_segment_streaming, decode_manifest_with_footers, encode_manifest, encode_segment_footer,
-    shortest_separator, table_uses_bloom, target_block_bytes_for_table,
+    shortest_separator, table_uses_bloom, table_uses_zonemap, target_block_bytes_for_table,
 };
+use zonemap::BlockZoneMapBuilder;
 
 const MAGIC_PLAIN: &[u8; 8] = b"HPQLPK1\0";
 const MAGIC_ENC: &[u8; 8] = b"HPQLPKE1";
@@ -202,6 +209,13 @@ const FULL_RECLAIM_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_DEAD_RECLAIM_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum retained capacity of the reusable WAL frame scratch buffer between commits.
 const MAX_RETAINED_WAL_BUF_CAP: usize = 256 * 1024;
+/// Progressive WAL preallocation chunks for file-backed `Durability::Full` stores so hot
+/// OLTP `fdatasync` commits overwrite already-allocated extents without inode size updates.
+const WAL_PREALLOC_SMALL: u64 = 64 * 1024;
+const WAL_PREALLOC_MEDIUM: u64 = 256 * 1024;
+const WAL_PREALLOC_MAX: u64 = 1024 * 1024;
+const WAL_PREALLOC_ALIGN: u64 = 4096;
+static WAL_ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
 const PAGE_DOMAIN: &[u8] = b"hpql-packed-v1-blocks";
 const SB_DOMAIN: &[u8] = b"hpql-packed-v1-superblock";
@@ -594,6 +608,27 @@ impl std::fmt::Debug for BackingStore {
 }
 
 impl BackingStore {
+    #[inline]
+    const fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    /// Extends a file-backed store from `start` to `end` with real zeroed blocks and syncs
+    /// extent/size metadata once so subsequent WAL appends avoid per-commit `i_size` updates.
+    fn preallocate_zero_range(&self, start: u64, end: u64) -> io::Result<()> {
+        if !self.is_file() || end <= start {
+            return Ok(());
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let chunk = usize::try_from((end - cursor).min(WAL_ZERO_CHUNK.len() as u64))
+                .unwrap_or(WAL_ZERO_CHUNK.len());
+            self.write_all_at(cursor, &WAL_ZERO_CHUNK[..chunk])?;
+            cursor += chunk as u64;
+        }
+        self.sync_all()
+    }
+
     fn len(&self) -> io::Result<u64> {
         match self {
             Self::File { file, .. } => Ok(file.metadata()?.len()),
@@ -1067,6 +1102,8 @@ struct MutableState {
     manifest_len: u32,
     data_end: u64,
     wal_end: u64,
+    /// Current allocated OS file length (>= `wal_end`) for WAL preallocation tracking.
+    allocated_len: u64,
 }
 
 impl MutableState {
@@ -1798,6 +1835,116 @@ impl PackedInner {
         } else {
             visitor(k, val)
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn walk_rows_pruned_at(
+        &self,
+        view: &StorageView,
+        scan: RowScan<'_>,
+        pred: &ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        if scan.index.is_none()
+            && let Some(tbl) = self.single_clean_table(&view.segments, scan.data)?
+            && let Some(zonemaps) = tbl.zonemaps.as_deref()
+        {
+            let n = tbl.num_blocks();
+            let mut stats = PruneStats {
+                blocks_total: n as u64,
+                blocks_skipped: 0,
+            };
+            if scan.reverse {
+                for bi in (0..n).rev() {
+                    if pred.eval_block(&zonemaps[bi]) == ZoneMapVerdict::AlwaysFalse {
+                        stats.blocks_skipped += 1;
+                        continue;
+                    }
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let entries = block.collect_prefix(&[])?;
+                    for (k, v) in entries.into_iter().rev() {
+                        if let Some(val) = v
+                            && !visitor(&k, &val)?
+                        {
+                            return Ok(stats);
+                        }
+                    }
+                }
+            } else {
+                for (bi, zm) in zonemaps.iter().enumerate().take(n) {
+                    if pred.eval_block(zm) == ZoneMapVerdict::AlwaysFalse {
+                        stats.blocks_skipped += 1;
+                        continue;
+                    }
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let mut stopped = false;
+                    block.visit_prefix(&[], &mut |k, v| {
+                        if let Some(val) = v
+                            && !visitor(k, val)?
+                        {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
+                    if stopped {
+                        return Ok(stats);
+                    }
+                }
+            }
+            return Ok(stats);
+        }
+        self.walk_rows_at(view, scan, visitor)?;
+        Ok(PruneStats::default())
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn walk_rows_top_n_ordered_at(
+        &self,
+        view: &StorageView,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        if scan.index.is_none()
+            && let Some(tbl) = self.single_clean_table(&view.segments, scan.data)?
+            && let Some(zonemaps) = tbl.zonemaps.as_deref()
+        {
+            let order = BlockReorderer::order_blocks(zonemaps, sort_col, desc);
+            let mut stats = PruneStats {
+                blocks_total: order.len() as u64,
+                blocks_skipped: 0,
+            };
+            for bi in order {
+                let zm = &zonemaps[bi];
+                if pred.is_some_and(|p| p.eval_block(zm) == ZoneMapVerdict::AlwaysFalse)
+                    || can_skip_block(zm)
+                {
+                    stats.blocks_skipped += 1;
+                    continue;
+                }
+                let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                let mut stopped = false;
+                block.visit_prefix(&[], &mut |k, v| {
+                    if let Some(val) = v
+                        && !visitor(k, val)?
+                    {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                if stopped {
+                    break;
+                }
+            }
+            return Ok(stats);
+        }
+        self.walk_rows_at(view, scan, visitor)?;
+        Ok(PruneStats::default())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3346,6 +3493,7 @@ impl PackedInner {
             guard.next_seg_id = next_seg_id;
             guard.data_end = manifest_offset;
             guard.wal_end = manifest_offset;
+            guard.allocated_len = guard.allocated_len.max(manifest_offset);
             self.commit_seq.store(new_seq, Ordering::Release);
             return Ok(());
         }
@@ -3380,13 +3528,17 @@ impl PackedInner {
             commit_seq: new_seq,
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
         store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
-        if durability == Durability::Full {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        if durability == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock sync failed after write: {e}"
+            )));
         }
 
         let mut guard = self
@@ -3401,6 +3553,7 @@ impl PackedInner {
         guard.manifest_len = manifest_len;
         guard.data_end = new_data_end;
         guard.wal_end = new_data_end;
+        guard.allocated_len = guard.allocated_len.max(new_data_end);
         self.commit_seq.store(new_seq, Ordering::Release);
         Ok(())
     }
@@ -3471,6 +3624,7 @@ impl PackedInner {
             guard.next_seg_id = next_seg_id;
             guard.data_end = manifest_offset;
             guard.wal_end = manifest_offset;
+            guard.allocated_len = guard.allocated_len.max(manifest_offset);
             self.commit_seq.store(new_seq, Ordering::Release);
             return Ok(());
         }
@@ -3505,13 +3659,17 @@ impl PackedInner {
             commit_seq: new_seq,
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
         store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
-        if durability == Durability::Full {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        if durability == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock sync failed after write: {e}"
+            )));
         }
 
         let mut guard = self
@@ -3531,7 +3689,55 @@ impl PackedInner {
         guard.manifest_len = manifest_len;
         guard.data_end = new_data_end;
         guard.wal_end = new_data_end;
+        guard.allocated_len = guard.allocated_len.max(new_data_end);
         self.commit_seq.store(new_seq, Ordering::Release);
+        Ok(())
+    }
+
+    /// Preallocates zero-filled extents ahead of `needed_end` for file-backed `Durability::Full`
+    /// stores so subsequent WAL commits overwrite existing disk blocks and `fdatasync` avoids
+    /// inode size metadata flushes. Caller MUST hold `self.write_mu`.
+    fn ensure_wal_preallocated_locked(
+        &self,
+        store: &BackingStore,
+        needed_end: u64,
+    ) -> Result<(), HpqlError> {
+        if !store.is_file()
+            || Durability::from_u8(self.durability.load(Ordering::Acquire)) != Durability::Full
+        {
+            return Ok(());
+        }
+        let (data_end, allocated_len) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (guard.data_end, guard.allocated_len)
+        };
+        if needed_end <= allocated_len {
+            return Ok(());
+        }
+        let wal_span = needed_end.saturating_sub(data_end);
+        let chunk = if wal_span <= WAL_PREALLOC_SMALL {
+            WAL_PREALLOC_SMALL
+        } else if wal_span <= WAL_PREALLOC_MEDIUM {
+            WAL_PREALLOC_MEDIUM
+        } else {
+            WAL_PREALLOC_MAX
+        };
+        let raw_target = needed_end.max(allocated_len.saturating_add(chunk));
+        let target = raw_target
+            .saturating_add(WAL_PREALLOC_ALIGN - 1)
+            .checked_div(WAL_PREALLOC_ALIGN)
+            .map_or(raw_target, |pages| pages.saturating_mul(WAL_PREALLOC_ALIGN));
+        store
+            .preallocate_zero_range(allocated_len, target)
+            .map_err(|e| HpqlError::Storage(format!("WAL preallocation failed: {e}")))?;
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.allocated_len = guard.allocated_len.max(target);
         Ok(())
     }
 
@@ -3655,20 +3861,24 @@ impl PackedInner {
         }
 
         let frame_len = wal_buf.len() as u64;
-        let write_res = store.write_all_at(wal_offset, wal_buf).and_then(|()| {
-            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
-                store.sync_data()
-            } else {
-                Ok(())
-            }
-        });
+        self.ensure_wal_preallocated_locked(&store, wal_offset.saturating_add(frame_len))?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
+        let write_err = store.write_all_at(wal_offset, wal_buf);
         wal_buf.clear();
         if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
             wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
         }
-        if let Err(e) = write_res {
+        if let Err(e) = write_err {
             self.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+        }
+        if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "WAL sync failed after write: {e}"
+            )));
         }
 
         let should_flush = {
@@ -3707,6 +3917,7 @@ impl PackedInner {
                 }
             }
             state.wal_end = wal_offset + frame_len;
+            state.allocated_len = state.allocated_len.max(state.wal_end);
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
             state.mem_bytes >= self.mem_flush_bytes
@@ -3750,17 +3961,21 @@ impl PackedInner {
         frame.extend_from_slice(&sealed);
 
         let frame_len = frame.len() as u64;
-        let write_res = store.write_all_at(wal_offset, &frame).and_then(|()| {
-            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full {
-                store.sync_data()
-            } else {
-                Ok(())
-            }
-        });
+        self.ensure_wal_preallocated_locked(&store, wal_offset.saturating_add(frame_len))?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
+        let write_err = store.write_all_at(wal_offset, &frame);
         drop(frame);
-        if let Err(e) = write_res {
+        if let Err(e) = write_err {
             self.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+        }
+        if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "WAL sync failed after write: {e}"
+            )));
         }
 
         let should_flush = {
@@ -3773,6 +3988,7 @@ impl PackedInner {
                 guard.apply_mem_op(&table, key, val, next_seq, can_overwrite);
             }
             guard.wal_end = wal_offset + frame_len;
+            guard.allocated_len = guard.allocated_len.max(guard.wal_end);
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
             guard.mem_bytes >= self.mem_flush_bytes
@@ -4152,6 +4368,36 @@ impl ReadView for PackedSnapshot {
         self.inner.walk_rows_at(&self.view, scan, visitor)
     }
 
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        pred: &ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        self.inner
+            .walk_rows_pruned_at(&self.view, scan, pred, visitor)
+    }
+
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        self.inner.walk_rows_top_n_ordered_at(
+            &self.view,
+            scan,
+            sort_col,
+            desc,
+            pred,
+            can_skip_block,
+            visitor,
+        )
+    }
+
     fn walk_rows_range(
         &self,
         scan: crate::RowRangeScan<'_>,
@@ -4231,13 +4477,28 @@ impl Drop for PackedStorage {
                 let _ = self.flush();
             }
         }
-        // Ensure buffered WAL writes are persisted on clean close.
+        // Trim any unused preallocated WAL tail on clean last-handle shutdown and persist.
         let dur = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
-        if dur != Durability::None
-            && !self.inner.writer_failed.load(Ordering::Acquire)
-            && let Ok(store) = self.inner.current_store()
-        {
-            let _ = store.sync_data();
+        if !self.inner.writer_failed.load(Ordering::Acquire) {
+            let mut trimmed = false;
+            if Arc::strong_count(&self.inner) == 1
+                && let Ok(mut guard) = self.inner.state.write()
+                && guard.store.is_file()
+                && guard.allocated_len > guard.wal_end
+                && guard.store.set_len(guard.wal_end).is_ok()
+            {
+                guard.allocated_len = guard.wal_end;
+                trimmed = true;
+            }
+            if dur != Durability::None
+                && let Ok(store) = self.inner.current_store()
+            {
+                if trimmed {
+                    let _ = store.sync_all();
+                } else {
+                    let _ = store.sync_data();
+                }
+            }
         }
     }
 }
@@ -4495,6 +4756,7 @@ impl PackedStorage {
                 manifest_len: sb.manifest_len,
                 data_end: sb.data_end,
                 wal_end: sb.wal_start,
+                allocated_len: file_len,
             };
             let mut commit_seq = sb.commit_seq;
             Self::replay_wal_into_state(
@@ -4594,6 +4856,7 @@ impl PackedStorage {
             manifest_len: sb.manifest_len,
             data_end: sb.data_end,
             wal_end: sb.wal_start,
+            allocated_len: file_len,
         };
         let mut commit_seq = sb.commit_seq;
         Self::replay_wal_into_state(
@@ -4876,6 +5139,9 @@ impl PackedStorage {
             }
 
             let mut builder = BlockBuilder::new();
+            let want_zm = table_uses_zonemap(&name);
+            let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
+            let mut zonemaps: Vec<BlockZoneMap> = Vec::new();
             let mut key_builder = KeyIndexBuilder::new();
             let mut block_offsets: Vec<u64> = Vec::new();
             let mut block_lens: Vec<u32> = Vec::new();
@@ -4888,6 +5154,8 @@ impl PackedStorage {
             write_buf.clear();
 
             let flush_block = |builder: &mut BlockBuilder,
+                               zm_builder: &mut Option<BlockZoneMapBuilder>,
+                               zonemaps: &mut Vec<BlockZoneMap>,
                                comp_buf: &mut Vec<u8>,
                                plain_buf: &mut Vec<u8>,
                                write_buf: &mut Vec<u8>,
@@ -4901,6 +5169,9 @@ impl PackedStorage {
                 let (first, raw) = builder.finish_borrow();
                 let sep = shortest_separator(prev_last_key, first);
                 key_builder.push(sep);
+                if let Some(zb) = zm_builder.as_mut() {
+                    zonemaps.push(zb.finish_and_reset());
+                }
                 let (flag, body) = compress_block_into(raw, comp_buf);
                 let before = write_buf.len();
                 segment::seal_precompressed_into(
@@ -4960,6 +5231,8 @@ impl PackedStorage {
                 {
                     flush_block(
                         &mut builder,
+                        &mut zm_builder,
+                        &mut zonemaps,
                         &mut comp_buf,
                         &mut plain_buf,
                         &mut write_buf,
@@ -4981,12 +5254,17 @@ impl PackedStorage {
                 }
                 last_key.clear();
                 last_key.extend_from_slice(&cur_key);
+                if let Some(zb) = zm_builder.as_mut() {
+                    zb.observe_entry(val_opt.as_deref());
+                }
                 builder.add(&cur_key, val_opt.as_deref());
             }
 
             if !builder.is_empty() {
                 flush_block(
                     &mut builder,
+                    &mut zm_builder,
+                    &mut zonemaps,
                     &mut comp_buf,
                     &mut plain_buf,
                     &mut write_buf,
@@ -5005,15 +5283,18 @@ impl PackedStorage {
                 write_buf.clear();
             }
             if !block_offsets.is_empty() {
+                let zm_opt = (want_zm && zonemaps.len() == block_offsets.len())
+                    .then(|| zonemaps.into_boxed_slice());
                 merged_tables.insert(
                     name,
-                    TableSegment::from_key_index(
+                    TableSegment::from_key_index_with_zonemaps(
                         key_builder.finish(&last_key),
                         block_offsets,
                         block_lens,
                         bloom,
                         live_count,
                         has_tombstones,
+                        zm_opt,
                     ),
                 );
             }
@@ -5065,15 +5346,19 @@ impl PackedStorage {
             commit_seq: cur_seq,
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
         store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| {
                 HpqlError::Storage(format!("minor compact superblock write failed: {e}"))
             })?;
-        if durability == Durability::Full {
-            store.sync_data().map_err(|e| {
-                HpqlError::Storage(format!("minor compact superblock sync failed: {e}"))
-            })?;
+        if durability == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "minor compact superblock sync failed after write: {e}"
+            )));
         }
 
         let mut guard = self
@@ -5089,6 +5374,7 @@ impl PackedStorage {
         guard.manifest_len = manifest_len;
         guard.data_end = new_data_end;
         guard.wal_end = new_data_end;
+        guard.allocated_len = guard.allocated_len.max(new_data_end);
         Ok(true)
     }
 
@@ -5164,13 +5450,17 @@ impl PackedStorage {
             commit_seq: cur_seq,
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        let _suppress = hpql_core::budget::suppress_interrupts();
         store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
-        if durability == Durability::Full {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("superblock sync failed: {e}")))?;
+        if durability == Durability::Full
+            && let Err(e) = store.sync_data()
+        {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock sync failed after write: {e}"
+            )));
         }
         {
             let mut guard = self
@@ -5184,6 +5474,7 @@ impl PackedStorage {
             guard.manifest_len = manifest_len;
             guard.data_end = new_data_end;
             guard.wal_end = new_data_end;
+            guard.allocated_len = guard.allocated_len.max(new_data_end);
         }
         drop(write_guard);
         self.maybe_auto_compact()
@@ -5497,15 +5788,29 @@ impl PackedStorage {
                             })?;
                     }
                     let last_key = tbl_segs.last().map_or(&[][..], |(_, t)| t.table_last_key());
+                    let pass_zonemaps = if table_uses_zonemap(&name)
+                        && tbl_segs.iter().all(|(_, t)| t.zonemaps.is_some())
+                    {
+                        let mut combined = Vec::with_capacity(block_offsets.len());
+                        for (_, t) in &tbl_segs {
+                            if let Some(zms) = t.zonemaps.as_deref() {
+                                combined.extend_from_slice(zms);
+                            }
+                        }
+                        (combined.len() == block_offsets.len()).then(|| combined.into_boxed_slice())
+                    } else {
+                        None
+                    };
                     return Ok(Some((
                         name,
-                        TableSegment::from_key_index(
+                        TableSegment::from_key_index_with_zonemaps(
                             key_builder.finish(last_key),
                             block_offsets,
                             block_lens,
                             bloom,
                             live_count,
                             false,
+                            pass_zonemaps,
                         ),
                     )));
                 }
@@ -5529,6 +5834,9 @@ impl PackedStorage {
                 return Ok(None);
             }
             let mut builder = BlockBuilder::new();
+            let want_zm = table_uses_zonemap(&name);
+            let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
+            let mut zonemaps: Vec<BlockZoneMap> = Vec::new();
             let mut comp_buf = Vec::with_capacity(target_bytes + 512);
             let mut plain_buf = Vec::with_capacity(target_bytes + 512);
             let mut last_key: Vec<u8> = Vec::new();
@@ -5621,6 +5929,8 @@ impl PackedStorage {
             };
 
             let push_built_block = |builder: &mut BlockBuilder,
+                                    zm_builder: &mut Option<BlockZoneMapBuilder>,
+                                    zonemaps: &mut Vec<BlockZoneMap>,
                                     comp_buf: &mut Vec<u8>,
                                     key_builder: &mut KeyIndexBuilder,
                                     prev_block_last_key: &mut Vec<u8>,
@@ -5634,6 +5944,9 @@ impl PackedStorage {
                 let (fk, raw) = builder.finish_borrow();
                 let sep = shortest_separator(prev_block_last_key, fk);
                 key_builder.push(sep);
+                if let Some(zb) = zm_builder.as_mut() {
+                    zonemaps.push(zb.finish_and_reset());
+                }
                 let (flag, body) = compress_block_into(raw, comp_buf);
                 let boff = u32::try_from(pending_bodies.len()).unwrap_or(u32::MAX);
                 let blen = u32::try_from(body.len()).unwrap_or(u32::MAX);
@@ -5669,6 +5982,8 @@ impl PackedStorage {
                     {
                         push_built_block(
                             &mut builder,
+                            &mut zm_builder,
+                            &mut zonemaps,
                             &mut comp_buf,
                             &mut key_builder,
                             &mut prev_block_last_key,
@@ -5682,6 +5997,9 @@ impl PackedStorage {
                     }
                     if want_bloom {
                         bloom.insert_key(&winner_key);
+                    }
+                    if let Some(zb) = zm_builder.as_mut() {
+                        zb.observe_entry(Some(val));
                     }
                     builder.add(&winner_key, Some(val));
                     last_key.clear();
@@ -5705,6 +6023,8 @@ impl PackedStorage {
             if !builder.is_empty() {
                 push_built_block(
                     &mut builder,
+                    &mut zm_builder,
+                    &mut zonemaps,
                     &mut comp_buf,
                     &mut key_builder,
                     &mut prev_block_last_key,
@@ -5727,15 +6047,18 @@ impl PackedStorage {
             if block_offsets.is_empty() {
                 return Ok(None);
             }
+            let zm_opt = (want_zm && zonemaps.len() == block_offsets.len())
+                .then(|| zonemaps.into_boxed_slice());
             Ok(Some((
                 name,
-                TableSegment::from_key_index(
+                TableSegment::from_key_index_with_zonemaps(
                     key_builder.finish(&last_key),
                     block_offsets,
                     block_lens,
                     bloom,
                     live_count,
                     false,
+                    zm_opt,
                 ),
             )))
         };
@@ -5887,6 +6210,7 @@ impl PackedStorage {
             guard.manifest_len = manifest_len;
             guard.data_end = new_data_end;
             guard.wal_end = new_data_end;
+            guard.allocated_len = new_len;
             self.inner.mem_empty.store(true, Ordering::Release);
             self.inner
                 .commit_seq
@@ -6025,6 +6349,7 @@ impl PackedStorage {
                 manifest_len: 0,
                 data_end: DATA_START_OFFSET,
                 wal_end: DATA_START_OFFSET,
+                allocated_len: DATA_START_OFFSET,
             }),
             write_mu: Mutex::new(Vec::new()),
             commit_seq: Arc::new(AtomicU64::new(0)),
@@ -6112,6 +6437,22 @@ impl PackedStorage {
         })
     }
 
+    fn trailing_is_all_zero(store: &BackingStore, start: u64, end: u64) -> bool {
+        let mut cursor = start;
+        let mut buf = [0u8; 8192];
+        while cursor < end {
+            let chunk = usize::try_from((end - cursor).min(buf.len() as u64)).unwrap_or(buf.len());
+            if store.read_exact_at(cursor, &mut buf[..chunk]).is_err() {
+                return false;
+            }
+            if buf[..chunk].iter().any(|&b| b != 0) {
+                return false;
+            }
+            cursor += chunk as u64;
+        }
+        true
+    }
+
     #[allow(clippy::too_many_lines)]
     fn replay_wal_into_state(
         store: &BackingStore,
@@ -6144,8 +6485,9 @@ impl PackedStorage {
                 break;
             }
             let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher) else {
-                // If bytes remain after this frame, this is mid-WAL corruption -> fail closed.
-                if frame_end < file_len {
+                // If non-zero bytes follow this frame, this is mid-WAL corruption -> fail closed.
+                // An all-zero tail is a preallocated WAL extent after a torn final frame.
+                if frame_end < file_len && !Self::trailing_is_all_zero(store, frame_end, file_len) {
                     return Err(HpqlError::Corrupt(
                         "WAL frame integrity verification failed (corruption or tampering)".into(),
                     ));
@@ -6200,10 +6542,13 @@ impl PackedStorage {
         }
         state.wal_end = cursor;
         if !read_only && cursor < file_len {
-            // Reclaim uncommitted/torn trailing bytes after crash.
+            // Reclaim uncommitted/torn trailing bytes or preallocated zero tail after crash.
             store
                 .set_len(cursor)
                 .map_err(|e| HpqlError::Storage(format!("WAL tail truncate failed: {e}")))?;
+            state.allocated_len = cursor;
+        } else {
+            state.allocated_len = file_len.max(cursor);
         }
         Ok(())
     }
@@ -6301,6 +6646,7 @@ impl PackedStorage {
             manifest_len: sb.manifest_len,
             data_end: sb.data_end,
             wal_end: sb.wal_start,
+            allocated_len: file_len,
         };
         let mut commit_seq = sb.commit_seq;
         Self::replay_wal_into_state(
@@ -6727,6 +7073,37 @@ impl ReadView for PackedStorage {
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
         let view = self.current_view()?;
         self.inner.walk_rows_at(&view, scan, visitor)
+    }
+
+    fn walk_rows_pruned(
+        &self,
+        scan: RowScan<'_>,
+        pred: &ZonePredicate,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        let view = self.current_view()?;
+        self.inner.walk_rows_pruned_at(&view, scan, pred, visitor)
+    }
+
+    fn walk_rows_top_n_ordered(
+        &self,
+        scan: RowScan<'_>,
+        sort_col: usize,
+        desc: bool,
+        pred: Option<&ZonePredicate>,
+        can_skip_block: &mut dyn FnMut(&BlockZoneMap) -> bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<PruneStats, HpqlError> {
+        let view = self.current_view()?;
+        self.inner.walk_rows_top_n_ordered_at(
+            &view,
+            scan,
+            sort_col,
+            desc,
+            pred,
+            can_skip_block,
+            visitor,
+        )
     }
 
     fn walk_rows_range(
@@ -7554,6 +7931,99 @@ mod tests {
         }
         assert!(matches!(
             PackedStorage::open_unencrypted_read_only(&path, 0),
+            Err(HpqlError::Corrupt(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn wal_preallocation_and_zero_tail_crash_recovery() -> Result<(), HpqlError> {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_prealloc.hpqldb");
+
+        // 1. Durability::Full preallocates ahead of wal_end while open, and lock-free readers
+        //    refresh cleanly across preallocated zero tails without spurious errors.
+        {
+            let store = PackedStorage::open_unencrypted(&path, 0, Durability::Full, true)?;
+            let mut tx = store.begin_transaction()?;
+            tx.stage(vec![BatchOp::Put {
+                table: "items".into(),
+                key: b"k1".to_vec(),
+                value: b"v1".to_vec(),
+            }])?;
+            store.commit(tx)?;
+
+            let open_len = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                open_len >= DATA_START_OFFSET + WAL_PREALLOC_SMALL,
+                "expected Durability::Full to preallocate ahead of WAL end, got {open_len}"
+            );
+
+            let ro = PackedStorage::open_unencrypted_read_only(&path, 0)?;
+            assert_eq!(ro.get("items", b"k1")?.as_deref(), Some(b"v1".as_slice()));
+            assert!(!ro.refresh_snapshot()?);
+
+            let mut tx2 = store.begin_transaction()?;
+            tx2.stage(vec![BatchOp::Put {
+                table: "items".into(),
+                key: b"k2".to_vec(),
+                value: b"v2".to_vec(),
+            }])?;
+            store.commit(tx2)?;
+
+            // Commit landed inside the already-preallocated extent (no file size growth!).
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), open_len);
+            assert!(ro.refresh_snapshot()?);
+            assert_eq!(ro.get("items", b"k2")?.as_deref(), Some(b"v2".as_slice()));
+        }
+
+        // Clean Drop trims unused preallocated zero tail back to exact WAL end.
+        let closed_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            closed_len < DATA_START_OFFSET + WAL_PREALLOC_SMALL,
+            "expected clean close to trim preallocated tail, got {closed_len}"
+        );
+
+        // 2. Simulate crash mid-final-WAL-frame followed by a 64 KiB preallocated zero tail:
+        //    reopening must recover k1 and k2 cleanly and truncate the torn frame + zero tail.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut torn_hdr = [0u8; 16];
+            torn_hdr[0..4].copy_from_slice(WAL_MAGIC_V2);
+            torn_hdr[4..8].copy_from_slice(&32u32.to_le_bytes());
+            torn_hdr[8..16].copy_from_slice(&99u64.to_le_bytes());
+            f.write_all(&torn_hdr).unwrap();
+            f.write_all(&[0xAA; 32]).unwrap(); // bogus CRC/payload
+            f.write_all(&vec![0u8; 65_536]).unwrap(); // preallocated zero tail
+        }
+        {
+            let recovered = PackedStorage::open_unencrypted(&path, 0, Durability::Normal, false)?;
+            assert_eq!(
+                recovered.get("items", b"k1")?.as_deref(),
+                Some(b"v1".as_slice())
+            );
+            assert_eq!(
+                recovered.get("items", b"k2")?.as_deref(),
+                Some(b"v2".as_slice())
+            );
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), closed_len);
+
+        // 3. Genuine mid-WAL corruption (non-zero bytes after a bad frame) MUST still fail closed!
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut bad_hdr = [0u8; 16];
+            bad_hdr[0..4].copy_from_slice(WAL_MAGIC_V2);
+            bad_hdr[4..8].copy_from_slice(&16u32.to_le_bytes());
+            bad_hdr[8..16].copy_from_slice(&100u64.to_le_bytes());
+            f.write_all(&bad_hdr).unwrap();
+            f.write_all(&[0xBB; 16]).unwrap();
+            // Non-zero bytes following the corrupted frame => cannot be a torn final tail!
+            f.write_all(b"HPW2trailingdata").unwrap();
+        }
+        assert!(matches!(
+            PackedStorage::open_unencrypted(&path, 0, Durability::Normal, false),
             Err(HpqlError::Corrupt(_))
         ));
         Ok(())

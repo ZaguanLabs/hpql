@@ -3,6 +3,7 @@
 //! Deterministic planner and query executor for `hpql-engine`.
 
 mod changes;
+mod compact;
 mod compose;
 mod derived;
 pub mod fast_read;
@@ -10,10 +11,12 @@ mod fts;
 mod group;
 mod join;
 mod row_codec;
+mod runtime_filter;
 mod scan;
 mod search;
 mod sequence;
 mod snapshot;
+mod spill;
 mod subquery;
 mod traverse;
 mod trigger;
@@ -142,6 +145,23 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Returns the active unified [`hpql_lang::DialectPolicy`] for this session.
+    #[must_use]
+    pub const fn dialect_policy(&self) -> hpql_lang::DialectPolicy {
+        if self.sqlite_mode {
+            hpql_lang::DialectPolicy::SQLITE
+        } else {
+            hpql_lang::DialectPolicy::NATIVE_HPQL
+        }
+    }
+
+    /// Applies a [`hpql_lang::DialectPolicy`] preset to this session, synchronizing
+    /// `sqlite_mode` and `strict_indexes` with zero runtime overhead.
+    pub const fn set_dialect_policy(&mut self, policy: hpql_lang::DialectPolicy) {
+        self.sqlite_mode = policy.is_sqlite();
+        self.strict_indexes = policy.strict_indexes_default;
+    }
+
     /// Network sessions always carry an identity. Only trusted embedded users
     /// should construct an unrestricted session with `Session::default()`.
     pub fn is_authenticated(&self) -> bool {
@@ -9273,6 +9293,35 @@ impl Engine {
             );
         }
         let page = scan::page_order(q, &tbl, &plan);
+        if page.is_none()
+            && outer_row.is_none()
+            && ctes.is_empty()
+            && let Some(top_rows) = self.try_exec_top_n_scan(
+                session,
+                &tbl,
+                q,
+                &plan,
+                effective_scan,
+                ctes,
+                need_cursor,
+                params,
+            )?
+        {
+            let pk_name = &Self::pk_col(&tbl)?.name;
+            return self.finalize_get_rows(
+                session,
+                &tbl,
+                pk_name,
+                q,
+                None,
+                &[],
+                top_rows,
+                true,
+                params,
+                effective_scan,
+                ctes,
+            );
+        }
         let mut rows = if let Some(order) = page {
             self.read_page(
                 session,
@@ -9352,21 +9401,58 @@ impl Engine {
         {
             let mut sub_cache = subquery::SubqueryCache::default();
             let mut kept = 0;
-            for i in 0..rows.len() {
-                if self.eval_filter_with_ctes(
-                    session,
-                    &tbl,
-                    filter,
-                    &rows[i],
-                    params,
-                    effective_scan,
-                    Some(&mut sub_cache),
-                    ctes,
-                )? {
-                    if i != kept {
-                        rows.swap(kept, i);
+            let mut conjuncts = Vec::new();
+            let use_adaptive = if crate::opt::plan_opt_enabled()
+                && rows.len() >= 128
+                && !expr_has_subquery(filter)
+            {
+                runtime_filter::flatten_and_conjuncts(filter, &mut conjuncts);
+                conjuncts.len() >= 2
+                    && conjuncts
+                        .iter()
+                        .all(|c| runtime_filter::is_pure_reorderable_conjunct(c))
+            } else {
+                false
+            };
+            if use_adaptive {
+                let mut af = runtime_filter::AdaptiveFilter::new(&conjuncts);
+                for i in 0..rows.len() {
+                    let passed = af.eval_row(|cid| {
+                        self.eval_filter_with_ctes(
+                            session,
+                            &tbl,
+                            conjuncts[cid],
+                            &rows[i],
+                            params,
+                            effective_scan,
+                            None,
+                            ctes,
+                        )
+                    })?;
+                    if passed {
+                        if i != kept {
+                            rows.swap(kept, i);
+                        }
+                        kept += 1;
                     }
-                    kept += 1;
+                }
+            } else {
+                for i in 0..rows.len() {
+                    if self.eval_filter_with_ctes(
+                        session,
+                        &tbl,
+                        filter,
+                        &rows[i],
+                        params,
+                        effective_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )? {
+                        if i != kept {
+                            rows.swap(kept, i);
+                        }
+                        kept += 1;
+                    }
                 }
             }
             rows.truncate(kept);
@@ -9654,7 +9740,44 @@ impl Engine {
                 top_level,
                 params,
             ),
-            AccessPlan::FullScan => Self::scan_table_rows(view, db, tbl),
+            AccessPlan::FullScan => {
+                let zone_pred = query.and_then(|q| {
+                    q.filter.as_ref().and_then(|f| {
+                        Self::extract_zone_predicate(
+                            tbl,
+                            q.alias.as_deref(),
+                            f,
+                            params,
+                            q.joins.is_empty(),
+                        )
+                    })
+                });
+                if let Some(pred) = zone_pred {
+                    let data_tbl = Self::data_table_name(db, &tbl.name);
+                    let now = now_micros();
+                    let mut rows = Vec::new();
+                    let stats = view.walk_rows_pruned(
+                        RowScan {
+                            data: &data_tbl,
+                            index: None,
+                            reverse: false,
+                        },
+                        &pred,
+                        &mut |_, raw| {
+                            let row = decode_row_for_table(tbl, raw)?;
+                            if !Self::is_expired(tbl, &row, now) {
+                                charge(row_bytes(&row), 0)?;
+                                rows.push(row);
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    crate::opt::record_zonemap_stats(stats);
+                    Ok(rows)
+                } else {
+                    Self::scan_table_rows(view, db, tbl)
+                }
+            }
         }
     }
 
@@ -10830,7 +10953,7 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn exec_hash_join(
         &self,
         session: &Session,
@@ -10856,48 +10979,361 @@ impl Engine {
                 }
             }
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BuildKeyKind {
+            Int,
+            Date,
+            Timestamp,
+            Str,
+            Generic,
+        }
+        enum BuildIndex<'a> {
+            PerfectInt {
+                kind: BuildKeyKind,
+                index: compact::PerfectHashIndex,
+            },
+            SaltedStr {
+                arena: compact::StringArena,
+                keys: Vec<(compact::CompactStr, u64)>,
+                table: compact::SaltedHashTable,
+                buckets: Vec<Vec<&'a RowMap>>,
+                runtime_filter: Option<runtime_filter::SelectivityOptionalFilter>,
+            },
+            Generic {
+                map: HashMap<JoinHashKey, Vec<&'a RowMap>>,
+                int_kind: Option<BuildKeyKind>,
+                runtime_filter: Option<runtime_filter::SelectivityOptionalFilter>,
+            },
+        }
+
         charge(right_rows.len().saturating_mul(96), right_rows.len())?;
         let right_unqual = ColRef {
             qualifier: None,
             name: right_col.name.clone(),
         };
-        let mut hash_map: HashMap<JoinHashKey, Vec<&RowMap>> =
-            HashMap::with_capacity(right_rows.len());
-        for rrow in right_rows {
-            let rv = resolve_col(&right_unqual, Some(rrow));
-            if !matches!(rv, Value::Null) {
-                let hkey = join::hash_key(&rv);
-                charge(48 + hkey.len(), 1)?;
-                hash_map.entry(JoinHashKey(hkey)).or_default().push(rrow);
+        let want_runtime_filter =
+            crate::opt::plan_opt_enabled() && right_rows.len() >= 16 && left_rows.len() >= 64;
+
+        let mut build_index = if crate::opt::plan_opt_enabled() && !right_rows.is_empty() {
+            let mut detected: Option<BuildKeyKind> = None;
+            let mut min_k = i64::MAX;
+            let mut max_k = i64::MIN;
+            let mut non_null_ints = 0usize;
+            for rrow in right_rows {
+                let rv = resolve_col(&right_unqual, Some(rrow));
+                let cur = match &rv {
+                    Value::Null => continue,
+                    Value::I32(n) => {
+                        let k = i64::from(*n);
+                        min_k = min_k.min(k);
+                        max_k = max_k.max(k);
+                        non_null_ints += 1;
+                        BuildKeyKind::Int
+                    }
+                    Value::I64(n) => {
+                        min_k = min_k.min(*n);
+                        max_k = max_k.max(*n);
+                        non_null_ints += 1;
+                        BuildKeyKind::Int
+                    }
+                    Value::Date(n) => {
+                        let k = i64::from(*n);
+                        min_k = min_k.min(k);
+                        max_k = max_k.max(k);
+                        non_null_ints += 1;
+                        BuildKeyKind::Date
+                    }
+                    Value::Timestamp(n) => {
+                        min_k = min_k.min(*n);
+                        max_k = max_k.max(*n);
+                        non_null_ints += 1;
+                        BuildKeyKind::Timestamp
+                    }
+                    Value::Str(_) => BuildKeyKind::Str,
+                    _ => BuildKeyKind::Generic,
+                };
+                if let Some(prev) = detected {
+                    if prev != cur {
+                        detected = Some(BuildKeyKind::Generic);
+                        break;
+                    }
+                } else {
+                    detected = Some(cur);
+                }
             }
-        }
+
+            match detected {
+                Some(kind @ (BuildKeyKind::Int | BuildKeyKind::Date | BuildKeyKind::Timestamp))
+                    if non_null_ints > 0
+                        && compact::PerfectHashIndex::span_if_eligible(
+                            min_k,
+                            max_k,
+                            right_rows.len(),
+                        )
+                        .is_some() =>
+                {
+                    let mut keys = Vec::with_capacity(right_rows.len());
+                    for rrow in right_rows {
+                        let rv = resolve_col(&right_unqual, Some(rrow));
+                        let opt = match rv {
+                            Value::I32(n) | Value::Date(n) => Some(i64::from(n)),
+                            Value::I64(n) | Value::Timestamp(n) => Some(n),
+                            _ => None,
+                        };
+                        charge(8, 1)?;
+                        keys.push(opt);
+                    }
+                    if let Some(index) = compact::PerfectHashIndex::build(min_k, max_k, &keys) {
+                        BuildIndex::PerfectInt { kind, index }
+                    } else {
+                        BuildIndex::Generic {
+                            map: HashMap::new(),
+                            int_kind: None,
+                            runtime_filter: None,
+                        }
+                    }
+                }
+                Some(BuildKeyKind::Str) => {
+                    let mut arena = compact::StringArena::new();
+                    let mut keys: Vec<(compact::CompactStr, u64)> = Vec::new();
+                    let mut table = compact::SaltedHashTable::with_capacity(right_rows.len());
+                    let mut buckets: Vec<Vec<&RowMap>> = Vec::new();
+                    let mut prefix_ords: Vec<u64> = if want_runtime_filter {
+                        Vec::with_capacity(right_rows.len())
+                    } else {
+                        Vec::new()
+                    };
+                    for rrow in right_rows {
+                        if let Value::Str(s) = resolve_col(&right_unqual, Some(rrow)) {
+                            let bytes = s.as_bytes();
+                            let h = compact::hash_bytes_salted(bytes);
+                            let bidx = if let Some(existing) =
+                                table.find(h, |ei| keys[ei].0.eq_bytes(bytes, &arena))
+                            {
+                                charge(8, 1)?;
+                                existing
+                            } else {
+                                let cs = arena.intern(bytes);
+                                let id = buckets.len();
+                                keys.push((cs, h));
+                                table.insert_unique(h, id, |ei| keys[ei].1);
+                                if want_runtime_filter {
+                                    prefix_ords.push(runtime_filter::str_prefix_to_ord(bytes));
+                                }
+                                charge(48 + bytes.len(), 1)?;
+                                buckets.push(Vec::new());
+                                id
+                            };
+                            buckets[bidx].push(rrow);
+                        }
+                    }
+                    let rf = if want_runtime_filter {
+                        runtime_filter::PrefixRangeFilter::from_ord_slice(&prefix_ords)
+                            .map(runtime_filter::SelectivityOptionalFilter::new)
+                    } else {
+                        None
+                    };
+                    BuildIndex::SaltedStr {
+                        arena,
+                        keys,
+                        table,
+                        buckets,
+                        runtime_filter: rf,
+                    }
+                }
+                other_kind => {
+                    let int_kind = match other_kind {
+                        Some(
+                            k @ (BuildKeyKind::Int | BuildKeyKind::Date | BuildKeyKind::Timestamp),
+                        ) if non_null_ints > 0 => Some(k),
+                        _ => None,
+                    };
+                    let mut hash_map: HashMap<JoinHashKey, Vec<&RowMap>> =
+                        HashMap::with_capacity(right_rows.len());
+                    let mut int_ords: Vec<u64> = if want_runtime_filter && int_kind.is_some() {
+                        Vec::with_capacity(right_rows.len())
+                    } else {
+                        Vec::new()
+                    };
+                    for rrow in right_rows {
+                        let rv = resolve_col(&right_unqual, Some(rrow));
+                        if !matches!(rv, Value::Null) {
+                            if want_runtime_filter && int_kind.is_some() {
+                                let ord = match &rv {
+                                    Value::I32(n) | Value::Date(n) => {
+                                        Some(runtime_filter::i64_to_ord(i64::from(*n)))
+                                    }
+                                    Value::I64(n) | Value::Timestamp(n) => {
+                                        Some(runtime_filter::i64_to_ord(*n))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(o) = ord {
+                                    int_ords.push(o);
+                                }
+                            }
+                            let hkey = join::hash_key(&rv);
+                            charge(48 + hkey.len(), 1)?;
+                            hash_map.entry(JoinHashKey(hkey)).or_default().push(rrow);
+                        }
+                    }
+                    let rf = if want_runtime_filter && !int_ords.is_empty() {
+                        runtime_filter::PrefixRangeFilter::from_ord_slice(&int_ords)
+                            .map(runtime_filter::SelectivityOptionalFilter::new)
+                    } else {
+                        None
+                    };
+                    BuildIndex::Generic {
+                        map: hash_map,
+                        int_kind,
+                        runtime_filter: rf,
+                    }
+                }
+            }
+        } else {
+            let mut hash_map: HashMap<JoinHashKey, Vec<&RowMap>> =
+                HashMap::with_capacity(right_rows.len());
+            for rrow in right_rows {
+                let rv = resolve_col(&right_unqual, Some(rrow));
+                if !matches!(rv, Value::Null) {
+                    let hkey = join::hash_key(&rv);
+                    charge(48 + hkey.len(), 1)?;
+                    hash_map.entry(JoinHashKey(hkey)).or_default().push(rrow);
+                }
+            }
+            BuildIndex::Generic {
+                map: hash_map,
+                int_kind: None,
+                runtime_filter: None,
+            }
+        };
 
         let mut out = Vec::with_capacity(left_rows.len());
         let mut sub_cache = subquery::SubqueryCache::default();
         for lrow in left_rows {
             let lv = resolve_col(left_col, Some(lrow));
             let mut matched = false;
-            if !matches!(lv, Value::Null)
-                && let Some(bucket) = hash_map.get(&JoinHashKey(join::hash_key(&lv)))
-            {
-                for rrow in bucket {
-                    charge_join(lrow, rrow, right_prefix)?;
-                    let mut combined = lrow.clone();
-                    for (k, v) in *rrow {
-                        combined.insert(format!("{right_prefix}.{k}"), v.clone());
-                        combined.entry(k.clone()).or_insert_with(|| v.clone());
+            if !matches!(lv, Value::Null) {
+                match &mut build_index {
+                    BuildIndex::PerfectInt { kind, index } => {
+                        let probe_k = match (*kind, &lv) {
+                            (BuildKeyKind::Int, Value::I32(n))
+                            | (BuildKeyKind::Date, Value::Date(n)) => Some(i64::from(*n)),
+                            (BuildKeyKind::Int, Value::I64(n))
+                            | (BuildKeyKind::Timestamp, Value::Timestamp(n)) => Some(*n),
+                            _ => None,
+                        };
+                        if let Some(k) = probe_k {
+                            for ridx in index.matches(k) {
+                                let rrow = &right_rows[ridx];
+                                charge_join(lrow, rrow, right_prefix)?;
+                                let mut combined = lrow.clone();
+                                for (col, val) in rrow {
+                                    combined.insert(format!("{right_prefix}.{col}"), val.clone());
+                                    combined.entry(col.clone()).or_insert_with(|| val.clone());
+                                }
+                                if self.eval_join_on(
+                                    session,
+                                    &join.on,
+                                    &combined,
+                                    params,
+                                    allow_scan,
+                                    &mut sub_cache,
+                                    ctes,
+                                )? {
+                                    matched = true;
+                                    out.push(combined);
+                                }
+                            }
+                        }
                     }
-                    if self.eval_join_on(
-                        session,
-                        &join.on,
-                        &combined,
-                        params,
-                        allow_scan,
-                        &mut sub_cache,
-                        ctes,
-                    )? {
-                        matched = true;
-                        out.push(combined);
+                    BuildIndex::SaltedStr {
+                        arena,
+                        keys,
+                        table,
+                        buckets,
+                        runtime_filter,
+                    } => {
+                        if let Value::Str(s) = &lv {
+                            let bytes = s.as_bytes();
+                            let pass_rf =
+                                runtime_filter.as_mut().is_none_or(|rf| rf.check_str(bytes));
+                            if pass_rf {
+                                let h = compact::hash_bytes_salted(bytes);
+                                if let Some(bidx) =
+                                    table.find(h, |ei| keys[ei].0.eq_bytes(bytes, arena))
+                                {
+                                    for rrow in &buckets[bidx] {
+                                        charge_join(lrow, rrow, right_prefix)?;
+                                        let mut combined = lrow.clone();
+                                        for (col, val) in *rrow {
+                                            combined.insert(
+                                                format!("{right_prefix}.{col}"),
+                                                val.clone(),
+                                            );
+                                            combined
+                                                .entry(col.clone())
+                                                .or_insert_with(|| val.clone());
+                                        }
+                                        if self.eval_join_on(
+                                            session,
+                                            &join.on,
+                                            &combined,
+                                            params,
+                                            allow_scan,
+                                            &mut sub_cache,
+                                            ctes,
+                                        )? {
+                                            matched = true;
+                                            out.push(combined);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BuildIndex::Generic {
+                        map: hash_map,
+                        int_kind,
+                        runtime_filter,
+                    } => {
+                        let pass_rf =
+                            if let (Some(kind), Some(rf)) = (*int_kind, runtime_filter.as_mut()) {
+                                let probe_k = match (kind, &lv) {
+                                    (BuildKeyKind::Int, Value::I32(n))
+                                    | (BuildKeyKind::Date, Value::Date(n)) => Some(i64::from(*n)),
+                                    (BuildKeyKind::Int, Value::I64(n))
+                                    | (BuildKeyKind::Timestamp, Value::Timestamp(n)) => Some(*n),
+                                    _ => None,
+                                };
+                                probe_k.is_some_and(|k| rf.check_i64(k))
+                            } else {
+                                true
+                            };
+                        if pass_rf
+                            && let Some(bucket) = hash_map.get(&JoinHashKey(join::hash_key(&lv)))
+                        {
+                            for rrow in bucket {
+                                charge_join(lrow, rrow, right_prefix)?;
+                                let mut combined = lrow.clone();
+                                for (k, v) in *rrow {
+                                    combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                                }
+                                if self.eval_join_on(
+                                    session,
+                                    &join.on,
+                                    &combined,
+                                    params,
+                                    allow_scan,
+                                    &mut sub_cache,
+                                    ctes,
+                                )? {
+                                    matched = true;
+                                    out.push(combined);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -11176,6 +11612,14 @@ impl Engine {
             && let Some(c) = cache.as_deref_mut()
         {
             c.correlated.insert(key);
+        }
+        if !cacheable
+            && let Some(c) = cache.as_deref_mut()
+            && let Some(exists) = subquery::try_eval_decorrelated_exists(
+                self, session, subquery, key, row, params, allow_scan, c, ctes,
+            )?
+        {
+            return Ok(Some(if negated { !exists } else { exists }));
         }
         let outer = (!cacheable).then_some(row);
         let QueryResult::Rows { rows: sub_rows, .. } =
@@ -11481,6 +11925,14 @@ impl Engine {
                     && let Some(c) = cache.as_deref_mut()
                 {
                     c.correlated.insert(key);
+                }
+                if !cacheable
+                    && let Some(c) = cache.as_deref_mut()
+                    && let Some(val) = subquery::try_eval_decorrelated_scalar_agg(
+                        self, session, sub, key, row, params, allow_scan, c, ctes,
+                    )?
+                {
+                    return Ok(val);
                 }
                 let outer = (!cacheable).then_some(row);
                 let QueryResult::Rows {
@@ -14108,6 +14560,9 @@ fn sort_rows(
 ) -> Result<(), HpqlError> {
     if rows.len() < 2 || order.is_empty() {
         return Ok(());
+    }
+    if spill::should_external_sort(rows) {
+        return spill::external_sort_rows(rows, order, params);
     }
     let n = rows.len();
     charge(
