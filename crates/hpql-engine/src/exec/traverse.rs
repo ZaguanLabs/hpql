@@ -583,7 +583,7 @@ impl Engine {
 
     /// Pre-compiles a zero-JSON integer-endpoint traversal plan so repeated traversals
     /// avoid catalog lookups, index metadata scans, and table-name allocations, and share
-    /// a write-generation-coherent [`StickyAdjacencyCache`].
+    /// a write-generation-coherent `StickyAdjacencyCache`.
     pub fn prepare_traverse_i64(
         &self,
         db: &str,
@@ -788,7 +788,7 @@ impl Engine {
 }
 
 /// Pre-compiled integer-endpoint BFS traversal plan with an attached
-/// write-generation-coherent [`StickyAdjacencyCache`].
+/// write-generation-coherent `StickyAdjacencyCache`.
 #[derive(Debug, Clone)]
 pub struct PreparedTraverseI64 {
     schema_generation: u64,
