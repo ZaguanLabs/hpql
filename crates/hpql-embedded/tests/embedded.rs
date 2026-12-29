@@ -9508,3 +9508,165 @@ fn issue_45_outer_expr_folding_exists_early_exit_and_reverse_stream_scan()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue_46_sqlite_integer_rowid_affinity_coercion_with_numeric_strings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, f REAL);
+         INSERT INTO t (id, n, f) VALUES ('a', 1, 1.5), ('b', 2, 2.5), ('c', 3, 3.5);
+         CREATE TABLE t_int (id INTEGER PRIMARY KEY, label TEXT);
+         INSERT INTO t_int (id, label) VALUES (1, 'one'), (2, 'two'), (9007199254740993, 'big');
+         CREATE TABLE cursors (c TEXT PRIMARY KEY);
+         INSERT INTO cursors VALUES ('1'), ('3');",
+    )?;
+
+    let ids = |rows: hpql_embedded::Rows| -> Vec<String> {
+        rows.iter()
+            .map(|r| r.get::<String>("id").unwrap())
+            .collect()
+    };
+
+    // Exact Issue #46 repro (unindexed INTEGER column + hidden rowid on TEXT PK)
+    assert_eq!(
+        ids(db.query_sql(
+            "SELECT id FROM t WHERE n > ? ORDER BY n",
+            &params! { "1" => "1" }
+        )?),
+        vec!["b", "c"]
+    );
+    assert_eq!(
+        ids(db.query_sql("SELECT id FROM t WHERE n = ?", &params! { "1" => "2" })?),
+        vec!["b"]
+    );
+    assert_eq!(
+        ids(db.query_sql(
+            "SELECT id FROM t WHERE rowid > ? ORDER BY rowid",
+            &params! { "1" => "1" }
+        )?),
+        vec!["b", "c"]
+    );
+    assert_eq!(
+        ids(db.query_sql("SELECT id FROM t WHERE rowid = ?", &params! { "1" => "2" })?),
+        vec!["b"]
+    );
+
+    // Secondary index on INTEGER column + edge cases (whitespace, leading zeros, 2.0, 2.5, non-numeric)
+    db.execute_sql("CREATE INDEX idx_t_n ON t (n)", &params! {})?;
+    for s in ["2", " 2 ", "2.0", "002", "+2"] {
+        assert_eq!(
+            ids(db.query_sql("SELECT id FROM t WHERE n = ?", &params! { "1" => s })?),
+            vec!["b"],
+            "n = {s:?}"
+        );
+    }
+    for s in ["2abc", "", "NaN", "inf", "2.5"] {
+        assert!(
+            db.query_sql("SELECT id FROM t WHERE n = ?", &params! { "1" => s })?
+                .is_empty(),
+            "expected empty for n = {s:?}"
+        );
+    }
+    assert_eq!(
+        ids(db.query_sql("SELECT id FROM t WHERE n > ?", &params! { "1" => "2.5" })?),
+        vec!["c"]
+    );
+    assert_eq!(
+        ids(db.query_sql("SELECT id FROM t WHERE f = ?", &params! { "1" => "2.5" })?),
+        vec!["b"]
+    );
+
+    // IN list, BETWEEN, and IN (subquery) with numeric strings
+    assert_eq!(
+        ids(db.query_sql(
+            "SELECT id FROM t WHERE n IN (?, ?) ORDER BY n",
+            &params! { "1" => "1", "2" => "3" }
+        )?),
+        vec!["a", "c"]
+    );
+    assert_eq!(
+        ids(db.query_sql(
+            "SELECT id FROM t WHERE n BETWEEN ? AND ? ORDER BY n",
+            &params! { "1" => "1", "2" => "2" }
+        )?),
+        vec!["a", "b"]
+    );
+    assert_eq!(
+        ids(db.query_sql(
+            "SELECT id FROM t WHERE rowid IN (SELECT c FROM cursors) ORDER BY rowid",
+            &params! {}
+        )?),
+        vec!["a", "c"]
+    );
+
+    // INTEGER PRIMARY KEY + 64-bit cursor string > 2^53 (both ad-hoc & PreparedSql + tx)
+    let prep_eq = db.prepare_sql("SELECT label FROM t_int WHERE id = ?")?;
+    let prep_gt = db.prepare_sql("SELECT label FROM t_int WHERE rowid > ? ORDER BY rowid")?;
+    assert_eq!(
+        db.query_prepared_sql_1(&prep_eq, "1", &Value::Str("9007199254740993".into()))?
+            .first()
+            .unwrap()
+            .get::<String>("label")?,
+        "big"
+    );
+    let gt_labels: Vec<String> = db
+        .query_prepared_sql_1(&prep_gt, "1", &Value::Str("1".into()))?
+        .iter()
+        .map(|r| r.get::<String>("label").unwrap())
+        .collect();
+    assert_eq!(gt_labels, vec!["two", "big"]);
+    assert!(
+        db.query_prepared_sql_1(&prep_eq, "1", &Value::Str("not_a_number".into()))?
+            .is_empty()
+    );
+
+    // SQLite spec fidelity: untyped literals `1 = '1'` remain false (0), and TEXT col vs int param stays false
+    assert_eq!(
+        db.query_sql("SELECT 1 = '1' AS eq", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("eq")?,
+        0
+    );
+    db.execute_sql(
+        "INSERT INTO t (id, n, f) VALUES ('10', 10, 10.0)",
+        &params! {},
+    )?;
+    assert!(
+        db.query_sql("SELECT id FROM t WHERE id = ?", &params! { "1" => 10_i64 })?
+            .is_empty()
+    );
+
+    // UPDATE and DELETE with WHERE rowid = ? using numeric string parameter
+    let upd = db.execute_sql(
+        "UPDATE t SET n = 99 WHERE rowid = ?",
+        &params! { "1" => "2" },
+    )?;
+    assert_eq!(upd.affected(), 1);
+    assert_eq!(
+        db.query_sql("SELECT n FROM t WHERE id = 'b'", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("n")?,
+        99
+    );
+    let del = db.execute_sql("DELETE FROM t WHERE rowid = ?", &params! { "1" => "2" })?;
+    assert_eq!(del.affected(), 1);
+    assert!(
+        db.query_sql("SELECT id FROM t WHERE rowid = ?", &params! { "1" => "2" })?
+            .is_empty()
+    );
+
+    // Inside explicit transaction with PreparedSql
+    {
+        let db_arc = std::sync::Arc::new(db);
+        let mut tx = db_arc.begin_write_transaction_owned()?;
+        let r = tx.query_prepared_sql(&prep_eq, &params! { "1" => "2" })?;
+        assert_eq!(r.first().unwrap().get::<String>("label")?, "two");
+        tx.commit()?;
+    }
+
+    Ok(())
+}

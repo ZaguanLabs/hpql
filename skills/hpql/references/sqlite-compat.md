@@ -72,6 +72,7 @@ INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
   - **`pragma_*` table-valued functions:** `pragma_table_info('t')`, `pragma_table_xinfo('t')`, `pragma_database_list`, `pragma_page_size`, `pragma_page_count`, `pragma_freelist_count`, `pragma_data_version` (including combined queries like `SELECT data_version, total_changes() FROM pragma_data_version`).
 - **SQLite Session & Value Semantics:**
   - Booleans returned as `0`/`1` integers in SQLite mode (`true`/`false` in native HPQL).
+  - `INTEGER`, `REAL`, `NUMERIC`, and implicit `rowid` columns coerce well-formed numeric strings in comparisons (`WHERE rowid > ?` / `WHERE n = ?` with `"1"` / `"2"` / 64-bit `CAST(rowid AS TEXT)` cursors, including PK/index/range lookups and `PreparedSql`), while untyped literals (`SELECT 1 = '1'` → `0`) and `TEXT` column vs integer parameters keep exact SQLite rules.
   - JSON1 mutators coerce to `TEXT` columns and return JSON strings.
   - `length(TEXT)` counts **Unicode characters** (`6` for `'RÉSUMÉ'`), while `length(CAST(x AS BLOB))` and `octet_length(TEXT)` count **bytes** (`8`).
   - `changes()`, `total_changes()`, and `last_insert_rowid()` work standalone, inside `SELECT ... FROM pragma_data_version`, and directly via `db.lastChanges` / `db.totalChanges` / `db.lastInsertRowid`.
@@ -81,7 +82,7 @@ INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
 
 ## 3. Streaming Migration from Existing SQLite Files (`importSqlite`)
 
-In Node.js (`@hpql/embedded`), migrate any SQLite `.db`/`.sqlite` file directly into an HPQL file (unencrypted or encrypted) in bounded memory chunks:
+In Node.js (`@hpql/embedded`), migrate any SQLite `.db`/`.sqlite` file directly into an HPQL file (unencrypted or encrypted) in bounded memory chunks. Physical tables are bulk-loaded first in `ORDER BY rowid ASC` order (for non-`WITHOUT ROWID` tables), followed by secondary/partial/expression indexes, virtual tables (skipping FTS5 shadow tables and contentless `content = ''` row reads safely), and triggers:
 
 ```ts
 import { importSqlite } from "@hpql/embedded";

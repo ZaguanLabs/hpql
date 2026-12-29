@@ -1958,8 +1958,12 @@ impl Engine {
                     if let Some((_, value)) = preds.into_iter().find(|(col, _)| *col == pk.name)
                         && !matches!(value, Value::Null)
                     {
-                        let key = coerce_value(value, &pk.col_type, false, &pk.name)?;
-                        locks.lock(&session.database, table, &encode_key_value(&key))?;
+                        let candidate =
+                            crate::eval::apply_sqlite_numeric_affinity(&value, &pk.col_type)
+                                .unwrap_or(value);
+                        if let Ok(key) = coerce_value(candidate, &pk.col_type, false, &pk.name) {
+                            locks.lock(&session.database, table, &encode_key_value(&key))?;
+                        }
                     }
                 } else {
                     let mut pk_vals = Vec::with_capacity(pk_cols.len());
@@ -4908,7 +4912,7 @@ impl Engine {
         eq_preds: &[(String, Value)],
         range_preds: &[(String, BinOp, Value)],
         page: Option<&GetQuery>,
-    ) -> Result<Option<(usize, AccessPlan)>, HpqlError> {
+    ) -> Option<(usize, AccessPlan)> {
         let mut matched_eq: Vec<Value> = Vec::with_capacity(pk_cols.len());
         for col in pk_cols {
             if let Some((_, val)) = eq_preds.iter().find(|(c, _)| c == &col.name) {
@@ -4916,7 +4920,11 @@ impl Engine {
                     matched_eq.clear();
                     break;
                 }
-                let coerced = coerce_value(val.clone(), &col.col_type, false, &col.name)?;
+                let candidate = crate::eval::apply_sqlite_numeric_affinity(val, &col.col_type)
+                    .unwrap_or_else(|| val.clone());
+                let Ok(coerced) = coerce_value(candidate, &col.col_type, false, &col.name) else {
+                    break;
+                };
                 matched_eq.push(coerced);
             } else {
                 break;
@@ -4926,10 +4934,7 @@ impl Engine {
             let mut key_bytes = Vec::with_capacity(pk_cols.len() * 16);
             let refs: Vec<&Value> = matched_eq.iter().collect();
             Self::encode_pk_values_into(table, &refs, &mut key_bytes);
-            return Ok(Some((
-                pk_cols.len(),
-                AccessPlan::CompositePkLookup { key_bytes },
-            )));
+            return Some((pk_cols.len(), AccessPlan::CompositePkLookup { key_bytes }));
         }
         let prefix_len = matched_eq.len();
         let mut base_prefix = Vec::with_capacity(prefix_len * 16);
@@ -4954,25 +4959,25 @@ impl Engine {
             false,
             &trailing_bounds,
         ) {
-            Ok(Some((
+            Some((
                 prefix_len + 1,
                 AccessPlan::PkRangeScan {
                     start_key,
                     end_key,
                     ordered,
                 },
-            )))
+            ))
         } else if prefix_len > 0 {
-            Ok(Some((
+            Some((
                 prefix_len,
                 AccessPlan::PkPrefixScan {
                     prefix_bytes: base_prefix,
                     prefix_len,
                     ordered,
                 },
-            )))
+            ))
         } else {
-            Ok(None)
+            None
         }
     }
 
@@ -5004,9 +5009,14 @@ impl Engine {
             && qualifier_matches_table(col.qualifier.as_deref(), &table.name, alias)
             && matches!(right.as_ref(), Expr::Param(_) | Expr::Int(_) | Expr::Str(_))
         {
-            return Ok(AccessPlan::PkLookup {
-                key_val: eval_expr(right, None, params)?,
-            });
+            let raw_val = eval_expr(right, None, params)?;
+            let key_val = crate::eval::apply_sqlite_numeric_affinity(&raw_val, &pk_col.col_type)
+                .unwrap_or(raw_val);
+            if matches!(key_val, Value::Null)
+                || coerce_value(key_val.clone(), &pk_col.col_type, false, &pk_col.name).is_ok()
+            {
+                return Ok(AccessPlan::PkLookup { key_val });
+            }
         }
         let joins = get.map_or(&[][..], |q| q.joins.as_slice());
         let mut eq_preds = filter.map_or_else(Vec::new, |f| {
@@ -5063,7 +5073,7 @@ impl Engine {
 
         if is_composite_pk {
             if let Some((matched, plan)) =
-                Self::plan_composite_pk_access(table, &pk_cols, &eq_preds, &range_preds, page)?
+                Self::plan_composite_pk_access(table, &pk_cols, &eq_preds, &range_preds, page)
             {
                 if matches!(plan, AccessPlan::CompositePkLookup { .. }) {
                     return Ok(plan);
@@ -5073,18 +5083,18 @@ impl Engine {
         } else {
             // 1. Single-column primary key exact or IN-list lookup
             if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
-                if matches!(val, Value::Null)
-                    || coerce_value(val.clone(), &pk_col.col_type, false, &pk_col.name).is_ok()
+                let probed = crate::eval::apply_sqlite_numeric_affinity(val, &pk_col.col_type)
+                    .unwrap_or_else(|| val.clone());
+                if matches!(probed, Value::Null)
+                    || coerce_value(probed.clone(), &pk_col.col_type, false, &pk_col.name).is_ok()
                 {
-                    return Ok(AccessPlan::PkLookup {
-                        key_val: val.clone(),
-                    });
+                    return Ok(AccessPlan::PkLookup { key_val: probed });
                 }
                 // A non-coercible probe across incompatible type families (e.g. json_extract
                 // returning an integer or bool for a TEXT PK) can never match any row; avoid
                 // both spurious TypeMismatch errors and FullScan fallbacks.
                 if !matches!(
-                    (&pk_col.col_type, val),
+                    (&pk_col.col_type, &probed),
                     (
                         ColumnType::I16
                             | ColumnType::U32
@@ -8418,8 +8428,11 @@ impl Engine {
                 charge(key_vals.len().saturating_mul(64), key_vals.len())?;
                 let mut keys = Vec::with_capacity(key_vals.len());
                 for kv in key_vals {
+                    let candidate =
+                        crate::eval::apply_sqlite_numeric_affinity(kv, &pk_col.col_type)
+                            .unwrap_or_else(|| kv.clone());
                     if let Ok(coerced) =
-                        coerce_value(kv.clone(), &pk_col.col_type, false, &pk_col.name)
+                        coerce_value(candidate, &pk_col.col_type, false, &pk_col.name)
                     {
                         keys.push(encode_key_value(&coerced));
                     }
@@ -9418,7 +9431,13 @@ impl Engine {
                 let r = self.eval_expr_with_subquery_and_ctes(
                     session, right, row, params, allow_scan, cache, ctes,
                 )?;
-                Ok(as_tribool(&eval_binary_values(&l, *op, &r)?))
+                Ok(as_tribool(&crate::eval::sqlite_affinity_cmp_values(
+                    &l,
+                    crate::eval::expr_has_col_affinity(left),
+                    *op,
+                    &r,
+                    crate::eval::expr_has_col_affinity(right),
+                )?))
             }
             _ if expr_has_subquery(expr) => {
                 Ok(as_tribool(&self.eval_expr_with_subquery_and_ctes(
@@ -9534,11 +9553,12 @@ impl Engine {
             cache.as_deref_mut(),
             ctes,
         )?;
+        let lhs_is_col = crate::eval::expr_has_col_affinity(lhs_expr);
         let key = std::ptr::from_ref(subquery) as usize;
         if let Some(c) = cache.as_deref()
             && let Some(cached) = c.in_sets.get(&key)
         {
-            return Ok(cached.eval(lhs, negated));
+            return Ok(cached.eval(lhs, lhs_is_col, negated));
         }
         let known_correlated = cache
             .as_deref()
@@ -9561,7 +9581,7 @@ impl Engine {
                 return Ok(Some(negated));
             };
             let cached = subquery::CachedInSubquery::from_rows(sub_rows)?;
-            let out = cached.eval(lhs, negated);
+            let out = cached.eval(lhs, lhs_is_col, negated);
             if let Some(c) = cache {
                 c.in_sets.insert(key, cached);
             }
@@ -9589,7 +9609,11 @@ impl Engine {
         for r in &sub_rows {
             match r.values.first() {
                 Some(Value::Null) | None => saw_null = true,
-                Some(v) if values_equal(&lhs, v) => return Ok(Some(!negated)),
+                Some(v)
+                    if crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false) =>
+                {
+                    return Ok(Some(!negated));
+                }
                 _ => {}
             }
         }
@@ -9711,6 +9735,7 @@ impl Engine {
                 negated,
             } if expr_has_subquery(expr) => {
                 let nocase = matches!(lhs_expr.as_ref(), Expr::Collate { nocase: true, .. });
+                let lhs_is_col = crate::eval::expr_has_col_affinity(lhs_expr);
                 let lhs = self.eval_expr_with_subquery_and_ctes(
                     session,
                     lhs_expr,
@@ -9720,17 +9745,24 @@ impl Engine {
                     cache.as_deref_mut(),
                     ctes,
                 )?;
-                crate::eval::eval_in_list_collated(&lhs, list, *negated, nocase, &mut |item| {
-                    self.eval_expr_with_subquery_and_ctes(
-                        session,
-                        item,
-                        row,
-                        params,
-                        allow_scan,
-                        cache.as_deref_mut(),
-                        ctes,
-                    )
-                })
+                crate::eval::eval_in_list_collated(
+                    &lhs,
+                    lhs_is_col,
+                    list,
+                    *negated,
+                    nocase,
+                    &mut |item| {
+                        self.eval_expr_with_subquery_and_ctes(
+                            session,
+                            item,
+                            row,
+                            params,
+                            allow_scan,
+                            cache.as_deref_mut(),
+                            ctes,
+                        )
+                    },
+                )
             }
             Expr::IsNull {
                 expr: inner,
@@ -12913,8 +12945,9 @@ fn eval_aggregate_expr(
             list,
             negated,
         } => {
+            let lhs_is_col = crate::eval::expr_has_col_affinity(expr);
             let lhs = eval_aggregate_expr(expr, bucket, ctx)?;
-            eval_in_list_with(&lhs, list, *negated, &mut |item| {
+            eval_in_list_with(&lhs, lhs_is_col, list, *negated, &mut |item| {
                 eval_aggregate_expr(item, bucket, ctx)
             })
         }
@@ -13587,10 +13620,12 @@ fn collect_in_predicates(
 }
 
 fn coerce_for_table_col(table: &TableDef, col_name: &str, val: &Value) -> Value {
-    if let Some(col) = table.columns.iter().find(|c| c.name == col_name)
-        && let Ok(coerced) = coerce_value(val.clone(), &col.col_type, col.nullable, &col.name)
-    {
-        return coerced;
+    if let Some(col) = table.columns.iter().find(|c| c.name == col_name) {
+        let candidate = crate::eval::apply_sqlite_numeric_affinity(val, &col.col_type)
+            .unwrap_or_else(|| val.clone());
+        if let Ok(coerced) = coerce_value(candidate, &col.col_type, col.nullable, &col.name) {
+            return coerced;
+        }
     }
     val.clone()
 }
@@ -14675,8 +14710,10 @@ pub(super) fn compute_col_range_bounds(
         if matches!(raw_val, Value::Null) {
             continue;
         }
+        let candidate = crate::eval::apply_sqlite_numeric_affinity(raw_val, &col_def.col_type)
+            .unwrap_or_else(|| raw_val.clone());
         let Ok(coerced) = coerce_value(
-            raw_val.clone(),
+            candidate,
             &col_def.col_type,
             col_def.nullable,
             &col_def.name,

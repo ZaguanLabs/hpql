@@ -9,7 +9,7 @@ use hpql_core::{HpqlError, Row, TableDef, Value};
 use hpql_lang::ast::{ColRef, Expr, GetQuery, SelectItem};
 
 use super::group::DistinctValue;
-use super::{Engine, has_aggregates, join, values_equal};
+use super::{Engine, has_aggregates, join};
 
 /// Per-query cache for uncorrelated `IN`, `EXISTS`, and scalar subqueries evaluated
 /// across outer rows of a read-only `GET` query, plus memoized correlation checks and
@@ -71,7 +71,7 @@ impl CachedInSubquery {
         })
     }
 
-    pub(super) fn eval(&self, lhs: Value, negated: bool) -> Option<bool> {
+    pub(super) fn eval(&self, lhs: Value, lhs_is_col: bool, negated: bool) -> Option<bool> {
         if self.empty {
             return Some(negated);
         }
@@ -83,7 +83,9 @@ impl CachedInSubquery {
         {
             DistinctValue::new(lhs).is_some_and(|key| set.contains(&key))
         } else {
-            self.values.iter().any(|v| values_equal(&lhs, v))
+            self.values
+                .iter()
+                .any(|v| crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false))
         };
         if found {
             Some(!negated)

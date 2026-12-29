@@ -56,8 +56,176 @@ pub(crate) fn update_session_dml_state(
     SESSION_DML_STATE.set((changes, last_insert_rowid, total_changes, sqlite_mode));
 }
 
-pub(super) fn is_sqlite_mode() -> bool {
+pub(crate) fn is_sqlite_mode() -> bool {
     SESSION_DML_STATE.get().3
+}
+
+/// Parses a well-formed `SQLite` numeric string (optional ASCII whitespace, sign, digits,
+/// optional fractional/scientific notation; rejects trailing garbage, hex, `NaN`, and `inf`)
+/// into `Value::I64` (preserving full 64-bit integer precision) or `Value::F64`.
+pub(crate) fn parse_sqlite_numeric_str(input: &str) -> Option<Value> {
+    let trimmed =
+        input.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(int_val) = trimmed.parse::<i64>() {
+        return Some(Value::I64(int_val));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+        pos += 1;
+    }
+    let int_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    let has_int = pos > int_start;
+    let mut has_frac = false;
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        has_frac = pos > frac_start;
+    }
+    if !has_int && !has_frac {
+        return None;
+    }
+    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+        pos += 1;
+        if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+            pos += 1;
+        }
+        let exp_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == exp_start {
+            return None;
+        }
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    let float_val = trimmed.parse::<f64>().ok()?;
+    if !float_val.is_finite() {
+        return None;
+    }
+    if float_val.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&float_val)
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let int_val = float_val as i64;
+        #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+        if (int_val as f64) == float_val {
+            return Some(Value::I64(int_val));
+        }
+    }
+    Some(Value::F64(float_val))
+}
+
+/// Applies `SQLite` `INTEGER`/`REAL`/`NUMERIC` column affinity to a string comparison probe
+/// when `SQLite` compatibility mode is active.
+pub(crate) fn apply_sqlite_numeric_affinity(val: &Value, col_type: &ColumnType) -> Option<Value> {
+    if !is_sqlite_mode() {
+        return None;
+    }
+    let Value::Str(s) = val else {
+        return None;
+    };
+    if matches!(
+        col_type,
+        ColumnType::I16
+            | ColumnType::U32
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::F64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Bool
+    ) {
+        parse_sqlite_numeric_str(s)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when an expression carries `SQLite` column/CAST numeric affinity.
+pub(crate) fn expr_has_col_affinity(expr: &Expr) -> bool {
+    match expr {
+        Expr::Col(_) => true,
+        Expr::Collate { expr, .. } => expr_has_col_affinity(expr),
+        Expr::FuncCall { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "cast_signed" | "cast_int" | "cast_real" | "cast_numeric"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn sqlite_affinity_values_equal(
+    l: &Value,
+    left_is_col: bool,
+    r: &Value,
+    right_is_col: bool,
+) -> bool {
+    if is_sqlite_mode() {
+        if left_is_col
+            && is_numeric_value(l)
+            && let Value::Str(s) = r
+            && let Some(coerced) = parse_sqlite_numeric_str(s)
+        {
+            return values_equal(l, &coerced);
+        }
+        if right_is_col
+            && is_numeric_value(r)
+            && let Value::Str(s) = l
+            && let Some(coerced) = parse_sqlite_numeric_str(s)
+        {
+            return values_equal(&coerced, r);
+        }
+    }
+    values_equal(l, r)
+}
+
+pub(crate) fn sqlite_affinity_cmp_values(
+    l: &Value,
+    left_is_col: bool,
+    op: BinOp,
+    r: &Value,
+    right_is_col: bool,
+) -> Result<Value, HpqlError> {
+    if is_sqlite_mode()
+        && matches!(
+            op,
+            BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Is
+                | BinOp::IsNot
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq
+        )
+    {
+        if left_is_col
+            && is_numeric_value(l)
+            && let Value::Str(s) = r
+            && let Some(coerced) = parse_sqlite_numeric_str(s)
+        {
+            return eval_binary_values(l, op, &coerced);
+        }
+        if right_is_col
+            && is_numeric_value(r)
+            && let Value::Str(s) = l
+            && let Some(coerced) = parse_sqlite_numeric_str(s)
+        {
+            return eval_binary_values(&coerced, op, r);
+        }
+    }
+    eval_binary_values(l, op, r)
 }
 
 use hpql_core::budget::charge;
@@ -142,8 +310,9 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             negated,
         } => {
             let nocase = matches!(expr.as_ref(), Expr::Collate { nocase: true, .. });
+            let lhs_is_col = expr_has_col_affinity(expr);
             let lhs = eval_expr(expr, row, params)?;
-            eval_in_list_collated(&lhs, list, *negated, nocase, &mut |item| {
+            eval_in_list_collated(&lhs, lhs_is_col, list, *negated, nocase, &mut |item| {
                 eval_expr(item, row, params)
             })
         }
@@ -235,6 +404,7 @@ pub(crate) fn as_tribool(v: &Value) -> Option<bool> {
 
 pub(crate) fn eval_in_list_with<F>(
     lhs: &Value,
+    lhs_is_col: bool,
     list: &[Expr],
     negated: bool,
     eval: &mut F,
@@ -242,11 +412,12 @@ pub(crate) fn eval_in_list_with<F>(
 where
     F: FnMut(&Expr) -> Result<Value, HpqlError>,
 {
-    eval_in_list_collated(lhs, list, negated, false, eval)
+    eval_in_list_collated(lhs, lhs_is_col, list, negated, false, eval)
 }
 
 pub(crate) fn eval_in_list_collated<F>(
     lhs: &Value,
+    lhs_is_col: bool,
     list: &[Expr],
     negated: bool,
     nocase: bool,
@@ -273,7 +444,7 @@ where
             let eq = if nocase {
                 values_equal_nocase(lhs, &rhs)?
             } else {
-                values_equal(lhs, &rhs)
+                sqlite_affinity_values_equal(lhs, lhs_is_col, &rhs, expr_has_col_affinity(item))
             };
             if eq {
                 return Ok(Value::Bool(!negated));
@@ -349,6 +520,8 @@ where
     let nocase = expr_collation(left)
         .or_else(|| expr_collation(right))
         .unwrap_or(false);
+    let left_is_col = expr_has_col_affinity(left);
+    let right_is_col = expr_has_col_affinity(right);
     if nocase
         && matches!(
             op,
@@ -364,7 +537,7 @@ where
     {
         return eval_binary_values_nocase(&l, op, &r);
     }
-    eval_binary_values(&l, op, &r)
+    sqlite_affinity_cmp_values(&l, left_is_col, op, &r, right_is_col)
 }
 
 fn eval_binary_values_nocase(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
@@ -743,9 +916,24 @@ fn eval_between(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<
             message: "between() requires three arguments".into(),
         });
     };
+    let lhs_is_col = expr_has_col_affinity(expr);
     let value = eval_expr(expr, row, params)?;
-    let low = eval_binary_values(&value, BinOp::GtEq, &eval_expr(lower, row, params)?)?;
-    let high = eval_binary_values(&value, BinOp::LtEq, &eval_expr(upper, row, params)?)?;
+    let lo_val = eval_expr(lower, row, params)?;
+    let hi_val = eval_expr(upper, row, params)?;
+    let low = sqlite_affinity_cmp_values(
+        &value,
+        lhs_is_col,
+        BinOp::GtEq,
+        &lo_val,
+        expr_has_col_affinity(lower),
+    )?;
+    let high = sqlite_affinity_cmp_values(
+        &value,
+        lhs_is_col,
+        BinOp::LtEq,
+        &hi_val,
+        expr_has_col_affinity(upper),
+    )?;
     Ok(match (low, high) {
         (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
         (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),

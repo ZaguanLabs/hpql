@@ -1554,4 +1554,80 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #46-#47: SQLite INTEGER/rowid numeric-string affinity coercion and importSqlite with contentless FTS5', () => {
+    // Issue #46: INTEGER/rowid affinity coercion against numeric string parameters
+    const db = Database.inMemory({ strictIndexes: false });
+    db.executeSql('CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER)');
+    db.executeSql("INSERT INTO t (id, n) VALUES ('a', 1), ('b', 2), ('c', 3)");
+
+    assert.deepEqual(db.querySql('SELECT id FROM t WHERE n > ? ORDER BY n', ['1']), [{ id: 'b' }, { id: 'c' }]);
+    assert.deepEqual(db.querySql('SELECT id FROM t WHERE n = ?', ['2']), [{ id: 'b' }]);
+    assert.deepEqual(db.querySql('SELECT id FROM t WHERE rowid > ? ORDER BY rowid', ['1']), [
+      { id: 'b' },
+      { id: 'c' },
+    ]);
+    assert.deepEqual(db.querySql('SELECT id FROM t WHERE rowid = ?', ['2']), [{ id: 'b' }]);
+
+    // Cursor pagination with CAST(rowid AS TEXT) + PreparedSql + UPDATE WHERE rowid = ?
+    const page1 = db.querySql('SELECT id, CAST(rowid AS TEXT) AS cursor FROM t ORDER BY rowid LIMIT 1');
+    assert.deepEqual(page1, [{ id: 'a', cursor: '1' }]);
+    const stmtNext = db.prepareSql('SELECT id FROM t WHERE rowid > ? ORDER BY rowid');
+    assert.deepEqual(stmtNext.query([page1[0].cursor]), [{ id: 'b' }, { id: 'c' }]);
+
+    const upd = db.executeSql('UPDATE t SET n = 20 WHERE rowid = ?', ['2']);
+    assert.equal(upd.affected, 1);
+    assert.deepEqual(db.queryOneSql('SELECT n FROM t WHERE id = ?', ['b']), { n: 20 });
+    assert.deepEqual(db.queryOneSql("SELECT 1 = '1' AS eq"), { eq: 0 });
+    db.close();
+
+    // Issue #47: importSqlite handles contentless FTS5 virtual tables, shadow tables, WITHOUT ROWID, and rowid ordering
+    withTempDir((dir) => {
+      const sqPath = join(dir, 'fts-contentless.sqlite');
+      const hpqlPath = join(dir, 'fts-contentless.hpqldb');
+
+      const src = new DatabaseSync(sqPath);
+      src.exec(`
+        CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE INDEX idx_docs_body ON docs (body);
+        CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+        CREATE VIRTUAL TABLE docs_fts USING fts5(body, content = '', contentless_delete = 1, tokenize = 'trigram');
+        CREATE TRIGGER docs_ai AFTER INSERT ON docs BEGIN
+          INSERT INTO docs_fts (rowid, body) VALUES (NEW.rowid, NEW.body);
+        END;
+      `);
+      // Insert in reverse PK order so rowid order ('z' -> 1, 'a' -> 2) differs from TEXT PK order
+      src.prepare('INSERT INTO docs (id, body) VALUES (?, ?)').run('z', 'first inserted doc');
+      src.prepare('INSERT INTO docs (id, body) VALUES (?, ?)').run('a', 'second inserted doc');
+      src.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run('k1', 'v1');
+      src.close();
+
+      const stats = importSqlite(sqPath, hpqlPath);
+      assert.equal(stats.tables, 3); // docs, kv, docs_fts
+      assert.equal(stats.indexes, 1); // idx_docs_body
+      assert.equal(stats.triggers, 1); // docs_ai
+      assert.equal(stats.rows, 3); // 2 docs + 1 kv (contentless docs_fts skipped safely)
+
+      const migrated = Database.open(hpqlPath, { encryption: { mode: 'none' } });
+      // Implicit rowid order preserved ('z' before 'a')
+      const docsOrdered = migrated.querySql('SELECT id, rowid FROM docs ORDER BY rowid ASC');
+      assert.deepEqual(
+        docsOrdered.map((r) => r.id),
+        ['z', 'a']
+      );
+      assert.deepEqual(migrated.querySql('SELECT k, v FROM kv'), [{ k: 'k1', v: 'v1' }]);
+
+      // No leaked FTS5 shadow tables in sqlite_master
+      const tblNames = migrated
+        .querySql("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map((r) => r.name);
+      assert.ok(!tblNames.some((n) => n.startsWith('docs_fts_')), `unexpected shadow tables: ${tblNames}`);
+
+      // Trigger fires on new inserts and populates docs_fts cleanly
+      migrated.executeSql('INSERT INTO docs (id, body) VALUES (?, ?)', ['m', 'fresh_trigram_signal']);
+      const hits = migrated.querySql('SELECT body FROM docs_fts WHERE docs_fts MATCH ?', ['trigram_signal']);
+      assert.deepEqual(hits, [{ body: 'fresh_trigram_signal' }]);
+      migrated.close();
+    });
+  });
 });

@@ -327,7 +327,7 @@ impl Database {
             if let Some(compiled) = &ps.compiled
                 && compiled.database() == self.default_db
                 && let Some((columns, rows, next_cursor)) =
-                    engine.execute_compiled_get_fast_with_strict(false, compiled, params)?
+                    engine.execute_compiled_get_fast_sqlite(compiled, params)?
             {
                 let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
                 out_rows.normalize_sqlite_values();
@@ -363,7 +363,7 @@ impl Database {
             && compiled.database() == self.default_db
             && let Some((columns, rows, next_cursor)) = self
                 .engine()?
-                .execute_compiled_get_fast_with_strict(false, compiled, args)?
+                .execute_compiled_get_fast_sqlite(compiled, args)?
         {
             let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
             out_rows.normalize_sqlite_values();
@@ -390,7 +390,7 @@ impl Database {
             let slice: [(&str, &Value); 1] = [(name, value)];
             if let Some((columns, rows, next_cursor)) = self
                 .engine()?
-                .execute_compiled_get_fast_with_strict(false, compiled, slice.as_slice())?
+                .execute_compiled_get_fast_sqlite(compiled, slice.as_slice())?
             {
                 let mut out_rows = Rows::new_shared(columns, rows, next_cursor, 0, None);
                 out_rows.normalize_sqlite_values();

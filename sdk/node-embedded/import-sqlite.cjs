@@ -32,17 +32,20 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
       .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
       .all();
 
-    const tables = [];
-    const ftsTables = new Set();
+    const rawTables = [];
+    const virtualTables = [];
+    const virtualTableNames = new Set();
     const indexes = [];
     const triggers = [];
 
     for (const row of masterRows) {
       if (row.type === 'table') {
-        if (/USING\s+fts5/i.test(row.sql)) {
-          ftsTables.add(row.name);
+        if (/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(row.sql)) {
+          virtualTables.push(row);
+          virtualTableNames.add(row.name);
+        } else {
+          rawTables.push(row);
         }
-        tables.push(row);
       } else if (row.type === 'index') {
         indexes.push(row);
       } else if (row.type === 'trigger') {
@@ -50,71 +53,123 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
       }
     }
 
-    // Filter out internal FTS5 shadow tables (`<fts>_data`, `_idx`, `_content`, `_docsize`, `_config`).
-    const userTables = tables.filter((t) => {
-      for (const fts of ftsTables) {
+    const isShadowTable = (name) => {
+      for (const vtab of virtualTableNames) {
         if (
-          t.name === `${fts}_data` ||
-          t.name === `${fts}_idx` ||
-          t.name === `${fts}_content` ||
-          t.name === `${fts}_docsize` ||
-          t.name === `${fts}_config`
+          name === `${vtab}_data` ||
+          name === `${vtab}_idx` ||
+          name === `${vtab}_content` ||
+          name === `${vtab}_docsize` ||
+          name === `${vtab}_config` ||
+          name === `${vtab}_segments` ||
+          name === `${vtab}_segdir` ||
+          name === `${vtab}_stat`
         ) {
-          return false;
+          return true;
         }
       }
-      return true;
-    });
+      return false;
+    };
 
-    // 1. Create all tables & FTS5 virtual tables
-    for (const tbl of userTables) {
-      dst.executeSql(tbl.sql);
-      tableCount += 1;
-    }
+    // Filter out internal FTS5 / virtual shadow tables (`<vtab>_data`, `_idx`, `_content`, `_docsize`, `_config`, ...).
+    const physicalTables = rawTables.filter((t) => !isShadowTable(t.name));
 
-    // 2. Stream all rows via BulkLoader
-    const loader = dst.bulkLoader();
-    for (const tbl of userTables) {
-      const dstInfo = dst.querySql(`PRAGMA table_info("${tbl.name.replace(/"/g, '""')}")`);
-      const srcInfo = src.prepare(`PRAGMA table_info("${tbl.name.replace(/"/g, '""')}")`).all();
+    const quoteIdent = (name) => `"${name.replace(/"/g, '""')}"`;
+
+    const copyTableRows = (tbl, loader, { isVirtual }) => {
+      const quotedName = quoteIdent(tbl.name);
+      const dstInfo = dst.querySql(`PRAGMA table_info(${quotedName})`);
+      const srcInfo = src.prepare(`PRAGMA table_info(${quotedName})`).all();
       const dstCols = dstInfo.map((c) => c.name);
       const srcCols = srcInfo.map((c) => c.name);
+      if (srcCols.length === 0) {
+        return;
+      }
       const needsSyntheticRowid =
         dstCols.length === srcCols.length + 1 && dstCols[0] === 'rowid' && !srcCols.includes('rowid');
+      const withoutRowid = !isVirtual && /\bWITHOUT\s+ROWID\b/i.test(tbl.sql);
 
-      const qCols = srcCols.map((c) => `"${c.replace(/"/g, '""')}"`).join(', ');
+      const qCols = srcCols.map(quoteIdent).join(', ');
+      const orderClause = withoutRowid ? '' : ' ORDER BY rowid ASC';
       const selectSql = needsSyntheticRowid
-        ? `SELECT rowid, ${qCols} FROM "${tbl.name.replace(/"/g, '""')}" ORDER BY rowid ASC`
-        : `SELECT ${qCols} FROM "${tbl.name.replace(/"/g, '""')}"`;
+        ? `SELECT rowid, ${qCols} FROM ${quotedName}${orderClause}`
+        : `SELECT ${qCols} FROM ${quotedName}${orderClause}`;
 
-      const stmt = src.prepare(selectSql);
+      let stmt;
+      try {
+        stmt = src.prepare(selectSql);
+      } catch (err) {
+        if (isVirtual && /cannot read from a contentless/i.test(String(err && err.message))) {
+          return;
+        }
+        throw err;
+      }
       stmt.setReturnArrays(true);
       const batch = [];
-      for (const row of stmt.iterate()) {
-        batch.push(row);
-        totalRows += 1;
-        if (batch.length >= chunkSize) {
-          loader.extend(tbl.name, batch);
-          loader.flushChunk();
-          batch.length = 0;
+      try {
+        for (const row of stmt.iterate()) {
+          batch.push(row);
+          totalRows += 1;
+          if (batch.length >= chunkSize) {
+            loader.extend(tbl.name, batch);
+            loader.flushChunk();
+            batch.length = 0;
+          }
         }
+      } catch (err) {
+        if (isVirtual && /cannot read from a contentless/i.test(String(err && err.message))) {
+          return;
+        }
+        throw err;
       }
       if (batch.length > 0) {
         loader.extend(tbl.name, batch);
         loader.flushChunk();
         batch.length = 0;
       }
-    }
-    loader.finish();
+    };
 
-    // 3. Create secondary, partial, and expression indexes
+    // 1. Create all physical tables first
+    for (const tbl of physicalTables) {
+      dst.executeSql(tbl.sql);
+      tableCount += 1;
+    }
+
+    // 2. Stream all physical table rows via BulkLoader (preserving rowid order for non-WITHOUT ROWID tables)
+    if (physicalTables.length > 0) {
+      const loader = dst.bulkLoader();
+      for (const tbl of physicalTables) {
+        copyTableRows(tbl, loader, { isVirtual: false });
+      }
+      loader.finish();
+    }
+
+    // 3. Create secondary, partial, and expression indexes on physical tables
     for (const idx of indexes) {
-      if (ftsTables.has(idx.tbl_name)) continue;
+      if (virtualTableNames.has(idx.tbl_name) || isShadowTable(idx.tbl_name)) continue;
       dst.executeSql(idx.sql);
       indexCount += 1;
     }
 
-    // 4. Create triggers
+    // 4. Create virtual tables (e.g. FTS5) after bulk load; copy rows only for non-contentless virtual tables
+    const readableVirtualTables = [];
+    for (const vtab of virtualTables) {
+      dst.executeSql(vtab.sql);
+      tableCount += 1;
+      // Contentless FTS5 tables (`content = ''` / `content = ""`) cannot be read via SELECT in SQLite.
+      if (!/\bcontent\s*=\s*(?:''|"")/i.test(vtab.sql)) {
+        readableVirtualTables.push(vtab);
+      }
+    }
+    if (readableVirtualTables.length > 0) {
+      const vtabLoader = dst.bulkLoader();
+      for (const vtab of readableVirtualTables) {
+        copyTableRows(vtab, vtabLoader, { isVirtual: true });
+      }
+      vtabLoader.finish();
+    }
+
+    // 5. Create triggers after physical tables, indexes, and virtual tables all exist
     for (const trg of triggers) {
       dst.executeSql(trg.sql);
       triggerCount += 1;

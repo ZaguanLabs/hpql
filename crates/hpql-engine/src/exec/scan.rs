@@ -780,8 +780,10 @@ impl Engine {
                 && let Some(p_idx) = prefix_cols.iter().position(|&c| c == col.name)
                 && let Ok(raw_val) = super::eval_expr(rhs, None, params)
                 && let Some(cdef) = tbl.columns.iter().find(|c| c.name == col.name)
-                && super::fast_read::value_matches_col_type(&raw_val, &cdef.col_type)
-                && raw_val == prefix_vals[p_idx]
+                && let probe = crate::eval::apply_sqlite_numeric_affinity(&raw_val, &cdef.col_type)
+                    .unwrap_or(raw_val)
+                && super::fast_read::value_matches_col_type(&probe, &cdef.col_type)
+                && probe == prefix_vals[p_idx]
             {
                 continue;
             }
@@ -961,7 +963,7 @@ impl Engine {
                     // Keep NULL for the normal three-valued WHERE evaluation.
                     if let Some(value) = row.get(*col)
                         && matches!(
-                            super::eval_binary_values(value, *op, v)?,
+                            crate::eval::sqlite_affinity_cmp_values(value, true, *op, v, false)?,
                             Value::Bool(false)
                         )
                     {

@@ -17,9 +17,9 @@ use super::row_codec::{IndexedRowView, decode_selected_columns};
 use super::{
     AccessPlan, DecodedKeySlot, Engine, Params, QueryResult, Session, compare_values,
     decode_index_component, decode_index_component_slot, decode_key_value_typed,
-    decode_positional_for_table, encode_index_component, encode_key_value, eval_binary_values,
-    eval_expr, expr_has_subquery, format_cursor_value, has_aggregates, is_decodable_index_type,
-    is_truthy, qualifier_matches_table, scan, values_equal,
+    decode_positional_for_table, encode_index_component, encode_key_value, eval_expr,
+    expr_has_subquery, format_cursor_value, has_aggregates, is_decodable_index_type, is_truthy,
+    qualifier_matches_table, scan,
 };
 
 /// Parameter lookup abstraction avoiding `HashMap` allocation on hot embedded queries.
@@ -79,7 +79,7 @@ impl PosPred {
     fn eval_atom_tribool(&self, lhs: &Value) -> Result<Option<bool>, HpqlError> {
         match self {
             Self::Bin { op, rhs, .. } => {
-                let out = eval_binary_values(lhs, *op, rhs)?;
+                let out = crate::eval::sqlite_affinity_cmp_values(lhs, true, *op, rhs, false)?;
                 Ok(crate::eval::as_tribool(&out))
             }
             Self::IsNull { negated, .. } => {
@@ -98,7 +98,7 @@ impl PosPred {
                         saw_null = true;
                         continue;
                     }
-                    if values_equal(lhs, item) {
+                    if crate::eval::sqlite_affinity_values_equal(lhs, true, item, false) {
                         return Ok(Some(!*negated));
                     }
                 }
@@ -311,7 +311,9 @@ impl PredTemplate {
             Self::Bin { col, op, rhs } => {
                 let lhs = view.decode_col(*col)?;
                 let r = rhs.resolve(params)?;
-                Ok(is_truthy(&eval_binary_values(&lhs, *op, r)?))
+                Ok(is_truthy(&crate::eval::sqlite_affinity_cmp_values(
+                    &lhs, true, *op, r, false,
+                )?))
             }
             Self::IsNull { col, negated } => {
                 let is_null = matches!(view.decode_col(*col)?, Value::Null);
@@ -333,7 +335,7 @@ impl PredTemplate {
                         saw_null = true;
                         continue;
                     }
-                    if values_equal(&lhs, v) {
+                    if crate::eval::sqlite_affinity_values_equal(&lhs, true, v, false) {
                         return Ok(!*negated);
                     }
                 }
@@ -351,7 +353,9 @@ impl PredTemplate {
             Self::Bin { col, op, rhs } => {
                 let lhs = row.get(*col).unwrap_or(&Value::Null);
                 let r = rhs.resolve(params)?;
-                Ok(is_truthy(&eval_binary_values(lhs, *op, r)?))
+                Ok(is_truthy(&crate::eval::sqlite_affinity_cmp_values(
+                    lhs, true, *op, r, false,
+                )?))
             }
             Self::IsNull { col, negated } => {
                 let is_null = matches!(row.get(*col).unwrap_or(&Value::Null), Value::Null);
@@ -373,7 +377,7 @@ impl PredTemplate {
                         saw_null = true;
                         continue;
                     }
-                    if values_equal(lhs, v) {
+                    if crate::eval::sqlite_affinity_values_equal(lhs, true, v, false) {
                         return Ok(!*negated);
                     }
                 }
@@ -2276,15 +2280,24 @@ fn encode_i64_key_stack(v: i64) -> [u8; 9] {
 fn encode_value_for_key(
     val: &Value,
     expected: &hpql_core::ColumnType,
-) -> Result<Vec<u8>, HpqlError> {
+) -> Result<Option<Vec<u8>>, HpqlError> {
     if value_matches_col_type(val, expected) {
-        return Ok(encode_key_value(val));
+        return Ok(Some(encode_key_value(val)));
     }
-    let coerced = super::coerce_value(val.clone(), expected, true, "key")?;
-    Ok(encode_key_value(&coerced))
+    let candidate =
+        crate::eval::apply_sqlite_numeric_affinity(val, expected).unwrap_or_else(|| val.clone());
+    if value_matches_col_type(&candidate, expected) {
+        return Ok(Some(encode_key_value(&candidate)));
+    }
+    match super::coerce_value(candidate, expected, true, "key") {
+        Ok(coerced) => Ok(Some(encode_key_value(&coerced))),
+        Err(HpqlError::TypeMismatch { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-/// Encodes an index prefix only when every non-null parameter matches the exact schema type.
+/// Encodes an index prefix only when every non-null parameter matches the exact schema type
+/// (or coerces cleanly under `SQLite` numeric affinity).
 /// Returns `Ok(Some((prefix, has_null)))` when exact (or null), or `Ok(None)` to fall back to
 /// the general executor for cross-type SQL comparisons (e.g. `i64 = f64`).
 fn encode_exact_prefix_from_templates(
@@ -2297,35 +2310,47 @@ fn encode_exact_prefix_from_templates(
         if matches!(raw, Value::Null) {
             return Ok(Some((out, true)));
         }
-        if !value_matches_col_type(raw, col_type) {
+        if value_matches_col_type(raw, col_type) {
+            encode_index_component(raw, *order, &mut out);
+        } else if let Some(coerced) = crate::eval::apply_sqlite_numeric_affinity(raw, col_type)
+            && value_matches_col_type(&coerced, col_type)
+        {
+            encode_index_component(&coerced, *order, &mut out);
+        } else {
             return Ok(None);
         }
-        encode_index_component(raw, *order, &mut out);
     }
     Ok(Some((out, false)))
 }
 
-/// Returns `(prefix_bytes, all_exact_types, has_null)`.
+/// Returns `Ok(Some((prefix_bytes, all_exact_types, has_null)))`, or `Ok(None)` to fall back
+/// to the general executor when a parameter cannot be coerced to the indexed column type.
+#[allow(clippy::type_complexity)]
 fn encode_prefix_from_templates(
     exprs: &[(ConstOrParam, SortOrder, hpql_core::ColumnType, bool)],
     params: &(impl ParamLookup + ?Sized),
-) -> Result<(Vec<u8>, bool, bool), HpqlError> {
+) -> Result<Option<(Vec<u8>, bool, bool)>, HpqlError> {
     let mut out = Vec::with_capacity(32);
     let mut all_exact = true;
     for (cp, order, col_type, nullable) in exprs {
         let raw = cp.resolve(params)?;
         if matches!(raw, Value::Null) {
-            return Ok((out, false, true));
+            return Ok(Some((out, false, true)));
         }
         if value_matches_col_type(raw, col_type) {
             encode_index_component(raw, *order, &mut out);
         } else {
             all_exact = false;
-            let coerced = super::coerce_value(raw.clone(), col_type, *nullable, "key")?;
-            encode_index_component(&coerced, *order, &mut out);
+            let candidate = crate::eval::apply_sqlite_numeric_affinity(raw, col_type)
+                .unwrap_or_else(|| raw.clone());
+            match super::coerce_value(candidate, col_type, *nullable, "key") {
+                Ok(coerced) => encode_index_component(&coerced, *order, &mut out),
+                Err(HpqlError::TypeMismatch { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
     }
-    Ok((out, all_exact, false))
+    Ok(Some((out, all_exact, false)))
 }
 
 impl Engine {
@@ -2827,6 +2852,18 @@ impl Engine {
         self.execute_compiled_get_fast_on_view(self.storage.as_ref(), strict_indexes, plan, params)
     }
 
+    /// Executes a pre-compiled [`CompiledGet`] in `SQLite` compatibility mode (non-strict indexes
+    /// with `SQLite` `INTEGER`/`REAL`/`NUMERIC` affinity coercion active for the duration of the read).
+    #[allow(clippy::type_complexity)]
+    pub fn execute_compiled_get_fast_sqlite(
+        &self,
+        plan: &CompiledGet,
+        params: &(impl ParamLookup + ?Sized),
+    ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        let _guard = crate::eval::SessionDmlGuard::enter(0, 0, 0, true);
+        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), false, plan, params)
+    }
+
     /// Executes a pre-compiled [`CompiledGet`] inside an active `Session` (including open ACID
     /// transactions, reading uncommitted staged writes via `session.view(self)`).
     #[allow(clippy::type_complexity)]
@@ -2839,6 +2876,12 @@ impl Engine {
         if session.has_pending_catalog() {
             return Ok(None);
         }
+        let _guard = crate::eval::SessionDmlGuard::enter(
+            session.last_changes,
+            session.last_insert_rowid.unwrap_or(0),
+            session.total_changes,
+            session.sqlite_mode,
+        );
         self.execute_compiled_get_fast_on_view(
             session.view(self),
             session.strict_indexes,
@@ -2880,6 +2923,12 @@ impl Engine {
         if session.has_pending_catalog() {
             return Ok(false);
         }
+        let _guard = crate::eval::SessionDmlGuard::enter(
+            session.last_changes,
+            session.last_insert_rowid.unwrap_or(0),
+            session.total_changes,
+            session.sqlite_mode,
+        );
         self.execute_compiled_get_each_on_view(
             session.view(self),
             session.strict_indexes,
@@ -2974,7 +3023,10 @@ impl Engine {
                             stack_i64 = encode_i64_key_stack(*n);
                             &stack_i64
                         } else {
-                            heap_key = encode_value_for_key(raw_key, pk_type)?;
+                            let Some(encoded) = encode_value_for_key(raw_key, pk_type)? else {
+                                return Ok(false);
+                            };
+                            heap_key = encoded;
                             &heap_key
                         };
                         let _ = view.get_with(&plan.data_table, pk_bytes, &mut |raw| {
@@ -3011,8 +3063,11 @@ impl Engine {
                 ordered_reverse: Some(reverse),
                 covering,
             } => {
-                let (prefix, all_exact, has_null) =
-                    encode_prefix_from_templates(prefix_exprs, params)?;
+                let Some((prefix, all_exact, has_null)) =
+                    encode_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(false);
+                };
                 if has_null {
                     return Ok(true);
                 }
@@ -3140,7 +3195,7 @@ impl Engine {
                     true,
                     &resolved_bounds,
                 ) else {
-                    return Ok(true);
+                    return Ok(false);
                 };
                 let active_preds = plan.preds.as_slice();
                 let mut skip = offset;
@@ -3203,7 +3258,11 @@ impl Engine {
                 bounds,
                 ordered_reverse: Some(reverse),
             } => {
-                let (prefix, _, has_null) = encode_prefix_from_templates(prefix_exprs, params)?;
+                let Some((prefix, _, has_null)) =
+                    encode_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(false);
+                };
                 if has_null {
                     return Ok(true);
                 }
@@ -3222,7 +3281,7 @@ impl Engine {
                     false,
                     &resolved_bounds,
                 ) else {
-                    return Ok(true);
+                    return Ok(false);
                 };
                 let active_preds = plan.preds.as_slice();
                 let mut skip = offset;
@@ -3484,7 +3543,10 @@ impl Engine {
                             stack_i64 = encode_i64_key_stack(*n);
                             &stack_i64
                         } else {
-                            heap_key = encode_value_for_key(raw_key, pk_type)?;
+                            let Some(encoded) = encode_value_for_key(raw_key, pk_type)? else {
+                                return Ok(None);
+                            };
+                            heap_key = encoded;
                             &heap_key
                         };
                         let _ = view.get_with(&plan.data_table, pk_bytes, &mut |raw| {
@@ -3521,8 +3583,11 @@ impl Engine {
                 ordered_reverse,
                 covering,
             } => {
-                let (prefix, all_exact, has_null) =
-                    encode_prefix_from_templates(prefix_exprs, params)?;
+                let Some((prefix, all_exact, has_null)) =
+                    encode_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(None);
+                };
                 if has_null {
                     return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
                 }
@@ -3741,7 +3806,7 @@ impl Engine {
                     true,
                     &resolved_bounds,
                 ) else {
-                    return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                    return Ok(None);
                 };
                 let active_preds = plan.preds.as_slice();
                 if let Some(reverse) = ordered_reverse {
@@ -3872,7 +3937,11 @@ impl Engine {
                 bounds,
                 ordered_reverse,
             } => {
-                let (prefix, _, has_null) = encode_prefix_from_templates(prefix_exprs, params)?;
+                let Some((prefix, _, has_null)) =
+                    encode_prefix_from_templates(prefix_exprs, params)?
+                else {
+                    return Ok(None);
+                };
                 if has_null {
                     return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
                 }
@@ -3891,7 +3960,7 @@ impl Engine {
                     false,
                     &resolved_bounds,
                 ) else {
-                    return Ok(Some((Arc::clone(&plan.columns), Vec::new(), None)));
+                    return Ok(None);
                 };
                 let active_preds = plan.preds.as_slice();
                 if let Some(reverse) = ordered_reverse {
@@ -4296,7 +4365,10 @@ impl Engine {
         if let AccessPlan::PkLookup { key_val } = plan {
             let mut rows = Vec::new();
             if !matches!(key_val, Value::Null) && limit != Some(0) && offset == 0 {
-                let pk_bytes = encode_key_value(key_val);
+                let Some(pk_bytes) = encode_value_for_key(key_val, &tbl.columns[pk_idx].col_type)?
+                else {
+                    return Ok(None);
+                };
                 let _ = view.get_with(&data_tbl, &pk_bytes, &mut |raw| {
                     if let Some(iv) = IndexedRowView::parse(raw) {
                         if matches_preds_indexed(&preds, &iv)? {
@@ -4905,7 +4977,9 @@ fn eval_covering_pred(
     match tmpl {
         PredTemplate::Bin { op, rhs, .. } => {
             let r = rhs.resolve(params)?;
-            Ok(is_truthy(&eval_binary_values(lhs, *op, r)?))
+            Ok(is_truthy(&crate::eval::sqlite_affinity_cmp_values(
+                lhs, true, *op, r, false,
+            )?))
         }
         PredTemplate::IsNull { negated, .. } => {
             let is_null = matches!(lhs, Value::Null);
@@ -4924,7 +4998,7 @@ fn eval_covering_pred(
                     saw_null = true;
                     continue;
                 }
-                if values_equal(lhs, v) {
+                if crate::eval::sqlite_affinity_values_equal(lhs, true, v, false) {
                     return Ok(!*negated);
                 }
             }
