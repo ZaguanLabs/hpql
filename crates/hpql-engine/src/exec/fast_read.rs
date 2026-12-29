@@ -4825,11 +4825,25 @@ impl Engine {
         match plan {
             AccessPlan::PkMultiLookup { key_vals } => {
                 let mut seen = HashSet::with_capacity(key_vals.len());
-                let keys: Vec<Vec<u8>> = key_vals
-                    .iter()
-                    .map(encode_key_value)
-                    .filter(|k| seen.insert(k.clone()))
-                    .collect();
+                let mut keys = Vec::with_capacity(key_vals.len());
+                for kv in key_vals {
+                    let candidate = crate::eval::apply_sqlite_numeric_affinity(
+                        kv,
+                        &tbl.columns[pk_idx].col_type,
+                    )
+                    .unwrap_or_else(|| kv.clone());
+                    if let Ok(coerced) = super::coerce_value(
+                        candidate,
+                        &tbl.columns[pk_idx].col_type,
+                        false,
+                        &tbl.columns[pk_idx].name,
+                    ) {
+                        let k = encode_key_value(&coerced);
+                        if seen.insert(k.clone()) {
+                            keys.push(k);
+                        }
+                    }
+                }
                 for raw in view.get_many(&data_tbl, &keys)? {
                     let vals = decode_positional_for_table(tbl, &raw)?;
                     if matches_preds_slice(&preds, &vals)? {

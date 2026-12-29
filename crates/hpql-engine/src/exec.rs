@@ -5569,16 +5569,46 @@ impl Engine {
                     return Ok(QueryResult::Explain(lines.join(" | ")));
                 }
                 let tbl = self.session_table(session, &session.database, &q.table)?;
+                let mut explain_q = std::borrow::Cow::Borrowed(q.as_ref());
+                let mut explain_params = std::borrow::Cow::Borrowed(params);
+                let mut always_false = false;
+                if let Some(filter) = &q.filter
+                    && expr_has_subquery(filter)
+                    && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                        session,
+                        &tbl,
+                        q.alias.as_deref(),
+                        filter,
+                        params,
+                        q.allow_scan,
+                        &CteEnv::new(),
+                    )?
+                {
+                    always_false = pushed.always_false;
+                    let mut rewritten = q.as_ref().clone();
+                    rewritten.filter = Some(pushed.filter);
+                    explain_q = std::borrow::Cow::Owned(rewritten);
+                    if let Some(lp) = pushed.params {
+                        explain_params = std::borrow::Cow::Owned(lp);
+                    }
+                }
+                let q_ref = explain_q.as_ref();
+                let params_ref = explain_params.as_ref();
                 let mut plan = Self::plan_access(
                     &tbl,
                     None,
-                    q.filter.as_ref(),
-                    Some(q),
-                    q.allow_scan,
+                    q_ref.filter.as_ref(),
+                    Some(q_ref),
+                    q_ref.allow_scan || always_false,
                     session.strict_indexes,
-                    params,
+                    params_ref,
                 )?;
-                self.refine_near(session, &tbl, &mut plan, q, params)?;
+                if always_false {
+                    plan = AccessPlan::PkMultiLookup {
+                        key_vals: Vec::new(),
+                    };
+                }
+                self.refine_near(session, &tbl, &mut plan, q_ref, params_ref)?;
                 let plan_desc = match &plan {
                     AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. } => {
                         "PK_LOOKUP".to_owned()
@@ -8603,15 +8633,46 @@ impl Engine {
             );
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
+        let mut effective_q = std::borrow::Cow::Borrowed(q);
+        let mut effective_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if outer_row.is_none()
+            && let Some(filter) = &q.filter
+            && expr_has_subquery(filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                filter,
+                params,
+                effective_scan,
+                ctes,
+            )?
+        {
+            always_false = pushed.always_false;
+            let mut rewritten = q.clone();
+            rewritten.filter = Some(pushed.filter);
+            effective_q = std::borrow::Cow::Owned(rewritten);
+            if let Some(lp) = pushed.params {
+                effective_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let q = effective_q.as_ref();
+        let params = effective_params.as_ref();
         let mut plan = Self::plan_access(
             &tbl,
             outer_row,
             q.filter.as_ref(),
             Some(q),
-            effective_scan,
+            effective_scan || always_false,
             session.strict_indexes,
             params,
         )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
 
         if outer_row.is_none()
             && ctes.is_empty()
@@ -8905,6 +8966,9 @@ impl Engine {
                 Ok(rows)
             }
             AccessPlan::PkMultiLookup { key_vals } => {
+                if key_vals.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let pk_col = Self::pk_col(tbl)?;
                 charge(key_vals.len().saturating_mul(64), key_vals.len())?;
                 let mut keys = Vec::with_capacity(key_vals.len());
@@ -10641,16 +10705,45 @@ impl Engine {
                 &CteEnv::new(),
             )?
         };
-        let plan = Self::relational_access(
+        let mut effective_q = std::borrow::Cow::Borrowed(q);
+        let mut effective_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if expr_has_subquery(&q.filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                params,
+                q.allow_scan,
+                &ctes,
+            )?
+        {
+            always_false = pushed.always_false;
+            let mut rewritten = q.clone();
+            rewritten.filter = pushed.filter;
+            effective_q = std::borrow::Cow::Owned(rewritten);
+            if let Some(lp) = pushed.params {
+                effective_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let q = effective_q.as_ref();
+        let params = effective_params.as_ref();
+        let mut plan = Self::relational_access(
             &tbl,
             None,
             Some(&q.filter),
             None,
             q.alias.as_deref(),
-            q.allow_scan,
+            q.allow_scan || always_false,
             session.strict_indexes,
             params,
         )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
         if q.ctes.is_empty()
             && q.alias.is_none()
             && !session.has_pending_catalog()
@@ -11778,16 +11871,45 @@ impl Engine {
                 &CteEnv::new(),
             )?
         };
-        let plan = Self::relational_access(
+        let mut effective_q = std::borrow::Cow::Borrowed(q);
+        let mut effective_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if expr_has_subquery(&q.filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                params,
+                q.allow_scan,
+                &ctes,
+            )?
+        {
+            always_false = pushed.always_false;
+            let mut rewritten = q.clone();
+            rewritten.filter = pushed.filter;
+            effective_q = std::borrow::Cow::Owned(rewritten);
+            if let Some(lp) = pushed.params {
+                effective_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let q = effective_q.as_ref();
+        let params = effective_params.as_ref();
+        let mut plan = Self::relational_access(
             &tbl,
             None,
             Some(&q.filter),
             None,
             q.alias.as_deref(),
-            q.allow_scan,
+            q.allow_scan || always_false,
             session.strict_indexes,
             params,
         )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
 
         if q.ctes.is_empty()
             && q.alias.is_none()
@@ -15749,10 +15871,13 @@ fn select_best_index_plan(
         Col(&'a String, &'a Value),
         Expr(Value),
     }
+    enum InSlot<'a> {
+        Col(&'a String, Vec<Value>),
+        Expr(Vec<Value>),
+    }
     enum Trailing<'a> {
         None,
-        InCol(&'a (String, Vec<Value>)),
-        InExpr(Vec<Value>),
+        InComposite(Vec<InSlot<'a>>),
         RangeCol {
             col_name: String,
             col_order: SortOrder,
@@ -15771,6 +15896,7 @@ fn select_best_index_plan(
         trailing: Trailing<'a>,
         ordered: Option<SortOrder>,
     }
+    const MAX_MULTI_SCAN_PREFIXES: usize = 4096;
     let forced_name = match index_hint {
         Some(hpql_lang::ast::IndexHint::IndexedBy(name)) => Some(name.as_str()),
         Some(hpql_lang::ast::IndexHint::NotIndexed) => return Ok(None),
@@ -15799,6 +15925,8 @@ fn select_best_index_plan(
         }
         let mut eq = Vec::new();
         let mut trailing = Trailing::None;
+        let mut in_slots: Vec<InSlot<'_>> = Vec::new();
+        let mut in_product = 1usize;
         for (slot, (col, ord)) in idx.columns.iter().enumerate() {
             if let Some(expr_sql) = idx.key_expr_at(slot) {
                 let Ok(parsed) = cached_partial_where_expr(expr_sql) else {
@@ -15808,16 +15936,28 @@ fn select_best_index_plan(
                     break;
                 };
                 if let Some((_, val)) = eq_expr_preds.iter().find(|(e, _)| *e == idx_canon) {
-                    eq.push(MatchedEq::Expr(coerce_expr_index_probe(&parsed, val)));
-                } else if let Some((_, vals)) = in_expr_preds.iter().find(|(e, _)| *e == idx_canon)
+                    let coerced = coerce_expr_index_probe(&parsed, val);
+                    if in_slots.is_empty() {
+                        eq.push(MatchedEq::Expr(coerced));
+                    } else {
+                        in_slots.push(InSlot::Expr(vec![coerced]));
+                    }
+                } else if let Some((_, vals)) = in_expr_preds
+                    .iter()
+                    .filter(|(e, _)| *e == idx_canon)
+                    .min_by_key(|(_, v)| v.len())
                 {
-                    let coerced = vals
+                    let next_prod = in_product.saturating_mul(vals.len().max(1));
+                    if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
+                        break;
+                    }
+                    let coerced: Vec<Value> = vals
                         .iter()
                         .map(|v| coerce_expr_index_probe(&parsed, v))
                         .collect();
-                    trailing = Trailing::InExpr(coerced);
-                    break;
-                } else {
+                    in_product = next_prod;
+                    in_slots.push(InSlot::Expr(coerced));
+                } else if in_slots.is_empty() {
                     let expr_bounds: Vec<(BinOp, Value)> = range_expr_preds
                         .iter()
                         .filter(|(e, _, _)| *e == idx_canon)
@@ -15830,13 +15970,27 @@ fn select_best_index_plan(
                         };
                     }
                     break;
+                } else {
+                    break;
                 }
             } else if let Some((c, v)) = eq_preds.iter().find(|(c, _)| c == col) {
-                eq.push(MatchedEq::Col(c, v));
-            } else if let Some(in_pred) = in_preds.iter().find(|(c, _)| c == col) {
-                trailing = Trailing::InCol(in_pred);
-                break;
-            } else {
+                if in_slots.is_empty() {
+                    eq.push(MatchedEq::Col(c, v));
+                } else {
+                    in_slots.push(InSlot::Col(c, vec![v.clone()]));
+                }
+            } else if let Some((c, vals)) = in_preds
+                .iter()
+                .filter(|(c, _)| c == col)
+                .min_by_key(|(_, v)| v.len())
+            {
+                let next_prod = in_product.saturating_mul(vals.len().max(1));
+                if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
+                    break;
+                }
+                in_product = next_prod;
+                in_slots.push(InSlot::Col(c, vals.clone()));
+            } else if in_slots.is_empty() {
                 let col_bounds: Vec<(BinOp, Value)> = range_preds
                     .iter()
                     .filter(|(c, _, _)| c == col)
@@ -15856,15 +16010,21 @@ fn select_best_index_plan(
                     };
                 }
                 break;
+            } else {
+                break;
             }
         }
+        let in_matched_cols = in_slots.len();
+        if !in_slots.is_empty() {
+            trailing = Trailing::InComposite(in_slots);
+        }
         let is_partial = idx.where_sql.is_some();
-        let has_trailing_in = matches!(trailing, Trailing::InCol(_) | Trailing::InExpr(_));
+        let has_trailing_in = in_matched_cols > 0;
         let has_trailing_range = matches!(
             trailing,
             Trailing::RangeCol { .. } | Trailing::RangeExpr { .. }
         );
-        let count = eq.len() + usize::from(has_trailing_in || has_trailing_range);
+        let count = eq.len() + in_matched_cols + usize::from(has_trailing_range);
         let order_suffix_start = if has_trailing_range { eq.len() } else { count };
         let ordered = page
             .filter(|_| !has_trailing_in)
@@ -16043,65 +16203,285 @@ fn select_best_index_plan(
                 ordered: choice.ordered,
             }))
         }
-        Trailing::InCol((col, values)) => {
+        Trailing::InComposite(slots) => {
             let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
-            let trailing_order = choice
-                .orders
-                .get(prefix_vals.len())
-                .copied()
-                .unwrap_or(SortOrder::Asc);
-            let mut seen = std::collections::HashSet::new();
-            let mut prefixes = Vec::new();
-            for val in values {
-                charge(80 + heap_bytes(val), 1)?;
-                let coerced = coerce_for_table_col(table, col, val);
-                let mut comp = Vec::new();
-                encode_index_component(&coerced, trailing_order, &mut comp);
-                if seen.contains(&comp) {
-                    continue;
+            let mut prefixes = vec![base];
+            for (offset, slot) in slots.into_iter().enumerate() {
+                let slot_order = choice
+                    .orders
+                    .get(prefix_vals.len() + offset)
+                    .copied()
+                    .unwrap_or(SortOrder::Asc);
+                let mut seen = std::collections::HashSet::new();
+                let mut comps = Vec::new();
+                match slot {
+                    InSlot::Col(col, values) => {
+                        for val in &values {
+                            charge(80 + heap_bytes(val), 1)?;
+                            let coerced = coerce_for_table_col(table, col, val);
+                            let mut comp = Vec::new();
+                            encode_index_component(&coerced, slot_order, &mut comp);
+                            if seen.insert(comp.clone()) {
+                                comps.push(comp);
+                            }
+                        }
+                    }
+                    InSlot::Expr(values) => {
+                        for val in &values {
+                            charge(80 + heap_bytes(val), 1)?;
+                            let mut comp = Vec::new();
+                            encode_index_component(val, slot_order, &mut comp);
+                            if seen.insert(comp.clone()) {
+                                comps.push(comp);
+                            }
+                        }
+                    }
                 }
-                let len = base.len() + comp.len();
-                charge(32 + len, 1)?;
-                let mut bytes = Vec::with_capacity(len);
-                bytes.extend_from_slice(&base);
-                bytes.extend_from_slice(&comp);
-                prefixes.push(bytes);
-                seen.insert(comp);
+                let mut next_prefixes =
+                    Vec::with_capacity(prefixes.len().saturating_mul(comps.len()));
+                for p in &prefixes {
+                    for comp in &comps {
+                        let len = p.len() + comp.len();
+                        charge(32 + len, 1)?;
+                        let mut bytes = Vec::with_capacity(len);
+                        bytes.extend_from_slice(p);
+                        bytes.extend_from_slice(comp);
+                        next_prefixes.push(bytes);
+                    }
+                }
+                prefixes = next_prefixes;
+                if prefixes.is_empty() {
+                    break;
+                }
             }
             Ok(Some(AccessPlan::IndexMultiScan {
                 index_name: choice_name,
                 prefixes,
             }))
         }
-        Trailing::InExpr(values) => {
-            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
-            let trailing_order = choice
-                .orders
-                .get(prefix_vals.len())
-                .copied()
-                .unwrap_or(SortOrder::Asc);
-            let mut seen = std::collections::HashSet::new();
-            let mut prefixes = Vec::new();
-            for val in &values {
-                charge(80 + heap_bytes(val), 1)?;
-                let mut comp = Vec::new();
-                encode_index_component(val, trailing_order, &mut comp);
-                if seen.contains(&comp) {
-                    continue;
-                }
-                let len = base.len() + comp.len();
-                charge(32 + len, 1)?;
-                let mut bytes = Vec::with_capacity(len);
-                bytes.extend_from_slice(&base);
-                bytes.extend_from_slice(&comp);
-                prefixes.push(bytes);
-                seen.insert(comp);
-            }
-            Ok(Some(AccessPlan::IndexMultiScan {
-                index_name: choice_name,
-                prefixes,
-            }))
+    }
+}
+
+struct PushedInSubqueries {
+    filter: Expr,
+    params: Option<Params>,
+    always_false: bool,
+}
+
+const MAX_IN_SUBQUERY_PUSH: usize = 4096;
+
+impl Engine {
+    /// Materializes uncorrelated top-level `WHERE col IN (SELECT ...)` conjuncts into
+    /// `Expr::InList` (or `always_false` when empty / NULL-only) before `plan_access`
+    /// whenever the LHS targets a PK column, index column, or expression index key of `tbl`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_uncorrelated_in_subqueries(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        alias: Option<&str>,
+        filter: &Expr,
+        params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
+    ) -> Result<Option<PushedInSubqueries>, HpqlError> {
+        let mut changed = false;
+        let mut always_false = false;
+        let mut extra_params: Option<Params> = None;
+        let mut param_seq = 0usize;
+
+        let rewritten = self.rewrite_top_level_in_subqueries(
+            session,
+            tbl,
+            alias,
+            filter,
+            params,
+            allow_scan,
+            ctes,
+            &mut changed,
+            &mut always_false,
+            &mut extra_params,
+            &mut param_seq,
+        )?;
+        if !changed {
+            return Ok(None);
         }
+        Ok(Some(PushedInSubqueries {
+            filter: rewritten,
+            params: extra_params,
+            always_false,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn rewrite_top_level_in_subqueries(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        alias: Option<&str>,
+        expr: &Expr,
+        params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
+        changed: &mut bool,
+        always_false: &mut bool,
+        extra_params: &mut Option<Params>,
+        param_seq: &mut usize,
+    ) -> Result<Expr, HpqlError> {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => {
+                let new_left = self.rewrite_top_level_in_subqueries(
+                    session,
+                    tbl,
+                    alias,
+                    left,
+                    params,
+                    allow_scan,
+                    ctes,
+                    changed,
+                    always_false,
+                    extra_params,
+                    param_seq,
+                )?;
+                let new_right = if *always_false {
+                    (**right).clone()
+                } else {
+                    self.rewrite_top_level_in_subqueries(
+                        session,
+                        tbl,
+                        alias,
+                        right,
+                        params,
+                        allow_scan,
+                        ctes,
+                        changed,
+                        always_false,
+                        extra_params,
+                        param_seq,
+                    )?
+                };
+                Ok(Expr::Binary {
+                    left: Box::new(new_left),
+                    op: BinOp::And,
+                    right: Box::new(new_right),
+                })
+            }
+            Expr::InSubquery {
+                expr: lhs,
+                subquery,
+                negated: false,
+            } if Self::lhs_is_indexable_for_table(lhs, tbl, alias)
+                && subquery::is_uncorrelated(self, &session.database, subquery, ctes) =>
+            {
+                let QueryResult::Rows { rows: sub_rows, .. } = self.exec_get_with_context(
+                    session, subquery, None, params, allow_scan, ctes, None,
+                )?
+                else {
+                    return Ok(expr.clone());
+                };
+                let mut distinct_vals: Vec<Value> = Vec::with_capacity(sub_rows.len().min(256));
+                let mut seen = std::collections::HashSet::with_capacity(sub_rows.len().min(256));
+                let mut overflow = false;
+                for row in sub_rows {
+                    let val = row.values.into_iter().next().unwrap_or(Value::Null);
+                    if matches!(val, Value::Null) {
+                        continue;
+                    }
+                    let Some(dv) = group::DistinctValue::new(val.clone()) else {
+                        overflow = true;
+                        break;
+                    };
+                    if seen.insert(dv) {
+                        if distinct_vals.len() >= MAX_IN_SUBQUERY_PUSH {
+                            overflow = true;
+                            break;
+                        }
+                        charge(64 + heap_bytes(&val), 1)?;
+                        distinct_vals.push(val);
+                    }
+                }
+                if overflow {
+                    return Ok(expr.clone());
+                }
+                *changed = true;
+                if distinct_vals.is_empty() {
+                    *always_false = true;
+                    return Ok(Expr::Bool(false));
+                }
+                let mut list = Vec::with_capacity(distinct_vals.len());
+                for val in distinct_vals {
+                    let item_expr = match val {
+                        Value::Bool(b) => Expr::Bool(b),
+                        Value::I32(n) => Expr::Int(i64::from(n)),
+                        Value::I64(n) => Expr::Int(n),
+                        Value::F64(f) if f.is_finite() => Expr::Float(f),
+                        Value::Str(s) => Expr::Str(s),
+                        other => {
+                            let pname = format!("__hpql_in_subq_{}", *param_seq);
+                            *param_seq += 1;
+                            extra_params
+                                .get_or_insert_with(|| params.clone())
+                                .insert(pname.clone(), other);
+                            Expr::Param(pname)
+                        }
+                    };
+                    list.push(item_expr);
+                }
+                Ok(Expr::InList {
+                    expr: lhs.clone(),
+                    list,
+                    negated: false,
+                })
+            }
+            _ => Ok(expr.clone()),
+        }
+    }
+
+    fn lhs_is_indexable_for_table(lhs: &Expr, tbl: &TableDef, alias: Option<&str>) -> bool {
+        if let Expr::Col(col) = lhs {
+            if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
+                return false;
+            }
+            let target_col = if tbl.columns.iter().any(|c| c.name == col.name) {
+                col.name.as_str()
+            } else if hpql_core::is_rowid_alias(&col.name) {
+                let Some(rid) = tbl.rowid_column_name() else {
+                    return false;
+                };
+                rid
+            } else {
+                return false;
+            };
+            if tbl.pk_column_names().contains(&target_col) {
+                return true;
+            }
+            return Self::all_indexes(tbl).into_iter().any(|idx| {
+                idx.columns
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, (c, _))| idx.key_expr_at(slot).is_none() && c == target_col)
+            });
+        }
+        if tbl.indexes.iter().any(IndexDef::has_expr_keys)
+            && let Some(lhs_canon) = canonicalize_table_expr(lhs, &tbl.name, alias)
+        {
+            for idx in Self::all_indexes(tbl) {
+                for slot in 0..idx.columns.len() {
+                    if let Some(expr_sql) = idx.key_expr_at(slot)
+                        && let Ok(parsed) = cached_partial_where_expr(expr_sql)
+                        && let Some(idx_canon) = canonicalize_table_expr(&parsed, &tbl.name, None)
+                        && idx_canon == lhs_canon
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

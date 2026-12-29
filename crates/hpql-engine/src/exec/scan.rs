@@ -951,17 +951,17 @@ impl Engine {
             return Ok(None);
         }
         let mut todo: Vec<_> = q.filter.iter().collect();
-        let mut tests = Vec::new();
+        let mut tests: Vec<(usize, &str, BinOp, Value)> = Vec::new();
         while let Some(expr) = todo.pop() {
             let Expr::Binary { left, op, right } = expr else {
-                break;
+                continue;
             };
             if *op == BinOp::And {
                 todo.extend([right.as_ref(), left.as_ref()]);
                 continue;
             }
             let Expr::Col(col) = left.as_ref() else {
-                break;
+                continue;
             };
             if !matches!(
                 op,
@@ -969,19 +969,21 @@ impl Engine {
             ) || !matches!(
                 right.as_ref(),
                 Expr::Param(_) | Expr::Int(_) | Expr::Str(_) | Expr::Float(_)
-            ) || !tbl.columns.iter().any(|c| c.name == col.name)
-                || col
-                    .qualifier
-                    .as_deref()
-                    .is_some_and(|alias| alias != q.alias.as_deref().unwrap_or(&tbl.name))
+            ) || col
+                .qualifier
+                .as_deref()
+                .is_some_and(|alias| alias != q.alias.as_deref().unwrap_or(&tbl.name))
                 || (!q.joins.is_empty() && col.qualifier.is_none())
             {
-                break;
+                continue;
             }
-            let Ok(value) = super::eval_expr(right, None, params) else {
-                break;
+            let Some(col_idx) = tbl.columns.iter().position(|c| c.name == col.name) else {
+                continue;
             };
-            tests.push((&col.name, *op, value));
+            let Ok(value) = super::eval_expr(right, None, params) else {
+                continue;
+            };
+            tests.push((col_idx, col.name.as_str(), *op, value));
         }
         if tests.is_empty() {
             return Ok(None);
@@ -990,11 +992,33 @@ impl Engine {
         let mut rows = Vec::new();
         self.walk_candidates(session, tbl, plan, &mut |_, raw| {
             let matched = hpql_core::budget::temporary(|| {
+                if let Some(iv) = IndexedRowView::parse(raw) {
+                    for (col_idx, _, op, v) in &tests {
+                        charge(0, 1)?;
+                        let value = iv.decode_col(*col_idx)?;
+                        // Keep NULL for the normal three-valued WHERE evaluation.
+                        if !matches!(value, Value::Null)
+                            && matches!(
+                                crate::eval::sqlite_affinity_cmp_values(
+                                    &value, true, *op, v, false
+                                )?,
+                                Value::Bool(false)
+                            )
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    let row = decode_row_for_table(tbl, raw)?;
+                    if Self::is_expired(tbl, &row, now) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(row));
+                }
                 let row = decode_row_for_table(tbl, raw)?;
                 if Self::is_expired(tbl, &row, now) {
                     return Ok(None);
                 }
-                for (col, op, v) in &tests {
+                for (_, col, op, v) in &tests {
                     charge(0, 1)?;
                     // Keep NULL for the normal three-valued WHERE evaluation.
                     if let Some(value) = row.get(*col)

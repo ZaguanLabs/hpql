@@ -10410,3 +10410,291 @@ fn issue49_uncorrelated_cte_subquery_cache_and_indexed_by_minmax()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue50_push_uncorrelated_in_subquery_and_cartesian_index_multi_scan()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+
+    // Exact Issue #50 T3 Code `unread-steers` schema & indexes
+    db.execute_sql_batch(
+        "CREATE TABLE orchestration_v2_projection_turn_items (
+           turn_item_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           type TEXT NOT NULL,
+           status TEXT NOT NULL
+         );
+         CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx
+           ON orchestration_v2_projection_turn_items (thread_id, type);
+         CREATE INDEX orchestration_v2_projection_turn_items_active_run_idx
+           ON orchestration_v2_projection_turn_items (status, thread_id);
+         CREATE INDEX idx_ti_lower_thread
+           ON orchestration_v2_projection_turn_items (lower(thread_id));
+         CREATE TABLE orchestration_v2_projection_runs (
+           run_id TEXT PRIMARY KEY,
+           status TEXT NOT NULL
+         );
+         CREATE TABLE nullable_keys (k TEXT);",
+    )?;
+
+    {
+        let mut loader = db.bulk_loader();
+        let mut run_rows = Vec::with_capacity(400);
+        for r in 1_i64..=400 {
+            let status = match r % 5 {
+                0 => "completed",
+                1 => "interrupted",
+                2 => "failed",
+                3 => "cancelled",
+                _ => "running",
+            };
+            run_rows.push(vec![
+                Value::Str(format!("run-{r:04}")),
+                Value::Str(status.to_owned()),
+                Value::Null,
+            ]);
+        }
+        loader.extend("orchestration_v2_projection_runs", run_rows);
+
+        // 2,000 items across 100 threads:
+        // Only threads th-0001..th-0005 have active ('pending'/'running'/'waiting') items.
+        // Specifically th-0001 (run-0005 completed), th-0002 (run-0006 interrupted),
+        // and th-0003 (run-0004 running -> excluded by run.status) have pending user_message/notification.
+        let mut item_rows = Vec::with_capacity(2_010);
+        for i in 1_i64..=2_000 {
+            let tid = format!("th-{:04}", (i % 100) + 1);
+            let rid = format!("run-{:04}", (i % 400) + 1);
+            let typ = if i % 4 == 0 {
+                "assistant_message"
+            } else if i % 4 == 1 {
+                "tool_call"
+            } else if i % 4 == 2 {
+                "user_message"
+            } else {
+                "notification"
+            };
+            item_rows.push(vec![
+                Value::Str(format!("ti-{i:05}")),
+                Value::Str(tid),
+                Value::Str(rid),
+                Value::Str(typ.to_owned()),
+                Value::Str("completed".to_owned()),
+                Value::Null,
+            ]);
+        }
+        // Targeted active rows (5 distinct active threads -> 5 * 2 = 10 composite (thread_id, type) prefixes!)
+        let specials = [
+            ("ti-s1", "th-0001", "run-0005", "user_message", "pending"), // match (run-0005 completed)
+            ("ti-s2", "th-0002", "run-0006", "notification", "pending"), // match (run-0006 interrupted)
+            ("ti-s3", "th-0003", "run-0004", "user_message", "pending"), // excluded (run-0004 running)
+            ("ti-s4", "th-0004", "run-0005", "tool_call", "running"), // active thread, non-matching type
+            (
+                "ti-s5",
+                "th-0005",
+                "run-0005",
+                "assistant_message",
+                "waiting",
+            ), // active thread, non-matching type
+        ];
+        for (id, tid, rid, typ, st) in specials {
+            item_rows.push(vec![
+                Value::Str(id.to_owned()),
+                Value::Str(tid.to_owned()),
+                Value::Str(rid.to_owned()),
+                Value::Str(typ.to_owned()),
+                Value::Str(st.to_owned()),
+                Value::Null,
+            ]);
+        }
+        loader.extend("orchestration_v2_projection_turn_items", item_rows);
+        loader.extend(
+            "nullable_keys",
+            vec![
+                vec![Value::I64(1), Value::Null],
+                vec![Value::I64(2), Value::Str("th-0001".to_owned())],
+                vec![Value::I64(3), Value::Null],
+            ],
+        );
+        loader.finish()?;
+    }
+
+    let q_unread = "SELECT item.thread_id
+        FROM orchestration_v2_projection_turn_items AS item
+          INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+        JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+        WHERE item.thread_id IN (
+          SELECT DISTINCT thread_id FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+          WHERE status IN ('pending', 'running', 'waiting')
+        )
+          AND item.type IN ('user_message', 'notification')
+          AND item.status = 'pending'
+          AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+        ORDER BY item.thread_id";
+
+    // 1. EXPLAIN must show INDEX_MULTI_SCAN with 5 * 2 = 10 composite (thread_id, type) prefixes!
+    let eqp: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_unread}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp.contains(
+            "INDEX_MULTI_SCAN USING orchestration_v2_projection_turn_items_thread_type_idx (prefixes=10)"
+        ),
+        "expected 10-prefix composite INDEX_MULTI_SCAN, got: {eqp}"
+    );
+    let hits: Vec<String> = db
+        .query_sql(q_unread, &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("thread_id").unwrap())
+        .collect();
+    assert_eq!(hits, vec!["th-0001", "th-0002"]);
+
+    // 2. PK_MULTI_LOOKUP pushdown on single-column PK
+    let q_pk = "SELECT run_id FROM orchestration_v2_projection_runs
+        WHERE run_id IN (
+          SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items
+          WHERE status = 'pending'
+        )
+        ORDER BY run_id";
+    let eqp_pk: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_pk}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_pk.contains("PK_MULTI_LOOKUP (keys=3)"),
+        "expected PK_MULTI_LOOKUP (keys=3), got: {eqp_pk}"
+    );
+    let pk_hits: Vec<String> = db
+        .query_sql(q_pk, &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("run_id").unwrap())
+        .collect();
+    assert_eq!(pk_hits, vec!["run-0004", "run-0005", "run-0006"]);
+
+    // 3. Empty subquery short-circuit (0 rows, COUNT(*)=0, MAX=NULL, invalid INDEXED BY still errors)
+    let q_empty = "SELECT item.thread_id
+        FROM orchestration_v2_projection_turn_items AS item
+          INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+        WHERE item.thread_id IN (
+          SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE status = 'nonexistent'
+        )";
+    let eqp_empty: String = db
+        .query_sql(&format!("EXPLAIN QUERY PLAN {q_empty}"), &params! {})?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_empty.contains("PK_MULTI_LOOKUP (keys=0)"),
+        "expected empty short-circuit PK_MULTI_LOOKUP (keys=0), got: {eqp_empty}"
+    );
+    assert!(db.query_sql(q_empty, &params! {})?.is_empty());
+    assert_eq!(
+        db.query_sql(
+            "SELECT COUNT(*) AS c FROM orchestration_v2_projection_turn_items
+             WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE status = 'nonexistent')",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("c")?,
+        0
+    );
+    let max_empty = db.query_sql(
+        "SELECT MAX(turn_item_id) AS m FROM orchestration_v2_projection_turn_items
+         WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE status = 'nonexistent')",
+        &params! {},
+    )?;
+    assert_eq!(max_empty.len(), 1);
+    assert!(matches!(
+        max_empty.first().unwrap().value("m"),
+        Some(Value::Null)
+    ));
+    let invalid_hint_err = db
+        .query_sql(
+            "SELECT thread_id FROM orchestration_v2_projection_turn_items INDEXED BY idx_no_such
+             WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE status = 'nonexistent')",
+            &params! {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(invalid_hint_err.contains("no such index"));
+
+    // 4. NULL-only subquery & mixed NULL/non-null subquery semantics
+    assert!(
+        db.query_sql(
+            "SELECT thread_id FROM orchestration_v2_projection_turn_items
+             WHERE thread_id IN (SELECT k FROM nullable_keys WHERE k IS NULL)",
+            &params! {},
+        )?
+        .is_empty()
+    );
+    let mixed_null_cnt: i64 = db
+        .query_sql(
+            "SELECT COUNT(*) AS c FROM orchestration_v2_projection_turn_items
+             WHERE thread_id IN (SELECT k FROM nullable_keys) AND status = 'pending'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get("c")?;
+    assert_eq!(mixed_null_cnt, 1);
+
+    // 5. Expression index IN (SELECT ...) pushdown
+    let eqp_expr: String = db
+        .query_sql(
+            "EXPLAIN QUERY PLAN SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+             WHERE lower(thread_id) IN (SELECT lower(k) FROM nullable_keys WHERE k IS NOT NULL)",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_expr.contains("INDEX_MULTI_SCAN USING idx_ti_lower_thread (prefixes=1)"),
+        "expected expression INDEX_MULTI_SCAN, got: {eqp_expr}"
+    );
+
+    // 6. UPDATE & DELETE WHERE pk IN (SELECT ...) pushdown + strict_indexes empty short-circuit
+    let upd = db.execute_sql(
+        "UPDATE orchestration_v2_projection_turn_items SET status = 'acked'
+         WHERE turn_item_id IN (
+           SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE status = 'waiting'
+         )",
+        &params! {},
+    )?;
+    assert_eq!(upd.affected(), 1);
+    let del = db.execute_sql(
+        "DELETE FROM orchestration_v2_projection_turn_items
+         WHERE turn_item_id IN (
+           SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE status = 'acked'
+         )",
+        &params! {},
+    )?;
+    assert_eq!(del.affected(), 1);
+
+    // 7. Strict-indexes mode: empty IN (SELECT ...) on indexed PK must not fail with UnindexedQuery
+    let strict_db = Database::builder().strict_indexes(true).open_in_memory()?;
+    strict_db.execute_sql_batch(
+        "CREATE TABLE s_items (id TEXT PRIMARY KEY, tag TEXT);
+         CREATE TABLE s_filter (id TEXT PRIMARY KEY, active INTEGER);",
+    )?;
+    assert!(
+        strict_db
+            .query_sql(
+                "SELECT id FROM s_items WHERE id IN (SELECT id FROM s_filter WHERE id = 'missing')",
+                &params! {},
+            )?
+            .is_empty()
+    );
+
+    Ok(())
+}

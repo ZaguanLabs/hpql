@@ -2014,4 +2014,93 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issue #50: pushes uncorrelated IN (SELECT ...) into INDEX_MULTI_SCAN / PK_MULTI_LOOKUP with multi-column IN expansion', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+    db.executeSqlBatch(`
+      CREATE TABLE turn_items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE INDEX turn_items_thread_type_idx ON turn_items (thread_id, type);
+      CREATE INDEX turn_items_active_run_idx ON turn_items (status, thread_id);
+      CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL
+      );
+    `);
+
+    const loader = db.bulkLoader();
+    const runs = [];
+    for (let r = 1; r <= 500; r++) {
+      runs.push([`run-${String(r).padStart(4, '0')}`, r % 5 === 0 ? 'running' : 'completed', null]);
+    }
+    const items = [];
+    for (let i = 1; i <= 25_000; i++) {
+      items.push([
+        `ti-${String(i).padStart(6, '0')}`,
+        `th-${String((i % 500) + 1).padStart(4, '0')}`,
+        `run-${String((i % 500) + 1).padStart(4, '0')}`,
+        i % 4 === 0 ? 'assistant_message' : i % 4 === 1 ? 'tool_call' : i % 4 === 2 ? 'user_message' : 'notification',
+        'completed',
+        null,
+      ]);
+    }
+    // 10 active threads -> 10 * 2 = 20 composite (thread_id, type) prefixes
+    for (let k = 1; k <= 10; k++) {
+      items.push([
+        `ti-act-${k}`,
+        `th-${String(k).padStart(4, '0')}`,
+        `run-${String(k).padStart(4, '0')}`, // run-0005 & run-0010 are 'running', rest 'completed'
+        k <= 3 ? 'user_message' : k <= 5 ? 'notification' : 'tool_call',
+        k <= 5 ? 'pending' : 'running',
+        null,
+      ]);
+    }
+    loader.extend('runs', runs);
+    loader.extend('turn_items', items);
+    loader.finish();
+
+    const q = `
+      SELECT item.thread_id
+      FROM turn_items AS item INDEXED BY turn_items_thread_type_idx
+      JOIN runs AS run ON run.run_id = item.run_id
+      WHERE item.thread_id IN (
+        SELECT DISTINCT thread_id FROM turn_items INDEXED BY turn_items_active_run_idx
+        WHERE status IN ('pending', 'running', 'waiting')
+      )
+        AND item.type IN ('user_message', 'notification')
+        AND item.status = 'pending'
+        AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+      ORDER BY item.thread_id
+    `;
+    const eqp = db
+      .querySql(`EXPLAIN QUERY PLAN ${q}`)
+      .map((r) => r.detail)
+      .join('\n');
+    assert.match(eqp, /INDEX_MULTI_SCAN USING turn_items_thread_type_idx \(prefixes=20\)/);
+
+    const t0 = performance.now();
+    const res = db.querySql(q);
+    const ms = performance.now() - t0;
+    assert.deepEqual(
+      res.map((r) => r.thread_id),
+      ['th-0001', 'th-0002', 'th-0003', 'th-0004']
+    );
+    assert.ok(ms < 25, `expected <25ms for pushed INDEX_MULTI_SCAN across 25k items, got ${ms.toFixed(2)}ms`);
+
+    // Empty subquery short-circuits cleanly
+    assert.deepEqual(
+      db.querySql(`
+        SELECT item.thread_id FROM turn_items AS item INDEXED BY turn_items_thread_type_idx
+        WHERE item.thread_id IN (SELECT thread_id FROM turn_items WHERE status = 'nonexistent')
+      `),
+      []
+    );
+
+    db.close();
+  });
 });
