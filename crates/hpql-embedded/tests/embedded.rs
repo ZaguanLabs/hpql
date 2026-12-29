@@ -9670,3 +9670,273 @@ fn issue_46_sqlite_integer_rowid_affinity_coercion_with_numeric_strings()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue48_parallel_bulk_json_cache_compaction_and_bulk_fts5_insert_select()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("issue48.hpqldb");
+
+    // 1. #48.1: Parallel StreamingBulkBatch::push_rows + RowJsonCache across multiple
+    //    json_extract/lower/partial expression indexes + batched hidden __hpql_rowid reservation.
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .strict_indexes(false)
+            .durability(StorageDurability::None)
+            .open(&db_path)?;
+
+        db.execute_sql_batch(
+            "CREATE TABLE events (
+                id TEXT PRIMARY KEY,
+                tag TEXT NOT NULL,
+                deleted_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX idx_ev_kind ON events (json_extract(payload_json, '$.kind'));
+            CREATE INDEX idx_ev_msg ON events (json_extract(payload_json, '$.meta.messageId'));
+            CREATE INDEX idx_ev_active ON events (json_extract(payload_json, '$.kind'))
+                WHERE deleted_at IS NULL AND json_extract(payload_json, '$.active') = 1;
+            CREATE INDEX idx_ev_tag_lower ON events (lower(tag));
+            CREATE INDEX idx_ev_not_deleted ON events (deleted_at IS NULL);
+            CREATE TABLE side_a (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE side_b (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, body, content = '', contentless_delete = 1, tokenize = 'unicode61'
+            );
+            CREATE VIRTUAL TABLE docs_tri USING fts5(
+                body, content = '', contentless_delete = 1, tokenize = 'trigram'
+            );",
+        )?;
+
+        // Load 2,000 rows in one parallel extend (triggers multi-worker push_rows, RowJsonCache,
+        // and single-shot reserve_sequence_batch for hidden __hpql_rowid).
+        let mut rows = Vec::with_capacity(2_000);
+        for i in 1_i64..=2_000 {
+            let kind = if i % 4 == 0 { "tool_call" } else { "message" };
+            let active = i32::from(i % 2 == 0);
+            let deleted = if i % 10 == 0 {
+                Value::Str("2026-01-01".to_owned())
+            } else {
+                Value::Null
+            };
+            let payload = format!(
+                r#"{{"kind":"{kind}","active":{active},"meta":{{"messageId":"m-{i:04}","seq":{i}}}}}"#
+            );
+            rows.push(vec![
+                // Reverse lexicographical PK order to prove hidden __hpql_rowid preserves input order!
+                Value::Str(format!("ev-{:04}", 10_000 - i)),
+                Value::Str(format!("Tag_{}", i % 5)),
+                deleted,
+                Value::Str(payload),
+                Value::Null, // hidden __hpql_rowid assigned sequentially by reserve_sequence_batch
+            ]);
+        }
+        let mut loader = db.bulk_loader();
+        loader.extend("events", rows);
+        // side_a only in chunk 1 (tests single-segment Bloom reuse during compact_in_place!)
+        let side_a_rows: Vec<Vec<Value>> = (1_i64..=300)
+            .map(|i| vec![Value::I64(i), Value::Str(format!("alpha-{i}"))])
+            .collect();
+        loader.extend("side_a", side_a_rows);
+        // side_b split across 2 chunks (tests multi-segment merge alongside single-segment fast-copy!)
+        let side_b_1: Vec<Vec<Value>> = (1_i64..=200)
+            .map(|i| vec![Value::I64(i), Value::Str(format!("beta-{i}"))])
+            .collect();
+        loader.extend("side_b", side_b_1);
+        loader.flush_chunk()?;
+
+        let side_b_2: Vec<Vec<Value>> = (201_i64..=400)
+            .map(|i| vec![Value::I64(i), Value::Str(format!("beta-{i}"))])
+            .collect();
+        loader.extend("side_b", side_b_2);
+        loader.finish()?;
+
+        // Verify exact rowid ordering across parallel workers: first row is ev-9999 (rowid 1),
+        // last row is ev-8000 (rowid 2000).
+        let first_id: String = db
+            .query_sql(
+                "SELECT id FROM events ORDER BY rowid ASC LIMIT 1",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("id")?;
+        let last_id: String = db
+            .query_sql(
+                "SELECT id FROM events ORDER BY rowid DESC LIMIT 1",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("id")?;
+        assert_eq!(first_id, "ev-9999");
+        assert_eq!(last_id, "ev-8000");
+
+        // Verify subsequent regular INSERT advances __hpql_rowid to 2001 cleanly.
+        db.execute_sql(
+            "INSERT INTO events (id, tag, deleted_at, payload_json) VALUES ('ev-extra', 'Tag_0', NULL, '{\"kind\":\"extra\",\"active\":1,\"meta\":{\"messageId\":\"m-extra\"}}')",
+            &params! {},
+        )?;
+        let extra_rowid: i64 = db
+            .query_sql(
+                "SELECT rowid FROM events WHERE id = 'ev-extra'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("rowid")?;
+        assert_eq!(extra_rowid, 2001);
+
+        // Verify expression & partial indexes populated identically by parallel workers!
+        let tool_cnt: i64 = db
+            .query_sql(
+                "SELECT COUNT(*) AS c FROM events WHERE json_extract(payload_json, '$.kind') = 'tool_call'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(tool_cnt, 500);
+
+        let msg_hit: String = db
+            .query_sql(
+                "SELECT id FROM events WHERE json_extract(payload_json, '$.meta.messageId') = 'm-1234'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("id")?;
+        assert_eq!(msg_hit, format!("ev-{:04}", 10_000 - 1234));
+
+        // active = 1 (even i: 1000 rows), deleted_at IS NULL (i % 10 != 0: 800 of those),
+        // kind = 'tool_call' (i % 4 == 0 and i % 10 != 0: 500 - 100 = 400 rows)
+        let active_tool_cnt: i64 = db
+            .query_sql(
+                "SELECT COUNT(*) AS c FROM events WHERE deleted_at IS NULL AND json_extract(payload_json, '$.active') = 1 AND json_extract(payload_json, '$.kind') = 'tool_call'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(active_tool_cnt, 400);
+
+        let lower_cnt: i64 = db
+            .query_sql(
+                "SELECT COUNT(*) AS c FROM events WHERE lower(tag) = 'tag_2'",
+                &params! {},
+            )?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(lower_cnt, 400);
+
+        // 2. #48.3: Compact multi-chunk DB (side_a & events single-segment Bloom fast-copy,
+        //    side_b 2-segment merge) and verify 1 segment + identical query results.
+        assert!(db.segment_count()? >= 2);
+        assert!(db.compact()?);
+        assert_eq!(db.segment_count()?, 1);
+
+        let alpha_cnt: i64 = db
+            .query_sql("SELECT COUNT(*) AS c FROM side_a", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        let beta_cnt: i64 = db
+            .query_sql("SELECT COUNT(*) AS c FROM side_b", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(alpha_cnt, 300);
+        assert_eq!(beta_cnt, 400);
+
+        // 3. #48.4: Bulk parallel INSERT INTO <fts5> SELECT ... (both autocommit & inside tx).
+        db.execute_sql(
+            "CREATE TABLE src_docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL)",
+            &params! {},
+        )?;
+        let mut doc_loader = db.bulk_loader();
+        let src_rows: Vec<Vec<Value>> = (1_i64..=600)
+            .map(|i| {
+                let marker = if i == 420 {
+                    "quantum_nebula_beacon"
+                } else {
+                    "standard_document_payload"
+                };
+                vec![
+                    Value::I64(i),
+                    Value::Str(format!("DocTitle_{i}")),
+                    Value::Str(format!("Document number {i} containing {marker} tokens")),
+                ]
+            })
+            .collect();
+        doc_loader.extend("src_docs", src_rows);
+        doc_loader.finish()?;
+
+        // Autocommit INSERT INTO docs_fts SELECT -> bulk_load_sorted parallel FTS posting build!
+        let fts_res = db.execute_sql(
+            "INSERT INTO docs_fts (rowid, title, body) SELECT id, title, body FROM src_docs",
+            &params! {},
+        )?;
+        assert_eq!(fts_res.affected(), 600);
+
+        let fts_hits: Vec<i64> = db
+            .query_sql(
+                "SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'quantum_nebula_beacon'",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("rowid").unwrap())
+            .collect();
+        assert_eq!(fts_hits, vec![420]);
+
+        // Inside explicit write transaction -> insert_positional_fast_tx path!
+        {
+            let db_arc = std::sync::Arc::new(db);
+            let mut tx = db_arc.begin_write_transaction_owned()?;
+            let tri_res = tx.execute_sql(
+                "INSERT INTO docs_tri (rowid, body) SELECT id, body FROM src_docs",
+                &params! {},
+            )?;
+            assert_eq!(tri_res.affected(), 600);
+            tx.commit()?;
+
+            let tri_hits: Vec<i64> = db_arc
+                .query_sql(
+                    "SELECT rowid FROM docs_tri WHERE docs_tri MATCH 'nebula_bea'",
+                    &params! {},
+                )?
+                .iter()
+                .map(|r| r.get::<i64>("rowid").unwrap())
+                .collect();
+            assert_eq!(tri_hits, vec![420]);
+            db_arc.checkpoint()?;
+        }
+    }
+
+    // Reopen from disk and verify everything persisted cleanly!
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .strict_indexes(false)
+            .open(&db_path)?;
+        let fts_hits: Vec<i64> = db
+            .query_sql(
+                "SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'quantum_nebula_beacon'",
+                &params! {},
+            )?
+            .iter()
+            .map(|r| r.get::<i64>("rowid").unwrap())
+            .collect();
+        assert_eq!(fts_hits, vec![420]);
+        let side_a_hit: String = db
+            .query_sql("SELECT v FROM side_a WHERE id = 150", &params! {})?
+            .first()
+            .unwrap()
+            .get("v")?;
+        assert_eq!(side_a_hit, "alpha-150");
+    }
+
+    Ok(())
+}

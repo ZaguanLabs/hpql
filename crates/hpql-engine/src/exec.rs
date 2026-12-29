@@ -411,6 +411,16 @@ fn hash_key_64(bytes: &[u8]) -> u64 {
 #[derive(Clone)]
 enum ResolvedIndexKey {
     Col(usize),
+    JsonExtract {
+        col: usize,
+        path: crate::eval::CompiledJsonPath,
+    },
+    LowerCol(usize),
+    UpperCol(usize),
+    IsNull {
+        col: usize,
+        negated: bool,
+    },
     Expr {
         expr: Arc<Expr>,
         cols: Vec<(usize, String)>,
@@ -434,6 +444,16 @@ impl ResolvedPositionalIndex {
         vals: &[Value],
         out: &mut Vec<u8>,
     ) -> Result<bool, HpqlError> {
+        let mut row_json = crate::eval::RowJsonCache::default();
+        self.encode_prefix_from_slice_cached(vals, &mut row_json, out)
+    }
+
+    fn encode_prefix_from_slice_cached(
+        &self,
+        vals: &[Value],
+        row_json: &mut crate::eval::RowJsonCache,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, HpqlError> {
         let mut has_null = false;
         let empty_params = Params::new();
         for (key, order) in &self.keys {
@@ -444,6 +464,54 @@ impl ResolvedPositionalIndex {
                         has_null = true;
                     }
                     encode_index_component(v, *order, out);
+                }
+                ResolvedIndexKey::JsonExtract { col, path } => {
+                    let raw = vals.get(*col).unwrap_or(&Value::Null);
+                    let v = match row_json.get_or_parse(*col, raw)? {
+                        Some(doc) => crate::eval::extract_from_parsed(doc, path)?,
+                        None => Value::Null,
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::LowerCol(col) => {
+                    let v = match vals.get(*col).unwrap_or(&Value::Null) {
+                        Value::Null => Value::Null,
+                        Value::Str(s) => Value::Str(s.to_lowercase()),
+                        other => {
+                            return Err(HpqlError::TypeMismatch {
+                                expected: "str".to_owned(),
+                                actual: format!("{other:?}"),
+                            });
+                        }
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::UpperCol(col) => {
+                    let v = match vals.get(*col).unwrap_or(&Value::Null) {
+                        Value::Null => Value::Null,
+                        Value::Str(s) => Value::Str(s.to_uppercase()),
+                        other => {
+                            return Err(HpqlError::TypeMismatch {
+                                expected: "str".to_owned(),
+                                actual: format!("{other:?}"),
+                            });
+                        }
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::IsNull { col, negated } => {
+                    let is_null = matches!(vals.get(*col).unwrap_or(&Value::Null), Value::Null);
+                    let v = Value::Bool(if *negated { !is_null } else { is_null });
+                    encode_index_component(&v, *order, out);
                 }
                 ResolvedIndexKey::Expr { expr, cols } => {
                     let mut map = RowMap::new();
@@ -467,6 +535,7 @@ impl ResolvedPositionalIndex {
     {
         let mut has_null = false;
         let empty_params = Params::new();
+        let mut row_json = crate::eval::RowJsonCache::default();
         for (key, order) in &self.keys {
             match key {
                 ResolvedIndexKey::Col(col_i) => {
@@ -474,6 +543,54 @@ impl ResolvedPositionalIndex {
                     if matches!(v, Value::Null) {
                         has_null = true;
                     }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::JsonExtract { col, path } => {
+                    let raw = lookup(*col);
+                    let v = match row_json.get_or_parse(*col, &raw)? {
+                        Some(doc) => crate::eval::extract_from_parsed(doc, path)?,
+                        None => Value::Null,
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::LowerCol(col) => {
+                    let v = match lookup(*col) {
+                        Value::Null => Value::Null,
+                        Value::Str(s) => Value::Str(s.to_lowercase()),
+                        other => {
+                            return Err(HpqlError::TypeMismatch {
+                                expected: "str".to_owned(),
+                                actual: format!("{other:?}"),
+                            });
+                        }
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::UpperCol(col) => {
+                    let v = match lookup(*col) {
+                        Value::Null => Value::Null,
+                        Value::Str(s) => Value::Str(s.to_uppercase()),
+                        other => {
+                            return Err(HpqlError::TypeMismatch {
+                                expected: "str".to_owned(),
+                                actual: format!("{other:?}"),
+                            });
+                        }
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                    }
+                    encode_index_component(&v, *order, out);
+                }
+                ResolvedIndexKey::IsNull { col, negated } => {
+                    let is_null = matches!(lookup(*col), Value::Null);
+                    let v = Value::Bool(if *negated { !is_null } else { is_null });
                     encode_index_component(&v, *order, out);
                 }
                 ResolvedIndexKey::Expr { expr, cols } => {
@@ -494,7 +611,11 @@ impl ResolvedPositionalIndex {
 
     fn key_references_any_col(&self, cols: &[usize]) -> bool {
         self.keys.iter().any(|(k, _)| match k {
-            ResolvedIndexKey::Col(c) => cols.contains(c),
+            ResolvedIndexKey::Col(c)
+            | ResolvedIndexKey::JsonExtract { col: c, .. }
+            | ResolvedIndexKey::LowerCol(c)
+            | ResolvedIndexKey::UpperCol(c)
+            | ResolvedIndexKey::IsNull { col: c, .. } => cols.contains(c),
             ResolvedIndexKey::Expr { cols: ecols, .. } => {
                 ecols.iter().any(|(c, _)| cols.contains(c))
             }
@@ -504,7 +625,11 @@ impl ResolvedPositionalIndex {
     fn collect_key_cols(&self, out: &mut Vec<usize>) {
         for (k, _) in &self.keys {
             match k {
-                ResolvedIndexKey::Col(c) => {
+                ResolvedIndexKey::Col(c)
+                | ResolvedIndexKey::JsonExtract { col: c, .. }
+                | ResolvedIndexKey::LowerCol(c)
+                | ResolvedIndexKey::UpperCol(c)
+                | ResolvedIndexKey::IsNull { col: c, .. } => {
                     if !out.contains(c) {
                         out.push(*c);
                     }
@@ -536,6 +661,7 @@ struct StreamingTableBuffer {
     max_auto_pk: Option<i64>,
     row_count: usize,
     use_fallback: bool,
+    has_expr_eval: bool,
     fallback_rows: Vec<Vec<Value>>,
 }
 
@@ -567,7 +693,9 @@ pub struct StreamingBulkBatch {
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
     fts_scratch: fts::FtsDocScratch,
+    row_json: crate::eval::RowJsonCache,
     buffered_rows: usize,
+    skip_fk_checks: bool,
     first_err: Option<HpqlError>,
 }
 
@@ -595,9 +723,18 @@ impl StreamingBulkBatch {
             key_buf: Vec::with_capacity(128),
             val_buf: Vec::with_capacity(512),
             fts_scratch: fts::FtsDocScratch::default(),
+            row_json: crate::eval::RowJsonCache::default(),
             buffered_rows: 0,
+            skip_fk_checks: false,
             first_err: None,
         }
+    }
+
+    /// Controls whether foreign-key checks are bypassed during bulk migration of an
+    /// already-consistent external database (enabling the parallel sorted bulk path on
+    /// tables declaring `REFERENCES`).
+    pub fn set_skip_fk_checks(&mut self, skip: bool) {
+        self.skip_fk_checks = skip;
     }
 
     #[must_use]
@@ -627,7 +764,7 @@ impl StreamingBulkBatch {
         let schema_gen = engine.schema_generation.load(Ordering::Acquire);
         let tbl = engine.get_table(db, table)?;
         let pk_indices = Engine::pk_col_indices(&tbl)?;
-        let has_fk = tbl.columns.iter().any(|c| c.foreign_key.is_some());
+        let has_fk = !self.skip_fk_checks && tbl.columns.iter().any(|c| c.foreign_key.is_some());
         let is_change_tracked = engine.any_change_tracked.load(Ordering::Acquire)
             && changes::is_tracked(engine.storage.as_ref(), db, &tbl.name)?;
         let use_fallback = has_fk
@@ -645,6 +782,13 @@ impl StreamingBulkBatch {
         } else {
             fts::resolve_fulltext_indexes(db, &tbl)?
         };
+        let has_expr_eval = resolved_indexes.iter().any(|idx| {
+            idx.where_preds.is_some()
+                || idx
+                    .keys
+                    .iter()
+                    .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
+        });
         let idx_pairs = resolved_indexes
             .iter()
             .map(|_| FlatKvTable::new())
@@ -670,6 +814,7 @@ impl StreamingBulkBatch {
             max_auto_pk: None,
             row_count: 0,
             use_fallback,
+            has_expr_eval,
             fallback_rows: Vec::new(),
         });
         Ok(pos)
@@ -699,6 +844,10 @@ impl StreamingBulkBatch {
         )?;
         self.pk_buf.clear();
         Engine::encode_pk_from_positional_into(&tb.tbl, &tb.pk_indices, &vals, &mut self.pk_buf);
+        self.row_json.clear();
+        let _json_guard = tb
+            .has_expr_eval
+            .then(crate::eval::ScopedJsonCacheGuard::enter);
 
         for (idx_pos, idx) in tb.resolved_indexes.iter().enumerate() {
             if let Some(preds) = &idx.where_preds
@@ -707,7 +856,8 @@ impl StreamingBulkBatch {
                 continue;
             }
             self.key_buf.clear();
-            let has_null = idx.encode_prefix_from_slice(&vals, &mut self.key_buf)?;
+            let has_null =
+                idx.encode_prefix_from_slice_cached(&vals, &mut self.row_json, &mut self.key_buf)?;
             if idx.unique && !idx.all_cols_non_null && !has_null {
                 tb.unique_prefixes[idx_pos].push(&self.key_buf, &[])?;
             }
@@ -758,7 +908,7 @@ impl StreamingBulkBatch {
         }
     }
 
-    pub fn push_rows(&mut self, engine: &Engine, db: &str, table: &str, rows: Vec<Vec<Value>>) {
+    pub fn push_rows(&mut self, engine: &Engine, db: &str, table: &str, mut rows: Vec<Vec<Value>>) {
         if rows.is_empty() || self.first_err.is_some() {
             return;
         }
@@ -769,12 +919,145 @@ impl StreamingBulkBatch {
                 return;
             }
         };
-        for row in rows {
-            if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+        if self.tables[pos].use_fallback {
+            let n = rows.len();
+            self.tables[pos].fallback_rows.extend(rows);
+            self.tables[pos].row_count += n;
+            self.buffered_rows += n;
+            return;
+        }
+        // Pre-reserve contiguous AUTO_INCREMENT / hidden-rowid IDs in a single catalog update
+        // (avoiding per-64-row catalog writes AND preserving exact input rowid order across
+        // parallel workers).
+        if let Err(e) = Self::preassign_auto_sequences(engine, db, &self.tables[pos].tbl, &mut rows)
+        {
+            self.first_err = Some(e);
+            return;
+        }
+        let count = rows.len();
+        let workers = if count >= 256 {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(8)
+                .min((count / 64).max(1))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for row in rows {
+                if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+                    self.first_err = Some(e);
+                    return;
+                }
+            }
+            return;
+        }
+
+        let chunk_size = count.div_ceil(workers);
+        let mut chunks: Vec<Vec<Vec<Value>>> = Vec::with_capacity(workers);
+        while !rows.is_empty() {
+            let split_at = rows.len().saturating_sub(chunk_size);
+            chunks.push(rows.split_off(split_at));
+        }
+        chunks.reverse();
+
+        let tb = &mut self.tables[pos];
+        let tbl_ref = &tb.tbl;
+        let pk_ref = &tb.pk_indices;
+        let idx_ref = &tb.resolved_indexes;
+        let fts_ref = &tb.resolved_fts;
+        let part_results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                handles.push(scope.spawn(move || {
+                    engine.encode_sorted_chunk(db, tbl_ref, pk_ref, idx_ref, fts_ref, chunk)
+                }));
+            }
+            let mut parts = Vec::with_capacity(handles.len());
+            for h in handles {
+                parts.push(h.join().expect("bulk encode worker panic")?);
+            }
+            Ok::<_, HpqlError>(parts)
+        });
+        let parts = match part_results {
+            Ok(p) => p,
+            Err(e) => {
+                self.first_err = Some(e);
+                return;
+            }
+        };
+        for part in parts {
+            if let Err(e) = Self::merge_encoded_part(tb, part) {
                 self.first_err = Some(e);
                 return;
             }
         }
+        tb.row_count += count;
+        self.buffered_rows += count;
+    }
+
+    fn merge_encoded_part(
+        tb: &mut StreamingTableBuffer,
+        (dp, ip, fp, uq, mpk): (
+            FlatKvTable,
+            Vec<FlatKvTable>,
+            Vec<FlatKvTable>,
+            Vec<FlatKvTable>,
+            Option<i64>,
+        ),
+    ) -> Result<(), HpqlError> {
+        tb.data_pairs.append_from(&dp)?;
+        for (dst, src) in tb.idx_pairs.iter_mut().zip(&ip) {
+            dst.append_from(src)?;
+        }
+        for (dst, src) in tb.fts_pairs.iter_mut().zip(&fp) {
+            dst.append_from(src)?;
+        }
+        for (dst, src) in tb.unique_prefixes.iter_mut().zip(&uq) {
+            dst.append_from(src)?;
+        }
+        if let Some(id) = mpk {
+            tb.max_auto_pk = Some(tb.max_auto_pk.map_or(id, |cur| cur.max(id)));
+        }
+        Ok(())
+    }
+
+    fn preassign_auto_sequences(
+        engine: &Engine,
+        db: &str,
+        tbl: &TableDef,
+        rows: &mut [Vec<Value>],
+    ) -> Result<(), HpqlError> {
+        let Some(auto_col_idx) = tbl.columns.iter().position(|c| c.auto_increment) else {
+            return Ok(());
+        };
+        let mut need_seq = 0usize;
+        for vals in rows.iter_mut() {
+            Engine::normalize_positional_row(tbl, vals)?;
+            if matches!(vals.get(auto_col_idx), Some(Value::Null)) {
+                need_seq += 1;
+            }
+        }
+        if need_seq == 0 {
+            return Ok(());
+        }
+        let first_id = engine.reserve_sequence_batch(db, tbl, need_seq)?;
+        let mut next_id = first_id;
+        let col_type = &tbl.columns[auto_col_idx].col_type;
+        for vals in rows.iter_mut() {
+            if matches!(vals.get(auto_col_idx), Some(Value::Null)) {
+                vals[auto_col_idx] = match col_type {
+                    ColumnType::I32 | ColumnType::I16 => {
+                        Value::I32(i32::try_from(next_id).map_err(|_| {
+                            HpqlError::Storage("AUTO_INCREMENT overflow for integer column".into())
+                        })?)
+                    }
+                    _ => Value::I64(next_id),
+                };
+                next_id += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2979,7 +3262,7 @@ impl Engine {
         self.get_table(db, table)
     }
 
-    fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
+    pub fn get_table(&self, db: &str, table: &str) -> Result<Arc<TableDef>, HpqlError> {
         let seq_before = self.quiescent_seq()?;
         if let Ok(cache) = self.table_cache.read()
             && let Some((cached_seq, def)) = cache.get(db).and_then(|tables| tables.get(table))
@@ -5509,7 +5792,7 @@ impl Engine {
                 let sort_workers = if unsorted.len() >= 2 && total_unsorted_entries >= 4_096 {
                     std::thread::available_parallelism()
                         .map_or(1, std::num::NonZeroUsize::get)
-                        .min(6)
+                        .min(8)
                         .min(unsorted.len())
                 } else {
                     1
@@ -6057,12 +6340,22 @@ impl Engine {
         let mut key_buf = Vec::with_capacity(128);
         let mut val_buf = Vec::with_capacity(512);
         let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut row_json = crate::eval::RowJsonCache::default();
+        let has_expr_eval = resolved_indexes.iter().any(|idx| {
+            idx.where_preds.is_some()
+                || idx
+                    .keys
+                    .iter()
+                    .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
+        });
 
         for mut vals in rows {
             Self::normalize_positional_row(tbl, &mut vals)?;
             self.coerce_positional_row(db, tbl, pk_indices, &mut vals, &mut max_auto_pk)?;
             pk_buf.clear();
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_buf);
+            row_json.clear();
+            let _json_guard = has_expr_eval.then(crate::eval::ScopedJsonCacheGuard::enter);
 
             for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
                 if let Some(preds) = &idx.where_preds
@@ -6071,7 +6364,8 @@ impl Engine {
                     continue;
                 }
                 key_buf.clear();
-                let has_null = idx.encode_prefix_from_slice(&vals, &mut key_buf)?;
+                let has_null =
+                    idx.encode_prefix_from_slice_cached(&vals, &mut row_json, &mut key_buf)?;
                 if idx.unique && !idx.all_cols_non_null && !has_null {
                     unique_prefixes[idx_pos].push(&key_buf, &[])?;
                 }
@@ -6138,10 +6432,11 @@ impl Engine {
         };
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(4);
+            .min(8);
 
         let (mut data_pairs, idx_pairs, fts_pairs, unique_prefixes, max_auto_pk) =
-            if !table_has_existing && count >= 4_096 && workers > 1 {
+            if !table_has_existing && count >= 1_024 && workers > 1 {
+                StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
                 let chunk_size = count.div_ceil(workers);
                 let mut chunks: Vec<Vec<Vec<Value>>> = Vec::with_capacity(workers);
                 while !rows.is_empty() {
@@ -6199,6 +6494,7 @@ impl Engine {
                     max_auto_pk,
                 )
             } else if !table_has_existing {
+                StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
                 self.encode_sorted_chunk(
                     db,
                     tbl,
@@ -6822,6 +7118,60 @@ impl Engine {
         Ok(count)
     }
 
+    fn compile_fast_index_key(
+        expr: &Expr,
+        col_index: &HashMap<&str, usize>,
+    ) -> Option<ResolvedIndexKey> {
+        match expr {
+            Expr::FuncCall {
+                name,
+                distinct: false,
+                args,
+            } => match name.to_ascii_lowercase().as_str() {
+                "json_extract" => {
+                    let [Expr::Col(col), Expr::Str(path)] = args.as_slice() else {
+                        return None;
+                    };
+                    let &ci = col_index.get(col.name.as_str())?;
+                    let compiled = crate::eval::compile_json_path(path).ok()?;
+                    Some(ResolvedIndexKey::JsonExtract {
+                        col: ci,
+                        path: compiled,
+                    })
+                }
+                "lower" => {
+                    let [Expr::Col(col)] = args.as_slice() else {
+                        return None;
+                    };
+                    let &ci = col_index.get(col.name.as_str())?;
+                    Some(ResolvedIndexKey::LowerCol(ci))
+                }
+                "upper" => {
+                    let [Expr::Col(col)] = args.as_slice() else {
+                        return None;
+                    };
+                    let &ci = col_index.get(col.name.as_str())?;
+                    Some(ResolvedIndexKey::UpperCol(ci))
+                }
+                _ => None,
+            },
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } => {
+                let Expr::Col(col) = inner.as_ref() else {
+                    return None;
+                };
+                let &ci = col_index.get(col.name.as_str())?;
+                Some(ResolvedIndexKey::IsNull {
+                    col: ci,
+                    negated: *negated,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_positional_indexes(
         db: &str,
         tbl: &TableDef,
@@ -6847,7 +7197,9 @@ impl Engine {
                         .map(|ci| (ci, tbl.columns[ci].name.clone()))
                         .collect();
                     all_cols_non_null = false;
-                    keys.push((ResolvedIndexKey::Expr { expr, cols }, *order));
+                    let resolved_key = Self::compile_fast_index_key(&expr, &col_index)
+                        .unwrap_or(ResolvedIndexKey::Expr { expr, cols });
+                    keys.push((resolved_key, *order));
                 } else {
                     let &idx_pos = col_index.get(name.as_str()).ok_or_else(|| {
                         HpqlError::Storage(format!(
@@ -7234,6 +7586,112 @@ impl Engine {
         } else {
             None
         };
+        // Fast path for bulk `INSERT INTO t (...) SELECT ...` (especially FTS5 rebuilds like
+        // `INSERT INTO docs_fts (rowid, body) SELECT rowid, body FROM docs`): route directly
+        // through the parallel sorted/FTS posting builder instead of row-by-row RowMap inserts.
+        if let Some((targets, rows)) = &selected
+            && q.rows.is_empty()
+            && q.returning.is_empty()
+            && q.on_conflict.is_none()
+            && tbl.triggers.is_empty()
+            && !hpql_core::budget::is_active()
+            && rows.len() >= 64
+            && (!tbl.fulltext_indexes.is_empty() || rows.len() >= 256)
+            && !tbl.columns.iter().any(|c| c.foreign_key.is_some())
+            && tbl.ttl_column.is_none()
+            && tbl.vector_indexes.is_empty()
+            && !(self.any_change_tracked.load(Ordering::Acquire)
+                && changes::is_tracked(session.view(self), &session.database, &tbl.name)?)
+            && let Some(target_indices) = targets
+                .iter()
+                .map(|name| tbl.resolve_column_index(name))
+                .collect::<Option<Vec<usize>>>()
+        {
+            let has_explicit_auto = tbl
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.auto_increment)
+                .all(|(i, _)| target_indices.contains(&i));
+            let can_tx_fast = session.tx.is_some() && (has_explicit_auto || !session.sqlite_mode);
+            if session.tx.is_none() || can_tx_fast {
+                let mut defaults_only_const = true;
+                let mut default_slots: Vec<Option<Value>> = Vec::with_capacity(tbl.columns.len());
+                for (ci, col) in tbl.columns.iter().enumerate() {
+                    if target_indices.contains(&ci) {
+                        default_slots.push(None);
+                    } else if let Some(def) = &col.default_value {
+                        if matches!(
+                            def,
+                            hpql_core::ColumnDefault::CurrentTimestamp
+                                | hpql_core::ColumnDefault::CurrentDate
+                                | hpql_core::ColumnDefault::CurrentTime
+                                | hpql_core::ColumnDefault::Expr(_)
+                        ) {
+                            defaults_only_const = false;
+                            break;
+                        }
+                        default_slots.push(Some(eval_column_default(col, def)?));
+                    } else {
+                        default_slots.push(Some(Value::Null));
+                    }
+                }
+                if defaults_only_const {
+                    let (_, sel_rows) = selected.expect("checked Some");
+                    let row_count = sel_rows.len();
+                    let col_count = tbl.columns.len();
+                    let mut positional = Vec::with_capacity(row_count);
+                    let mut first_id: Option<i64> = None;
+                    let id_col_idx = if tbl.is_composite_pk() {
+                        tbl.hidden_rowid_col_index()
+                    } else {
+                        tbl.columns
+                            .iter()
+                            .position(|c| c.primary_key)
+                            .or_else(|| tbl.hidden_rowid_col_index())
+                    };
+                    for row in sel_rows {
+                        let mut vals: Vec<Value> = default_slots
+                            .iter()
+                            .map(|d| d.clone().unwrap_or(Value::Null))
+                            .collect();
+                        debug_assert_eq!(vals.len(), col_count);
+                        for (&ci, v) in target_indices.iter().zip(row.values) {
+                            vals[ci] = v;
+                        }
+                        if first_id.is_none()
+                            && let Some(idx) = id_col_idx
+                        {
+                            first_id = match vals.get(idx) {
+                                Some(Value::I64(n)) => Some(*n),
+                                Some(Value::I32(n)) => Some(i64::from(*n)),
+                                _ => None,
+                            };
+                        }
+                        positional.push(vals);
+                    }
+                    let count = if session.tx.is_none() {
+                        self.bulk_load_sorted(
+                            &session.database,
+                            vec![(tbl.name.clone(), positional)],
+                        )?
+                    } else {
+                        let db = session.database.clone();
+                        let pk_indices = Self::pk_col_indices(&tbl)?;
+                        let tx = session.writer()?;
+                        self.insert_positional_fast_tx(&db, &tbl, &pk_indices, positional, tx)?
+                    };
+                    return Ok(QueryResult::Rows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        next_cursor: None,
+                        affected: u64::try_from(count).unwrap_or(u64::MAX),
+                        last_insert_id: first_id,
+                    });
+                }
+            }
+        }
+
         let empty_row = RowMap::new();
         let mut literals = Vec::with_capacity(q.rows.len());
         for fields in &q.rows {

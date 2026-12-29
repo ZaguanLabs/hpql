@@ -152,7 +152,7 @@ Located in `sdk/node-embedded`. Every query, transaction, prepared statement, `e
   - Compact array rows (`queryValues` / `queryOneValues` / `{ returnArrays: true }`) skip per-row JS object property allocation (~30–40% faster on point reads and range scans).
 
 ```ts
-import { Database, HpqlError, importSqlite } from "@hpql/embedded";
+import { Database, HpqlError, importSqlite, importSqliteNativeAsync } from "@hpql/embedded";
 
 const db = Database.open("./app.hpqldb", {
   encryption: { mode: "none" }, // or { mode: "key", key } | { mode: "keyFile", path } | { mode: "passphrase", passphrase }
@@ -190,12 +190,12 @@ await db.transactionAsync(async (tx) => {
   }).catch(() => {});
 });
 
-// BulkLoader (async flush keeps event loop responsive)
+// BulkLoader (parallel row encoding + async extend/flush keep event loop responsive)
 const loader = db.bulkLoader();
-loader.extend("messages", [["id1", "eng", "hello"], ["id2", "eng", "world"]]);
-if (loader.bufferedBytes >= 1_200_000) await loader.flushChunkAsync();
+await loader.extendAsync("messages", [["id1", "eng", "hello"], ["id2", "eng", "world"]]);
+if (loader.bufferedBytes >= 128 * 1024 * 1024) await loader.flushChunkAsync();
 await loader.finishAsync();
-await db.compactAsync();
+if (db.segmentCount() > 1) await db.compactAsync();
 
 // FTS search with pushdown filter + projection
 const res = await db.ftsSearchRowsAsync("messages", "idx_body", 'NEAR("auth" "token", 5)', {

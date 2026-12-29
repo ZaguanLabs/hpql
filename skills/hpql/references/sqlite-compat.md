@@ -15,7 +15,7 @@ Both **`hpql-embedded`** (Rust) and **`@hpql/embedded`** (Node.js / Electron / T
 | Multi-statement script | `db.execute_sql_batch(script)` | `db.executeSqlBatch(script)` / `executeSqlBatchAsync` |
 | Prepared statement | `db.prepare_sql(sql)` → `db.query_prepared_sql(&ps, &params)` / `_args` / `_1` | `db.prepareSql(sql)` → `ps.execute`/`query`/`queryOne`/`queryValues` (+ `*Async`) |
 | Inside transaction | `tx.execute_sql` / `tx.query_sql` / `tx.execute_prepared_sql` / `tx.query_prepared_sql` | `tx.executeSql` / `tx.querySql` / `tx.executePreparedSql` / `tx.queryPreparedSql` (+ `*Async`) |
-| Import `.sqlite` file | *(via SQLite dump or `@hpql/embedded` `importSqlite`)* | `importSqlite(srcSqlitePath, destPathOrDb, { chunkSize, compact, openOptions })` |
+| Import `.sqlite` file | `db.import_sqlite_native(path, &SqliteImportOptions::default())` | `importSqlite(src, dst, opts)` / `importSqliteNative` / `importSqliteNativeAsync` |
 
 **Parameter binding in SQLite-SQL mode:**
 - Positional `?` placeholders bind to 1-based keys (`"1"`, `"2"`, ...) in Rust `params! { "1" => v1, "2" => v2 }` or directly to a JS array `[v1, v2]` in `@hpql/embedded`.
@@ -61,6 +61,7 @@ INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
 ```
 - `NEAR(phrase1 phrase2 ..., N)` supports order-independent proximity matching with default `N = 10` when omitted, multi-word quoted phrases, and exact SQLite intervening-token distances for `trigram`, `unicode61`/`unicode_cjk`, and `code` tokenizers (lowercase `"near"` stays a literal search term).
 - Contentless syntax (`content='', contentless_delete=1`) is supported seamlessly.
+- Multi-row `INSERT INTO <fts5> (...) SELECT ...` (64+ rows) automatically routes through the parallel sorted FTS posting builder (`bulk_load_sorted` in autocommit or `insert_positional_fast_tx` in explicit transactions) for fast full-text rebuilds.
 
 ### Triggers, JSON1, Introspection & `PRAGMA`s
 - **`BEFORE` and `AFTER` triggers** (`INSERT`, `UPDATE [OF cols]`, `DELETE`) with `WHEN` clauses (including correlated subqueries), `OLD.*`/`NEW.*` + `OLD.rowid`/`NEW.rowid`, and `RAISE(IGNORE | ABORT | ROLLBACK | FAIL, 'msg')`.
@@ -80,15 +81,27 @@ INSERT INTO docs_fts(docs_fts) VALUES('rebuild');
 
 ---
 
-## 3. Streaming Migration from Existing SQLite Files (`importSqlite`)
+## 3. Native Pure-Rust Migration from Existing SQLite Files (`import_sqlite_native` / `importSqlite`)
 
-In Node.js (`@hpql/embedded`), migrate any SQLite `.db`/`.sqlite` file directly into an HPQL file (unencrypted or encrypted) in bounded memory chunks. Physical tables are bulk-loaded first in `ORDER BY rowid ASC` order (for non-`WITHOUT ROWID` tables), followed by secondary/partial/expression indexes, virtual tables (skipping FTS5 shadow tables and contentless `content = ''` row reads safely), and triggers:
+Both Rust (`hpql-embedded`) and Node.js (`@hpql/embedded`) include a pure-Rust (`#![forbid(unsafe_code)]`, zero-external-dep) `SQLite3` B-tree + live `-wal` reader that streams directly into HPQL's parallel `BulkLoader`:
+- **Index-before-load DDL ordering**: Creates physical tables (with automatic FK dependency retry ordering), secondary/partial/expression indexes (with per-row `json_extract` caching), and virtual tables *before* `BulkLoader`, populates all tables and readable `FTS5` indexes in parallel with durability suspended to `'none'`, creates triggers *after* `loader.finish()`, compacts only if `segment_count() > 1`, and finishes with a durable `checkpoint()`.
+- **Full SQLite fidelity**: Reads uncheckpointed `-wal` committed frames, multi-page overflow chains, `WITHOUT ROWID` index B-trees, exact `rowid` preservation (including deletion gaps on `TEXT PRIMARY KEY` tables), `ALTER TABLE ADD COLUMN` defaults, standalone & external-content `FTS5` tables, and cleanly skips internal shadow tables and contentless `FTS5` (`content = ''`) row reads.
+
+```rust
+use hpql_embedded::{Database, SqliteImportOptions};
+
+let db = Database::builder().unencrypted().strict_indexes(false).open("./migrated.hpqldb")?;
+let stats = db.import_sqlite_native("./legacy.sqlite", &SqliteImportOptions::default())?;
+println!("imported {} rows in {:.1} ms", stats.rows, stats.duration_ms);
+```
 
 ```ts
-import { importSqlite } from "@hpql/embedded";
+import { importSqlite, importSqliteNativeAsync } from "@hpql/embedded";
 
+// Uses the pure-Rust native SQLite3 reader by default (pass { engine: "node:sqlite" } for JS fallback)
 const stats = importSqlite("./legacy.sqlite", "./migrated.hpqldb", {
-  chunkSize: 5000,
+  flushBytes: 128 * 1024 * 1024, // default 128 MiB byte-budget chunking
+  batchRows: 16384,
   compact: true,
   openOptions: {
     encryption: { mode: "passphrase", passphrase: process.env.DB_PASS! },
@@ -97,6 +110,9 @@ const stats = importSqlite("./legacy.sqlite", "./migrated.hpqldb", {
   },
 });
 console.log(stats); // { tables, indexes, triggers, rows, durationMs }
+
+// Non-blocking worker-thread migration (keeps Node.js / Electron event loop responsive)
+const asyncStats = await importSqliteNativeAsync("./legacy.sqlite", "./migrated-async.hpqldb");
 ```
 
 CLI helper script (inside `sdk/node-embedded`):

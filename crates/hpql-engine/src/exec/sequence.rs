@@ -250,6 +250,76 @@ impl Engine {
         Ok(issued)
     }
 
+    /// Atomically reserves `count` contiguous `AUTO_INCREMENT` IDs (`first..=first + count - 1`)
+    /// with at most one catalog reservation write instead of one per 64 rows.
+    pub(super) fn reserve_sequence_batch(
+        &self,
+        db: &str,
+        table: &TableDef,
+        count: usize,
+    ) -> Result<i64, HpqlError> {
+        let count_i64 = i64::try_from(count).map_err(|_| {
+            HpqlError::Storage(format!(
+                "AUTO_INCREMENT batch overflow on `{db}.{}`",
+                table.name
+            ))
+        })?;
+        if count_i64 == 0 {
+            return Ok(1);
+        }
+        let max = pk_max_for_table(table)?;
+        let key = (db.to_owned(), table.name.clone());
+        let mut ranges = self
+            .sequences
+            .0
+            .lock()
+            .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
+        if let Some(range) = ranges.0.get_mut(&key)
+            && range.ceiling - range.issued >= count_i64
+        {
+            let first = range.issued + 1;
+            range.issued += count_i64;
+            return Ok(first);
+        }
+        let mut catalog = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let database = catalog
+            .databases
+            .get(db)
+            .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+        let previous = ranges.0.get(&key).map_or_else(
+            || database.sequences.get(&table.name).copied().unwrap_or(0),
+            |r| r.issued,
+        );
+        if max - previous < count_i64 {
+            return Err(HpqlError::Storage(format!(
+                "AUTO_INCREMENT exhausted on `{db}.{}`",
+                table.name
+            )));
+        }
+        let first = previous + 1;
+        let last = previous + count_i64;
+        let ceiling = ceiling_with_headroom(last, max);
+        let mut next = catalog.clone();
+        next.databases
+            .get_mut(db)
+            .expect("database checked above")
+            .sequences
+            .insert(table.name.clone(), ceiling);
+        next.save(self.storage.as_ref())?;
+        *catalog = next;
+        ranges.0.insert(
+            key,
+            Range {
+                issued: last,
+                ceiling,
+            },
+        );
+        Ok(first)
+    }
+
     pub(super) fn advance_sequences_after_bulk(
         &self,
         advances: &BTreeMap<(String, String), i64>,

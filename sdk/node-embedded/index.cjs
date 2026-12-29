@@ -1,7 +1,7 @@
 'use strict';
 
 const native = require('./native-loader.cjs');
-const { importSqlite } = require('./import-sqlite.cjs');
+const { importSqlite, importSqliteNative, importSqliteNativeAsync } = require('./import-sqlite.cjs');
 
 const ERROR_CODE_RE = /^\[HPQL_([A-Z_]+)\]\s*/;
 
@@ -496,6 +496,10 @@ class BulkLoader {
     return this;
   }
 
+  extendAsync(table, rows) {
+    return asyncWrap(this._native.extendAsync(table, rows));
+  }
+
   get bufferedRows() {
     return syncWrap(() => this._native.bufferedRows);
   }
@@ -909,6 +913,14 @@ class Database {
   refreshSnapshotAsync() {
     return asyncWrap(this._native.refreshSnapshotAsync());
   }
+
+  importSqliteNative(sqlitePath, options) {
+    return syncWrap(() => this._native.importSqliteNative(sqlitePath, options));
+  }
+
+  importSqliteNativeAsync(sqlitePath, options) {
+    return asyncWrap(this._native.importSqliteNativeAsync(sqlitePath, options));
+  }
 }
 
 module.exports = {
@@ -920,4 +932,6 @@ module.exports = {
   TraversePlan,
   HpqlError,
   importSqlite,
+  importSqliteNative,
+  importSqliteNativeAsync,
 };

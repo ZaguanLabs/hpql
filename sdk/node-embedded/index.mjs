@@ -11,5 +11,7 @@ export const BulkLoader = mod.BulkLoader;
 export const TraversePlan = mod.TraversePlan;
 export const HpqlError = mod.HpqlError;
 export const importSqlite = mod.importSqlite;
+export const importSqliteNative = mod.importSqliteNative;
+export const importSqliteNativeAsync = mod.importSqliteNativeAsync;
 
 export default mod;

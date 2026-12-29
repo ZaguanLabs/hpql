@@ -1,8 +1,101 @@
 //! `SQLite` JSON1-compatible scalar functions and `json_each` table-valued function.
 
+use std::cell::RefCell;
+
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, Value};
 use serde_json::{Map, Number, Value as JsonValue};
+
+/// Pre-parsed JSON path segments for zero-reparse expression-index evaluation.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledJsonPath(Vec<PathSeg>);
+
+/// Compiles a JSON path string (`$.a.b[0]`) once at index-resolution time.
+pub(crate) fn compile_json_path(path: &str) -> Result<CompiledJsonPath, HpqlError> {
+    parse_path(path).map(CompiledJsonPath)
+}
+
+/// Evaluates a pre-compiled JSON path directly against a parsed [`JsonValue`].
+pub(crate) fn extract_from_parsed(
+    doc: &JsonValue,
+    path: &CompiledJsonPath,
+) -> Result<Value, HpqlError> {
+    match lookup_path(doc, &path.0) {
+        Some(found) => json_to_hpql_value(found),
+        None => Ok(Value::Null),
+    }
+}
+
+/// Per-row parsed JSON cache shared across multiple `json_extract` expression indexes
+/// evaluated on the same positional row (eliminating repeated `serde_json::from_str`
+/// parses and `String` clones of large JSON blobs).
+#[derive(Default)]
+pub(crate) struct RowJsonCache {
+    entries: Vec<(usize, Option<JsonValue>)>,
+}
+
+impl RowJsonCache {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get_or_parse(
+        &mut self,
+        col_idx: usize,
+        val: &Value,
+    ) -> Result<Option<&JsonValue>, HpqlError> {
+        if let Some(pos) = self.entries.iter().position(|(c, _)| *c == col_idx) {
+            return Ok(self.entries[pos].1.as_ref());
+        }
+        let parsed = parse_json_input_uncached(val)?;
+        self.entries.push((col_idx, parsed));
+        Ok(self.entries.last().and_then(|(_, v)| v.as_ref()))
+    }
+}
+
+thread_local! {
+    static SCOPED_JSON_CACHE: RefCell<Option<Vec<(u64, String, JsonValue)>>> =
+        const { RefCell::new(None) };
+}
+
+/// RAII guard enabling a short-lived thread-local parsed JSON cache for the duration of
+/// evaluating multiple partial/expression index predicates on a single row.
+pub(crate) struct ScopedJsonCacheGuard {
+    prev: Option<Vec<(u64, String, JsonValue)>>,
+}
+
+impl ScopedJsonCacheGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = SCOPED_JSON_CACHE.with(|c| c.borrow_mut().replace(Vec::with_capacity(2)));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedJsonCacheGuard {
+    fn drop(&mut self) {
+        SCOPED_JSON_CACHE.with(|c| {
+            *c.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+fn quick_str_hash(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let head = &bytes[..bytes.len().min(64)];
+    for &b in head {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if bytes.len() > 64 {
+        for &b in &bytes[bytes.len() - 64..] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
 
 /// Column names returned by the `json_each` table-valued function.
 pub const JSON_EACH_COLUMNS: [&str; 8] = [
@@ -408,7 +501,7 @@ fn eval_json_quote(args: &[Value]) -> Result<Value, HpqlError> {
     serialize_json_value(&jv)
 }
 
-fn parse_json_input(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
+fn parse_json_input_uncached(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
     match v {
         Value::Null => Ok(None),
         Value::Json(s) | Value::Str(s) => {
@@ -425,6 +518,36 @@ fn parse_json_input(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
             actual: format!("{other:?}"),
         }),
     }
+}
+
+fn parse_json_input(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
+    if let Value::Json(s) | Value::Str(s) = v {
+        let cached = SCOPED_JSON_CACHE.with(|cell| {
+            let borrow = cell.borrow();
+            let entries = borrow.as_ref()?;
+            let h = quick_str_hash(s);
+            entries
+                .iter()
+                .find(|(eh, es, _)| *eh == h && es == s)
+                .map(|(_, _, doc)| doc.clone())
+        });
+        if let Some(doc) = cached {
+            return Ok(Some(doc));
+        }
+        let parsed = parse_json_input_uncached(v)?;
+        if let Some(ref doc) = parsed {
+            SCOPED_JSON_CACHE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if let Some(entries) = borrow.as_mut()
+                    && entries.len() < 4
+                {
+                    entries.push((quick_str_hash(s), s.clone(), doc.clone()));
+                }
+            });
+        }
+        return Ok(parsed);
+    }
+    parse_json_input_uncached(v)
 }
 
 fn expect_path_str(v: &Value) -> Result<Option<&str>, HpqlError> {

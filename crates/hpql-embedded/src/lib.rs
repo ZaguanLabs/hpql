@@ -16,6 +16,7 @@
 //! - **In-memory** ([`Database::in_memory`]): fast ephemeral database for tests and scratch work.
 
 mod sqlite;
+mod sqlite_import;
 mod value;
 
 use std::fs::File;
@@ -44,6 +45,7 @@ pub use hpql_engine::{
 };
 pub use hpql_storage::Durability as StorageDurability;
 pub use sqlite::PreparedSql;
+pub use sqlite_import::{SqliteImportOptions, SqliteImportStats};
 pub use value::{FromValue, IntoValue, RowRef, Rows, value_to_json};
 
 const DEFAULT_EMBEDDED_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -406,6 +408,14 @@ impl Drop for BulkLoader<'_> {
 }
 
 impl BulkLoader<'_> {
+    /// Skips per-row foreign-key checks during bulk migration of an already-consistent
+    /// external database (equivalent to `PRAGMA foreign_keys = OFF` during `SQLite` restore),
+    /// enabling the parallel zero-allocation sorted bulk path on tables with `REFERENCES`.
+    pub(crate) fn set_skip_fk_checks(&mut self, skip: bool) -> &mut Self {
+        self.batch.set_skip_fk_checks(skip);
+        self
+    }
+
     /// Immediately encodes and stages a single positional row for `table`.
     pub fn push(&mut self, table: &str, row: Vec<Value>) -> &mut Self {
         if let Ok(engine) = self.db.engine() {
@@ -531,6 +541,13 @@ impl Drop for OwnedBulkLoader {
 }
 
 impl OwnedBulkLoader {
+    /// Skips per-row foreign-key checks during bulk migration of an already-consistent
+    /// external database.
+    pub fn set_skip_fk_checks(&mut self, skip: bool) -> &mut Self {
+        self.batch.set_skip_fk_checks(skip);
+        self
+    }
+
     /// Immediately encodes and stages a single positional row for `table`.
     pub fn push(&mut self, table: &str, row: Vec<Value>) -> &mut Self {
         if let Ok(engine) = self.db.engine() {

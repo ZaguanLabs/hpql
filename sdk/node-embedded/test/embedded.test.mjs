@@ -5,7 +5,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { Database, HpqlError, PreparedSql, importSqlite } from '../index.mjs';
+import {
+  Database,
+  HpqlError,
+  PreparedSql,
+  importSqlite,
+  importSqliteNative,
+  importSqliteNativeAsync,
+} from '../index.mjs';
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'hpql-node-test-'));
@@ -1628,6 +1635,267 @@ describe('@hpql/embedded', () => {
       const hits = migrated.querySql('SELECT body FROM docs_fts WHERE docs_fts MATCH ?', ['trigram_signal']);
       assert.deepEqual(hits, [{ body: 'fresh_trigram_signal' }]);
       migrated.close();
+    });
+  });
+
+  it('supports Issue #48: extendAsync, parallel bulk FTS5 INSERT SELECT, and pure-Rust SQLite3 B-tree + WAL native importer (with node:sqlite parity)', async () => {
+    // 1. #48.1 & #48.4: loader.extendAsync + parallel expression indexes + bulk INSERT INTO <fts5> SELECT
+    {
+      const db = Database.inMemory({ strictIndexes: false });
+      db.executeSqlBatch(`
+        CREATE TABLE ev (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, deleted_at TEXT);
+        CREATE INDEX idx_ev_kind ON ev (json_extract(payload_json, '$.kind'));
+        CREATE INDEX idx_ev_live ON ev (json_extract(payload_json, '$.kind')) WHERE deleted_at IS NULL;
+        CREATE VIRTUAL TABLE ev_fts USING fts5(body, content='', contentless_delete=1, tokenize='trigram');
+      `);
+      const batch = [];
+      for (let i = 1; i <= 1500; i++) {
+        batch.push([
+          `id-${String(10000 - i).padStart(5, '0')}`,
+          JSON.stringify({ kind: i % 3 === 0 ? 'special' : 'normal', text: i === 777 ? 'hypernova_signal_777' : `row_${i}` }),
+          i % 6 === 0 ? '2026-01-01' : null,
+          null,
+        ]);
+      }
+      const loader = db.bulkLoader();
+      await loader.extendAsync('ev', batch);
+      await loader.finishAsync();
+
+      assert.equal(
+        db.queryOneSql("SELECT COUNT(*) AS c FROM ev WHERE json_extract(payload_json, '$.kind') = 'special'").c,
+        500
+      );
+      assert.equal(
+        db.queryOneSql("SELECT COUNT(*) AS c FROM ev WHERE deleted_at IS NULL AND json_extract(payload_json, '$.kind') = 'special'").c,
+        250
+      );
+      // Bulk FTS5 rebuild via INSERT INTO <fts5> SELECT
+      const ftsRes = db.executeSql(
+        "INSERT INTO ev_fts (rowid, body) SELECT rowid, json_extract(payload_json, '$.text') FROM ev"
+      );
+      assert.equal(ftsRes.affected, 1500);
+      const hits = db.querySql("SELECT rowid FROM ev_fts WHERE ev_fts MATCH 'hypernova_signal'");
+      assert.deepEqual(hits, [{ rowid: 777 }]);
+      db.close();
+    }
+
+    // 2. #48.2 & #48.5: Pure-Rust native SQLite3 importer (sync + async) AND node:sqlite fallback
+    //    on a rich WAL-mode SQLite DB with uncheckpointed WAL frames, >18KB overflow rows,
+    //    WITHOUT ROWID composite PKs, rowid deletion gaps, ALTER TABLE ADD COLUMN DEFAULT,
+    //    FK child-before-parent, expression/partial indexes, all 3 FTS5 flavors, and triggers.
+    await withTempDirAsync(async (dir) => {
+      const sqPath = join(dir, 'rich.sqlite');
+      const src = new DatabaseSync(sqPath);
+      src.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        PRAGMA foreign_keys = OFF;
+
+        -- FK child created BEFORE parent in sqlite_master!
+        CREATE TABLE child_items (
+          id INTEGER PRIMARY KEY,
+          parent_id INTEGER NOT NULL REFERENCES parents(id),
+          label TEXT NOT NULL
+        );
+        CREATE TABLE parents (
+          id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL
+        );
+
+        -- TEXT PRIMARY KEY with deleted rows (rowid gaps) + large overflow JSON + ALTER TABLE ADD COLUMN
+        CREATE TABLE articles (
+          slug TEXT PRIMARY KEY,
+          tag TEXT NOT NULL,
+          deleted_at TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE INDEX idx_art_kind ON articles (json_extract(payload_json, '$.kind'));
+        CREATE INDEX idx_art_live ON articles (json_extract(payload_json, '$.kind')) WHERE deleted_at IS NULL;
+        CREATE INDEX idx_art_tag_l ON articles (lower(tag));
+
+        -- WITHOUT ROWID composite PK in non-prefix reversed column order + REAL storing int & float
+        CREATE TABLE wr_metrics (
+          a TEXT NOT NULL,
+          b INTEGER NOT NULL,
+          c TEXT NOT NULL,
+          score REAL NOT NULL,
+          PRIMARY KEY (c, a)
+        ) WITHOUT ROWID;
+
+        -- PK-less table + explicit rowid INTEGER PRIMARY KEY table
+        CREATE TABLE log_entries (msg TEXT NOT NULL, sev INTEGER NOT NULL);
+        CREATE TABLE explicit_rid (rowid INTEGER PRIMARY KEY, val TEXT NOT NULL);
+
+        -- All 3 FTS5 flavors: standalone, external-content, and contentless
+        CREATE VIRTUAL TABLE standalone_fts USING fts5(title, body, meta UNINDEXED);
+        CREATE VIRTUAL TABLE ext_fts USING fts5(tag, payload_json, content='articles');
+        CREATE VIRTUAL TABLE cl_fts USING fts5(body, content='', contentless_delete=1, tokenize='trigram');
+
+        CREATE TABLE trigger_log (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL);
+        CREATE TRIGGER articles_ai AFTER INSERT ON articles BEGIN
+          INSERT INTO trigger_log (slug) VALUES (NEW.slug);
+          INSERT INTO cl_fts (rowid, body) VALUES (NEW.rowid, NEW.payload_json);
+        END;
+      `);
+
+      const bigBlob = 'X'.repeat(18_500);
+      src.exec(`
+        INSERT INTO parents VALUES (10, 'root-parent');
+        INSERT INTO child_items VALUES (1, 10, 'first-child');
+
+        INSERT INTO articles (slug, tag, deleted_at, payload_json) VALUES
+          ('z-first', 'Alpha', NULL, '{"kind":"news","pad":"${bigBlob}","id":1}'),
+          ('m-deleted', 'Beta', NULL, '{"kind":"drop","id":2}'),
+          ('a-third', 'ALPHA', '2026-01-01', '{"kind":"news","id":3}'),
+          ('k-deleted', 'Beta', NULL, '{"kind":"drop","id":4}'),
+          ('b-fifth', 'Gamma', NULL, '{"kind":"guide","id":5}');
+        DELETE FROM articles WHERE slug IN ('m-deleted', 'k-deleted');
+        ALTER TABLE articles ADD COLUMN extra TEXT DEFAULT 'backfilled';
+
+        INSERT INTO wr_metrics (a, b, c, score) VALUES
+          ('a1', 100, 'c2', 5),
+          ('a2', 200, 'c1', 3.25);
+
+        INSERT INTO log_entries (msg, sev) VALUES ('boot', 1), ('ready', 2);
+        INSERT INTO explicit_rid (rowid, val) VALUES (42, 'answer'), (99, 'ninety-nine');
+
+        INSERT INTO standalone_fts (rowid, title, body, meta) VALUES
+          (7, 'Rocket Guide', 'Propulsion telemetry calibration', 'unindexed-tag'),
+          (11, 'Ocean Atlas', 'Deep bathymetry sonar charts', 'unindexed-sea');
+        INSERT INTO ext_fts (ext_fts) VALUES ('rebuild');
+      `);
+
+      // Checkpoint once, then add MORE rows in WAL-only frames (wal_autocheckpoint=0)
+      // while keeping `src` open so the -wal file contains live uncheckpointed committed frames!
+      src.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      src.exec(`
+        INSERT INTO articles (slug, tag, deleted_at, payload_json, extra) VALUES
+          ('wal-only', 'Delta', NULL, '{"kind":"wal_news","id":6}', 'explicit-wal');
+        INSERT INTO child_items VALUES (2, 10, 'wal-child');
+        INSERT INTO standalone_fts (rowid, title, body, meta) VALUES
+          (25, 'WAL Dispatch', 'Uncheckpointed wal_frame_token signal', 'wal-meta');
+      `);
+
+      const verifyMigrated = (hpqlPath, label, expectedExactRowids) => {
+        const db = Database.open(hpqlPath, { encryption: { mode: 'none' }, strictIndexes: false });
+        try {
+          assert.equal(db.segmentCount(), 1, `${label}: expected single compacted segment`);
+
+          // FK child + parent (including WAL-only child!)
+          assert.deepEqual(db.querySql('SELECT id, parent_id, label FROM child_items ORDER BY id'), [
+            { id: 1, parent_id: 10, label: 'first-child' },
+            { id: 2, parent_id: 10, label: 'wal-child' },
+          ]);
+
+          // Articles: rowid order, overflow >18KB payload, ALTER TABLE ADD COLUMN default, WAL-only row
+          const arts = db.querySql('SELECT rowid, slug, extra, length(payload_json) AS plen FROM articles ORDER BY rowid ASC');
+          assert.deepEqual(
+            arts.map((r) => r.slug),
+            ['z-first', 'a-third', 'b-fifth', 'wal-only']
+          );
+          if (expectedExactRowids) {
+            assert.deepEqual(
+              arts.map((r) => r.rowid),
+              [1, 3, 5, 6]
+            );
+          }
+          assert.equal(arts[0].extra, 'backfilled');
+          assert.equal(arts[3].extra, 'explicit-wal');
+          assert.ok(arts[0].plen > 18_500, `${label}: expected >18.5KB overflow payload preserved`);
+
+          // Expression & partial indexes
+          assert.equal(
+            db.queryOneSql("SELECT COUNT(*) AS c FROM articles WHERE json_extract(payload_json, '$.kind') = 'news'").c,
+            2
+          );
+          assert.equal(
+            db.queryOneSql("SELECT COUNT(*) AS c FROM articles WHERE deleted_at IS NULL AND json_extract(payload_json, '$.kind') = 'news'").c,
+            1
+          );
+          assert.equal(
+            db.queryOneSql("SELECT COUNT(*) AS c FROM articles WHERE lower(tag) = 'alpha'").c,
+            2
+          );
+          assert.deepEqual(
+            db.querySql("SELECT slug FROM articles WHERE json_extract(payload_json, '$.kind') = 'wal_news'"),
+            [{ slug: 'wal-only' }]
+          );
+
+          // WITHOUT ROWID composite PK column order + REAL coercion
+          assert.deepEqual(db.querySql('SELECT a, b, c, score FROM wr_metrics ORDER BY c, a'), [
+            { a: 'a2', b: 200, c: 'c1', score: 3.25 },
+            { a: 'a1', b: 100, c: 'c2', score: 5 },
+          ]);
+
+          // PK-less + explicit rowid INTEGER PRIMARY KEY
+          assert.deepEqual(db.querySql('SELECT rowid, msg, sev FROM log_entries ORDER BY rowid'), [
+            { rowid: 1, msg: 'boot', sev: 1 },
+            { rowid: 2, msg: 'ready', sev: 2 },
+          ]);
+          assert.deepEqual(db.querySql('SELECT rowid, val FROM explicit_rid ORDER BY rowid'), [
+            { rowid: 42, val: 'answer' },
+            { rowid: 99, val: 'ninety-nine' },
+          ]);
+
+          // Standalone FTS5 (including WAL-only doc!) + External-content FTS5
+          assert.deepEqual(
+            db.querySql("SELECT rowid, title, meta FROM standalone_fts WHERE standalone_fts MATCH 'telemetry'"),
+            [{ rowid: 7, title: 'Rocket Guide', meta: 'unindexed-tag' }]
+          );
+          assert.deepEqual(
+            db.querySql("SELECT rowid, title FROM standalone_fts WHERE standalone_fts MATCH 'wal_frame_token'"),
+            [{ rowid: 25, title: 'WAL Dispatch' }]
+          );
+          assert.deepEqual(
+            db.querySql("SELECT rowid FROM ext_fts WHERE ext_fts MATCH 'wal_news'"),
+            [{ rowid: 6 }]
+          );
+
+          // Trigger did NOT fire during bulk migration (only the 5 rows inserted in SQLite before migration!)
+          const logBefore = db.queryOneSql('SELECT COUNT(*) AS c FROM trigger_log').c;
+          assert.equal(logBefore, 6); // 5 initial + 1 wal-only in SQLite's trigger_log, NOT duplicated!
+
+          // Post-migration INSERT fires trigger and populates contentless cl_fts!
+          db.executeSql(
+            "INSERT INTO articles (slug, tag, deleted_at, payload_json, extra) VALUES ('post-mig', 'Post', NULL, '{\"kind\":\"post_signal_xyz\"}', 'ok')"
+          );
+          assert.equal(db.queryOneSql('SELECT COUNT(*) AS c FROM trigger_log').c, 7);
+          assert.equal(
+            db.querySql("SELECT rowid FROM cl_fts WHERE cl_fts MATCH 'post_signal_xyz'").length,
+            1
+          );
+        } finally {
+          db.close();
+        }
+      };
+
+      try {
+        const outDefault = join(dir, 'out-default.hpqldb');
+        const outAsync = join(dir, 'out-async.hpqldb');
+        const outJs = join(dir, 'out-js.hpqldb');
+
+        const sNative = importSqlite(sqPath, outDefault);
+        assert.equal(sNative.indexes, 3);
+        assert.equal(sNative.triggers, 1);
+        assert.ok(sNative.rows >= 20);
+
+        const sAsync = await importSqliteNativeAsync(sqPath, outAsync);
+        assert.equal(sAsync.tables, sNative.tables);
+        assert.equal(sAsync.indexes, sNative.indexes);
+        assert.equal(sAsync.triggers, sNative.triggers);
+        assert.equal(sAsync.rows, sNative.rows);
+
+        const sJs = importSqlite(sqPath, outJs, { engine: 'node:sqlite' });
+        assert.equal(sJs.tables, sNative.tables);
+        assert.equal(sJs.indexes, sNative.indexes);
+        assert.equal(sJs.triggers, sNative.triggers);
+
+        verifyMigrated(outDefault, 'importSqlite(native)', true);
+        verifyMigrated(outAsync, 'importSqliteNativeAsync', true);
+        verifyMigrated(outJs, 'importSqlite(node:sqlite)', false);
+      } finally {
+        src.close();
+      }
     });
   });
 });

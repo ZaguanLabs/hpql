@@ -11,7 +11,7 @@ use hpql_crypto::MasterKey;
 use hpql_embedded::{
     Database, ExecOutcome, FtsQueryMode, FtsSearchOptions, FulltextHit, OpenOptions,
     OwnedBulkLoader, OwnedEmbeddedTx, PreparedSql, PreparedStatement, QueryParams, Rows,
-    StorageDurability, TraversePlan,
+    SqliteImportOptions, SqliteImportStats, StorageDurability, TraversePlan,
 };
 use napi::bindgen_prelude::*;
 use napi::{Env, Task, ValueType, sys};
@@ -2324,6 +2324,34 @@ impl NativeDatabase {
             op: MaintOp::RefreshSnapshot,
         }))
     }
+
+    #[napi]
+    pub fn import_sqlite_native(
+        &self,
+        sqlite_path: String,
+        options: Option<JsSqliteImportOptions>,
+    ) -> Result<JsSqliteImportStats> {
+        let opts = parse_sqlite_import_options(options);
+        let stats = self
+            .db()?
+            .import_sqlite_native(&sqlite_path, &opts)
+            .map_err(to_napi_err)?;
+        Ok(JsSqliteImportStats::from(stats))
+    }
+
+    #[napi]
+    pub fn import_sqlite_native_async(
+        &self,
+        sqlite_path: String,
+        options: Option<JsSqliteImportOptions>,
+    ) -> Result<AsyncTask<SqliteImportTask>> {
+        let opts = parse_sqlite_import_options(options);
+        Ok(AsyncTask::new(SqliteImportTask {
+            db: self.db()?,
+            sqlite_path,
+            opts,
+        }))
+    }
 }
 
 #[napi]
@@ -3199,6 +3227,106 @@ impl NativeTx {
     }
 }
 
+#[napi(object)]
+pub struct JsSqliteImportOptions {
+    pub flush_bytes: Option<f64>,
+    pub batch_rows: Option<u32>,
+    pub compact: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsSqliteImportStats {
+    pub tables: u32,
+    pub indexes: u32,
+    pub triggers: u32,
+    pub rows: f64,
+    pub duration_ms: f64,
+}
+
+impl From<SqliteImportStats> for JsSqliteImportStats {
+    fn from(s: SqliteImportStats) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        Self {
+            tables: u32::try_from(s.tables).unwrap_or(u32::MAX),
+            indexes: u32::try_from(s.indexes).unwrap_or(u32::MAX),
+            triggers: u32::try_from(s.triggers).unwrap_or(u32::MAX),
+            rows: s.rows as f64,
+            duration_ms: s.duration_ms,
+        }
+    }
+}
+
+fn parse_sqlite_import_options(opts: Option<JsSqliteImportOptions>) -> SqliteImportOptions {
+    let mut out = SqliteImportOptions::default();
+    if let Some(o) = opts {
+        if let Some(fb) = o.flush_bytes
+            && fb.is_finite()
+            && fb >= 1_048_576.0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                out.flush_bytes = fb as usize;
+            }
+        }
+        if let Some(br) = o.batch_rows {
+            out.batch_rows = (br as usize).max(128);
+        }
+        if let Some(c) = o.compact {
+            out.compact = c;
+        }
+    }
+    out
+}
+
+pub struct SqliteImportTask {
+    db: Arc<Database>,
+    sqlite_path: String,
+    opts: SqliteImportOptions,
+}
+
+impl Task for SqliteImportTask {
+    type Output = SqliteImportStats;
+    type JsValue = JsSqliteImportStats;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.db
+            .import_sqlite_native(&self.sqlite_path, &self.opts)
+            .map_err(to_napi_err)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(JsSqliteImportStats::from(output))
+    }
+}
+
+pub struct BulkExtendTask {
+    loader: Arc<Mutex<Option<OwnedBulkLoader>>>,
+    table: String,
+    rows: Vec<Vec<Value>>,
+}
+
+impl Task for BulkExtendTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let rows = std::mem::take(&mut self.rows);
+        let mut guard = self
+            .loader
+            .lock()
+            .map_err(|_| state_err("STORAGE", "bulk loader lock poisoned"))?;
+        let loader = guard
+            .as_mut()
+            .ok_or_else(|| state_err("TX_STATE", "bulk loader already finished"))?;
+        loader.extend(&self.table, rows);
+        Ok(())
+    }
+
+    fn resolve(&mut self, _env: Env, _output: Self::Output) -> Result<Self::JsValue> {
+        Ok(())
+    }
+}
+
 #[napi]
 pub struct NativeBulkLoader {
     loader: Arc<Mutex<Option<OwnedBulkLoader>>>,
@@ -3237,6 +3365,40 @@ impl NativeBulkLoader {
             .as_mut()
             .ok_or_else(|| state_err("TX_STATE", "bulk loader already finished"))?;
         loader.extend(&table, parsed);
+        Ok(())
+    }
+
+    #[napi]
+    pub fn extend_async<'env>(
+        &self,
+        env: &'env Env,
+        table: String,
+        rows: Array<'env>,
+    ) -> Result<AsyncTask<BulkExtendTask>> {
+        let mut parsed = Vec::with_capacity(rows.len() as usize);
+        for i in 0..rows.len() {
+            let row_arr: Array<'env> = rows
+                .get(i)?
+                .ok_or_else(|| state_err("TYPE_MISMATCH", "expected array row"))?;
+            parsed.push(parse_value_array(env, row_arr)?);
+        }
+        Ok(AsyncTask::new(BulkExtendTask {
+            loader: Arc::clone(&self.loader),
+            table,
+            rows: parsed,
+        }))
+    }
+
+    #[napi]
+    pub fn set_skip_fk_checks(&self, skip: bool) -> Result<()> {
+        let mut guard = self
+            .loader
+            .lock()
+            .map_err(|_| state_err("STORAGE", "bulk loader lock poisoned"))?;
+        let loader = guard
+            .as_mut()
+            .ok_or_else(|| state_err("TX_STATE", "bulk loader already finished"))?;
+        loader.set_skip_fk_checks(skip);
         Ok(())
     }
 

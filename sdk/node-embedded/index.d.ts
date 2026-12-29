@@ -28,8 +28,17 @@ export interface BatchStatementItem {
 
 export interface ImportSqliteOptions {
   chunkSize?: number;
+  batchRows?: number;
+  flushBytes?: number;
   compact?: boolean;
+  engine?: 'native' | 'node:sqlite';
   openOptions?: OpenOptions;
+}
+
+export interface ImportSqliteNativeOptions {
+  flushBytes?: number;
+  batchRows?: number;
+  compact?: boolean;
 }
 
 export interface ImportSqliteStats {
@@ -45,6 +54,18 @@ export function importSqlite(
   targetPathOrDb: string | Database,
   options?: ImportSqliteOptions
 ): ImportSqliteStats;
+
+export function importSqliteNative(
+  sqlitePath: string,
+  targetPathOrDb: string | Database,
+  options?: ImportSqliteOptions
+): ImportSqliteStats;
+
+export function importSqliteNativeAsync(
+  sqlitePath: string,
+  targetPathOrDb: string | Database,
+  options?: ImportSqliteOptions
+): Promise<ImportSqliteStats>;
 
 export type HpqlErrorCode =
   | 'CORRUPT'
@@ -321,6 +342,7 @@ export class Transaction {
 export class BulkLoader {
   push(table: string, values: HpqlValue[]): this;
   extend(table: string, rows: HpqlValue[][]): this;
+  extendAsync(table: string, rows: HpqlValue[][]): Promise<void>;
   readonly bufferedRows: number;
   readonly bufferedBytes: number;
   flushChunk(): number;
@@ -479,4 +501,9 @@ export class Database {
   compactMinorAsync(): Promise<boolean>;
   refreshSnapshot(): boolean;
   refreshSnapshotAsync(): Promise<boolean>;
+  importSqliteNative(sqlitePath: string, options?: ImportSqliteNativeOptions): ImportSqliteStats;
+  importSqliteNativeAsync(
+    sqlitePath: string,
+    options?: ImportSqliteNativeOptions
+  ): Promise<ImportSqliteStats>;
 }

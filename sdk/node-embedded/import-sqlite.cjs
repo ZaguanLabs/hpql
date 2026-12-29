@@ -4,23 +4,100 @@ const { DatabaseSync } = require('node:sqlite');
 const { performance } = require('node:perf_hooks');
 
 /**
- * Streaming SQLite-to-HPQL database migrator using Node's built-in `node:sqlite` (`DatabaseSync`)
- * and `@hpql/embedded`'s high-speed `BulkLoader`.
+ * Pure-Rust native SQLite3-to-HPQL database migrator (bypasses `node:sqlite`, V8 allocations,
+ * and N-API per-row boundary crossings via `Database.prototype.importSqliteNative`).
+ */
+function importSqliteNative(sqlitePath, targetPathOrDb, options = {}) {
+  const { Database } = require('./index.cjs');
+  const ownedTarget = typeof targetPathOrDb === 'string';
+  const openOptions = options.openOptions ?? {
+    encryption: { mode: 'none' },
+    durability: 'none',
+    strictIndexes: false,
+  };
+  const dst = ownedTarget ? Database.open(targetPathOrDb, openOptions) : targetPathOrDb;
+  const prevDurability = !ownedTarget ? dst.durability : null;
+  if (prevDurability !== null && prevDurability !== 'none') {
+    dst.setDurability('none');
+  }
+
+  try {
+    const nativeOpts = {
+      flushBytes: options.flushBytes,
+      batchRows: options.batchRows ?? options.chunkSize,
+      compact: options.compact !== false,
+    };
+    return dst.importSqliteNative(sqlitePath, nativeOpts);
+  } finally {
+    if (ownedTarget) {
+      dst.close();
+    }
+  }
+}
+
+/**
+ * Non-blocking async version of {@link importSqliteNative} executing the pure-Rust SQLite3
+ * B-tree + WAL reader and parallel BulkLoader entirely on a background worker thread.
+ */
+async function importSqliteNativeAsync(sqlitePath, targetPathOrDb, options = {}) {
+  const { Database } = require('./index.cjs');
+  const ownedTarget = typeof targetPathOrDb === 'string';
+  const openOptions = options.openOptions ?? {
+    encryption: { mode: 'none' },
+    durability: 'none',
+    strictIndexes: false,
+  };
+  const dst = ownedTarget ? Database.open(targetPathOrDb, openOptions) : targetPathOrDb;
+  const prevDurability = !ownedTarget ? dst.durability : null;
+  if (prevDurability !== null && prevDurability !== 'none') {
+    dst.setDurability('none');
+  }
+
+  try {
+    const nativeOpts = {
+      flushBytes: options.flushBytes,
+      batchRows: options.batchRows ?? options.chunkSize,
+      compact: options.compact !== false,
+    };
+    return await dst.importSqliteNativeAsync(sqlitePath, nativeOpts);
+  } finally {
+    if (ownedTarget) {
+      dst.close();
+    }
+  }
+}
+
+/**
+ * Streaming SQLite-to-HPQL database migrator.
  *
- * Migrates user tables, FTS5 virtual tables, rows (in chunks), secondary/partial/expression
- * indexes, and `CREATE TRIGGER` definitions into a `.hpqldb` file or open `Database` handle.
+ * Uses the pure-Rust native SQLite3 B-tree + WAL reader by default (5-10x faster than
+ * `node:sqlite` + N-API row crossing). Pass `{ engine: 'node:sqlite' }` to force the
+ * `node:sqlite` JS fallback path (which also creates indexes & virtual tables before bulk load).
  */
 function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
+  if (options.engine !== 'node:sqlite') {
+    return importSqliteNative(sqlitePath, targetPathOrDb, options);
+  }
+  return importSqliteViaNodeSqlite(sqlitePath, targetPathOrDb, options);
+}
+
+function importSqliteViaNodeSqlite(sqlitePath, targetPathOrDb, options = {}) {
   const { Database } = require('./index.cjs');
   const t0 = performance.now();
-  const chunkSize = Math.max(100, Number(options.chunkSize ?? 5000));
+  const batchRows = Math.max(100, Number(options.batchRows ?? options.chunkSize ?? 16384));
+  const flushBytes = Math.max(1024 * 1024, Number(options.flushBytes ?? 128 * 1024 * 1024));
   const shouldCompact = options.compact !== false;
 
   const src = new DatabaseSync(sqlitePath, { readOnly: true });
   const ownedTarget = typeof targetPathOrDb === 'string';
-  const dst = ownedTarget
-    ? Database.open(targetPathOrDb, options.openOptions ?? { encryption: { mode: 'none' }, durability: 'normal' })
-    : targetPathOrDb;
+  const openOptions = options.openOptions
+    ? { ...options.openOptions, durability: 'none' }
+    : { encryption: { mode: 'none' }, durability: 'none', strictIndexes: false };
+  const dst = ownedTarget ? Database.open(targetPathOrDb, openOptions) : targetPathOrDb;
+  const prevDurability = !ownedTarget ? dst.durability : null;
+  if (prevDurability !== null && prevDurability !== 'none') {
+    dst.setDurability('none');
+  }
 
   let tableCount = 0;
   let indexCount = 0;
@@ -71,9 +148,7 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
       return false;
     };
 
-    // Filter out internal FTS5 / virtual shadow tables (`<vtab>_data`, `_idx`, `_content`, `_docsize`, `_config`, ...).
     const physicalTables = rawTables.filter((t) => !isShadowTable(t.name));
-
     const quoteIdent = (name) => `"${name.replace(/"/g, '""')}"`;
 
     const copyTableRows = (tbl, loader, { isVirtual }) => {
@@ -110,10 +185,12 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
         for (const row of stmt.iterate()) {
           batch.push(row);
           totalRows += 1;
-          if (batch.length >= chunkSize) {
+          if (batch.length >= batchRows) {
             loader.extend(tbl.name, batch);
-            loader.flushChunk();
             batch.length = 0;
+            if (loader.bufferedBytes >= flushBytes) {
+              loader.flushChunk();
+            }
           }
         }
       } catch (err) {
@@ -124,61 +201,80 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
       }
       if (batch.length > 0) {
         loader.extend(tbl.name, batch);
-        loader.flushChunk();
         batch.length = 0;
+        if (loader.bufferedBytes >= flushBytes) {
+          loader.flushChunk();
+        }
       }
     };
 
-    // 1. Create all physical tables first
-    for (const tbl of physicalTables) {
-      dst.executeSql(tbl.sql);
-      tableCount += 1;
-    }
-
-    // 2. Stream all physical table rows via BulkLoader (preserving rowid order for non-WITHOUT ROWID tables)
-    if (physicalTables.length > 0) {
-      const loader = dst.bulkLoader();
-      for (const tbl of physicalTables) {
-        copyTableRows(tbl, loader, { isVirtual: false });
+    // 1. Create physical tables, secondary/partial/expression indexes, and virtual tables BEFORE BulkLoader
+    //    so BulkLoader populates all indexes and FTS5 postings in a single parallel sorted pass.
+    //    Retry tables whose REFERENCES target appears later in sqlite_master.
+    let pendingTables = physicalTables.slice();
+    while (pendingTables.length > 0) {
+      const nextPending = [];
+      let madeProgress = false;
+      let lastErr = null;
+      for (const tbl of pendingTables) {
+        try {
+          dst.executeSql(tbl.sql);
+          tableCount += 1;
+          madeProgress = true;
+        } catch (err) {
+          if (/references unknown target/i.test(String(err && err.message))) {
+            lastErr = err;
+            nextPending.push(tbl);
+          } else {
+            throw err;
+          }
+        }
       }
-      loader.finish();
+      if (!madeProgress) {
+        throw lastErr;
+      }
+      pendingTables = nextPending;
     }
-
-    // 3. Create secondary, partial, and expression indexes on physical tables
     for (const idx of indexes) {
       if (virtualTableNames.has(idx.tbl_name) || isShadowTable(idx.tbl_name)) continue;
       dst.executeSql(idx.sql);
       indexCount += 1;
     }
-
-    // 4. Create virtual tables (e.g. FTS5) after bulk load; copy rows only for non-contentless virtual tables
     const readableVirtualTables = [];
     for (const vtab of virtualTables) {
       dst.executeSql(vtab.sql);
       tableCount += 1;
-      // Contentless FTS5 tables (`content = ''` / `content = ""`) cannot be read via SELECT in SQLite.
       if (!/\bcontent\s*=\s*(?:''|"")/i.test(vtab.sql)) {
         readableVirtualTables.push(vtab);
       }
     }
-    if (readableVirtualTables.length > 0) {
-      const vtabLoader = dst.bulkLoader();
-      for (const vtab of readableVirtualTables) {
-        copyTableRows(vtab, vtabLoader, { isVirtual: true });
+
+    // 2. Stream all physical & readable virtual table rows in a single BulkLoader pass
+    if (physicalTables.length > 0 || readableVirtualTables.length > 0) {
+      const loader = dst.bulkLoader();
+      loader._native.setSkipFkChecks(true);
+      for (const tbl of physicalTables) {
+        copyTableRows(tbl, loader, { isVirtual: false });
       }
-      vtabLoader.finish();
+      for (const vtab of readableVirtualTables) {
+        copyTableRows(vtab, loader, { isVirtual: true });
+      }
+      loader.finish();
     }
 
-    // 5. Create triggers after physical tables, indexes, and virtual tables all exist
+    // 3. Create triggers AFTER bulk load so triggers do not fire on migrated rows
     for (const trg of triggers) {
       dst.executeSql(trg.sql);
       triggerCount += 1;
     }
 
-    if (shouldCompact) {
-      dst.compact();
-      dst.checkpoint();
+    if (prevDurability !== null && prevDurability !== 'none') {
+      dst.setDurability(prevDurability);
     }
+    if (shouldCompact && dst.segmentCount() > 1) {
+      dst.compact();
+    }
+    dst.checkpoint();
 
     return {
       tables: tableCount,
@@ -188,6 +284,13 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
       durationMs: performance.now() - t0,
     };
   } finally {
+    if (prevDurability !== null && prevDurability !== 'none' && !dst.isClosed) {
+      try {
+        if (dst.durability !== prevDurability) {
+          dst.setDurability(prevDurability);
+        }
+      } catch (_) {}
+    }
     src.close();
     if (ownedTarget) {
       dst.close();
@@ -195,4 +298,4 @@ function importSqlite(sqlitePath, targetPathOrDb, options = {}) {
   }
 }
 
-module.exports = { importSqlite };
+module.exports = { importSqlite, importSqliteNative, importSqliteNativeAsync };

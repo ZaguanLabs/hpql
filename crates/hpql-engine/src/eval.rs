@@ -6,8 +6,11 @@ mod datetime;
 mod json1;
 mod strings;
 
+pub(crate) use json1::{
+    CompiledJsonPath, RowJsonCache, ScopedJsonCacheGuard, compile_json_path, extract_from_parsed,
+    hpql_to_json_value, serialize_json_value,
+};
 pub use json1::{JSON_EACH_COLUMNS, eval_json_each};
-pub(crate) use json1::{hpql_to_json_value, serialize_json_value};
 
 use std::cell::Cell;
 use std::cmp::Ordering;
