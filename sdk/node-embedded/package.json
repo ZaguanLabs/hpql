@@ -1,6 +1,6 @@
 {
   "name": "@hpql/embedded",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Official Node.js / TypeScript N-API bindings for hpql-embedded (single-file compressed relational + FTS + vector + encrypted database)",
   "license": "Apache-2.0",
   "repository": {
@@ -41,12 +41,12 @@
     ]
   },
   "optionalDependencies": {
-    "@hpql/embedded-darwin-arm64": "0.8.2",
-    "@hpql/embedded-darwin-x64": "0.8.2",
-    "@hpql/embedded-linux-x64-gnu": "0.8.2",
-    "@hpql/embedded-linux-arm64-gnu": "0.8.2",
-    "@hpql/embedded-win32-x64-msvc": "0.8.2",
-    "@hpql/embedded-win32-arm64-msvc": "0.8.2"
+    "@hpql/embedded-darwin-arm64": "0.8.3",
+    "@hpql/embedded-darwin-x64": "0.8.3",
+    "@hpql/embedded-linux-x64-gnu": "0.8.3",
+    "@hpql/embedded-linux-arm64-gnu": "0.8.3",
+    "@hpql/embedded-win32-x64-msvc": "0.8.3",
+    "@hpql/embedded-win32-arm64-msvc": "0.8.3"
   },
   "scripts": {
     "build": "node scripts/build-native.mjs --release",
