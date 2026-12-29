@@ -4,7 +4,7 @@
 //! manifest serialization, and parallel block building.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 use std::thread;
 
 use hpql_core::HpqlError;
@@ -17,7 +17,7 @@ use super::block::{
 use super::bloom::BloomFilter;
 use super::zonemap::{
     BlockZoneMapBuilder, FlatTableZoneMaps, FlatTableZoneMapsBuilder, decode_flat_table_zonemaps,
-    encode_flat_table_zonemaps,
+    skip_flat_table_zonemaps,
 };
 
 const DATA_TABLE_BLOCK_BYTES: usize = 8 * 1024;
@@ -162,6 +162,9 @@ const MANIFEST_V3_MAGIC: &[u8; 3] = &[0xFF, b'M', b'3'];
 const SEG_FOOTER_V1_MAGIC: &[u8; 3] = &[0xFF, b'S', b'1'];
 const SEG_FOOTER_V2_MAGIC: &[u8; 3] = &[0xFF, b'S', b'2'];
 const SEG_FOOTER_V3_MAGIC: &[u8; 3] = &[0xFF, b'S', b'3'];
+/// Length-prefixed per-table zone-map container header (`0x00` cannot begin any non-empty
+/// LEB128-counted `ZM_V1` payload, keeping `ZM_V1` and `ZM_V2` 100% unambiguous).
+pub(crate) const ZONEMAP_BLOCK_V2_MAGIC: &[u8; 3] = &[0x00, b'Z', b'2'];
 
 /// Stack-first scratch buffer for zero-allocation key reconstruction inside [`KeyIndex`].
 /// Uses a 64-byte stack array (fits in one cache line; 99.9% of shortest-separator keys <= 32B).
@@ -718,27 +721,27 @@ pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 /// Lazy, zero-idle-RSS holder for a segment's per-table [`FlatTableZoneMaps`].
 ///
 /// On `open()` and after writes/compactions, decoded zone maps occupy **0 bytes** in RAM;
-/// they are loaded from disk and cached in `OnceLock` only on the first pruned or Top-N
-/// reordered full-table scan.
+/// each table's zone maps are loaded from disk and cached **individually** on its first pruned
+/// or Top-N reordered full-table scan (leaving all other tables in the segment undecoded).
 #[derive(Debug)]
 pub(crate) enum LazyZoneMaps {
     /// Segment carries no zone maps (`SEG_FOOTER_V1`, or `zone_maps(false)`).
     None,
-    /// Freshly built zone maps awaiting serialization by `write_segment_footer` (dropped
-    /// immediately after writing the out-of-line sealed block to disk).
-    Pending(HashMap<String, FlatTableZoneMaps>),
+    /// Freshly built pre-encoded per-table zone-map wire payloads awaiting serialization by
+    /// `write_segment_footer` (dropped immediately after writing the out-of-line sealed block).
+    Pending(HashMap<String, Vec<u8>>),
     /// Out-of-line sealed zone-map payload (`SEG_FOOTER_V3`) at `(offset, len)` on disk.
     OutOfLine {
         offset: u64,
         len: u32,
-        cache: OnceLock<HashMap<String, FlatTableZoneMaps>>,
+        cache: RwLock<HashMap<String, Option<Arc<FlatTableZoneMaps>>>>,
     },
     /// Legacy `v0.8.0` inline `SEG_FOOTER_V2` footer at `(footer_offset, footer_len)`,
-    /// decoded lazily on demand without deserializing during `open()`.
+    /// decoded lazily per table on demand without deserializing during `open()`.
     LegacyInline {
         footer_offset: u64,
         footer_len: u32,
-        cache: OnceLock<HashMap<String, FlatTableZoneMaps>>,
+        cache: RwLock<HashMap<String, Option<Arc<FlatTableZoneMaps>>>>,
     },
 }
 
@@ -766,7 +769,7 @@ impl Segment {
     pub(crate) fn with_pending_zonemaps(
         id: u64,
         tables: HashMap<String, TableSegment>,
-        pending_zonemaps: HashMap<String, FlatTableZoneMaps>,
+        pending_zonemaps: HashMap<String, Vec<u8>>,
     ) -> Self {
         let data_bytes = tables
             .values()
@@ -814,20 +817,44 @@ impl Segment {
         !matches!(self.zonemaps, LazyZoneMaps::None)
     }
 
-    /// Returns `true` when decoded zone maps are currently resident in RAM.
+    /// Returns the on-disk `(offset, len)` of an already-sealed out-of-line zone-map block,
+    /// or `None` if this segment has no out-of-line zone-map block.
+    #[inline]
+    pub(crate) fn out_of_line_zonemap_ref(&self) -> Option<(u64, u32)> {
+        match self.zonemaps {
+            LazyZoneMaps::OutOfLine { offset, len, .. } if len > 0 => Some((offset, len)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when decoded zone maps are currently resident in RAM for any table.
     #[cfg(test)]
     pub(crate) fn is_zonemaps_loaded(&self) -> bool {
         match &self.zonemaps {
             LazyZoneMaps::None => false,
-            LazyZoneMaps::Pending(_) => true,
+            LazyZoneMaps::Pending(m) => !m.is_empty(),
             LazyZoneMaps::OutOfLine { cache, .. } | LazyZoneMaps::LegacyInline { cache, .. } => {
-                cache.get().is_some()
+                cache.read().is_ok_and(|g| !g.is_empty())
             }
         }
     }
 
-    /// Takes pending zone maps for serialization by `write_segment_footer`.
-    pub(crate) fn take_pending_zonemaps(&mut self) -> Option<HashMap<String, FlatTableZoneMaps>> {
+    /// Returns the number of individual tables whose decoded zone maps are resident in RAM.
+    #[cfg(test)]
+    pub(crate) fn loaded_zonemap_table_count(&self) -> usize {
+        match &self.zonemaps {
+            LazyZoneMaps::None => 0,
+            LazyZoneMaps::Pending(m) => m.len(),
+            LazyZoneMaps::OutOfLine { cache, .. } | LazyZoneMaps::LegacyInline { cache, .. } => {
+                cache
+                    .read()
+                    .map_or(0, |g| g.values().filter(|v| v.is_some()).count())
+            }
+        }
+    }
+
+    /// Takes pending pre-encoded zone maps for serialization by `write_segment_footer`.
+    pub(crate) fn take_pending_zonemaps(&mut self) -> Option<HashMap<String, Vec<u8>>> {
         match std::mem::replace(&mut self.zonemaps, LazyZoneMaps::None) {
             LazyZoneMaps::Pending(map) if !map.is_empty() => Some(map),
             other => {
@@ -842,58 +869,18 @@ impl Segment {
         self.zonemaps = LazyZoneMaps::OutOfLine {
             offset,
             len,
-            cache: OnceLock::new(),
+            cache: RwLock::new(HashMap::new()),
         };
     }
 
-    /// Returns cached or lazily loaded [`FlatTableZoneMaps`] for `table`.
+    /// Returns cached or lazily loaded [`FlatTableZoneMaps`] for `table` only.
+    ///
+    /// Other tables in the same segment remain undecoded (0 bytes in RAM).
     pub(crate) fn get_or_load_table_zonemaps(
         &self,
         read_unsealed: impl FnOnce(u64, u32) -> Result<Vec<u8>, HpqlError>,
         table: &str,
-    ) -> Result<Option<&FlatTableZoneMaps>, HpqlError> {
-        let expected_blocks = self.tables.get(table).map_or(0, TableSegment::num_blocks);
-        if expected_blocks == 0 {
-            return Ok(None);
-        }
-        let map = match &self.zonemaps {
-            LazyZoneMaps::None => return Ok(None),
-            LazyZoneMaps::Pending(m) => m,
-            LazyZoneMaps::OutOfLine { offset, len, cache } => {
-                if let Some(m) = cache.get() {
-                    m
-                } else {
-                    let raw = read_unsealed(*offset, *len)?;
-                    let decoded = decode_segment_zonemaps(&raw)?;
-                    let _ = cache.set(decoded);
-                    cache.get().expect("initialized OnceLock")
-                }
-            }
-            LazyZoneMaps::LegacyInline {
-                footer_offset,
-                footer_len,
-                cache,
-            } => {
-                if let Some(m) = cache.get() {
-                    m
-                } else {
-                    let raw = read_unsealed(*footer_offset, *footer_len)?;
-                    let decoded = decode_v2_footer_zonemaps(&raw)?;
-                    let _ = cache.set(decoded);
-                    cache.get().expect("initialized OnceLock")
-                }
-            }
-        };
-        Ok(map.get(table).filter(|z| z.len() == expected_blocks))
-    }
-
-    /// Loads [`FlatTableZoneMaps`] for `table` transiently (e.g. during `compact_in_place`
-    /// pass-through) WITHOUT populating `OnceLock`, keeping old segments at 0 resident RAM.
-    pub(crate) fn load_table_zonemaps_transient(
-        &self,
-        read_unsealed: impl FnOnce(u64, u32) -> Result<Vec<u8>, HpqlError>,
-        table: &str,
-    ) -> Result<Option<FlatTableZoneMaps>, HpqlError> {
+    ) -> Result<Option<Arc<FlatTableZoneMaps>>, HpqlError> {
         let expected_blocks = self.tables.get(table).map_or(0, TableSegment::num_blocks);
         if expected_blocks == 0 {
             return Ok(None);
@@ -901,27 +888,96 @@ impl Segment {
         match &self.zonemaps {
             LazyZoneMaps::None => Ok(None),
             LazyZoneMaps::Pending(m) => {
-                Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned())
+                let Some(bytes) = m.get(table) else {
+                    return Ok(None);
+                };
+                let (zms, tail) = decode_flat_table_zonemaps(bytes)?;
+                if !tail.is_empty() {
+                    return Err(HpqlError::Corrupt(
+                        "corrupt trailing bytes in pending table zone map".into(),
+                    ));
+                }
+                Ok((zms.len() == expected_blocks).then(|| Arc::new(zms)))
             }
             LazyZoneMaps::OutOfLine { offset, len, cache } => {
-                if let Some(m) = cache.get() {
-                    return Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned());
+                {
+                    let guard = cache
+                        .read()
+                        .map_err(|_| HpqlError::Storage("zonemap cache lock poisoned".into()))?;
+                    if let Some(entry) = guard.get(table) {
+                        return Ok(entry.clone());
+                    }
                 }
                 let raw = read_unsealed(*offset, *len)?;
-                let mut decoded = decode_segment_zonemaps(&raw)?;
-                Ok(decoded.remove(table).filter(|z| z.len() == expected_blocks))
+                let decoded = decode_single_table_zonemaps(&raw, table)?
+                    .filter(|z| z.len() == expected_blocks)
+                    .map(Arc::new);
+                drop(raw);
+                let mut guard = cache
+                    .write()
+                    .map_err(|_| HpqlError::Storage("zonemap cache lock poisoned".into()))?;
+                let stored = guard
+                    .entry(table.to_owned())
+                    .or_insert_with(|| decoded)
+                    .clone();
+                Ok(stored)
             }
             LazyZoneMaps::LegacyInline {
                 footer_offset,
                 footer_len,
                 cache,
             } => {
-                if let Some(m) = cache.get() {
-                    return Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned());
+                {
+                    let guard = cache
+                        .read()
+                        .map_err(|_| HpqlError::Storage("zonemap cache lock poisoned".into()))?;
+                    if let Some(entry) = guard.get(table) {
+                        return Ok(entry.clone());
+                    }
                 }
                 let raw = read_unsealed(*footer_offset, *footer_len)?;
-                let mut decoded = decode_v2_footer_zonemaps(&raw)?;
-                Ok(decoded.remove(table).filter(|z| z.len() == expected_blocks))
+                let zm_slice = extract_v2_footer_zonemaps_slice(&raw)?;
+                let decoded = decode_single_table_zonemaps(zm_slice, table)?
+                    .filter(|z| z.len() == expected_blocks)
+                    .map(Arc::new);
+                drop(raw);
+                let mut guard = cache
+                    .write()
+                    .map_err(|_| HpqlError::Storage("zonemap cache lock poisoned".into()))?;
+                let stored = guard
+                    .entry(table.to_owned())
+                    .or_insert_with(|| decoded)
+                    .clone();
+                Ok(stored)
+            }
+        }
+    }
+
+    /// Reads this segment's raw unsealed zone-map payload (`ZM_V2` or legacy `ZM_V1`) once for
+    /// compaction splicing WITHOUT decoding any `FlatTableZoneMaps` and WITHOUT populating
+    /// `self`'s lazy cache.
+    pub(crate) fn load_raw_zonemaps_blob(
+        &self,
+        read_unsealed: impl FnOnce(u64, u32) -> Result<Vec<u8>, HpqlError>,
+    ) -> Result<Option<Vec<u8>>, HpqlError> {
+        match &self.zonemaps {
+            LazyZoneMaps::None => Ok(None),
+            LazyZoneMaps::Pending(m) if m.is_empty() => Ok(None),
+            LazyZoneMaps::Pending(m) => Ok(Some(encode_segment_zonemaps_raw(m))),
+            LazyZoneMaps::OutOfLine { offset, len, .. } => Ok(Some(read_unsealed(*offset, *len)?)),
+            LazyZoneMaps::LegacyInline {
+                footer_offset,
+                footer_len,
+                ..
+            } => {
+                let mut raw = read_unsealed(*footer_offset, *footer_len)?;
+                let tail_len = extract_v2_footer_zonemaps_slice(&raw)?.len();
+                let prefix_len = raw.len() - tail_len;
+                if prefix_len > 0 {
+                    raw.drain(..prefix_len);
+                    raw.shrink_to_fit();
+                }
+                Ok(Some(raw))
             }
         }
     }
@@ -1305,7 +1361,7 @@ pub(crate) fn build_segment_streaming(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(4);
     let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
-    let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
+    let mut pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
     let mut cursor = base_offset;
@@ -1434,7 +1490,7 @@ pub(crate) fn build_segment_streaming(
         drop(entries);
 
         if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
-            pending_zms.insert(name.clone(), zonemaps.finish());
+            pending_zms.insert(name.clone(), zonemaps.finish_encoded());
         }
         table_map.insert(
             name,
@@ -1496,7 +1552,7 @@ pub(crate) fn build_segment_direct_flat(
         order.sort_by(|&a, &b| non_empty[b].1.len().cmp(&non_empty[a].1.len()));
 
         let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
-        let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
+        let mut pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
         let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
         let mut sealed_out: Vec<u8> =
             Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
@@ -1574,7 +1630,7 @@ pub(crate) fn build_segment_direct_flat(
                 }
                 let table_last_key = flat.key(flat.len() - 1);
                 if n > 0 && blocks.zonemaps.len() == n {
-                    pending_zms.insert(name.to_owned(), blocks.zonemaps.finish());
+                    pending_zms.insert(name.to_owned(), blocks.zonemaps.finish_encoded());
                 }
                 table_map.insert(
                     name.to_owned(),
@@ -1600,7 +1656,7 @@ pub(crate) fn build_segment_direct_flat(
     }
 
     let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
-    let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
+    let mut pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
     let mut builder = BlockBuilder::new();
     let mut scratch = CompressScratch::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
@@ -1710,7 +1766,7 @@ pub(crate) fn build_segment_direct_flat(
         }
         let table_last_key = flat.key(flat.len() - 1);
         if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
-            pending_zms.insert(name.to_owned(), zonemaps.finish());
+            pending_zms.insert(name.to_owned(), zonemaps.finish_encoded());
         }
         table_map.insert(
             name.to_owned(),
@@ -1865,52 +1921,191 @@ fn decode_segment_tables_v2(
     Ok((tables, input))
 }
 
-/// Encodes all per-table zone maps of a segment into a compact out-of-line binary block.
-pub(crate) fn encode_segment_zonemaps(map: &HashMap<String, FlatTableZoneMaps>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(map.len() * 128);
+/// Advances past an encoded `tables_v2` section with zero heap allocations.
+fn skip_segment_tables_v2(mut input: &[u8]) -> Result<&[u8], HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt packed database segment metadata".into());
+    let (tbl_count, rest) = decode_varint(input).ok_or_else(err)?;
+    input = rest;
+    for _ in 0..tbl_count {
+        let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
+        let rest = rest.get(name_len..).ok_or_else(err)?;
+        // live_count (8B) + has_tombstones (1B)
+        let rest = rest.get(9..).ok_or_else(err)?;
+        // BloomFilter: [k: 1B][len: 4B LE][bits: len B]
+        let (bloom_hdr, rest) = rest.split_first_chunk::<5>().ok_or_else(err)?;
+        let bloom_len =
+            u32::from_le_bytes([bloom_hdr[1], bloom_hdr[2], bloom_hdr[3], bloom_hdr[4]]) as usize;
+        let rest = rest.get(bloom_len..).ok_or_else(err)?;
+        let (blk_count, rest) = decode_varint(rest).ok_or_else(err)?;
+        let (lk_len, rest) = decode_varint(rest).ok_or_else(err)?;
+        let rest = rest.get(lk_len..).ok_or_else(err)?;
+        let (kdata_len, rest) = decode_varint(rest).ok_or_else(err)?;
+        let rest = rest.get(kdata_len..).ok_or_else(err)?;
+        let (&dir_kind, mut rest) = rest.split_first().ok_or_else(err)?;
+        if dir_kind == 0x01 {
+            rest = rest.get(8..).ok_or_else(err)?;
+            for _ in 0..blk_count {
+                let (_, r) = decode_varint(rest).ok_or_else(err)?;
+                rest = r;
+            }
+        } else if dir_kind == 0x00 {
+            let skip_bytes = blk_count.checked_mul(12).ok_or_else(err)?;
+            rest = rest.get(skip_bytes..).ok_or_else(err)?;
+        } else {
+            return Err(err());
+        }
+        input = rest;
+    }
+    Ok(input)
+}
+
+/// Extracts the borrowed inline zone-map tail from a legacy `v0.8.0` `SEG_FOOTER_V2` buffer
+/// without allocating or decoding any table metadata.
+pub(crate) fn extract_v2_footer_zonemaps_slice(input: &[u8]) -> Result<&[u8], HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt legacy SEG_FOOTER_V2 zone maps".into());
+    let rest = input.strip_prefix(SEG_FOOTER_V2_MAGIC).ok_or_else(err)?;
+    let (_, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+    skip_segment_tables_v2(rest)
+}
+
+/// Encodes pre-encoded per-table zone-map payloads into a length-prefixed `ZM_V2` container
+/// so single-table scans and compaction splicing can skip non-target tables in O(1).
+pub(crate) fn encode_segment_zonemaps_raw(map: &HashMap<String, Vec<u8>>) -> Vec<u8> {
+    let est: usize = 8 + map
+        .iter()
+        .map(|(name, payload)| 12 + name.len() + payload.len())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
     encode_varint(map.len(), &mut out);
-    for (name, zms) in map {
+    for (name, payload) in map {
         encode_varint(name.len(), &mut out);
         out.extend_from_slice(name.as_bytes());
-        encode_flat_table_zonemaps(zms, &mut out);
+        encode_varint(payload.len(), &mut out);
+        out.extend_from_slice(payload);
     }
     out
 }
 
-/// Decodes a segment's out-of-line zone-map payload into flat per-table arenas.
-pub(crate) fn decode_segment_zonemaps(
-    mut input: &[u8],
-) -> Result<HashMap<String, FlatTableZoneMaps>, HpqlError> {
+/// Indexes every table's raw encoded [`FlatTableZoneMaps`] slice inside either a `ZM_V2`
+/// container (O(1) per table) or a legacy `ZM_V1` payload (zero-alloc wire skip) without
+/// copying or decoding any payload bytes.
+pub(crate) fn index_segment_zonemaps(input: &[u8]) -> Result<HashMap<&str, &[u8]>, HpqlError> {
     let err = || HpqlError::Corrupt("corrupt out-of-line segment zone maps".into());
-    let (zm_count, r) = decode_varint(input).ok_or_else(err)?;
-    input = r;
+    if let Some(mut rest) = input.strip_prefix(ZONEMAP_BLOCK_V2_MAGIC) {
+        let (zm_count, r) = decode_varint(rest).ok_or_else(err)?;
+        rest = r;
+        let mut out = HashMap::with_capacity(zm_count);
+        for _ in 0..zm_count {
+            let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
+            if r.len() < name_len {
+                return Err(err());
+            }
+            let (name_bytes, r) = r.split_at(name_len);
+            let name = std::str::from_utf8(name_bytes).map_err(|_| err())?;
+            let (payload_len, r) = decode_varint(r).ok_or_else(err)?;
+            if r.len() < payload_len {
+                return Err(err());
+            }
+            let (payload, r) = r.split_at(payload_len);
+            out.insert(name, payload);
+            rest = r;
+        }
+        if !rest.is_empty() {
+            return Err(err());
+        }
+        return Ok(out);
+    }
+
+    let (zm_count, mut rest) = decode_varint(input).ok_or_else(err)?;
     let mut out = HashMap::with_capacity(zm_count);
     for _ in 0..zm_count {
-        let (name_len, r) = decode_varint(input).ok_or_else(err)?;
+        let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
         if r.len() < name_len {
             return Err(err());
         }
         let (name_bytes, r) = r.split_at(name_len);
         let name = std::str::from_utf8(name_bytes).map_err(|_| err())?;
-        let (zms, r) = decode_flat_table_zonemaps(r)?;
-        input = r;
-        out.insert(name.to_owned(), zms);
+        let (_, after) = skip_flat_table_zonemaps(r)?;
+        let payload_len = r.len() - after.len();
+        out.insert(name, &r[..payload_len]);
+        rest = after;
     }
-    if !input.is_empty() {
+    if !rest.is_empty() {
         return Err(err());
     }
     Ok(out)
 }
 
-/// Lazily decodes the inline zone-map tail from a legacy `v0.8.0` `SEG_FOOTER_V2` buffer.
-pub(crate) fn decode_v2_footer_zonemaps(
+/// Locates a single table's raw encoded [`FlatTableZoneMaps`] slice inside either a `ZM_V2`
+/// container (O(1) skip) or a legacy `ZM_V1` payload (zero-alloc wire skip).
+pub(crate) fn extract_single_table_zonemaps_raw<'a>(
+    input: &'a [u8],
+    target: &str,
+) -> Result<Option<&'a [u8]>, HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt out-of-line segment zone maps".into());
+    let target_bytes = target.as_bytes();
+    if let Some(mut rest) = input.strip_prefix(ZONEMAP_BLOCK_V2_MAGIC) {
+        let (zm_count, r) = decode_varint(rest).ok_or_else(err)?;
+        rest = r;
+        for _ in 0..zm_count {
+            let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
+            if r.len() < name_len {
+                return Err(err());
+            }
+            let (name_bytes, r) = r.split_at(name_len);
+            let (payload_len, r) = decode_varint(r).ok_or_else(err)?;
+            if r.len() < payload_len {
+                return Err(err());
+            }
+            let (payload, r) = r.split_at(payload_len);
+            if name_bytes == target_bytes {
+                return Ok(Some(payload));
+            }
+            rest = r;
+        }
+        if !rest.is_empty() {
+            return Err(err());
+        }
+        return Ok(None);
+    }
+
+    let (zm_count, mut rest) = decode_varint(input).ok_or_else(err)?;
+    for _ in 0..zm_count {
+        let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
+        if r.len() < name_len {
+            return Err(err());
+        }
+        let (name_bytes, r) = r.split_at(name_len);
+        let (_, after) = skip_flat_table_zonemaps(r)?;
+        if name_bytes == target_bytes {
+            let payload_len = r.len() - after.len();
+            return Ok(Some(&r[..payload_len]));
+        }
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err(err());
+    }
+    Ok(None)
+}
+
+/// Decodes ONLY `target`'s [`FlatTableZoneMaps`] from a `ZM_V2` or legacy `ZM_V1` payload,
+/// skipping all other tables with zero heap allocations.
+pub(crate) fn decode_single_table_zonemaps(
     input: &[u8],
-) -> Result<HashMap<String, FlatTableZoneMaps>, HpqlError> {
-    let err = || HpqlError::Corrupt("corrupt legacy SEG_FOOTER_V2 zone maps".into());
-    let rest = input.strip_prefix(SEG_FOOTER_V2_MAGIC).ok_or_else(err)?;
-    let (_, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-    let (_, tail) = decode_segment_tables_v2(rest)?;
-    decode_segment_zonemaps(tail)
+    target: &str,
+) -> Result<Option<FlatTableZoneMaps>, HpqlError> {
+    let Some(payload) = extract_single_table_zonemaps_raw(input, target)? else {
+        return Ok(None);
+    };
+    let (zms, tail) = decode_flat_table_zonemaps(payload)?;
+    if !tail.is_empty() {
+        return Err(HpqlError::Corrupt(
+            "corrupt trailing bytes in table zone map".into(),
+        ));
+    }
+    Ok(Some(zms))
 }
 
 /// Encodes one segment's table directory (`KeyIndex`, block directory, Bloom filters) into a
@@ -1986,7 +2181,7 @@ pub(crate) fn decode_segment_footer(
                 LazyZoneMaps::LegacyInline {
                     footer_offset,
                     footer_len,
-                    cache: OnceLock::new(),
+                    cache: RwLock::new(HashMap::new()),
                 }
             }
         }
@@ -2013,7 +2208,7 @@ pub(crate) fn decode_segment_footer(
                 LazyZoneMaps::OutOfLine {
                     offset: zm_offset,
                     len: zm_len,
-                    cache: OnceLock::new(),
+                    cache: RwLock::new(HashMap::new()),
                 }
             }
         }

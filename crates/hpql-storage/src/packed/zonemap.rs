@@ -432,24 +432,6 @@ impl FlatTableZoneMapsBuilder {
         }
     }
 
-    pub(crate) fn extend_flat(&mut self, other: &FlatTableZoneMaps) {
-        if other.num_blocks == 0 {
-            return;
-        }
-        if !self.mixed_widths
-            && other.uniform_cols != u8::MAX
-            && (self.num_blocks == 0 || self.uniform_cols == Some(other.uniform_cols))
-        {
-            self.uniform_cols = Some(other.uniform_cols);
-            self.entries.extend_from_slice(&other.entries);
-            self.num_blocks += other.num_blocks;
-            return;
-        }
-        for bi in 0..other.num_blocks {
-            self.push_block_cols(other.block_cols(bi));
-        }
-    }
-
     pub(crate) fn finish(self) -> FlatTableZoneMaps {
         if self.mixed_widths {
             FlatTableZoneMaps {
@@ -466,6 +448,33 @@ impl FlatTableZoneMapsBuilder {
                 entries: self.entries.into_boxed_slice(),
             }
         }
+    }
+
+    /// Encodes accumulated block summaries directly into compact wire bytes and drops the
+    /// builder's `ColZoneSummary` arena immediately (avoiding an intermediate
+    /// `FlatTableZoneMaps` allocation on write/compaction paths).
+    pub(crate) fn finish_encoded(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.entries.len().saturating_mul(12));
+        encode_varint(self.num_blocks, &mut out);
+        for bi in 0..self.num_blocks {
+            let cols = if self.mixed_widths {
+                let s = self.block_offsets[bi] as usize;
+                let e = self.block_offsets[bi + 1] as usize;
+                &self.entries[s..e]
+            } else {
+                let stride = usize::from(self.uniform_cols.unwrap_or(0));
+                &self.entries[bi * stride..(bi + 1) * stride]
+            };
+            encode_varint(cols.len(), &mut out);
+            for c in cols {
+                out.push(c.flags);
+                if matches!(c.btag(), BTAG_INT | BTAG_FLOAT | BTAG_STR) {
+                    out.extend_from_slice(&c.min_raw);
+                    out.extend_from_slice(&c.max_raw);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1065,6 +1074,7 @@ fn cmp_block_priority(
 // Wire-compatible compact binary codec for SEG_FOOTER_V2 & SEG_FOOTER_V3
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn encode_flat_table_zonemaps(zonemaps: &FlatTableZoneMaps, out: &mut Vec<u8>) {
     encode_varint(zonemaps.len(), out);
     for bi in 0..zonemaps.len() {
@@ -1078,6 +1088,31 @@ pub(crate) fn encode_flat_table_zonemaps(zonemaps: &FlatTableZoneMaps, out: &mut
             }
         }
     }
+}
+
+/// Validates and advances past one encoded [`FlatTableZoneMaps`] payload with zero heap
+/// allocations, returning `(n_blocks, remaining_slice)`.
+pub(crate) fn skip_flat_table_zonemaps(input: &[u8]) -> Result<(usize, &[u8]), HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt segment block zone maps".into());
+    let (n_blocks, mut rest) = decode_varint(input).ok_or_else(err)?;
+    for _ in 0..n_blocks {
+        let (n_cols, r) = decode_varint(rest).ok_or_else(err)?;
+        rest = r;
+        for _ in 0..n_cols {
+            let (&hdr, r) = rest.split_first().ok_or_else(err)?;
+            rest = match hdr >> 4 {
+                BTAG_EMPTY | BTAG_ANY => r,
+                BTAG_INT | BTAG_FLOAT | BTAG_STR => {
+                    if r.len() < 16 {
+                        return Err(err());
+                    }
+                    &r[16..]
+                }
+                _ => return Err(err()),
+            };
+        }
+    }
+    Ok((n_blocks, rest))
 }
 
 pub(crate) fn decode_flat_table_zonemaps(
@@ -1223,6 +1258,27 @@ mod tests {
         let (decoded, tail) = decode_flat_table_zonemaps(&buf)?;
         assert!(tail.is_empty());
         assert_eq!(decoded, flat);
+
+        // `finish_encoded()` must match `encode_flat_table_zonemaps` byte-for-byte, and
+        // `skip_flat_table_zonemaps` must advance cleanly across both uniform and mixed widths.
+        let mut fb = FlatTableZoneMapsBuilder::new();
+        fb.push_block_cols(flat.block_cols(0));
+        fb.push_block_cols(flat.block_cols(1));
+        let encoded_direct = fb.finish_encoded();
+        assert_eq!(encoded_direct, buf);
+
+        let mut with_tail = encoded_direct.clone();
+        with_tail.extend_from_slice(b"TAIL");
+        let (skipped_blocks, rem) = skip_flat_table_zonemaps(&with_tail)?;
+        assert_eq!(skipped_blocks, 2);
+        assert_eq!(rem, b"TAIL");
+
+        // Truncated payload and invalid tag must fail closed.
+        assert!(skip_flat_table_zonemaps(&encoded_direct[..encoded_direct.len() - 1]).is_err());
+        let mut bad_tag = encoded_direct;
+        // Byte 0 = n_blocks (2), byte 1 = n_cols (3), byte 2 = first col hdr; set btag = 0xf.
+        bad_tag[2] = 0xf0;
+        assert!(skip_flat_table_zonemaps(&bad_tag).is_err());
         Ok(())
     }
 }

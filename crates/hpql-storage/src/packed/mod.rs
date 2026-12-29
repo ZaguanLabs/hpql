@@ -57,10 +57,11 @@ use block::{
 use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
 use segment::{
-    BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, build_segment_direct_flat,
-    build_segment_streaming, decode_manifest_with_footers, encode_manifest, encode_segment_footer,
-    encode_segment_zonemaps, shortest_separator, table_uses_bloom, table_uses_zonemap,
-    target_block_bytes_for_table,
+    BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, ZONEMAP_BLOCK_V2_MAGIC,
+    build_segment_direct_flat, build_segment_streaming, decode_manifest_with_footers,
+    encode_manifest, encode_segment_footer, encode_segment_zonemaps_raw,
+    extract_single_table_zonemaps_raw, index_segment_zonemaps, shortest_separator,
+    table_uses_bloom, table_uses_zonemap, target_block_bytes_for_table,
 };
 use zonemap::{BlockZoneMapBuilder, FlatTableZoneMapsBuilder};
 
@@ -1956,7 +1957,7 @@ impl PackedInner {
                 scan.data,
             )?
         {
-            let order = BlockReorderer::order_flat(zonemaps, sort_col, desc);
+            let order = BlockReorderer::order_flat(&zonemaps, sort_col, desc);
             let mut stats = PruneStats {
                 blocks_total: order.len() as u64,
                 blocks_skipped: 0,
@@ -5171,7 +5172,8 @@ impl PackedStorage {
         let mut cursor = base_offset;
         let mut merged_tables: HashMap<String, TableSegment> =
             HashMap::with_capacity(table_names.len());
-        let mut merged_pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
+        let mut merged_pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut old_zm_blobs: Vec<Option<Vec<u8>>> = vec![None; hi - lo + 1];
         let mut compress_scratch = CompressScratch::with_capacity(block::TARGET_BLOCK_BYTES + 512);
         let mut plain_buf = Vec::with_capacity(block::TARGET_BLOCK_BYTES + 512);
         let mut write_buf = Vec::with_capacity(64 * 1024 + block::TARGET_BLOCK_BYTES + 512);
@@ -5186,14 +5188,19 @@ impl PackedStorage {
                 if zm_enabled
                     && table_uses_zonemap(&name)
                     && prev_segments[lo + rel_idx].has_zonemaps()
-                    && let Some(zm) = prev_segments[lo + rel_idx].load_table_zonemaps_transient(
-                        |off, len| {
-                            read_unsealed_record(&store, self.inner.cipher.as_ref(), off, len)
-                        },
-                        &name,
-                    )?
                 {
-                    merged_pending_zms.insert(name.clone(), zm);
+                    if old_zm_blobs[rel_idx].is_none() {
+                        old_zm_blobs[rel_idx] = prev_segments[lo + rel_idx]
+                            .load_raw_zonemaps_blob(|off, len| {
+                                read_unsealed_record(&store, self.inner.cipher.as_ref(), off, len)
+                            })?;
+                    }
+                    if let Some(blob) = old_zm_blobs[rel_idx].as_deref()
+                        && let Some(slice) = extract_single_table_zonemaps_raw(blob, &name)?
+                        && decode_varint(slice).is_some_and(|(n, _)| n == tbl.num_blocks())
+                    {
+                        merged_pending_zms.insert(name.clone(), slice.to_vec());
+                    }
                 }
                 merged_tables.insert(name, tbl);
                 continue;
@@ -5369,7 +5376,7 @@ impl PackedStorage {
             }
             if !block_offsets.is_empty() {
                 if want_zm && zonemaps.len() == block_offsets.len() {
-                    merged_pending_zms.insert(name.clone(), zonemaps.finish());
+                    merged_pending_zms.insert(name.clone(), zonemaps.finish_encoded());
                 }
                 merged_tables.insert(
                     name,
@@ -5384,6 +5391,7 @@ impl PackedStorage {
                 );
             }
         }
+        drop(old_zm_blobs);
 
         let mut merged_seg =
             Segment::with_pending_zonemaps(seg_id, merged_tables, merged_pending_zms);
@@ -5694,7 +5702,7 @@ impl PackedStorage {
         let compact_one_table = |name: String,
                                  mut tbl_segs: Vec<(usize, TableSegment)>|
          -> Result<
-            Option<(String, TableSegment, Option<FlatTableZoneMaps>)>,
+            Option<(String, TableSegment, CompactTableZoneMaps)>,
             HpqlError,
         > {
             let target_bytes = target_block_bytes_for_table(&name);
@@ -5880,53 +5888,23 @@ impl PackedStorage {
                             })?;
                     }
                     let last_key = tbl_segs.last().map_or(&[][..], |(_, t)| t.table_last_key());
+                    // Never read or decode segment zone maps on parallel compaction workers:
+                    // record `(old_seg_idx, num_blocks)` references and splice once on the main
+                    // thread (or raw-reseal the whole out-of-line block with 0 decode!).
                     let pass_zonemaps = if zm_enabled
                         && table_uses_zonemap(&name)
                         && tbl_segs
                             .iter()
                             .all(|(seg_idx, _)| old_segs[*seg_idx].has_zonemaps())
                     {
-                        if tbl_segs.len() == 1 {
-                            old_segs[tbl_segs[0].0]
-                                .load_table_zonemaps_transient(
-                                    |off, len| {
-                                        read_unsealed_record(
-                                            &old_store,
-                                            self.inner.cipher.as_ref(),
-                                            off,
-                                            len,
-                                        )
-                                    },
-                                    &name,
-                                )?
-                                .filter(|z| z.len() == block_offsets.len())
-                        } else {
-                            let mut zm_flat = FlatTableZoneMapsBuilder::new();
-                            let mut ok = true;
-                            for (seg_idx, _) in &tbl_segs {
-                                if let Some(zms) = old_segs[*seg_idx]
-                                    .load_table_zonemaps_transient(
-                                        |off, len| {
-                                            read_unsealed_record(
-                                                &old_store,
-                                                self.inner.cipher.as_ref(),
-                                                off,
-                                                len,
-                                            )
-                                        },
-                                        &name,
-                                    )?
-                                {
-                                    zm_flat.extend_flat(&zms);
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            (ok && zm_flat.len() == block_offsets.len()).then(|| zm_flat.finish())
-                        }
+                        CompactTableZoneMaps::PassThrough(
+                            tbl_segs
+                                .iter()
+                                .map(|(seg_idx, t)| (*seg_idx, t.num_blocks()))
+                                .collect(),
+                        )
                     } else {
-                        None
+                        CompactTableZoneMaps::None
                     };
                     return Ok(Some((
                         name,
@@ -6175,8 +6153,11 @@ impl PackedStorage {
             if block_offsets.is_empty() {
                 return Ok(None);
             }
-            let zm_opt =
-                (want_zm && zonemaps.len() == block_offsets.len()).then(|| zonemaps.finish());
+            let zm_out = if want_zm && zonemaps.len() == block_offsets.len() {
+                CompactTableZoneMaps::Encoded(zonemaps.finish_encoded())
+            } else {
+                CompactTableZoneMaps::None
+            };
             Ok(Some((
                 name,
                 TableSegment::from_key_index(
@@ -6187,7 +6168,7 @@ impl PackedStorage {
                     live_count,
                     false,
                 ),
-                zm_opt,
+                zm_out,
             )))
         };
 
@@ -6213,12 +6194,12 @@ impl PackedStorage {
         };
 
         let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(work_items.len());
-        let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
+        let mut compact_zms: HashMap<String, CompactTableZoneMaps> = HashMap::new();
         if workers > 1 {
             // Ascending by est_bytes so `.pop()` dispatches the largest tables first (LPT).
             work_items.sort_by_key(|(b, _, _)| *b);
             let queue = Mutex::new(work_items);
-            let results: Vec<Vec<(String, TableSegment, Option<FlatTableZoneMaps>)>> =
+            let results: Vec<Vec<(String, TableSegment, CompactTableZoneMaps)>> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers);
                     for _ in 0..workers {
@@ -6251,8 +6232,8 @@ impl PackedStorage {
                 })?;
             for local in results {
                 for (k, v, zm) in local {
-                    if let Some(z) = zm {
-                        pending_zms.insert(k.clone(), z);
+                    if !matches!(zm, CompactTableZoneMaps::None) {
+                        compact_zms.insert(k.clone(), zm);
                     }
                     table_map.insert(k, v);
                 }
@@ -6260,8 +6241,8 @@ impl PackedStorage {
         } else {
             for (_, name, tbl_segs) in work_items {
                 if let Some((k, v, zm)) = compact_one_table(name, tbl_segs)? {
-                    if let Some(z) = zm {
-                        pending_zms.insert(k.clone(), z);
+                    if !matches!(zm, CompactTableZoneMaps::None) {
+                        compact_zms.insert(k.clone(), zm);
                     }
                     table_map.insert(k, v);
                 }
@@ -6274,7 +6255,75 @@ impl PackedStorage {
         let next_segments: Vec<Arc<Segment>> = if table_map.is_empty() {
             Vec::new()
         } else {
-            let mut seg = Segment::with_pending_zonemaps(1, table_map, pending_zms);
+            let mut seg = Segment::new(1, table_map);
+            let old_tbl_zm_count = old_segs.first().map_or(0, |s| {
+                s.tables
+                    .iter()
+                    .filter(|(n, t)| table_uses_zonemap(n) && !t.is_empty())
+                    .count()
+            });
+            let can_reseal_whole_zm = zm_enabled
+                && old_segs.len() == 1
+                && old_segs[0].out_of_line_zonemap_ref().is_some()
+                && old_tbl_zm_count > 0
+                && {
+                    let mut pass_count = 0usize;
+                    let mut all_match = true;
+                    for name in seg.tables.keys() {
+                        if !table_uses_zonemap(name) {
+                            continue;
+                        }
+                        match compact_zms.get(name) {
+                            Some(CompactTableZoneMaps::PassThrough(srcs))
+                                if srcs.len() == 1 && srcs[0].0 == 0 =>
+                            {
+                                pass_count += 1;
+                            }
+                            _ => {
+                                all_match = false;
+                                break;
+                            }
+                        }
+                    }
+                    all_match && pass_count == old_tbl_zm_count
+                };
+
+            if can_reseal_whole_zm {
+                // Single untouched out-of-line segment: re-seal compressed zone-map payload
+                // directly at `cursor` (0 decompress, 0 decode, 0 recompress!).
+                let (old_zm_off, old_zm_len) = old_segs[0]
+                    .out_of_line_zonemap_ref()
+                    .expect("verified out_of_line_zonemap_ref");
+                drop(compact_zms);
+                let zm_offset = cursor;
+                let zm_len = reseal_raw_record(
+                    &old_store,
+                    &dst_store,
+                    self.inner.cipher.as_ref(),
+                    old_zm_off,
+                    old_zm_len,
+                    zm_offset,
+                )?;
+                cursor = cursor
+                    .checked_add(u64::from(zm_len))
+                    .ok_or_else(|| HpqlError::Storage("segment zone-map offset overflow".into()))?;
+                seg.set_out_of_line_zonemaps(zm_offset, zm_len);
+            } else if zm_enabled && !compact_zms.is_empty() {
+                // Partial-edit, multi-segment, or legacy SEG_FOOTER_V2: read each referenced old
+                // segment's zone-map blob AT MOST ONCE on this single thread and splice raw wire
+                // slices into a ZM_V2 block with zero FlatTableZoneMaps decoding.
+                cursor = splice_and_write_compacted_zonemaps(
+                    &old_store,
+                    &dst_store,
+                    self.inner.cipher.as_ref(),
+                    &old_segs,
+                    &mut seg,
+                    compact_zms,
+                    cursor,
+                )?;
+            } else {
+                drop(compact_zms);
+            }
             cursor =
                 write_segment_footer(&dst_store, self.inner.cipher.as_ref(), cursor, &mut seg)?;
             vec![Arc::new(seg)]
@@ -7048,6 +7097,233 @@ fn read_unsealed_record(
     unseal_raw(&sealed, offset, cipher)
 }
 
+enum CompactTableZoneMaps {
+    None,
+    Encoded(Vec<u8>),
+    /// Untouched pass-through table referencing `(old_seg_idx, expected_blocks)` slices
+    /// in sorted disjoint order.
+    PassThrough(Vec<(usize, usize)>),
+}
+
+/// Copies a sealed metadata record from `(old_store, old_offset, old_len)` to
+/// `(dst_store, new_offset)` by verifying its CRC32C / AEAD tag and re-sealing the already-
+/// compressed `(flag, body)` at `new_offset` — zero LZ4 decompression and zero recompression.
+fn reseal_raw_record(
+    old_store: &BackingStore,
+    dst_store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    old_offset: u64,
+    old_len: u32,
+    new_offset: u64,
+) -> Result<u32, HpqlError> {
+    let file_len = old_store
+        .len()
+        .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
+    let end = old_offset
+        .checked_add(u64::from(old_len))
+        .ok_or_else(|| HpqlError::Corrupt("record pointer offset overflow".into()))?;
+    if old_offset < DATA_START_OFFSET || end > file_len {
+        return Err(HpqlError::Corrupt("record pointer out of bounds".into()));
+    }
+    let mut sealed = vec![0u8; old_len as usize];
+    old_store
+        .read_exact_at(old_offset, &mut sealed)
+        .map_err(|e| HpqlError::Storage(format!("failed to read record at {old_offset}: {e}")))?;
+    let resealed = if let Some(c) = cipher {
+        let plain = c.decrypt_page(old_offset, &sealed)?;
+        if plain.is_empty() {
+            return Err(HpqlError::Corrupt("empty encrypted record".into()));
+        }
+        drop(sealed);
+        c.encrypt_page(new_offset, &plain)?
+    } else {
+        if sealed.len() < 5 {
+            return Err(HpqlError::Corrupt("truncated record".into()));
+        }
+        let flag = sealed[0];
+        let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
+        let body = &sealed[5..];
+        let mut old_crc = crc32fast::Hasher::new();
+        old_crc.update(&[flag]);
+        old_crc.update(&old_offset.to_le_bytes());
+        old_crc.update(body);
+        if old_crc.finalize() != expected_crc {
+            return Err(HpqlError::Corrupt(format!(
+                "record checksum mismatch at offset {old_offset} (corruption detected)"
+            )));
+        }
+        let mut new_crc = crc32fast::Hasher::new();
+        new_crc.update(&[flag]);
+        new_crc.update(&new_offset.to_le_bytes());
+        new_crc.update(body);
+        sealed[1..5].copy_from_slice(&new_crc.finalize().to_le_bytes());
+        sealed
+    };
+    let new_len = u32::try_from(resealed.len())
+        .map_err(|_| HpqlError::Storage("resealed record exceeds 4 GiB".into()))?;
+    dst_store
+        .write_all_at(new_offset, &resealed)
+        .map_err(|e| HpqlError::Storage(format!("resealed record write failed: {e}")))?;
+    Ok(new_len)
+}
+
+#[allow(clippy::too_many_lines)]
+fn splice_and_write_compacted_zonemaps(
+    old_store: &BackingStore,
+    dst_store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    old_segs: &[Arc<Segment>],
+    seg: &mut Segment,
+    compact_zms: HashMap<String, CompactTableZoneMaps>,
+    cursor: u64,
+) -> Result<u64, HpqlError> {
+    enum ZmPayload<'a> {
+        Single(&'a [u8]),
+        Concat {
+            total_blocks: usize,
+            bodies: Vec<&'a [u8]>,
+        },
+    }
+
+    let mut old_zm_blobs: Vec<Option<Vec<u8>>> = vec![None; old_segs.len()];
+    for zm in compact_zms.values() {
+        if let CompactTableZoneMaps::PassThrough(srcs) = zm {
+            for &(seg_idx, _) in srcs {
+                if old_zm_blobs[seg_idx].is_none() && old_segs[seg_idx].has_zonemaps() {
+                    old_zm_blobs[seg_idx] =
+                        old_segs[seg_idx].load_raw_zonemaps_blob(|off, len| {
+                            read_unsealed_record(old_store, cipher, off, len)
+                        })?;
+                }
+            }
+        }
+    }
+
+    let mut old_zm_indexes: Vec<Option<HashMap<&str, &[u8]>>> =
+        Vec::with_capacity(old_zm_blobs.len());
+    for blob_opt in &old_zm_blobs {
+        match blob_opt {
+            Some(blob) => old_zm_indexes.push(Some(index_segment_zonemaps(blob)?)),
+            None => old_zm_indexes.push(None),
+        }
+    }
+
+    let mut entries: Vec<(&str, ZmPayload<'_>)> = Vec::with_capacity(compact_zms.len());
+    let mut est_bytes: usize = 8;
+    for (name, zm) in &compact_zms {
+        let expected_total = seg.tables.get(name).map_or(0, TableSegment::num_blocks);
+        if expected_total == 0 {
+            continue;
+        }
+        match zm {
+            CompactTableZoneMaps::None => {}
+            CompactTableZoneMaps::Encoded(bytes) => {
+                if decode_varint(bytes).is_some_and(|(n, _)| n == expected_total) {
+                    est_bytes += 12 + name.len() + bytes.len();
+                    entries.push((name.as_str(), ZmPayload::Single(bytes.as_slice())));
+                }
+            }
+            CompactTableZoneMaps::PassThrough(srcs) if srcs.len() == 1 => {
+                let (seg_idx, expected_blocks) = srcs[0];
+                if expected_blocks == expected_total
+                    && let Some(idx) = old_zm_indexes[seg_idx].as_ref()
+                    && let Some(&slice) = idx.get(name.as_str())
+                    && decode_varint(slice).is_some_and(|(n, _)| n == expected_blocks)
+                {
+                    est_bytes += 12 + name.len() + slice.len();
+                    entries.push((name.as_str(), ZmPayload::Single(slice)));
+                }
+            }
+            CompactTableZoneMaps::PassThrough(srcs) => {
+                let mut total_blocks = 0usize;
+                let mut bodies: Vec<&[u8]> = Vec::with_capacity(srcs.len());
+                let mut body_bytes = 0usize;
+                let mut ok = !srcs.is_empty();
+                for &(seg_idx, expected_blocks) in srcs {
+                    let Some(idx) = old_zm_indexes[seg_idx].as_ref() else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(&slice) = idx.get(name.as_str()) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some((n, body)) = decode_varint(slice) else {
+                        ok = false;
+                        break;
+                    };
+                    if n != expected_blocks {
+                        ok = false;
+                        break;
+                    }
+                    total_blocks += n;
+                    body_bytes += body.len();
+                    bodies.push(body);
+                }
+                if ok && total_blocks == expected_total {
+                    est_bytes += 22 + name.len() + body_bytes;
+                    entries.push((
+                        name.as_str(),
+                        ZmPayload::Concat {
+                            total_blocks,
+                            bodies,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(cursor);
+    }
+
+    let mut zm_raw = Vec::with_capacity(est_bytes);
+    zm_raw.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
+    encode_varint(entries.len(), &mut zm_raw);
+    let mut count_hdr = Vec::with_capacity(10);
+    for (name, payload) in entries {
+        encode_varint(name.len(), &mut zm_raw);
+        zm_raw.extend_from_slice(name.as_bytes());
+        match payload {
+            ZmPayload::Single(slice) => {
+                encode_varint(slice.len(), &mut zm_raw);
+                zm_raw.extend_from_slice(slice);
+            }
+            ZmPayload::Concat {
+                total_blocks,
+                bodies,
+            } => {
+                count_hdr.clear();
+                encode_varint(total_blocks, &mut count_hdr);
+                let body_sum: usize = bodies.iter().map(|b| b.len()).sum();
+                encode_varint(count_hdr.len() + body_sum, &mut zm_raw);
+                zm_raw.extend_from_slice(&count_hdr);
+                for body in bodies {
+                    zm_raw.extend_from_slice(body);
+                }
+            }
+        }
+    }
+    drop(old_zm_indexes);
+    drop(old_zm_blobs);
+    drop(compact_zms);
+
+    let zm_sealed = seal_metadata_block(&zm_raw, cursor, cipher)?;
+    drop(zm_raw);
+    let zm_len = u32::try_from(zm_sealed.len())
+        .map_err(|_| HpqlError::Storage("segment zone maps exceed 4 GiB".into()))?;
+    dst_store
+        .write_all_at(cursor, &zm_sealed)
+        .map_err(|e| HpqlError::Storage(format!("segment zone-map write failed: {e}")))?;
+    let zm_offset = cursor;
+    let next_cursor = cursor
+        .checked_add(u64::from(zm_len))
+        .ok_or_else(|| HpqlError::Storage("segment zone-map offset overflow".into()))?;
+    seg.set_out_of_line_zonemaps(zm_offset, zm_len);
+    Ok(next_cursor)
+}
+
 fn write_segment_footer(
     store: &BackingStore,
     cipher: Option<&PageCipher>,
@@ -7059,8 +7335,10 @@ fn write_segment_footer(
     }
     let mut cursor = start_offset;
     let zm_ref = if let Some(pending) = seg.take_pending_zonemaps() {
-        let zm_raw = encode_segment_zonemaps(&pending);
+        let zm_raw = encode_segment_zonemaps_raw(&pending);
+        drop(pending);
         let zm_sealed = seal_metadata_block(&zm_raw, cursor, cipher)?;
+        drop(zm_raw);
         let zm_len = u32::try_from(zm_sealed.len())
             .map_err(|_| HpqlError::Storage("segment zone maps exceed 4 GiB".into()))?;
         store
@@ -7073,7 +7351,7 @@ fn write_segment_footer(
         seg.set_out_of_line_zonemaps(zm_offset, zm_len);
         Some((zm_offset, zm_len))
     } else {
-        None
+        seg.out_of_line_zonemap_ref()
     };
 
     let footer_offset = cursor;
@@ -8457,11 +8735,19 @@ mod tests {
             let zm_len = u32::from_le_bytes(v3_raw[v3_raw.len() - 4..].try_into().unwrap());
             let zm_raw = read_unsealed_record(&bs, None, zm_off, zm_len)?;
 
-            // Authentic v0.8.0 SEG_FOOTER_V2 layout: "\xffS2" + [seg_id:8B][tables_v2] + [inline_zonemaps]
-            let mut v2_raw = Vec::with_capacity(v3_raw.len() - 12 + zm_raw.len());
+            // Authentic v0.8.0 SEG_FOOTER_V2 layout: "\xffS2" + [seg_id:8B][tables_v2] + [ZM_V1 inline]
+            let zm_slices = index_segment_zonemaps(&zm_raw)?;
+            let mut zm_v1 = Vec::new();
+            encode_varint(zm_slices.len(), &mut zm_v1);
+            for (tbl_name, payload) in zm_slices {
+                encode_varint(tbl_name.len(), &mut zm_v1);
+                zm_v1.extend_from_slice(tbl_name.as_bytes());
+                zm_v1.extend_from_slice(payload);
+            }
+            let mut v2_raw = Vec::with_capacity(v3_raw.len() - 12 + zm_v1.len());
             v2_raw.extend_from_slice(b"\xffS2");
             v2_raw.extend_from_slice(&v3_raw[3..v3_raw.len() - 12]);
-            v2_raw.extend_from_slice(&zm_raw);
+            v2_raw.extend_from_slice(&zm_v1);
 
             let v2_off = wal_end;
             let v2_sealed = seal_metadata_block(&v2_raw, v2_off, None)?;
@@ -8630,6 +8916,510 @@ mod tests {
         )?;
         assert_eq!(count, 1);
         assert_eq!(stats.blocks_skipped, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compact_in_place_multi_table_raw_reseal_partial_edit_disjoint_splice_and_per_table_lazy_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("multi_tbl_parallel_zm.hpqldb");
+
+        // Deterministic incompressible ASCII payload (~1.5 KiB/row * 320 rows * 10 tables >= 4.5 MiB)
+        // so `compact_in_place()` exceeds the 4 MiB threshold and runs across parallel workers.
+        let make_table_rows = |tbl_idx: usize, start: i64, count: i64| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut state =
+                0x9E37_79B9_7F4A_7C15_u64 ^ ((tbl_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let mut payload = vec![0u8; 1_536];
+            (start..start + count)
+                .map(|i| {
+                    for b in &mut payload {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        *b = b'!' + ((state & 0x3f) as u8);
+                    }
+                    let tag = std::str::from_utf8(&payload).expect("ascii");
+                    (format!("k_{i:06}").into_bytes(), encode_test_zm_row(i, tag))
+                })
+                .collect()
+        };
+
+        let table_names: Vec<String> = (0..10).map(|t| format!(":tbl:default:mt_{t}")).collect();
+        let initial_tables: Vec<(String, KvPairs)> = table_names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.clone(), make_table_rows(idx, 0, 320)))
+            .collect();
+
+        let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, true)?;
+        store.bulk_put_sorted(initial_tables)?;
+
+        // Confirm sealed volume >= 4 MiB (ensuring multi-worker parallel compaction triggers)
+        // and out-of-line zone-map payload uses length-prefixed ZM_V2 (`\x00Z2`).
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert_eq!(guard.segments.len(), 1);
+            let seg = &guard.segments[0];
+            assert!(
+                seg.data_bytes >= 4 * 1024 * 1024,
+                "expected >= 4 MiB sealed data to exercise parallel workers, got {}",
+                seg.data_bytes
+            );
+            assert!(seg.has_zonemaps());
+            assert!(!seg.is_zonemaps_loaded());
+            assert_eq!(seg.loaded_zonemap_table_count(), 0);
+            let (zm_off, zm_len) = seg.out_of_line_zonemap_ref().expect("OutOfLine ZM");
+            let zm_raw = read_unsealed_record(&guard.store, None, zm_off, zm_len)?;
+            assert!(
+                zm_raw.starts_with(ZONEMAP_BLOCK_V2_MAGIC),
+                "fresh out-of-line zone maps must use length-prefixed ZM_V2"
+            );
+        }
+
+        // Helper to run a pruned scan on a single table and return `(hits, blocks_skipped)`.
+        let scan_range =
+            |db: &PackedStorage, tbl: &str, lo: i64, hi: i64| -> Result<(usize, u64), HpqlError> {
+                let mut hits = 0usize;
+                let stats = db.walk_rows_pruned(
+                    RowScan {
+                        data: tbl,
+                        index: None,
+                        reverse: false,
+                    },
+                    &ZonePredicate::IntRange {
+                        col: 0,
+                        lo: Some((lo, true)),
+                        hi: Some((hi, true)),
+                    },
+                    &mut |_k, raw| {
+                        let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                        if (lo..=hi).contains(&id) {
+                            hits += 1;
+                        }
+                        Ok(true)
+                    },
+                )?;
+                Ok((hits, stats.blocks_skipped))
+            };
+
+        // 1. Per-table lazy decode: scanning 1 of 10 tables loads ONLY that 1 table (not 10!).
+        let ro_before = PackedStorage::open_unencrypted_read_only(&path, 1 << 20)?;
+        let (hits_t3, skip_t3_before) = scan_range(&ro_before, &table_names[3], 150, 159)?;
+        assert_eq!(hits_t3, 10);
+        assert!(skip_t3_before > 0);
+        {
+            let guard = ro_before.inner.state.read().unwrap();
+            assert_eq!(
+                guard.segments[0].loaded_zonemap_table_count(),
+                1,
+                "pruned scan of 1 table must decode ONLY that 1 table (leaving other 9 at 0 bytes)"
+            );
+        }
+        let (hits_t9, skip_t9_before) = scan_range(&ro_before, &table_names[9], 290, 299)?;
+        assert_eq!(hits_t9, 10);
+        assert!(skip_t9_before > 0);
+        {
+            let guard = ro_before.inner.state.read().unwrap();
+            assert_eq!(guard.segments[0].loaded_zonemap_table_count(), 2);
+        }
+        drop(ro_before);
+
+        // 2. Fast Path A: Whole-segment pass-through `compact_in_place` across parallel workers
+        //    must raw-reseal the out-of-line ZM block with 0 decode and 0 pinned RAM.
+        let _ = store.compact_in_place()?;
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert_eq!(guard.segments.len(), 1);
+            let seg = &guard.segments[0];
+            assert!(seg.has_zonemaps());
+            assert!(!seg.is_zonemaps_loaded());
+            assert_eq!(seg.loaded_zonemap_table_count(), 0);
+        }
+        let (hits_t3_after, skip_t3_after) = scan_range(&store, &table_names[3], 150, 159)?;
+        assert_eq!(hits_t3_after, 10);
+        assert_eq!(skip_t3_after, skip_t3_before);
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert_eq!(guard.segments[0].loaded_zonemap_table_count(), 1);
+        }
+        // Top-N block reordering also continues to work identically after raw re-seal.
+        let top_ids = std::cell::RefCell::new(Vec::<i64>::new());
+        let top_stats = store.walk_rows_top_n_ordered(
+            RowScan {
+                data: &table_names[9],
+                index: None,
+                reverse: false,
+            },
+            0,
+            true,
+            None,
+            &mut |zm| {
+                let ids = top_ids.borrow();
+                if ids.len() < 5 {
+                    return false;
+                }
+                let kth = *ids.iter().min().unwrap();
+                zm.col(0).is_some_and(
+                    |c| matches!(c.bounds(), ColZoneBounds::Int { max, .. } if max <= kth),
+                )
+            },
+            &mut |_k, raw| {
+                let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                let mut ids = top_ids.borrow_mut();
+                ids.push(id);
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+                ids.truncate(5);
+                Ok(true)
+            },
+        )?;
+        assert_eq!(*top_ids.borrow(), vec![319, 318, 317, 316, 315]);
+        assert!(top_stats.blocks_skipped > 0);
+
+        // 3. Fast Path B (partial edit + full table deletion):
+        //    Edit t1 & t7 via WAL, delete all rows of t8, leave 7 tables untouched pass-through!
+        let mut ops = Vec::new();
+        ops.push(BatchOp::Put {
+            table: table_names[1].clone(),
+            key: b"k_000500".to_vec(),
+            value: encode_test_zm_row(500, "edited_t1_row"),
+        });
+        ops.push(BatchOp::Delete {
+            table: table_names[1].clone(),
+            key: b"k_000000".to_vec(),
+        });
+        ops.push(BatchOp::Put {
+            table: table_names[7].clone(),
+            key: b"k_000600".to_vec(),
+            value: encode_test_zm_row(600, "edited_t7_row"),
+        });
+        for i in 0..320_i64 {
+            ops.push(BatchOp::Delete {
+                table: table_names[8].clone(),
+                key: format!("k_{i:06}").into_bytes(),
+            });
+        }
+        let mut tx = store.begin_transaction()?;
+        tx.stage(ops)?;
+        store.commit(tx)?;
+
+        let _ = store.compact_in_place()?;
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert_eq!(guard.segments.len(), 1);
+            let seg = &guard.segments[0];
+            assert!(seg.has_zonemaps());
+            assert!(!seg.is_zonemaps_loaded());
+            assert_eq!(seg.loaded_zonemap_table_count(), 0);
+            assert!(!seg.tables.contains_key(&table_names[8]));
+        }
+        // Verify untouched pass-through tables AND edited merged tables all prune accurately!
+        let (h0, s0) = scan_range(&store, &table_names[0], 100, 109)?;
+        assert_eq!(h0, 10);
+        assert!(s0 > 0);
+        let (h1, s1) = scan_range(&store, &table_names[1], 500, 500)?;
+        assert_eq!(h1, 1);
+        assert!(s1 > 0);
+        let (h7, s7) = scan_range(&store, &table_names[7], 600, 600)?;
+        assert_eq!(h7, 1);
+        assert!(s7 > 0);
+        let (h9, s9) = scan_range(&store, &table_names[9], 290, 299)?;
+        assert_eq!(h9, 10);
+        assert_eq!(s9, skip_t9_before);
+
+        // 4. Fast Path B (multi-segment disjoint pass-through wire concatenation):
+        //    Append strictly higher disjoint keys for t0 & t2, then compact_in_place().
+        store.bulk_put_sorted(vec![
+            (table_names[0].clone(), make_table_rows(0, 1_000, 160)),
+            (table_names[2].clone(), make_table_rows(2, 1_000, 160)),
+        ])?;
+        let _ = store.compact_in_place()?;
+        {
+            let guard = store.inner.state.read().unwrap();
+            assert_eq!(guard.segments.len(), 1);
+            assert!(guard.segments[0].has_zonemaps());
+            assert!(!guard.segments[0].is_zonemaps_loaded());
+        }
+        // Both lower-segment range and upper-segment range must hit and prune cleanly!
+        let (lo_hits_t0, lo_skip_t0) = scan_range(&store, &table_names[0], 50, 59)?;
+        assert_eq!(lo_hits_t0, 10);
+        assert!(lo_skip_t0 > 0);
+        let (hi_hits_t0, hi_skip_t0) = scan_range(&store, &table_names[0], 1_100, 1_109)?;
+        assert_eq!(hi_hits_t0, 10);
+        assert!(hi_skip_t0 > 0);
+        let (hi_hits_t2, hi_skip_t2) = scan_range(&store, &table_names[2], 1_050, 1_059)?;
+        assert_eq!(hi_hits_t2, 10);
+        assert!(hi_skip_t2 > 0);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compact_in_place_compat_with_v081_zm_v1_v080_multi_table_v2_and_encrypted_reseal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let t_a = ":tbl:default:alpha";
+        let t_b = ":tbl:default:beta";
+        let t_c = ":tbl:default:gamma";
+        let make_rows = |start: i64, count: i64| -> Vec<(Vec<u8>, Vec<u8>)> {
+            (start..start + count)
+                .map(|i| {
+                    (
+                        format!("k_{i:06}").into_bytes(),
+                        encode_test_zm_row(i, &format!("val_{i:06}_padding_0123456789abcdef")),
+                    )
+                })
+                .collect()
+        };
+
+        // --- Part 1: Legacy v0.8.1/v0.8.2 SEG_FOOTER_V3 + ZM_V1 multi-table file ---
+        let v081_path = dir.path().join("legacy_v081_zmv1.hpqldb");
+        {
+            let store =
+                PackedStorage::open_unencrypted(&v081_path, 1 << 20, Durability::Normal, true)?;
+            store.bulk_put_sorted(vec![
+                (t_a.to_owned(), make_rows(0, 600)),
+                (t_b.to_owned(), make_rows(0, 600)),
+                (t_c.to_owned(), make_rows(0, 600)),
+            ])?;
+            let (db_id, cur_slot, cur_gen, next_seg_id, wal_end, cur_seq, seg_id, f_off, f_len) = {
+                let g = store.inner.state.read().unwrap();
+                let seg = &g.segments[0];
+                (
+                    g.db_id,
+                    g.active_slot,
+                    g.generation,
+                    g.next_seg_id,
+                    g.wal_end,
+                    store.inner.commit_seq.load(Ordering::Acquire),
+                    seg.id,
+                    seg.footer_offset,
+                    seg.footer_len,
+                )
+            };
+            drop(store);
+
+            // Rewrite out-of-line zone-map block into authentic v0.8.1/v0.8.2 ZM_V1 format.
+            let file = OpenOptions::new().read(true).write(true).open(&v081_path)?;
+            let bs = BackingStore::File {
+                file,
+                #[cfg(not(unix))]
+                io_mu: Mutex::new(()),
+            };
+            let v3_raw = read_unsealed_record(&bs, None, f_off, f_len)?;
+            let zm_off = u64::from_le_bytes(
+                v3_raw[v3_raw.len() - 12..v3_raw.len() - 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let zm_len = u32::from_le_bytes(v3_raw[v3_raw.len() - 4..].try_into().unwrap());
+            let zm_v2_raw = read_unsealed_record(&bs, None, zm_off, zm_len)?;
+            assert!(zm_v2_raw.starts_with(ZONEMAP_BLOCK_V2_MAGIC));
+
+            let slices = index_segment_zonemaps(&zm_v2_raw)?;
+            let mut zm_v1 = Vec::new();
+            encode_varint(slices.len(), &mut zm_v1);
+            for (name, payload) in slices {
+                encode_varint(name.len(), &mut zm_v1);
+                zm_v1.extend_from_slice(name.as_bytes());
+                zm_v1.extend_from_slice(payload);
+            }
+            assert!(!zm_v1.starts_with(ZONEMAP_BLOCK_V2_MAGIC));
+
+            let new_zm_off = wal_end;
+            let new_zm_sealed = seal_metadata_block(&zm_v1, new_zm_off, None)?;
+            let new_zm_len = u32::try_from(new_zm_sealed.len()).unwrap();
+            bs.write_all_at(new_zm_off, &new_zm_sealed)?;
+
+            let mut new_v3_raw = v3_raw[..v3_raw.len() - 12].to_vec();
+            new_v3_raw.extend_from_slice(&new_zm_off.to_le_bytes());
+            new_v3_raw.extend_from_slice(&new_zm_len.to_le_bytes());
+            let new_f_off = new_zm_off + u64::from(new_zm_len);
+            let new_f_sealed = seal_metadata_block(&new_v3_raw, new_f_off, None)?;
+            let new_f_len = u32::try_from(new_f_sealed.len()).unwrap();
+            bs.write_all_at(new_f_off, &new_f_sealed)?;
+
+            let manifest_off = new_f_off + u64::from(new_f_len);
+            let mut manifest_raw = Vec::new();
+            manifest_raw.extend_from_slice(b"\xffM3");
+            encode_varint(1, &mut manifest_raw);
+            manifest_raw.extend_from_slice(&seg_id.to_le_bytes());
+            manifest_raw.extend_from_slice(&new_f_off.to_le_bytes());
+            manifest_raw.extend_from_slice(&new_f_len.to_le_bytes());
+            let manifest_sealed = seal_metadata_block(&manifest_raw, manifest_off, None)?;
+            let manifest_len = u32::try_from(manifest_sealed.len()).unwrap();
+            bs.write_all_at(manifest_off, &manifest_sealed)?;
+
+            let new_end = manifest_off + u64::from(manifest_len);
+            let next_slot = cur_slot ^ 1;
+            let sb = Superblock {
+                generation: cur_gen + 1,
+                manifest_offset: manifest_off,
+                manifest_len,
+                next_seg_id,
+                data_end: new_end,
+                wal_start: new_end,
+                commit_seq: cur_seq,
+            };
+            let sb_sealed = seal_superblock(&sb, &db_id, next_slot, None)?;
+            bs.write_all_at(slot_offset(next_slot), &sb_sealed)?;
+        }
+
+        let db = PackedStorage::open_unencrypted(&v081_path, 1 << 20, Durability::Normal, false)?;
+        {
+            let g = db.inner.state.read().unwrap();
+            assert!(!g.segments[0].is_zonemaps_loaded());
+        }
+        // Single-table pruned scan on ZM_V1 loads ONLY that 1 table (not all 3!).
+        let mut hits = 0usize;
+        let stats = db.walk_rows_pruned(
+            RowScan {
+                data: t_b,
+                index: None,
+                reverse: false,
+            },
+            &ZonePredicate::IntRange {
+                col: 0,
+                lo: Some((250, true)),
+                hi: Some((259, true)),
+            },
+            &mut |_k, raw| {
+                let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                if (250..=259).contains(&id) {
+                    hits += 1;
+                }
+                Ok(true)
+            },
+        )?;
+        assert_eq!(hits, 10);
+        assert!(stats.blocks_skipped > 0);
+        {
+            let g = db.inner.state.read().unwrap();
+            assert_eq!(g.segments[0].loaded_zonemap_table_count(), 1);
+        }
+        // Pass-through compaction (Fast Path A) preserves ZM_V1 cleanly with 0 loaded RAM.
+        let _ = db.compact_in_place()?;
+        {
+            let g = db.inner.state.read().unwrap();
+            assert!(!g.segments[0].is_zonemaps_loaded());
+        }
+        // Partial-edit compaction (Fast Path B) upgrades ZM_V1 -> ZM_V2 cleanly!
+        let mut tx = db.begin_transaction()?;
+        tx.stage(vec![BatchOp::Put {
+            table: t_a.to_owned(),
+            key: b"k_000999".to_vec(),
+            value: encode_test_zm_row(999, "upgrade_trigger"),
+        }])?;
+        db.commit(tx)?;
+        let _ = db.compact_in_place()?;
+        {
+            let g = db.inner.state.read().unwrap();
+            let seg = &g.segments[0];
+            assert!(!seg.is_zonemaps_loaded());
+            let (zm_off, zm_len) = seg.out_of_line_zonemap_ref().expect("OutOfLine ZM");
+            let zm_raw = read_unsealed_record(&g.store, None, zm_off, zm_len)?;
+            assert!(zm_raw.starts_with(ZONEMAP_BLOCK_V2_MAGIC));
+        }
+
+        // --- Part 2: Encrypted whole-segment raw re-seal (Fast Path A) + partial edit (Fast Path B) ---
+        let enc_path = dir.path().join("enc_reseal_zm.hpqldb");
+        let key = MasterKey::from_bytes([0xA5; 32]);
+        {
+            let enc =
+                PackedStorage::open_encrypted(&enc_path, &key, 1 << 20, Durability::Normal, true)?;
+            enc.bulk_put_sorted(vec![
+                (t_a.to_owned(), make_rows(0, 600)),
+                (t_b.to_owned(), make_rows(0, 600)),
+            ])?;
+            // Fast Path A: encrypted whole-segment raw re-seal (AEAD re-encrypt at new offset).
+            let _ = enc.compact_in_place()?;
+            {
+                let g = enc.inner.state.read().unwrap();
+                assert!(!g.segments[0].is_zonemaps_loaded());
+            }
+            let mut enc_hits = 0usize;
+            let enc_stats = enc.walk_rows_pruned(
+                RowScan {
+                    data: t_b,
+                    index: None,
+                    reverse: false,
+                },
+                &ZonePredicate::IntRange {
+                    col: 0,
+                    lo: Some((400, true)),
+                    hi: Some((409, true)),
+                },
+                &mut |_k, raw| {
+                    let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    if (400..=409).contains(&id) {
+                        enc_hits += 1;
+                    }
+                    Ok(true)
+                },
+            )?;
+            assert_eq!(enc_hits, 10);
+            assert!(enc_stats.blocks_skipped > 0);
+            {
+                let g = enc.inner.state.read().unwrap();
+                assert_eq!(g.segments[0].loaded_zonemap_table_count(), 1);
+            }
+
+            // Fast Path B: encrypted partial-edit splice.
+            let mut tx = enc.begin_transaction()?;
+            tx.stage(vec![BatchOp::Put {
+                table: t_a.to_owned(),
+                key: b"k_000888".to_vec(),
+                value: encode_test_zm_row(888, "enc_edit"),
+            }])?;
+            enc.commit(tx)?;
+            let _ = enc.compact_in_place()?;
+        }
+        let enc_ro = PackedStorage::open_encrypted_read_only(&enc_path, &key, 1 << 20)?;
+        {
+            let g = enc_ro.inner.state.read().unwrap();
+            assert!(!g.segments[0].is_zonemaps_loaded());
+        }
+        let mut h_a = 0usize;
+        let s_a = enc_ro.walk_rows_pruned(
+            RowScan {
+                data: t_a,
+                index: None,
+                reverse: false,
+            },
+            &ZonePredicate::int_eq(0, 888),
+            &mut |_k, raw| {
+                let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                if id == 888 {
+                    h_a += 1;
+                }
+                Ok(true)
+            },
+        )?;
+        assert_eq!(h_a, 1);
+        assert!(s_a.blocks_skipped > 0);
+        let mut h_b = 0usize;
+        let s_b = enc_ro.walk_rows_pruned(
+            RowScan {
+                data: t_b,
+                index: None,
+                reverse: false,
+            },
+            &ZonePredicate::IntRange {
+                col: 0,
+                lo: Some((100, true)),
+                hi: Some((109, true)),
+            },
+            &mut |_k, raw| {
+                let id = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                if (100..=109).contains(&id) {
+                    h_b += 1;
+                }
+                Ok(true)
+            },
+        )?;
+        assert_eq!(h_b, 10);
+        assert!(s_b.blocks_skipped > 0);
         Ok(())
     }
 }
