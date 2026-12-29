@@ -151,6 +151,7 @@ impl ResolvedBackendMode {
 
 /// Builder for opening an embedded [`Database`].
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct OpenOptions {
     encryption: Encryption,
     cache_bytes: usize,
@@ -161,6 +162,7 @@ pub struct OpenOptions {
     create_if_missing: bool,
     read_only: bool,
     auto_compact_segments: Option<usize>,
+    zone_maps: bool,
 }
 
 impl Default for OpenOptions {
@@ -190,6 +192,7 @@ impl OpenOptions {
             create_if_missing: true,
             read_only: false,
             auto_compact_segments: None,
+            zone_maps: true,
         }
     }
 
@@ -293,6 +296,19 @@ impl OpenOptions {
         self
     }
 
+    /// Controls whether newly written and compacted table segments build out-of-line
+    /// per-block column zone maps (default: `true`).
+    ///
+    /// Zone maps are loaded lazily on demand (0 idle RAM and 0 open latency until the first
+    /// unindexed filtered or Top-N scan). Strict-index applications that never run unindexed
+    /// table scans may set `zone_maps(false)` to also skip zone-map tracking during bulk
+    /// loads and compactions.
+    #[must_use]
+    pub const fn zone_maps(mut self, enabled: bool) -> Self {
+        self.zone_maps = enabled;
+        self
+    }
+
     /// Opens (or creates, when `create_if_missing` is true) a local database file at `path`.
     pub fn open(self, path: impl AsRef<Path>) -> Result<Database, HpqlError> {
         let path = path.as_ref().to_path_buf();
@@ -329,6 +345,7 @@ impl OpenOptions {
             self.create_if_missing,
             self.read_only,
             self.auto_compact_segments,
+            self.zone_maps,
         )
     }
 
@@ -344,6 +361,7 @@ impl OpenOptions {
             true,
             false,
             self.auto_compact_segments,
+            self.zone_maps,
         )
     }
 }
@@ -863,7 +881,7 @@ impl Database {
         Ok(Arc::new(store))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn open_resolved(
         mode: ResolvedBackendMode,
         cache_bytes: usize,
@@ -874,10 +892,12 @@ impl Database {
         create_if_missing: bool,
         read_only: bool,
         auto_compact_segments: Option<usize>,
+        zone_maps: bool,
     ) -> Result<Self, HpqlError> {
         let storage =
             Self::open_storage(&mode, cache_bytes, durability, create_if_missing, read_only)?;
         storage.set_auto_compact_segments(auto_compact_segments);
+        storage.set_zone_maps_enabled(zone_maps);
         let storage_dyn: Arc<dyn StorageEngine> = storage.clone();
         let mut engine = Engine::open(storage_dyn)?;
         engine.set_search_cache_bytes(search_cache_bytes);

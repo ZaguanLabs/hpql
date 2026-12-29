@@ -1572,18 +1572,25 @@ impl<'a> Parser<'a> {
     fn parse_get(&mut self) -> Result<GetQuery, HpqlError> {
         let mut first = self.parse_get_branch(true)?;
         let mut set_ops = Vec::new();
-        while self.eat_kw("UNION") {
-            let op = if self.eat_kw("ALL") {
+        while let Some(op) = if self.eat_kw("UNION") {
+            Some(if self.eat_kw("ALL") {
                 crate::ast::SetOpKind::UnionAll
             } else {
                 crate::ast::SetOpKind::Union
-            };
+            })
+        } else if self.eat_kw("EXCEPT") {
+            Some(crate::ast::SetOpKind::Except)
+        } else if self.eat_kw("INTERSECT") {
+            Some(crate::ast::SetOpKind::Intersect)
+        } else {
+            None
+        } {
             let branch = if self.eat_kind(&TokenKind::LParen) {
                 let inner = if self.eat_kw("WITH") {
                     self.nested(Self::parse_with_get)?
                 } else {
                     self.expect_kw("GET")?;
-                    self.nested(|p| p.parse_get_branch(true))?
+                    self.nested(Self::parse_get)?
                 };
                 self.expect_kind(&TokenKind::RParen)?;
                 inner
@@ -1840,6 +1847,8 @@ impl<'a> Parser<'a> {
                 | "FOR"
                 | "SELECT"
                 | "UNION"
+                | "EXCEPT"
+                | "INTERSECT"
                 | "USING"
         )
     }

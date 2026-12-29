@@ -166,54 +166,99 @@ impl BlockBuilder {
     }
 }
 
-/// Adaptive LZ4 / 4-byte-shuffled LZ4 block compression into reusable `comp_buf`
+/// Reusable compression scratch buffers eliminating per-block heap allocations during
+/// segment builds, flushes, and compactions.
+#[derive(Default)]
+pub(crate) struct CompressScratch {
+    comp: Vec<u8>,
+    shuf_in: Vec<u8>,
+    shuf_out: Vec<u8>,
+}
+
+impl CompressScratch {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            comp: Vec::with_capacity(cap),
+            shuf_in: Vec::new(),
+            shuf_out: Vec::new(),
+        }
+    }
+}
+
+/// Adaptive LZ4 / 4-byte-shuffled LZ4 block compression into reusable `scratch`
 /// (with 4-byte LE uncompressed size prefix).
 ///
-/// Only tests 4-byte lane transposition when `raw.len() >= 1024` AND plain LZ4 achieved
-/// `< 40%` reduction (typical of dense float/vector/numeric blocks), emitting
-/// `FLAG_SHUFFLE_LZ4` only when it shrinks plain LZ4 by at least 12%.
-pub(crate) fn compress_block_into<'a>(raw: &'a [u8], comp_buf: &'a mut Vec<u8>) -> (u8, &'a [u8]) {
+/// Only tests 4-byte lane transposition when `allow_shuffle` is `true` (data `:tbl:`
+/// blocks, never `:idx:`/`:fts:` prefix keys or footers), `raw.len() >= 1024`, AND plain
+/// LZ4 achieved `< 40%` reduction — emitting `FLAG_SHUFFLE_LZ4` only when it shrinks
+/// plain LZ4 by at least 12%, with zero per-block heap allocations.
+pub(crate) fn compress_block_into<'a>(
+    raw: &'a [u8],
+    scratch: &'a mut CompressScratch,
+    allow_shuffle: bool,
+) -> (u8, &'a [u8]) {
     let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-    comp_buf.resize(4 + max_out, 0);
+    scratch.comp.resize(4 + max_out, 0);
     let raw_len_u32 = u32::try_from(raw.len()).unwrap_or(u32::MAX);
-    comp_buf[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
-    let plain_total = lz4_flex::block::compress_into(raw, &mut comp_buf[4..])
+    scratch.comp[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
+    let plain_total = lz4_flex::block::compress_into(raw, &mut scratch.comp[4..])
         .ok()
         .map(|w| 4 + w)
         .filter(|&t| t < raw.len());
 
-    // Fast path: skip shuffle probe on small blocks or already-well-compressed text/index blocks.
-    let probe_shuffle = raw.len() >= 1024 && plain_total.is_none_or(|t| t * 10 > raw.len() * 6);
+    // Fast path: skip shuffle probe on non-data tables, small blocks, or already-compressed blocks.
+    let probe_shuffle =
+        allow_shuffle && raw.len() >= 1024 && plain_total.is_none_or(|t| t * 10 > raw.len() * 6);
     if probe_shuffle {
-        let shuffled = super::codec::byte_shuffle_4(raw);
-        let mut shuf_buf = vec![0u8; 4 + max_out];
-        shuf_buf[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
-        if let Ok(written) = lz4_flex::block::compress_into(&shuffled, &mut shuf_buf[4..]) {
+        super::codec::byte_shuffle_4_into(raw, &mut scratch.shuf_in);
+        scratch.shuf_out.resize(4 + max_out, 0);
+        scratch.shuf_out[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
+        if let Ok(written) =
+            lz4_flex::block::compress_into(&scratch.shuf_in, &mut scratch.shuf_out[4..])
+        {
             let shuf_total = 4 + written;
             let baseline = plain_total.unwrap_or(raw.len());
             if shuf_total < raw.len() && shuf_total * 100 <= baseline * 88 {
-                shuf_buf.truncate(shuf_total);
-                *comp_buf = shuf_buf;
-                return (FLAG_SHUFFLE_LZ4, comp_buf.as_slice());
+                scratch.shuf_out.truncate(shuf_total);
+                return (FLAG_SHUFFLE_LZ4, scratch.shuf_out.as_slice());
             }
         }
     }
 
     if let Some(total) = plain_total {
-        comp_buf.truncate(total);
-        return (FLAG_LZ4, comp_buf.as_slice());
+        scratch.comp.truncate(total);
+        return (FLAG_LZ4, scratch.comp.as_slice());
     }
     (0, raw)
 }
 
 /// Compresses and authenticates (CRC32C or XChaCha20-Poly1305 AEAD) a raw block payload.
+#[cfg(test)]
 pub(crate) fn seal_block(
     raw: &[u8],
     offset: u64,
     cipher: Option<&PageCipher>,
 ) -> Result<Vec<u8>, HpqlError> {
-    let mut comp_buf = Vec::new();
-    let (flag, body) = compress_block_into(raw, &mut comp_buf);
+    seal_block_with_options(raw, offset, cipher, true)
+}
+
+/// Plain-LZ4 (no shuffle probe) sealing for metadata footers and out-of-line zone-map blocks.
+pub(crate) fn seal_metadata_block(
+    raw: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+) -> Result<Vec<u8>, HpqlError> {
+    seal_block_with_options(raw, offset, cipher, false)
+}
+
+fn seal_block_with_options(
+    raw: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+    allow_shuffle: bool,
+) -> Result<Vec<u8>, HpqlError> {
+    let mut scratch = CompressScratch::default();
+    let (flag, body) = compress_block_into(raw, &mut scratch, allow_shuffle);
 
     if let Some(c) = cipher {
         let mut plain = Vec::with_capacity(1 + body.len());
@@ -1028,8 +1073,8 @@ mod tests {
         }
         let (_, raw) = builder.finish();
 
-        let mut comp_buf = Vec::new();
-        let (flag, comp) = compress_block_into(&raw, &mut comp_buf);
+        let mut scratch = CompressScratch::default();
+        let (flag, comp) = compress_block_into(&raw, &mut scratch, true);
         assert_eq!(
             flag, FLAG_SHUFFLE_LZ4,
             "expected adaptive 4-byte shuffle+LZ4 on float-heavy block"

@@ -93,6 +93,7 @@ pub(super) fn describe(plan: &AccessPlan) -> String {
         | AccessPlan::IndexMultiScan { index_name, .. } => {
             format!("INDEX_SCAN USING {index_name} + SCORE")
         }
+        AccessPlan::MultiIndexOr { .. } => "MULTI_INDEX_OR + SCORE".into(),
         _ => "VISIBLE_ROWS + SCORE".into(),
     }
 }

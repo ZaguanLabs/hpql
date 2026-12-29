@@ -1688,7 +1688,8 @@ impl Engine {
         Ok(local)
     }
 
-    /// Executes `GET ... UNION [ALL] GET ... [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+    /// Executes `GET ... (UNION [ALL] | EXCEPT | INTERSECT) GET ... [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn exec_set_ops(
         &self,
         session: &Session,
@@ -1712,7 +1713,7 @@ impl Engine {
             self.exec_get_with_context(session, &first, outer_row, params, allow_scan, ctes, None)?
         else {
             return Err(HpqlError::Storage(
-                "UNION branch did not return rows".into(),
+                "compound query branch did not return rows".into(),
             ));
         };
 
@@ -1732,25 +1733,85 @@ impl Engine {
             )?
             else {
                 return Err(HpqlError::Storage(
-                    "UNION branch did not return rows".into(),
+                    "compound query branch did not return rows".into(),
                 ));
             };
             if branch_cols.len() != columns.len() {
+                let op_name = match branch.op {
+                    SetOpKind::Union => "UNION",
+                    SetOpKind::UnionAll => "UNION ALL",
+                    SetOpKind::Except => "EXCEPT",
+                    SetOpKind::Intersect => "INTERSECT",
+                };
                 return Err(HpqlError::Syntax {
                     offset: 0,
                     message: format!(
-                        "UNION branch column count mismatch: expected {}, got {}",
+                        "{op_name} branch column count mismatch: expected {}, got {}",
                         columns.len(),
                         branch_cols.len()
                     ),
                 });
             }
-            for row in branch_rows {
-                charge_row_values(&row)?;
-                rows.push(row);
-            }
-            if branch.op == SetOpKind::Union {
-                deduplicate(&mut rows, None)?;
+            match branch.op {
+                SetOpKind::UnionAll => {
+                    for row in branch_rows {
+                        charge_row_values(&row)?;
+                        rows.push(row);
+                    }
+                }
+                SetOpKind::Union => {
+                    let mut seen: HashSet<PartitionKey> =
+                        HashSet::with_capacity(rows.len() + branch_rows.len());
+                    let mut out = Vec::with_capacity(rows.len() + branch_rows.len());
+                    for row in rows.into_iter().chain(branch_rows) {
+                        charge_row_values(&row)?;
+                        let key = PartitionKey(row.values.clone());
+                        charge(64 + row.values.len() * 32, 1)?;
+                        if seen.insert(key) {
+                            out.push(row);
+                        }
+                    }
+                    rows = out;
+                }
+                SetOpKind::Except => {
+                    let mut rhs_set: HashSet<PartitionKey> =
+                        HashSet::with_capacity(branch_rows.len());
+                    for row in branch_rows {
+                        charge_row_values(&row)?;
+                        charge(64 + row.values.len() * 32, 1)?;
+                        rhs_set.insert(PartitionKey(row.values));
+                    }
+                    let mut seen: HashSet<PartitionKey> = HashSet::with_capacity(rows.len());
+                    let mut out = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let key = PartitionKey(row.values.clone());
+                        charge(64 + row.values.len() * 32, 1)?;
+                        if !rhs_set.contains(&key) && seen.insert(key) {
+                            out.push(row);
+                        }
+                    }
+                    rows = out;
+                }
+                SetOpKind::Intersect => {
+                    let mut rhs_set: HashSet<PartitionKey> =
+                        HashSet::with_capacity(branch_rows.len());
+                    for row in branch_rows {
+                        charge_row_values(&row)?;
+                        charge(64 + row.values.len() * 32, 1)?;
+                        rhs_set.insert(PartitionKey(row.values));
+                    }
+                    let mut seen: HashSet<PartitionKey> =
+                        HashSet::with_capacity(rows.len().min(rhs_set.len()));
+                    let mut out = Vec::with_capacity(rows.len().min(rhs_set.len()));
+                    for row in rows {
+                        let key = PartitionKey(row.values.clone());
+                        charge(64 + row.values.len() * 32, 1)?;
+                        if rhs_set.contains(&key) && seen.insert(key) {
+                            out.push(row);
+                        }
+                    }
+                    rows = out;
+                }
             }
         }
 
@@ -1796,7 +1857,36 @@ impl Engine {
             });
         }
 
+        let mut effective_q = std::borrow::Cow::Borrowed(q);
+        let mut where_aliases: Vec<super::WhereSelectAlias> = Vec::new();
+        if let Some(filter) = &q.filter
+            && super::filter_may_reference_select_alias(&q.select, filter)
+        {
+            let mut known_cols: std::collections::HashSet<String> =
+                cte.columns.iter().cloned().collect();
+            if let Some(outer) = outer_row {
+                for k in outer.keys() {
+                    if !k.contains('.') {
+                        known_cols.insert(k.clone());
+                    }
+                }
+            }
+            if let Some(alias_plan) =
+                super::plan_where_select_aliases(&q.select, filter, &known_cols, q.joins.is_empty())
+            {
+                if let Some(rewritten_filter) = alias_plan.rewritten_filter {
+                    let mut rewritten = q.clone();
+                    rewritten.filter = Some(rewritten_filter);
+                    effective_q = std::borrow::Cow::Owned(rewritten);
+                }
+                where_aliases = alias_plan.computed;
+            }
+        }
+        let q = effective_q.as_ref();
+        let has_where_aliases = !where_aliases.is_empty();
+
         if outer_row.is_none()
+            && !has_where_aliases
             && q.joins.is_empty()
             && q.group_by.is_empty()
             && q.having.is_none()
@@ -1836,7 +1926,11 @@ impl Engine {
         if let Some(outer) = outer_row {
             super::join::restrict_links(q, outer, &mut rows)?;
         }
+        let aliases_need_qual = where_aliases
+            .iter()
+            .any(|a| a.has_subquery || a.has_qualifier);
         let need_table_qual = !q.joins.is_empty()
+            || aliases_need_qual
             || q.filter.as_ref().is_some_and(expr_has_subquery)
             || q.select.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
@@ -1898,15 +1992,30 @@ impl Engine {
             let mut sub_cache = super::subquery::SubqueryCache::default();
             let mut kept = 0;
             for i in 0..rows.len() {
-                if self.eval_filter_no_table(
-                    session,
-                    filter,
-                    &rows[i],
-                    params,
-                    allow_scan,
-                    Some(&mut sub_cache),
-                    ctes,
-                )? {
+                let passed = if has_where_aliases {
+                    self.eval_filter_with_aliases(
+                        session,
+                        None,
+                        filter,
+                        &mut rows[i],
+                        &where_aliases,
+                        params,
+                        allow_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )?
+                } else {
+                    self.eval_filter_no_table(
+                        session,
+                        filter,
+                        &rows[i],
+                        params,
+                        allow_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )?
+                };
+                if passed {
                     if i != kept {
                         rows.swap(kept, i);
                     }
@@ -1914,6 +2023,18 @@ impl Engine {
                 }
             }
             rows.truncate(kept);
+        }
+
+        if has_where_aliases && !q.order_by.is_empty() {
+            self.populate_order_by_aliases(
+                session,
+                &mut rows,
+                &q.order_by,
+                &where_aliases,
+                params,
+                allow_scan,
+                ctes,
+            )?;
         }
 
         if !q.group_by.is_empty() || has_aggregates(&q.select) {
@@ -1974,12 +2095,24 @@ impl Engine {
             }
         }
 
+        let cached_keys: Vec<Option<String>> = if has_where_aliases {
+            effective_select
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    matches!(item, SelectItem::Expr { alias: Some(_), .. })
+                        .then(|| format!("\0sel:{i}"))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut projected = Vec::with_capacity(rows.len());
         let mut sub_cache = super::subquery::SubqueryCache::default();
         for row in &rows {
             charge(row_bytes(row), out_cols.len().max(1))?;
             let mut vals = Vec::with_capacity(out_cols.len());
-            for item in &effective_select {
+            for (idx, item) in effective_select.iter().enumerate() {
                 match item {
                     SelectItem::Star => {
                         for c in visible_cte_cols {
@@ -2030,7 +2163,11 @@ impl Engine {
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
-                        let val = if expr_has_subquery(expr) {
+                        let val = if let Some(Some(ckey)) = cached_keys.get(idx)
+                            && let Some(cached) = row.get(ckey)
+                        {
+                            cached.clone()
+                        } else if expr_has_subquery(expr) {
                             self.eval_expr_with_subquery_and_ctes(
                                 session,
                                 expr,
@@ -2102,7 +2239,13 @@ impl Engine {
                         map.insert(c.clone(), v.clone());
                     }
                     for item in order_by {
-                        let v = if super::expr_has_subquery(&item.expr) {
+                        let v = if let Expr::Int(pos) = item.expr
+                            && pos >= 1
+                            && let Ok(idx) = usize::try_from(pos - 1)
+                            && idx < row.values.len()
+                        {
+                            row.values[idx].clone()
+                        } else if super::expr_has_subquery(&item.expr) {
                             self.eval_expr_with_subquery_and_ctes(
                                 session,
                                 &item.expr,
@@ -2126,7 +2269,15 @@ impl Engine {
                         col_index: &col_index,
                     };
                     for item in order_by {
-                        let v = crate::eval::eval_expr_with_lookup(&item.expr, prow, params)?;
+                        let v = if let Expr::Int(pos) = item.expr
+                            && pos >= 1
+                            && let Ok(idx) = usize::try_from(pos - 1)
+                            && idx < row.values.len()
+                        {
+                            row.values[idx].clone()
+                        } else {
+                            crate::eval::eval_expr_with_lookup(&item.expr, prow, params)?
+                        };
                         key_bytes += heap_bytes(&v) + 24;
                         keys.push(v);
                     }

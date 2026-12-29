@@ -4,17 +4,20 @@
 //! manifest serialization, and parallel block building.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::thread;
 
 use hpql_core::HpqlError;
 use hpql_crypto::PageCipher;
 
 use super::block::{
-    BlockBuilder, TARGET_BLOCK_BYTES, compress_block_into, decode_varint, encode_varint,
+    BlockBuilder, CompressScratch, TARGET_BLOCK_BYTES, compress_block_into, decode_varint,
+    encode_varint,
 };
 use super::bloom::BloomFilter;
 use super::zonemap::{
-    BlockZoneMap, BlockZoneMapBuilder, decode_table_zonemaps, encode_table_zonemaps,
+    BlockZoneMapBuilder, FlatTableZoneMaps, FlatTableZoneMapsBuilder, decode_flat_table_zonemaps,
+    encode_flat_table_zonemaps,
 };
 
 const DATA_TABLE_BLOCK_BYTES: usize = 8 * 1024;
@@ -158,6 +161,7 @@ const MANIFEST_V2_MAGIC: &[u8; 3] = &[0xFF, b'M', b'2'];
 const MANIFEST_V3_MAGIC: &[u8; 3] = &[0xFF, b'M', b'3'];
 const SEG_FOOTER_V1_MAGIC: &[u8; 3] = &[0xFF, b'S', b'1'];
 const SEG_FOOTER_V2_MAGIC: &[u8; 3] = &[0xFF, b'S', b'2'];
+const SEG_FOOTER_V3_MAGIC: &[u8; 3] = &[0xFF, b'S', b'3'];
 
 /// Stack-first scratch buffer for zero-allocation key reconstruction inside [`KeyIndex`].
 /// Uses a 64-byte stack array (fits in one cache line; 99.9% of shortest-separator keys <= 32B).
@@ -578,20 +582,16 @@ pub(crate) struct TableSegment {
     pub(crate) bloom: BloomFilter,
     pub(crate) live_count: u64,
     pub(crate) has_tombstones: bool,
-    /// Optional per-block column zone maps (`zonemaps.len() == blocks.len()`) for `:tbl:` tables.
-    pub(crate) zonemaps: Option<Box<[BlockZoneMap]>>,
 }
 
 impl TableSegment {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_key_index_with_zonemaps(
+    pub(crate) fn from_key_index(
         keys: KeyIndex,
         block_offsets: Vec<u64>,
         block_lens: Vec<u32>,
         bloom: BloomFilter,
         live_count: u64,
         has_tombstones: bool,
-        zonemaps: Option<Box<[BlockZoneMap]>>,
     ) -> Self {
         if block_offsets.is_empty() {
             return Self {
@@ -600,17 +600,14 @@ impl TableSegment {
                 bloom,
                 live_count,
                 has_tombstones,
-                zonemaps: None,
             };
         }
-        let zonemaps = zonemaps.filter(|z| z.len() == block_offsets.len());
         Self {
             keys,
             blocks: BlockDirectory::from_vecs(block_offsets, block_lens),
             bloom,
             live_count,
             has_tombstones,
-            zonemaps,
         }
     }
 
@@ -718,8 +715,35 @@ pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(end)
 }
 
+/// Lazy, zero-idle-RSS holder for a segment's per-table [`FlatTableZoneMaps`].
+///
+/// On `open()` and after writes/compactions, decoded zone maps occupy **0 bytes** in RAM;
+/// they are loaded from disk and cached in `OnceLock` only on the first pruned or Top-N
+/// reordered full-table scan.
+#[derive(Debug)]
+pub(crate) enum LazyZoneMaps {
+    /// Segment carries no zone maps (`SEG_FOOTER_V1`, or `zone_maps(false)`).
+    None,
+    /// Freshly built zone maps awaiting serialization by `write_segment_footer` (dropped
+    /// immediately after writing the out-of-line sealed block to disk).
+    Pending(HashMap<String, FlatTableZoneMaps>),
+    /// Out-of-line sealed zone-map payload (`SEG_FOOTER_V3`) at `(offset, len)` on disk.
+    OutOfLine {
+        offset: u64,
+        len: u32,
+        cache: OnceLock<HashMap<String, FlatTableZoneMaps>>,
+    },
+    /// Legacy `v0.8.0` inline `SEG_FOOTER_V2` footer at `(footer_offset, footer_len)`,
+    /// decoded lazily on demand without deserializing during `open()`.
+    LegacyInline {
+        footer_offset: u64,
+        footer_len: u32,
+        cache: OnceLock<HashMap<String, FlatTableZoneMaps>>,
+    },
+}
+
 /// Immutable sorted segment containing one or more tables written atomically to disk.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Segment {
     pub(crate) id: u64,
     pub(crate) tables: HashMap<String, TableSegment>,
@@ -730,20 +754,36 @@ pub(crate) struct Segment {
     /// Total compressed/sealed data block bytes owned by this segment (used by size-tiered
     /// L0→L1 minor compaction to avoid rewriting huge base segments).
     pub(crate) data_bytes: u64,
+    /// Out-of-line / lazy per-table column zone maps (0 idle bytes until first pruned scan).
+    pub(crate) zonemaps: LazyZoneMaps,
 }
 
 impl Segment {
     pub(crate) fn new(id: u64, tables: HashMap<String, TableSegment>) -> Self {
+        Self::with_pending_zonemaps(id, tables, HashMap::new())
+    }
+
+    pub(crate) fn with_pending_zonemaps(
+        id: u64,
+        tables: HashMap<String, TableSegment>,
+        pending_zonemaps: HashMap<String, FlatTableZoneMaps>,
+    ) -> Self {
         let data_bytes = tables
             .values()
             .map(TableSegment::total_sealed_bytes)
             .fold(0u64, u64::saturating_add);
+        let zonemaps = if pending_zonemaps.is_empty() {
+            LazyZoneMaps::None
+        } else {
+            LazyZoneMaps::Pending(pending_zonemaps)
+        };
         Self {
             id,
             tables,
             footer_offset: 0,
             footer_len: 0,
             data_bytes,
+            zonemaps,
         }
     }
 
@@ -752,6 +792,7 @@ impl Segment {
         tables: HashMap<String, TableSegment>,
         footer_offset: u64,
         footer_len: u32,
+        zonemaps: LazyZoneMaps,
     ) -> Self {
         let data_bytes = tables
             .values()
@@ -763,6 +804,125 @@ impl Segment {
             footer_offset,
             footer_len,
             data_bytes,
+            zonemaps,
+        }
+    }
+
+    /// Returns `true` if this segment carries persisted or pending zone maps.
+    #[inline]
+    pub(crate) fn has_zonemaps(&self) -> bool {
+        !matches!(self.zonemaps, LazyZoneMaps::None)
+    }
+
+    /// Returns `true` when decoded zone maps are currently resident in RAM.
+    #[cfg(test)]
+    pub(crate) fn is_zonemaps_loaded(&self) -> bool {
+        match &self.zonemaps {
+            LazyZoneMaps::None => false,
+            LazyZoneMaps::Pending(_) => true,
+            LazyZoneMaps::OutOfLine { cache, .. } | LazyZoneMaps::LegacyInline { cache, .. } => {
+                cache.get().is_some()
+            }
+        }
+    }
+
+    /// Takes pending zone maps for serialization by `write_segment_footer`.
+    pub(crate) fn take_pending_zonemaps(&mut self) -> Option<HashMap<String, FlatTableZoneMaps>> {
+        match std::mem::replace(&mut self.zonemaps, LazyZoneMaps::None) {
+            LazyZoneMaps::Pending(map) if !map.is_empty() => Some(map),
+            other => {
+                self.zonemaps = other;
+                None
+            }
+        }
+    }
+
+    /// Replaces `self.zonemaps` with a zero-RAM `OutOfLine` descriptor pointing to `(offset, len)`.
+    pub(crate) fn set_out_of_line_zonemaps(&mut self, offset: u64, len: u32) {
+        self.zonemaps = LazyZoneMaps::OutOfLine {
+            offset,
+            len,
+            cache: OnceLock::new(),
+        };
+    }
+
+    /// Returns cached or lazily loaded [`FlatTableZoneMaps`] for `table`.
+    pub(crate) fn get_or_load_table_zonemaps(
+        &self,
+        read_unsealed: impl FnOnce(u64, u32) -> Result<Vec<u8>, HpqlError>,
+        table: &str,
+    ) -> Result<Option<&FlatTableZoneMaps>, HpqlError> {
+        let expected_blocks = self.tables.get(table).map_or(0, TableSegment::num_blocks);
+        if expected_blocks == 0 {
+            return Ok(None);
+        }
+        let map = match &self.zonemaps {
+            LazyZoneMaps::None => return Ok(None),
+            LazyZoneMaps::Pending(m) => m,
+            LazyZoneMaps::OutOfLine { offset, len, cache } => {
+                if let Some(m) = cache.get() {
+                    m
+                } else {
+                    let raw = read_unsealed(*offset, *len)?;
+                    let decoded = decode_segment_zonemaps(&raw)?;
+                    let _ = cache.set(decoded);
+                    cache.get().expect("initialized OnceLock")
+                }
+            }
+            LazyZoneMaps::LegacyInline {
+                footer_offset,
+                footer_len,
+                cache,
+            } => {
+                if let Some(m) = cache.get() {
+                    m
+                } else {
+                    let raw = read_unsealed(*footer_offset, *footer_len)?;
+                    let decoded = decode_v2_footer_zonemaps(&raw)?;
+                    let _ = cache.set(decoded);
+                    cache.get().expect("initialized OnceLock")
+                }
+            }
+        };
+        Ok(map.get(table).filter(|z| z.len() == expected_blocks))
+    }
+
+    /// Loads [`FlatTableZoneMaps`] for `table` transiently (e.g. during `compact_in_place`
+    /// pass-through) WITHOUT populating `OnceLock`, keeping old segments at 0 resident RAM.
+    pub(crate) fn load_table_zonemaps_transient(
+        &self,
+        read_unsealed: impl FnOnce(u64, u32) -> Result<Vec<u8>, HpqlError>,
+        table: &str,
+    ) -> Result<Option<FlatTableZoneMaps>, HpqlError> {
+        let expected_blocks = self.tables.get(table).map_or(0, TableSegment::num_blocks);
+        if expected_blocks == 0 {
+            return Ok(None);
+        }
+        match &self.zonemaps {
+            LazyZoneMaps::None => Ok(None),
+            LazyZoneMaps::Pending(m) => {
+                Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned())
+            }
+            LazyZoneMaps::OutOfLine { offset, len, cache } => {
+                if let Some(m) = cache.get() {
+                    return Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned());
+                }
+                let raw = read_unsealed(*offset, *len)?;
+                let mut decoded = decode_segment_zonemaps(&raw)?;
+                Ok(decoded.remove(table).filter(|z| z.len() == expected_blocks))
+            }
+            LazyZoneMaps::LegacyInline {
+                footer_offset,
+                footer_len,
+                cache,
+            } => {
+                if let Some(m) = cache.get() {
+                    return Ok(m.get(table).filter(|z| z.len() == expected_blocks).cloned());
+                }
+                let raw = read_unsealed(*footer_offset, *footer_len)?;
+                let mut decoded = decode_v2_footer_zonemaps(&raw)?;
+                Ok(decoded.remove(table).filter(|z| z.len() == expected_blocks))
+            }
         }
     }
 }
@@ -842,7 +1002,7 @@ struct FlatBlocks {
     bodies: Vec<u8>,
     /// `(fk_off, fk_len, body_off, body_len, flag)`
     meta: Vec<(u32, u32, u32, u32, u8)>,
-    zonemaps: Vec<BlockZoneMap>,
+    zonemaps: FlatTableZoneMapsBuilder,
 }
 
 impl FlatBlocks {
@@ -850,7 +1010,7 @@ impl FlatBlocks {
         self.meta.len()
     }
 
-    fn push(&mut self, first_key: &[u8], flag: u8, body: &[u8], zm: Option<BlockZoneMap>) {
+    fn push(&mut self, first_key: &[u8], flag: u8, body: &[u8]) {
         let fk_off = u32::try_from(self.first_keys.len()).unwrap_or(u32::MAX);
         let fk_len = u32::try_from(first_key.len()).unwrap_or(u32::MAX);
         self.first_keys.extend_from_slice(first_key);
@@ -858,9 +1018,6 @@ impl FlatBlocks {
         let body_len = u32::try_from(body.len()).unwrap_or(u32::MAX);
         self.bodies.extend_from_slice(body);
         self.meta.push((fk_off, fk_len, body_off, body_len, flag));
-        if let Some(z) = zm {
-            self.zonemaps.push(z);
-        }
     }
 
     #[inline]
@@ -874,13 +1031,16 @@ impl FlatBlocks {
 fn finish_raw_block_into(
     builder: &mut BlockBuilder,
     zm_builder: Option<&mut BlockZoneMapBuilder>,
-    comp_buf: &mut Vec<u8>,
+    scratch: &mut CompressScratch,
+    allow_shuffle: bool,
     out: &mut FlatBlocks,
 ) {
     let (first, raw) = builder.finish_borrow();
-    let (flag, body) = compress_block_into(raw, comp_buf);
-    let zm = zm_builder.map(BlockZoneMapBuilder::finish_and_reset);
-    out.push(first, flag, body, zm);
+    let (flag, body) = compress_block_into(raw, scratch, allow_shuffle);
+    if let Some(zb) = zm_builder {
+        zb.finish_into_flat(&mut out.zonemaps);
+    }
+    out.push(first, flag, body);
     builder.reset();
 }
 
@@ -888,17 +1048,19 @@ fn build_chunk_live(
     entries: &[(Vec<u8>, Vec<u8>)],
     target_bytes: usize,
     want_zm: bool,
+    allow_shuffle: bool,
 ) -> (FlatBlocks, u64, bool) {
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
     let mut blocks = FlatBlocks::default();
     for (k, v) in entries {
         if !builder.is_empty() && builder.estimated_size() + k.len() + v.len() + 16 > target_bytes {
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
-                &mut comp_buf,
+                &mut scratch,
+                allow_shuffle,
                 &mut blocks,
             );
         }
@@ -911,7 +1073,8 @@ fn build_chunk_live(
         finish_raw_block_into(
             &mut builder,
             zm_builder.as_mut(),
-            &mut comp_buf,
+            &mut scratch,
+            allow_shuffle,
             &mut blocks,
         );
     }
@@ -922,10 +1085,11 @@ fn build_chunk_versioned(
     entries: &[(Vec<u8>, Option<Vec<u8>>)],
     target_bytes: usize,
     want_zm: bool,
+    allow_shuffle: bool,
 ) -> (FlatBlocks, u64, bool) {
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
     let mut blocks = FlatBlocks::default();
     let mut live_count = 0u64;
     let mut has_tombstones = false;
@@ -942,7 +1106,8 @@ fn build_chunk_versioned(
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
-                &mut comp_buf,
+                &mut scratch,
+                allow_shuffle,
                 &mut blocks,
             );
         }
@@ -955,7 +1120,8 @@ fn build_chunk_versioned(
         finish_raw_block_into(
             &mut builder,
             zm_builder.as_mut(),
-            &mut comp_buf,
+            &mut scratch,
+            allow_shuffle,
             &mut blocks,
         );
     }
@@ -968,10 +1134,11 @@ fn build_chunk_flat(
     end: usize,
     target_bytes: usize,
     want_zm: bool,
+    allow_shuffle: bool,
 ) -> (FlatBlocks, u64, bool) {
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-    let mut comp_buf = Vec::with_capacity(target_bytes + 512);
+    let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
     let mut blocks = FlatBlocks::default();
     for i in start..end {
         let (k, v) = flat.pair(i);
@@ -979,7 +1146,8 @@ fn build_chunk_flat(
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
-                &mut comp_buf,
+                &mut scratch,
+                allow_shuffle,
                 &mut blocks,
             );
         }
@@ -992,7 +1160,8 @@ fn build_chunk_flat(
         finish_raw_block_into(
             &mut builder,
             zm_builder.as_mut(),
-            &mut comp_buf,
+            &mut scratch,
+            allow_shuffle,
             &mut blocks,
         );
     }
@@ -1005,10 +1174,11 @@ fn build_chunk_flat_changes(
     end: usize,
     target_block_bytes: usize,
     want_zm: bool,
+    allow_shuffle: bool,
 ) -> (FlatBlocks, u64, bool) {
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-    let mut comp_buf = Vec::new();
+    let mut scratch = CompressScratch::default();
     let mut blocks = FlatBlocks::default();
     let mut live_count = 0_u64;
     let mut has_tombstones = false;
@@ -1027,7 +1197,8 @@ fn build_chunk_flat_changes(
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
-                &mut comp_buf,
+                &mut scratch,
+                allow_shuffle,
                 &mut blocks,
             );
         }
@@ -1036,7 +1207,8 @@ fn build_chunk_flat_changes(
         finish_raw_block_into(
             &mut builder,
             zm_builder.as_mut(),
-            &mut comp_buf,
+            &mut scratch,
+            allow_shuffle,
             &mut blocks,
         );
     }
@@ -1048,14 +1220,20 @@ fn build_table_chunk(
     entries: &TableEntries,
     start: usize,
     end: usize,
+    zone_maps_enabled: bool,
 ) -> (FlatBlocks, u64, bool) {
     let target = target_block_bytes_for_table(table_name);
-    let want_zm = table_uses_zonemap(table_name);
+    let is_data_table = table_uses_zonemap(table_name);
+    let want_zm = zone_maps_enabled && is_data_table;
     match entries {
-        TableEntries::Flat(f) => build_chunk_flat(f, start, end, target, want_zm),
-        TableEntries::FlatChanges(f) => build_chunk_flat_changes(f, start, end, target, want_zm),
-        TableEntries::Live(v) => build_chunk_live(&v[start..end], target, want_zm),
-        TableEntries::Versioned(v) => build_chunk_versioned(&v[start..end], target, want_zm),
+        TableEntries::Flat(f) => build_chunk_flat(f, start, end, target, want_zm, is_data_table),
+        TableEntries::FlatChanges(f) => {
+            build_chunk_flat_changes(f, start, end, target, want_zm, is_data_table)
+        }
+        TableEntries::Live(v) => build_chunk_live(&v[start..end], target, want_zm, is_data_table),
+        TableEntries::Versioned(v) => {
+            build_chunk_versioned(&v[start..end], target, want_zm, is_data_table)
+        }
     }
 }
 
@@ -1109,6 +1287,7 @@ pub(crate) fn build_segment_streaming(
     tables_input: super::TableEntriesInput,
     base_offset: u64,
     cipher: Option<&PageCipher>,
+    zone_maps_enabled: bool,
     mut write_chunk: impl FnMut(u64, &[u8]) -> Result<(), HpqlError>,
 ) -> Result<(Segment, u64), HpqlError> {
     const STREAM_FLUSH_BYTES: usize = 64 * 1024;
@@ -1126,6 +1305,7 @@ pub(crate) fn build_segment_streaming(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(4);
     let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
+    let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
     let mut cursor = base_offset;
@@ -1153,8 +1333,8 @@ pub(crate) fn build_segment_streaming(
         let mut key_builder = KeyIndexBuilder::new();
         let mut block_offsets: Vec<u64> = Vec::new();
         let mut block_lens: Vec<u32> = Vec::new();
-        let want_zm = table_uses_zonemap(&name);
-        let mut zonemaps: Vec<BlockZoneMap> = Vec::new();
+        let want_zm = zone_maps_enabled && table_uses_zonemap(&name);
+        let mut zonemaps = FlatTableZoneMapsBuilder::new();
         let mut live_count = 0u64;
         let mut has_tombstones = false;
         let mut bloom: Option<BloomFilter> = None;
@@ -1177,7 +1357,13 @@ pub(crate) fn build_segment_streaming(
                             .iter()
                             .map(|&(start, end)| {
                                 scope.spawn(move || {
-                                    build_table_chunk(name_ref, entries_ref, start, end)
+                                    build_table_chunk(
+                                        name_ref,
+                                        entries_ref,
+                                        start,
+                                        end,
+                                        zone_maps_enabled,
+                                    )
                                 })
                             })
                             .collect();
@@ -1193,7 +1379,9 @@ pub(crate) fn build_segment_streaming(
                     let b = build_bloom_now.then(|| build_table_bloom(&name, &entries));
                     let chunks = wave
                         .iter()
-                        .map(|&(start, end)| build_table_chunk(&name, &entries, start, end))
+                        .map(|&(start, end)| {
+                            build_table_chunk(&name, &entries, start, end, zone_maps_enabled)
+                        })
                         .collect();
                     (b, chunks)
                 };
@@ -1205,7 +1393,7 @@ pub(crate) fn build_segment_streaming(
                 live_count += live;
                 has_tombstones |= tomb;
                 if want_zm && blocks.zonemaps.len() == blocks.len() {
-                    zonemaps.extend(blocks.zonemaps.iter().cloned());
+                    zonemaps.extend_from_builder(&blocks.zonemaps);
                 }
                 for b_idx in 0..blocks.len() {
                     let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
@@ -1245,23 +1433,26 @@ pub(crate) fn build_segment_streaming(
         // Drop this table's raw staged arena immediately before advancing to the next table!
         drop(entries);
 
-        let zm_opt =
-            (want_zm && zonemaps.len() == block_offsets.len()).then(|| zonemaps.into_boxed_slice());
+        if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
+            pending_zms.insert(name.clone(), zonemaps.finish());
+        }
         table_map.insert(
             name,
-            TableSegment::from_key_index_with_zonemaps(
+            TableSegment::from_key_index(
                 key_builder.finish(&table_last_key),
                 block_offsets,
                 block_lens,
                 bloom.unwrap_or_else(|| BloomFilter::with_capacity(0)),
                 live_count,
                 has_tombstones,
-                zm_opt,
             ),
         );
     }
 
-    Ok((Segment::new(segment_id, table_map), cursor - base_offset))
+    Ok((
+        Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
+        cursor - base_offset,
+    ))
 }
 
 /// Streaming segment builder for borrowed [`crate::FlatKvTable`]s with bounded-wave parallel
@@ -1276,6 +1467,7 @@ pub(crate) fn build_segment_direct_flat(
     base_offset: u64,
     cipher: Option<&PageCipher>,
     skip_bloom: bool,
+    zone_maps_enabled: bool,
     mut write_chunk: impl FnMut(u64, &[u8]) -> Result<(), HpqlError>,
 ) -> Result<(Segment, u64), HpqlError> {
     const STREAM_FLUSH_BYTES: usize = 64 * 1024;
@@ -1304,6 +1496,7 @@ pub(crate) fn build_segment_direct_flat(
         order.sort_by(|&a, &b| non_empty[b].1.len().cmp(&non_empty[a].1.len()));
 
         let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
+        let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
         let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
         let mut sealed_out: Vec<u8> =
             Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
@@ -1324,9 +1517,16 @@ pub(crate) fn build_segment_direct_flat(
                                 } else {
                                     BloomFilter::with_capacity(0)
                                 };
-                                let want_zm = table_uses_zonemap(name);
-                                let (blocks, _, _) =
-                                    build_chunk_flat(flat, 0, flat.len(), target, want_zm);
+                                let is_data_table = table_uses_zonemap(name);
+                                let want_zm = zone_maps_enabled && is_data_table;
+                                let (blocks, _, _) = build_chunk_flat(
+                                    flat,
+                                    0,
+                                    flat.len(),
+                                    target,
+                                    want_zm,
+                                    is_data_table,
+                                );
                                 (name, flat, blocks, bloom)
                             })
                         })
@@ -1373,18 +1573,18 @@ pub(crate) fn build_segment_direct_flat(
                     }
                 }
                 let table_last_key = flat.key(flat.len() - 1);
-                let zm_opt =
-                    (blocks.zonemaps.len() == n).then(|| blocks.zonemaps.into_boxed_slice());
+                if n > 0 && blocks.zonemaps.len() == n {
+                    pending_zms.insert(name.to_owned(), blocks.zonemaps.finish());
+                }
                 table_map.insert(
                     name.to_owned(),
-                    TableSegment::from_key_index_with_zonemaps(
+                    TableSegment::from_key_index(
                         key_builder.finish(table_last_key),
                         block_offsets,
                         block_lens,
                         bloom,
                         flat.len() as u64,
                         false,
-                        zm_opt,
                     ),
                 );
             }
@@ -1393,12 +1593,16 @@ pub(crate) fn build_segment_direct_flat(
                 sealed_out.clear();
             }
         }
-        return Ok((Segment::new(segment_id, table_map), cursor - base_offset));
+        return Ok((
+            Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
+            cursor - base_offset,
+        ));
     }
 
     let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
+    let mut pending_zms: HashMap<String, FlatTableZoneMaps> = HashMap::new();
     let mut builder = BlockBuilder::new();
-    let mut comp_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
+    let mut scratch = CompressScratch::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
     let mut batch_start_off = base_offset;
@@ -1407,9 +1611,10 @@ pub(crate) fn build_segment_direct_flat(
     for (name, flat) in non_empty {
         let target = target_block_bytes_for_table(name);
         let want_bloom = !skip_bloom && table_uses_bloom(name);
-        let want_zm = table_uses_zonemap(name);
+        let is_data_table = table_uses_zonemap(name);
+        let want_zm = zone_maps_enabled && is_data_table;
         let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-        let mut zonemaps: Vec<BlockZoneMap> = Vec::new();
+        let mut zonemaps = FlatTableZoneMapsBuilder::new();
         let mut bloom = if want_bloom {
             BloomFilter::with_capacity(flat.len())
         } else {
@@ -1422,8 +1627,8 @@ pub(crate) fn build_segment_direct_flat(
 
         let mut flush_block = |builder: &mut BlockBuilder,
                                zm_builder: &mut Option<BlockZoneMapBuilder>,
-                               zonemaps: &mut Vec<BlockZoneMap>,
-                               comp_buf: &mut Vec<u8>,
+                               zonemaps: &mut FlatTableZoneMapsBuilder,
+                               scratch: &mut CompressScratch,
                                plain_scratch: &mut Vec<u8>,
                                sealed_out: &mut Vec<u8>,
                                batch_start_off: &mut u64,
@@ -1437,9 +1642,9 @@ pub(crate) fn build_segment_direct_flat(
             let sep = shortest_separator(prev_last_key, first);
             key_builder.push(sep);
             if let Some(zb) = zm_builder.as_mut() {
-                zonemaps.push(zb.finish_and_reset());
+                zb.finish_into_flat(zonemaps);
             }
-            let (flag, body) = compress_block_into(raw, comp_buf);
+            let (flag, body) = compress_block_into(raw, scratch, is_data_table);
             let before = sealed_out.len();
             seal_precompressed_into(flag, body, *cursor, cipher, plain_scratch, sealed_out)?;
             let sealed_len = sealed_out.len() - before;
@@ -1471,7 +1676,7 @@ pub(crate) fn build_segment_direct_flat(
                     &mut builder,
                     &mut zm_builder,
                     &mut zonemaps,
-                    &mut comp_buf,
+                    &mut scratch,
                     &mut plain_scratch,
                     &mut sealed_out,
                     &mut batch_start_off,
@@ -1492,7 +1697,7 @@ pub(crate) fn build_segment_direct_flat(
                 &mut builder,
                 &mut zm_builder,
                 &mut zonemaps,
-                &mut comp_buf,
+                &mut scratch,
                 &mut plain_scratch,
                 &mut sealed_out,
                 &mut batch_start_off,
@@ -1504,18 +1709,18 @@ pub(crate) fn build_segment_direct_flat(
             )?;
         }
         let table_last_key = flat.key(flat.len() - 1);
-        let zm_opt =
-            (want_zm && zonemaps.len() == block_offsets.len()).then(|| zonemaps.into_boxed_slice());
+        if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
+            pending_zms.insert(name.to_owned(), zonemaps.finish());
+        }
         table_map.insert(
             name.to_owned(),
-            TableSegment::from_key_index_with_zonemaps(
+            TableSegment::from_key_index(
                 key_builder.finish(table_last_key),
                 block_offsets,
                 block_lens,
                 bloom,
                 flat.len() as u64,
                 false,
-                zm_opt,
             ),
         );
     }
@@ -1524,7 +1729,10 @@ pub(crate) fn build_segment_direct_flat(
         write_chunk(batch_start_off, &sealed_out)?;
     }
 
-    Ok((Segment::new(segment_id, table_map), cursor - base_offset))
+    Ok((
+        Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
+        cursor - base_offset,
+    ))
 }
 
 fn estimate_tables_encoded_len(tables: &HashMap<String, TableSegment>) -> usize {
@@ -1651,55 +1859,107 @@ fn decode_segment_tables_v2(
                 bloom,
                 live_count,
                 has_tombstones: tomb_flag != 0,
-                zonemaps: None,
             },
         );
     }
     Ok((tables, input))
 }
 
-/// Encodes one segment's table directory (`KeyIndex`, block directory, Bloom filters,
-/// and optional per-block column zone maps) into a self-contained immutable footer.
-/// Uses `SEG_FOOTER_V2` when any table carries zone maps, and `SEG_FOOTER_V1` otherwise.
-pub(crate) fn encode_segment_footer(seg: &Segment) -> Vec<u8> {
-    let zm_tables: Vec<(&str, &[BlockZoneMap])> = seg
-        .tables
-        .iter()
-        .filter_map(|(name, tbl)| tbl.zonemaps.as_deref().map(|z| (name.as_str(), z)))
-        .collect();
-    let est = 16 + estimate_tables_encoded_len(&seg.tables) + zm_tables.len() * 128;
-    let mut out = Vec::with_capacity(est);
-    if zm_tables.is_empty() {
-        out.extend_from_slice(SEG_FOOTER_V1_MAGIC);
-        out.extend_from_slice(&seg.id.to_le_bytes());
-        encode_segment_tables_v2(&seg.tables, &mut out);
-    } else {
-        out.extend_from_slice(SEG_FOOTER_V2_MAGIC);
-        out.extend_from_slice(&seg.id.to_le_bytes());
-        encode_segment_tables_v2(&seg.tables, &mut out);
-        encode_varint(zm_tables.len(), &mut out);
-        for (name, zms) in zm_tables {
-            encode_varint(name.len(), &mut out);
-            out.extend_from_slice(name.as_bytes());
-            encode_table_zonemaps(zms, &mut out);
-        }
+/// Encodes all per-table zone maps of a segment into a compact out-of-line binary block.
+pub(crate) fn encode_segment_zonemaps(map: &HashMap<String, FlatTableZoneMaps>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(map.len() * 128);
+    encode_varint(map.len(), &mut out);
+    for (name, zms) in map {
+        encode_varint(name.len(), &mut out);
+        out.extend_from_slice(name.as_bytes());
+        encode_flat_table_zonemaps(zms, &mut out);
     }
     out
 }
 
-/// Decodes a self-contained segment footer (`SEG_FOOTER_V1` or `SEG_FOOTER_V2`)
-/// and verifies `segment_id`.
+/// Decodes a segment's out-of-line zone-map payload into flat per-table arenas.
+pub(crate) fn decode_segment_zonemaps(
+    mut input: &[u8],
+) -> Result<HashMap<String, FlatTableZoneMaps>, HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt out-of-line segment zone maps".into());
+    let (zm_count, r) = decode_varint(input).ok_or_else(err)?;
+    input = r;
+    let mut out = HashMap::with_capacity(zm_count);
+    for _ in 0..zm_count {
+        let (name_len, r) = decode_varint(input).ok_or_else(err)?;
+        if r.len() < name_len {
+            return Err(err());
+        }
+        let (name_bytes, r) = r.split_at(name_len);
+        let name = std::str::from_utf8(name_bytes).map_err(|_| err())?;
+        let (zms, r) = decode_flat_table_zonemaps(r)?;
+        input = r;
+        out.insert(name.to_owned(), zms);
+    }
+    if !input.is_empty() {
+        return Err(err());
+    }
+    Ok(out)
+}
+
+/// Lazily decodes the inline zone-map tail from a legacy `v0.8.0` `SEG_FOOTER_V2` buffer.
+pub(crate) fn decode_v2_footer_zonemaps(
+    input: &[u8],
+) -> Result<HashMap<String, FlatTableZoneMaps>, HpqlError> {
+    let err = || HpqlError::Corrupt("corrupt legacy SEG_FOOTER_V2 zone maps".into());
+    let rest = input.strip_prefix(SEG_FOOTER_V2_MAGIC).ok_or_else(err)?;
+    let (_, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+    let (_, tail) = decode_segment_tables_v2(rest)?;
+    decode_segment_zonemaps(tail)
+}
+
+/// Encodes one segment's table directory (`KeyIndex`, block directory, Bloom filters) into a
+/// compact immutable footer.
+///
+/// - When `zm_ref` is `Some((zm_offset, zm_len))`, emits `SEG_FOOTER_V3` with a 12-byte
+///   out-of-line zone-map pointer so `open()` stays identical in size and latency to V1.
+/// - When `zm_ref` is `None`, emits `SEG_FOOTER_V1` (byte-identical to `v0.7.17`).
+pub(crate) fn encode_segment_footer(seg: &Segment, zm_ref: Option<(u64, u32)>) -> Vec<u8> {
+    let est = 28 + estimate_tables_encoded_len(&seg.tables);
+    let mut out = Vec::with_capacity(est);
+    if let Some((zm_offset, zm_len)) = zm_ref {
+        out.extend_from_slice(SEG_FOOTER_V3_MAGIC);
+        out.extend_from_slice(&seg.id.to_le_bytes());
+        encode_segment_tables_v2(&seg.tables, &mut out);
+        out.extend_from_slice(&zm_offset.to_le_bytes());
+        out.extend_from_slice(&zm_len.to_le_bytes());
+    } else {
+        out.extend_from_slice(SEG_FOOTER_V1_MAGIC);
+        out.extend_from_slice(&seg.id.to_le_bytes());
+        encode_segment_tables_v2(&seg.tables, &mut out);
+    }
+    out
+}
+
+/// Decodes a self-contained segment footer (`SEG_FOOTER_V1`, `SEG_FOOTER_V2`, or
+/// `SEG_FOOTER_V3`) and verifies `segment_id`.
+///
+/// Zone maps are NEVER deserialized eagerly here: both `SEG_FOOTER_V3` (out-of-line) and
+/// legacy `SEG_FOOTER_V2` (`v0.8.0` inline) attach lightweight lazy descriptors costing
+/// 0 bytes of decoded heap memory until the first pruned/reordered scan.
 pub(crate) fn decode_segment_footer(
     input: &[u8],
     expected_id: u64,
     footer_offset: u64,
     footer_len: u32,
 ) -> Result<Segment, HpqlError> {
+    enum FooterKind {
+        V1,
+        V2LegacyInline,
+        V3OutOfLine,
+    }
     let err = || HpqlError::Corrupt("corrupt packed segment footer".into());
-    let (is_v2, rest) = if let Some(r) = input.strip_prefix(SEG_FOOTER_V2_MAGIC) {
-        (true, r)
+    let (kind, rest) = if let Some(r) = input.strip_prefix(SEG_FOOTER_V3_MAGIC) {
+        (FooterKind::V3OutOfLine, r)
+    } else if let Some(r) = input.strip_prefix(SEG_FOOTER_V2_MAGIC) {
+        (FooterKind::V2LegacyInline, r)
     } else if let Some(r) = input.strip_prefix(SEG_FOOTER_V1_MAGIC) {
-        (false, r)
+        (FooterKind::V1, r)
     } else {
         return Err(err());
     };
@@ -1710,30 +1970,61 @@ pub(crate) fn decode_segment_footer(
             "segment footer id mismatch (corruption or tampering)".into(),
         ));
     }
-    let (mut tables, mut tail) = decode_segment_tables_v2(rest)?;
-    if is_v2 {
-        let (zm_count, r) = decode_varint(tail).ok_or_else(err)?;
-        tail = r;
-        for _ in 0..zm_count {
-            let (name_len, r) = decode_varint(tail).ok_or_else(err)?;
-            if r.len() < name_len {
+    let (tables, tail) = decode_segment_tables_v2(rest)?;
+    let zonemaps = match kind {
+        FooterKind::V1 => {
+            if !tail.is_empty() {
                 return Err(err());
             }
-            let (name_bytes, r) = r.split_at(name_len);
-            let name = std::str::from_utf8(name_bytes).map_err(|_| err())?;
-            let (zms, r) = decode_table_zonemaps(r)?;
-            tail = r;
-            if let Some(tbl) = tables.get_mut(name)
-                && zms.len() == tbl.num_blocks()
-            {
-                tbl.zonemaps = Some(zms);
+            LazyZoneMaps::None
+        }
+        FooterKind::V2LegacyInline => {
+            // Defer deserialization of legacy v0.8.0 inline zone-map tail until first pruned scan.
+            if tail.is_empty() || footer_len == 0 {
+                LazyZoneMaps::None
+            } else {
+                LazyZoneMaps::LegacyInline {
+                    footer_offset,
+                    footer_len,
+                    cache: OnceLock::new(),
+                }
             }
         }
-    }
-    if !tail.is_empty() {
-        return Err(err());
-    }
-    Ok(Segment::with_footer(id, tables, footer_offset, footer_len))
+        FooterKind::V3OutOfLine => {
+            let (off_b, r) = tail.split_first_chunk::<8>().ok_or_else(err)?;
+            let (len_b, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
+            if !r.is_empty() {
+                return Err(err());
+            }
+            let zm_offset = u64::from_le_bytes(*off_b);
+            let zm_len = u32::from_le_bytes(*len_b);
+            if zm_len == 0 {
+                LazyZoneMaps::None
+            } else {
+                if footer_offset > 0
+                    && zm_offset
+                        .checked_add(u64::from(zm_len))
+                        .is_none_or(|end| end > footer_offset)
+                {
+                    return Err(HpqlError::Corrupt(
+                        "out-of-line segment zone-map pointer out of bounds".into(),
+                    ));
+                }
+                LazyZoneMaps::OutOfLine {
+                    offset: zm_offset,
+                    len: zm_len,
+                    cache: OnceLock::new(),
+                }
+            }
+        }
+    };
+    Ok(Segment::with_footer(
+        id,
+        tables,
+        footer_offset,
+        footer_len,
+        zonemaps,
+    ))
 }
 
 /// Encodes all live [`Segment`] pointers into a tiny V3 pointer manifest (20 bytes per segment:
@@ -1946,7 +2237,6 @@ fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
                     bloom,
                     live_count,
                     has_tombstones: tomb_flag != 0,
-                    zonemaps: None,
                 },
             );
         }

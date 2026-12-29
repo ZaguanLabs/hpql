@@ -12441,3 +12441,591 @@ fn prepared_param_query_uses_partial_not_null_index() -> Result<(), Box<dyn std:
 
     Ok(())
 }
+
+#[test]
+fn open_options_zone_maps_toggle_and_lazy_pruning() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let zm_on_path = dir.path().join("zm_on.hpqldb");
+    let zm_off_path = dir.path().join("zm_off.hpqldb");
+
+    // 1. Default (`zone_maps(true)`): out-of-line lazy zone maps prune blocks on first SCAN.
+    {
+        let db = OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::Normal)
+            .open(&zm_on_path)?;
+        db.execute(
+            "TABLE metrics { id i64 PRIMARY KEY, score i64, payload str };",
+            &params! {},
+        )?;
+        let mut loader = db.bulk_loader();
+        for i in 0..1_200_i64 {
+            loader.push(
+                "metrics",
+                vec![
+                    Value::I64(i),
+                    Value::I64(i * 10),
+                    Value::Str(format!(
+                        "row_payload_{i:06}_0123456789abcdef0123456789abcdef"
+                    )),
+                ],
+            );
+        }
+        loader.finish()?;
+        db.compact()?;
+    }
+    {
+        let db = OpenOptions::new().read_only(true).open(&zm_on_path)?;
+        // Indexed point lookup works before any zone maps are loaded.
+        let one = db.query("GET metrics WHERE id = 500 SELECT score;", &params! {})?;
+        assert_eq!(one.first().unwrap().get::<i64>("score")?, 5_000);
+
+        // Unindexed SCAN triggers lazy FlatTableZoneMaps load and prunes blocks.
+        let rows = db.query(
+            "GET metrics SCAN WHERE score >= 11950 ORDER BY id ASC SELECT id, score;",
+            &params! {},
+        )?;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.first().unwrap().get::<i64>("id")?, 1_195);
+        let stats = db.query("GET _hpql_metrics SCAN SELECT *;", &params! {})?;
+        let skipped = stats
+            .iter()
+            .find(|r| r.get::<String>("metric").ok().as_deref() == Some("zonemap_blocks_skipped"))
+            .and_then(|r| r.get::<i64>("value").ok())
+            .unwrap_or(0);
+        assert!(
+            skipped > 0,
+            "expected lazy out-of-line zone maps to skip blocks on SCAN, got skipped={skipped}"
+        );
+    }
+
+    // 2. Opt-out (`zone_maps(false)`): strict-index apps skip zone-map building cleanly.
+    {
+        let db = OpenOptions::new()
+            .unencrypted()
+            .durability(StorageDurability::Normal)
+            .zone_maps(false)
+            .open(&zm_off_path)?;
+        db.execute(
+            "TABLE metrics { id i64 PRIMARY KEY, score i64, payload str };",
+            &params! {},
+        )?;
+        let mut loader = db.bulk_loader();
+        for i in 0..800_i64 {
+            loader.push(
+                "metrics",
+                vec![
+                    Value::I64(i),
+                    Value::I64(i * 10),
+                    Value::Str(format!("row_payload_{i:06}_0123456789abcdef")),
+                ],
+            );
+        }
+        loader.finish()?;
+        db.compact()?;
+    }
+    {
+        let db = OpenOptions::new().read_only(true).open(&zm_off_path)?;
+        let one = db.query("GET metrics WHERE id = 42 SELECT score;", &params! {})?;
+        assert_eq!(one.first().unwrap().get::<i64>("score")?, 420);
+
+        let rows = db.query(
+            "GET metrics SCAN WHERE score >= 7950 ORDER BY id ASC SELECT id;",
+            &params! {},
+        )?;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.first().unwrap().get::<i64>("id")?, 795);
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_59_select_list_aliases_in_where_and_having() -> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT, score INTEGER);
+         CREATE TABLE s (id TEXT PRIMARY KEY, t_id TEXT, flag INTEGER);
+         INSERT INTO t VALUES ('a', 'failed', 1), ('b', 'completed', 2), ('c', 'running', 3);
+         INSERT INTO s VALUES ('s1', 'a', 1), ('s2', 'b', 0);",
+    )?;
+
+    // Case 1: Correlated scalar subquery alias + column alias in WHERE.
+    let q1 = "SELECT id,
+                (SELECT flag FROM s WHERE s.t_id = t.id) AS f,
+                status AS st
+              FROM t
+              WHERE f = 1 OR st = 'running'
+              ORDER BY id ASC";
+    let r1 = db.query_sql(q1, &params! {})?;
+    assert_eq!(r1.len(), 2);
+    assert_eq!(r1.get(0).unwrap().get::<String>("id")?, "a");
+    assert_eq!(r1.get(0).unwrap().get::<i64>("f")?, 1);
+    assert_eq!(r1.get(0).unwrap().get::<String>("st")?, "failed");
+    assert_eq!(r1.get(1).unwrap().get::<String>("id")?, "c");
+    assert!(matches!(r1.get(1).unwrap().value("f"), Some(Value::Null)));
+    assert_eq!(r1.get(1).unwrap().get::<String>("st")?, "running");
+
+    // Case 2: CASE alias + alias inside COALESCE(...) IN (SELECT value FROM json_each(?)).
+    let q2 = "SELECT id,
+                (CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS may_be_live,
+                status AS presented_status
+              FROM t
+              WHERE may_be_live
+                 OR COALESCE(presented_status, 'idle') IN (SELECT value FROM json_each(?))
+              ORDER BY id ASC";
+    let r2 = db.query_sql(q2, &params! { "1" => "[\"failed\"]" })?;
+    assert_eq!(r2.len(), 2);
+    assert_eq!(r2.get(0).unwrap().get::<String>("id")?, "a");
+    assert_eq!(r2.get(0).unwrap().get::<i64>("may_be_live")?, 0);
+    assert_eq!(
+        r2.get(0).unwrap().get::<String>("presented_status")?,
+        "failed"
+    );
+    assert_eq!(r2.get(1).unwrap().get::<String>("id")?, "c");
+    assert_eq!(r2.get(1).unwrap().get::<i64>("may_be_live")?, 1);
+    assert_eq!(
+        r2.get(1).unwrap().get::<String>("presented_status")?,
+        "running"
+    );
+
+    // Case 3: Chained aliases + ORDER BY alias + derived table WHERE alias + real column precedence.
+    let q3 = "SELECT id,
+                score * 10 AS scaled,
+                scaled + 5 AS bumped
+              FROM t
+              WHERE bumped >= 25
+              ORDER BY bumped DESC";
+    let r3 = db.query_sql(q3, &params! {})?;
+    let ids3: Vec<String> = r3.iter().map(|r| r.get::<String>("id").unwrap()).collect();
+    assert_eq!(ids3, vec!["c", "b"]);
+
+    // Real column shadows same-named output alias in WHERE (SQLite rule).
+    let q_shadow = "SELECT id, score + 100 AS score FROM t WHERE score = 1";
+    let r_shadow = db.query_sql(q_shadow, &params! {})?;
+    assert_eq!(r_shadow.len(), 1);
+    assert_eq!(r_shadow.first().unwrap().get::<String>("id")?, "a");
+    assert_eq!(r_shadow.first().unwrap().get::<i64>("score")?, 101);
+
+    // Derived table WHERE alias resolution.
+    let q_derived = "SELECT id, (score * 2) AS dbl FROM (SELECT id, score FROM t) sub WHERE dbl >= 4 ORDER BY id ASC";
+    let r_derived = db.query_sql(q_derived, &params! {})?;
+    let ids_d: Vec<String> = r_derived
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert_eq!(ids_d, vec!["b", "c"]);
+
+    // HAVING alias resolution (aggregate alias).
+    db.execute_sql("INSERT INTO t VALUES ('d', 'failed', 4);", &params! {})?;
+    let r_having = db.query_sql(
+        "SELECT status, COUNT(*) AS cnt FROM t GROUP BY status HAVING cnt > 1",
+        &params! {},
+    )?;
+    assert_eq!(r_having.len(), 1);
+    assert_eq!(r_having.first().unwrap().get::<String>("status")?, "failed");
+    assert_eq!(r_having.first().unwrap().get::<i64>("cnt")?, 2);
+    Ok(())
+}
+
+#[test]
+fn issue_60_multi_index_or_across_disjoint_indexed_branches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT, score INTEGER);
+         CREATE TABLE s (id TEXT PRIMARY KEY, t_id TEXT, flag INTEGER);
+         CREATE INDEX idx_t_part ON t(score) WHERE status = 'failed';
+         INSERT INTO t VALUES ('a', 'failed', 1), ('b', 'completed', 2), ('c', 'running', 3), ('d', 'failed', 1);
+         INSERT INTO s VALUES ('s1', 'a', 1), ('s2', 'b', 0), ('s3', 'd', 0);",
+    )?;
+
+    let q = "SELECT id FROM t
+             WHERE (score = ? AND status = 'failed')
+                OR id IN (SELECT t_id FROM s WHERE flag = 0)
+             ORDER BY id ASC";
+
+    // Unbound EXPLAIN QUERY PLAN must pick MULTI_INDEX_OR (not FULL_SCAN).
+    let plan_unbound = db.query_sql(&format!("EXPLAIN QUERY PLAN {q}"), &params! {})?;
+    let detail_unbound = plan_unbound.first().unwrap().get::<String>("detail")?;
+    assert!(
+        detail_unbound.contains("MULTI_INDEX_OR")
+            && detail_unbound.contains("idx_t_part")
+            && detail_unbound.contains("PK_MULTI_LOOKUP"),
+        "expected MULTI_INDEX_OR with idx_t_part and PK_MULTI_LOOKUP, got: {detail_unbound}"
+    );
+
+    // Runtime execution deduplicates `'d'` (which matches BOTH branches!).
+    let rows = db.query_sql(q, &params! { "1" => 1_i64 })?;
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert_eq!(ids, vec!["a", "b", "d"]);
+
+    // Empty IN-subquery branch still narrows cleanly via the partial index branch.
+    let q_empty = "SELECT id FROM t
+                   WHERE (score = ? AND status = 'failed')
+                      OR id IN (SELECT t_id FROM s WHERE flag = 999)
+                   ORDER BY id ASC";
+    let plan_empty = db.query_sql(
+        &format!("EXPLAIN QUERY PLAN {q_empty}"),
+        &params! { "1" => 1_i64 },
+    )?;
+    let detail_empty = plan_empty.first().unwrap().get::<String>("detail")?;
+    assert!(
+        detail_empty.contains("idx_t_part"),
+        "expected idx_t_part when second OR branch is empty, got: {detail_empty}"
+    );
+    let rows_empty = db.query_sql(q_empty, &params! { "1" => 1_i64 })?;
+    let ids_empty: Vec<String> = rows_empty
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert_eq!(ids_empty, vec!["a", "d"]);
+
+    // Real-world T3 Code context transfers query with parameterized subquery in branch 2.
+    db.execute_sql_batch(
+        "CREATE TABLE transfers (
+             context_transfer_id TEXT PRIMARY KEY,
+             target_thread_id TEXT,
+             type TEXT,
+             payload_json TEXT
+         );
+         CREATE INDEX transfers_fork_idx ON transfers(target_thread_id) WHERE type = 'fork';
+         CREATE TABLE handoffs (
+             id TEXT PRIMARY KEY,
+             thread_id TEXT,
+             payload_json TEXT
+         );
+         CREATE INDEX handoffs_thread_idx ON handoffs(thread_id);
+         INSERT INTO transfers VALUES
+             ('tr1', 'th1', 'fork', '{\"k\":1}'),
+             ('tr2', 'th2', 'delegate', '{\"k\":2}'),
+             ('tr3', 'th3', 'delegate', '{\"k\":3}');
+         INSERT INTO handoffs VALUES ('h1', 'th1', '{\"transferId\":\"tr2\"}');",
+    )?;
+    let t3_q = "SELECT payload_json FROM transfers
+                WHERE (target_thread_id = ? AND type = 'fork')
+                   OR context_transfer_id IN (
+                        SELECT json_extract(payload_json, '$.transferId')
+                        FROM handoffs WHERE thread_id = ?
+                      )
+                ORDER BY rowid ASC";
+    let t3_plan = db.query_sql(&format!("EXPLAIN QUERY PLAN {t3_q}"), &params! {})?;
+    let t3_detail = t3_plan.first().unwrap().get::<String>("detail")?;
+    assert!(
+        t3_detail.contains("MULTI_INDEX_OR")
+            && t3_detail.contains("transfers_fork_idx")
+            && t3_detail.contains("PK_MULTI_LOOKUP"),
+        "expected MULTI_INDEX_OR on T3 query, got: {t3_detail}"
+    );
+    let t3_rows = db.query_sql(t3_q, &params! { "1" => "th1", "2" => "th1" })?;
+    let payloads: Vec<String> = t3_rows
+        .iter()
+        .map(|r| r.get::<String>("payload_json").unwrap())
+        .collect();
+    assert_eq!(payloads, vec!["{\"k\":1}", "{\"k\":2}"]);
+    Ok(())
+}
+
+#[test]
+fn issue_61_general_expression_partial_not_null_implication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE runs (
+             run_id TEXT PRIMARY KEY,
+             thread_id TEXT NOT NULL,
+             ordinal INTEGER NOT NULL,
+             payload_json TEXT NOT NULL
+         );
+         CREATE INDEX runs_restart_idx
+         ON runs(thread_id, json_extract(payload_json, '$.restartContinuationOfRunId'), ordinal)
+         WHERE json_valid(payload_json)
+           AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL;
+         INSERT INTO runs VALUES
+             ('r1', 't1', 1, '{}'),
+             ('r2', 't1', 2, '{\"restartContinuationOfRunId\":\"r1\"}'),
+             ('r3', 't1', 3, '{\"restartContinuationOfRunId\":\"r2\"}');",
+    )?;
+
+    // 1. Literal equality with INDEXED BY.
+    let r1 = db.query_sql(
+        "SELECT run_id FROM runs INDEXED BY runs_restart_idx
+         WHERE thread_id = 't1'
+           AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.restartContinuationOfRunId') = 'r1'",
+        &params! {},
+    )?;
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1.first().unwrap().get::<String>("run_id")?, "r2");
+
+    // 2. Parameterized equality with INDEXED BY (non-null and null bindings).
+    let q2 = "SELECT run_id FROM runs INDEXED BY runs_restart_idx
+              WHERE thread_id = 't1'
+                AND json_valid(payload_json)
+                AND json_extract(payload_json, '$.restartContinuationOfRunId') = ?";
+    let r2 = db.query_sql(q2, &params! { "1" => "r1" })?;
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2.first().unwrap().get::<String>("run_id")?, "r2");
+    assert!(
+        db.query_sql(q2, &params! { "1" => Value::Null })?
+            .is_empty()
+    );
+
+    // 3a. Aliased + correlated equality inside WITH RECURSIVE JOIN using INDEXED BY.
+    let r3_join = db.query_sql(
+        "WITH RECURSIVE run_chain(run_id) AS (
+             VALUES('r1')
+             UNION ALL
+             SELECT continuation.run_id
+             FROM run_chain
+             JOIN runs AS continuation INDEXED BY runs_restart_idx
+               ON continuation.thread_id = 't1'
+              AND json_valid(continuation.payload_json)
+              AND json_extract(continuation.payload_json, '$.restartContinuationOfRunId') = +run_chain.run_id
+         )
+         SELECT run_id FROM run_chain",
+        &params! {},
+    )?;
+    let chain_ids: Vec<String> = r3_join
+        .iter()
+        .map(|r| r.get::<String>("run_id").unwrap())
+        .collect();
+    assert_eq!(chain_ids, vec!["r1", "r2", "r3"]);
+
+    // 3b. Aliased + correlated scalar subquery using INDEXED BY.
+    let r3_sub = db.query_sql(
+        "SELECT run_chain.run_id AS base_id,
+                (SELECT continuation.run_id
+                 FROM runs AS continuation INDEXED BY runs_restart_idx
+                 WHERE continuation.thread_id = 't1'
+                   AND json_valid(continuation.payload_json)
+                   AND json_extract(continuation.payload_json, '$.restartContinuationOfRunId') = +run_chain.run_id) AS next_id
+         FROM runs AS run_chain
+         ORDER BY run_chain.ordinal ASC",
+        &params! {},
+    )?;
+    assert_eq!(r3_sub.len(), 3);
+    assert_eq!(r3_sub.get(0).unwrap().get::<String>("next_id")?, "r2");
+    assert_eq!(r3_sub.get(1).unwrap().get::<String>("next_id")?, "r3");
+    assert!(matches!(
+        r3_sub.get(2).unwrap().value("next_id"),
+        Some(Value::Null)
+    ));
+
+    // Negative guard: NOT (json_extract(...) = 'r1' AND ordinal = 1) must NOT match partial index!
+    let bad = db.query_sql(
+        "SELECT run_id FROM runs INDEXED BY runs_restart_idx
+         WHERE json_valid(payload_json)
+           AND NOT (json_extract(payload_json, '$.restartContinuationOfRunId') = 'r1' AND ordinal = 1)",
+        &params! {},
+    );
+    assert!(
+        bad.is_err(),
+        "negated conjunction must NOT imply partial expression IS NOT NULL"
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_62_unbound_explain_with_json_each_in_subquery() -> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE t (id TEXT PRIMARY KEY, tid TEXT, status TEXT);
+         CREATE INDEX idx_tid_status ON t(tid, status);
+         INSERT INTO t VALUES ('a', 't1', 'failed'), ('b', 't1', 'done');",
+    )?;
+
+    let p1 = db.query_sql(
+        "EXPLAIN QUERY PLAN SELECT * FROM t WHERE tid = ? AND status IN (SELECT value FROM json_each(?))",
+        &params! {},
+    )?;
+    let d1 = p1.first().unwrap().get::<String>("detail")?;
+    assert!(
+        d1.contains("idx_tid_status") && d1.contains("INDEX_MULTI_SCAN"),
+        "expected INDEX_MULTI_SCAN USING idx_tid_status on unbound EXPLAIN, got: {d1}"
+    );
+
+    let p2 = db.query_sql(
+        "EXPLAIN QUERY PLAN SELECT * FROM t INDEXED BY idx_tid_status WHERE tid = ? AND status IN (SELECT value FROM json_each(?))",
+        &params! {},
+    )?;
+    let d2 = p2.first().unwrap().get::<String>("detail")?;
+    assert!(
+        d2.contains("idx_tid_status") && d2.contains("INDEX_MULTI_SCAN"),
+        "expected INDEX_MULTI_SCAN USING idx_tid_status with INDEXED BY, got: {d2}"
+    );
+
+    // Runtime query with bound parameters returns exact matching row.
+    let rows = db.query_sql(
+        "SELECT id FROM t WHERE tid = ? AND status IN (SELECT value FROM json_each(?))",
+        &params! { "1" => "t1", "2" => "[\"failed\"]" },
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.first().unwrap().get::<String>("id")?, "a");
+    Ok(())
+}
+
+#[test]
+fn issue_63_except_and_intersect_set_operations() -> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT, score INTEGER);
+         INSERT INTO t VALUES ('a', 'failed', 1), ('b', 'completed', 2), ('c', 'running', 3);",
+    )?;
+
+    // Case 1: EXCEPT inside IN subquery.
+    let r1 = db.query_sql(
+        "SELECT id FROM t
+         WHERE rowid IN (
+           SELECT rowid FROM t WHERE score >= 1
+           EXCEPT
+           SELECT rowid FROM t WHERE id = ?
+         )
+         ORDER BY id ASC",
+        &params! { "1" => "b" },
+    )?;
+    let ids1: Vec<String> = r1.iter().map(|r| r.get::<String>("id").unwrap()).collect();
+    assert_eq!(ids1, vec!["a", "c"]);
+
+    // Case 2: INTERSECT inside IN subquery.
+    let r2 = db.query_sql(
+        "SELECT id FROM t
+         WHERE rowid IN (
+           SELECT rowid FROM t WHERE score >= 1
+           INTERSECT
+           SELECT rowid FROM t WHERE score <= 2
+         )
+         ORDER BY id ASC",
+        &params! {},
+    )?;
+    let ids2: Vec<String> = r2.iter().map(|r| r.get::<String>("id").unwrap()).collect();
+    assert_eq!(ids2, vec!["a", "b"]);
+
+    // Case 3: Compound ORDER BY / LIMIT / OFFSET applies to full EXCEPT result, not just RHS.
+    let r3 = db.query_sql(
+        "SELECT id FROM t WHERE score >= 1
+         EXCEPT
+         SELECT id FROM t WHERE id = 'b'
+         ORDER BY id DESC
+         LIMIT 1",
+        &params! {},
+    )?;
+    assert_eq!(r3.len(), 1);
+    assert_eq!(r3.first().unwrap().get::<String>("id")?, "c");
+
+    // Case 4: SQLite IS (NULL == NULL) deduplication & set difference/intersection semantics.
+    let r_null_except = db.query_sql(
+        "VALUES(NULL), (NULL), (1), (1), (2) EXCEPT VALUES(NULL), (2)",
+        &params! {},
+    )?;
+    assert_eq!(r_null_except.len(), 1);
+    assert_eq!(r_null_except.first().unwrap().get::<i64>("column1")?, 1);
+
+    let r_null_intersect = db.query_sql(
+        "VALUES(NULL), (NULL), (1) INTERSECT VALUES(NULL), (2)",
+        &params! {},
+    )?;
+    assert_eq!(r_null_intersect.len(), 1);
+    assert!(matches!(
+        r_null_intersect.first().unwrap().value("column1"),
+        Some(Value::Null)
+    ));
+
+    // Case 5: CTE + left-to-right SQLite compound precedence.
+    let r_cte = db.query_sql(
+        "WITH s AS (
+           SELECT id FROM t WHERE score <= 2
+           UNION ALL
+           SELECT id FROM t WHERE id = 'c'
+           EXCEPT
+           SELECT id FROM t WHERE id = 'b'
+           INTERSECT
+           SELECT id FROM t WHERE score >= 2
+         )
+         SELECT id FROM s",
+        &params! {},
+    )?;
+    assert_eq!(r_cte.len(), 1);
+    assert_eq!(r_cte.first().unwrap().get::<String>("id")?, "c");
+
+    // Case 6: Native HPQL syntax (`GET ... EXCEPT GET ...` and `GET ... INTERSECT GET ...`).
+    let r_native = db.query(
+        "GET t SCAN WHERE score >= 1 SELECT id EXCEPT GET t WHERE id = 'b' SELECT id ORDER BY id ASC;",
+        &params! {},
+    )?;
+    let native_ids: Vec<String> = r_native
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert_eq!(native_ids, vec!["a", "c"]);
+    Ok(())
+}
+
+#[test]
+fn issue_64_values_query_arm_standalone_cte_recursive_and_derived()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+
+    // Case 1: Recursive CTE anchor using VALUES(...).
+    let r1 = db.query_sql(
+        "WITH RECURSIVE seq(n) AS (
+           VALUES(1)
+           UNION ALL
+           SELECT n + 1 FROM seq WHERE n < 5
+         )
+         SELECT n FROM seq",
+        &params! {},
+    )?;
+    let nums: Vec<i64> = r1.iter().map(|r| r.get::<i64>("n").unwrap()).collect();
+    assert_eq!(nums, vec![1, 2, 3, 4, 5]);
+
+    // Case 2: Standalone VALUES table-value constructor with SQLite column1..columnN naming.
+    let r2 = db.query_sql("VALUES(1, 'x'), (2, 'y');", &params! {})?;
+    assert_eq!(r2.columns(), &["column1", "column2"]);
+    assert_eq!(r2.len(), 2);
+    assert_eq!(r2.get(0).unwrap().get::<i64>("column1")?, 1);
+    assert_eq!(r2.get(0).unwrap().get::<String>("column2")?, "x");
+    assert_eq!(r2.get(1).unwrap().get::<i64>("column1")?, 2);
+    assert_eq!(r2.get(1).unwrap().get::<String>("column2")?, "y");
+
+    // Case 3: Derived table, IN (VALUES ...), compound precedence with multi-tuple VALUES, and ORDER BY 1.
+    let r3 = db.query_sql(
+        "SELECT column1, column2 FROM (VALUES(2, 'b'), (1, 'a')) AS v ORDER BY column1 ASC",
+        &params! {},
+    )?;
+    assert_eq!(r3.len(), 2);
+    assert_eq!(r3.get(0).unwrap().get::<i64>("column1")?, 1);
+    assert_eq!(r3.get(0).unwrap().get::<String>("column2")?, "a");
+
+    let r4 = db.query_sql(
+        "VALUES(2, 'b'), (1, 'a') ORDER BY 1 ASC LIMIT 1",
+        &params! {},
+    )?;
+    assert_eq!(r4.len(), 1);
+    assert_eq!(r4.first().unwrap().get::<i64>("column1")?, 1);
+
+    db.execute_sql_batch(
+        "CREATE TABLE items (id TEXT PRIMARY KEY);
+         INSERT INTO items VALUES ('a'), ('b'), ('c');",
+    )?;
+    let r5 = db.query_sql(
+        "SELECT id FROM items WHERE id IN (VALUES('a'), ('c')) ORDER BY id ASC",
+        &params! {},
+    )?;
+    let ids5: Vec<String> = r5.iter().map(|r| r.get::<String>("id").unwrap()).collect();
+    assert_eq!(ids5, vec!["a", "c"]);
+
+    // Precedence: `SELECT id FROM items EXCEPT VALUES('b'), ('c')` must exclude BOTH 'b' and 'c'!
+    let r6 = db.query_sql(
+        "SELECT id FROM items EXCEPT VALUES('b'), ('c')",
+        &params! {},
+    )?;
+    let ids6: Vec<String> = r6.iter().map(|r| r.get::<String>("id").unwrap()).collect();
+    assert_eq!(ids6, vec!["a"]);
+
+    // Arity mismatch fails with syntax error.
+    assert!(db.query_sql("VALUES(1, 2), (3);", &params! {}).is_err());
+    Ok(())
+}

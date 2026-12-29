@@ -2401,33 +2401,29 @@ fn block_strictly_worse_than_cutoff(
         if matches!(worst_val, Value::Null) {
             return false;
         }
-        if !c.has_non_null {
+        if !c.has_non_null() {
             return true;
         }
-        match (&c.bounds, worst_val) {
-            (ColZoneBounds::Int { max, .. }, Value::I64(w) | Value::Timestamp(w)) => *max < *w,
-            (ColZoneBounds::Int { max, .. }, Value::I32(w) | Value::Date(w)) => {
-                *max < i64::from(*w)
-            }
-            (ColZoneBounds::Float { max, .. }, Value::F64(w)) => !w.is_nan() && *max < *w,
+        match (c.bounds(), worst_val) {
+            (ColZoneBounds::Int { max, .. }, Value::I64(w) | Value::Timestamp(w)) => max < *w,
+            (ColZoneBounds::Int { max, .. }, Value::I32(w) | Value::Date(w)) => max < i64::from(*w),
+            (ColZoneBounds::Float { max, .. }, Value::F64(w)) => !w.is_nan() && max < *w,
             (ColZoneBounds::StrPrefix { max, .. }, Value::Str(w)) => {
-                *max < str_prefix8_lo(w.as_bytes())
+                max < str_prefix8_lo(w.as_bytes())
             }
             _ => false,
         }
     } else {
         // ASC: NULL sorts smallest. If block has any NULL, it cannot be strictly worse.
-        if c.has_null || !c.has_non_null {
+        if c.has_null() || !c.has_non_null() {
             return false;
         }
-        match (&c.bounds, worst_val) {
-            (ColZoneBounds::Int { min, .. }, Value::I64(w) | Value::Timestamp(w)) => *min > *w,
-            (ColZoneBounds::Int { min, .. }, Value::I32(w) | Value::Date(w)) => {
-                *min > i64::from(*w)
-            }
-            (ColZoneBounds::Float { min, .. }, Value::F64(w)) => !w.is_nan() && *min > *w,
+        match (c.bounds(), worst_val) {
+            (ColZoneBounds::Int { min, .. }, Value::I64(w) | Value::Timestamp(w)) => min > *w,
+            (ColZoneBounds::Int { min, .. }, Value::I32(w) | Value::Date(w)) => min > i64::from(*w),
+            (ColZoneBounds::Float { min, .. }, Value::F64(w)) => !w.is_nan() && min > *w,
             (ColZoneBounds::StrPrefix { min, .. }, Value::Str(w)) => {
-                *min > str_prefix8_lo(w.as_bytes())
+                min > str_prefix8_lo(w.as_bytes())
             }
             _ => false,
         }

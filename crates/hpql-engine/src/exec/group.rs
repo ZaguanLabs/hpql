@@ -12,7 +12,8 @@ use super::compact::{
 };
 use super::{
     AggCtx, CteEnv, Engine, Params, QueryResult, RowMap, Session, compare_keys,
-    eval_aggregate_expr, eval_having_expr, heap_bytes, resolve_col, subquery, values_equal,
+    eval_aggregate_expr, eval_having_expr_with_select, heap_bytes, resolve_col, subquery,
+    values_equal,
 };
 
 /// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
@@ -566,8 +567,16 @@ impl Engine {
         let mut keyed = Vec::new();
         let mut out_rows = Vec::with_capacity(groups.len());
         for (depth, bucket) in groups {
+            let mut cached_select: Vec<Option<Value>> = Vec::new();
             if let Some(having_expr) = &q.having
-                && !eval_having_expr(having_expr, &bucket, &mut ctx)?
+                && !eval_having_expr_with_select(
+                    having_expr,
+                    &q.select,
+                    &terms[depth..],
+                    &bucket,
+                    &mut ctx,
+                    &mut cached_select,
+                )?
             {
                 continue;
             }
@@ -576,16 +585,20 @@ impl Engine {
                 q.select.len(),
             )?;
             let mut values = Vec::with_capacity(q.select.len());
-            for item in &q.select {
-                values.push(if let SelectItem::Expr { expr, .. } = item {
-                    if terms[depth..].contains(&expr) {
-                        Value::Null
+            for (idx, item) in q.select.iter().enumerate() {
+                values.push(
+                    if let Some(cached) = cached_select.get_mut(idx).and_then(Option::take) {
+                        cached
+                    } else if let SelectItem::Expr { expr, .. } = item {
+                        if terms[depth..].contains(&expr) {
+                            Value::Null
+                        } else {
+                            eval_aggregate_expr(expr, &bucket, &mut ctx)?
+                        }
                     } else {
-                        eval_aggregate_expr(expr, &bucket, &mut ctx)?
-                    }
-                } else {
-                    Value::Null
-                });
+                        Value::Null
+                    },
+                );
             }
             if q.order_by.is_empty() {
                 out_rows.push(Row { values });

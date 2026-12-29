@@ -252,14 +252,16 @@ pub struct CteDef {
     pub query: GetQuery,
 }
 
-/// Set operation combining `GET` branches (`UNION` / `UNION ALL`).
+/// Set operation combining `GET` branches (`UNION` / `UNION ALL` / `EXCEPT` / `INTERSECT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOpKind {
     Union,
     UnionAll,
+    Except,
+    Intersect,
 }
 
-/// Secondary branch combined into a `GET` query via `UNION [ALL]`.
+/// Secondary branch combined into a `GET` query via `UNION [ALL]`, `EXCEPT`, or `INTERSECT`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetOpBranch {
     pub op: SetOpKind,

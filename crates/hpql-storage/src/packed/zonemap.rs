@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! Per-block typed column zone maps (`BlockZoneMap`) and [`BlockReorderer`] for
-//! pre-decompression block pruning and Top-N early termination in `PackedStorage`.
+//! Per-block typed column zone maps ([`FlatTableZoneMaps`], [`BlockZoneMap`]) and
+//! [`BlockReorderer`] for pre-decompression block pruning and Top-N early termination in
+//! `PackedStorage`.
 //!
-//! Zone maps are computed on the fly while building data-table (`:tbl:`) blocks
-//! by zero-copy inspection of `0x04`/`0x05` offset-indexed rows, persisted in
-//! `SEG_FOOTER_V2` (backward compatible with legacy `SEG_FOOTER_V1`), and have
-//! zero byte overhead on secondary index (`:idx:`) and full-text (`:fts:`) tables.
+//! Performance & memory architecture:
+//! - [`ColZoneSummary`] is packed into **17 bytes** (`Copy`, zero enum/bool padding),
+//!   eliminating per-block `Box<[ColZoneSummary]>` heap fragmentation via a single
+//!   contiguous [`FlatTableZoneMaps`] arena.
+//! - Zone maps are stored **out-of-line** in `SEG_FOOTER_V3` and loaded lazily via
+//!   `OnceLock` only on the first unindexed pruned/reordered scan, costing **0 bytes of
+//!   idle RSS** and **0 ms open latency** on strict-index or read-only opens.
+//! - Legacy `v0.8.0` `SEG_FOOTER_V2` inline zone-map footers are also decoded lazily on
+//!   demand using the exact same wire codec.
 
 use std::cmp::Ordering;
 
@@ -30,8 +36,19 @@ const TAG_STR: u8 = 0x06;
 const TAG_TIMESTAMP: u8 = 0x09;
 const TAG_DATE: u8 = 0x0A;
 
+const FLAG_HAS_NULL: u8 = 0x01;
+const FLAG_HAS_NON_NULL: u8 = 0x02;
+const FLAG_EXACT_PREFIX: u8 = 0x04;
+const FLAG_HAS_NON_ASCII: u8 = 0x08;
+
+const BTAG_EMPTY: u8 = 0;
+const BTAG_INT: u8 = 1;
+const BTAG_FLOAT: u8 = 2;
+const BTAG_STR: u8 = 3;
+const BTAG_ANY: u8 = 4;
+
 /// Typed min/max summary bounds for one column across all rows in a data block.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColZoneBounds {
     /// No non-null values observed yet (all NULLs or empty).
     Empty,
@@ -45,129 +62,206 @@ pub enum ColZoneBounds {
         max: [u8; 8],
         /// `true` iff every non-null string in this block had byte length `<= 8`.
         exact_prefix: bool,
-        /// `true` iff any non-null string in this block contained a byte `>= 0x80`.
+        /// `true` iff any 8-byte prefix observed in this block contained a byte `>= 0x80`.
         has_non_ascii: bool,
     },
     /// Mixed incompatible types, non-finite float (`NaN`), or untracked column type.
     Any,
 }
 
-/// Column-level nullability and min/max summary for one data block.
-#[derive(Debug, Clone, PartialEq)]
+/// Compact 17-byte packed column-level nullability and min/max summary for one data block.
+///
+/// Packs all flag bits (`has_null`, `has_non_null`, `exact_prefix`, `has_non_ascii`, and
+/// 4-bit bound kind tag) into a single `u8` alongside raw 8-byte `min`/`max` payloads,
+/// eliminating enum and bool alignment padding completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColZoneSummary {
-    pub bounds: ColZoneBounds,
-    pub has_null: bool,
-    pub has_non_null: bool,
+    min_raw: [u8; 8],
+    max_raw: [u8; 8],
+    flags: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<ColZoneSummary>() <= 24);
 
 impl ColZoneSummary {
     #[must_use]
     const fn empty() -> Self {
         Self {
-            bounds: ColZoneBounds::Empty,
-            has_null: false,
-            has_non_null: false,
+            min_raw: [0u8; 8],
+            max_raw: [0u8; 8],
+            flags: BTAG_EMPTY << 4,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_null(&self) -> bool {
+        (self.flags & FLAG_HAS_NULL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_non_null(&self) -> bool {
+        (self.flags & FLAG_HAS_NON_NULL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    const fn btag(&self) -> u8 {
+        self.flags >> 4
+    }
+
+    #[inline]
+    fn set_btag(&mut self, tag: u8) {
+        self.flags = (self.flags & 0x0F) | (tag << 4);
+    }
+
+    /// Unpacks the typed [`ColZoneBounds`] summary from this compact 17-byte representation.
+    #[inline]
+    #[must_use]
+    pub fn bounds(&self) -> ColZoneBounds {
+        match self.btag() {
+            BTAG_EMPTY => ColZoneBounds::Empty,
+            BTAG_INT => ColZoneBounds::Int {
+                min: i64::from_le_bytes(self.min_raw),
+                max: i64::from_le_bytes(self.max_raw),
+            },
+            BTAG_FLOAT => ColZoneBounds::Float {
+                min: f64::from_le_bytes(self.min_raw),
+                max: f64::from_le_bytes(self.max_raw),
+            },
+            BTAG_STR => ColZoneBounds::StrPrefix {
+                min: self.min_raw,
+                max: self.max_raw,
+                exact_prefix: (self.flags & FLAG_EXACT_PREFIX) != 0,
+                has_non_ascii: (self.flags & FLAG_HAS_NON_ASCII) != 0,
+            },
+            _ => ColZoneBounds::Any,
         }
     }
 
     #[inline]
     fn observe_null(&mut self) {
-        self.has_null = true;
+        self.flags |= FLAG_HAS_NULL;
     }
 
     #[inline]
     fn observe_int(&mut self, v: i64) {
-        self.has_non_null = true;
-        match &mut self.bounds {
-            ColZoneBounds::Empty => self.bounds = ColZoneBounds::Int { min: v, max: v },
-            ColZoneBounds::Int { min, max } => {
-                if v < *min {
-                    *min = v;
+        self.flags |= FLAG_HAS_NON_NULL;
+        match self.btag() {
+            BTAG_EMPTY => {
+                self.set_btag(BTAG_INT);
+                let b = v.to_le_bytes();
+                self.min_raw = b;
+                self.max_raw = b;
+            }
+            BTAG_INT => {
+                let min = i64::from_le_bytes(self.min_raw);
+                let max = i64::from_le_bytes(self.max_raw);
+                if v < min {
+                    self.min_raw = v.to_le_bytes();
                 }
-                if v > *max {
-                    *max = v;
+                if v > max {
+                    self.max_raw = v.to_le_bytes();
                 }
             }
-            _ => self.bounds = ColZoneBounds::Any,
+            _ => self.set_btag(BTAG_ANY),
         }
     }
 
     #[inline]
     fn observe_float(&mut self, v: f64) {
-        self.has_non_null = true;
+        self.flags |= FLAG_HAS_NON_NULL;
         if v.is_nan() {
-            self.bounds = ColZoneBounds::Any;
+            self.set_btag(BTAG_ANY);
             return;
         }
         // Normalize -0.0 to +0.0 for deterministic ordering.
         let v = if v == 0.0 { 0.0 } else { v };
-        match &mut self.bounds {
-            ColZoneBounds::Empty => self.bounds = ColZoneBounds::Float { min: v, max: v },
-            ColZoneBounds::Float { min, max } => {
-                if v < *min {
-                    *min = v;
+        match self.btag() {
+            BTAG_EMPTY => {
+                self.set_btag(BTAG_FLOAT);
+                let b = v.to_le_bytes();
+                self.min_raw = b;
+                self.max_raw = b;
+            }
+            BTAG_FLOAT => {
+                let min = f64::from_le_bytes(self.min_raw);
+                let max = f64::from_le_bytes(self.max_raw);
+                if v < min {
+                    self.min_raw = v.to_le_bytes();
                 }
-                if v > *max {
-                    *max = v;
+                if v > max {
+                    self.max_raw = v.to_le_bytes();
                 }
             }
-            _ => self.bounds = ColZoneBounds::Any,
+            _ => self.set_btag(BTAG_ANY),
         }
     }
 
     #[inline]
     fn observe_str(&mut self, bytes: &[u8]) {
-        self.has_non_null = true;
+        self.flags |= FLAG_HAS_NON_NULL;
+        // O(1): only inspect the first 8 bytes (never scan multi-KB string payloads!).
         let prefix = str_prefix8_lo(bytes);
         let exact = bytes.len() <= 8;
-        let non_ascii = bytes.iter().any(|&b| b >= 0x80);
-        match &mut self.bounds {
-            ColZoneBounds::Empty => {
-                self.bounds = ColZoneBounds::StrPrefix {
-                    min: prefix,
-                    max: prefix,
-                    exact_prefix: exact,
-                    has_non_ascii: non_ascii,
-                };
-            }
-            ColZoneBounds::StrPrefix {
-                min,
-                max,
-                exact_prefix,
-                has_non_ascii,
-            } => {
-                if prefix < *min {
-                    *min = prefix;
+        let non_ascii = !prefix.is_ascii();
+        match self.btag() {
+            BTAG_EMPTY => {
+                self.set_btag(BTAG_STR);
+                self.min_raw = prefix;
+                self.max_raw = prefix;
+                if exact {
+                    self.flags |= FLAG_EXACT_PREFIX;
                 }
-                if prefix > *max {
-                    *max = prefix;
+                if non_ascii {
+                    self.flags |= FLAG_HAS_NON_ASCII;
                 }
-                *exact_prefix &= exact;
-                *has_non_ascii |= non_ascii;
             }
-            _ => self.bounds = ColZoneBounds::Any,
+            BTAG_STR => {
+                if prefix < self.min_raw {
+                    self.min_raw = prefix;
+                }
+                if prefix > self.max_raw {
+                    self.max_raw = prefix;
+                }
+                if !exact {
+                    self.flags &= !FLAG_EXACT_PREFIX;
+                }
+                if non_ascii {
+                    self.flags |= FLAG_HAS_NON_ASCII;
+                }
+            }
+            _ => self.set_btag(BTAG_ANY),
         }
     }
 
     #[inline]
     fn observe_other_non_null(&mut self) {
-        self.has_non_null = true;
-        self.bounds = ColZoneBounds::Any;
+        self.flags |= FLAG_HAS_NON_NULL;
+        self.set_btag(BTAG_ANY);
     }
 }
 
 /// Per-block collection of column zone-map summaries (`cols[col_idx]`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockZoneMap {
     /// Positional column summaries. Empty when the block is unprunable (e.g. legacy codec).
-    pub cols: Box<[ColZoneSummary]>,
+    pub cols: Vec<ColZoneSummary>,
 }
 
 impl BlockZoneMap {
     /// Empty/unprunable zone map (fail-safe: always yields [`ZoneMapVerdict::Unknown`]).
     #[must_use]
-    pub fn unprunable() -> Self {
-        Self { cols: Box::new([]) }
+    pub const fn unprunable() -> Self {
+        Self { cols: Vec::new() }
+    }
+
+    /// Reuses this buffer's heap capacity to mirror `slice` with zero per-block allocations.
+    #[inline]
+    pub(crate) fn copy_from_slice(&mut self, slice: &[ColZoneSummary]) {
+        self.cols.clear();
+        self.cols.extend_from_slice(slice);
     }
 
     #[inline]
@@ -183,7 +277,199 @@ impl BlockZoneMap {
     }
 }
 
-/// Streaming builder accumulating [`BlockZoneMap`] statistics while a data block is populated.
+/// Single-allocation flat arena storing per-block [`ColZoneSummary`] entries for one table.
+///
+/// Eliminates `n_blocks` separate heap allocations and slice headers. When every block in
+/// the table has the same column width (the common case), `block_offsets` is empty (0 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatTableZoneMaps {
+    num_blocks: usize,
+    uniform_cols: u8,
+    block_offsets: Box<[u32]>,
+    entries: Box<[ColZoneSummary]>,
+}
+
+impl FlatTableZoneMaps {
+    /// Returns the number of blocks covered by this table zone map.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.num_blocks
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.num_blocks == 0
+    }
+
+    /// Total number of packed [`ColZoneSummary`] entries held in the single flat allocation.
+    #[inline]
+    #[must_use]
+    pub fn entries_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the borrowed column summaries for block `block_idx` with zero allocations.
+    #[inline]
+    #[must_use]
+    pub fn block_cols(&self, block_idx: usize) -> &[ColZoneSummary] {
+        if block_idx >= self.num_blocks {
+            return &[];
+        }
+        if self.uniform_cols == u8::MAX {
+            let start = self.block_offsets[block_idx] as usize;
+            let end = self.block_offsets[block_idx + 1] as usize;
+            &self.entries[start..end]
+        } else {
+            let stride = usize::from(self.uniform_cols);
+            let start = block_idx * stride;
+            &self.entries[start..start + stride]
+        }
+    }
+
+    /// Builds a [`FlatTableZoneMaps`] from a slice of [`BlockZoneMap`]s.
+    #[must_use]
+    pub fn from_blocks(blocks: &[BlockZoneMap]) -> Self {
+        let mut builder = FlatTableZoneMapsBuilder::with_capacity(blocks.len());
+        for b in blocks {
+            builder.push_block_cols(&b.cols);
+        }
+        builder.finish()
+    }
+}
+
+/// Zero-fragmentation builder accumulating a table's per-block zone maps into a single
+/// contiguous `Vec<ColZoneSummary>`.
+#[derive(Debug, Default)]
+pub(crate) struct FlatTableZoneMapsBuilder {
+    num_blocks: usize,
+    uniform_cols: Option<u8>,
+    mixed_widths: bool,
+    block_offsets: Vec<u32>,
+    entries: Vec<ColZoneSummary>,
+}
+
+impl FlatTableZoneMapsBuilder {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub(crate) fn with_capacity(est_blocks: usize) -> Self {
+        Self {
+            num_blocks: 0,
+            uniform_cols: None,
+            mixed_widths: false,
+            block_offsets: Vec::new(),
+            entries: Vec::with_capacity(est_blocks.saturating_mul(8)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.num_blocks
+    }
+
+    pub(crate) fn push_block_cols(&mut self, cols: &[ColZoneSummary]) {
+        let width_u8 = u8::try_from(cols.len()).unwrap_or(u8::MAX - 1);
+        if self.mixed_widths {
+            self.entries.extend_from_slice(cols);
+            self.block_offsets
+                .push(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
+            self.num_blocks += 1;
+            return;
+        }
+        match self.uniform_cols {
+            None => {
+                self.uniform_cols = Some(width_u8);
+            }
+            Some(prev) if prev != width_u8 => {
+                // Transition lazily to variable-width offsets.
+                self.mixed_widths = true;
+                self.block_offsets.reserve(self.num_blocks + 2);
+                let stride = usize::from(prev);
+                for bi in 0..=self.num_blocks {
+                    self.block_offsets
+                        .push(u32::try_from(bi * stride).unwrap_or(u32::MAX));
+                }
+                self.entries.extend_from_slice(cols);
+                self.block_offsets
+                    .push(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
+                self.num_blocks += 1;
+                return;
+            }
+            Some(_) => {}
+        }
+        self.entries.extend_from_slice(cols);
+        self.num_blocks += 1;
+    }
+
+    pub(crate) fn extend_from_builder(&mut self, other: &Self) {
+        if other.num_blocks == 0 {
+            return;
+        }
+        if !self.mixed_widths
+            && !other.mixed_widths
+            && (self.num_blocks == 0 || self.uniform_cols == other.uniform_cols)
+        {
+            self.uniform_cols = other.uniform_cols;
+            self.entries.extend_from_slice(&other.entries);
+            self.num_blocks += other.num_blocks;
+            return;
+        }
+        for bi in 0..other.num_blocks {
+            let slice = if other.mixed_widths {
+                let s = other.block_offsets[bi] as usize;
+                let e = other.block_offsets[bi + 1] as usize;
+                &other.entries[s..e]
+            } else {
+                let stride = usize::from(other.uniform_cols.unwrap_or(0));
+                &other.entries[bi * stride..(bi + 1) * stride]
+            };
+            self.push_block_cols(slice);
+        }
+    }
+
+    pub(crate) fn extend_flat(&mut self, other: &FlatTableZoneMaps) {
+        if other.num_blocks == 0 {
+            return;
+        }
+        if !self.mixed_widths
+            && other.uniform_cols != u8::MAX
+            && (self.num_blocks == 0 || self.uniform_cols == Some(other.uniform_cols))
+        {
+            self.uniform_cols = Some(other.uniform_cols);
+            self.entries.extend_from_slice(&other.entries);
+            self.num_blocks += other.num_blocks;
+            return;
+        }
+        for bi in 0..other.num_blocks {
+            self.push_block_cols(other.block_cols(bi));
+        }
+    }
+
+    pub(crate) fn finish(self) -> FlatTableZoneMaps {
+        if self.mixed_widths {
+            FlatTableZoneMaps {
+                num_blocks: self.num_blocks,
+                uniform_cols: u8::MAX,
+                block_offsets: self.block_offsets.into_boxed_slice(),
+                entries: self.entries.into_boxed_slice(),
+            }
+        } else {
+            FlatTableZoneMaps {
+                num_blocks: self.num_blocks,
+                uniform_cols: self.uniform_cols.unwrap_or(0),
+                block_offsets: Box::new([]),
+                entries: self.entries.into_boxed_slice(),
+            }
+        }
+    }
+}
+
+/// Streaming builder accumulating per-block column statistics while a data block is populated.
 #[derive(Debug, Default)]
 pub(crate) struct BlockZoneMapBuilder {
     cols: Vec<ColZoneSummary>,
@@ -239,7 +525,7 @@ impl BlockZoneMapBuilder {
         }
         let tracked = num_cols.min(MAX_ZONEMAP_COLS);
         if self.cols.len() < tracked {
-            self.cols.resize_with(tracked, ColZoneSummary::empty);
+            self.cols.resize(tracked, ColZoneSummary::empty());
         }
         let payload = &raw[header_len..];
         let mut prev_end = 0usize;
@@ -294,12 +580,24 @@ impl BlockZoneMapBuilder {
         true
     }
 
+    /// Flushes the finished block summaries directly into `out` while retaining `self.cols`
+    /// capacity (zero per-block heap allocations).
+    pub(crate) fn finish_into_flat(&mut self, out: &mut FlatTableZoneMapsBuilder) {
+        if self.invalid || !self.observed_any {
+            out.push_block_cols(&[]);
+        } else {
+            out.push_block_cols(&self.cols);
+        }
+        self.reset();
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish_and_reset(&mut self) -> BlockZoneMap {
         let out = if self.invalid || !self.observed_any {
             BlockZoneMap::unprunable()
         } else {
             BlockZoneMap {
-                cols: std::mem::take(&mut self.cols).into_boxed_slice(),
+                cols: self.cols.clone(),
             }
         };
         self.reset();
@@ -318,26 +616,17 @@ pub enum ZoneMapVerdict {
     Unknown,
 }
 
-/// Statistics returned from pruned block scans.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PruneStats {
-    pub blocks_total: u64,
-    pub blocks_skipped: u64,
-}
-
-/// Sargeable block-level pruning predicate evaluated against [`BlockZoneMap`].
+/// Sargeable block-level pruning predicate evaluated against [`BlockZoneMap`] or
+/// [`FlatTableZoneMaps`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ZonePredicate {
-    IsNull {
-        col: usize,
-    },
-    IsNotNull {
-        col: usize,
-    },
-    IntEq {
-        col: usize,
-        val: i64,
-    },
+    /// `col IS NULL`.
+    IsNull { col: usize },
+    /// `col IS NOT NULL`.
+    IsNotNull { col: usize },
+    /// Integer equality (`col = val`).
+    IntEq { col: usize, val: i64 },
+    /// Integer range (`lo <= col <= hi`, with inclusive/exclusive flags).
     IntRange {
         col: usize,
         /// `(value, inclusive)`
@@ -345,6 +634,7 @@ pub enum ZonePredicate {
         /// `(value, inclusive)`
         hi: Option<(i64, bool)>,
     },
+    /// Finite `f64` equality or range.
     FloatRange {
         col: usize,
         /// `(value, inclusive)`
@@ -352,17 +642,137 @@ pub enum ZonePredicate {
         /// `(value, inclusive)`
         hi: Option<(f64, bool)>,
     },
-    StrPrefix {
-        col: usize,
-        prefix: Vec<u8>,
-    },
+    /// UTF-8 string prefix (`LIKE 'abc%'`, `STARTS_WITH`, or exact equality).
+    StrPrefix { col: usize, prefix: Vec<u8> },
+    /// UTF-8 lexicographic string range (`col >= lo`, `col <= hi`).
     StrRange {
         col: usize,
         lo: Option<(Vec<u8>, bool)>,
         hi: Option<(Vec<u8>, bool)>,
     },
-    And(Vec<ZonePredicate>),
-    Or(Vec<ZonePredicate>),
+    /// Conjunction: `AlwaysFalse` if ANY child is `AlwaysFalse`.
+    And(Vec<Self>),
+    /// Disjunction: `AlwaysFalse` iff ALL children are `AlwaysFalse`.
+    Or(Vec<Self>),
+}
+
+/// Runtime pruning counters for diagnostics and verification assertions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    pub blocks_total: u64,
+    pub blocks_skipped: u64,
+}
+
+impl ZonePredicate {
+    /// Convenience constructor for integer equality (`col = val`).
+    #[must_use]
+    pub const fn int_eq(col: usize, val: i64) -> Self {
+        Self::IntEq { col, val }
+    }
+
+    /// Convenience constructor for `f64` equality (`col = val`).
+    #[must_use]
+    pub const fn float_eq(col: usize, val: f64) -> Self {
+        Self::FloatRange {
+            col,
+            lo: Some((val, true)),
+            hi: Some((val, true)),
+        }
+    }
+
+    /// Convenience constructor for string equality (`col = s`).
+    #[must_use]
+    pub fn str_eq(col: usize, s: &str) -> Self {
+        let bytes = s.as_bytes().to_vec();
+        Self::StrRange {
+            col,
+            lo: Some((bytes.clone(), true)),
+            hi: Some((bytes, true)),
+        }
+    }
+
+    /// Evaluates this predicate against a borrowed block column slice (zero allocations).
+    #[must_use]
+    pub fn eval_cols(&self, cols: &[ColZoneSummary]) -> ZoneMapVerdict {
+        if cols.is_empty() {
+            return ZoneMapVerdict::Unknown;
+        }
+        match self {
+            Self::IsNull { col } => {
+                let Some(c) = cols.get(*col) else {
+                    return ZoneMapVerdict::Unknown;
+                };
+                if !c.has_null() {
+                    ZoneMapVerdict::AlwaysFalse
+                } else if !c.has_non_null() {
+                    ZoneMapVerdict::AlwaysTrue
+                } else {
+                    ZoneMapVerdict::Unknown
+                }
+            }
+            Self::IsNotNull { col } => {
+                let Some(c) = cols.get(*col) else {
+                    return ZoneMapVerdict::Unknown;
+                };
+                if !c.has_non_null() {
+                    ZoneMapVerdict::AlwaysFalse
+                } else if !c.has_null() {
+                    ZoneMapVerdict::AlwaysTrue
+                } else {
+                    ZoneMapVerdict::Unknown
+                }
+            }
+            Self::IntEq { col, val } => {
+                eval_int_range(cols, *col, Some((*val, true)), Some((*val, true)))
+            }
+            Self::IntRange { col, lo, hi } => eval_int_range(cols, *col, *lo, *hi),
+            Self::FloatRange { col, lo, hi } => eval_float_range(cols, *col, *lo, *hi),
+            Self::StrPrefix { col, prefix } => eval_str_prefix(cols, *col, prefix),
+            Self::StrRange { col, lo, hi } => eval_str_range(cols, *col, lo.as_ref(), hi.as_ref()),
+            Self::And(preds) => {
+                if preds.is_empty() {
+                    return ZoneMapVerdict::AlwaysTrue;
+                }
+                let mut all_true = true;
+                for p in preds {
+                    match p.eval_cols(cols) {
+                        ZoneMapVerdict::AlwaysFalse => return ZoneMapVerdict::AlwaysFalse,
+                        ZoneMapVerdict::Unknown => all_true = false,
+                        ZoneMapVerdict::AlwaysTrue => {}
+                    }
+                }
+                if all_true {
+                    ZoneMapVerdict::AlwaysTrue
+                } else {
+                    ZoneMapVerdict::Unknown
+                }
+            }
+            Self::Or(preds) => {
+                if preds.is_empty() {
+                    return ZoneMapVerdict::AlwaysFalse;
+                }
+                let mut all_false = true;
+                for p in preds {
+                    match p.eval_cols(cols) {
+                        ZoneMapVerdict::AlwaysTrue => return ZoneMapVerdict::AlwaysTrue,
+                        ZoneMapVerdict::Unknown => all_false = false,
+                        ZoneMapVerdict::AlwaysFalse => {}
+                    }
+                }
+                if all_false {
+                    ZoneMapVerdict::AlwaysFalse
+                } else {
+                    ZoneMapVerdict::Unknown
+                }
+            }
+        }
+    }
+
+    /// Evaluates this predicate against one block's [`BlockZoneMap`].
+    #[must_use]
+    pub fn eval_block(&self, zm: &BlockZoneMap) -> ZoneMapVerdict {
+        self.eval_cols(&zm.cols)
+    }
 }
 
 /// Returns the leading 8 bytes of `bytes`, zero-padded on the right.
@@ -385,96 +795,19 @@ pub fn str_prefix8_hi(bytes: &[u8]) -> [u8; 8] {
     out
 }
 
-impl ZonePredicate {
-    /// Evaluates this predicate against one block's [`BlockZoneMap`].
-    /// Never returns `AlwaysFalse` when a matching row could exist (zero false negatives).
-    #[must_use]
-    pub fn eval_block(&self, zm: &BlockZoneMap) -> ZoneMapVerdict {
-        if !zm.is_prunable() {
-            return ZoneMapVerdict::Unknown;
-        }
-        match self {
-            Self::IsNull { col } => {
-                let Some(c) = zm.col(*col) else {
-                    return ZoneMapVerdict::Unknown;
-                };
-                if !c.has_null {
-                    ZoneMapVerdict::AlwaysFalse
-                } else if !c.has_non_null {
-                    ZoneMapVerdict::AlwaysTrue
-                } else {
-                    ZoneMapVerdict::Unknown
-                }
-            }
-            Self::IsNotNull { col } => {
-                let Some(c) = zm.col(*col) else {
-                    return ZoneMapVerdict::Unknown;
-                };
-                if !c.has_non_null {
-                    ZoneMapVerdict::AlwaysFalse
-                } else if !c.has_null {
-                    ZoneMapVerdict::AlwaysTrue
-                } else {
-                    ZoneMapVerdict::Unknown
-                }
-            }
-            Self::IntEq { col, val } => {
-                eval_int_range(zm, *col, Some((*val, true)), Some((*val, true)))
-            }
-            Self::IntRange { col, lo, hi } => eval_int_range(zm, *col, *lo, *hi),
-            Self::FloatRange { col, lo, hi } => eval_float_range(zm, *col, *lo, *hi),
-            Self::StrPrefix { col, prefix } => eval_str_prefix(zm, *col, prefix),
-            Self::StrRange { col, lo, hi } => eval_str_range(zm, *col, lo.as_ref(), hi.as_ref()),
-            Self::And(children) => {
-                let mut all_true = true;
-                for child in children {
-                    match child.eval_block(zm) {
-                        ZoneMapVerdict::AlwaysFalse => return ZoneMapVerdict::AlwaysFalse,
-                        ZoneMapVerdict::AlwaysTrue => {}
-                        ZoneMapVerdict::Unknown => all_true = false,
-                    }
-                }
-                if all_true {
-                    ZoneMapVerdict::AlwaysTrue
-                } else {
-                    ZoneMapVerdict::Unknown
-                }
-            }
-            Self::Or(children) => {
-                if children.is_empty() {
-                    return ZoneMapVerdict::AlwaysFalse;
-                }
-                let mut all_false = true;
-                for child in children {
-                    match child.eval_block(zm) {
-                        ZoneMapVerdict::AlwaysTrue => return ZoneMapVerdict::AlwaysTrue,
-                        ZoneMapVerdict::AlwaysFalse => {}
-                        ZoneMapVerdict::Unknown => all_false = false,
-                    }
-                }
-                if all_false {
-                    ZoneMapVerdict::AlwaysFalse
-                } else {
-                    ZoneMapVerdict::Unknown
-                }
-            }
-        }
-    }
-}
-
 fn eval_int_range(
-    zm: &BlockZoneMap,
+    cols: &[ColZoneSummary],
     col: usize,
     lo: Option<(i64, bool)>,
     hi: Option<(i64, bool)>,
 ) -> ZoneMapVerdict {
-    let Some(c) = zm.col(col) else {
+    let Some(c) = cols.get(col) else {
         return ZoneMapVerdict::Unknown;
     };
-    if !c.has_non_null {
+    if !c.has_non_null() {
         return ZoneMapVerdict::AlwaysFalse;
     }
-    let ColZoneBounds::Int { min, max } = c.bounds else {
+    let ColZoneBounds::Int { min, max } = c.bounds() else {
         return ZoneMapVerdict::Unknown;
     };
     if let Some((lo_v, inc)) = lo
@@ -487,7 +820,7 @@ fn eval_int_range(
     {
         return ZoneMapVerdict::AlwaysFalse;
     }
-    if !c.has_null {
+    if !c.has_null() {
         let lo_ok = lo.is_none_or(|(lo_v, inc)| min > lo_v || (inc && min >= lo_v));
         let hi_ok = hi.is_none_or(|(hi_v, inc)| max < hi_v || (inc && max <= hi_v));
         if lo_ok && hi_ok {
@@ -498,18 +831,18 @@ fn eval_int_range(
 }
 
 fn eval_float_range(
-    zm: &BlockZoneMap,
+    cols: &[ColZoneSummary],
     col: usize,
     lo: Option<(f64, bool)>,
     hi: Option<(f64, bool)>,
 ) -> ZoneMapVerdict {
-    let Some(c) = zm.col(col) else {
+    let Some(c) = cols.get(col) else {
         return ZoneMapVerdict::Unknown;
     };
-    if !c.has_non_null {
+    if !c.has_non_null() {
         return ZoneMapVerdict::AlwaysFalse;
     }
-    let ColZoneBounds::Float { min, max } = c.bounds else {
+    let ColZoneBounds::Float { min, max } = c.bounds() else {
         return ZoneMapVerdict::Unknown;
     };
     if let Some((lo_v, inc)) = lo {
@@ -528,7 +861,7 @@ fn eval_float_range(
             return ZoneMapVerdict::AlwaysFalse;
         }
     }
-    if !c.has_null {
+    if !c.has_null() {
         let lo_ok = lo.is_none_or(|(lo_v, inc)| min > lo_v || (inc && min >= lo_v));
         let hi_ok = hi.is_none_or(|(hi_v, inc)| max < hi_v || (inc && max <= hi_v));
         if lo_ok && hi_ok {
@@ -538,21 +871,21 @@ fn eval_float_range(
     ZoneMapVerdict::Unknown
 }
 
-fn eval_str_prefix(zm: &BlockZoneMap, col: usize, prefix: &[u8]) -> ZoneMapVerdict {
-    let Some(c) = zm.col(col) else {
+fn eval_str_prefix(cols: &[ColZoneSummary], col: usize, prefix: &[u8]) -> ZoneMapVerdict {
+    let Some(c) = cols.get(col) else {
         return ZoneMapVerdict::Unknown;
     };
-    if !c.has_non_null {
+    if !c.has_non_null() {
         return ZoneMapVerdict::AlwaysFalse;
     }
     if prefix.is_empty() {
-        return if c.has_null {
+        return if c.has_null() {
             ZoneMapVerdict::Unknown
         } else {
             ZoneMapVerdict::AlwaysTrue
         };
     }
-    let ColZoneBounds::StrPrefix { min, max, .. } = c.bounds else {
+    let ColZoneBounds::StrPrefix { min, max, .. } = c.bounds() else {
         return ZoneMapVerdict::Unknown;
     };
     let lo_p = str_prefix8_lo(prefix);
@@ -564,15 +897,15 @@ fn eval_str_prefix(zm: &BlockZoneMap, col: usize, prefix: &[u8]) -> ZoneMapVerdi
 }
 
 fn eval_str_range(
-    zm: &BlockZoneMap,
+    cols: &[ColZoneSummary],
     col: usize,
     lo: Option<&(Vec<u8>, bool)>,
     hi: Option<&(Vec<u8>, bool)>,
 ) -> ZoneMapVerdict {
-    let Some(c) = zm.col(col) else {
+    let Some(c) = cols.get(col) else {
         return ZoneMapVerdict::Unknown;
     };
-    if !c.has_non_null {
+    if !c.has_non_null() {
         return ZoneMapVerdict::AlwaysFalse;
     }
     let ColZoneBounds::StrPrefix {
@@ -580,24 +913,19 @@ fn eval_str_range(
         max,
         exact_prefix,
         ..
-    } = c.bounds
+    } = c.bounds()
     else {
         return ZoneMapVerdict::Unknown;
     };
     if let Some((lo_bytes, inc)) = lo {
         let lo_p = str_prefix8_lo(lo_bytes);
-        // Any string `s` in block has `prefix8(s) <= max`. If `max < lo_p`, then `s < lo_bytes`.
-        // If `exact_prefix && lo_bytes.len() <= 8`, `prefix8` is exact so `max <= lo_p` for `>` also prunes!
         if max < lo_p || (!inc && exact_prefix && lo_bytes.len() <= 8 && max <= lo_p) {
             return ZoneMapVerdict::AlwaysFalse;
         }
     }
     if let Some((hi_bytes, inc)) = hi {
         let hi_p = str_prefix8_lo(hi_bytes);
-        // Any string `s` in block has `s >= min` (zero-padded 8-byte prefix).
-        // If `min > hi_p`, every `s` has prefix `> prefix8(hi_bytes)`, hence `s > hi_bytes`.
-        // For strict `< hi_bytes` with `hi_bytes.len() <= 8`, `min >= hi_p` guarantees `s >= hi_bytes`!
-        if min > hi_p || (!inc && hi_bytes.len() <= 8 && min >= hi_p) {
+        if min > hi_p || (!inc && exact_prefix && hi_bytes.len() <= 8 && min >= hi_p) {
             return ZoneMapVerdict::AlwaysFalse;
         }
     }
@@ -613,15 +941,27 @@ pub struct BlockReorderer;
 impl BlockReorderer {
     /// Returns a permutation of `0..zonemaps.len()` ordered by the best possible
     /// `sort_col` value inside each block.
-    ///
-    /// - For `ASC`: unprunable blocks first, then blocks containing `NULL`s (since
-    ///   `NULL` sorts smallest in HPQL), then ascending by block `min`.
-    /// - For `DESC`: unprunable blocks first, then descending by block `max`, then
-    ///   all-`NULL` blocks last.
     #[must_use]
     pub fn order_blocks(zonemaps: &[BlockZoneMap], sort_col: usize, desc: bool) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..zonemaps.len()).collect();
-        indices.sort_by(|&a, &b| cmp_block_priority(&zonemaps[a], &zonemaps[b], sort_col, desc));
+        indices.sort_by(|&a, &b| {
+            cmp_block_priority(&zonemaps[a].cols, &zonemaps[b].cols, sort_col, desc)
+        });
+        indices
+    }
+
+    /// Flat zero-allocation variant over [`FlatTableZoneMaps`].
+    #[must_use]
+    pub fn order_flat(zonemaps: &FlatTableZoneMaps, sort_col: usize, desc: bool) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..zonemaps.len()).collect();
+        indices.sort_by(|&a, &b| {
+            cmp_block_priority(
+                zonemaps.block_cols(a),
+                zonemaps.block_cols(b),
+                sort_col,
+                desc,
+            )
+        });
         indices
     }
 }
@@ -642,21 +982,21 @@ enum BlockPriorityKey {
     NullLast,
 }
 
-fn block_priority_key(zm: &BlockZoneMap, sort_col: usize, desc: bool) -> BlockPriorityKey {
-    let Some(c) = zm.col(sort_col) else {
+fn block_priority_key(cols: &[ColZoneSummary], sort_col: usize, desc: bool) -> BlockPriorityKey {
+    let Some(c) = cols.get(sort_col) else {
         return BlockPriorityKey::UnboundedFirst;
     };
-    if !desc && c.has_null {
+    if !desc && c.has_null() {
         return BlockPriorityKey::NullFirst;
     }
-    if !c.has_non_null {
+    if !c.has_non_null() {
         return if desc {
             BlockPriorityKey::NullLast
         } else {
             BlockPriorityKey::NullFirst
         };
     }
-    match c.bounds {
+    match c.bounds() {
         ColZoneBounds::Int { min, max } => BlockPriorityKey::Int(if desc { max } else { min }),
         ColZoneBounds::Float { min, max } => BlockPriorityKey::Float(if desc { max } else { min }),
         ColZoneBounds::StrPrefix { min, max, .. } => {
@@ -677,14 +1017,17 @@ fn priority_rank(k: BlockPriorityKey) -> u8 {
     match k {
         BlockPriorityKey::UnboundedFirst => 0,
         BlockPriorityKey::NullFirst => 1,
-        BlockPriorityKey::Int(_) => 2,
-        BlockPriorityKey::Float(_) => 3,
-        BlockPriorityKey::Str(_) => 4,
-        BlockPriorityKey::NullLast => 5,
+        BlockPriorityKey::Int(_) | BlockPriorityKey::Float(_) | BlockPriorityKey::Str(_) => 2,
+        BlockPriorityKey::NullLast => 3,
     }
 }
 
-fn cmp_block_priority(a: &BlockZoneMap, b: &BlockZoneMap, sort_col: usize, desc: bool) -> Ordering {
+fn cmp_block_priority(
+    a: &[ColZoneSummary],
+    b: &[ColZoneSummary],
+    sort_col: usize,
+    desc: bool,
+) -> Ordering {
     let ka = block_priority_key(a, sort_col, desc);
     let kb = block_priority_key(b, sort_col, desc);
     let ra = priority_rank(ka);
@@ -719,126 +1062,62 @@ fn cmp_block_priority(a: &BlockZoneMap, b: &BlockZoneMap, sort_col: usize, desc:
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary codec for SEG_FOOTER_V2 zone-map trailer
+// Wire-compatible compact binary codec for SEG_FOOTER_V2 & SEG_FOOTER_V3
 // ---------------------------------------------------------------------------
 
-const BTAG_EMPTY: u8 = 0;
-const BTAG_INT: u8 = 1;
-const BTAG_FLOAT: u8 = 2;
-const BTAG_STR: u8 = 3;
-const BTAG_ANY: u8 = 4;
-
-pub(crate) fn encode_table_zonemaps(zonemaps: &[BlockZoneMap], out: &mut Vec<u8>) {
+pub(crate) fn encode_flat_table_zonemaps(zonemaps: &FlatTableZoneMaps, out: &mut Vec<u8>) {
     encode_varint(zonemaps.len(), out);
-    for zm in zonemaps {
-        encode_varint(zm.cols.len(), out);
-        for c in &zm.cols {
-            let mut flags = 0u8;
-            if c.has_null {
-                flags |= 0x01;
-            }
-            if c.has_non_null {
-                flags |= 0x02;
-            }
-            match c.bounds {
-                ColZoneBounds::Empty => {
-                    out.push(flags | (BTAG_EMPTY << 4));
-                }
-                ColZoneBounds::Int { min, max } => {
-                    out.push(flags | (BTAG_INT << 4));
-                    out.extend_from_slice(&min.to_le_bytes());
-                    out.extend_from_slice(&max.to_le_bytes());
-                }
-                ColZoneBounds::Float { min, max } => {
-                    out.push(flags | (BTAG_FLOAT << 4));
-                    out.extend_from_slice(&min.to_le_bytes());
-                    out.extend_from_slice(&max.to_le_bytes());
-                }
-                ColZoneBounds::StrPrefix {
-                    min,
-                    max,
-                    exact_prefix,
-                    has_non_ascii,
-                } => {
-                    if exact_prefix {
-                        flags |= 0x04;
-                    }
-                    if has_non_ascii {
-                        flags |= 0x08;
-                    }
-                    out.push(flags | (BTAG_STR << 4));
-                    out.extend_from_slice(&min);
-                    out.extend_from_slice(&max);
-                }
-                ColZoneBounds::Any => {
-                    out.push(flags | (BTAG_ANY << 4));
-                }
+    for bi in 0..zonemaps.len() {
+        let cols = zonemaps.block_cols(bi);
+        encode_varint(cols.len(), out);
+        for c in cols {
+            out.push(c.flags);
+            if matches!(c.btag(), BTAG_INT | BTAG_FLOAT | BTAG_STR) {
+                out.extend_from_slice(&c.min_raw);
+                out.extend_from_slice(&c.max_raw);
             }
         }
     }
 }
 
-pub(crate) fn decode_table_zonemaps(
+pub(crate) fn decode_flat_table_zonemaps(
     input: &[u8],
-) -> Result<(Box<[BlockZoneMap]>, &[u8]), HpqlError> {
+) -> Result<(FlatTableZoneMaps, &[u8]), HpqlError> {
     let err = || HpqlError::Corrupt("corrupt segment block zone maps".into());
     let (n_blocks, mut rest) = decode_varint(input).ok_or_else(err)?;
-    let mut blocks = Vec::with_capacity(n_blocks);
+    let mut builder = FlatTableZoneMapsBuilder::with_capacity(n_blocks);
+    let mut row_cols: Vec<ColZoneSummary> = Vec::with_capacity(MAX_ZONEMAP_COLS);
     for _ in 0..n_blocks {
         let (n_cols, r) = decode_varint(rest).ok_or_else(err)?;
         rest = r;
-        let mut cols = Vec::with_capacity(n_cols);
+        row_cols.clear();
         for _ in 0..n_cols {
             let (&hdr, r) = rest.split_first().ok_or_else(err)?;
             rest = r;
-            let has_null = (hdr & 0x01) != 0;
-            let has_non_null = (hdr & 0x02) != 0;
             let btag = hdr >> 4;
-            let bounds = match btag {
-                BTAG_EMPTY => ColZoneBounds::Empty,
-                BTAG_INT => {
+            let summary = match btag {
+                BTAG_EMPTY | BTAG_ANY => ColZoneSummary {
+                    min_raw: [0u8; 8],
+                    max_raw: [0u8; 8],
+                    flags: hdr,
+                },
+                BTAG_INT | BTAG_FLOAT | BTAG_STR => {
                     let (min_b, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
                     let (max_b, r) = r.split_first_chunk::<8>().ok_or_else(err)?;
                     rest = r;
-                    ColZoneBounds::Int {
-                        min: i64::from_le_bytes(*min_b),
-                        max: i64::from_le_bytes(*max_b),
+                    ColZoneSummary {
+                        min_raw: *min_b,
+                        max_raw: *max_b,
+                        flags: hdr,
                     }
                 }
-                BTAG_FLOAT => {
-                    let (min_b, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-                    let (max_b, r) = r.split_first_chunk::<8>().ok_or_else(err)?;
-                    rest = r;
-                    ColZoneBounds::Float {
-                        min: f64::from_le_bytes(*min_b),
-                        max: f64::from_le_bytes(*max_b),
-                    }
-                }
-                BTAG_STR => {
-                    let (min_b, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
-                    let (max_b, r) = r.split_first_chunk::<8>().ok_or_else(err)?;
-                    rest = r;
-                    ColZoneBounds::StrPrefix {
-                        min: *min_b,
-                        max: *max_b,
-                        exact_prefix: (hdr & 0x04) != 0,
-                        has_non_ascii: (hdr & 0x08) != 0,
-                    }
-                }
-                BTAG_ANY => ColZoneBounds::Any,
                 _ => return Err(err()),
             };
-            cols.push(ColZoneSummary {
-                bounds,
-                has_null,
-                has_non_null,
-            });
+            row_cols.push(summary);
         }
-        blocks.push(BlockZoneMap {
-            cols: cols.into_boxed_slice(),
-        });
+        builder.push_block_cols(&row_cols);
     }
-    Ok((blocks.into_boxed_slice(), rest))
+    Ok((builder.finish(), rest))
 }
 
 #[cfg(test)]
@@ -875,70 +1154,75 @@ mod tests {
 
     #[test]
     fn zonemap_builder_verdicts_reorderer_and_roundtrip() -> Result<(), HpqlError> {
+        assert!(
+            std::mem::size_of::<ColZoneSummary>() <= 24,
+            "ColZoneSummary must stay <= 24 bytes, got {}",
+            std::mem::size_of::<ColZoneSummary>()
+        );
         let mut b = BlockZoneMapBuilder::new();
-        b.observe_entry(Some(&encode_test_row_u16(10, Some("apple"), Some(1.5))));
-        b.observe_entry(Some(&encode_test_row_u16(20, Some("apricot"), Some(3.5))));
+        b.observe_entry(Some(&encode_test_row_u16(10, Some("alice"), Some(1.5))));
+        b.observe_entry(Some(&encode_test_row_u16(20, Some("bob"), Some(2.5))));
+        let zm0 = b.finish_and_reset();
+
+        b.observe_entry(Some(&encode_test_row_u16(100, Some("zoe"), None)));
+        b.observe_entry(Some(&encode_test_row_u16(200, None, Some(9.5))));
         let zm1 = b.finish_and_reset();
 
-        b.observe_entry(Some(&encode_test_row_u16(100, Some("zebra"), None)));
-        b.observe_entry(Some(&encode_test_row_u16(200, None, None)));
-        let zm2 = b.finish_and_reset();
-
-        // Int range pruning & AlwaysTrue.
         assert_eq!(
-            ZonePredicate::IntEq { col: 0, val: 50 }.eval_block(&zm1),
+            ZonePredicate::int_eq(0, 50).eval_block(&zm0),
             ZoneMapVerdict::AlwaysFalse
+        );
+        assert_eq!(
+            ZonePredicate::int_eq(0, 15).eval_block(&zm0),
+            ZoneMapVerdict::Unknown
         );
         assert_eq!(
             ZonePredicate::IntRange {
                 col: 0,
-                lo: Some((10, true)),
+                lo: Some((5, true)),
                 hi: Some((25, true)),
             }
-            .eval_block(&zm1),
+            .eval_block(&zm0),
             ZoneMapVerdict::AlwaysTrue
         );
-        // String prefix pruning.
         assert_eq!(
             ZonePredicate::StrPrefix {
                 col: 1,
-                prefix: b"ban".to_vec(),
+                prefix: b"char".to_vec(),
             }
-            .eval_block(&zm1),
+            .eval_block(&zm0),
             ZoneMapVerdict::AlwaysFalse
         );
         assert_eq!(
-            ZonePredicate::StrPrefix {
-                col: 1,
-                prefix: b"ap".to_vec(),
-            }
-            .eval_block(&zm1),
+            ZonePredicate::IsNull { col: 1 }.eval_block(&zm0),
+            ZoneMapVerdict::AlwaysFalse
+        );
+        assert_eq!(
+            ZonePredicate::IsNull { col: 1 }.eval_block(&zm1),
             ZoneMapVerdict::Unknown
         );
-        // Nullability verdicts.
         assert_eq!(
-            ZonePredicate::IsNull { col: 2 }.eval_block(&zm1),
-            ZoneMapVerdict::AlwaysFalse
-        );
-        assert_eq!(
-            ZonePredicate::IsNull { col: 2 }.eval_block(&zm2),
+            ZonePredicate::IsNotNull { col: 1 }.eval_block(&zm0),
             ZoneMapVerdict::AlwaysTrue
         );
 
-        // Reorderer: ASC orders zm1 before zm2; DESC orders zm2 before zm1 on col 0!
-        let maps = vec![zm1.clone(), zm2.clone()];
+        let maps = [zm0, zm1];
         assert_eq!(BlockReorderer::order_blocks(&maps, 0, false), vec![0, 1]);
         assert_eq!(BlockReorderer::order_blocks(&maps, 0, true), vec![1, 0]);
-        // On col 2 (score): zm2 has NULLs, so ASC visits zm2 first (NULL < non-null), DESC visits zm1 first!
+        // Column 2 has NULL in block 1 -> ASC visits block 1 first (NULL smallest); DESC visits block 1 first (max 9.5).
         assert_eq!(BlockReorderer::order_blocks(&maps, 2, false), vec![1, 0]);
-        assert_eq!(BlockReorderer::order_blocks(&maps, 2, true), vec![0, 1]);
+        assert_eq!(BlockReorderer::order_blocks(&maps, 2, true), vec![1, 0]);
 
-        // Binary round-trip.
+        let flat = FlatTableZoneMaps::from_blocks(&maps);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat.entries_len(), 6);
+        assert_eq!(BlockReorderer::order_flat(&flat, 0, true), vec![1, 0]);
+
         let mut buf = Vec::new();
-        encode_table_zonemaps(&maps, &mut buf);
-        let (decoded, tail) = decode_table_zonemaps(&buf)?;
+        encode_flat_table_zonemaps(&flat, &mut buf);
+        let (decoded, tail) = decode_flat_table_zonemaps(&buf)?;
         assert!(tail.is_empty());
-        assert_eq!(decoded.as_ref(), maps.as_slice());
+        assert_eq!(decoded, flat);
         Ok(())
     }
 }

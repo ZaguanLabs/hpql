@@ -508,6 +508,7 @@ impl Engine {
                         super::AccessPlan::IndexMultiScan { index_name, .. } => {
                             format!("INDEX_MULTI_SCAN USING {index_name}")
                         }
+                        super::AccessPlan::MultiIndexOr { .. } => "MULTI_INDEX_OR".to_owned(),
                         _ => String::new(),
                     };
                     if !desc.is_empty() {

@@ -305,7 +305,7 @@ fn translate_sqlite_dyn(
     let norm = normalize_sqlite_tokens(cleaned, &mut param_counter);
 
     match first.as_str() {
-        "SELECT" | "WITH" => translate_select_or_with(&norm, table_columns),
+        "SELECT" | "WITH" | "VALUES" => translate_select_or_with(&norm, table_columns),
         "INSERT" | "REPLACE" => translate_insert(&norm, table_columns),
         "UPDATE" => translate_update(&norm),
         "DELETE" => translate_delete(&norm),
@@ -916,7 +916,12 @@ fn rewrite_subqueries_in_expr(expr: &str) -> Result<String, HpqlError> {
         {
             let inner = expr[i + 1..close].trim();
             let kw = first_keyword(inner);
-            if kw.eq_ignore_ascii_case("SELECT") || kw.eq_ignore_ascii_case("WITH") {
+            if kw.eq_ignore_ascii_case("SELECT")
+                || kw.eq_ignore_ascii_case("WITH")
+                || (kw.eq_ignore_ascii_case("VALUES")
+                    && is_subquery_paren_prefix(&expr[..i])
+                    && is_values_query_arm(inner))
+            {
                 let translated = translate_select_to_hpql_body(inner)?;
                 out.push('(');
                 out.push_str(&translated);
@@ -1409,20 +1414,80 @@ fn translate_select_to_hpql_body(sql: &str) -> Result<String, HpqlError> {
         return Ok(out);
     }
 
-    // Handle top-level `UNION [ALL]` branches
-    let union_branches = split_top_level_union(trimmed);
-    if union_branches.len() > 1 {
+    // Handle top-level compound set operations (`UNION [ALL]`, `EXCEPT`, `INTERSECT`).
+    let compound_branches = split_top_level_compound(trimmed);
+    if compound_branches.len() > 1 {
+        let last_idx = compound_branches.len() - 1;
         let mut out = String::new();
-        for (idx, (op, branch)) in union_branches.iter().enumerate() {
+        let mut trailing_compound_order: Option<String> = None;
+        let mut trailing_compound_limit: Option<String> = None;
+
+        for (idx, (op, branch)) in compound_branches.iter().enumerate() {
             if idx > 0 {
                 let _ = write!(out, " {op} ");
             }
             let b_trim = branch.trim();
-            if b_trim.starts_with('(') && find_matching_paren(b_trim, 0) == Some(b_trim.len() - 1) {
-                let inner = translate_select_to_hpql_body(&b_trim[1..b_trim.len() - 1])?;
-                let _ = write!(out, "({inner})");
+            let (b_body, order_raw, limit_raw) = if idx == last_idx {
+                split_trailing_compound_modifiers(b_trim)
             } else {
-                out.push_str(&translate_single_select(b_trim)?);
+                (b_trim, None, None)
+            };
+            if let Some(o) = order_raw {
+                trailing_compound_order = Some(rewrite_subqueries_in_expr(o)?);
+            }
+            if let Some(l) = limit_raw {
+                trailing_compound_limit = Some(translate_limit_clause(l)?);
+            }
+
+            if b_body.starts_with('(') && find_matching_paren(b_body, 0) == Some(b_body.len() - 1) {
+                let inner = translate_select_to_hpql_body(&b_body[1..b_body.len() - 1])?;
+                let _ = write!(out, "({inner})");
+            } else if strip_kw_prefix(b_body, "VALUES").is_some() {
+                let (translated, is_multi) = translate_values_arm(b_body)?;
+                if idx > 0 && is_multi {
+                    let _ = write!(out, "({translated})");
+                } else {
+                    out.push_str(&translated);
+                }
+            } else {
+                out.push_str(&translate_single_select(b_body)?);
+            }
+        }
+        if let Some(o) = trailing_compound_order {
+            let _ = write!(out, " {o}");
+        }
+        if let Some(l) = trailing_compound_limit {
+            let _ = write!(out, " {l}");
+        }
+        return Ok(out);
+    }
+
+    if strip_kw_prefix(trimmed, "VALUES").is_some() {
+        let (body, order_raw, limit_raw) = split_trailing_compound_modifiers(trimmed);
+        let (mut out, is_multi) = translate_values_arm(body)?;
+        let order_hpql = order_raw.map(rewrite_subqueries_in_expr).transpose()?;
+        let limit_hpql = limit_raw.map(translate_limit_clause).transpose()?;
+        if is_multi {
+            if let Some(o) = order_hpql {
+                let _ = write!(out, " {o}");
+            }
+            if let Some(l) = limit_hpql {
+                let _ = write!(out, " {l}");
+            }
+        } else if order_hpql.is_some() || limit_hpql.is_some() {
+            // Single-tuple `VALUES (...) ORDER BY ... LIMIT ...`: place modifiers before `SELECT`.
+            if let Some(sel_pos) = find_top_level_kw(&out, "SELECT") {
+                let head = out[..sel_pos].trim_end();
+                let tail = &out[sel_pos..];
+                let mut rebuilt = head.to_owned();
+                if let Some(o) = order_hpql {
+                    let _ = write!(rebuilt, " {o}");
+                }
+                if let Some(l) = limit_hpql {
+                    let _ = write!(rebuilt, " {l}");
+                }
+                let _ = write!(rebuilt, " {tail}");
+                out = rebuilt;
             }
         }
         return Ok(out);
@@ -1431,7 +1496,153 @@ fn translate_select_to_hpql_body(sql: &str) -> Result<String, HpqlError> {
     translate_single_select(trimmed)
 }
 
-fn split_top_level_union(s: &str) -> Vec<(&'static str, &str)> {
+fn is_subquery_paren_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    let Some(&last) = trimmed.as_bytes().last() else {
+        return true;
+    };
+    if !(last.is_ascii_alphanumeric() || last == b'_') {
+        return true;
+    }
+    let mut start = trimmed.len();
+    let bytes = trimmed.as_bytes();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let kw = &trimmed[start..];
+    matches!(
+        kw.to_ascii_uppercase().as_str(),
+        "IN" | "EXISTS"
+            | "FROM"
+            | "JOIN"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "WHERE"
+            | "HAVING"
+            | "ON"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "CASE"
+            | "SELECT"
+            | "SET"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "AS"
+            | "RETURNING"
+    )
+}
+
+fn is_values_query_arm(sql: &str) -> bool {
+    let (body, _, _) = split_trailing_compound_modifiers(sql.trim());
+    let Some(after) = strip_kw_prefix(body, "VALUES") else {
+        return false;
+    };
+    let rest = after.trim();
+    if !rest.starts_with('(') {
+        return false;
+    }
+    let tuples = split_top_level_commas(rest);
+    !tuples.is_empty()
+        && tuples.iter().all(|t| {
+            let tt = t.trim();
+            tt.starts_with('(') && find_matching_paren(tt, 0) == Some(tt.len() - 1)
+        })
+}
+
+fn split_trailing_compound_modifiers(branch: &str) -> (&str, Option<&str>, Option<&str>) {
+    let trimmed = branch.trim();
+    // If the entire branch is wrapped in matching parens `(SELECT ... ORDER BY ... LIMIT ...)`,
+    // those modifiers belong inside the parenthesized branch, not to the outer compound.
+    if trimmed.starts_with('(') && find_matching_paren(trimmed, 0) == Some(trimmed.len() - 1) {
+        return (trimmed, None, None);
+    }
+    let order_pos = find_top_level_kw(trimmed, "ORDER")
+        .filter(|&op| strip_kw_prefix(&trimmed[op + 5..], "BY").is_some());
+    let limit_pos = find_top_level_kw(trimmed, "LIMIT");
+    let end = [order_pos, limit_pos]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(trimmed.len());
+    let body = trimmed[..end].trim();
+    let order_raw = order_pos.map(|op| {
+        let o_end = limit_pos.filter(|&p| p > op).unwrap_or(trimmed.len());
+        trimmed[op..o_end].trim()
+    });
+    let limit_raw = limit_pos.map(|lp| trimmed[lp + 5..].trim());
+    (body, order_raw, limit_raw)
+}
+
+/// Translates a `VALUES (e1, e2), (e3, e4)` query arm into tableless `GET json_each('[null]')`
+/// branches combined with `UNION ALL`. Returns `(hpql, is_multi_tuple)`.
+fn translate_values_arm(sql: &str) -> Result<(String, bool), HpqlError> {
+    let rest = strip_kw_prefix(sql, "VALUES")
+        .ok_or_else(|| HpqlError::Syntax {
+            offset: 0,
+            message: format!("expected VALUES in `{sql}`"),
+        })?
+        .trim();
+    let raw_tuples = split_top_level_commas(rest);
+    if raw_tuples.is_empty() {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "VALUES clause requires at least one row tuple".to_owned(),
+        });
+    }
+    let mut expected_arity: Option<usize> = None;
+    let mut out = String::new();
+    for (row_idx, raw_tuple) in raw_tuples.iter().enumerate() {
+        let tt = raw_tuple.trim();
+        if !tt.starts_with('(') || find_matching_paren(tt, 0) != Some(tt.len() - 1) {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!("expected parenthesized row tuple in VALUES near `{tt}`"),
+            });
+        }
+        let inner = tt[1..tt.len() - 1].trim();
+        let cells = split_top_level_commas(inner);
+        if cells.is_empty() || (cells.len() == 1 && cells[0].trim().is_empty()) {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "empty tuple in VALUES clause".to_owned(),
+            });
+        }
+        if let Some(arity) = expected_arity {
+            if cells.len() != arity {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!(
+                        "all VALUES must have the same number of terms: expected {arity}, got {}",
+                        cells.len()
+                    ),
+                });
+            }
+        } else {
+            expected_arity = Some(cells.len());
+        }
+        if row_idx > 0 {
+            out.push_str(" UNION ALL ");
+        }
+        out.push_str("GET json_each('[null]') SELECT ");
+        for (col_idx, cell) in cells.iter().enumerate() {
+            if col_idx > 0 {
+                out.push_str(", ");
+            }
+            let rewritten = rewrite_subqueries_in_expr(cell.trim())?;
+            if row_idx == 0 {
+                let _ = write!(out, "{rewritten} AS column{}", col_idx + 1);
+            } else {
+                out.push_str(&rewritten);
+            }
+        }
+    }
+    Ok((out, raw_tuples.len() > 1))
+}
+
+fn split_top_level_compound(s: &str) -> Vec<(&'static str, &str)> {
     let bytes = s.as_bytes();
     let mut parts: Vec<(&'static str, &str)> = Vec::new();
     let mut depth = 0usize;
@@ -1458,7 +1669,8 @@ fn split_top_level_union(s: &str) -> Vec<(&'static str, &str)> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if s[w_start..i].eq_ignore_ascii_case("UNION") {
+            let word = &s[w_start..i];
+            if word.eq_ignore_ascii_case("UNION") {
                 parts.push((pending_op, s[start..w_start].trim()));
                 let rest = &s[i..];
                 if let Some(after_all) = strip_kw_prefix(rest, "ALL") {
@@ -1467,6 +1679,14 @@ fn split_top_level_union(s: &str) -> Vec<(&'static str, &str)> {
                 } else {
                     pending_op = "UNION";
                 }
+                start = i;
+            } else if word.eq_ignore_ascii_case("EXCEPT") {
+                parts.push((pending_op, s[start..w_start].trim()));
+                pending_op = "EXCEPT";
+                start = i;
+            } else if word.eq_ignore_ascii_case("INTERSECT") {
+                parts.push((pending_op, s[start..w_start].trim()));
+                pending_op = "INTERSECT";
                 start = i;
             }
             continue;
