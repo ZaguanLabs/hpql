@@ -5564,13 +5564,22 @@ impl Engine {
         charge(256, 1)?;
         match stmt {
             Statement::Get(q) | Statement::Analyze(q) => {
-                let flattened_owned;
-                let q = if q.ctes.is_empty() {
+                let mut explain_owned;
+                let mut q = if q.ctes.is_empty() {
                     q.as_ref()
                 } else {
-                    flattened_owned = self.flatten_ctes_for_query(session, q, None);
-                    &flattened_owned
+                    explain_owned = self.flatten_ctes_for_query(session, q, None);
+                    &explain_owned
                 };
+                if q.ctes.is_empty()
+                    && q.set_ops.is_empty()
+                    && q.derived.is_some()
+                    && let Some(flat_d) =
+                        self.try_flatten_derived_query(session, q, None, &CteEnv::new())
+                {
+                    explain_owned = flat_d;
+                    q = &explain_owned;
+                }
                 if !q.ctes.is_empty()
                     || !q.set_ops.is_empty()
                     || q.derived.is_some()
@@ -5675,22 +5684,28 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut explain_q = std::borrow::Cow::Borrowed(q);
+        if !q.joins.is_empty() {
+            let mut pruned = q.clone();
+            if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
+                explain_q = std::borrow::Cow::Owned(pruned);
+            }
+        }
         let mut explain_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
-        if let Some(filter) = &q.filter
+        if let Some(filter) = &explain_q.filter
             && expr_has_subquery(filter)
             && let Some(pushed) = self.push_uncorrelated_in_subqueries(
                 session,
                 &tbl,
-                q.alias.as_deref(),
+                explain_q.alias.as_deref(),
                 filter,
                 params,
-                q.allow_scan,
+                explain_q.allow_scan,
                 ctes,
             )?
         {
             always_false = pushed.always_false;
-            let mut rewritten = q.clone();
+            let mut rewritten = explain_q.into_owned();
             rewritten.filter = Some(pushed.filter);
             explain_q = std::borrow::Cow::Owned(rewritten);
             if let Some(lp) = pushed.params {
@@ -8718,7 +8733,16 @@ impl Engine {
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
         let empty = CteEnv::new();
-        self.exec_get_with_context(session, q, None, params, false, &empty, None)
+        self.exec_get_inner(
+            session,
+            q,
+            None,
+            params,
+            false,
+            &empty,
+            None,
+            !session.sqlite_mode,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8740,7 +8764,7 @@ impl Engine {
             outer_allow_scan,
             ctes,
             top_n_hint,
-            true,
+            false,
         )
     }
 
@@ -8802,6 +8826,18 @@ impl Engine {
             return self.exec_set_ops(session, q, outer_row, params, effective_scan, ctes);
         }
         if let Some(source) = &q.derived {
+            if let Some(flattened) = self.try_flatten_derived_query(session, q, outer_row, ctes) {
+                return self.exec_get_inner(
+                    session,
+                    &flattened,
+                    outer_row,
+                    params,
+                    effective_scan,
+                    ctes,
+                    top_n_hint,
+                    need_cursor,
+                );
+            }
             let top_n = extract_top_n_window_hint(q.filter.as_ref(), &source.query.select, params);
             let hint_ref = top_n.as_ref().map(|(a, k)| (a.as_str(), *k));
             let derived_outer = if source.counters.is_empty() {
@@ -8889,15 +8925,21 @@ impl Engine {
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut effective_q = std::borrow::Cow::Borrowed(q);
+        if !q.joins.is_empty() {
+            let mut pruned = q.clone();
+            if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
+                effective_q = std::borrow::Cow::Owned(pruned);
+            }
+        }
         let mut effective_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
         if outer_row.is_none()
-            && let Some(filter) = &q.filter
+            && let Some(filter) = &effective_q.filter
             && expr_has_subquery(filter)
             && let Some(pushed) = self.push_uncorrelated_in_subqueries(
                 session,
                 &tbl,
-                q.alias.as_deref(),
+                effective_q.alias.as_deref(),
                 filter,
                 params,
                 effective_scan,
@@ -8905,7 +8947,7 @@ impl Engine {
             )?
         {
             always_false = pushed.always_false;
-            let mut rewritten = q.clone();
+            let mut rewritten = effective_q.into_owned();
             rewritten.filter = Some(pushed.filter);
             effective_q = std::borrow::Cow::Owned(rewritten);
             if let Some(lp) = pushed.params {

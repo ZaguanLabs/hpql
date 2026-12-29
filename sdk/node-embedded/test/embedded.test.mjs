@@ -2335,4 +2335,140 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #57-#58: dead PK LEFT JOIN elimination, expr/subquery PK probes in streaming LEFT JOIN, derived flattening, JOIN <NOT MATERIALIZED CTE> inlining, need_cursor=false, and subquery selective decoding', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+    db.executeSqlBatch(`
+      CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL);
+      CREATE INDEX runs_thread_ord_idx ON runs (thread_id, ordinal DESC);
+      CREATE TABLE nodes (node_id TEXT PRIMARY KEY, root_node_id TEXT);
+      CREATE TABLE run_attempts (attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, root_node_id TEXT NOT NULL, attempt_ordinal INTEGER NOT NULL, status TEXT NOT NULL);
+      CREATE INDEX run_attempts_run_root_idx ON run_attempts (run_id, root_node_id, attempt_ordinal DESC);
+      CREATE TABLE turn_item_counts (thread_id TEXT NOT NULL, run_key TEXT NOT NULL, item_count INTEGER NOT NULL, PRIMARY KEY (thread_id, run_key));
+      CREATE TABLE turn_items (
+        turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT,
+        ordinal INTEGER NOT NULL, type TEXT NOT NULL, inline_work_output INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL
+      );
+      CREATE INDEX items_window_ordinal_idx ON turn_items (thread_id, ordinal, turn_item_id, run_id, type, inline_work_output);
+      CREATE INDEX items_run_ordinal_idx ON turn_items (run_id, ordinal);
+    `);
+    const pad = JSON.stringify({ body: 'x'.repeat(2048) });
+    const tx = db.beginTransaction();
+    for (let r = 0; r < 10; r++) {
+      tx.executeSql('INSERT INTO runs VALUES (?, ?, ?, ?)', [`r${r}`, 't1', r, r === 9 ? 'rolled_back' : 'completed']);
+      tx.executeSql('INSERT INTO nodes VALUES (?, ?)', [`n${r}`, `root${r}`]);
+      tx.executeSql('INSERT INTO run_attempts VALUES (?, ?, ?, 1, ?)', [`att-${r}`, `r${r}`, `root${r}`, `ok-${r}`]);
+      tx.executeSql('INSERT INTO turn_item_counts VALUES (?, ?, ?)', ['t1', `r${r}`, r % 2 === 0 ? 200 : 10]);
+    }
+    for (let i = 0; i < 400; i++) {
+      const r = Math.floor(i / 40);
+      tx.executeSql('INSERT INTO turn_items VALUES (?, ?, ?, ?, ?, ?, 1, ?)', [
+        `ti-${String(i).padStart(4, '0')}`,
+        't1',
+        `r${r}`,
+        `n${r}`,
+        i,
+        i % 40 === 0 ? 'user_message' : 'tool_call',
+        pad,
+      ]);
+    }
+    tx.commit();
+
+    // Gap 1: dead attempt + node LEFT JOINs eliminated
+    const q1 = `
+      WITH eligible_scan AS NOT MATERIALIZED (
+        SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type, attempt.status AS attempt_status
+        FROM turn_items AS item INDEXED BY items_window_ordinal_idx
+        LEFT JOIN runs AS run ON run.run_id = item.run_id
+        LEFT JOIN nodes AS node ON ? = 1 AND node.node_id = item.node_id
+        LEFT JOIN run_attempts AS attempt ON ? = 1 AND attempt.attempt_id = (
+          SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id) ORDER BY attempt_ordinal DESC LIMIT 1
+        )
+        WHERE item.thread_id = 't1' AND (run.status IS NULL OR run.status <> 'rolled_back')
+      )
+      SELECT item_rowid, ordinal, turn_item_id FROM eligible_scan WHERE ordinal >= 0 ORDER BY ordinal DESC, turn_item_id DESC LIMIT 5
+    `;
+    const eqp1 = db.querySql(`EXPLAIN QUERY PLAN ${q1}`, [1, 1]).map((r) => r.detail).join('\n');
+    assert.match(eqp1, /STREAM PAGE LEFT_PK_JOIN Desc/);
+    assert.doesNotMatch(eqp1, /JOIN Left nodes/);
+    assert.doesNotMatch(eqp1, /JOIN Left run_attempts/);
+    assert.deepEqual(db.querySql(q1, [1, 1]).map((r) => r.ordinal), [359, 358, 357, 356, 355]);
+
+    // Gap 2: streaming LEFT JOIN with expr/subquery PK probe when attempt_status IS selected
+    const q2 = q1.replace('SELECT item_rowid, ordinal, turn_item_id', 'SELECT ordinal, attempt_status');
+    const eqp2 = db.querySql(`EXPLAIN QUERY PLAN ${q2}`, [1, 1]).map((r) => r.detail).join('\n');
+    assert.match(eqp2, /STREAM PAGE LEFT_PK_JOIN Desc/);
+    assert.equal(db.querySql(q2, [1, 1])[0].attempt_status, 'ok-8');
+    assert.equal(db.querySql(q2, [1, 0])[0].attempt_status, null);
+
+    // Gap 3: derived subquery flattening inside EXISTS
+    const cands = db.querySql(`
+      SELECT counts.run_key AS run_id FROM turn_item_counts AS counts
+      WHERE counts.thread_id = 't1' AND counts.item_count > 150
+        AND EXISTS (
+          SELECT 1 FROM (
+            SELECT item.run_id, item.ordinal FROM turn_items AS item INDEXED BY items_run_ordinal_idx
+            LEFT JOIN runs AS run ON run.run_id = item.run_id
+            LEFT JOIN nodes AS node ON node.node_id = item.node_id
+            WHERE item.thread_id = 't1' AND (run.status IS NULL OR run.status <> 'rolled_back')
+          ) AS item
+          WHERE item.run_id = counts.run_key AND item.ordinal >= 0
+        )
+      ORDER BY counts.run_key ASC
+    `);
+    assert.deepEqual(cands.map((r) => r.run_id), ['r0', 'r2', 'r4', 'r6', 'r8']);
+
+    // Gap 4: CROSS JOIN <NOT MATERIALIZED CTE> RHS inlining + #58 need_cursor=false on ScalarSubquery LIMIT 1
+    const q4 = `
+      WITH eligible AS NOT MATERIALIZED (
+        SELECT item.rowid AS item_rowid, item.ordinal, item.type
+        FROM turn_items AS item
+        LEFT JOIN runs AS run ON run.run_id = item.run_id
+        LEFT JOIN nodes AS node ON node.node_id = item.node_id
+        WHERE item.thread_id = 't1' AND (run.status IS NULL OR run.status <> 'rolled_back')
+      ), run_starts AS (
+        SELECT start.ordinal, start.type
+        FROM runs AS recent_run
+        CROSS JOIN eligible AS start ON start.item_rowid = (
+          SELECT first_input.rowid FROM turn_items AS first_input
+          WHERE first_input.run_id = recent_run.run_id AND first_input.type IN ('user_message', 'notification')
+          ORDER BY first_input.ordinal LIMIT 1
+        )
+        WHERE recent_run.thread_id = 't1'
+        ORDER BY recent_run.ordinal DESC
+        LIMIT 4
+      )
+      SELECT ordinal, type FROM run_starts
+    `;
+    const eqp4 = db.querySql(`EXPLAIN QUERY PLAN ${q4}`).map((r) => r.detail).join('\n');
+    assert.doesNotMatch(eqp4, /CTE eligible/);
+    const eqp4Direct = db
+      .querySql(
+        `EXPLAIN QUERY PLAN
+         WITH eligible AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.type
+           FROM turn_items AS item
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON node.node_id = item.node_id
+           WHERE item.thread_id = 't1' AND (run.status IS NULL OR run.status <> 'rolled_back')
+         )
+         SELECT start.ordinal, start.type
+         FROM runs AS recent_run
+         CROSS JOIN eligible AS start ON start.item_rowid = (
+           SELECT first_input.rowid FROM turn_items AS first_input
+           WHERE first_input.run_id = recent_run.run_id AND first_input.type IN ('user_message', 'notification')
+           ORDER BY first_input.ordinal LIMIT 1
+         )
+         WHERE recent_run.thread_id = 't1'
+         ORDER BY recent_run.ordinal DESC
+         LIMIT 4`
+      )
+      .map((r) => r.detail)
+      .join('\n');
+    assert.match(eqp4Direct, /JOIN Inner turn_items PROBE __uq___hpql_rowid/);
+    assert.doesNotMatch(eqp4Direct, /JOIN Left nodes/);
+    assert.deepEqual(db.querySql(q4).map((r) => r.ordinal), [320, 280, 240, 200]);
+
+    db.close();
+  });
 });

@@ -255,6 +255,11 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
     page_order_for_base(q, table, plan)
 }
 
+pub(super) enum LeftPkProbeKey {
+    Col(ColRef),
+    Expr { expr: Expr, has_subquery: bool },
+}
+
 pub(super) struct LeftPkJoinStep {
     pub(super) right_tbl: Arc<TableDef>,
     pub(super) right_prefix: String,
@@ -263,9 +268,9 @@ pub(super) struct LeftPkJoinStep {
     pub(super) schema_cols: Vec<String>,
     pub(super) pk_col_name: String,
     pub(super) pk_col_type: ColumnType,
-    pub(super) left_col: ColRef,
-    pub(super) on: Expr,
-    pub(super) has_residual_on: bool,
+    pub(super) probe_key: LeftPkProbeKey,
+    pub(super) pre_probe_guard: Option<Expr>,
+    pub(super) residual_on: Option<Expr>,
     pub(super) needed_right_cols: Option<Vec<usize>>,
 }
 
@@ -1453,22 +1458,47 @@ impl Engine {
             let pk_col_type = pk_col.col_type.clone();
             let right_prefix = j.alias.as_deref().unwrap_or(&j.table);
             let right_table_match = if j.alias.is_some() { "" } else { &j.table };
-            let Some((left_col, right_col)) =
+            let has_col = |name: &str| right_tbl.resolve_column_name(name).is_some();
+
+            // Prefer bare `R.pk = left.col`; otherwise fall back to `R.pk = <expr/subquery>`
+            // (e.g. `ON ? = 1 AND attempt.attempt_id = COALESCE((SELECT ...), ...)`).
+            let (probe_key, raw_residual) = if let Some((left_col, right_col)) =
                 super::extract_equijoin_cols(&j.on, right_prefix, right_table_match)
-            else {
+                && right_tbl.resolve_column_name(&right_col.name) == Some(pk_col_name.as_str())
+            {
+                let res = extract_residual_without_pk_col_eq(
+                    &j.on,
+                    right_prefix,
+                    right_table_match,
+                    &left_col,
+                    &right_col,
+                );
+                (LeftPkProbeKey::Col(left_col), res)
+            } else if let Some((_, probe_expr, residual_on, probe_idx)) =
+                super::extract_right_index_probe(&j.on, right_prefix, right_table_match, &right_tbl)
+                && matches!(probe_idx.access, super::join::Lookup::Primary)
+            {
+                let has_subquery = expr_has_subquery(&probe_expr);
+                (
+                    LeftPkProbeKey::Expr {
+                        expr: probe_expr,
+                        has_subquery,
+                    },
+                    residual_on,
+                )
+            } else {
                 return Ok(None);
             };
-            if right_tbl.resolve_column_name(&right_col.name) != Some(pk_col_name.as_str()) {
-                return Ok(None);
-            }
-            let has_residual_on = !matches!(
-                &j.on,
-                Expr::Binary {
-                    left,
-                    op: BinOp::Eq,
-                    right,
-                } if matches!(left.as_ref(), Expr::Col(_)) && matches!(right.as_ref(), Expr::Col(_))
+
+            // Split residual ON conjuncts into a cheap pre-probe guard (conjuncts not referencing
+            // the RHS table and without subqueries, e.g. `? = 1`) and post-probe residual ON.
+            let (pre_probe_guard, residual_on) = split_pre_probe_guard(
+                raw_residual.as_ref(),
+                right_prefix,
+                right_table_match,
+                &has_col,
             );
+
             let right_cols: Vec<String> = right_tbl
                 .columns
                 .iter()
@@ -1498,9 +1528,9 @@ impl Engine {
                 schema_cols,
                 pk_col_name,
                 pk_col_type,
-                left_col,
-                on: j.on.clone(),
-                has_residual_on,
+                probe_key,
+                pre_probe_guard,
+                residual_on,
                 needed_right_cols,
             });
         }
@@ -1612,60 +1642,94 @@ impl Engine {
                     return Ok(None);
                 }
                 for (step_idx, step) in spec.steps.iter().enumerate() {
-                    let lv = super::resolve_col(&step.left_col, Some(&row));
+                    let guard_ok = match &step.pre_probe_guard {
+                        Some(guard) => {
+                            super::is_truthy(&super::eval_expr(guard, Some(&row), params)?)
+                        }
+                        None => true,
+                    };
                     let mut matched_rrow: Option<RowMap> = None;
-                    if !matches!(lv, Value::Null) {
-                        if let Some(pk_key) = super::join::probe_key_for_pk(&lv, &step.pk_col_type)
-                        {
-                            if let Some(cached) = caches[step_idx].get(&pk_key) {
-                                matched_rrow.clone_from(cached);
-                            } else {
-                                let fetched = match view.get(&rhs_data_tables[step_idx], &pk_key)? {
-                                    Some(raw_rhs) => {
-                                        let mut rr = decode_selected_or_full(
-                                            &step.right_tbl,
-                                            &raw_rhs,
-                                            step.needed_right_cols.as_deref(),
-                                        )?;
-                                        if Self::is_expired(&step.right_tbl, &rr, now) {
-                                            None
-                                        } else {
-                                            if step.right_tbl.hidden_rowid_col().is_none()
-                                                && step.right_tbl.rowid_column_name().is_some()
-                                            {
-                                                super::attach_rowid_alias(&step.right_tbl, &mut rr);
+                    if guard_ok {
+                        let lv = match &step.probe_key {
+                            LeftPkProbeKey::Col(left_col) => {
+                                super::resolve_col(left_col, Some(&row))
+                            }
+                            LeftPkProbeKey::Expr { expr, has_subquery } => {
+                                if *has_subquery {
+                                    self.eval_expr_with_subquery_and_ctes(
+                                        session,
+                                        expr,
+                                        &row,
+                                        params,
+                                        effective_scan,
+                                        Some(&mut sub_cache),
+                                        ctes,
+                                    )?
+                                } else {
+                                    super::eval_expr(expr, Some(&row), params)?
+                                }
+                            }
+                        };
+                        if !matches!(lv, Value::Null) {
+                            if let Some(pk_key) =
+                                super::join::probe_key_for_pk(&lv, &step.pk_col_type)
+                            {
+                                if let Some(cached) = caches[step_idx].get(&pk_key) {
+                                    matched_rrow.clone_from(cached);
+                                } else {
+                                    let fetched = match view
+                                        .get(&rhs_data_tables[step_idx], &pk_key)?
+                                    {
+                                        Some(raw_rhs) => {
+                                            let mut rr = decode_selected_or_full(
+                                                &step.right_tbl,
+                                                &raw_rhs,
+                                                step.needed_right_cols.as_deref(),
+                                            )?;
+                                            if Self::is_expired(&step.right_tbl, &rr, now) {
+                                                None
+                                            } else {
+                                                if step.right_tbl.hidden_rowid_col().is_none()
+                                                    && step.right_tbl.rowid_column_name().is_some()
+                                                {
+                                                    super::attach_rowid_alias(
+                                                        &step.right_tbl,
+                                                        &mut rr,
+                                                    );
+                                                }
+                                                Some(rr)
                                             }
-                                            Some(rr)
+                                        }
+                                        None => None,
+                                    };
+                                    if caches[step_idx].len() < 4096 {
+                                        caches[step_idx].insert(pk_key, fetched.clone());
+                                    }
+                                    matched_rrow = fetched;
+                                }
+                            } else {
+                                // Cross-type fallback (e.g. string vs integer comparison on PK).
+                                if fallback_scans[step_idx].is_none() {
+                                    let mut scanned =
+                                        Self::scan_table_rows(view, db, &step.right_tbl)?;
+                                    if step.right_tbl.hidden_rowid_col().is_none()
+                                        && step.right_tbl.rowid_column_name().is_some()
+                                    {
+                                        for r in &mut scanned {
+                                            super::attach_rowid_alias(&step.right_tbl, r);
                                         }
                                     }
-                                    None => None,
-                                };
-                                if caches[step_idx].len() < 4096 {
-                                    caches[step_idx].insert(pk_key, fetched.clone());
+                                    fallback_scans[step_idx] = Some(scanned);
                                 }
-                                matched_rrow = fetched;
-                            }
-                        } else {
-                            // Cross-type fallback (e.g. string vs integer comparison on PK).
-                            if fallback_scans[step_idx].is_none() {
-                                let mut scanned = Self::scan_table_rows(view, db, &step.right_tbl)?;
-                                if step.right_tbl.hidden_rowid_col().is_none()
-                                    && step.right_tbl.rowid_column_name().is_some()
-                                {
-                                    for r in &mut scanned {
-                                        super::attach_rowid_alias(&step.right_tbl, r);
-                                    }
-                                }
-                                fallback_scans[step_idx] = Some(scanned);
-                            }
-                            if let Some(scanned) = &fallback_scans[step_idx] {
-                                for cand in scanned {
-                                    if cand
-                                        .get(&step.pk_col_name)
-                                        .is_some_and(|pv| super::values_equal(pv, &lv))
-                                    {
-                                        matched_rrow = Some(cand.clone());
-                                        break;
+                                if let Some(scanned) = &fallback_scans[step_idx] {
+                                    for cand in scanned {
+                                        if cand
+                                            .get(&step.pk_col_name)
+                                            .is_some_and(|pv| super::values_equal(pv, &lv))
+                                        {
+                                            matched_rrow = Some(cand.clone());
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1674,7 +1738,7 @@ impl Engine {
 
                     let mut joined = false;
                     if let Some(rrow) = matched_rrow {
-                        if step.has_residual_on {
+                        if let Some(res_on) = &step.residual_on {
                             let mut trial = row.clone();
                             for (k, v) in rrow {
                                 trial.insert(format!("{}.{k}", step.right_prefix), v.clone());
@@ -1682,7 +1746,7 @@ impl Engine {
                             }
                             if self.eval_join_on(
                                 session,
-                                &step.on,
+                                res_on,
                                 &trial,
                                 params,
                                 effective_scan,
@@ -1870,15 +1934,6 @@ fn compute_needed_table_cols(
             _ => {}
         }
     }
-    if q.filter.as_ref().is_some_and(expr_has_subquery)
-        || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
-        || q.joins.iter().any(|j| expr_has_subquery(&j.on))
-        || q.select
-            .iter()
-            .any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)))
-    {
-        return None;
-    }
 
     let mut cols: Vec<usize> = Vec::new();
     let mut add = |idx: usize| {
@@ -1898,21 +1953,31 @@ fn compute_needed_table_cols(
     {
         add(idx);
     }
-    let mut visit_expr = |expr: &Expr| {
-        collect_table_col_indices(expr, tbl, alias, &mut cols);
-    };
-    if let Some(f) = &q.filter {
-        visit_expr(f);
+    if let Some(f) = &q.filter
+        && !collect_table_col_indices(f, tbl, alias, false, &mut cols)
+    {
+        return None;
     }
     for o in &q.order_by {
-        visit_expr(&o.expr);
+        if !collect_table_col_indices(&o.expr, tbl, alias, false, &mut cols) {
+            return None;
+        }
     }
     for j in &q.joins {
-        visit_expr(&j.on);
+        if let Some(sub) = &j.subquery
+            && !collect_table_col_indices_in_subquery(sub, tbl, alias, &mut cols)
+        {
+            return None;
+        }
+        if !collect_table_col_indices(&j.on, tbl, alias, false, &mut cols) {
+            return None;
+        }
     }
     for item in &q.select {
-        if let SelectItem::Expr { expr, .. } = item {
-            visit_expr(expr);
+        if let SelectItem::Expr { expr, .. } = item
+            && !collect_table_col_indices(expr, tbl, alias, false, &mut cols)
+        {
+            return None;
         }
     }
     if cols.len() >= tbl.columns.len() {
@@ -1925,53 +1990,266 @@ fn collect_table_col_indices(
     expr: &Expr,
     tbl: &TableDef,
     alias: Option<&str>,
+    outer_shadowed: bool,
     out: &mut Vec<usize>,
-) {
+) -> bool {
     match expr {
         Expr::Col(c) => {
-            let matches = c
-                .qualifier
-                .as_deref()
-                .is_none_or(|q| qualifier_matches_table(Some(q), &tbl.name, alias));
+            let matches = match c.qualifier.as_deref() {
+                Some(q) => !outer_shadowed && qualifier_matches_table(Some(q), &tbl.name, alias),
+                None => true,
+            };
             if matches
                 && let Some(idx) = tbl.resolve_column_index(&c.name)
                 && !out.contains(&idx)
             {
                 out.push(idx);
             }
+            true
         }
         Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
-            collect_table_col_indices(e, tbl, alias, out);
+            collect_table_col_indices(e, tbl, alias, outer_shadowed, out)
         }
         Expr::Binary { left, right, .. } => {
-            collect_table_col_indices(left, tbl, alias, out);
-            collect_table_col_indices(right, tbl, alias, out);
+            collect_table_col_indices(left, tbl, alias, outer_shadowed, out)
+                && collect_table_col_indices(right, tbl, alias, outer_shadowed, out)
         }
         Expr::InList { expr, list, .. } => {
-            collect_table_col_indices(expr, tbl, alias, out);
-            for item in list {
-                collect_table_col_indices(item, tbl, alias, out);
-            }
+            collect_table_col_indices(expr, tbl, alias, outer_shadowed, out)
+                && list
+                    .iter()
+                    .all(|item| collect_table_col_indices(item, tbl, alias, outer_shadowed, out))
         }
-        Expr::FuncCall { args, .. } => {
-            for a in args {
-                collect_table_col_indices(a, tbl, alias, out);
-            }
-        }
+        Expr::FuncCall { args, .. } => args
+            .iter()
+            .all(|a| collect_table_col_indices(a, tbl, alias, outer_shadowed, out)),
         Expr::Case {
             branches,
             else_expr,
         } => {
-            for (c, v) in branches {
-                collect_table_col_indices(c, tbl, alias, out);
-                collect_table_col_indices(v, tbl, alias, out);
+            branches.iter().all(|(c, v)| {
+                collect_table_col_indices(c, tbl, alias, outer_shadowed, out)
+                    && collect_table_col_indices(v, tbl, alias, outer_shadowed, out)
+            }) && else_expr
+                .as_deref()
+                .is_none_or(|e| collect_table_col_indices(e, tbl, alias, outer_shadowed, out))
+        }
+        Expr::GroupConcat(gc) => {
+            collect_table_col_indices(&gc.value, tbl, alias, outer_shadowed, out)
+                && collect_table_col_indices(&gc.separator, tbl, alias, outer_shadowed, out)
+                && gc
+                    .order_by
+                    .iter()
+                    .all(|o| collect_table_col_indices(&o.expr, tbl, alias, outer_shadowed, out))
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            collect_table_col_indices(agg, tbl, alias, outer_shadowed, out)
+                && collect_table_col_indices(filter, tbl, alias, outer_shadowed, out)
+        }
+        Expr::Window { func, over } => {
+            collect_table_col_indices(func, tbl, alias, outer_shadowed, out)
+                && over
+                    .partition_by
+                    .iter()
+                    .all(|p| collect_table_col_indices(p, tbl, alias, outer_shadowed, out))
+                && over
+                    .order_by
+                    .iter()
+                    .all(|o| collect_table_col_indices(&o.expr, tbl, alias, outer_shadowed, out))
+        }
+        Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            collect_table_col_indices_in_subquery(sub, tbl, alias, out)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            collect_table_col_indices(expr, tbl, alias, outer_shadowed, out)
+                && collect_table_col_indices_in_subquery(subquery, tbl, alias, out)
+        }
+        Expr::Exists { .. } => false,
+        _ => true,
+    }
+}
+
+fn collect_table_col_indices_in_subquery(
+    sub: &GetQuery,
+    tbl: &TableDef,
+    alias: Option<&str>,
+    out: &mut Vec<usize>,
+) -> bool {
+    let qual = alias.unwrap_or(&tbl.name);
+    let sub_base_qual = sub.alias.as_deref().unwrap_or(&sub.table);
+    let mut shadowed = sub_base_qual == qual || (alias.is_none() && sub_base_qual == tbl.name);
+    for j in &sub.joins {
+        let jq = j.alias.as_deref().unwrap_or(&j.table);
+        if jq == qual || (alias.is_none() && jq == tbl.name) {
+            shadowed = true;
+        }
+    }
+    for cte in &sub.ctes {
+        if !collect_table_col_indices_in_subquery(&cte.query, tbl, alias, out) {
+            return false;
+        }
+    }
+    if let Some(d) = &sub.derived
+        && !collect_table_col_indices_in_subquery(&d.query, tbl, alias, out)
+    {
+        return false;
+    }
+    if let Some(tf) = &sub.table_func
+        && !tf
+            .args
+            .iter()
+            .all(|a| collect_table_col_indices(a, tbl, alias, shadowed, out))
+    {
+        return false;
+    }
+    for j in &sub.joins {
+        if let Some(jsub) = &j.subquery
+            && !collect_table_col_indices_in_subquery(jsub, tbl, alias, out)
+        {
+            return false;
+        }
+        if let Some(tf) = &j.table_func
+            && !tf
+                .args
+                .iter()
+                .all(|a| collect_table_col_indices(a, tbl, alias, shadowed, out))
+        {
+            return false;
+        }
+        if !collect_table_col_indices(&j.on, tbl, alias, shadowed, out) {
+            return false;
+        }
+    }
+    if let Some(f) = &sub.filter
+        && !collect_table_col_indices(f, tbl, alias, shadowed, out)
+    {
+        return false;
+    }
+    if let Some(h) = &sub.having
+        && !collect_table_col_indices(h, tbl, alias, shadowed, out)
+    {
+        return false;
+    }
+    for g in &sub.group_by {
+        if !collect_table_col_indices(g, tbl, alias, shadowed, out) {
+            return false;
+        }
+    }
+    for o in &sub.order_by {
+        if !collect_table_col_indices(&o.expr, tbl, alias, shadowed, out) {
+            return false;
+        }
+    }
+    if let Some(le) = &sub.limit_expr
+        && !collect_table_col_indices(le, tbl, alias, shadowed, out)
+    {
+        return false;
+    }
+    if let Some(oe) = &sub.offset_expr
+        && !collect_table_col_indices(oe, tbl, alias, shadowed, out)
+    {
+        return false;
+    }
+    for item in &sub.select {
+        match item {
+            SelectItem::Expr { expr, .. }
+                if !collect_table_col_indices(expr, tbl, alias, shadowed, out) =>
+            {
+                return false;
             }
-            if let Some(e) = else_expr {
-                collect_table_col_indices(e, tbl, alias, out);
+            SelectItem::TableStar(ts)
+                if !shadowed && (ts == qual || (alias.is_none() && ts == &tbl.name)) =>
+            {
+                return false;
+            }
+            SelectItem::Nested(_) => return false,
+            _ => {}
+        }
+    }
+    for b in &sub.set_ops {
+        if !collect_table_col_indices_in_subquery(&b.query, tbl, alias, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_residual_without_pk_col_eq(
+    on: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    left_col: &ColRef,
+    right_col: &ColRef,
+) -> Option<Expr> {
+    let mut conjuncts = Vec::new();
+    super::collect_and_conjuncts(on, &mut conjuncts);
+    let mut dropped = false;
+    let mut out: Option<Expr> = None;
+    for c in conjuncts {
+        if !dropped
+            && let Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } = c
+            && let (Expr::Col(a), Expr::Col(b)) = (left.as_ref(), right.as_ref())
+        {
+            let a_is_r = super::col_matches_right(a, right_prefix, right_table) && a == right_col;
+            let b_is_r = super::col_matches_right(b, right_prefix, right_table) && b == right_col;
+            if (a_is_r && b == left_col) || (b_is_r && a == left_col) {
+                dropped = true;
+                continue;
             }
         }
-        _ => {}
+        out = Some(match out {
+            None => c.clone(),
+            Some(prev) => Expr::Binary {
+                left: Box::new(prev),
+                op: BinOp::And,
+                right: Box::new(c.clone()),
+            },
+        });
     }
+    out
+}
+
+fn split_pre_probe_guard(
+    residual: Option<&Expr>,
+    right_prefix: &str,
+    right_table: &str,
+    right_has_col: &dyn Fn(&str) -> bool,
+) -> (Option<Expr>, Option<Expr>) {
+    let Some(res) = residual else {
+        return (None, None);
+    };
+    let mut conjuncts = Vec::new();
+    super::collect_and_conjuncts(res, &mut conjuncts);
+    let mut guard: Option<Expr> = None;
+    let mut post: Option<Expr> = None;
+    for c in conjuncts {
+        if !expr_has_subquery(c)
+            && !super::expr_refs_right_cols(c, right_prefix, right_table, right_has_col, false)
+        {
+            guard = Some(match guard {
+                None => c.clone(),
+                Some(prev) => Expr::Binary {
+                    left: Box::new(prev),
+                    op: BinOp::And,
+                    right: Box::new(c.clone()),
+                },
+            });
+        } else {
+            post = Some(match post {
+                None => c.clone(),
+                Some(prev) => Expr::Binary {
+                    left: Box::new(prev),
+                    op: BinOp::And,
+                    right: Box::new(c.clone()),
+                },
+            });
+        }
+    }
+    (guard, post)
 }
 
 fn expr_has_unqualified_col(expr: &Expr) -> bool {

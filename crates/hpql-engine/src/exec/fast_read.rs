@@ -2839,7 +2839,7 @@ impl Engine {
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
-        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), true, plan, params)
+        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), true, true, plan, params)
     }
 
     /// Executes a pre-compiled [`CompiledGet`] against `self.storage` with explicit `strict_indexes`.
@@ -2850,7 +2850,13 @@ impl Engine {
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
-        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), strict_indexes, plan, params)
+        self.execute_compiled_get_fast_on_view(
+            self.storage.as_ref(),
+            strict_indexes,
+            true,
+            plan,
+            params,
+        )
     }
 
     /// Executes a pre-compiled [`CompiledGet`] in `SQLite` compatibility mode (non-strict indexes
@@ -2862,7 +2868,7 @@ impl Engine {
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
         let _guard = crate::eval::SessionDmlGuard::enter(0, 0, 0, true);
-        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), false, plan, params)
+        self.execute_compiled_get_fast_on_view(self.storage.as_ref(), false, false, plan, params)
     }
 
     /// Executes a pre-compiled [`CompiledGet`] inside an active `Session` (including open ACID
@@ -2886,6 +2892,7 @@ impl Engine {
         self.execute_compiled_get_fast_on_view(
             session.view(self),
             session.strict_indexes,
+            !session.sqlite_mode,
             plan,
             params,
         )
@@ -3444,8 +3451,13 @@ impl Engine {
             }
             // Requires in-memory sort: delegate to `execute_compiled_get_fast_on_view` and stream sorted rows.
             _ => {
-                let Some((hdrs, rows, _)) =
-                    self.execute_compiled_get_fast_on_view(view, strict_indexes, plan, params)?
+                let Some((hdrs, rows, _)) = self.execute_compiled_get_fast_on_view(
+                    view,
+                    strict_indexes,
+                    false,
+                    plan,
+                    params,
+                )?
                 else {
                     return Ok(false);
                 };
@@ -3465,6 +3477,7 @@ impl Engine {
         &self,
         view: &dyn ReadView,
         strict_indexes: bool,
+        need_cursor: bool,
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
@@ -3605,7 +3618,9 @@ impl Engine {
                         prefix_vals.push(cp.resolve(params)?);
                     }
                     let mut skip = offset;
-                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let want = limit.map_or(usize::MAX, |l| {
+                        if need_cursor { l.saturating_add(1) } else { l }
+                    });
                     let mut out_rows = Vec::with_capacity(limit.map_or(16, |l| l.min(64)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;
@@ -3672,7 +3687,9 @@ impl Engine {
 
                 if let Some(reverse) = ordered_reverse {
                     let mut skip = offset;
-                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let want = limit.map_or(usize::MAX, |l| {
+                        if need_cursor { l.saturating_add(1) } else { l }
+                    });
                     let mut out_rows = Vec::with_capacity(limit.map_or(16, |l| l.min(64)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;
@@ -3812,7 +3829,9 @@ impl Engine {
                 let active_preds = plan.preds.as_slice();
                 if let Some(reverse) = ordered_reverse {
                     let mut skip = offset;
-                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let want = limit.map_or(usize::MAX, |l| {
+                        if need_cursor { l.saturating_add(1) } else { l }
+                    });
                     let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;
@@ -3966,7 +3985,9 @@ impl Engine {
                 let active_preds = plan.preds.as_slice();
                 if let Some(reverse) = ordered_reverse {
                     let mut skip = offset;
-                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let want = limit.map_or(usize::MAX, |l| {
+                        if need_cursor { l.saturating_add(1) } else { l }
+                    });
                     let mut out_rows = Vec::with_capacity(limit.map_or(32, |l| l.min(256)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;
@@ -4154,7 +4175,9 @@ impl Engine {
                 let active_preds = plan.preds.as_slice();
                 if let Some(reverse) = ordered_reverse {
                     let mut skip = offset;
-                    let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+                    let want = limit.map_or(usize::MAX, |l| {
+                        if need_cursor { l.saturating_add(1) } else { l }
+                    });
                     let mut out_rows = Vec::with_capacity(limit.map_or(64, |l| l.min(256)));
                     let mut last_pk_val: Option<Value> = None;
                     let mut has_more = false;

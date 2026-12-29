@@ -11782,3 +11782,351 @@ fn issue52_not_materialized_cte_flattening_streaming_left_join_and_positional_tu
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue57_and_58_dead_left_join_derived_flatten_join_cte_expr_probe_and_need_cursor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE runs (
+           run_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           ordinal INTEGER NOT NULL,
+           status TEXT NOT NULL
+         );
+         CREATE INDEX runs_thread_ord_idx ON runs (thread_id, ordinal DESC);
+         CREATE TABLE nodes (
+           node_id TEXT PRIMARY KEY,
+           root_node_id TEXT
+         );
+         CREATE TABLE run_attempts (
+           attempt_id TEXT PRIMARY KEY,
+           run_id TEXT NOT NULL,
+           root_node_id TEXT NOT NULL,
+           attempt_ordinal INTEGER NOT NULL,
+           status TEXT NOT NULL
+         );
+         CREATE INDEX run_attempts_run_root_idx ON run_attempts (run_id, root_node_id, attempt_ordinal DESC);
+         CREATE INDEX run_attempts_run_ord_idx ON run_attempts (run_id, attempt_ordinal DESC);
+         CREATE TABLE turn_item_counts (
+           thread_id TEXT NOT NULL,
+           run_key TEXT NOT NULL,
+           item_count INTEGER NOT NULL,
+           PRIMARY KEY (thread_id, run_key)
+         );
+         CREATE TABLE turn_items (
+           turn_item_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           run_id TEXT,
+           node_id TEXT,
+           ordinal INTEGER NOT NULL,
+           type TEXT NOT NULL,
+           inline_work_output INTEGER NOT NULL DEFAULT 0,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX items_window_ordinal_idx
+           ON turn_items (thread_id, ordinal, turn_item_id, run_id, type, inline_work_output);
+         CREATE INDEX items_run_ordinal_idx
+           ON turn_items (run_id, ordinal);
+         CREATE TABLE non_unique_tags (
+           tag_id TEXT PRIMARY KEY,
+           item_id TEXT NOT NULL,
+           label TEXT NOT NULL
+         );",
+    )?;
+
+    let big_payload = format!(r#"{{"body":"{}"}}"#, "p".repeat(2048));
+    db.transaction(|tx| {
+        for r in 0_i64..20 {
+            let status = if r == 19 { "rolled_back" } else { "completed" };
+            tx.execute_sql(
+                "INSERT INTO runs VALUES (?, 't1', ?, ?)",
+                &params! { "1" => format!("r{r}"), "2" => r, "3" => status },
+            )?;
+            tx.execute_sql(
+                "INSERT INTO nodes VALUES (?, ?)",
+                &params! { "1" => format!("n{r}"), "2" => format!("root{r}") },
+            )?;
+            tx.execute_sql(
+                "INSERT INTO run_attempts VALUES (?, ?, ?, 1, ?)",
+                &params! {
+                    "1" => format!("att-{r}-1"),
+                    "2" => format!("r{r}"),
+                    "3" => format!("root{r}"),
+                    "4" => format!("ok-{r}")
+                },
+            )?;
+            tx.execute_sql(
+                "INSERT INTO turn_item_counts VALUES ('t1', ?, ?)",
+                &params! { "1" => format!("r{r}"), "2" => if r % 2 == 0 { 200_i64 } else { 50_i64 } },
+            )?;
+        }
+        for i in 0_i64..1000 {
+            let r = i / 50;
+            let local = i % 50;
+            let item_type = if local == 0 { "user_message" } else { "tool_call" };
+            tx.execute_sql(
+                "INSERT INTO turn_items VALUES (?, 't1', ?, ?, ?, ?, 1, ?)",
+                &params! {
+                    "1" => format!("ti-{i:04}"),
+                    "2" => format!("r{r}"),
+                    "3" => format!("n{r}"),
+                    "4" => i,
+                    "5" => item_type,
+                    "6" => big_payload.clone()
+                },
+            )?;
+        }
+        // 1-to-many rows for soundness check on dead LEFT JOIN elimination
+        tx.execute_sql(
+            "INSERT INTO non_unique_tags VALUES ('tag1', 'ti-0000', 'a'), ('tag2', 'ti-0000', 'b')",
+            &params! {},
+        )?;
+        Ok(())
+    })?;
+
+    let explain = |sql: &str,
+                   p: &std::collections::HashMap<String, Value>|
+     -> Result<String, Box<dyn std::error::Error>> {
+        Ok(db
+            .query_sql(&format!("EXPLAIN QUERY PLAN {sql}"), p)?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+
+    // 1. Gap 1: Cascading dead 1-to-1 PK LEFT JOIN elimination (`attempt` -> `node` both eliminated!)
+    let q_gap1 = "WITH eligible_scan AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type,
+                  run.status AS run_status, attempt.attempt_id, attempt.status AS attempt_status
+           FROM turn_items AS item INDEXED BY items_window_ordinal_idx
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON ? = 1 AND node.node_id = item.node_id
+           LEFT JOIN run_attempts AS attempt ON ? = 1 AND attempt.attempt_id = (
+             COALESCE(
+               (SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id) ORDER BY attempt_ordinal DESC LIMIT 1),
+               (SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1)
+             )
+           )
+           WHERE item.thread_id = ? AND (run.status IS NULL OR run.status <> 'rolled_back')
+         )
+         SELECT item_rowid, ordinal, turn_item_id, run_id, type
+         FROM eligible_scan
+         WHERE ordinal >= 0
+         ORDER BY ordinal DESC, turn_item_id DESC
+         LIMIT 20";
+    let p_gap1 = params! { "1" => 1_i64, "2" => 1_i64, "3" => "t1" };
+    let eqp_gap1 = explain(q_gap1, &p_gap1)?;
+    assert!(
+        eqp_gap1.contains("INDEX_RANGE_SCAN USING items_window_ordinal_idx")
+            && eqp_gap1.contains("STREAM PAGE LEFT_PK_JOIN Desc")
+            && !eqp_gap1.contains("JOIN Left nodes")
+            && !eqp_gap1.contains("JOIN Left run_attempts"),
+        "expected dead attempt+node LEFT JOINs eliminated, got:\n{eqp_gap1}"
+    );
+    let rows_gap1 = db.query_sql(q_gap1, &p_gap1)?;
+    assert_eq!(rows_gap1.len(), 20);
+    // Run 19 (ordinals 950..999) is rolled_back, so top item is ordinal 949 (r18)
+    assert_eq!(rows_gap1.first().unwrap().get::<i64>("ordinal")?, 949);
+
+    // Soundness: non-unique (1-to-many) LEFT JOIN MUST NOT be eliminated even when unreferenced!
+    let dup_rows = db.query_sql(
+        "SELECT item.turn_item_id
+         FROM turn_items AS item
+         LEFT JOIN non_unique_tags AS t ON t.item_id = item.turn_item_id
+         WHERE item.turn_item_id = 'ti-0000'",
+        &params! {},
+    )?;
+    assert_eq!(dup_rows.len(), 2);
+
+    // 2. Gap 2: Expr/subquery PK probes in left_pk_join_stream_spec (`visible_tail` referencing attempt_status)
+    let q_gap2 = "WITH eligible_scan AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id,
+                  attempt.attempt_id, attempt.status AS attempt_status
+           FROM turn_items AS item INDEXED BY items_window_ordinal_idx
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON ? = 1 AND node.node_id = item.node_id
+           LEFT JOIN run_attempts AS attempt ON ? = 1 AND attempt.attempt_id = (
+             COALESCE(
+               (SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id) ORDER BY attempt_ordinal DESC LIMIT 1),
+               (SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1)
+             )
+           )
+           WHERE item.thread_id = ? AND (run.status IS NULL OR run.status <> 'rolled_back')
+         )
+         SELECT ordinal, attempt_id, attempt_status
+         FROM eligible_scan
+         WHERE ordinal >= 0
+         ORDER BY ordinal DESC, turn_item_id DESC
+         LIMIT 10";
+    let eqp_gap2 = explain(q_gap2, &p_gap1)?;
+    assert!(
+        eqp_gap2.contains("STREAM PAGE LEFT_PK_JOIN Desc")
+            && eqp_gap2.contains("JOIN Left run_attempts"),
+        "expected streaming LEFT_PK_JOIN with expr/subquery PK probe, got:\n{eqp_gap2}"
+    );
+    let rows_gap2_on = db.query_sql(q_gap2, &p_gap1)?;
+    assert_eq!(rows_gap2_on.len(), 10);
+    assert_eq!(
+        rows_gap2_on
+            .first()
+            .unwrap()
+            .get::<String>("attempt_status")?,
+        "ok-18"
+    );
+    // When pre_probe_guard `? = 0`, attempt is NULL-padded without running probe
+    let rows_gap2_off =
+        db.query_sql(q_gap2, &params! { "1" => 1_i64, "2" => 0_i64, "3" => "t1" })?;
+    assert_eq!(rows_gap2_off.len(), 10);
+    assert_eq!(
+        rows_gap2_off
+            .first()
+            .unwrap()
+            .get::<Option<String>>("attempt_status")?,
+        None
+    );
+
+    // 3. Gap 3: Flatten simple derived subqueries `FROM (SELECT ...) AS alias` (`candidate_runs`)
+    let q_gap3_standalone = "SELECT item.run_id, item.ordinal
+         FROM (
+           SELECT item.run_id, item.ordinal, node.root_node_id
+           FROM turn_items AS item INDEXED BY items_run_ordinal_idx
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON node.node_id = item.node_id
+           WHERE item.thread_id = 't1' AND (run.status IS NULL OR run.status <> 'rolled_back')
+         ) AS item
+         WHERE item.run_id = 'r4' AND item.ordinal >= 0
+         ORDER BY item.ordinal ASC
+         LIMIT 1";
+    let eqp_gap3 = explain(q_gap3_standalone, &params! {})?;
+    assert!(
+        !eqp_gap3.contains("DERIVED_SCAN")
+            && eqp_gap3.contains("INDEX_RANGE_SCAN USING items_run_ordinal_idx")
+            && !eqp_gap3.contains("JOIN Left nodes"),
+        "expected flattened derived subquery with dead node join eliminated, got:\n{eqp_gap3}"
+    );
+    let q_candidate_runs = "SELECT counts.run_key AS run_id
+         FROM turn_item_counts AS counts
+         WHERE counts.thread_id = ? AND counts.item_count > 150
+           AND EXISTS (
+             SELECT 1
+             FROM (
+               SELECT item.run_id, item.ordinal, attempt.status AS attempt_status
+               FROM turn_items AS item INDEXED BY items_run_ordinal_idx
+               LEFT JOIN runs AS run ON run.run_id = item.run_id
+               LEFT JOIN nodes AS node ON node.node_id = item.node_id
+               LEFT JOIN run_attempts AS attempt ON attempt.attempt_id = (
+                 SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1
+               )
+               WHERE item.thread_id = ? AND (run.status IS NULL OR run.status <> 'rolled_back')
+             ) AS item
+             WHERE item.run_id = counts.run_key AND item.ordinal >= 0
+           )
+         ORDER BY counts.run_key ASC";
+    let cand_rows = db.query_sql(q_candidate_runs, &params! { "1" => "t1", "2" => "t1" })?;
+    // Even runs 0,2,4,6,8,10,12,14,16,18 have item_count=200 and status='completed' (10 runs)
+    assert_eq!(cand_rows.len(), 10);
+
+    // 4. Gap 4: Inline AS NOT MATERIALIZED CTE on INNER / CROSS JOIN RHS (`run_starts`)
+    let q_gap4 = "WITH eligible AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.type, item.payload_json,
+                  attempt.status AS attempt_status
+           FROM turn_items AS item
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON node.node_id = item.node_id
+           LEFT JOIN run_attempts AS attempt ON attempt.attempt_id = (
+             SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1
+           )
+           WHERE item.thread_id = ? AND (run.status IS NULL OR run.status <> 'rolled_back')
+         ),
+         run_starts AS (
+           SELECT start.ordinal, start.type
+           FROM runs AS recent_run
+           CROSS JOIN eligible AS start ON start.item_rowid = (
+             SELECT first_input.rowid FROM turn_items AS first_input
+             WHERE first_input.run_id = recent_run.run_id
+               AND first_input.type IN ('user_message', 'notification')
+             ORDER BY first_input.ordinal
+             LIMIT 1
+           )
+           WHERE recent_run.thread_id = ?
+           ORDER BY recent_run.ordinal DESC
+           LIMIT 5
+         )
+         SELECT ordinal, type FROM run_starts";
+    let p_gap4 = params! { "1" => "t1", "2" => "t1" };
+    let eqp_gap4 = explain(q_gap4, &p_gap4)?;
+    assert!(
+        !eqp_gap4.contains("CTE eligible"),
+        "expected eligible inlined into run_starts and pruned from CTE list, got:\n{eqp_gap4}"
+    );
+    let q_gap4_direct = "WITH eligible AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.type, item.payload_json,
+                  attempt.status AS attempt_status
+           FROM turn_items AS item
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           LEFT JOIN nodes AS node ON node.node_id = item.node_id
+           LEFT JOIN run_attempts AS attempt ON attempt.attempt_id = (
+             SELECT attempt_id FROM run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1
+           )
+           WHERE item.thread_id = ? AND (run.status IS NULL OR run.status <> 'rolled_back')
+         )
+         SELECT start.ordinal, start.type
+         FROM runs AS recent_run
+         CROSS JOIN eligible AS start ON start.item_rowid = (
+           SELECT first_input.rowid FROM turn_items AS first_input
+           WHERE first_input.run_id = recent_run.run_id
+             AND first_input.type IN ('user_message', 'notification')
+           ORDER BY first_input.ordinal
+           LIMIT 1
+         )
+         WHERE recent_run.thread_id = ?
+         ORDER BY recent_run.ordinal DESC
+         LIMIT 5";
+    let eqp_gap4_direct = explain(q_gap4_direct, &p_gap4)?;
+    assert!(
+        !eqp_gap4_direct.contains("CTE eligible")
+            && eqp_gap4_direct.contains("JOIN Inner turn_items PROBE __uq___hpql_rowid")
+            && !eqp_gap4_direct.contains("JOIN Left nodes")
+            && !eqp_gap4_direct.contains("JOIN Left run_attempts"),
+        "expected eligible inlined into CROSS JOIN with __uq___hpql_rowid probe and dead joins pruned, got:\n{eqp_gap4_direct}"
+    );
+    let rows_gap4 = db.query_sql(q_gap4, &p_gap4)?;
+    assert_eq!(rows_gap4.len(), 5);
+    // Run 19 is rolled_back, so top 5 starts are runs 18,17,16,15,14 -> ordinals 900,850,800,750,700
+    assert_eq!(
+        rows_gap4
+            .iter()
+            .map(|r| r.get::<i64>("ordinal").unwrap())
+            .collect::<Vec<_>>(),
+        vec![900, 850, 800, 750, 700]
+    );
+
+    // 5. Issue #58: need_cursor = false on ScalarSubquery + SQLite-compat & selective decoding with EXISTS
+    let q_subq_filter = "SELECT item.turn_item_id, item.ordinal
+         FROM turn_items AS item INDEXED BY items_window_ordinal_idx
+         WHERE item.thread_id = 't1'
+           AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = item.run_id AND r.status = 'completed')
+         ORDER BY item.ordinal DESC, item.turn_item_id DESC
+         LIMIT 5";
+    let subq_rows = db.query_sql(q_subq_filter, &params! {})?;
+    assert_eq!(
+        subq_rows
+            .iter()
+            .map(|r| r.get::<i64>("ordinal").unwrap())
+            .collect::<Vec<_>>(),
+        vec![949, 948, 947, 946, 945]
+    );
+
+    // Verify native HPQL GET ... LIMIT 1 STILL returns next_cursor (need_cursor = true when !sqlite_mode)
+    let native = db.query(
+        "GET runs SCAN ORDER BY run_id LIMIT 1 SELECT run_id;",
+        &params! {},
+    )?;
+    assert_eq!(native.len(), 1);
+    assert!(native.next_cursor().is_some());
+
+    Ok(())
+}
