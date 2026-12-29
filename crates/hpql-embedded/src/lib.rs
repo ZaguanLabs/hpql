@@ -364,6 +364,14 @@ impl PreparedStatement {
         })
     }
 
+    /// Returns `true` when this prepared statement compiled to a zero-allocation [`CompiledGet`]
+    /// fast path (including non-covering `SELECT *` index lookups/scans, covering index scans,
+    /// and index-only `COUNT(*)`).
+    #[must_use]
+    pub fn is_compiled(&self) -> bool {
+        self.compiled.is_some()
+    }
+
     /// Returns `true` when this prepared statement compiled to a zero-data-table covering
     /// index scan (either for an indexed predicate or a narrow covering full-table `SCAN`).
     #[must_use]

@@ -12224,3 +12224,220 @@ fn stage1_sqlite_check_generated_pragmas_unicode_and_suggestions()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn prepared_param_query_uses_partial_not_null_index() -> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().open_in_memory()?;
+    db.execute_batch(
+        "TABLE items {
+            id     str PRIMARY KEY,
+            target str?,
+            other  i64,
+            INDEX idx_target (target) WHERE target IS NOT NULL,
+            INDEX idx_other (other) INCLUDE (id, target)
+        };",
+    )?;
+
+    db.execute(
+        "PUT items { id: 'a', target: 'x', other: 1 },
+                   { id: 'b', target: NULL, other: 2 },
+                   { id: 'c', target: 'y', other: 1 },
+                   { id: 'd', target: 'z', other: 2 };",
+        &params! {},
+    )?;
+
+    // 1. Covering query, SELECT *, and index-only COUNT(*) with unbound `$t` all compile to CompiledGet!
+    let covering = db.prepare("GET items WHERE target = $t SELECT id;")?;
+    assert!(
+        covering.is_compiled() && covering.uses_covering_index(),
+        "parameterized equality on `WHERE target IS NOT NULL` must compile to covering IndexScan"
+    );
+
+    let full_row = db.prepare("GET items WHERE target = $t SELECT *;")?;
+    assert!(
+        full_row.is_compiled(),
+        "parameterized `SELECT *` on `WHERE target IS NOT NULL` must stay on CompiledGet"
+    );
+
+    let rev_eq = db.prepare("GET items WHERE $t = target SELECT id;")?;
+    assert!(rev_eq.is_compiled() && rev_eq.uses_covering_index());
+
+    let qualified_eq = db.prepare("GET items WHERE items.target = $t SELECT id;")?;
+    assert!(qualified_eq.is_compiled() && qualified_eq.uses_covering_index());
+
+    let count = db.prepare("GET items WHERE target = $t SELECT COUNT(*) AS cnt;")?;
+    assert!(
+        count.is_compiled() && count.uses_index_count(),
+        "parameterized COUNT(*) on `WHERE target IS NOT NULL` must compile to index-only count"
+    );
+
+    // 2. All strict comparisons, BETWEEN, and non-empty IN / NOT IN compile cleanly.
+    for sql in [
+        "GET items WHERE target != $t SELECT id;",
+        "GET items WHERE target < $t SELECT id;",
+        "GET items WHERE target <= $t SELECT id;",
+        "GET items WHERE target > $t SELECT id;",
+        "GET items WHERE target >= $t SELECT id;",
+        "GET items WHERE BETWEEN(target, $lo, $hi) SELECT id;",
+        "GET items WHERE target IN ($a, $b) SELECT id;",
+        "GET items WHERE target NOT IN ($a, $b) SELECT id;",
+    ] {
+        let stmt = db.prepare(sql)?;
+        assert!(
+            stmt.is_compiled(),
+            "expected `{sql}` to compile via partial `WHERE target IS NOT NULL` index"
+        );
+    }
+
+    // 3. Residual safety & exact results for non-NULL and NULL bindings across all access paths.
+    let hit_cov = db.query_prepared_1(&covering, "t", &hpql_core::Value::Str("x".into()))?;
+    assert_eq!(hit_cov.len(), 1);
+    assert_eq!(hit_cov.first().unwrap().get::<String>("id")?, "a");
+
+    let hit_full = db.query_prepared_1(&full_row, "t", &hpql_core::Value::Str("y".into()))?;
+    assert_eq!(hit_full.len(), 1);
+    assert_eq!(hit_full.first().unwrap().get::<String>("id")?, "c");
+
+    assert_eq!(
+        db.query_prepared_1(&count, "t", &hpql_core::Value::Str("x".into()))?
+            .first()
+            .unwrap()
+            .get::<i64>("cnt")?,
+        1
+    );
+
+    // Binding `$t = Value::Null` must return 0 rows / 0 count cleanly (never error or return 'b').
+    assert!(
+        db.query_prepared_1(&covering, "t", &hpql_core::Value::Null)?
+            .is_empty()
+    );
+    assert!(
+        db.query_prepared_1(&full_row, "t", &hpql_core::Value::Null)?
+            .is_empty()
+    );
+    assert_eq!(
+        db.query_prepared_1(&count, "t", &hpql_core::Value::Null)?
+            .first()
+            .unwrap()
+            .get::<i64>("cnt")?,
+        0
+    );
+
+    let range_stmt = db.prepare("GET items WHERE target > $t SELECT id;")?;
+    assert_eq!(
+        db.query_prepared_1(&range_stmt, "t", &hpql_core::Value::Str("x".into()))?
+            .len(),
+        2
+    );
+    assert!(
+        db.query_prepared_1(&range_stmt, "t", &hpql_core::Value::Null)?
+            .is_empty()
+    );
+
+    let between_stmt = db.prepare("GET items WHERE BETWEEN(target, $lo, $hi) SELECT id;")?;
+    assert_eq!(
+        db.query_prepared(&between_stmt, &params! { "lo" => "x", "hi" => "y" })?
+            .len(),
+        2
+    );
+    assert!(
+        db.query_prepared(
+            &between_stmt,
+            &params! { "lo" => hpql_core::Value::Null, "hi" => "z" }
+        )?
+        .is_empty()
+    );
+
+    let in_stmt = db.prepare("GET items WHERE target IN ($a, $b) SELECT id;")?;
+    assert_eq!(
+        db.query_prepared(&in_stmt, &params! { "a" => "x", "b" => "z" })?
+            .len(),
+        2
+    );
+    assert!(
+        db.query_prepared(
+            &in_stmt,
+            &params! { "a" => hpql_core::Value::Null, "b" => hpql_core::Value::Null }
+        )?
+        .is_empty()
+    );
+
+    let not_in_stmt = db.prepare("GET items WHERE target NOT IN ($a, $b) SELECT id;")?;
+    assert_eq!(
+        db.query_prepared(&not_in_stmt, &params! { "a" => "x", "b" => "z" })?
+            .len(),
+        1
+    );
+    assert!(
+        db.query_prepared(
+            &not_in_stmt,
+            &params! { "a" => hpql_core::Value::Null, "b" => "x" }
+        )?
+        .is_empty()
+    );
+
+    // Uncompiled strict-mode query with `$t = Value::Null` also uses `idx_target` and returns 0 rows.
+    assert!(
+        db.query(
+            "GET items WHERE target = $t SELECT *;",
+            &params! { "t" => hpql_core::Value::Null }
+        )?
+        .is_empty()
+    );
+
+    // 4. Negative soundness guards: negated conjunction and `IS` MUST NOT match `WHERE target IS NOT NULL`!
+    // Row `b` has `target = NULL, other = 2`, so `NOT (target = 'x' AND other = 1)` is TRUE for `b`!
+    let neg_rows = db.query(
+        "GET items SCAN WHERE NOT (target = $t AND other = 1) ORDER BY id ASC SELECT id;",
+        &params! { "t" => "x" },
+    )?;
+    let neg_ids: Vec<String> = neg_rows
+        .iter()
+        .map(|r| r.get::<String>("id").unwrap())
+        .collect();
+    assert!(
+        neg_ids.contains(&"b".to_owned()),
+        "NULL row `b` must be included by `NOT (target = $t AND other = 1)`, got {neg_ids:?}"
+    );
+    // In strict mode without SCAN, `NOT (target = $t AND other = 1)` must NOT falsely use `idx_target`!
+    let strict_neg = db.query(
+        "GET items WHERE NOT (target = $t AND other = 1) SELECT id;",
+        &params! { "t" => "x" },
+    );
+    assert!(
+        strict_neg.is_err(),
+        "NOT (target = $t AND other = 1) must NOT match partial index `WHERE target IS NOT NULL`"
+    );
+
+    // `IS` / `IS NOT` match NULL rows and MUST NOT falsely match `WHERE target IS NOT NULL`!
+    assert!(
+        db.explain("GET items WHERE target IS $t SELECT id;", &params! {})
+            .is_err()
+    );
+    assert!(
+        db.explain("GET items WHERE target IS NOT $t SELECT id;", &params! {})
+            .is_err()
+    );
+
+    // `EXPLAIN` without bound params must select `idx_target` (not fail or pick `idx_other`).
+    let explain_unbound = db.explain("GET items WHERE target = $t SELECT *;", &params! {})?;
+    assert!(
+        explain_unbound.contains("idx_target"),
+        "expected unbound EXPLAIN to select `idx_target`, got: {explain_unbound}"
+    );
+    let explain_cov = db.explain("GET items WHERE target = $t SELECT id;", &params! {})?;
+    assert!(
+        explain_cov.contains("idx_target"),
+        "expected unbound EXPLAIN covering query to select `idx_target` (not `idx_other`), got: {explain_cov}"
+    );
+
+    // `EXPLAIN` with non-const expression `target = lower($t)` also selects `idx_target`.
+    let explain_lower = db.explain("GET items WHERE target = lower($t) SELECT *;", &params! {})?;
+    assert!(
+        explain_lower.contains("idx_target"),
+        "expected unbound EXPLAIN on `target = lower($t)` to select `idx_target`, got: {explain_lower}"
+    );
+
+    Ok(())
+}

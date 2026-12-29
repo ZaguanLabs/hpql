@@ -17024,18 +17024,9 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
         return true;
     }
     match (have, need) {
-        (PartialAtom::Cmp { val, .. }, PartialAtom::IsNull { negated: true, .. }) => {
-            !matches!(val, Value::Null)
-        }
-        (PartialAtom::InList { negated, vals, .. }, PartialAtom::IsNull { negated: true, .. }) => {
-            if vals.is_empty() {
-                return false;
-            }
-            if *negated {
-                !vals.iter().any(|v| matches!(v, Value::Null))
-            } else {
-                vals.iter().any(|v| !matches!(v, Value::Null))
-            }
+        (PartialAtom::Cmp { .. }, PartialAtom::IsNull { negated: true, .. }) => true,
+        (PartialAtom::InList { vals, .. }, PartialAtom::IsNull { negated: true, .. }) => {
+            !vals.is_empty()
         }
         (
             PartialAtom::Cmp {
@@ -17150,6 +17141,51 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
     }
 }
 
+fn unwrap_collate(mut expr: &Expr) -> &Expr {
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// In 3-valued SQL logic, strict comparisons, `BETWEEN`, `LIKE`/`ILIKE`/`GLOB`,
+/// `CONTAINS`/`STARTS_WITH`, and non-empty `IN`/`NOT IN` against `col` evaluate to
+/// `UNKNOWN` (never `TRUE`) when `col IS NULL`, regardless of whether the other side is
+/// an unbound `$param`, non-constant expression, or runtime `NULL`.
+fn raw_expr_implies_not_null(raw: &Expr, col: &str) -> bool {
+    let is_target_col = |e: &Expr| {
+        matches!(
+            unwrap_collate(e),
+            Expr::Col(c) if c.qualifier.is_none() && c.name == col
+        )
+    };
+    match raw {
+        Expr::Binary {
+            left,
+            op:
+                BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq
+                | BinOp::Like
+                | BinOp::ILike
+                | BinOp::Glob
+                | BinOp::Contains
+                | BinOp::StartsWith,
+            right,
+        } => is_target_col(left) || is_target_col(right),
+        Expr::FuncCall {
+            name,
+            distinct: false,
+            args,
+        } if name.eq_ignore_ascii_case("between") && args.len() == 3 => is_target_col(&args[0]),
+        Expr::InList { expr, list, .. } if !list.is_empty() => is_target_col(expr),
+        _ => false,
+    }
+}
+
 fn norm_implies(have: &NormPred, need: &NormPred) -> bool {
     if have == need {
         return true;
@@ -17196,6 +17232,11 @@ fn norm_implies(have: &NormPred, need: &NormPred) -> bool {
     }
     if let (NormPred::Atom(h), NormPred::Atom(n)) = (have, need) {
         return atom_implies(h, n);
+    }
+    if let (NormPred::Raw(raw), NormPred::Atom(PartialAtom::IsNull { col, negated: true })) =
+        (have, need)
+    {
+        return raw_expr_implies_not_null(raw, col);
     }
     false
 }
@@ -19637,5 +19678,98 @@ fn extract_equijoin_cols_for_left(
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod partial_index_tests {
+    use super::*;
+    use hpql_lang::parse_expr;
+
+    #[test]
+    fn partial_not_null_implication_handles_unbound_params_and_preserves_3vl_soundness()
+    -> Result<(), HpqlError> {
+        let idx_where = "target IS NOT NULL";
+        let idx_expr = parse_expr(idx_where)?;
+
+        // Unbound parameterized comparisons, BETWEEN, LIKE, expressions, and non-empty IN / NOT IN imply IS NOT NULL.
+        for (positive, alias) in [
+            ("target = $t", None),
+            ("$t = target", None),
+            ("items.target = $t", None),
+            ("t.target = $p", Some("t")),
+            ("target != $t", None),
+            ("target < $t", None),
+            ("target <= $t", None),
+            ("target > $t", None),
+            ("target >= $t", None),
+            ("BETWEEN(target, $lo, $hi)", None),
+            ("target IN ($a, $b)", None),
+            ("target NOT IN ($a, $b)", None),
+            ("target = lower($p)", None),
+            ("target LIKE $pat", None),
+            ("target = $a OR target = $b", None),
+        ] {
+            let expr = parse_expr(positive)?;
+            assert!(
+                filter_implies_partial_index(Some(&expr), Some(idx_where), "items", alias, None),
+                "expected `{positive}` to imply `{idx_where}`"
+            );
+            // Reverse direction must NEVER drop parameterized predicates from residual_preds!
+            assert!(
+                !partial_index_implies_expr(&idx_expr, &expr, "items", alias, None),
+                "`{idx_where}` must NEVER imply `{positive}`"
+            );
+        }
+
+        // Exact `target IS NOT NULL` IS dropped by `partial_index_implies_expr`.
+        assert!(partial_index_implies_expr(
+            &idx_expr,
+            &parse_expr("target IS NOT NULL")?,
+            "items",
+            Some("t"),
+            None
+        ));
+
+        // 3-valued logic negative guards: MUST NOT match `WHERE target IS NOT NULL`!
+        for negative in [
+            "NOT (target = $t AND other = 1)",
+            "NOT (target = $t)",
+            "target IS $t",
+            "target IS NOT $t",
+            "target IS NULL",
+            "other_tbl.target = $t",
+            "target = $t OR other = 1",
+        ] {
+            let expr = parse_expr(negative)?;
+            assert!(
+                !filter_implies_partial_index(
+                    Some(&expr),
+                    Some(idx_where),
+                    "items",
+                    Some("t"),
+                    None
+                ),
+                "expected `{negative}` NOT to imply `{idx_where}`"
+            );
+        }
+
+        // Empty `IN ()` / `NOT IN ()` MUST NOT match `WHERE target IS NOT NULL` (`NULL NOT IN ()` is TRUE).
+        let empty_not_in = Expr::InList {
+            expr: Box::new(Expr::Col(ColRef {
+                qualifier: None,
+                name: "target".into(),
+            })),
+            list: Vec::new(),
+            negated: true,
+        };
+        assert!(!filter_implies_partial_index(
+            Some(&empty_not_in),
+            Some(idx_where),
+            "items",
+            None,
+            None
+        ));
+        Ok(())
     }
 }
