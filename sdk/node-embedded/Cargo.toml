@@ -2,7 +2,7 @@
 
 [package]
 name = "hpql-node-embedded"
-version = "0.7.17"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.17"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -36,14 +36,14 @@ must_use_candidate = "allow"
 
 [workspace.dependencies]
 # Internal crates
-hpql-core = { path = "crates/hpql-core", version = "=0.7.17" }
-hpql-crypto = { path = "crates/hpql-crypto", version = "=0.7.17" }
-hpql-lang = { path = "crates/hpql-lang", version = "=0.7.17" }
-hpql-storage = { path = "crates/hpql-storage", version = "=0.7.17" }
-hpql-engine = { path = "crates/hpql-engine", version = "=0.7.17" }
-hpql-wire = { path = "crates/hpql-wire", version = "=0.7.17" }
-hpql-client = { path = "crates/hpql-client", version = "=0.7.17" }
-hpql-embedded = { path = "crates/hpql-embedded", version = "=0.7.17" }
+hpql-core = { path = "crates/hpql-core", version = "=0.8.0" }
+hpql-crypto = { path = "crates/hpql-crypto", version = "=0.8.0" }
+hpql-lang = { path = "crates/hpql-lang", version = "=0.8.0" }
+hpql-storage = { path = "crates/hpql-storage", version = "=0.8.0" }
+hpql-engine = { path = "crates/hpql-engine", version = "=0.8.0" }
+hpql-wire = { path = "crates/hpql-wire", version = "=0.8.0" }
+hpql-client = { path = "crates/hpql-client", version = "=0.8.0" }
+hpql-embedded = { path = "crates/hpql-embedded", version = "=0.8.0" }
 
 # Core utilities
 anyhow = "1"
