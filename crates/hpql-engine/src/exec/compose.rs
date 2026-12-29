@@ -2821,6 +2821,11 @@ impl Engine {
     ) -> bool {
         if consumer.joins.is_empty()
             || !is_flattenable_cte_query(cte_query)
+            || (!cte_query.order_by.is_empty()
+                && (has_window_functions(&consumer.select)
+                    || has_aggregates(&consumer.select)
+                    || !consumer.group_by.is_empty()
+                    || consumer.having.is_some()))
             || consumer
                 .select
                 .iter()
@@ -4222,6 +4227,17 @@ fn try_inline_cte_into_base(
         || consumer.table_func.is_some()
         || consumer.table != cte_name
         || consumer.index_hint.is_some()
+    {
+        return false;
+    }
+    // Preserve inner ORDER BY before outer window functions or aggregates/GROUP BY:
+    // lifting `cte_query.order_by` onto `consumer.order_by` would move the sort AFTER
+    // `OVER (...)` / `group_concat` / `json_group_array` evaluation.
+    if !cte_query.order_by.is_empty()
+        && (has_window_functions(&consumer.select)
+            || has_aggregates(&consumer.select)
+            || !consumer.group_by.is_empty()
+            || consumer.having.is_some())
     {
         return false;
     }

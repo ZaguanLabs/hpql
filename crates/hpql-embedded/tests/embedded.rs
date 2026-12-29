@@ -13029,3 +13029,137 @@ fn issue_64_values_query_arm_standalone_cte_recursive_and_derived()
     assert!(db.query_sql("VALUES(1, 2), (3);", &params! {}).is_err());
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue_65_ordered_derived_and_cte_preserve_order_before_window_and_aggregates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT);
+         CREATE TABLE msgs (
+             message_id TEXT PRIMARY KEY,
+             thread_id TEXT,
+             run_id TEXT,
+             streaming INTEGER,
+             created_at TEXT,
+             payload_json TEXT
+         );
+         CREATE INDEX msgs_run_idx ON msgs(thread_id, run_id, created_at, message_id);
+         INSERT INTO runs VALUES
+             ('r0','t1','queued'),
+             ('r1','t1','preparing'),
+             ('r2','t1','starting'),
+             ('r3','t1','running'),
+             ('r4','t1','waiting');
+         INSERT INTO msgs VALUES
+             ('m0:b','t1','r0',1,'2026-09-01T00:00:10Z','0:b'), ('m0:a','t1','r0',1,'2026-09-01T00:00:10Z','0:a'),
+             ('m1:b','t1','r1',1,'2026-09-01T00:00:09Z','1:b'), ('m1:a','t1','r1',1,'2026-09-01T00:00:09Z','1:a'),
+             ('m2:b','t1','r2',1,'2026-09-01T00:00:08Z','2:b'), ('m2:a','t1','r2',1,'2026-09-01T00:00:08Z','2:a'),
+             ('m3:b','t1','r3',1,'2026-09-01T00:00:07Z','3:b'), ('m3:a','t1','r3',1,'2026-09-01T00:00:07Z','3:a'),
+             ('m4:b','t1','r4',1,'2026-09-01T00:00:06Z','4:b'), ('m4:a','t1','r4',1,'2026-09-01T00:00:06Z','4:a');",
+    )?;
+
+    let expected_pairs = vec![
+        "4:a@1", "4:b@2", "3:a@3", "3:b@4", "2:a@5", "2:b@6", "1:a@7", "1:b@8", "0:a@9", "0:b@10",
+    ];
+    let expected_payloads = vec![
+        "4:a", "4:b", "3:a", "3:b", "2:a", "2:b", "1:a", "1:b", "0:a", "0:b",
+    ];
+
+    // 1. Exact Issue #65 reproducer: ordered derived subquery feeding `row_number() OVER ()`.
+    let q_derived = "SELECT payload_json, row_number() OVER () AS pos
+                     FROM (
+                       SELECT message.payload_json FROM runs AS message_run
+                       CROSS JOIN msgs AS message INDEXED BY msgs_run_idx ON message.run_id = message_run.run_id
+                       WHERE message_run.thread_id = 't1'
+                         AND message_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                         AND message.thread_id = 't1' AND message.streaming = 1
+                       ORDER BY message.created_at ASC, message.message_id ASC
+                     )";
+    let r1 = db.query_sql(q_derived, &params! {})?;
+    let pairs1: Vec<String> = r1
+        .iter()
+        .map(|r| {
+            format!(
+                "{}@{}",
+                r.get::<String>("payload_json").unwrap(),
+                r.get::<i64>("pos").unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(pairs1, expected_pairs);
+
+    // 2. Wrapped in `UNION ALL` section ordering + `ORDER BY section, pos`.
+    let q_union = "SELECT 1 AS section, payload_json, row_number() OVER () AS pos
+                   FROM (
+                     SELECT message.payload_json FROM runs AS message_run
+                     CROSS JOIN msgs AS message INDEXED BY msgs_run_idx ON message.run_id = message_run.run_id
+                     WHERE message_run.thread_id = 't1'
+                       AND message_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                       AND message.thread_id = 't1' AND message.streaming = 1
+                     ORDER BY message.created_at ASC, message.message_id ASC
+                   )
+                   UNION ALL
+                   SELECT 2 AS section, 'tail' AS payload_json, 1 AS pos
+                   ORDER BY section ASC, pos ASC";
+    let r2 = db.query_sql(q_union, &params! {})?;
+    let payloads2: Vec<String> = r2
+        .iter()
+        .map(|r| r.get::<String>("payload_json").unwrap())
+        .collect();
+    let mut expected_union: Vec<&str> = expected_payloads.clone();
+    expected_union.push("tail");
+    assert_eq!(payloads2, expected_union);
+
+    // 3. `NOT MATERIALIZED` CTE with ORDER BY feeding window functions (`row_number` + `lag`).
+    let q_cte = "WITH ordered AS NOT MATERIALIZED (
+                   SELECT message.payload_json FROM runs AS message_run
+                   CROSS JOIN msgs AS message INDEXED BY msgs_run_idx ON message.run_id = message_run.run_id
+                   WHERE message_run.thread_id = 't1'
+                     AND message_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                     AND message.thread_id = 't1' AND message.streaming = 1
+                   ORDER BY message.created_at ASC, message.message_id ASC
+                 )
+                 SELECT payload_json, row_number() OVER () AS pos, lag(payload_json) OVER () AS prev
+                 FROM ordered";
+    let r3 = db.query_sql(q_cte, &params! {})?;
+    let pairs3: Vec<String> = r3
+        .iter()
+        .map(|r| {
+            format!(
+                "{}@{}",
+                r.get::<String>("payload_json").unwrap(),
+                r.get::<i64>("pos").unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(pairs3, expected_pairs);
+    assert!(matches!(
+        r3.get(0).unwrap().value("prev"),
+        Some(Value::Null)
+    ));
+    assert_eq!(r3.get(1).unwrap().get::<String>("prev")?, "4:a");
+
+    // 4. Order-sensitive aggregates (`group_concat` & `json_group_array`) over ordered derived subquery.
+    let q_agg = "SELECT group_concat(payload_json) AS joined,
+                        json_group_array(payload_json) AS arr
+                 FROM (
+                   SELECT message.payload_json FROM runs AS message_run
+                   CROSS JOIN msgs AS message INDEXED BY msgs_run_idx ON message.run_id = message_run.run_id
+                   WHERE message_run.thread_id = 't1'
+                     AND message_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                     AND message.thread_id = 't1' AND message.streaming = 1
+                   ORDER BY message.created_at ASC, message.message_id ASC
+                 )";
+    let r4 = db.query_sql(q_agg, &params! {})?;
+    assert_eq!(
+        r4.first().unwrap().get::<String>("joined")?,
+        expected_payloads.join(",")
+    );
+    assert_eq!(
+        r4.first().unwrap().get::<String>("arr")?,
+        "[\"4:a\",\"4:b\",\"3:a\",\"3:b\",\"2:a\",\"2:b\",\"1:a\",\"1:b\",\"0:a\",\"0:b\"]"
+    );
+    Ok(())
+}
