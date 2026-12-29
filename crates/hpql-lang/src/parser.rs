@@ -1398,6 +1398,14 @@ impl<'a> Parser<'a> {
                 self.expect_kind(&TokenKind::RParen)?;
             }
             self.expect_kw("AS")?;
+            let materialized = if self.eat_kw("NOT") {
+                self.expect_kw("MATERIALIZED")?;
+                Some(false)
+            } else if self.eat_kw("MATERIALIZED") {
+                Some(true)
+            } else {
+                None
+            };
             self.expect_kind(&TokenKind::LParen)?;
             let query = if self.eat_kw("WITH") {
                 self.nested(Self::parse_with_get)?
@@ -1409,6 +1417,7 @@ impl<'a> Parser<'a> {
             ctes.push(crate::ast::CteDef {
                 name,
                 columns,
+                materialized,
                 query,
             });
             if !self.eat_kind(&TokenKind::Comma) {
@@ -2781,12 +2790,33 @@ impl<'a> Parser<'a> {
             distinct: false,
             args,
         };
-        Ok(Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
+        let gc = Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
             distinct,
             value,
             order_by,
             separator,
-        })))
+        }));
+        self.parse_optional_filter_and_over(gc)
+    }
+
+    fn parse_optional_filter_and_over(&mut self, mut call: Expr) -> Result<Expr, HpqlError> {
+        if self.is_kw("FILTER")
+            && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::LParen))
+        {
+            self.bump();
+            self.bump();
+            self.expect_kw("WHERE")?;
+            let cond = self.parse_expr()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            call = Expr::FilteredAgg {
+                agg: Box::new(call),
+                filter: Box::new(cond),
+            };
+        }
+        if self.eat_kw("OVER") {
+            return self.parse_window_over(call);
+        }
+        Ok(call)
     }
 
     #[inline(never)]
@@ -2849,10 +2879,7 @@ impl<'a> Parser<'a> {
                 distinct,
                 args,
             };
-            if self.eat_kw("OVER") {
-                return self.parse_window_over(call);
-            }
-            Ok(call)
+            self.parse_optional_filter_and_over(call)
         } else if self.eat_kind(&TokenKind::Dot) {
             let col = self.expect_ident()?;
             Ok(Expr::Col(ColRef {

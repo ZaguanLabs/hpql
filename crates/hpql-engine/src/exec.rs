@@ -1080,6 +1080,7 @@ impl ConflictMatch {
     }
 }
 
+#[derive(Clone)]
 struct JoinedSchema {
     qualifier: String,
     unaliased_table: Option<String>,
@@ -3182,6 +3183,57 @@ impl Engine {
         Ok(out)
     }
 
+    /// Resolves a SQLite-compatible `INDEXED BY <name>` / `NOT INDEXED` hint on `table`,
+    /// mapping `sqlite_autoindex_<table>_<n>` (1-based) to the table's non-rowid primary key
+    /// and/or anonymous `UNIQUE` constraint indexes in declaration order.
+    pub(super) fn resolve_index_hint(
+        table: &TableDef,
+        hint: Option<&hpql_lang::ast::IndexHint>,
+    ) -> Result<ResolvedIndexHint, HpqlError> {
+        match hint {
+            None => Ok(ResolvedIndexHint::None),
+            Some(hpql_lang::ast::IndexHint::NotIndexed) => Ok(ResolvedIndexHint::NotIndexed),
+            Some(hpql_lang::ast::IndexHint::IndexedBy(name)) => {
+                if Self::all_indexes(table).iter().any(|idx| idx.name == *name) {
+                    return Ok(ResolvedIndexHint::NamedIndex(name.clone()));
+                }
+                if let Some(slot) = parse_sqlite_autoindex(name, &table.name) {
+                    let mut auto_slots: Vec<ResolvedIndexHint> = Vec::new();
+                    let has_pk_autoindex = table.is_composite_pk()
+                        || table.hidden_rowid_col_index().is_some()
+                        || Self::pk_col(table).is_ok_and(|pk| {
+                            !matches!(
+                                pk.col_type,
+                                ColumnType::I16
+                                    | ColumnType::U32
+                                    | ColumnType::I32
+                                    | ColumnType::I64
+                            )
+                        });
+                    if has_pk_autoindex {
+                        auto_slots.push(ResolvedIndexHint::PrimaryKey);
+                    }
+                    let is_composite_pk = table.is_composite_pk();
+                    for col in &table.columns {
+                        if !col.hidden && col.unique && (!col.primary_key || is_composite_pk) {
+                            auto_slots
+                                .push(ResolvedIndexHint::NamedIndex(format!("__uq_{}", col.name)));
+                        }
+                    }
+                    for idx in &table.indexes {
+                        if idx.unique && is_auto_table_unique_name(&idx.name, &table.name) {
+                            auto_slots.push(ResolvedIndexHint::NamedIndex(idx.name.clone()));
+                        }
+                    }
+                    if let Some(resolved) = auto_slots.get(slot - 1) {
+                        return Ok(resolved.clone());
+                    }
+                }
+                Err(HpqlError::Storage(format!("no such index: {name}")))
+            }
+        }
+    }
+
     fn all_indexes(table: &TableDef) -> Vec<IndexDef> {
         let mut out = table.indexes.clone();
         let is_composite_pk = table.is_composite_pk();
@@ -5277,10 +5329,14 @@ impl Engine {
         params: &Params,
     ) -> Result<AccessPlan, HpqlError> {
         let alias = table_alias.or_else(|| get.and_then(|query| query.alias.as_deref()));
-        let index_hint = get.and_then(|query| query.index_hint.as_ref());
-        let force_named_index = matches!(index_hint, Some(hpql_lang::ast::IndexHint::IndexedBy(_)));
-        let disable_secondary_indexes =
-            matches!(index_hint, Some(hpql_lang::ast::IndexHint::NotIndexed));
+        let resolved_hint =
+            Self::resolve_index_hint(table, get.and_then(|query| query.index_hint.as_ref()))?;
+        let force_named_index = matches!(resolved_hint, ResolvedIndexHint::NamedIndex(_));
+        let force_pk_index = matches!(resolved_hint, ResolvedIndexHint::PrimaryKey);
+        let disable_secondary_indexes = matches!(
+            resolved_hint,
+            ResolvedIndexHint::NotIndexed | ResolvedIndexHint::PrimaryKey
+        );
         let pk_cols = Self::pk_cols(table)?;
         let pk_col = pk_cols[0];
         let is_composite_pk = pk_cols.len() > 1;
@@ -5332,6 +5388,11 @@ impl Engine {
                 normalize_col(c);
             }
         }
+        if eq_preds.iter().any(|(_, v)| matches!(v, Value::Null)) {
+            return Ok(AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            });
+        }
         let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys);
         let eq_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
@@ -5356,7 +5417,7 @@ impl Engine {
         };
 
         charge(0, 0)?;
-        let page = get.filter(|q| scan::can_stream(q));
+        let page = get.filter(|q| scan::can_stream_base(q));
         let minmax_target = get.and_then(|q| scan::single_minmax_target(q, table));
         let mut composite_pk_plan: Option<(usize, AccessPlan)> = None;
 
@@ -5410,6 +5471,10 @@ impl Engine {
         }
 
         // 2. Best secondary or unique index (multi-column composite prefix + trailing IN/range + partial/expression index)
+        let forced_index_name = match &resolved_hint {
+            ResolvedIndexHint::NamedIndex(name) => Some(name.as_str()),
+            _ => None,
+        };
         let idx_best = if disable_secondary_indexes {
             None
         } else {
@@ -5425,8 +5490,8 @@ impl Engine {
                 &in_expr_preds,
                 &range_expr_preds,
                 page,
-                index_hint,
-                minmax_target.as_ref().map(|(_, _, col, _)| col.as_str()),
+                forced_index_name,
+                minmax_target.as_ref().map(|t| t.col_name.as_str()),
             )?
         };
         let pk_range = if is_composite_pk || force_named_index {
@@ -5473,8 +5538,8 @@ impl Engine {
             return Ok(pkr);
         }
 
-        // 3. Explicit full scan or non-strict mode
-        if allow_scan || !strict {
+        // 3. Explicit full scan, PK autoindex scan, or non-strict mode
+        if allow_scan || force_pk_index || !strict {
             return Ok(AccessPlan::FullScan);
         }
 
@@ -5499,6 +5564,13 @@ impl Engine {
         charge(256, 1)?;
         match stmt {
             Statement::Get(q) | Statement::Analyze(q) => {
+                let flattened_owned;
+                let q = if q.ctes.is_empty() {
+                    q.as_ref()
+                } else {
+                    flattened_owned = self.flatten_ctes_for_query(session, q, None);
+                    &flattened_owned
+                };
                 if !q.ctes.is_empty()
                     || !q.set_ops.is_empty()
                     || q.derived.is_some()
@@ -5516,7 +5588,7 @@ impl Engine {
                         lines.push(format!("CTE {rec}{}", cte.name));
                     }
                     if !q.set_ops.is_empty() {
-                        let mut first = q.as_ref().clone();
+                        let mut first = q.clone();
                         first.ctes.clear();
                         first.set_ops.clear();
                         if q.ctes.iter().any(|c| c.name == first.table)
@@ -5558,155 +5630,194 @@ impl Engine {
                     } else if q.ctes.iter().any(|c| c.name == q.table) {
                         lines.push(format!("CTE_SCAN {}", q.table));
                     } else {
-                        let mut base = q.as_ref().clone();
+                        let mut base = q.clone();
                         base.ctes.clear();
+                        base.with_recursive = false;
+                        let local_ctes = if base.filter.as_ref().is_some_and(expr_has_subquery) {
+                            self.eval_ctes_for_query(
+                                session,
+                                q.with_recursive,
+                                &q.ctes,
+                                &base,
+                                None,
+                                params,
+                                base.allow_scan,
+                                &CteEnv::new(),
+                            )
+                            .unwrap_or_default()
+                        } else {
+                            CteEnv::new()
+                        };
                         if let Ok(QueryResult::Explain(sub)) =
-                            self.exec_explain(session, &Statement::Get(Box::new(base)), params)
+                            self.exec_explain_get(session, &base, params, &local_ctes)
                         {
                             lines.push(sub);
                         }
                     }
                     return Ok(QueryResult::Explain(lines.join(" | ")));
                 }
-                let tbl = self.session_table(session, &session.database, &q.table)?;
-                let mut explain_q = std::borrow::Cow::Borrowed(q.as_ref());
-                let mut explain_params = std::borrow::Cow::Borrowed(params);
-                let mut always_false = false;
-                if let Some(filter) = &q.filter
-                    && expr_has_subquery(filter)
-                    && let Some(pushed) = self.push_uncorrelated_in_subqueries(
-                        session,
-                        &tbl,
-                        q.alias.as_deref(),
-                        filter,
-                        params,
-                        q.allow_scan,
-                        &CteEnv::new(),
-                    )?
-                {
-                    always_false = pushed.always_false;
-                    let mut rewritten = q.as_ref().clone();
-                    rewritten.filter = Some(pushed.filter);
-                    explain_q = std::borrow::Cow::Owned(rewritten);
-                    if let Some(lp) = pushed.params {
-                        explain_params = std::borrow::Cow::Owned(lp);
-                    }
-                }
-                let q_ref = explain_q.as_ref();
-                let params_ref = explain_params.as_ref();
-                let mut plan = Self::plan_access(
-                    &tbl,
-                    None,
-                    q_ref.filter.as_ref(),
-                    Some(q_ref),
-                    q_ref.allow_scan || always_false,
-                    session.strict_indexes,
-                    params_ref,
-                )?;
-                if always_false {
-                    plan = AccessPlan::PkMultiLookup {
-                        key_vals: Vec::new(),
-                    };
-                }
-                self.refine_near(session, &tbl, &mut plan, q_ref, params_ref)?;
-                let plan_desc = match &plan {
-                    AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. } => {
-                        "PK_LOOKUP".to_owned()
-                    }
-                    AccessPlan::PkMultiLookup { key_vals } => {
-                        format!("PK_MULTI_LOOKUP (keys={})", key_vals.len())
-                    }
-                    AccessPlan::PkPrefixScan { prefix_len, .. } => {
-                        format!("PK_PREFIX_SCAN (cols={prefix_len})")
-                    }
-                    AccessPlan::PkRangeScan { .. } => "PK_RANGE_SCAN".to_owned(),
-                    AccessPlan::IndexScan {
-                        index_name,
-                        prefix_vals,
-                        ..
-                    } => {
-                        format!("INDEX_SCAN USING {index_name} (cols={})", prefix_vals.len())
-                    }
-                    AccessPlan::IndexRangeScan {
-                        index_name,
-                        prefix_len,
-                        ..
-                    } => {
-                        format!("INDEX_RANGE_SCAN USING {index_name} (prefix={prefix_len})")
-                    }
-                    AccessPlan::IndexMultiScan {
-                        index_name,
-                        prefixes,
-                    } => {
-                        format!(
-                            "INDEX_MULTI_SCAN USING {index_name} (prefixes={})",
-                            prefixes.len()
-                        )
-                    }
-                    AccessPlan::VectorSearch {
-                        index_name,
-                        column,
-                        metric,
-                        limit,
-                        source,
-                        packed,
-                    } => {
-                        let method = if *packed {
-                            "PACKED_FLAT".to_string()
-                        } else {
-                            vector::describe(source)
-                        };
-                        format!(
-                            "VECTOR_SEARCH {index_name}({column}, {metric:?}, limit={limit}) EXACT {method}"
-                        )
-                    }
-                    AccessPlan::FullScan => "FULL_SCAN (explicit SCAN)".to_owned(),
-                };
-                let mut lines = vec![format!("ACCESS {}: {plan_desc}", tbl.name)];
-                if scan::count_column(q, &tbl, &plan).is_some() {
-                    if q.filter.is_some() {
-                        lines.push("STREAM COUNT".into());
-                    } else {
-                        lines[0] = format!("ACCESS {}: TABLE_COUNT", tbl.name);
-                    }
-                } else if scan::minmax_spec(q, &tbl).is_some() {
-                    lines[0] = format!("ACCESS {}: TABLE_MIN_MAX", tbl.name);
-                } else if let Some(fspec) = scan::filtered_minmax_spec(q, &tbl, &plan) {
-                    lines.push(format!(
-                        "STREAM MIN_MAX {}",
-                        if fspec.reverse { "Desc" } else { "Asc" }
-                    ));
-                } else if let Some(order) = scan::page_order(q, &tbl, &plan) {
-                    lines.push(format!("STREAM PAGE {order:?}"));
-                } else if !q.order_by.is_empty() {
-                    lines.push("SORT".into());
-                }
-                if !q.group_by.is_empty() {
-                    lines.push("HASH GROUP".into());
-                }
-                if q.distinct {
-                    lines.push("HASH DISTINCT".into());
-                }
-                for j in &q.joins {
-                    charge(64, 1)?;
-                    lines.push(self.explain_join(session, q, &tbl, j)?);
-                }
-                for item in &q.select {
-                    if let SelectItem::Nested(n) = item {
-                        charge(64, 1)?;
-                        lines.push(format!("NESTED_FK {}", n.relation));
-                    }
-                }
-                if q.for_update {
-                    lines.push("LOCK FOR_UPDATE".to_owned());
-                }
-                Ok(QueryResult::Explain(lines.join("\n")))
+                self.exec_explain_get(session, q, params, &CteEnv::new())
             }
             Statement::CreateUser { .. } | Statement::Explain(_) => {
                 Ok(QueryResult::Explain("DIRECT_EXEC".into()))
             }
             _ => Ok(QueryResult::Explain(format!("DIRECT_EXEC {stmt:?}"))),
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_explain_get(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        params: &Params,
+        ctes: &CteEnv,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.session_table(session, &session.database, &q.table)?;
+        let mut explain_q = std::borrow::Cow::Borrowed(q);
+        let mut explain_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if let Some(filter) = &q.filter
+            && expr_has_subquery(filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                filter,
+                params,
+                q.allow_scan,
+                ctes,
+            )?
+        {
+            always_false = pushed.always_false;
+            let mut rewritten = q.clone();
+            rewritten.filter = Some(pushed.filter);
+            explain_q = std::borrow::Cow::Owned(rewritten);
+            if let Some(lp) = pushed.params {
+                explain_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let q_ref = explain_q.as_ref();
+        let params_ref = explain_params.as_ref();
+        let mut plan = Self::plan_access(
+            &tbl,
+            None,
+            q_ref.filter.as_ref(),
+            Some(q_ref),
+            q_ref.allow_scan || always_false,
+            session.strict_indexes,
+            params_ref,
+        )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
+        self.refine_near(session, &tbl, &mut plan, q_ref, params_ref)?;
+        let plan_desc = match &plan {
+            AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. } => {
+                "PK_LOOKUP".to_owned()
+            }
+            AccessPlan::PkMultiLookup { key_vals } => {
+                format!("PK_MULTI_LOOKUP (keys={})", key_vals.len())
+            }
+            AccessPlan::PkPrefixScan { prefix_len, .. } => {
+                format!("PK_PREFIX_SCAN (cols={prefix_len})")
+            }
+            AccessPlan::PkRangeScan { .. } => "PK_RANGE_SCAN".to_owned(),
+            AccessPlan::IndexScan {
+                index_name,
+                prefix_vals,
+                ..
+            } => {
+                format!("INDEX_SCAN USING {index_name} (cols={})", prefix_vals.len())
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                prefix_len,
+                ..
+            } => {
+                format!("INDEX_RANGE_SCAN USING {index_name} (prefix={prefix_len})")
+            }
+            AccessPlan::IndexMultiScan {
+                index_name,
+                prefixes,
+            } => {
+                format!(
+                    "INDEX_MULTI_SCAN USING {index_name} (prefixes={})",
+                    prefixes.len()
+                )
+            }
+            AccessPlan::VectorSearch {
+                index_name,
+                column,
+                metric,
+                limit,
+                source,
+                packed,
+            } => {
+                let method = if *packed {
+                    "PACKED_FLAT".to_string()
+                } else {
+                    vector::describe(source)
+                };
+                format!(
+                    "VECTOR_SEARCH {index_name}({column}, {metric:?}, limit={limit}) EXACT {method}"
+                )
+            }
+            AccessPlan::FullScan => "FULL_SCAN (explicit SCAN)".to_owned(),
+        };
+        let mut lines = vec![format!("ACCESS {}: {plan_desc}", tbl.name)];
+        if scan::count_column(q_ref, &tbl, &plan).is_some() {
+            if q_ref.filter.is_some() {
+                lines.push("STREAM COUNT".into());
+            } else {
+                lines[0] = format!("ACCESS {}: TABLE_COUNT", tbl.name);
+            }
+        } else if scan::minmax_spec(q_ref, &tbl).is_some() {
+            lines[0] = format!("ACCESS {}: TABLE_MIN_MAX", tbl.name);
+        } else if let Some(fspec) = scan::filtered_minmax_spec(q_ref, &tbl, &plan) {
+            lines.push(format!(
+                "STREAM MIN_MAX {}",
+                if fspec.reverse { "Desc" } else { "Asc" }
+            ));
+        } else if let Some(order) = scan::page_order(q_ref, &tbl, &plan) {
+            lines.push(format!("STREAM PAGE {order:?}"));
+        } else if let Ok(Some(lspec)) =
+            self.left_pk_join_stream_spec(session, &tbl, q_ref, &plan, ctes)
+        {
+            lines.push(format!("STREAM PAGE LEFT_PK_JOIN {:?}", lspec.order));
+        } else if !q_ref.order_by.is_empty() {
+            lines.push("SORT".into());
+        }
+        if !q_ref.group_by.is_empty() {
+            lines.push("HASH GROUP".into());
+        }
+        if q_ref.distinct {
+            lines.push("HASH DISTINCT".into());
+        }
+        for j in &q_ref.joins {
+            charge(64, 1)?;
+            lines.push(self.explain_join(session, q_ref, &tbl, j, params_ref)?);
+        }
+        if let Ok(Some(driver)) =
+            self.try_find_unique_rhs_inner_join(session, &tbl, q_ref, &plan, None, params_ref, ctes)
+        {
+            lines.push(format!(
+                "REORDER INNER JOIN {} PK_LOOKUP -> {}",
+                driver.rhs_tbl.name, tbl.name
+            ));
+        }
+        for item in &q_ref.select {
+            if let SelectItem::Nested(n) = item {
+                charge(64, 1)?;
+                lines.push(format!("NESTED_FK {}", n.relation));
+            }
+        }
+        if q_ref.for_update {
+            lines.push("LOCK FOR_UPDATE".to_owned());
+        }
+        Ok(QueryResult::Explain(lines.join("\n")))
     }
 
     // --- Row I/O & Index Helpers ---
@@ -8280,6 +8391,18 @@ impl Engine {
         pk_bytes: &[u8],
         old: Option<&RowMap>,
     ) -> Result<Option<ConflictMatch>, HpqlError> {
+        Self::find_conflict_pk_with_changed(view, db, tbl, row, pk_bytes, old, None)
+    }
+
+    fn find_conflict_pk_with_changed(
+        view: &dyn ReadView,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        pk_bytes: &[u8],
+        old: Option<&RowMap>,
+        changed_cols: Option<&HashSet<&str>>,
+    ) -> Result<Option<ConflictMatch>, HpqlError> {
         if old.is_none()
             && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, pk_bytes)?
         {
@@ -8294,6 +8417,11 @@ impl Engine {
             }));
         }
         for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+            if let Some(changed) = changed_cols
+                && !Self::index_affected_by_changed_cols(&idx, changed)
+            {
+                continue;
+            }
             if !Self::index_matches_row_map(&idx, row)? {
                 continue;
             }
@@ -8342,6 +8470,90 @@ impl Engine {
         Ok(None)
     }
 
+    fn expr_affected_by_changed_cols(expr: &Expr, changed: &HashSet<&str>) -> bool {
+        match expr {
+            Expr::Col(c) => changed.contains(c.name.as_str()),
+            Expr::Binary { left, right, .. } => {
+                Self::expr_affected_by_changed_cols(left, changed)
+                    || Self::expr_affected_by_changed_cols(right, changed)
+            }
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => {
+                Self::expr_affected_by_changed_cols(inner, changed)
+            }
+            Expr::InList { expr, list, .. } => {
+                Self::expr_affected_by_changed_cols(expr, changed)
+                    || list
+                        .iter()
+                        .any(|item| Self::expr_affected_by_changed_cols(item, changed))
+            }
+            Expr::FuncCall { name, args, .. } => {
+                if name.eq_ignore_ascii_case("uuid")
+                    || name.eq_ignore_ascii_case("uuid7")
+                    || name.eq_ignore_ascii_case("now")
+                    || name.eq_ignore_ascii_case("random")
+                    || name.eq_ignore_ascii_case("changes")
+                    || name.eq_ignore_ascii_case("total_changes")
+                    || name.eq_ignore_ascii_case("last_insert_rowid")
+                {
+                    return true;
+                }
+                args.iter()
+                    .any(|a| Self::expr_affected_by_changed_cols(a, changed))
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches.iter().any(|(c, v)| {
+                    Self::expr_affected_by_changed_cols(c, changed)
+                        || Self::expr_affected_by_changed_cols(v, changed)
+                }) || else_expr
+                    .as_deref()
+                    .is_some_and(|e| Self::expr_affected_by_changed_cols(e, changed))
+            }
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::VecLit(_)
+            | Expr::Param(_) => false,
+            _ => true,
+        }
+    }
+
+    fn index_affected_by_changed_cols(idx: &IndexDef, changed: &HashSet<&str>) -> bool {
+        if changed.is_empty() {
+            return false;
+        }
+        for (slot, (col, _)) in idx.columns.iter().enumerate() {
+            if let Some(expr_sql) = idx.key_expr_at(slot) {
+                let Ok(parsed) = cached_partial_where_expr(expr_sql) else {
+                    return true;
+                };
+                if Self::expr_affected_by_changed_cols(&parsed, changed) {
+                    return true;
+                }
+            } else if changed.contains(col.as_str()) {
+                return true;
+            }
+        }
+        if idx.include.iter().any(|c| changed.contains(c.as_str())) {
+            return true;
+        }
+        if let Some(where_sql) = &idx.where_sql {
+            let Ok(parsed) = cached_partial_where_expr(where_sql) else {
+                return true;
+            };
+            if Self::expr_affected_by_changed_cols(&parsed, changed) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_lines)]
     fn write_row_with_indexes(
         db: &str,
@@ -8351,13 +8563,30 @@ impl Engine {
         old_row: Option<&RowMap>,
         tx: &mut ActiveTx,
     ) -> Result<(), HpqlError> {
+        let changed_cols: Option<HashSet<&str>> = old_row.map(|old| {
+            tbl.columns
+                .iter()
+                .filter(|c| old.get(&c.name) != new_row.get(&c.name))
+                .map(|c| c.name.as_str())
+                .collect()
+        });
         if old_row.is_some() {
             if Self::encode_pk_from_row(tbl, new_row)? != pk_bytes {
                 return Err(HpqlError::Storage(
                     "changing a primary key is unsupported".into(),
                 ));
             }
-            if Self::find_conflict_pk(&tx.data, db, tbl, new_row, pk_bytes, old_row)?.is_some() {
+            if Self::find_conflict_pk_with_changed(
+                &tx.data,
+                db,
+                tbl,
+                new_row,
+                pk_bytes,
+                old_row,
+                changed_cols.as_ref(),
+            )?
+            .is_some()
+            {
                 return Err(HpqlError::Storage(format!(
                     "unique key conflict on table `{}`",
                     tbl.name
@@ -8376,8 +8605,13 @@ impl Engine {
             value: payload,
         });
 
-        // Only mutate secondary indexes whose encoded key, covering value, or partial filter changed.
+        // Only mutate secondary indexes whose referenced columns actually changed.
         for idx in &indexes {
+            if let Some(ref changed) = changed_cols
+                && !Self::index_affected_by_changed_cols(idx, changed)
+            {
+                continue;
+            }
             let new_matches = Self::index_matches_row_map(idx, new_row)?;
             let old_matches = old_row
                 .map(|old| Self::index_matches_row_map(idx, old))
@@ -8427,7 +8661,15 @@ impl Engine {
                 });
             }
         }
-        if !tbl.fulltext_indexes.is_empty()
+        let fts_affected = changed_cols.as_ref().is_none_or(|changed| {
+            tbl.fulltext_indexes.iter().any(|fidx| {
+                fidx.columns
+                    .iter()
+                    .any(|(col_name, _)| changed.contains(col_name.as_str()))
+            })
+        });
+        if fts_affected
+            && !tbl.fulltext_indexes.is_empty()
             && let Ok(pk_col) = Self::pk_col(tbl)
             && let Some(pk_val) = new_row.get(&pk_col.name)
         {
@@ -8516,13 +8758,26 @@ impl Engine {
     ) -> Result<QueryResult, HpqlError> {
         let effective_scan = q.allow_scan || outer_allow_scan;
         if !q.ctes.is_empty() {
-            let mut body = q.clone();
+            let flattened = self.flatten_ctes_for_query(session, q, outer_row);
+            if flattened.ctes.is_empty() {
+                return self.exec_get_inner(
+                    session,
+                    &flattened,
+                    outer_row,
+                    params,
+                    effective_scan,
+                    ctes,
+                    top_n_hint,
+                    need_cursor,
+                );
+            }
+            let mut body = flattened.clone();
             body.ctes.clear();
             body.with_recursive = false;
             let local_ctes = self.eval_ctes_for_query(
                 session,
-                q.with_recursive,
-                &q.ctes,
+                flattened.with_recursive,
+                &flattened.ctes,
                 &body,
                 outer_row,
                 params,
@@ -8659,7 +8914,7 @@ impl Engine {
         }
         let q = effective_q.as_ref();
         let params = effective_params.as_ref();
-        let mut plan = Self::plan_access(
+        let plan_result = Self::plan_access(
             &tbl,
             outer_row,
             q.filter.as_ref(),
@@ -8667,7 +8922,89 @@ impl Engine {
             effective_scan || always_false,
             session.strict_indexes,
             params,
-        )?;
+        );
+        let unique_rhs_driver = if always_false {
+            None
+        } else {
+            let probe_plan = match &plan_result {
+                Ok(p) => p,
+                Err(HpqlError::UnindexedQuery { .. }) => &AccessPlan::FullScan,
+                Err(_) => {
+                    return Err(plan_result.unwrap_err());
+                }
+            };
+            self.try_find_unique_rhs_inner_join(
+                session, &tbl, q, probe_plan, outer_row, params, ctes,
+            )?
+        };
+        if let Some(driver) = unique_rhs_driver {
+            let (mut rows, joined_schemas) = self.exec_unique_rhs_reordered_joins(
+                session,
+                &tbl,
+                q,
+                &driver,
+                outer_row,
+                params,
+                effective_scan,
+                ctes,
+            )?;
+            if let Some(filter) = &q.filter {
+                let mut sub_cache = subquery::SubqueryCache::default();
+                let mut kept = 0;
+                for i in 0..rows.len() {
+                    if self.eval_filter_with_ctes(
+                        session,
+                        &tbl,
+                        filter,
+                        &rows[i],
+                        params,
+                        effective_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )? {
+                        if i != kept {
+                            rows.swap(kept, i);
+                        }
+                        kept += 1;
+                    }
+                }
+                rows.truncate(kept);
+            }
+            let pk_name = &Self::pk_col(&tbl)?.name;
+            if !q.group_by.is_empty() || has_aggregates(&q.select) {
+                if q.for_update {
+                    self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
+                }
+                return self.exec_grouped(session, &rows, q, params, effective_scan, ctes);
+            }
+            let win_select = if has_window_functions(&q.select) {
+                Some(evaluate_windows(&mut rows, &q.select, params, top_n_hint)?)
+            } else {
+                None
+            };
+            self.sort_rows_with_subquery(
+                session,
+                &mut rows,
+                &q.order_by,
+                params,
+                effective_scan,
+                ctes,
+            )?;
+            return self.finalize_get_rows(
+                session,
+                &tbl,
+                pk_name,
+                q,
+                win_select.as_deref(),
+                &joined_schemas,
+                rows,
+                false,
+                params,
+                effective_scan,
+                ctes,
+            );
+        }
+        let mut plan = plan_result?;
         if always_false {
             plan = AccessPlan::PkMultiLookup {
                 key_vals: Vec::new(),
@@ -8693,10 +9030,38 @@ impl Engine {
         if outer_row.is_none()
             && let Some(spec) = scan::minmax_spec(q, &tbl)
         {
-            return self.table_minmax(session, &tbl, q, &spec);
+            return self.table_minmax(session, &tbl, q, params, &spec);
         }
         if let Some(fspec) = scan::filtered_minmax_spec(q, &tbl, &plan) {
             return self.table_filtered_minmax(session, &tbl, q, &plan, outer_row, params, &fspec);
+        }
+        if let Some(lspec) = self.left_pk_join_stream_spec(session, &tbl, q, &plan, ctes)? {
+            let (rows, joined_schemas) = self.read_page_with_left_pk_joins(
+                session,
+                &tbl,
+                q,
+                &plan,
+                &lspec,
+                outer_row,
+                effective_scan,
+                ctes,
+                need_cursor,
+                params,
+            )?;
+            let pk_name = &Self::pk_col(&tbl)?.name;
+            return self.finalize_get_rows(
+                session,
+                &tbl,
+                pk_name,
+                q,
+                None,
+                &joined_schemas,
+                rows,
+                true,
+                params,
+                effective_scan,
+                ctes,
+            );
         }
         let page = scan::page_order(q, &tbl, &plan);
         let mut rows = if let Some(order) = page {
@@ -8755,10 +9120,19 @@ impl Engine {
                 };
                 extract_equijoin_cols(&join.on, prefix, right_table_match)
             } else {
-                self.join_equality(session, q, &tbl, join)?
+                Self::join_equality(q, &tbl, join)
             };
-            let (next_rows, schema) =
-                self.apply_join(session, &rows, join, params, equality, effective_scan, ctes)?;
+            let (next_rows, schema) = self.apply_join(
+                session,
+                &rows,
+                join,
+                q.filter.as_ref(),
+                outer_row,
+                params,
+                equality,
+                effective_scan,
+                ctes,
+            )?;
             rows = next_rows;
             joined_schemas.push(schema);
         }
@@ -9075,11 +9449,13 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn load_join_right_rows(
         &self,
         session: &Session,
         join: &hpql_lang::ast::JoinClause,
+        where_filter: Option<&Expr>,
+        outer_row: Option<&RowMap>,
         params: &Params,
         left_rows: &[RowMap],
         equality: Option<&(ColRef, ColRef)>,
@@ -9120,6 +9496,7 @@ impl Engine {
             Ok((cte.columns.clone(), maps))
         } else {
             let right_tbl = self.session_table(session, &session.database, &join.table)?;
+            let resolved_hint = Self::resolve_index_hint(&right_tbl, join.index_hint.as_ref())?;
             let cols = right_tbl
                 .columns
                 .iter()
@@ -9127,7 +9504,66 @@ impl Engine {
                 .map(|c| c.name.clone())
                 .collect();
             let view = session.view(self);
-            if let Some((left, right)) = equality {
+
+            // Push single-table RHS WHERE/ON conjuncts, join.index_hint (including partial
+            // indexes and sqlite_autoindex_*), and small-LHS equijoin key sets through the
+            // full relational planner.
+            let (rhs_filter, rhs_params, always_empty) =
+                Self::build_rhs_join_filter(join, where_filter, outer_row, left_rows, params)?;
+            if always_empty {
+                return Ok((cols, Vec::new()));
+            }
+            if rhs_filter.is_some() || !matches!(resolved_hint, ResolvedIndexHint::None) {
+                let effective_params = rhs_params.as_ref().unwrap_or(params);
+                let mut rhs_q = synthetic_rhs_get_query(join, rhs_filter.clone());
+                rhs_q.allow_scan = true;
+                let rhs_plan = Self::plan_access(
+                    &right_tbl,
+                    outer_row,
+                    rhs_filter.as_ref(),
+                    Some(&rhs_q),
+                    true,
+                    false,
+                    effective_params,
+                )?;
+                if !matches!(rhs_plan, AccessPlan::FullScan) {
+                    let mut rows = self.fetch_candidates(
+                        session,
+                        &right_tbl,
+                        &rhs_plan,
+                        None,
+                        outer_row.is_none(),
+                        effective_params,
+                    )?;
+                    if !right_tbl.is_composite_pk()
+                        && rows.len() > 1
+                        && rows.len() <= 512
+                        && matches!(
+                            rhs_plan,
+                            AccessPlan::IndexScan { .. }
+                                | AccessPlan::IndexMultiScan { .. }
+                                | AccessPlan::IndexRangeScan { .. }
+                        )
+                    {
+                        let pk = &Self::pk_col(&right_tbl)?.name;
+                        rows.sort_by_cached_key(|row| encode_key_value(&row[pk]));
+                    }
+                    if right_tbl.hidden_rowid_col().is_none()
+                        && right_tbl.rowid_column_name().is_some()
+                    {
+                        for r in &mut rows {
+                            attach_rowid_alias(&right_tbl, r);
+                        }
+                    }
+                    return Ok((cols, rows));
+                }
+            }
+
+            if !matches!(
+                resolved_hint,
+                ResolvedIndexHint::NotIndexed | ResolvedIndexHint::NamedIndex(_)
+            ) && let Some((left, right)) = equality
+            {
                 if let Some(mut rows) =
                     join::candidates(view, &session.database, &right_tbl, left_rows, left, right)?
                 {
@@ -9142,6 +9578,7 @@ impl Engine {
                 }
                 if !allow_scan
                     && session.strict_indexes
+                    && !matches!(resolved_hint, ResolvedIndexHint::PrimaryKey)
                     && !join::has_index(&right_tbl, &right.name)
                 {
                     return Err(HpqlError::UnindexedQuery {
@@ -9152,7 +9589,10 @@ impl Engine {
                         ),
                     });
                 }
-            } else if !allow_scan && session.strict_indexes {
+            } else if !allow_scan
+                && session.strict_indexes
+                && !matches!(resolved_hint, ResolvedIndexHint::PrimaryKey)
+            {
                 return Err(HpqlError::UnindexedQuery {
                     table: right_tbl.name.clone(),
                     hint: "add an indexed equijoin predicate or use explicit `SCAN`".to_owned(),
@@ -9168,18 +9608,470 @@ impl Engine {
         }
     }
 
+    fn join_schema_without_scan(
+        &self,
+        session: &Session,
+        join: &hpql_lang::ast::JoinClause,
+        ctes: &CteEnv,
+    ) -> Result<Option<JoinedSchema>, HpqlError> {
+        let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+        if let Some(tf) = &join.table_func {
+            if tf.name.eq_ignore_ascii_case("fts_match") {
+                return Ok(None);
+            }
+            let right_cols = table_func_columns(&tf.name)?;
+            return Ok(Some(JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+                columns: right_cols,
+            }));
+        }
+        if let Some(sub) = &join.subquery {
+            let mut cols = Vec::with_capacity(sub.select.len());
+            for (i, item) in sub.select.iter().enumerate() {
+                match item {
+                    SelectItem::Expr { expr, alias } => {
+                        let name = alias.clone().unwrap_or_else(|| match expr {
+                            Expr::Col(c) => c.name.clone(),
+                            _ => format!("col_{i}"),
+                        });
+                        cols.push(name);
+                    }
+                    SelectItem::Star | SelectItem::TableStar(_) | SelectItem::Nested(_) => {
+                        return Ok(None);
+                    }
+                }
+            }
+            if !join.using_cols.is_empty() {
+                cols.retain(|c| !join.using_cols.contains(c));
+            }
+            return Ok(Some(JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: None,
+                columns: cols,
+            }));
+        }
+        if let Some(cte) = ctes.get(&join.table) {
+            let cols: Vec<String> = cte
+                .columns
+                .iter()
+                .take(cte.visible_cols.min(cte.columns.len()))
+                .filter(|c| !join.using_cols.contains(c))
+                .cloned()
+                .collect();
+            return Ok(Some(JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+                columns: cols,
+            }));
+        }
+        let right_tbl = self.session_table(session, &session.database, &join.table)?;
+        let _ = Self::resolve_index_hint(&right_tbl, join.index_hint.as_ref())?;
+        let cols: Vec<String> = right_tbl
+            .columns
+            .iter()
+            .filter(|c| !c.hidden && !join.using_cols.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect();
+        Ok(Some(JoinedSchema {
+            qualifier: right_prefix.to_owned(),
+            unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+            columns: cols,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rhs_join_filter(
+        join: &hpql_lang::ast::JoinClause,
+        where_filter: Option<&Expr>,
+        outer_row: Option<&RowMap>,
+        left_rows: &[RowMap],
+        params: &Params,
+    ) -> Result<(Option<Expr>, Option<Params>, bool), HpqlError> {
+        let mut filter = extract_rhs_single_table_filter(join, where_filter, outer_row);
+        let mut extra_params: Option<Params> = None;
+        let mut param_seq = 0usize;
+
+        if !left_rows.is_empty() && left_rows.len() <= 128 {
+            let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+            let right_table = if join.alias.is_some() {
+                ""
+            } else {
+                join.table.as_str()
+            };
+            let mut eqs: Vec<(ColRef, ColRef)> = Vec::new();
+            collect_equijoin_pairs(&join.on, right_prefix, right_table, &left_rows[0], &mut eqs);
+            if join.kind == JoinKind::Inner
+                && let Some(wf) = where_filter
+            {
+                collect_equijoin_pairs(wf, right_prefix, right_table, &left_rows[0], &mut eqs);
+            }
+            for (lc, rc) in eqs {
+                let mut distinct_vals: Vec<Value> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut overflow = false;
+                for lrow in left_rows {
+                    let v = resolve_col(&lc, Some(lrow));
+                    if matches!(v, Value::Null) {
+                        continue;
+                    }
+                    let Some(dv) = group::DistinctValue::new(v.clone()) else {
+                        overflow = true;
+                        break;
+                    };
+                    if seen.insert(dv) {
+                        if distinct_vals.len() >= 128 {
+                            overflow = true;
+                            break;
+                        }
+                        charge(64 + heap_bytes(&v), 1)?;
+                        distinct_vals.push(v);
+                    }
+                }
+                if overflow {
+                    continue;
+                }
+                if distinct_vals.is_empty() {
+                    return Ok((None, None, true));
+                }
+                let pred = if distinct_vals.len() == 1 {
+                    let val = distinct_vals.pop().unwrap_or(Value::Null);
+                    let rhs_expr =
+                        Self::value_to_const_expr(val, params, &mut extra_params, &mut param_seq);
+                    Expr::Binary {
+                        left: Box::new(Expr::Col(rc)),
+                        op: BinOp::Eq,
+                        right: Box::new(rhs_expr),
+                    }
+                } else {
+                    let list = distinct_vals
+                        .into_iter()
+                        .map(|val| {
+                            Self::value_to_const_expr(
+                                val,
+                                params,
+                                &mut extra_params,
+                                &mut param_seq,
+                            )
+                        })
+                        .collect();
+                    Expr::InList {
+                        expr: Box::new(Expr::Col(rc)),
+                        list,
+                        negated: false,
+                    }
+                };
+                filter = Some(match filter {
+                    None => pred,
+                    Some(existing) => Expr::Binary {
+                        left: Box::new(existing),
+                        op: BinOp::And,
+                        right: Box::new(pred),
+                    },
+                });
+            }
+        }
+        Ok((filter, extra_params, false))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn try_find_unique_rhs_inner_join(
+        &self,
+        session: &Session,
+        base_tbl: &TableDef,
+        q: &GetQuery,
+        base_plan: &AccessPlan,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        ctes: &CteEnv,
+    ) -> Result<Option<UniqueRhsJoinDriver>, HpqlError> {
+        if q.joins.is_empty()
+            || q.near.is_some()
+            || q.after.is_some()
+            || q.index_hint.is_some()
+            || q.filter.is_none()
+            || matches!(
+                base_plan,
+                AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let base_qual = q.alias.as_deref().unwrap_or(&base_tbl.name);
+        for (j_idx, j) in q.joins.iter().enumerate() {
+            if j.kind != JoinKind::Inner {
+                break;
+            }
+            if j.subquery.is_some() || j.table_func.is_some() || ctes.contains_key(&j.table) {
+                continue;
+            }
+            let rhs_qual = j.alias.as_deref().unwrap_or(&j.table);
+            if rhs_qual == base_qual || (q.alias.is_none() && rhs_qual == base_tbl.name) {
+                continue;
+            }
+            let collides_other = q.joins.iter().enumerate().any(|(k, other)| {
+                k != j_idx && {
+                    let oq = other.alias.as_deref().unwrap_or(&other.table);
+                    oq == rhs_qual || (other.alias.is_none() && other.table == rhs_qual)
+                }
+            });
+            if collides_other {
+                continue;
+            }
+            if outer_row.is_some_and(|o| {
+                let prefix = format!("{rhs_qual}.");
+                o.keys().any(|k| k.starts_with(&prefix))
+            }) {
+                continue;
+            }
+            // If j_idx > 0, ensure j.on doesn't reference other joins' qualifiers before they run.
+            if j_idx > 0 {
+                let refs_other_join = q.joins.iter().enumerate().any(|(k, other)| {
+                    k != j_idx && {
+                        let oq = other.alias.as_deref().unwrap_or(&other.table);
+                        expr_uses_qualifier(&j.on, oq)
+                            || (other.alias.is_none() && expr_uses_qualifier(&j.on, &other.table))
+                    }
+                });
+                if refs_other_join {
+                    continue;
+                }
+            }
+            let rhs_tbl = self.session_table(session, &session.database, &j.table)?;
+            let Some(rhs_filter) = extract_rhs_single_table_filter(j, q.filter.as_ref(), outer_row)
+            else {
+                continue;
+            };
+            let mut rhs_q = synthetic_rhs_get_query(j, Some(rhs_filter.clone()));
+            rhs_q.allow_scan = true;
+            let rhs_plan = Self::plan_access(
+                &rhs_tbl,
+                outer_row,
+                Some(&rhs_filter),
+                Some(&rhs_q),
+                true,
+                false,
+                params,
+            )?;
+            if matches!(
+                rhs_plan,
+                AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. }
+            ) {
+                return Ok(Some(UniqueRhsJoinDriver {
+                    join_idx: j_idx,
+                    rhs_tbl,
+                    rhs_plan,
+                    rhs_filter,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn exec_unique_rhs_reordered_joins(
+        &self,
+        session: &Session,
+        base_tbl: &TableDef,
+        q: &GetQuery,
+        driver: &UniqueRhsJoinDriver,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        effective_scan: bool,
+        ctes: &CteEnv,
+    ) -> Result<(Vec<RowMap>, Vec<JoinedSchema>), HpqlError> {
+        let j = &q.joins[driver.join_idx];
+        let rhs_qual = j.alias.as_deref().unwrap_or(&j.table);
+        let rhs_schema = JoinedSchema {
+            qualifier: rhs_qual.to_owned(),
+            unaliased_table: j.alias.is_none().then(|| j.table.clone()),
+            columns: driver
+                .rhs_tbl
+                .columns
+                .iter()
+                .filter(|c| !c.hidden && !j.using_cols.contains(&c.name))
+                .map(|c| c.name.clone())
+                .collect(),
+        };
+
+        let mut rhs_rows = self.fetch_candidates(
+            session,
+            &driver.rhs_tbl,
+            &driver.rhs_plan,
+            None,
+            outer_row.is_none(),
+            params,
+        )?;
+        if driver.rhs_tbl.hidden_rowid_col().is_none()
+            && driver.rhs_tbl.rowid_column_name().is_some()
+        {
+            for r in &mut rhs_rows {
+                attach_rowid_alias(&driver.rhs_tbl, r);
+            }
+        }
+        // Verify all pushed single-table RHS predicates (e.g. run.thread_id = ?).
+        let mut matched_rhs: Option<RowMap> = None;
+        for rrow in rhs_rows {
+            let mut eval_row = rrow.clone();
+            qualify_base_rows(
+                std::slice::from_mut(&mut eval_row),
+                &driver.rhs_tbl.name,
+                j.alias.as_deref(),
+                outer_row,
+            )?;
+            if is_truthy(&eval_expr(&driver.rhs_filter, Some(&eval_row), params)?) {
+                matched_rhs = Some(rrow);
+                break;
+            }
+        }
+
+        let Some(rhs_row) = matched_rhs else {
+            // 0 rows from unique PK lookup -> INNER JOIN produces 0 rows without touching base!
+            let mut schemas = Vec::with_capacity(q.joins.len());
+            for (k, other) in q.joins.iter().enumerate() {
+                if k == driver.join_idx {
+                    schemas.push(rhs_schema.clone());
+                } else if let Some(s) = self.join_schema_without_scan(session, other, ctes)? {
+                    schemas.push(s);
+                } else {
+                    let (_, s) = self.apply_join(
+                        session,
+                        &[],
+                        other,
+                        q.filter.as_ref(),
+                        outer_row,
+                        params,
+                        None,
+                        effective_scan,
+                        ctes,
+                    )?;
+                    schemas.push(s);
+                }
+            }
+            return Ok((Vec::new(), schemas));
+        };
+
+        // Bind the single RHS row as an outer scope so `plan_access` on the base table can fold
+        // expressions like `message.message_id = json_extract(run.payload_json, '$.userMessageId')`
+        // straight into `PK_LOOKUP`!
+        let mut augmented_outer = outer_row.cloned().unwrap_or_default();
+        for (k, v) in &rhs_row {
+            augmented_outer.insert(format!("{rhs_qual}.{k}"), v.clone());
+        }
+        let mut reordered_q = q.clone();
+        reordered_q.joins.remove(driver.join_idx);
+        reordered_q.filter = Some(match reordered_q.filter {
+            Some(prev) => Expr::Binary {
+                left: Box::new(prev),
+                op: BinOp::And,
+                right: Box::new(j.on.clone()),
+            },
+            None => j.on.clone(),
+        });
+
+        let base_plan = Self::plan_access(
+            base_tbl,
+            Some(&augmented_outer),
+            reordered_q.filter.as_ref(),
+            Some(&reordered_q),
+            effective_scan,
+            session.strict_indexes,
+            params,
+        )?;
+        let mut rows = self.fetch_candidates(
+            session,
+            base_tbl,
+            &base_plan,
+            Some(&reordered_q),
+            outer_row.is_none(),
+            params,
+        )?;
+        if base_tbl.hidden_rowid_col().is_none() && base_tbl.rowid_column_name().is_some() {
+            for r in &mut rows {
+                attach_rowid_alias(base_tbl, r);
+            }
+        }
+        qualify_base_rows(&mut rows, &base_tbl.name, q.alias.as_deref(), outer_row)?;
+
+        // Merge the single matched RHS row onto each base row and verify `j.on`.
+        let mut joined_rows = Vec::with_capacity(rows.len());
+        let mut sub_cache = subquery::SubqueryCache::default();
+        for mut lrow in rows {
+            charge_join(&lrow, &rhs_row, rhs_qual)?;
+            for (k, v) in &rhs_row {
+                lrow.insert(format!("{rhs_qual}.{k}"), v.clone());
+                lrow.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if self.eval_join_on(
+                session,
+                &j.on,
+                &lrow,
+                params,
+                effective_scan,
+                &mut sub_cache,
+                ctes,
+            )? {
+                joined_rows.push(lrow);
+            }
+        }
+
+        // Execute any remaining joins while keeping `joined_schemas` in original JOIN order.
+        let mut schemas: Vec<Option<JoinedSchema>> = vec![None; q.joins.len()];
+        schemas[driver.join_idx] = Some(rhs_schema);
+        for (k, other) in q.joins.iter().enumerate() {
+            if k == driver.join_idx {
+                continue;
+            }
+            let equality = if other.subquery.is_none() && ctes.contains_key(&other.table) {
+                let prefix = other.alias.as_deref().unwrap_or(&other.table);
+                let right_table_match = if other.alias.is_some() {
+                    ""
+                } else {
+                    &other.table
+                };
+                extract_equijoin_cols(&other.on, prefix, right_table_match)
+            } else {
+                Self::join_equality(q, base_tbl, other)
+            };
+            let (next_rows, schema) = self.apply_join(
+                session,
+                &joined_rows,
+                other,
+                q.filter.as_ref(),
+                outer_row,
+                params,
+                equality,
+                effective_scan,
+                ctes,
+            )?;
+            joined_rows = next_rows;
+            schemas[k] = Some(schema);
+        }
+        let final_schemas = schemas.into_iter().flatten().collect();
+        Ok((joined_rows, final_schemas))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn apply_join(
         &self,
         session: &Session,
         left_rows: &[RowMap],
         join: &hpql_lang::ast::JoinClause,
+        where_filter: Option<&Expr>,
+        outer_row: Option<&RowMap>,
         params: &Params,
         equality: Option<(ColRef, ColRef)>,
         allow_scan: bool,
         ctes: &CteEnv,
     ) -> Result<(Vec<RowMap>, JoinedSchema), HpqlError> {
         let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+        // Neither INNER nor LEFT JOIN can ever emit rows when `left_rows` is empty.
+        // Validate schema/hints in O(1) and skip scanning the RHS table entirely.
+        if left_rows.is_empty()
+            && let Some(schema) = self.join_schema_without_scan(session, join, ctes)?
+        {
+            return Ok((Vec::new(), schema));
+        }
         if let Some(tf) = &join.table_func {
             let (right_cols, tf_rows_fixed): (Vec<String>, Option<Vec<Row>>) =
                 if tf.name.eq_ignore_ascii_case("fts_match") {
@@ -9244,6 +10136,7 @@ impl Engine {
         // correlated scalar subqueries like `ON e.seq = (SELECT MAX(e2.seq) FROM ev e2 WHERE e2.seq < h.seq)`
         // or constant PK predicates like `ON r.run_id = 'r1' AND r.thread_id = p.thread_id`).
         if join.subquery.is_none()
+            && join.index_hint.is_none()
             && !ctes.contains_key(&join.table)
             && let Ok(right_tbl) = self.session_table(session, &session.database, &join.table)
         {
@@ -9295,6 +10188,8 @@ impl Engine {
         let (right_cols, right_rows) = self.load_join_right_rows(
             session,
             join,
+            where_filter,
+            outer_row,
             params,
             left_rows,
             equality.as_ref(),
@@ -11101,12 +11996,6 @@ impl Engine {
             return Ok(None);
         }
         let db = session.database.clone();
-        if self.any_foreign_keys.load(Ordering::Acquire)
-            && (tbl.columns.iter().any(|c| c.foreign_key.is_some())
-                || self.has_incoming_fk(&db, &tbl.name)?)
-        {
-            return Ok(None);
-        }
         if self.any_change_tracked.load(Ordering::Acquire)
             && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?
         {
@@ -11124,6 +12013,7 @@ impl Engine {
         // Compile simple constant/param assignments (fall back if PK is modified or expr is complex).
         let mut set_pairs: Vec<(usize, Value)> = Vec::with_capacity(q.assignments.len());
         let mut set_col_indices: Vec<usize> = Vec::with_capacity(q.assignments.len());
+        let mut set_col_names: Vec<&str> = Vec::with_capacity(q.assignments.len());
         for (col_name, expr) in &q.assignments {
             let Some(col_idx) = tbl.columns.iter().position(|c| &c.name == col_name) else {
                 return Err(HpqlError::Storage(format!("unknown column `{col_name}`")));
@@ -11139,7 +12029,18 @@ impl Engine {
             set_pairs.push((col_idx, coerced));
             if !set_col_indices.contains(&col_idx) {
                 set_col_indices.push(col_idx);
+                set_col_names.push(cdef.name.as_str());
             }
+        }
+        // Only fall back to the general FK-checking path when a modified column is itself an
+        // outgoing FK or is referenced by an incoming FK on another table.
+        if self.any_foreign_keys.load(Ordering::Acquire)
+            && (set_col_indices
+                .iter()
+                .any(|&ci| tbl.columns[ci].foreign_key.is_some())
+                || self.has_incoming_fk_for_cols(&db, &tbl.name, &set_col_names)?)
+        {
+            return Ok(None);
         }
 
         let mut preds = Vec::new();
@@ -12329,6 +13230,31 @@ impl Engine {
         }))
     }
 
+    fn has_incoming_fk_for_cols(
+        &self,
+        db: &str,
+        table: &str,
+        cols: &[&str],
+    ) -> Result<bool, HpqlError> {
+        if cols.is_empty() || !self.any_foreign_keys.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let Some(db_meta) = cat.databases.get(db) else {
+            return Ok(false);
+        };
+        Ok(db_meta.tables.values().any(|child| {
+            child.columns.iter().any(|c| {
+                c.foreign_key.as_ref().is_some_and(|fk| {
+                    fk.target_table == table && cols.contains(&fk.target_column.as_str())
+                })
+            })
+        }))
+    }
+
     fn incoming_fks_map_for_session(
         &self,
         session: &Session,
@@ -13132,6 +14058,9 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                     || else_expr.as_deref().is_some_and(expr_has_for_update)
             }
             Expr::GroupConcat(group) => group.expressions().any(expr_has_for_update),
+            Expr::FilteredAgg { agg, filter } => {
+                expr_has_for_update(agg) || expr_has_for_update(filter)
+            }
             Expr::FuncCall { args, .. } => args.iter().any(expr_has_for_update),
             Expr::Exists { filter, .. } => filter.as_deref().is_some_and(expr_has_for_update),
             _ => false,
@@ -13238,9 +14167,9 @@ fn qualifier_matches_joins(qualifier: &str, joins: &[hpql_lang::ast::JoinClause]
 
 fn is_foldable_probe_func(name: &str, args: &[Expr]) -> bool {
     match name.to_ascii_lowercase().as_str() {
-        "count" | "sum" | "avg" | "json_group_array" | "json_group_object" | "uuid" | "uuid7"
-        | "random" | "randomblob" | "now" | "changes" | "total_changes" | "last_insert_rowid"
-        | "raise" => false,
+        "count" | "sum" | "avg" | "total" | "json_group_array" | "json_group_object" | "uuid"
+        | "uuid7" | "random" | "randomblob" | "now" | "changes" | "total_changes"
+        | "last_insert_rowid" | "raise" => false,
         "min" | "max" if args.len() <= 1 => false,
         "unix_timestamp" if args.is_empty() => false,
         "julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime" => {
@@ -13315,6 +14244,7 @@ fn is_foldable_probe_expr(
                     .all(|item| is_foldable_probe_expr(item, table, alias, joins, outer))
         }
         Expr::GroupConcat(_)
+        | Expr::FilteredAgg { .. }
         | Expr::Window { .. }
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
@@ -13437,10 +14367,12 @@ fn has_aggregates(select: &[SelectItem]) -> bool {
     // Descend through scalar wrappers while keeping subqueries in their own scope.
     fn aggregate(expr: &Expr) -> bool {
         match expr {
-            Expr::GroupConcat(_) => true,
+            Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => true,
             // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
             Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
-                "COUNT" | "SUM" | "AVG" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => true,
+                "COUNT" | "SUM" | "AVG" | "TOTAL" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => {
+                    true
+                }
                 "MIN" | "MAX" if args.len() <= 1 => true,
                 _ => args.iter().any(aggregate),
             },
@@ -13563,6 +14495,16 @@ fn eval_aggregate_expr(
             }
         }
         Expr::GroupConcat(group) => group::concatenate(group, bucket, ctx),
+        Expr::FilteredAgg { agg, filter } => {
+            let mut filtered: Vec<&RowMap> = Vec::with_capacity(bucket.len());
+            for &row in bucket {
+                let cond_val = ctx.eval_row(filter, row)?;
+                if is_truthy(&cond_val) {
+                    filtered.push(row);
+                }
+            }
+            eval_aggregate_expr(agg, &filtered, ctx)
+        }
         Expr::FuncCall {
             name,
             distinct,
@@ -13588,7 +14530,7 @@ fn eval_aggregate_func(
         "COALESCE" | "IFNULL" => first_non_null(args, |arg| eval_aggregate_expr(arg, bucket, ctx)),
         "ROUND" => crate::eval::eval_round(args, |arg| eval_aggregate_expr(arg, bucket, ctx)),
         "COUNT" => eval_count_aggregate(distinct, args, bucket, ctx),
-        "SUM" | "AVG" => eval_sum_avg_aggregate(name, distinct, args, bucket, ctx),
+        "SUM" | "AVG" | "TOTAL" => eval_sum_avg_aggregate(name, distinct, args, bucket, ctx),
         "JSON_GROUP_ARRAY" => eval_json_group_array_aggregate(distinct, args, bucket, ctx),
         "JSON_GROUP_OBJECT" => eval_json_group_object_aggregate(args, bucket, ctx),
         "MIN" | "MAX" if args.len() >= 2 => {
@@ -13834,11 +14776,16 @@ fn eval_sum_avg_aggregate(
         }
         count += 1;
     }
+    let is_total = name.eq_ignore_ascii_case("TOTAL");
     if count == 0 {
-        return Ok(Value::Null);
+        return Ok(if is_total {
+            Value::F64(0.0)
+        } else {
+            Value::Null
+        });
     }
     let average = name.eq_ignore_ascii_case("AVG");
-    if !average && floating.is_none() {
+    if !average && !is_total && floating.is_none() {
         if let Some((dec_m, dec_s)) = decimal {
             let int_scaled = rescale_decimal_checked(integral, 0, dec_s)
                 .ok_or_else(|| HpqlError::Storage("decimal SUM overflow".into()))?;
@@ -14083,6 +15030,7 @@ fn expr_has_qualifier(expr: &Expr) -> bool {
             expr_has_qualifier(expr) || list.iter().any(expr_has_qualifier)
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_has_qualifier),
+        Expr::FilteredAgg { agg, filter } => expr_has_qualifier(agg) || expr_has_qualifier(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_qualifier),
         Expr::Case {
             branches,
@@ -14140,6 +15088,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
             expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_has_subquery),
+        Expr::FilteredAgg { agg, filter } => expr_has_subquery(agg) || expr_has_subquery(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_subquery),
         Expr::Case {
             branches,
@@ -14526,10 +15475,12 @@ pub(crate) fn validate_deterministic_row_expr(
             "subqueries are not allowed in {context} on `{}`",
             tbl.name
         ))),
-        Expr::Window { .. } | Expr::GroupConcat(_) => Err(HpqlError::Storage(format!(
-            "window/aggregate expressions are not allowed in {context} on `{}`",
-            tbl.name
-        ))),
+        Expr::Window { .. } | Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => {
+            Err(HpqlError::Storage(format!(
+                "window/aggregate expressions are not allowed in {context} on `{}`",
+                tbl.name
+            )))
+        }
         _ => Err(HpqlError::Storage(format!(
             "unsupported expression in {context} on `{}`",
             tbl.name
@@ -15851,6 +16802,56 @@ fn coerce_expr_index_probe(expr: &Expr, val: &Value) -> Value {
     val.clone()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResolvedIndexHint {
+    None,
+    NotIndexed,
+    /// Restrict access planning to the table's primary key (`sqlite_autoindex_<table>_1`).
+    PrimaryKey,
+    /// Restrict access planning to a specific named secondary/unique index.
+    NamedIndex(String),
+}
+
+fn parse_sqlite_autoindex(hint: &str, table_name: &str) -> Option<usize> {
+    const PREFIX: &str = "sqlite_autoindex_";
+    if !hint
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    {
+        return None;
+    }
+    let after_prefix = &hint[PREFIX.len()..];
+    if !after_prefix
+        .get(..table_name.len())
+        .is_some_and(|t| t.eq_ignore_ascii_case(table_name))
+    {
+        return None;
+    }
+    let tail = after_prefix.get(table_name.len()..)?.strip_prefix('_')?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let slot = tail.parse::<usize>().ok()?;
+    (slot >= 1).then_some(slot)
+}
+
+fn is_auto_table_unique_name(idx_name: &str, table_name: &str) -> bool {
+    let Some(after_uq) = idx_name.strip_prefix("uq_") else {
+        return false;
+    };
+    let Some(after_tbl) = after_uq
+        .get(..table_name.len())
+        .filter(|t| t.eq_ignore_ascii_case(table_name))
+        .and_then(|_| after_uq.get(table_name.len()..))
+    else {
+        return false;
+    };
+    let Some(num) = after_tbl.strip_prefix('_') else {
+        return false;
+    };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn select_best_index_plan(
     table: &TableDef,
@@ -15864,7 +16865,7 @@ fn select_best_index_plan(
     in_expr_preds: &[(Expr, Vec<Value>)],
     range_expr_preds: &[(Expr, BinOp, Value)],
     page: Option<&GetQuery>,
-    index_hint: Option<&hpql_lang::ast::IndexHint>,
+    forced_name: Option<&str>,
     minmax_col: Option<&str>,
 ) -> Result<Option<AccessPlan>, HpqlError> {
     enum MatchedEq<'a> {
@@ -15897,11 +16898,6 @@ fn select_best_index_plan(
         ordered: Option<SortOrder>,
     }
     const MAX_MULTI_SCAN_PREFIXES: usize = 4096;
-    let forced_name = match index_hint {
-        Some(hpql_lang::ast::IndexHint::IndexedBy(name)) => Some(name.as_str()),
-        Some(hpql_lang::ast::IndexHint::NotIndexed) => return Ok(None),
-        None => None,
-    };
     let mut forced_found = false;
     let mut best: Option<Candidate<'_>> = None;
     for idx in Engine::all_indexes(table) {
@@ -16271,9 +17267,38 @@ struct PushedInSubqueries {
 const MAX_IN_SUBQUERY_PUSH: usize = 4096;
 
 impl Engine {
-    /// Materializes uncorrelated top-level `WHERE col IN (SELECT ...)` conjuncts into
-    /// `Expr::InList` (or `always_false` when empty / NULL-only) before `plan_access`
-    /// whenever the LHS targets a PK column, index column, or expression index key of `tbl`.
+    fn value_to_const_expr(
+        val: Value,
+        params: &Params,
+        extra_params: &mut Option<Params>,
+        param_seq: &mut usize,
+    ) -> Expr {
+        match val {
+            Value::Null => Expr::Null,
+            Value::Bool(b) => Expr::Bool(b),
+            Value::I32(n) => Expr::Int(i64::from(n)),
+            Value::I64(n) => Expr::Int(n),
+            Value::F64(f) if f.is_finite() => Expr::Float(f),
+            Value::Str(s) => Expr::Str(s),
+            other => {
+                let pname = format!("__hpql_subq_const_{}", *param_seq);
+                *param_seq += 1;
+                extra_params
+                    .get_or_insert_with(|| params.clone())
+                    .insert(pname.clone(), other);
+                Expr::Param(pname)
+            }
+        }
+    }
+
+    /// Pre-plan pushdown of uncorrelated subqueries in `WHERE`:
+    /// 1. Materializes uncorrelated top-level `WHERE col IN (SELECT ...)` conjuncts into
+    ///    `Expr::InList` (or `always_false` when empty / NULL-only) whenever the LHS targets
+    ///    a PK column, index column, or expression index key of `tbl`.
+    /// 2. Constant-folds uncorrelated scalar subqueries `(SELECT ...)` appearing anywhere in
+    ///    `WHERE` (e.g. inside `BETWEEN (SELECT ...) AND (SELECT ...) + 999999`, `=`, `<`/`>`,
+    ///    arithmetic, or `COALESCE`) into constant literals/params before `plan_access`,
+    ///    unlocking `INDEX_RANGE_SCAN`, `PK_LOOKUP`, and `STREAM MIN_MAX` seeks.
     #[allow(clippy::too_many_arguments)]
     fn push_uncorrelated_in_subqueries(
         &self,
@@ -16289,6 +17314,7 @@ impl Engine {
         let mut always_false = false;
         let mut extra_params: Option<Params> = None;
         let mut param_seq = 0usize;
+        let mut scalar_cache: Vec<(&GetQuery, Value)> = Vec::new();
 
         let rewritten = self.rewrite_top_level_in_subqueries(
             session,
@@ -16298,10 +17324,12 @@ impl Engine {
             params,
             allow_scan,
             ctes,
+            true,
             &mut changed,
             &mut always_false,
             &mut extra_params,
             &mut param_seq,
+            &mut scalar_cache,
         )?;
         if !changed {
             return Ok(None);
@@ -16314,26 +17342,25 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn rewrite_top_level_in_subqueries(
+    fn rewrite_top_level_in_subqueries<'a>(
         &self,
         session: &Session,
         tbl: &TableDef,
         alias: Option<&str>,
-        expr: &Expr,
+        expr: &'a Expr,
         params: &Params,
         allow_scan: bool,
         ctes: &CteEnv,
+        at_top_and: bool,
         changed: &mut bool,
         always_false: &mut bool,
         extra_params: &mut Option<Params>,
         param_seq: &mut usize,
+        scalar_cache: &mut Vec<(&'a GetQuery, Value)>,
     ) -> Result<Expr, HpqlError> {
         match expr {
-            Expr::Binary {
-                left,
-                op: BinOp::And,
-                right,
-            } => {
+            Expr::Binary { left, op, right } => {
+                let child_top = at_top_and && *op == BinOp::And;
                 let new_left = self.rewrite_top_level_in_subqueries(
                     session,
                     tbl,
@@ -16342,12 +17369,14 @@ impl Engine {
                     params,
                     allow_scan,
                     ctes,
+                    child_top,
                     changed,
                     always_false,
                     extra_params,
                     param_seq,
+                    scalar_cache,
                 )?;
-                let new_right = if *always_false {
+                let new_right = if child_top && *always_false {
                     (**right).clone()
                 } else {
                     self.rewrite_top_level_in_subqueries(
@@ -16358,30 +17387,295 @@ impl Engine {
                         params,
                         allow_scan,
                         ctes,
+                        child_top,
                         changed,
                         always_false,
                         extra_params,
                         param_seq,
+                        scalar_cache,
                     )?
                 };
                 Ok(Expr::Binary {
                     left: Box::new(new_left),
-                    op: BinOp::And,
+                    op: *op,
                     right: Box::new(new_right),
                 })
+            }
+            Expr::Not(inner) => Ok(Expr::Not(Box::new(self.rewrite_top_level_in_subqueries(
+                session,
+                tbl,
+                alias,
+                inner,
+                params,
+                allow_scan,
+                ctes,
+                false,
+                changed,
+                always_false,
+                extra_params,
+                param_seq,
+                scalar_cache,
+            )?))),
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } => Ok(Expr::IsNull {
+                expr: Box::new(self.rewrite_top_level_in_subqueries(
+                    session,
+                    tbl,
+                    alias,
+                    inner,
+                    params,
+                    allow_scan,
+                    ctes,
+                    false,
+                    changed,
+                    always_false,
+                    extra_params,
+                    param_seq,
+                    scalar_cache,
+                )?),
+                negated: *negated,
+            }),
+            Expr::Collate {
+                expr: inner,
+                nocase,
+            } => Ok(Expr::Collate {
+                expr: Box::new(self.rewrite_top_level_in_subqueries(
+                    session,
+                    tbl,
+                    alias,
+                    inner,
+                    params,
+                    allow_scan,
+                    ctes,
+                    false,
+                    changed,
+                    always_false,
+                    extra_params,
+                    param_seq,
+                    scalar_cache,
+                )?),
+                nocase: *nocase,
+            }),
+            Expr::FuncCall {
+                name,
+                distinct,
+                args,
+            } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    new_args.push(self.rewrite_top_level_in_subqueries(
+                        session,
+                        tbl,
+                        alias,
+                        arg,
+                        params,
+                        allow_scan,
+                        ctes,
+                        false,
+                        changed,
+                        always_false,
+                        extra_params,
+                        param_seq,
+                        scalar_cache,
+                    )?);
+                }
+                Ok(Expr::FuncCall {
+                    name: name.clone(),
+                    distinct: *distinct,
+                    args: new_args,
+                })
+            }
+            Expr::InList {
+                expr: lhs,
+                list,
+                negated,
+            } => {
+                let new_lhs = self.rewrite_top_level_in_subqueries(
+                    session,
+                    tbl,
+                    alias,
+                    lhs,
+                    params,
+                    allow_scan,
+                    ctes,
+                    false,
+                    changed,
+                    always_false,
+                    extra_params,
+                    param_seq,
+                    scalar_cache,
+                )?;
+                let mut new_list = Vec::with_capacity(list.len());
+                for item in list {
+                    new_list.push(self.rewrite_top_level_in_subqueries(
+                        session,
+                        tbl,
+                        alias,
+                        item,
+                        params,
+                        allow_scan,
+                        ctes,
+                        false,
+                        changed,
+                        always_false,
+                        extra_params,
+                        param_seq,
+                        scalar_cache,
+                    )?);
+                }
+                Ok(Expr::InList {
+                    expr: Box::new(new_lhs),
+                    list: new_list,
+                    negated: *negated,
+                })
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                let mut new_branches = Vec::with_capacity(branches.len());
+                for (cond, val) in branches {
+                    new_branches.push((
+                        self.rewrite_top_level_in_subqueries(
+                            session,
+                            tbl,
+                            alias,
+                            cond,
+                            params,
+                            allow_scan,
+                            ctes,
+                            false,
+                            changed,
+                            always_false,
+                            extra_params,
+                            param_seq,
+                            scalar_cache,
+                        )?,
+                        self.rewrite_top_level_in_subqueries(
+                            session,
+                            tbl,
+                            alias,
+                            val,
+                            params,
+                            allow_scan,
+                            ctes,
+                            false,
+                            changed,
+                            always_false,
+                            extra_params,
+                            param_seq,
+                            scalar_cache,
+                        )?,
+                    ));
+                }
+                let new_else = match else_expr {
+                    Some(e) => Some(Box::new(self.rewrite_top_level_in_subqueries(
+                        session,
+                        tbl,
+                        alias,
+                        e,
+                        params,
+                        allow_scan,
+                        ctes,
+                        false,
+                        changed,
+                        always_false,
+                        extra_params,
+                        param_seq,
+                        scalar_cache,
+                    )?)),
+                    None => None,
+                };
+                Ok(Expr::Case {
+                    branches: new_branches,
+                    else_expr: new_else,
+                })
+            }
+            Expr::ScalarSubquery(subquery)
+                if subquery::is_uncorrelated(self, &session.database, subquery, ctes) =>
+            {
+                if let Some((_, cached)) =
+                    scalar_cache.iter().find(|(q, _)| *q == subquery.as_ref())
+                {
+                    *changed = true;
+                    return Ok(Self::value_to_const_expr(
+                        cached.clone(),
+                        params,
+                        extra_params,
+                        param_seq,
+                    ));
+                }
+                let Ok(QueryResult::Rows {
+                    columns,
+                    rows: sub_rows,
+                    ..
+                }) = self
+                    .exec_get_with_context(session, subquery, None, params, allow_scan, ctes, None)
+                else {
+                    return Ok(expr.clone());
+                };
+                // Leave multi-row or multi-column scalar subqueries unfolded so runtime
+                // error semantics in conditional branches (CASE / OR / empty table) stay exact.
+                if columns.len() != 1 || sub_rows.len() > 1 {
+                    return Ok(expr.clone());
+                }
+                let val = sub_rows
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.values.into_iter().next())
+                    .unwrap_or(Value::Null);
+                charge(64 + heap_bytes(&val), 1)?;
+                scalar_cache.push((subquery.as_ref(), val.clone()));
+                *changed = true;
+                Ok(Self::value_to_const_expr(
+                    val,
+                    params,
+                    extra_params,
+                    param_seq,
+                ))
             }
             Expr::InSubquery {
                 expr: lhs,
                 subquery,
-                negated: false,
-            } if Self::lhs_is_indexable_for_table(lhs, tbl, alias)
-                && subquery::is_uncorrelated(self, &session.database, subquery, ctes) =>
-            {
+                negated,
+            } => {
+                let new_lhs = self.rewrite_top_level_in_subqueries(
+                    session,
+                    tbl,
+                    alias,
+                    lhs,
+                    params,
+                    allow_scan,
+                    ctes,
+                    false,
+                    changed,
+                    always_false,
+                    extra_params,
+                    param_seq,
+                    scalar_cache,
+                )?;
+                if !at_top_and
+                    || *negated
+                    || !Self::lhs_is_indexable_for_table(&new_lhs, tbl, alias)
+                    || !subquery::is_uncorrelated(self, &session.database, subquery, ctes)
+                {
+                    return Ok(Expr::InSubquery {
+                        expr: Box::new(new_lhs),
+                        subquery: subquery.clone(),
+                        negated: *negated,
+                    });
+                }
                 let QueryResult::Rows { rows: sub_rows, .. } = self.exec_get_with_context(
                     session, subquery, None, params, allow_scan, ctes, None,
                 )?
                 else {
-                    return Ok(expr.clone());
+                    return Ok(Expr::InSubquery {
+                        expr: Box::new(new_lhs),
+                        subquery: subquery.clone(),
+                        negated: *negated,
+                    });
                 };
                 let mut distinct_vals: Vec<Value> = Vec::with_capacity(sub_rows.len().min(256));
                 let mut seen = std::collections::HashSet::with_capacity(sub_rows.len().min(256));
@@ -16405,7 +17699,11 @@ impl Engine {
                     }
                 }
                 if overflow {
-                    return Ok(expr.clone());
+                    return Ok(Expr::InSubquery {
+                        expr: Box::new(new_lhs),
+                        subquery: subquery.clone(),
+                        negated: *negated,
+                    });
                 }
                 *changed = true;
                 if distinct_vals.is_empty() {
@@ -16414,25 +17712,15 @@ impl Engine {
                 }
                 let mut list = Vec::with_capacity(distinct_vals.len());
                 for val in distinct_vals {
-                    let item_expr = match val {
-                        Value::Bool(b) => Expr::Bool(b),
-                        Value::I32(n) => Expr::Int(i64::from(n)),
-                        Value::I64(n) => Expr::Int(n),
-                        Value::F64(f) if f.is_finite() => Expr::Float(f),
-                        Value::Str(s) => Expr::Str(s),
-                        other => {
-                            let pname = format!("__hpql_in_subq_{}", *param_seq);
-                            *param_seq += 1;
-                            extra_params
-                                .get_or_insert_with(|| params.clone())
-                                .insert(pname.clone(), other);
-                            Expr::Param(pname)
-                        }
-                    };
-                    list.push(item_expr);
+                    list.push(Self::value_to_const_expr(
+                        val,
+                        params,
+                        extra_params,
+                        param_seq,
+                    ));
                 }
                 Ok(Expr::InList {
-                    expr: lhs.clone(),
+                    expr: Box::new(new_lhs),
                     list,
                     negated: false,
                 })
@@ -16729,7 +18017,10 @@ fn expr_refs_right_cols(
             expr_refs_right_cols(expr, right_prefix, right_table, right_has_col, in_subquery)
                 || get_refs_right_outer_cols(subquery, right_prefix, right_table, right_has_col)
         }
-        Expr::Window { .. } | Expr::GroupConcat(_) | Expr::Exists { .. } => true,
+        Expr::Window { .. }
+        | Expr::GroupConcat(_)
+        | Expr::FilteredAgg { .. }
+        | Expr::Exists { .. } => true,
         _ => false,
     }
 }
@@ -16960,6 +18251,282 @@ fn extract_equijoin_cols(
                     return Some((lc.clone(), rc.clone()));
                 }
                 if l_is_right && !r_is_right {
+                    return Some((rc.clone(), lc.clone()));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+struct UniqueRhsJoinDriver {
+    join_idx: usize,
+    rhs_tbl: Arc<TableDef>,
+    rhs_plan: AccessPlan,
+    rhs_filter: Expr,
+}
+
+fn synthetic_rhs_get_query(join: &hpql_lang::ast::JoinClause, filter: Option<Expr>) -> GetQuery {
+    GetQuery {
+        ctes: Vec::new(),
+        with_recursive: false,
+        table: join.table.clone(),
+        alias: join.alias.clone(),
+        index_hint: join.index_hint.clone(),
+        derived: None,
+        table_func: None,
+        joins: Vec::new(),
+        filter,
+        allow_scan: false,
+        near: None,
+        group_by: Vec::new(),
+        grouping: hpql_lang::ast::Grouping::Ordinary,
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        limit_expr: None,
+        offset: None,
+        offset_expr: None,
+        after: None,
+        distinct: false,
+        for_update: false,
+        select: Vec::new(),
+        set_ops: Vec::new(),
+        set_order_by: Vec::new(),
+        set_limit: None,
+        set_limit_expr: None,
+        set_offset: None,
+        set_offset_expr: None,
+    }
+}
+
+fn expr_only_refs_right_or_outer(
+    expr: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    outer_row: Option<&RowMap>,
+) -> bool {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::VecLit(_)
+        | Expr::Param(_) => true,
+        Expr::Col(c) => {
+            let Some(q) = c.qualifier.as_deref() else {
+                return false;
+            };
+            if q == right_prefix || (!right_table.is_empty() && q == right_table) {
+                return true;
+            }
+            outer_row.is_some_and(|o| o.contains_key(&format!("{q}.{}", c.name)))
+        }
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_only_refs_right_or_outer(inner, right_prefix, right_table, outer_row)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_only_refs_right_or_outer(left, right_prefix, right_table, outer_row)
+                && expr_only_refs_right_or_outer(right, right_prefix, right_table, outer_row)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_only_refs_right_or_outer(expr, right_prefix, right_table, outer_row)
+                && list
+                    .iter()
+                    .all(|e| expr_only_refs_right_or_outer(e, right_prefix, right_table, outer_row))
+        }
+        Expr::FuncCall {
+            distinct: false,
+            args,
+            ..
+        } => args
+            .iter()
+            .all(|a| expr_only_refs_right_or_outer(a, right_prefix, right_table, outer_row)),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches.iter().all(|(c, v)| {
+                expr_only_refs_right_or_outer(c, right_prefix, right_table, outer_row)
+                    && expr_only_refs_right_or_outer(v, right_prefix, right_table, outer_row)
+            }) && else_expr.as_deref().is_none_or(|e| {
+                expr_only_refs_right_or_outer(e, right_prefix, right_table, outer_row)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn expr_uses_qualifier(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Col(c) => c.qualifier.as_deref() == Some(target),
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_uses_qualifier(e, target)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_uses_qualifier(left, target) || expr_uses_qualifier(right, target)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_uses_qualifier(expr, target) || list.iter().any(|e| expr_uses_qualifier(e, target))
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(|a| expr_uses_qualifier(a, target)),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_uses_qualifier(c, target) || expr_uses_qualifier(v, target))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_uses_qualifier(e, target))
+        }
+        Expr::GroupConcat(gc) => {
+            expr_uses_qualifier(&gc.value, target)
+                || expr_uses_qualifier(&gc.separator, target)
+                || gc
+                    .order_by
+                    .iter()
+                    .any(|o| expr_uses_qualifier(&o.expr, target))
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            expr_uses_qualifier(agg, target) || expr_uses_qualifier(filter, target)
+        }
+        _ => false,
+    }
+}
+
+fn expr_refs_right_qualifier(expr: &Expr, right_prefix: &str, right_table: &str) -> bool {
+    expr_uses_qualifier(expr, right_prefix)
+        || (!right_table.is_empty() && expr_uses_qualifier(expr, right_table))
+}
+
+fn extract_rhs_single_table_filter(
+    join: &hpql_lang::ast::JoinClause,
+    where_filter: Option<&Expr>,
+    outer_row: Option<&RowMap>,
+) -> Option<Expr> {
+    let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+    let right_table = if join.alias.is_some() {
+        ""
+    } else {
+        join.table.as_str()
+    };
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(&join.on, &mut conjuncts);
+    if join.kind == JoinKind::Inner
+        && let Some(wf) = where_filter
+    {
+        collect_and_conjuncts(wf, &mut conjuncts);
+    }
+    let mut combined: Option<Expr> = None;
+    for c in conjuncts {
+        if expr_refs_right_qualifier(c, right_prefix, right_table)
+            && expr_only_refs_right_or_outer(c, right_prefix, right_table, outer_row)
+        {
+            combined = Some(match combined {
+                None => c.clone(),
+                Some(prev) => Expr::Binary {
+                    left: Box::new(prev),
+                    op: BinOp::And,
+                    right: Box::new(c.clone()),
+                },
+            });
+        }
+    }
+    combined
+}
+
+fn col_exists_in_row(col: &ColRef, row: &RowMap) -> bool {
+    match &col.qualifier {
+        Some(q) => row.contains_key(&format!("{q}.{}", col.name)),
+        None => row.contains_key(&col.name),
+    }
+}
+
+fn collect_equijoin_pairs(
+    expr: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    sample_left: &RowMap,
+    out: &mut Vec<(ColRef, ColRef)>,
+) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            collect_equijoin_pairs(left, right_prefix, right_table, sample_left, out);
+            collect_equijoin_pairs(right, right_prefix, right_table, sample_left, out);
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if let (Expr::Col(lc), Expr::Col(rc)) = (left.as_ref(), right.as_ref()) {
+                let l_is_right = lc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                let r_is_right = rc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                if r_is_right && !l_is_right && col_exists_in_row(lc, sample_left) {
+                    out.push((lc.clone(), rc.clone()));
+                } else if l_is_right && !r_is_right && col_exists_in_row(rc, sample_left) {
+                    out.push((rc.clone(), lc.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_equijoin_cols_for_left(
+    expr: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    allowed_left: &[&str],
+) -> Option<(ColRef, ColRef)> {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => extract_equijoin_cols_for_left(left, right_prefix, right_table, allowed_left).or_else(
+            || extract_equijoin_cols_for_left(right, right_prefix, right_table, allowed_left),
+        ),
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if let (Expr::Col(lc), Expr::Col(rc)) = (left.as_ref(), right.as_ref()) {
+                let l_is_right = lc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                let r_is_right = rc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                if r_is_right
+                    && !l_is_right
+                    && lc
+                        .qualifier
+                        .as_deref()
+                        .is_some_and(|q| allowed_left.contains(&q))
+                {
+                    return Some((lc.clone(), rc.clone()));
+                }
+                if l_is_right
+                    && !r_is_right
+                    && rc
+                        .qualifier
+                        .as_deref()
+                        .is_some_and(|q| allowed_left.contains(&q))
+                {
                     return Some((rc.clone(), lc.clone()));
                 }
             }

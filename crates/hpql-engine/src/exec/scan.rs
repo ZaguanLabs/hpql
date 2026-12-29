@@ -1,15 +1,18 @@
 //! Shortcuts that can finish before materializing the entire candidate set.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use hpql_core::budget::charge;
 use hpql_core::{ColumnType, HpqlError, Row, SortOrder, TableDef, Value};
-use hpql_lang::ast::{BinOp, Expr, GetQuery, SelectItem};
+use hpql_lang::ast::{BinOp, ColRef, Expr, GetQuery, JoinKind, SelectItem};
 use hpql_storage::{RowRangeScan, RowScan};
 
 use super::row_codec::IndexedRowView;
 use super::{
-    AccessPlan, Engine, Params, QueryResult, RowMap, Session, decode_positional_for_table,
-    decode_row_for_table, expr_has_subquery, has_aggregates, now_micros, qualifier_matches_table,
-    qualify_base_rows,
+    AccessPlan, Engine, JoinedSchema, Params, QueryResult, RowMap, Session,
+    decode_positional_for_table, decode_row_for_table, expr_has_subquery, has_aggregates,
+    now_micros, qualifier_matches_table, qualify_base_rows,
 };
 
 fn flip_order(order: SortOrder) -> SortOrder {
@@ -202,7 +205,7 @@ pub(super) fn traversal_index(
     None
 }
 
-pub(super) fn can_stream(q: &GetQuery) -> bool {
+pub(super) fn can_stream_base(q: &GetQuery) -> bool {
     q.limit.is_some()
         && q.table_func.is_none()
         && q.ctes.is_empty()
@@ -210,15 +213,28 @@ pub(super) fn can_stream(q: &GetQuery) -> bool {
         && !q.for_update
         && !q.distinct
         && q.after.is_none()
-        && q.joins.is_empty()
         && q.group_by.is_empty()
         && q.having.is_none()
         && !has_aggregates(&q.select)
         && !super::has_window_functions(&q.select)
+        && q.joins.iter().all(|j| {
+            j.kind == JoinKind::Left
+                && j.subquery.is_none()
+                && j.table_func.is_none()
+                && j.index_hint.is_none()
+        })
 }
 
-pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> Option<SortOrder> {
-    if !can_stream(q) {
+pub(super) fn can_stream(q: &GetQuery) -> bool {
+    q.joins.is_empty() && can_stream_base(q)
+}
+
+pub(super) fn page_order_for_base(
+    q: &GetQuery,
+    table: &TableDef,
+    plan: &AccessPlan,
+) -> Option<SortOrder> {
+    if !can_stream_base(q) {
         return None;
     }
     match plan {
@@ -232,42 +248,171 @@ pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> O
     }
 }
 
+pub(super) fn page_order(q: &GetQuery, table: &TableDef, plan: &AccessPlan) -> Option<SortOrder> {
+    if !can_stream(q) {
+        return None;
+    }
+    page_order_for_base(q, table, plan)
+}
+
+pub(super) struct LeftPkJoinStep {
+    pub(super) right_tbl: Arc<TableDef>,
+    pub(super) right_prefix: String,
+    pub(super) unaliased_table: Option<String>,
+    pub(super) right_cols: Vec<String>,
+    pub(super) schema_cols: Vec<String>,
+    pub(super) pk_col_name: String,
+    pub(super) pk_col_type: ColumnType,
+    pub(super) left_col: ColRef,
+    pub(super) on: Expr,
+    pub(super) has_residual_on: bool,
+    pub(super) needed_right_cols: Option<Vec<usize>>,
+}
+
+pub(super) struct LeftPkJoinStreamSpec {
+    pub(super) order: SortOrder,
+    pub(super) steps: Vec<LeftPkJoinStep>,
+    pub(super) base_only_filter: Option<Expr>,
+    pub(super) needed_base_cols: Option<Vec<usize>>,
+}
+
+const MINMAX_VAL_PARAM: &str = "__hpql_minmax_val";
+
+pub(super) struct MinMaxTarget {
+    pub(super) out_col: String,
+    pub(super) col_idx: usize,
+    pub(super) col_name: String,
+    pub(super) is_max: bool,
+    pub(super) wrapper: Option<Expr>,
+}
+
 pub(super) struct MinMaxSpec {
     pub(super) column: String,
     pub(super) col_idx: usize,
     pub(super) index_name: Option<String>,
     pub(super) reverse: bool,
+    pub(super) wrapper: Option<Expr>,
 }
 
-/// Extracts `(output_col_name, col_idx, col_name, is_max)` when `q` is a single-aggregate
-/// `SELECT MIN(col)` or `SELECT MAX(col)` without `GROUP BY`, `HAVING`, `JOIN`, `ORDER BY`,
-/// `NEAR`, `AFTER`, `FOR UPDATE`, `TTL`, or subquery predicates, on an ordered column.
-pub(super) fn single_minmax_target(
-    q: &GetQuery,
-    table: &TableDef,
-) -> Option<(String, usize, String, bool)> {
-    let [
-        SelectItem::Expr {
-            expr:
-                Expr::FuncCall {
-                    name,
-                    distinct: false,
-                    args,
-                },
-            alias,
-        },
-    ] = q.select.as_slice()
-    else {
-        return None;
-    };
-    let is_max = if name.eq_ignore_ascii_case("max") {
-        true
-    } else if name.eq_ignore_ascii_case("min") {
-        false
-    } else {
-        return None;
-    };
-    let [Expr::Col(col)] = args.as_slice() else {
+/// Walks a single `SELECT` expression and extracts a unique `MIN(col)` or `MAX(col)` aggregate
+/// wrapped in zero or more pure scalar expressions (e.g. `MAX(v) + 1`, `COALESCE(MAX(v), 0)`),
+/// returning `(col_ref, is_max, substituted_expr)` where the aggregate node is replaced with
+/// `Expr::Param(MINMAX_VAL_PARAM)`. Returns `None` if there are 0 or >1 aggregates, any bare
+/// column reference outside the aggregate, or any subquery/window/filtered aggregate.
+#[allow(clippy::too_many_lines)]
+fn extract_wrapped_minmax<'a>(
+    expr: &'a Expr,
+    found: &mut Option<(&'a hpql_lang::ast::ColRef, bool)>,
+) -> Option<Expr> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::VecLit(_)
+        | Expr::Param(_) => Some(expr.clone()),
+        Expr::Not(inner) => Some(Expr::Not(Box::new(extract_wrapped_minmax(inner, found)?))),
+        Expr::Collate {
+            expr: inner,
+            nocase,
+        } => Some(Expr::Collate {
+            expr: Box::new(extract_wrapped_minmax(inner, found)?),
+            nocase: *nocase,
+        }),
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => Some(Expr::IsNull {
+            expr: Box::new(extract_wrapped_minmax(inner, found)?),
+            negated: *negated,
+        }),
+        Expr::Binary { left, op, right } => Some(Expr::Binary {
+            left: Box::new(extract_wrapped_minmax(left, found)?),
+            op: *op,
+            right: Box::new(extract_wrapped_minmax(right, found)?),
+        }),
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => {
+            let new_inner = extract_wrapped_minmax(inner, found)?;
+            let mut new_list = Vec::with_capacity(list.len());
+            for item in list {
+                new_list.push(extract_wrapped_minmax(item, found)?);
+            }
+            Some(Expr::InList {
+                expr: Box::new(new_inner),
+                list: new_list,
+                negated: *negated,
+            })
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            let mut new_branches = Vec::with_capacity(branches.len());
+            for (c, v) in branches {
+                new_branches.push((
+                    extract_wrapped_minmax(c, found)?,
+                    extract_wrapped_minmax(v, found)?,
+                ));
+            }
+            let new_else = match else_expr {
+                Some(e) => Some(Box::new(extract_wrapped_minmax(e, found)?)),
+                None => None,
+            };
+            Some(Expr::Case {
+                branches: new_branches,
+                else_expr: new_else,
+            })
+        }
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => {
+            let upper = name.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "COUNT" | "SUM" | "AVG" | "TOTAL" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT"
+            ) {
+                return None;
+            }
+            if matches!(upper.as_str(), "MIN" | "MAX") && args.len() <= 1 {
+                if *distinct || found.is_some() {
+                    return None;
+                }
+                let [Expr::Col(col)] = args.as_slice() else {
+                    return None;
+                };
+                *found = Some((col, upper == "MAX"));
+                return Some(Expr::Param(MINMAX_VAL_PARAM.to_owned()));
+            }
+            if *distinct {
+                return None;
+            }
+            let mut new_args = Vec::with_capacity(args.len());
+            for arg in args {
+                new_args.push(extract_wrapped_minmax(arg, found)?);
+            }
+            Some(Expr::FuncCall {
+                name: name.clone(),
+                distinct: false,
+                args: new_args,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `MinMaxTarget` when `q` is a single-item `SELECT MIN(col)` / `SELECT MAX(col)`
+/// (optionally wrapped in pure scalar expressions like `MAX(col) + 1` or `COALESCE(MAX(col), 0)`)
+/// without `GROUP BY`, `HAVING`, `JOIN`, `ORDER BY`, `NEAR`, `AFTER`, `FOR UPDATE`, `TTL`,
+/// or subquery predicates, on an ordered column.
+pub(super) fn single_minmax_target(q: &GetQuery, table: &TableDef) -> Option<MinMaxTarget> {
+    let [SelectItem::Expr { expr, alias }] = q.select.as_slice() else {
         return None;
     };
     if q.filter.as_ref().is_some_and(expr_has_subquery)
@@ -279,8 +424,13 @@ pub(super) fn single_minmax_target(
         || q.having.is_some()
         || q.after.is_some()
         || !q.order_by.is_empty()
-        || !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref())
     {
+        return None;
+    }
+    let mut found = None;
+    let substituted = extract_wrapped_minmax(expr, &mut found)?;
+    let (col, is_max) = found?;
+    if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref()) {
         return None;
     }
     let col_idx = table.resolve_column_index(&col.name)?;
@@ -288,65 +438,82 @@ pub(super) fn single_minmax_target(
     if !super::is_ordered_column_type(&col_def.col_type) {
         return None;
     }
-    let out_col = alias
-        .clone()
-        .unwrap_or_else(|| format!("{}({})", name.to_ascii_lowercase(), col.name));
-    Some((out_col, col_idx, col_def.name.clone(), is_max))
+    let is_bare = matches!(substituted, Expr::Param(ref p) if p == MINMAX_VAL_PARAM);
+    let out_col = alias.clone().unwrap_or_else(|| {
+        if is_bare {
+            format!("{}({})", if is_max { "max" } else { "min" }, col.name)
+        } else if let Expr::FuncCall { name, .. } = expr {
+            name.to_ascii_lowercase()
+        } else {
+            "col_0".to_owned()
+        }
+    });
+    Some(MinMaxTarget {
+        out_col,
+        col_idx,
+        col_name: col_def.name.clone(),
+        is_max,
+        wrapper: (!is_bare).then_some(substituted),
+    })
 }
 
-/// Detects an unfiltered `SELECT MIN(col)` or `SELECT MAX(col)` that can be answered in O(1)
-/// by reading the first non-null key from the primary key or a non-partial secondary index.
+/// Detects an unfiltered `SELECT MIN(col)` or `SELECT MAX(col)` (including scalar wrappers)
+/// that can be answered in O(1) by reading the first non-null key from the primary key or a
+/// non-partial secondary index.
 pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> {
     if q.filter.is_some() {
         return None;
     }
-    let (out_col, col_idx, col_name, is_max) = single_minmax_target(q, table)?;
+    let target = single_minmax_target(q, table)?;
     let is_leading_pk = table
         .pk_column_names()
         .first()
-        .is_some_and(|first| *first == col_name);
+        .is_some_and(|first| *first == target.col_name);
 
-    match q.index_hint.as_ref() {
-        Some(hpql_lang::ast::IndexHint::NotIndexed) => {
+    match Engine::resolve_index_hint(table, q.index_hint.as_ref()).ok()? {
+        super::ResolvedIndexHint::NotIndexed | super::ResolvedIndexHint::PrimaryKey => {
             if is_leading_pk {
                 return Some(MinMaxSpec {
-                    column: out_col,
-                    col_idx,
+                    column: target.out_col,
+                    col_idx: target.col_idx,
                     index_name: None,
-                    reverse: is_max,
+                    reverse: target.is_max,
+                    wrapper: target.wrapper,
                 });
             }
             return None;
         }
-        Some(hpql_lang::ast::IndexHint::IndexedBy(hint_name)) => {
+        super::ResolvedIndexHint::NamedIndex(hint_name) => {
             for idx in Engine::all_indexes(table) {
-                if idx.name != *hint_name || idx.where_sql.is_some() {
+                if idx.name != hint_name || idx.where_sql.is_some() {
                     continue;
                 }
                 if idx.key_expr_at(0).is_none()
                     && let Some((first_col, idx_ord)) = idx.columns.first()
-                    && first_col == &col_name
+                    && first_col == &target.col_name
                 {
-                    let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
+                    let reverse = target.is_max ^ (*idx_ord == SortOrder::Desc);
                     return Some(MinMaxSpec {
-                        column: out_col,
-                        col_idx,
+                        column: target.out_col,
+                        col_idx: target.col_idx,
                         index_name: Some(idx.name),
                         reverse,
+                        wrapper: target.wrapper,
                     });
                 }
             }
             return None;
         }
-        None => {}
+        super::ResolvedIndexHint::None => {}
     }
 
     if is_leading_pk {
         return Some(MinMaxSpec {
-            column: out_col,
-            col_idx,
+            column: target.out_col,
+            col_idx: target.col_idx,
             index_name: None,
-            reverse: is_max,
+            reverse: target.is_max,
+            wrapper: target.wrapper,
         });
     }
     for idx in Engine::all_indexes(table) {
@@ -355,14 +522,15 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         }
         if idx.key_expr_at(0).is_none()
             && let Some((first_col, idx_ord)) = idx.columns.first()
-            && first_col == &col_name
+            && first_col == &target.col_name
         {
-            let reverse = is_max ^ (*idx_ord == SortOrder::Desc);
+            let reverse = target.is_max ^ (*idx_ord == SortOrder::Desc);
             return Some(MinMaxSpec {
-                column: out_col,
-                col_idx,
+                column: target.out_col,
+                col_idx: target.col_idx,
                 index_name: Some(idx.name),
                 reverse,
+                wrapper: target.wrapper,
             });
         }
     }
@@ -375,37 +543,38 @@ pub(super) struct FilteredMinMaxSpec {
     pub col_idx: usize,
     pub is_max: bool,
     pub reverse: bool,
+    pub wrapper: Option<Expr>,
 }
 
-/// Detects a filtered `SELECT MIN(col)` or `SELECT MAX(col)` whose `AccessPlan` streams
-/// candidate rows in strict `col` order (`FullScan` on leading PK, `PkRangeScan`,
-/// `IndexRangeScan`, or `IndexScan` whose next key column is `col`), allowing O(log N)
-/// early stop on the first matching row.
+/// Detects a filtered `SELECT MIN(col)` or `SELECT MAX(col)` (including scalar wrappers) whose
+/// `AccessPlan` streams candidate rows in strict `col` order (`FullScan` on leading PK,
+/// `PkRangeScan`, `IndexRangeScan`, or `IndexScan` whose next key column is `col`), allowing
+/// O(log N) early stop on the first matching row.
 pub(super) fn filtered_minmax_spec(
     q: &GetQuery,
     table: &TableDef,
     plan: &AccessPlan,
 ) -> Option<FilteredMinMaxSpec> {
     let _ = q.filter.as_ref()?;
-    let (out_col, col_idx, col_name, is_max) = single_minmax_target(q, table)?;
+    let target = single_minmax_target(q, table)?;
 
     let reverse = match plan {
         AccessPlan::FullScan => {
             let is_leading_pk = table
                 .pk_column_names()
                 .first()
-                .is_some_and(|first| *first == col_name);
+                .is_some_and(|first| *first == target.col_name);
             if !is_leading_pk {
                 return None;
             }
-            is_max
+            target.is_max
         }
         AccessPlan::PkRangeScan { .. } if !table.is_composite_pk() => {
             let pk = Engine::pk_col(table).ok()?;
-            if pk.name != col_name {
+            if pk.name != target.col_name {
                 return None;
             }
-            is_max
+            target.is_max
         }
         AccessPlan::IndexRangeScan {
             index_name,
@@ -419,10 +588,10 @@ pub(super) fn filtered_minmax_spec(
                 return None;
             }
             let (slot_col, slot_ord) = idx.columns.get(*prefix_len)?;
-            if slot_col != &col_name {
+            if slot_col != &target.col_name {
                 return None;
             }
-            is_max ^ (*slot_ord == SortOrder::Desc)
+            target.is_max ^ (*slot_ord == SortOrder::Desc)
         }
         AccessPlan::IndexScan {
             index_name,
@@ -437,20 +606,21 @@ pub(super) fn filtered_minmax_spec(
                 return None;
             }
             let (slot_col, slot_ord) = idx.columns.get(slot)?;
-            if slot_col != &col_name {
+            if slot_col != &target.col_name {
                 return None;
             }
-            is_max ^ (*slot_ord == SortOrder::Desc)
+            target.is_max ^ (*slot_ord == SortOrder::Desc)
         }
         _ => return None,
     };
 
     Some(FilteredMinMaxSpec {
-        column: out_col,
-        col_name,
-        col_idx,
-        is_max,
+        column: target.out_col,
+        col_name: target.col_name,
+        col_idx: target.col_idx,
+        is_max: target.is_max,
         reverse,
+        wrapper: target.wrapper,
     })
 }
 
@@ -505,6 +675,7 @@ impl Engine {
         session: &Session,
         tbl: &TableDef,
         q: &GetQuery,
+        params: &Params,
         spec: &MinMaxSpec,
     ) -> Result<QueryResult, HpqlError> {
         let mut result = Value::Null;
@@ -549,8 +720,15 @@ impl Engine {
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
             vec![]
         } else {
+            let final_val = if let Some(wrapper) = &spec.wrapper {
+                let mut eval_params = params.clone();
+                eval_params.insert(MINMAX_VAL_PARAM.to_owned(), result);
+                super::eval_expr(wrapper, None, &eval_params)?
+            } else {
+                result
+            };
             vec![Row {
-                values: vec![result],
+                values: vec![final_val],
             }]
         };
         Ok(QueryResult::Rows {
@@ -676,8 +854,15 @@ impl Engine {
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
             vec![]
         } else {
+            let final_val = if let Some(wrapper) = &spec.wrapper {
+                let mut eval_params = params.clone();
+                eval_params.insert(MINMAX_VAL_PARAM.to_owned(), result);
+                super::eval_expr(wrapper, None, &eval_params)?
+            } else {
+                result
+            };
             vec![Row {
-                values: vec![result],
+                values: vec![final_val],
             }]
         };
         Ok(QueryResult::Rows {
@@ -1084,13 +1269,14 @@ impl Engine {
         let mut sub_cache = super::subquery::SubqueryCache::default();
         let filter_has_subq = q.filter.as_ref().is_some_and(expr_has_subquery);
         let need_qual = q.alias.is_some() || outer_row.is_some() || filter_has_subq;
+        let needed_cols = compute_needed_table_cols(tbl, q, q.alias.as_deref(), true);
         let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
             if skip > 0 && q.filter.is_none() && tbl.ttl_column.is_none() {
                 skip -= 1;
                 return Ok(true);
             }
             let kept = hpql_core::budget::temporary(|| {
-                let mut row = decode_row_for_table(tbl, raw)?;
+                let mut row = decode_selected_or_full(tbl, raw, needed_cols.as_deref())?;
                 if Self::is_expired(tbl, &row, now) {
                     return Ok(None);
                 }
@@ -1227,5 +1413,589 @@ impl Engine {
             }
         }
         Ok(rows)
+    }
+
+    /// Detects a streaming `ORDER BY ... LIMIT K` query over a base table with one or more
+    /// 1-to-1 primary-key `LEFT JOIN`s, enabling lazy cached PK probes per base row and
+    /// immediate early-exit once `offset + limit` rows satisfy `WHERE`.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn left_pk_join_stream_spec(
+        &self,
+        session: &Session,
+        base_tbl: &TableDef,
+        q: &GetQuery,
+        plan: &AccessPlan,
+        ctes: &super::CteEnv,
+    ) -> Result<Option<LeftPkJoinStreamSpec>, HpqlError> {
+        if q.joins.is_empty() {
+            return Ok(None);
+        }
+        let Some(order) = page_order_for_base(q, base_tbl, plan) else {
+            return Ok(None);
+        };
+        let mut steps = Vec::with_capacity(q.joins.len());
+        let mut join_quals: Vec<String> = Vec::with_capacity(q.joins.len() * 2);
+        for j in &q.joins {
+            if j.kind != JoinKind::Left
+                || j.subquery.is_some()
+                || j.table_func.is_some()
+                || j.index_hint.is_some()
+                || ctes.contains_key(&j.table)
+            {
+                return Ok(None);
+            }
+            let right_tbl = self.session_table(session, &session.database, &j.table)?;
+            if right_tbl.is_composite_pk() {
+                return Ok(None);
+            }
+            let pk_col = Self::pk_col(&right_tbl)?;
+            let pk_col_name = pk_col.name.clone();
+            let pk_col_type = pk_col.col_type.clone();
+            let right_prefix = j.alias.as_deref().unwrap_or(&j.table);
+            let right_table_match = if j.alias.is_some() { "" } else { &j.table };
+            let Some((left_col, right_col)) =
+                super::extract_equijoin_cols(&j.on, right_prefix, right_table_match)
+            else {
+                return Ok(None);
+            };
+            if right_tbl.resolve_column_name(&right_col.name) != Some(pk_col_name.as_str()) {
+                return Ok(None);
+            }
+            let has_residual_on = !matches!(
+                &j.on,
+                Expr::Binary {
+                    left,
+                    op: BinOp::Eq,
+                    right,
+                } if matches!(left.as_ref(), Expr::Col(_)) && matches!(right.as_ref(), Expr::Col(_))
+            );
+            let right_cols: Vec<String> = right_tbl
+                .columns
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| c.name.clone())
+                .collect();
+            let schema_cols: Vec<String> = if j.using_cols.is_empty() {
+                right_cols.clone()
+            } else {
+                right_cols
+                    .iter()
+                    .filter(|c| !j.using_cols.contains(c))
+                    .cloned()
+                    .collect()
+            };
+            let needed_right_cols =
+                compute_needed_table_cols(&right_tbl, q, j.alias.as_deref(), false);
+            join_quals.push(right_prefix.to_owned());
+            if j.alias.is_none() {
+                join_quals.push(j.table.clone());
+            }
+            steps.push(LeftPkJoinStep {
+                right_tbl,
+                right_prefix: right_prefix.to_owned(),
+                unaliased_table: j.alias.is_none().then(|| j.table.clone()),
+                right_cols,
+                schema_cols,
+                pk_col_name,
+                pk_col_type,
+                left_col,
+                on: j.on.clone(),
+                has_residual_on,
+                needed_right_cols,
+            });
+        }
+
+        let base_only_filter = q.filter.as_ref().and_then(|f| {
+            let mut conjuncts = Vec::new();
+            super::collect_and_conjuncts(f, &mut conjuncts);
+            let mut out: Option<Expr> = None;
+            for c in conjuncts {
+                if expr_has_subquery(c) {
+                    continue;
+                }
+                if join_quals
+                    .iter()
+                    .any(|jq| super::expr_uses_qualifier(c, jq))
+                {
+                    continue;
+                }
+                // Only push conjuncts that don't have unqualified columns colliding with right tables.
+                if expr_has_unqualified_col(c) {
+                    continue;
+                }
+                out = Some(match out {
+                    None => c.clone(),
+                    Some(prev) => Expr::Binary {
+                        left: Box::new(prev),
+                        op: BinOp::And,
+                        right: Box::new(c.clone()),
+                    },
+                });
+            }
+            out
+        });
+        let needed_base_cols = compute_needed_table_cols(base_tbl, q, q.alias.as_deref(), true);
+        Ok(Some(LeftPkJoinStreamSpec {
+            order,
+            steps,
+            base_only_filter,
+            needed_base_cols,
+        }))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(super) fn read_page_with_left_pk_joins(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        plan: &AccessPlan,
+        spec: &LeftPkJoinStreamSpec,
+        outer_row: Option<&RowMap>,
+        effective_scan: bool,
+        ctes: &super::CteEnv,
+        need_cursor: bool,
+        params: &Params,
+    ) -> Result<(Vec<RowMap>, Vec<JoinedSchema>), HpqlError> {
+        let schemas: Vec<JoinedSchema> = spec
+            .steps
+            .iter()
+            .map(|s| JoinedSchema {
+                qualifier: s.right_prefix.clone(),
+                unaliased_table: s.unaliased_table.clone(),
+                columns: s.schema_cols.clone(),
+            })
+            .collect();
+        let mut skip = q.offset.unwrap_or_default();
+        let limit = q.limit.expect("page requires LIMIT");
+        if limit == 0 {
+            return Ok((Vec::new(), schemas));
+        }
+        let take = if need_cursor {
+            limit.saturating_add(1)
+        } else {
+            limit
+        };
+        let view = session.view(self);
+        let db = &session.database;
+        let reverse = spec.order == SortOrder::Desc;
+        let data = Self::data_table_name(db, &tbl.name);
+        let now = now_micros();
+        let mut rows = Vec::with_capacity(take.min(64));
+        let done = std::cell::Cell::new(false);
+        let mut sub_cache = super::subquery::SubqueryCache::default();
+        let rhs_data_tables: Vec<String> = spec
+            .steps
+            .iter()
+            .map(|s| Self::data_table_name(db, &s.right_tbl.name))
+            .collect();
+        let mut caches: Vec<HashMap<Vec<u8>, Option<RowMap>>> =
+            (0..spec.steps.len()).map(|_| HashMap::new()).collect();
+        let mut fallback_scans: Vec<Option<Vec<RowMap>>> = vec![None; spec.steps.len()];
+
+        let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
+            let kept = hpql_core::budget::temporary(|| {
+                let mut row = decode_selected_or_full(tbl, raw, spec.needed_base_cols.as_deref())?;
+                if Self::is_expired(tbl, &row, now) {
+                    return Ok(None);
+                }
+                super::attach_rowid_alias(tbl, &mut row);
+                qualify_base_rows(
+                    std::slice::from_mut(&mut row),
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    outer_row,
+                )?;
+                if let Some(bf) = &spec.base_only_filter
+                    && !super::is_truthy(&super::eval_expr(bf, Some(&row), params)?)
+                {
+                    return Ok(None);
+                }
+                for (step_idx, step) in spec.steps.iter().enumerate() {
+                    let lv = super::resolve_col(&step.left_col, Some(&row));
+                    let mut matched_rrow: Option<RowMap> = None;
+                    if !matches!(lv, Value::Null) {
+                        if let Some(pk_key) = super::join::probe_key_for_pk(&lv, &step.pk_col_type)
+                        {
+                            if let Some(cached) = caches[step_idx].get(&pk_key) {
+                                matched_rrow.clone_from(cached);
+                            } else {
+                                let fetched = match view.get(&rhs_data_tables[step_idx], &pk_key)? {
+                                    Some(raw_rhs) => {
+                                        let mut rr = decode_selected_or_full(
+                                            &step.right_tbl,
+                                            &raw_rhs,
+                                            step.needed_right_cols.as_deref(),
+                                        )?;
+                                        if Self::is_expired(&step.right_tbl, &rr, now) {
+                                            None
+                                        } else {
+                                            if step.right_tbl.hidden_rowid_col().is_none()
+                                                && step.right_tbl.rowid_column_name().is_some()
+                                            {
+                                                super::attach_rowid_alias(&step.right_tbl, &mut rr);
+                                            }
+                                            Some(rr)
+                                        }
+                                    }
+                                    None => None,
+                                };
+                                if caches[step_idx].len() < 4096 {
+                                    caches[step_idx].insert(pk_key, fetched.clone());
+                                }
+                                matched_rrow = fetched;
+                            }
+                        } else {
+                            // Cross-type fallback (e.g. string vs integer comparison on PK).
+                            if fallback_scans[step_idx].is_none() {
+                                let mut scanned = Self::scan_table_rows(view, db, &step.right_tbl)?;
+                                if step.right_tbl.hidden_rowid_col().is_none()
+                                    && step.right_tbl.rowid_column_name().is_some()
+                                {
+                                    for r in &mut scanned {
+                                        super::attach_rowid_alias(&step.right_tbl, r);
+                                    }
+                                }
+                                fallback_scans[step_idx] = Some(scanned);
+                            }
+                            if let Some(scanned) = &fallback_scans[step_idx] {
+                                for cand in scanned {
+                                    if cand
+                                        .get(&step.pk_col_name)
+                                        .is_some_and(|pv| super::values_equal(pv, &lv))
+                                    {
+                                        matched_rrow = Some(cand.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut joined = false;
+                    if let Some(rrow) = matched_rrow {
+                        if step.has_residual_on {
+                            let mut trial = row.clone();
+                            for (k, v) in rrow {
+                                trial.insert(format!("{}.{k}", step.right_prefix), v.clone());
+                                trial.entry(k).or_insert(v);
+                            }
+                            if self.eval_join_on(
+                                session,
+                                &step.on,
+                                &trial,
+                                params,
+                                effective_scan,
+                                &mut sub_cache,
+                                ctes,
+                            )? {
+                                row = trial;
+                                joined = true;
+                            }
+                        } else {
+                            for (k, v) in rrow {
+                                row.insert(format!("{}.{k}", step.right_prefix), v.clone());
+                                row.entry(k).or_insert(v);
+                            }
+                            joined = true;
+                        }
+                    }
+                    if !joined {
+                        for col_name in &step.right_cols {
+                            row.insert(format!("{}.{col_name}", step.right_prefix), Value::Null);
+                        }
+                    }
+                }
+
+                if let Some(filter) = &q.filter
+                    && !self.eval_filter_with_ctes(
+                        session,
+                        tbl,
+                        filter,
+                        &row,
+                        params,
+                        effective_scan,
+                        Some(&mut sub_cache),
+                        ctes,
+                    )?
+                {
+                    return Ok(None);
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    return Ok(None);
+                }
+                Ok(Some(row))
+            })?;
+            if let Some(row) = kept {
+                charge(size_of::<RowMap>() + super::row_bytes(&row), 0)?;
+                rows.push(row);
+            }
+            let finished = rows.len() >= take;
+            if finished {
+                done.set(true);
+            }
+            Ok(!finished)
+        };
+
+        match plan {
+            AccessPlan::PkPrefixScan { prefix_bytes, .. } => {
+                let end_key = super::next_key_prefix(prefix_bytes);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key: prefix_bytes,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::PkRangeScan {
+                start_key, end_key, ..
+            } => {
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: None,
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::IndexRangeScan {
+                index_name,
+                start_key,
+                end_key,
+                ..
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                view.walk_rows_range(
+                    RowRangeScan {
+                        data: &data,
+                        index: Some(&idx_tbl),
+                        start_key,
+                        end_key: end_key.as_deref(),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::IndexScan {
+                index_name: name,
+                prefix_vals,
+                ..
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, name);
+                let idx_orders = Self::index_column_orders(tbl, name);
+                let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
+                view.walk_rows(
+                    RowScan {
+                        data: &data,
+                        index: Some((&idx_tbl, &prefix)),
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+            AccessPlan::IndexMultiScan {
+                index_name,
+                prefixes,
+            } => {
+                let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
+                for prefix in prefixes {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data,
+                            index: Some((&idx_tbl, prefix)),
+                            reverse,
+                        },
+                        &mut visit,
+                    )?;
+                    if done.get() {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                view.walk_rows(
+                    RowScan {
+                        data: &data,
+                        index: None,
+                        reverse,
+                    },
+                    &mut visit,
+                )?;
+            }
+        }
+        Ok((rows, schemas))
+    }
+}
+
+fn decode_selected_or_full(
+    tbl: &TableDef,
+    raw: &[u8],
+    needed_cols: Option<&[usize]>,
+) -> Result<RowMap, HpqlError> {
+    if let Some(cols) = needed_cols
+        && let Some(iv) = IndexedRowView::parse(raw)
+    {
+        let mut row = RowMap::new();
+        for &col_idx in cols {
+            if let Some(col_def) = tbl.columns.get(col_idx) {
+                row.insert(col_def.name.clone(), iv.decode_col(col_idx)?);
+            }
+        }
+        return Ok(row);
+    }
+    decode_row_for_table(tbl, raw)
+}
+
+fn compute_needed_table_cols(
+    tbl: &TableDef,
+    q: &GetQuery,
+    alias: Option<&str>,
+    include_pk: bool,
+) -> Option<Vec<usize>> {
+    let qual = alias.unwrap_or(&tbl.name);
+    for item in &q.select {
+        match item {
+            SelectItem::Star | SelectItem::Nested(_) => return None,
+            SelectItem::TableStar(ts) if ts == qual || (alias.is_none() && ts == &tbl.name) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    if q.filter.as_ref().is_some_and(expr_has_subquery)
+        || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
+        || q.joins.iter().any(|j| expr_has_subquery(&j.on))
+        || q.select
+            .iter()
+            .any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)))
+    {
+        return None;
+    }
+
+    let mut cols: Vec<usize> = Vec::new();
+    let mut add = |idx: usize| {
+        if !cols.contains(&idx) {
+            cols.push(idx);
+        }
+    };
+    if include_pk {
+        for pk_name in tbl.pk_column_names() {
+            if let Some(idx) = tbl.resolve_column_index(pk_name) {
+                add(idx);
+            }
+        }
+    }
+    if let Some(ref ttl) = tbl.ttl_column
+        && let Some(idx) = tbl.resolve_column_index(ttl)
+    {
+        add(idx);
+    }
+    let mut visit_expr = |expr: &Expr| {
+        collect_table_col_indices(expr, tbl, alias, &mut cols);
+    };
+    if let Some(f) = &q.filter {
+        visit_expr(f);
+    }
+    for o in &q.order_by {
+        visit_expr(&o.expr);
+    }
+    for j in &q.joins {
+        visit_expr(&j.on);
+    }
+    for item in &q.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit_expr(expr);
+        }
+    }
+    if cols.len() >= tbl.columns.len() {
+        return None;
+    }
+    Some(cols)
+}
+
+fn collect_table_col_indices(
+    expr: &Expr,
+    tbl: &TableDef,
+    alias: Option<&str>,
+    out: &mut Vec<usize>,
+) {
+    match expr {
+        Expr::Col(c) => {
+            let matches = c
+                .qualifier
+                .as_deref()
+                .is_none_or(|q| qualifier_matches_table(Some(q), &tbl.name, alias));
+            if matches
+                && let Some(idx) = tbl.resolve_column_index(&c.name)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            collect_table_col_indices(e, tbl, alias, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_table_col_indices(left, tbl, alias, out);
+            collect_table_col_indices(right, tbl, alias, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_table_col_indices(expr, tbl, alias, out);
+            for item in list {
+                collect_table_col_indices(item, tbl, alias, out);
+            }
+        }
+        Expr::FuncCall { args, .. } => {
+            for a in args {
+                collect_table_col_indices(a, tbl, alias, out);
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (c, v) in branches {
+                collect_table_col_indices(c, tbl, alias, out);
+                collect_table_col_indices(v, tbl, alias, out);
+            }
+            if let Some(e) = else_expr {
+                collect_table_col_indices(e, tbl, alias, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_has_unqualified_col(expr: &Expr) -> bool {
+    match expr {
+        Expr::Col(c) => c.qualifier.is_none(),
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_has_unqualified_col(e)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_unqualified_col(left) || expr_has_unqualified_col(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_unqualified_col(expr) || list.iter().any(expr_has_unqualified_col)
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(expr_has_unqualified_col),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_has_unqualified_col(c) || expr_has_unqualified_col(v))
+                || else_expr.as_deref().is_some_and(expr_has_unqualified_col)
+        }
+        _ => false,
     }
 }

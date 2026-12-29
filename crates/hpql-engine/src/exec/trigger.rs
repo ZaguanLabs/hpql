@@ -341,6 +341,10 @@ fn validate_trigger_refs_expr(
             }
             Ok(())
         }
+        Expr::FilteredAgg { agg, filter } => {
+            validate_trigger_refs_expr(agg, tbl, trigger_name, allow_old, allow_new)?;
+            validate_trigger_refs_expr(filter, tbl, trigger_name, allow_old, allow_new)
+        }
         _ => Ok(()),
     }
 }
@@ -494,6 +498,10 @@ impl<'a> TriggerBinder<'a> {
                 order_by: self.rewrite_order_list(&g.order_by)?,
                 separator: self.rewrite_expr(&g.separator)?,
             }))),
+            Expr::FilteredAgg { agg, filter } => Ok(Expr::FilteredAgg {
+                agg: Box::new(self.rewrite_expr(agg)?),
+                filter: Box::new(self.rewrite_expr(filter)?),
+            }),
             Expr::Exists { relation, filter } => Ok(Expr::Exists {
                 relation: relation.clone(),
                 filter: filter

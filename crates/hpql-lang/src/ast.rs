@@ -241,11 +241,14 @@ pub enum Grouping {
     Rollup,
 }
 
-/// Common Table Expression definition (`WITH [RECURSIVE] name [(cols)] AS (GET ...)`).
+/// Common Table Expression definition (`WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] (GET ...)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CteDef {
     pub name: String,
     pub columns: Vec<String>,
+    /// Explicit materialization hint (`Some(true)` = `AS MATERIALIZED`,
+    /// `Some(false)` = `AS NOT MATERIALIZED`, `None` = planner default).
+    pub materialized: Option<bool>,
     pub query: GetQuery,
 }
 
@@ -481,6 +484,11 @@ pub enum Expr {
         over: WindowSpec,
     },
     GroupConcat(Box<GroupConcat>),
+    /// Aggregate call with a SQL `FILTER (WHERE <filter>)` clause.
+    FilteredAgg {
+        agg: Box<Expr>,
+        filter: Box<Expr>,
+    },
     Exists {
         relation: String,
         filter: Option<Box<Expr>>,

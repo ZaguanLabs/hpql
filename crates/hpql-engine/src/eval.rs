@@ -269,8 +269,31 @@ pub(crate) fn heap_bytes(value: &Value) -> usize {
     }
 }
 
+/// Row-lookup abstraction enabling zero-`RowMap` positional tuple evaluation
+/// directly over `&[Value]` + a query-scoped schema.
+pub trait RowLookup {
+    fn resolve_col(&self, col: &ColRef) -> Value;
+}
+
+impl RowLookup for Option<&RowMap> {
+    #[inline]
+    fn resolve_col(&self, col: &ColRef) -> Value {
+        resolve_col(col, *self)
+    }
+}
+
 /// Evaluates an [`Expr`] against an optional row map and bound parameters.
 pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+    eval_expr_with_lookup(expr, row, params)
+}
+
+/// Evaluates an [`Expr`] against any [`RowLookup`] implementation (either `Option<&RowMap>`
+/// or a zero-allocation positional tuple slice) and bound parameters.
+pub fn eval_expr_with_lookup<R: RowLookup + Copy>(
+    expr: &Expr,
+    row: R,
+    params: &Params,
+) -> Result<Value, HpqlError> {
     charge(0, 1)?;
     match expr {
         Expr::Null => Ok(Value::Null),
@@ -294,17 +317,17 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             Ok(value.clone())
         }
         Expr::Col(col) => {
-            let value = resolve_col(col, row);
+            let value = row.resolve_col(col);
             charge(heap_bytes(&value), 0)?;
             Ok(value)
         }
-        Expr::Not(inner) => match as_tribool(&eval_expr(inner, row, params)?) {
+        Expr::Not(inner) => match as_tribool(&eval_expr_with_lookup(inner, row, params)?) {
             Some(b) => Ok(Value::Bool(!b)),
             None => Ok(Value::Null),
         },
-        Expr::Collate { expr, .. } => eval_expr(expr, row, params),
+        Expr::Collate { expr, .. } => eval_expr_with_lookup(expr, row, params),
         Expr::IsNull { expr, negated } => {
-            let is_null = matches!(eval_expr(expr, row, params)?, Value::Null);
+            let is_null = matches!(eval_expr_with_lookup(expr, row, params)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::InList {
@@ -314,9 +337,9 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
         } => {
             let nocase = matches!(expr.as_ref(), Expr::Collate { nocase: true, .. });
             let lhs_is_col = expr_has_col_affinity(expr);
-            let lhs = eval_expr(expr, row, params)?;
+            let lhs = eval_expr_with_lookup(expr, row, params)?;
             eval_in_list_collated(&lhs, lhs_is_col, list, *negated, nocase, &mut |item| {
-                eval_expr(item, row, params)
+                eval_expr_with_lookup(item, row, params)
             })
         }
         Expr::Case {
@@ -324,12 +347,12 @@ pub fn eval_expr(expr: &Expr, row: Option<&RowMap>, params: &Params) -> Result<V
             else_expr,
         } => {
             for (cond, result) in branches {
-                if is_truthy(&eval_expr(cond, row, params)?) {
-                    return eval_expr(result, row, params);
+                if is_truthy(&eval_expr_with_lookup(cond, row, params)?) {
+                    return eval_expr_with_lookup(result, row, params);
                 }
             }
             match else_expr {
-                Some(fallback) => eval_expr(fallback, row, params),
+                Some(fallback) => eval_expr_with_lookup(fallback, row, params),
                 None => Ok(Value::Null),
             }
         }
@@ -388,14 +411,16 @@ pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
     Value::Null
 }
 
-fn eval_binary(
+fn eval_binary<R: RowLookup + Copy>(
     left: &Expr,
     op: BinOp,
     right: &Expr,
-    row: Option<&RowMap>,
+    row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
-    eval_binary_with(left, op, right, &mut |e| eval_expr(e, row, params))
+    eval_binary_with(left, op, right, &mut |e| {
+        eval_expr_with_lookup(e, row, params)
+    })
 }
 
 pub(crate) fn as_tribool(v: &Value) -> Option<bool> {
@@ -854,7 +879,11 @@ pub(crate) fn eval_round(
     }
 }
 
-fn eval_concat(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+fn eval_concat<R: RowLookup + Copy>(
+    args: &[Expr],
+    row: R,
+    params: &Params,
+) -> Result<Value, HpqlError> {
     if args.is_empty() {
         return Err(HpqlError::Syntax {
             offset: 0,
@@ -863,7 +892,7 @@ fn eval_concat(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<V
     }
     let mut out = String::new();
     for arg in args {
-        let part = match eval_expr(arg, row, params)? {
+        let part = match eval_expr_with_lookup(arg, row, params)? {
             Value::Null => return Ok(Value::Null),
             Value::Str(s) => s,
             Value::Bool(v) => u8::from(v).to_string(),
@@ -883,10 +912,10 @@ fn eval_concat(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<V
     Ok(Value::Str(out))
 }
 
-fn eval_conditional(
+fn eval_conditional<R: RowLookup + Copy>(
     op: &str,
     args: &[Expr],
-    row: Option<&RowMap>,
+    row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
     let [first, second, third] = args else {
@@ -895,24 +924,28 @@ fn eval_conditional(
             message: "IF expects three arguments".into(),
         });
     };
-    let value = eval_expr(first, row, params)?;
+    let value = eval_expr_with_lookup(first, row, params)?;
     if op == "if" {
-        return eval_expr(if is_truthy(&value) { second } else { third }, row, params);
+        return eval_expr_with_lookup(if is_truthy(&value) { second } else { third }, row, params);
     }
     let cmp = if op == "if_eq_else_value" {
         BinOp::Eq
     } else {
         BinOp::Lt
     };
-    let test = eval_expr(second, row, params)?;
+    let test = eval_expr_with_lookup(second, row, params)?;
     if is_truthy(&eval_binary_values(&value, cmp, &test)?) {
-        eval_expr(third, row, params)
+        eval_expr_with_lookup(third, row, params)
     } else {
         Ok(value)
     }
 }
 
-fn eval_between(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+fn eval_between<R: RowLookup + Copy>(
+    args: &[Expr],
+    row: R,
+    params: &Params,
+) -> Result<Value, HpqlError> {
     let [expr, lower, upper] = args else {
         return Err(HpqlError::Syntax {
             offset: 0,
@@ -920,9 +953,9 @@ fn eval_between(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<
         });
     };
     let lhs_is_col = expr_has_col_affinity(expr);
-    let value = eval_expr(expr, row, params)?;
-    let lo_val = eval_expr(lower, row, params)?;
-    let hi_val = eval_expr(upper, row, params)?;
+    let value = eval_expr_with_lookup(expr, row, params)?;
+    let lo_val = eval_expr_with_lookup(lower, row, params)?;
+    let hi_val = eval_expr_with_lookup(upper, row, params)?;
     let low = sqlite_affinity_cmp_values(
         &value,
         lhs_is_col,
@@ -944,10 +977,10 @@ fn eval_between(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<
     })
 }
 
-fn eval_time(
+fn eval_time<R: RowLookup + Copy>(
     op: &str,
     args: &[Expr],
-    row: Option<&RowMap>,
+    row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
     let error = || HpqlError::Syntax {
@@ -956,7 +989,7 @@ fn eval_time(
     };
     if op == "hour" {
         let [arg] = args else { return Err(error()) };
-        let hour = match eval_expr(arg, row, params)? {
+        let hour = match eval_expr_with_lookup(arg, row, params)? {
             Value::Null => return Ok(Value::Null),
             Value::Timestamp(t) => t.div_euclid(3_600_000_000).rem_euclid(24),
             Value::Str(s) => {
@@ -971,12 +1004,12 @@ fn eval_time(
     let [base, offset] = args else {
         return Err(error());
     };
-    let t = match eval_expr(base, row, params)? {
+    let t = match eval_expr_with_lookup(base, row, params)? {
         Value::Null => return Ok(Value::Null),
         Value::Timestamp(t) => t,
         _ => return Err(error()),
     };
-    let seconds = match eval_expr(offset, row, params)? {
+    let seconds = match eval_expr_with_lookup(offset, row, params)? {
         Value::Null => return Ok(Value::Null),
         Value::I64(n) => n,
         Value::I32(n) => i64::from(n),
@@ -1006,10 +1039,10 @@ fn eval_abs(value: Value) -> Result<Value, HpqlError> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn eval_func(
+fn eval_func<R: RowLookup + Copy>(
     name: &str,
     args: &[Expr],
-    row: Option<&RowMap>,
+    row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
     match name.to_ascii_lowercase().as_str() {
@@ -1028,8 +1061,8 @@ fn eval_func(
                     message: "nullif() expects 2 arguments".to_owned(),
                 });
             };
-            let va = eval_expr(a, row, params)?;
-            let vb = eval_expr(b, row, params)?;
+            let va = eval_expr_with_lookup(a, row, params)?;
+            let vb = eval_expr_with_lookup(b, row, params)?;
             if !matches!(va, Value::Null) && !matches!(vb, Value::Null) && values_equal(&va, &vb) {
                 Ok(Value::Null)
             } else {
@@ -1039,7 +1072,7 @@ fn eval_func(
         op @ ("julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime") => {
             let values = args
                 .iter()
-                .map(|arg| eval_expr(arg, row, params))
+                .map(|arg| eval_expr_with_lookup(arg, row, params))
                 .collect::<Result<Vec<_>, _>>()?;
             datetime::evaluate(op, &values)
         }
@@ -1048,7 +1081,7 @@ fn eval_func(
         | "json_remove" | "json_patch" | "json_quote") => {
             let values = args
                 .iter()
-                .map(|arg| eval_expr(arg, row, params))
+                .map(|arg| eval_expr_with_lookup(arg, row, params))
                 .collect::<Result<Vec<_>, _>>()?;
             json1::evaluate(op, &values)
         }
@@ -1064,11 +1097,13 @@ fn eval_func(
             }
             let values = args
                 .iter()
-                .map(|arg| eval_expr(arg, row, params))
+                .map(|arg| eval_expr_with_lookup(arg, row, params))
                 .collect::<Result<Vec<_>, _>>()?;
             strings::evaluate(op, &values)
         }
-        "coalesce" | "ifnull" => first_non_null(args, |arg| eval_expr(arg, row, params)),
+        "coalesce" | "ifnull" => {
+            first_non_null(args, |arg| eval_expr_with_lookup(arg, row, params))
+        }
         "char" => eval_char(args, row, params),
         "min" | "max" if args.len() >= 2 => {
             eval_scalar_min_max(name.eq_ignore_ascii_case("min"), args, row, params)
@@ -1091,7 +1126,7 @@ fn eval_func(
                 offset: 0,
                 message: format!("{op}() expects 1 argument"),
             })?;
-            match eval_expr(arg, row, params)? {
+            match eval_expr_with_lookup(arg, row, params)? {
                 Value::Null => Ok(Value::Null),
                 Value::Str(s) => {
                     charge(s.len().saturating_mul(3), 1)?;
@@ -1107,10 +1142,10 @@ fn eval_func(
                 }),
             }
         }
-        "round" => eval_round(args, |arg| eval_expr(arg, row, params)),
-        "abs" if args.len() == 1 => eval_abs(eval_expr(&args[0], row, params)?),
+        "round" => eval_round(args, |arg| eval_expr_with_lookup(arg, row, params)),
+        "abs" if args.len() == 1 => eval_abs(eval_expr_with_lookup(&args[0], row, params)?),
         "between" => eval_between(args, row, params),
-        "floor" if args.len() == 1 => match eval_expr(&args[0], row, params)? {
+        "floor" if args.len() == 1 => match eval_expr_with_lookup(&args[0], row, params)? {
             v @ (Value::I32(_) | Value::I64(_) | Value::Null) => Ok(v),
             v => Ok(Value::F64(float_number(&v)?.floor())),
         },
@@ -1122,7 +1157,7 @@ fn eval_func(
                     message: "crc32() expects 1 argument".to_owned(),
                 });
             };
-            let input = eval_expr(arg, row, params)?;
+            let input = eval_expr_with_lookup(arg, row, params)?;
             let bytes = match &input {
                 Value::Null => return Ok(Value::Null),
                 Value::Str(s) => s.as_bytes(),
@@ -1142,7 +1177,7 @@ fn eval_func(
                 offset: 0,
                 message: "unhex() expects 1 argument".to_owned(),
             })?;
-            match eval_expr(arg, row, params)? {
+            match eval_expr_with_lookup(arg, row, params)? {
                 Value::Null => Ok(Value::Null),
                 Value::Str(s) => decode_hex_value(&s),
                 other => Err(HpqlError::TypeMismatch {
@@ -1158,11 +1193,15 @@ fn eval_func(
     }
 }
 
-fn eval_char(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+fn eval_char<R: RowLookup + Copy>(
+    args: &[Expr],
+    row: R,
+    params: &Params,
+) -> Result<Value, HpqlError> {
     charge(args.len().saturating_mul(4), args.len().max(1))?;
     let mut out = String::with_capacity(args.len());
     for arg in args {
-        let v = eval_expr(arg, row, params)?;
+        let v = eval_expr_with_lookup(arg, row, params)?;
         let ch = match v {
             Value::Bool(b) => char::from(u8::from(b)),
             Value::I32(n) => u32::try_from(n)
@@ -1195,15 +1234,15 @@ fn eval_char(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Val
     Ok(Value::Str(out))
 }
 
-fn eval_scalar_min_max(
+fn eval_scalar_min_max<R: RowLookup + Copy>(
     is_min: bool,
     args: &[Expr],
-    row: Option<&RowMap>,
+    row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
     let mut best: Option<Value> = None;
     for arg in args {
-        let v = eval_expr(arg, row, params)?;
+        let v = eval_expr_with_lookup(arg, row, params)?;
         if matches!(v, Value::Null) {
             return Ok(Value::Null);
         }
@@ -1223,7 +1262,11 @@ fn eval_scalar_min_max(
     Ok(best.unwrap_or(Value::Null))
 }
 
-fn eval_raise(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Value, HpqlError> {
+fn eval_raise<R: RowLookup + Copy>(
+    args: &[Expr],
+    row: R,
+    params: &Params,
+) -> Result<Value, HpqlError> {
     let action_expr = args.first().ok_or_else(|| HpqlError::Syntax {
         offset: 0,
         message: "RAISE() expects 1 or 2 arguments".to_owned(),
@@ -1254,7 +1297,7 @@ fn eval_raise(args: &[Expr], row: Option<&RowMap>, params: &Params) -> Result<Va
                 offset: 0,
                 message: format!("RAISE({action}, message) requires an error message"),
             })?;
-            let msg_val = eval_expr(msg_expr, row, params)?;
+            let msg_val = eval_expr_with_lookup(msg_expr, row, params)?;
             let msg = match msg_val {
                 Value::Str(s) | Value::Json(s) => s,
                 Value::Null => String::new(),

@@ -547,6 +547,10 @@ fn all_unqualified_cols_in_scope(expr: &Expr, scopes: &[LocalScope]) -> bool {
         Expr::GroupConcat(g) => g
             .expressions()
             .all(|e| all_unqualified_cols_in_scope(e, scopes)),
+        Expr::FilteredAgg { agg, filter } => {
+            all_unqualified_cols_in_scope(agg, scopes)
+                && all_unqualified_cols_in_scope(filter, scopes)
+        }
         _ => true,
     }
 }
@@ -576,6 +580,10 @@ fn check_expr(
         Expr::GroupConcat(group) => group
             .expressions()
             .all(|arg| check_expr(engine, db, arg, scopes, cte_scopes)),
+        Expr::FilteredAgg { agg, filter } => {
+            check_expr(engine, db, agg, scopes, cte_scopes)
+                && check_expr(engine, db, filter, scopes, cte_scopes)
+        }
         Expr::FuncCall { name, args, .. } => {
             if name.eq_ignore_ascii_case("uuid")
                 || name.eq_ignore_ascii_case("uuid7")
@@ -637,6 +645,7 @@ fn expr_has_col_ref(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_col_ref)
         }
         Expr::GroupConcat(g) => g.expressions().any(expr_has_col_ref),
+        Expr::FilteredAgg { agg, filter } => expr_has_col_ref(agg) || expr_has_col_ref(filter),
         _ => false,
     }
 }

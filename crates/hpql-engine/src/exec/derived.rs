@@ -78,7 +78,7 @@ fn materialize(
     Ok(rows)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn execute(
     engine: &Engine,
     session: &Session,
@@ -95,6 +95,27 @@ pub(super) fn execute(
     let QueryResult::Rows { columns, rows, .. } = input else {
         return Err(invalid("expected derived rows"));
     };
+    if names.is_empty()
+        && q.group_by.is_empty()
+        && q.having.is_none()
+        && !has_aggregates(&q.select)
+        && !super::has_window_functions(&q.select)
+        && !q.filter.as_ref().is_some_and(super::expr_has_subquery)
+        && !q.order_by.iter().any(|o| super::expr_has_subquery(&o.expr))
+        && !q.select.iter().any(|item| {
+            matches!(item, SelectItem::Nested(_))
+                || matches!(item, SelectItem::Expr { expr, .. } if super::expr_has_subquery(expr))
+        })
+    {
+        return super::compose::exec_positional_rows(
+            &columns,
+            columns.len(),
+            &rows,
+            q,
+            params,
+            true,
+        );
+    }
     let mut rows = materialize(&columns, rows, q, params)?;
     if !q.group_by.is_empty() || has_aggregates(&q.select) {
         if !names.is_empty() {

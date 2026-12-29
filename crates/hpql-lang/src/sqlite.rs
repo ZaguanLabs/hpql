@@ -1098,10 +1098,15 @@ fn split_sqlite_with_prefix(sql: &str) -> Result<Option<(String, &str)>, HpqlErr
         })?;
         let header = rest[..as_pos].trim();
         let after_as = rest[as_pos + 2..].trim_start();
-        let after_as = strip_kw_prefix(after_as, "NOT")
-            .and_then(|r| strip_kw_prefix(r.trim_start(), "MATERIALIZED"))
-            .or_else(|| strip_kw_prefix(after_as, "MATERIALIZED"))
-            .map_or(after_as, str::trim_start);
+        let (mat_kw, after_as) = if let Some(after_not) = strip_kw_prefix(after_as, "NOT")
+            && let Some(after_mat) = strip_kw_prefix(after_not.trim_start(), "MATERIALIZED")
+        {
+            ("NOT MATERIALIZED ", after_mat.trim_start())
+        } else if let Some(after_mat) = strip_kw_prefix(after_as, "MATERIALIZED") {
+            ("MATERIALIZED ", after_mat.trim_start())
+        } else {
+            ("", after_as)
+        };
         if !after_as.starts_with('(') {
             return Err(HpqlError::Syntax {
                 offset: 0,
@@ -1113,7 +1118,7 @@ fn split_sqlite_with_prefix(sql: &str) -> Result<Option<(String, &str)>, HpqlErr
             message: "unterminated CTE subquery".to_owned(),
         })?;
         let cte_body = translate_select_to_hpql_body(&after_as[1..close])?;
-        cte_parts.push(format!("{header} AS ({cte_body})"));
+        cte_parts.push(format!("{header} AS {mat_kw}({cte_body})"));
         rest = after_as[close + 1..].trim_start();
         if let Some(after_comma) = rest.strip_prefix(',') {
             rest = after_comma.trim_start();
@@ -1369,10 +1374,15 @@ fn translate_select_to_hpql_body(sql: &str) -> Result<String, HpqlError> {
             let header = rest[..as_pos].trim();
             let after_as = rest[as_pos + 2..].trim_start();
             // Optional `MATERIALIZED` / `NOT MATERIALIZED`
-            let after_as = strip_kw_prefix(after_as, "NOT")
-                .and_then(|r| strip_kw_prefix(r.trim_start(), "MATERIALIZED"))
-                .or_else(|| strip_kw_prefix(after_as, "MATERIALIZED"))
-                .map_or(after_as, str::trim_start);
+            let (mat_kw, after_as) = if let Some(after_not) = strip_kw_prefix(after_as, "NOT")
+                && let Some(after_mat) = strip_kw_prefix(after_not.trim_start(), "MATERIALIZED")
+            {
+                ("NOT MATERIALIZED ", after_mat.trim_start())
+            } else if let Some(after_mat) = strip_kw_prefix(after_as, "MATERIALIZED") {
+                ("MATERIALIZED ", after_mat.trim_start())
+            } else {
+                ("", after_as)
+            };
             if !after_as.starts_with('(') {
                 return Err(HpqlError::Syntax {
                     offset: 0,
@@ -1384,7 +1394,7 @@ fn translate_select_to_hpql_body(sql: &str) -> Result<String, HpqlError> {
                 message: "unterminated CTE subquery".to_owned(),
             })?;
             let cte_body = translate_select_to_hpql_body(&after_as[1..close])?;
-            cte_parts.push(format!("{header} AS ({cte_body})"));
+            cte_parts.push(format!("{header} AS {mat_kw}({cte_body})"));
             rest = after_as[close + 1..].trim_start();
             if let Some(after_comma) = rest.strip_prefix(',') {
                 rest = after_comma.trim_start();

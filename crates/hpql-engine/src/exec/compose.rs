@@ -1312,6 +1312,9 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
                     .is_some_and(|e| expr_references_table(e, name))
         }
         Expr::GroupConcat(gc) => gc.expressions().any(|e| expr_references_table(e, name)),
+        Expr::FilteredAgg { agg, filter } => {
+            expr_references_table(agg, name) || expr_references_table(filter, name)
+        }
         _ => false,
     }
 }
@@ -1793,6 +1796,29 @@ impl Engine {
             });
         }
 
+        if outer_row.is_none()
+            && q.joins.is_empty()
+            && q.group_by.is_empty()
+            && q.having.is_none()
+            && !has_aggregates(&q.select)
+            && !has_window_functions(&q.select)
+            && !q.filter.as_ref().is_some_and(expr_has_subquery)
+            && !q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
+            && !q.select.iter().any(|item| {
+                matches!(item, SelectItem::Nested(_))
+                    || matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr))
+            })
+        {
+            return exec_positional_rows(
+                &cte.columns,
+                cte.visible_cols.min(cte.columns.len()),
+                &cte.rows,
+                q,
+                params,
+                false,
+            );
+        }
+
         let mut rows: Vec<RowMap> = Vec::with_capacity(cte.rows.len());
         for r in &cte.rows {
             charge(
@@ -1822,6 +1848,12 @@ impl Engine {
         }
 
         let mut joined_schemas = Vec::with_capacity(q.joins.len());
+        let mut allowed_left: Vec<&str> = Vec::with_capacity(2 + q.joins.len() * 2);
+        let base_qual = q.alias.as_deref().unwrap_or(&q.table);
+        allowed_left.push(base_qual);
+        if q.alias.is_none() {
+            allowed_left.push(&q.table);
+        }
         for join in &q.joins {
             let prefix = join.alias.as_deref().unwrap_or(&join.table);
             let right_table_match = if join.alias.is_some() {
@@ -1829,11 +1861,37 @@ impl Engine {
             } else {
                 &join.table
             };
-            let equality = super::extract_equijoin_cols(&join.on, prefix, right_table_match);
-            let (next_rows, schema) =
-                self.apply_join(session, &rows, join, params, equality, allow_scan, ctes)?;
+            let equality = super::extract_equijoin_cols(&join.on, prefix, right_table_match)
+                .or_else(|| {
+                    (join.kind == hpql_lang::ast::JoinKind::Inner)
+                        .then_some(q.filter.as_ref())
+                        .flatten()
+                        .and_then(|f| {
+                            super::extract_equijoin_cols_for_left(
+                                f,
+                                prefix,
+                                right_table_match,
+                                &allowed_left,
+                            )
+                        })
+                });
+            let (next_rows, schema) = self.apply_join(
+                session,
+                &rows,
+                join,
+                q.filter.as_ref(),
+                outer_row,
+                params,
+                equality,
+                allow_scan,
+                ctes,
+            )?;
             rows = next_rows;
             joined_schemas.push(schema);
+            allowed_left.push(prefix);
+            if join.alias.is_none() {
+                allowed_left.push(&join.table);
+            }
         }
 
         if let Some(filter) = &q.filter {
@@ -2026,31 +2084,52 @@ impl Engine {
         ctes: &CteEnv,
     ) -> Result<(), HpqlError> {
         if !order_by.is_empty() && rows.len() > 1 {
+            let has_subq = order_by.iter().any(|o| super::expr_has_subquery(&o.expr));
             let mut sub_cache = super::subquery::SubqueryCache::default();
+            let mut col_index: HashMap<&str, usize> = HashMap::with_capacity(columns.len());
+            if !has_subq {
+                for (i, c) in columns.iter().enumerate() {
+                    col_index.insert(c.as_str(), i);
+                }
+            }
             let mut keyed: Vec<(Vec<Value>, Row)> = Vec::with_capacity(rows.len());
             for row in std::mem::take(rows) {
-                let mut map = RowMap::new();
-                for (c, v) in columns.iter().zip(&row.values) {
-                    map.insert(c.clone(), v.clone());
-                }
                 let mut keys = Vec::with_capacity(order_by.len());
                 let mut key_bytes = 48usize;
-                for item in order_by {
-                    let v = if super::expr_has_subquery(&item.expr) {
-                        self.eval_expr_with_subquery_and_ctes(
-                            session,
-                            &item.expr,
-                            &map,
-                            params,
-                            allow_scan,
-                            Some(&mut sub_cache),
-                            ctes,
-                        )?
-                    } else {
-                        eval_expr(&item.expr, Some(&map), params)?
+                if has_subq {
+                    let mut map = RowMap::new();
+                    for (c, v) in columns.iter().zip(&row.values) {
+                        map.insert(c.clone(), v.clone());
+                    }
+                    for item in order_by {
+                        let v = if super::expr_has_subquery(&item.expr) {
+                            self.eval_expr_with_subquery_and_ctes(
+                                session,
+                                &item.expr,
+                                &map,
+                                params,
+                                allow_scan,
+                                Some(&mut sub_cache),
+                                ctes,
+                            )?
+                        } else {
+                            eval_expr(&item.expr, Some(&map), params)?
+                        };
+                        key_bytes += heap_bytes(&v) + 24;
+                        keys.push(v);
+                    }
+                } else {
+                    let prow = PositionalRow {
+                        values: &row.values,
+                        table: "",
+                        alias: None,
+                        col_index: &col_index,
                     };
-                    key_bytes += heap_bytes(&v) + 24;
-                    keys.push(v);
+                    for item in order_by {
+                        let v = crate::eval::eval_expr_with_lookup(&item.expr, prow, params)?;
+                        key_bytes += heap_bytes(&v) + 24;
+                        keys.push(v);
+                    }
                 }
                 charge(key_bytes, 1)?;
                 keyed.push((keys, row));
@@ -2067,4 +2146,1481 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Flattens `AS NOT MATERIALIZED` (and eligible single-use non-recursive) CTEs into their
+    /// consuming queries before CTE materialization, pushing outer `WHERE`, `ORDER BY ... LIMIT`,
+    /// and column pruning down to the underlying base table and indexes.
+    pub(super) fn flatten_ctes_for_query(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+    ) -> GetQuery {
+        if q.ctes.is_empty() {
+            return q.clone();
+        }
+        let mut ctes = q.ctes.clone();
+        let mut body = q.clone();
+        body.ctes.clear();
+        body.with_recursive = false;
+
+        // Precompute how many times each CTE is referenced across subsequent CTEs and body.
+        let mut ref_counts = vec![0usize; ctes.len()];
+        for i in 0..ctes.len() {
+            let name = ctes[i].name.as_str();
+            let mut count = count_query_table_refs(&body, name);
+            for later in ctes.iter().skip(i + 1) {
+                count += count_query_table_refs(&later.query, name);
+            }
+            ref_counts[i] = count;
+        }
+
+        let mut inlined_any = false;
+        for i in 0..ctes.len() {
+            let is_recursive =
+                q.with_recursive && query_references_table(&ctes[i].query, &ctes[i].name);
+            if is_recursive || ctes[i].materialized == Some(true) {
+                continue;
+            }
+            let allow_inline = ctes[i].materialized == Some(false) || ref_counts[i] <= 1;
+            if !allow_inline || !is_flattenable_cte_query(&ctes[i].query) {
+                continue;
+            }
+            let cte_snapshot = ctes[i].clone();
+            let active_cte_names: HashSet<&str> =
+                ctes[..i].iter().map(|c| c.name.as_str()).collect();
+            let Some((prepared_cte_query, col_map)) =
+                self.prepare_cte_for_inline(session, &cte_snapshot, &active_cte_names)
+            else {
+                continue;
+            };
+            for later in ctes.iter_mut().skip(i + 1) {
+                if inline_cte_in_query_tree(
+                    &mut later.query,
+                    &cte_snapshot.name,
+                    &prepared_cte_query,
+                    &col_map,
+                    outer_row,
+                ) {
+                    inlined_any = true;
+                }
+            }
+            if inline_cte_in_query_tree(
+                &mut body,
+                &cte_snapshot.name,
+                &prepared_cte_query,
+                &col_map,
+                outer_row,
+            ) {
+                inlined_any = true;
+            }
+        }
+
+        if !inlined_any {
+            return q.clone();
+        }
+
+        // Drop any CTEs that are no longer referenced after flattening.
+        let mut needed = vec![false; ctes.len()];
+        for i in (0..ctes.len()).rev() {
+            if query_references_table(&body, &ctes[i].name)
+                || needed
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .any(|(j, &used)| used && query_references_table(&ctes[j].query, &ctes[i].name))
+            {
+                needed[i] = true;
+            }
+        }
+        let remaining: Vec<CteDef> = ctes
+            .into_iter()
+            .zip(needed)
+            .filter_map(|(c, keep)| keep.then_some(c))
+            .collect();
+        body.ctes = remaining;
+        body.with_recursive = q.with_recursive && !body.ctes.is_empty();
+        body
+    }
+
+    fn prepare_cte_for_inline(
+        &self,
+        session: &Session,
+        cte: &CteDef,
+        earlier_cte_names: &HashSet<&str>,
+    ) -> Option<(GetQuery, Vec<(String, Expr)>)> {
+        let mut cq = cte.query.clone();
+        let base_qual = cq.alias.as_deref().unwrap_or(&cq.table).to_owned();
+        let physical_tbl = if earlier_cte_names.contains(cq.table.as_str()) {
+            None
+        } else {
+            self.session_table(session, &session.database, &cq.table)
+                .ok()
+        };
+
+        // When CTE has a single physical base table, qualify unqualified columns belonging to
+        // that table so they remain unambiguous after merging with outer joins or aliases.
+        if cq.joins.is_empty()
+            && let Some(ref tbl) = physical_tbl
+        {
+            if let Some(ref mut f) = cq.filter {
+                qualify_unqualified_table_cols(f, tbl, &base_qual, false);
+            }
+            for o in &mut cq.order_by {
+                qualify_unqualified_table_cols(&mut o.expr, tbl, &base_qual, false);
+            }
+        }
+
+        let mut col_map: Vec<(String, Expr)> = Vec::with_capacity(cq.select.len());
+        for (idx, item) in cq.select.iter().enumerate() {
+            match item {
+                SelectItem::Star => {
+                    if !cq.joins.is_empty() {
+                        return None;
+                    }
+                    let tbl = physical_tbl.as_ref()?;
+                    for col in tbl.columns.iter().filter(|c| !c.hidden) {
+                        col_map.push((
+                            col.name.clone(),
+                            Expr::Col(ColRef {
+                                qualifier: Some(base_qual.clone()),
+                                name: col.name.clone(),
+                            }),
+                        ));
+                    }
+                }
+                SelectItem::TableStar(qual) => {
+                    if !cq.joins.is_empty() || (qual != &base_qual && qual != &cq.table) {
+                        return None;
+                    }
+                    let tbl = physical_tbl.as_ref()?;
+                    for col in tbl.columns.iter().filter(|c| !c.hidden) {
+                        col_map.push((
+                            col.name.clone(),
+                            Expr::Col(ColRef {
+                                qualifier: Some(base_qual.clone()),
+                                name: col.name.clone(),
+                            }),
+                        ));
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let mut mapped_expr = expr.clone();
+                    if cq.joins.is_empty()
+                        && let Some(ref tbl) = physical_tbl
+                    {
+                        qualify_unqualified_table_cols(&mut mapped_expr, tbl, &base_qual, false);
+                    }
+                    let out_name = alias.clone().unwrap_or_else(|| match expr {
+                        Expr::Col(c) => c.name.clone(),
+                        _ => format!("col_{idx}"),
+                    });
+                    col_map.push((out_name, mapped_expr));
+                }
+                SelectItem::Nested(_) => return None,
+            }
+        }
+        if !cte.columns.is_empty() {
+            if cte.columns.len() != col_map.len() {
+                return None;
+            }
+            for (explicit, (name, _)) in cte.columns.iter().zip(col_map.iter_mut()) {
+                name.clone_from(explicit);
+            }
+        }
+        Some((cq, col_map))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PositionalRow<'a> {
+    values: &'a [Value],
+    table: &'a str,
+    alias: Option<&'a str>,
+    col_index: &'a HashMap<&'a str, usize>,
+}
+
+impl crate::eval::RowLookup for PositionalRow<'_> {
+    #[inline]
+    fn resolve_col(&self, col: &ColRef) -> Value {
+        if let Some(q) = col.qualifier.as_deref() {
+            let valid = self.alias.map_or_else(|| q == self.table, |a| q == a);
+            if !valid {
+                return Value::Null;
+            }
+        }
+        if let Some(&slot) = self.col_index.get(col.name.as_str()) {
+            return self.values.get(slot).cloned().unwrap_or(Value::Null);
+        }
+        Value::Null
+    }
+}
+
+/// Zero-`RowMap` positional tuple executor over a materialized `Row` slice for CTE and derived
+/// table queries without joins, grouping, windows, or subqueries.
+#[allow(clippy::too_many_lines)]
+pub(super) fn exec_positional_rows(
+    columns: &[String],
+    visible_cols: usize,
+    rows: &[Row],
+    q: &GetQuery,
+    params: &Params,
+    reject_duplicate_cols: bool,
+) -> Result<QueryResult, HpqlError> {
+    let mut col_index: HashMap<&str, usize> = HashMap::with_capacity(columns.len());
+    for (i, c) in columns.iter().enumerate() {
+        if col_index.insert(c.as_str(), i).is_some() && reject_duplicate_cols {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "duplicate derived column".to_owned(),
+            });
+        }
+    }
+
+    let base_qual = q.alias.as_deref().unwrap_or(&q.table);
+    let visible = &columns[..visible_cols.min(columns.len())];
+    let mut out_cols = Vec::new();
+    for (i, item) in q.select.iter().enumerate() {
+        match item {
+            SelectItem::Star => {
+                for c in visible {
+                    charge(size_of::<String>() + c.len(), 1)?;
+                    out_cols.push(c.clone());
+                }
+            }
+            SelectItem::TableStar(qual) => {
+                if qual == base_qual || qual == &q.table {
+                    for c in visible {
+                        charge(size_of::<String>() + c.len(), 1)?;
+                        out_cols.push(c.clone());
+                    }
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| match expr {
+                    Expr::Col(c) => c.name.clone(),
+                    _ => format!("col_{i}"),
+                });
+                charge(size_of::<String>() + name.len(), 1)?;
+                out_cols.push(name);
+            }
+            SelectItem::Nested(_) => {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "unsupported nested projection".to_owned(),
+                });
+            }
+        }
+    }
+
+    let off = q.offset.unwrap_or_default();
+    let early_stop = if !q.distinct && q.order_by.is_empty() {
+        q.limit.map(|lim| off.saturating_add(lim))
+    } else {
+        None
+    };
+
+    let mut kept: Vec<usize> =
+        Vec::with_capacity(early_stop.map_or(rows.len(), |n| n.min(rows.len())));
+    for (idx, r) in rows.iter().enumerate() {
+        if let Some(filter) = &q.filter {
+            charge(0, 1)?;
+            let prow = PositionalRow {
+                values: &r.values,
+                table: &q.table,
+                alias: q.alias.as_deref(),
+                col_index: &col_index,
+            };
+            if !super::is_truthy(&crate::eval::eval_expr_with_lookup(filter, prow, params)?) {
+                continue;
+            }
+        }
+        kept.push(idx);
+        if let Some(stop) = early_stop
+            && kept.len() >= stop
+        {
+            break;
+        }
+    }
+
+    if !q.order_by.is_empty() && kept.len() > 1 {
+        let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(kept.len());
+        for idx in kept {
+            let prow = PositionalRow {
+                values: &rows[idx].values,
+                table: &q.table,
+                alias: q.alias.as_deref(),
+                col_index: &col_index,
+            };
+            let mut keys = Vec::with_capacity(q.order_by.len());
+            let mut key_bytes = 32usize;
+            for item in &q.order_by {
+                let v = crate::eval::eval_expr_with_lookup(&item.expr, prow, params)?;
+                key_bytes += heap_bytes(&v) + 24;
+                keys.push(v);
+            }
+            charge(key_bytes, 1)?;
+            keyed.push((keys, idx));
+        }
+        if !q.distinct
+            && let Some(lim) = q.limit
+        {
+            let need = off.saturating_add(lim);
+            if need == 0 {
+                return Ok(QueryResult::Rows {
+                    columns: out_cols,
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    affected: 0,
+                    last_insert_id: None,
+                });
+            }
+            if need < keyed.len() {
+                keyed.select_nth_unstable_by(need, |a, b| compare_keys(&a.0, &b.0, &q.order_by));
+                keyed.truncate(need);
+            }
+        }
+        keyed.sort_by(|a, b| compare_keys(&a.0, &b.0, &q.order_by));
+        kept = keyed.into_iter().map(|(_, idx)| idx).collect();
+    }
+
+    if !q.distinct {
+        let start = off.min(kept.len());
+        if start > 0 {
+            kept.drain(..start);
+        }
+        if let Some(lim) = q.limit {
+            kept.truncate(lim);
+        }
+    }
+
+    let mut projected = Vec::with_capacity(kept.len());
+    for idx in kept {
+        let r = &rows[idx];
+        let prow = PositionalRow {
+            values: &r.values,
+            table: &q.table,
+            alias: q.alias.as_deref(),
+            col_index: &col_index,
+        };
+        let mut vals = Vec::with_capacity(out_cols.len());
+        for item in &q.select {
+            match item {
+                SelectItem::Star => {
+                    for slot in 0..visible.len() {
+                        let v = r.values.get(slot).cloned().unwrap_or(Value::Null);
+                        charge(heap_bytes(&v), 1)?;
+                        vals.push(v);
+                    }
+                }
+                SelectItem::TableStar(qual) => {
+                    if qual == base_qual || qual == &q.table {
+                        for slot in 0..visible.len() {
+                            let v = r.values.get(slot).cloned().unwrap_or(Value::Null);
+                            charge(heap_bytes(&v), 1)?;
+                            vals.push(v);
+                        }
+                    }
+                }
+                SelectItem::Expr { expr, .. } => {
+                    let v = crate::eval::eval_expr_with_lookup(expr, prow, params)?;
+                    vals.push(v);
+                }
+                SelectItem::Nested(_) => unreachable!(),
+            }
+        }
+        projected.push(Row { values: vals });
+    }
+
+    if q.distinct {
+        deduplicate(&mut projected, None)?;
+        let start = off.min(projected.len());
+        if start > 0 {
+            projected.drain(..start);
+        }
+        if let Some(lim) = q.limit {
+            projected.truncate(lim);
+        }
+    }
+
+    Ok(QueryResult::Rows {
+        columns: out_cols,
+        rows: projected,
+        next_cursor: None,
+        affected: 0,
+        last_insert_id: None,
+    })
+}
+
+fn is_flattenable_cte_query(q: &GetQuery) -> bool {
+    q.ctes.is_empty()
+        && q.set_ops.is_empty()
+        && q.derived.is_none()
+        && q.table_func.is_none()
+        && q.group_by.is_empty()
+        && q.having.is_none()
+        && !has_aggregates(&q.select)
+        && !has_window_functions(&q.select)
+        && !q.distinct
+        && q.limit.is_none()
+        && q.limit_expr.is_none()
+        && q.offset.is_none()
+        && q.offset_expr.is_none()
+        && q.near.is_none()
+        && q.after.is_none()
+        && !q.for_update
+        && q.select.iter().all(|item| match item {
+            SelectItem::Nested(_) => false,
+            SelectItem::Expr { expr, .. } => !expr_has_nondeterministic(expr),
+            SelectItem::Star | SelectItem::TableStar(_) => true,
+        })
+}
+
+fn expr_has_nondeterministic(expr: &Expr) -> bool {
+    match expr {
+        Expr::FuncCall { name, args, .. } => {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "random" | "randomblob" | "uuid" | "uuid7"
+            ) || args.iter().any(expr_has_nondeterministic)
+        }
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_has_nondeterministic(e)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_nondeterministic(left) || expr_has_nondeterministic(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_nondeterministic(expr) || list.iter().any(expr_has_nondeterministic)
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_has_nondeterministic(c) || expr_has_nondeterministic(v))
+                || else_expr.as_deref().is_some_and(expr_has_nondeterministic)
+        }
+        _ => false,
+    }
+}
+
+fn count_query_table_refs(q: &GetQuery, target: &str) -> usize {
+    let mut n = 0usize;
+    if q.derived.is_none() && q.table_func.is_none() && q.table == target {
+        n += 1;
+    }
+    if let Some(d) = &q.derived {
+        n += count_query_table_refs(&d.query, target);
+    }
+    for j in &q.joins {
+        if let Some(sub) = &j.subquery {
+            n += count_query_table_refs(sub, target);
+        } else if j.table_func.is_none() && j.table == target {
+            n += 1;
+        }
+        n += count_expr_table_refs(&j.on, target);
+    }
+    if let Some(f) = &q.filter {
+        n += count_expr_table_refs(f, target);
+    }
+    if let Some(h) = &q.having {
+        n += count_expr_table_refs(h, target);
+    }
+    for g in &q.group_by {
+        n += count_expr_table_refs(g, target);
+    }
+    for o in &q.order_by {
+        n += count_expr_table_refs(&o.expr, target);
+    }
+    for item in &q.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            n += count_expr_table_refs(expr, target);
+        }
+    }
+    for c in &q.ctes {
+        n += count_query_table_refs(&c.query, target);
+    }
+    for b in &q.set_ops {
+        n += count_query_table_refs(&b.query, target);
+    }
+    n
+}
+
+fn count_expr_table_refs(expr: &Expr, target: &str) -> usize {
+    match expr {
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            count_expr_table_refs(e, target)
+        }
+        Expr::Binary { left, right, .. } => {
+            count_expr_table_refs(left, target) + count_expr_table_refs(right, target)
+        }
+        Expr::InList { expr, list, .. } => {
+            count_expr_table_refs(expr, target)
+                + list
+                    .iter()
+                    .map(|e| count_expr_table_refs(e, target))
+                    .sum::<usize>()
+        }
+        Expr::FuncCall { args, .. } => args.iter().map(|a| count_expr_table_refs(a, target)).sum(),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .map(|(c, v)| count_expr_table_refs(c, target) + count_expr_table_refs(v, target))
+                .sum::<usize>()
+                + else_expr
+                    .as_deref()
+                    .map_or(0, |e| count_expr_table_refs(e, target))
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            count_expr_table_refs(agg, target) + count_expr_table_refs(filter, target)
+        }
+        Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            count_query_table_refs(sub, target)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            count_expr_table_refs(expr, target) + count_query_table_refs(subquery, target)
+        }
+        _ => 0,
+    }
+}
+
+fn qualify_unqualified_table_cols(
+    expr: &mut Expr,
+    tbl: &hpql_core::TableDef,
+    base_qual: &str,
+    in_subquery: bool,
+) {
+    match expr {
+        Expr::Col(c)
+            if c.qualifier.is_none()
+                && !in_subquery
+                && (tbl.columns.iter().any(|col| col.name == c.name)
+                    || (hpql_core::is_rowid_alias(&c.name)
+                        && tbl.rowid_column_name().is_some())) =>
+        {
+            c.qualifier = Some(base_qual.to_owned());
+        }
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            qualify_unqualified_table_cols(e, tbl, base_qual, in_subquery);
+        }
+        Expr::Binary { left, right, .. } => {
+            qualify_unqualified_table_cols(left, tbl, base_qual, in_subquery);
+            qualify_unqualified_table_cols(right, tbl, base_qual, in_subquery);
+        }
+        Expr::InList { expr, list, .. } => {
+            qualify_unqualified_table_cols(expr, tbl, base_qual, in_subquery);
+            for item in list {
+                qualify_unqualified_table_cols(item, tbl, base_qual, in_subquery);
+            }
+        }
+        Expr::FuncCall { args, .. } => {
+            for a in args {
+                qualify_unqualified_table_cols(a, tbl, base_qual, in_subquery);
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (c, v) in branches {
+                qualify_unqualified_table_cols(c, tbl, base_qual, in_subquery);
+                qualify_unqualified_table_cols(v, tbl, base_qual, in_subquery);
+            }
+            if let Some(e) = else_expr {
+                qualify_unqualified_table_cols(e, tbl, base_qual, in_subquery);
+            }
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            qualify_unqualified_table_cols(agg, tbl, base_qual, in_subquery);
+            qualify_unqualified_table_cols(filter, tbl, base_qual, in_subquery);
+        }
+        _ => {}
+    }
+}
+
+fn collect_query_qualifiers(q: &GetQuery) -> Vec<String> {
+    let mut out = Vec::with_capacity(2 + q.joins.len() * 2);
+    let bq = q.alias.as_deref().unwrap_or(&q.table);
+    out.push(bq.to_owned());
+    if q.alias.is_none() {
+        out.push(q.table.clone());
+    }
+    for j in &q.joins {
+        let jq = j.alias.as_deref().unwrap_or(&j.table);
+        out.push(jq.to_owned());
+        if j.alias.is_none() {
+            out.push(j.table.clone());
+        }
+    }
+    out
+}
+
+fn collect_referenced_qualifiers_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Col(c) => {
+            if let Some(q) = &c.qualifier {
+                out.insert(q.clone());
+            }
+        }
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            collect_referenced_qualifiers_in_expr(e, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_referenced_qualifiers_in_expr(left, out);
+            collect_referenced_qualifiers_in_expr(right, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_referenced_qualifiers_in_expr(expr, out);
+            for item in list {
+                collect_referenced_qualifiers_in_expr(item, out);
+            }
+        }
+        Expr::FuncCall { args, .. } => {
+            for a in args {
+                collect_referenced_qualifiers_in_expr(a, out);
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (c, v) in branches {
+                collect_referenced_qualifiers_in_expr(c, out);
+                collect_referenced_qualifiers_in_expr(v, out);
+            }
+            if let Some(e) = else_expr {
+                collect_referenced_qualifiers_in_expr(e, out);
+            }
+        }
+        Expr::GroupConcat(gc) => {
+            collect_referenced_qualifiers_in_expr(&gc.value, out);
+            collect_referenced_qualifiers_in_expr(&gc.separator, out);
+            for o in &gc.order_by {
+                collect_referenced_qualifiers_in_expr(&o.expr, out);
+            }
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            collect_referenced_qualifiers_in_expr(agg, out);
+            collect_referenced_qualifiers_in_expr(filter, out);
+        }
+        Expr::Window { func, over } => {
+            collect_referenced_qualifiers_in_expr(func, out);
+            for p in &over.partition_by {
+                collect_referenced_qualifiers_in_expr(p, out);
+            }
+            for o in &over.order_by {
+                collect_referenced_qualifiers_in_expr(&o.expr, out);
+            }
+        }
+        Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            collect_referenced_qualifiers_in_query(sub, out);
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            collect_referenced_qualifiers_in_expr(expr, out);
+            collect_referenced_qualifiers_in_query(subquery, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_referenced_qualifiers_in_query(q: &GetQuery, out: &mut HashSet<String>) {
+    if let Some(f) = &q.filter {
+        collect_referenced_qualifiers_in_expr(f, out);
+    }
+    if let Some(h) = &q.having {
+        collect_referenced_qualifiers_in_expr(h, out);
+    }
+    for g in &q.group_by {
+        collect_referenced_qualifiers_in_expr(g, out);
+    }
+    for o in &q.order_by {
+        collect_referenced_qualifiers_in_expr(&o.expr, out);
+    }
+    for j in &q.joins {
+        collect_referenced_qualifiers_in_expr(&j.on, out);
+    }
+    for item in &q.select {
+        match item {
+            SelectItem::Expr { expr, .. } => collect_referenced_qualifiers_in_expr(expr, out),
+            SelectItem::TableStar(qual) => {
+                out.insert(qual.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn inline_cte_in_query_tree(
+    consumer: &mut GetQuery,
+    cte_name: &str,
+    cte_query: &GetQuery,
+    col_map: &[(String, Expr)],
+    outer_row: Option<&RowMap>,
+) -> bool {
+    let mut changed = false;
+    // Do not cross into a nested WITH that shadows `cte_name`.
+    if consumer.ctes.iter().any(|c| c.name == cte_name) {
+        return false;
+    }
+    if let Some(d) = &mut consumer.derived
+        && inline_cte_in_query_tree(&mut d.query, cte_name, cte_query, col_map, outer_row)
+    {
+        changed = true;
+    }
+    for j in &mut consumer.joins {
+        if let Some(sub) = &mut j.subquery
+            && inline_cte_in_query_tree(sub, cte_name, cte_query, col_map, outer_row)
+        {
+            changed = true;
+        }
+        if inline_cte_in_expr_subqueries(&mut j.on, cte_name, cte_query, col_map, outer_row) {
+            changed = true;
+        }
+    }
+    if let Some(f) = &mut consumer.filter
+        && inline_cte_in_expr_subqueries(f, cte_name, cte_query, col_map, outer_row)
+    {
+        changed = true;
+    }
+    if let Some(h) = &mut consumer.having
+        && inline_cte_in_expr_subqueries(h, cte_name, cte_query, col_map, outer_row)
+    {
+        changed = true;
+    }
+    for g in &mut consumer.group_by {
+        if inline_cte_in_expr_subqueries(g, cte_name, cte_query, col_map, outer_row) {
+            changed = true;
+        }
+    }
+    for o in &mut consumer.order_by {
+        if inline_cte_in_expr_subqueries(&mut o.expr, cte_name, cte_query, col_map, outer_row) {
+            changed = true;
+        }
+    }
+    for item in &mut consumer.select {
+        if let SelectItem::Expr { expr, .. } = item
+            && inline_cte_in_expr_subqueries(expr, cte_name, cte_query, col_map, outer_row)
+        {
+            changed = true;
+        }
+    }
+    for b in &mut consumer.set_ops {
+        if inline_cte_in_query_tree(&mut b.query, cte_name, cte_query, col_map, outer_row) {
+            changed = true;
+        }
+    }
+    if try_inline_cte_into_base(consumer, cte_name, cte_query, col_map, outer_row) {
+        changed = true;
+    }
+    changed
+}
+
+fn inline_cte_in_expr_subqueries(
+    expr: &mut Expr,
+    cte_name: &str,
+    cte_query: &GetQuery,
+    col_map: &[(String, Expr)],
+    outer_row: Option<&RowMap>,
+) -> bool {
+    match expr {
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            inline_cte_in_expr_subqueries(e, cte_name, cte_query, col_map, outer_row)
+        }
+        Expr::Binary { left, right, .. } => {
+            let a = inline_cte_in_expr_subqueries(left, cte_name, cte_query, col_map, outer_row);
+            let b = inline_cte_in_expr_subqueries(right, cte_name, cte_query, col_map, outer_row);
+            a || b
+        }
+        Expr::InList { expr, list, .. } => {
+            let mut changed =
+                inline_cte_in_expr_subqueries(expr, cte_name, cte_query, col_map, outer_row);
+            for item in list {
+                changed |=
+                    inline_cte_in_expr_subqueries(item, cte_name, cte_query, col_map, outer_row);
+            }
+            changed
+        }
+        Expr::FuncCall { args, .. } => {
+            let mut changed = false;
+            for a in args {
+                changed |=
+                    inline_cte_in_expr_subqueries(a, cte_name, cte_query, col_map, outer_row);
+            }
+            changed
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            let mut changed = false;
+            for (c, v) in branches {
+                changed |=
+                    inline_cte_in_expr_subqueries(c, cte_name, cte_query, col_map, outer_row);
+                changed |=
+                    inline_cte_in_expr_subqueries(v, cte_name, cte_query, col_map, outer_row);
+            }
+            if let Some(e) = else_expr {
+                changed |=
+                    inline_cte_in_expr_subqueries(e, cte_name, cte_query, col_map, outer_row);
+            }
+            changed
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            let a = inline_cte_in_expr_subqueries(agg, cte_name, cte_query, col_map, outer_row);
+            let b = inline_cte_in_expr_subqueries(filter, cte_name, cte_query, col_map, outer_row);
+            a || b
+        }
+        Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            inline_cte_in_query_tree(sub, cte_name, cte_query, col_map, outer_row)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            let a = inline_cte_in_expr_subqueries(expr, cte_name, cte_query, col_map, outer_row);
+            let b = inline_cte_in_query_tree(subquery, cte_name, cte_query, col_map, outer_row);
+            a || b
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_inline_cte_into_base(
+    consumer: &mut GetQuery,
+    cte_name: &str,
+    cte_query: &GetQuery,
+    col_map: &[(String, Expr)],
+    outer_row: Option<&RowMap>,
+) -> bool {
+    if consumer.derived.is_some()
+        || consumer.table_func.is_some()
+        || consumer.table != cte_name
+        || consumer.index_hint.is_some()
+    {
+        return false;
+    }
+    let consumer_qual = consumer
+        .alias
+        .as_deref()
+        .unwrap_or(&consumer.table)
+        .to_owned();
+    let consumer_unaliased_name = if consumer.alias.is_some() {
+        ""
+    } else {
+        cte_name
+    };
+    let cte_quals = collect_query_qualifiers(cte_query);
+
+    // Ensure CTE's internal table/join qualifiers don't collide with outer joins or outer scope.
+    for j in &consumer.joins {
+        let jq = j.alias.as_deref().unwrap_or(&j.table);
+        if cte_quals
+            .iter()
+            .any(|cq| cq == jq || (j.alias.is_none() && cq == &j.table))
+        {
+            return false;
+        }
+    }
+    let mut ref_quals = HashSet::new();
+    collect_referenced_qualifiers_in_query(consumer, &mut ref_quals);
+    for rq in &ref_quals {
+        if rq == &consumer_qual
+            || (!consumer_unaliased_name.is_empty() && rq == consumer_unaliased_name)
+        {
+            continue;
+        }
+        if cte_quals.iter().any(|cq| cq == rq) {
+            return false;
+        }
+    }
+    if let Some(outer) = outer_row {
+        for cq in &cte_quals {
+            let prefix = format!("{cq}.");
+            if outer.keys().any(|k| k.starts_with(&prefix)) {
+                return false;
+            }
+        }
+    }
+    // If consumer has joins and references unqualified columns that might come from joins,
+    // keep flattening conservative unless consumer has no joins.
+    if !consumer.joins.is_empty() && consumer_has_unqualified_col_in_map(consumer, col_map) {
+        return false;
+    }
+
+    let lookup_map: HashMap<&str, &Expr> = col_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+
+    // Detect SELECT aliases in `consumer` that shadow a CTE column with a different expression
+    // so `ORDER BY <alias>` stays bound to the consumer alias.
+    let mut order_shadowed: HashSet<String> = HashSet::new();
+    for item in &consumer.select {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(a),
+        } = item
+            && lookup_map.contains_key(a.as_str())
+        {
+            let same_col = matches!(expr, Expr::Col(c) if c.name == *a);
+            if !same_col {
+                order_shadowed.insert(a.clone());
+            }
+        }
+    }
+
+    let mut new_select = Vec::with_capacity(consumer.select.len() + col_map.len());
+    for item in &consumer.select {
+        match item {
+            SelectItem::Star => {
+                for (name, mapped) in col_map {
+                    new_select.push(SelectItem::Expr {
+                        expr: mapped.clone(),
+                        alias: Some(name.clone()),
+                    });
+                }
+                for j in &consumer.joins {
+                    let jq = j.alias.as_deref().unwrap_or(&j.table);
+                    new_select.push(SelectItem::TableStar(jq.to_owned()));
+                }
+            }
+            SelectItem::TableStar(qual)
+                if qual == &consumer_qual
+                    || (!consumer_unaliased_name.is_empty() && qual == consumer_unaliased_name) =>
+            {
+                for (name, mapped) in col_map {
+                    new_select.push(SelectItem::Expr {
+                        expr: mapped.clone(),
+                        alias: Some(name.clone()),
+                    });
+                }
+            }
+            SelectItem::TableStar(other) => {
+                new_select.push(SelectItem::TableStar(other.clone()));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let orig_col_name = alias
+                    .is_none()
+                    .then(|| match expr {
+                        Expr::Col(c) => Some(c.name.clone()),
+                        _ => None,
+                    })
+                    .flatten();
+                let new_expr = substitute_cte_expr(
+                    expr,
+                    &consumer_qual,
+                    consumer_unaliased_name,
+                    &lookup_map,
+                    None,
+                    false,
+                );
+                let effective_alias = if alias.is_some() {
+                    alias.clone()
+                } else if let Some(orig) = orig_col_name {
+                    let preserves_name = matches!(&new_expr, Expr::Col(c) if c.name == orig);
+                    if preserves_name { None } else { Some(orig) }
+                } else {
+                    None
+                };
+                new_select.push(SelectItem::Expr {
+                    expr: new_expr,
+                    alias: effective_alias,
+                });
+            }
+            SelectItem::Nested(_) => return false,
+        }
+    }
+    consumer.select = new_select;
+
+    if let Some(f) = &consumer.filter {
+        let sub_f = substitute_cte_expr(
+            f,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+        consumer.filter = Some(match &cte_query.filter {
+            Some(cf) => Expr::Binary {
+                left: Box::new(cf.clone()),
+                op: BinOp::And,
+                right: Box::new(sub_f),
+            },
+            None => sub_f,
+        });
+    } else if let Some(cf) = &cte_query.filter {
+        consumer.filter = Some(cf.clone());
+    }
+
+    for g in &mut consumer.group_by {
+        *g = substitute_cte_expr(
+            g,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+    }
+    if let Some(h) = &mut consumer.having {
+        *h = substitute_cte_expr(
+            h,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+    }
+    for o in &mut consumer.order_by {
+        o.expr = substitute_cte_expr(
+            &o.expr,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            Some(&order_shadowed),
+            false,
+        );
+    }
+    if consumer.order_by.is_empty() && !cte_query.order_by.is_empty() {
+        consumer.order_by.clone_from(&cte_query.order_by);
+    }
+    if let Some(le) = &mut consumer.limit_expr {
+        *le = substitute_cte_expr(
+            le,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+    }
+    if let Some(oe) = &mut consumer.offset_expr {
+        *oe = substitute_cte_expr(
+            oe,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+    }
+    for j in &mut consumer.joins {
+        j.on = substitute_cte_expr(
+            &j.on,
+            &consumer_qual,
+            consumer_unaliased_name,
+            &lookup_map,
+            None,
+            false,
+        );
+    }
+
+    consumer.table.clone_from(&cte_query.table);
+    consumer.alias.clone_from(&cte_query.alias);
+    consumer.index_hint.clone_from(&cte_query.index_hint);
+    consumer.allow_scan |= cte_query.allow_scan;
+    if !cte_query.joins.is_empty() {
+        let mut combined_joins = cte_query.joins.clone();
+        combined_joins.append(&mut consumer.joins);
+        consumer.joins = combined_joins;
+    }
+    true
+}
+
+fn consumer_has_unqualified_col_in_map(q: &GetQuery, col_map: &[(String, Expr)]) -> bool {
+    let check_expr = |e: &Expr| expr_has_unqualified_in_map(e, col_map);
+    q.filter.as_ref().is_some_and(check_expr)
+        || q.having.as_ref().is_some_and(check_expr)
+        || q.group_by.iter().any(check_expr)
+        || q.order_by.iter().any(|o| check_expr(&o.expr))
+        || q.joins.iter().any(|j| check_expr(&j.on))
+        || q.select.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => check_expr(expr),
+            _ => false,
+        })
+}
+
+fn expr_has_unqualified_in_map(expr: &Expr, col_map: &[(String, Expr)]) -> bool {
+    match expr {
+        Expr::Col(c) => c.qualifier.is_none() && col_map.iter().any(|(k, _)| k == &c.name),
+        Expr::Not(e) | Expr::IsNull { expr: e, .. } | Expr::Collate { expr: e, .. } => {
+            expr_has_unqualified_in_map(e, col_map)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_unqualified_in_map(left, col_map)
+                || expr_has_unqualified_in_map(right, col_map)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_unqualified_in_map(expr, col_map)
+                || list.iter().any(|e| expr_has_unqualified_in_map(e, col_map))
+        }
+        Expr::FuncCall { args, .. } => args.iter().any(|a| expr_has_unqualified_in_map(a, col_map)),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches.iter().any(|(c, v)| {
+                expr_has_unqualified_in_map(c, col_map) || expr_has_unqualified_in_map(v, col_map)
+            }) || else_expr
+                .as_deref()
+                .is_some_and(|e| expr_has_unqualified_in_map(e, col_map))
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            expr_has_unqualified_in_map(agg, col_map)
+                || expr_has_unqualified_in_map(filter, col_map)
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn substitute_cte_expr(
+    expr: &Expr,
+    consumer_qual: &str,
+    consumer_unaliased: &str,
+    col_map: &HashMap<&str, &Expr>,
+    shadowed_unqual: Option<&HashSet<String>>,
+    in_subquery: bool,
+) -> Expr {
+    match expr {
+        Expr::Col(c) => {
+            let matches_consumer = match c.qualifier.as_deref() {
+                Some(q) => {
+                    q == consumer_qual
+                        || (!consumer_unaliased.is_empty() && q == consumer_unaliased)
+                }
+                None => !in_subquery && shadowed_unqual.is_none_or(|s| !s.contains(&c.name)),
+            };
+            if matches_consumer && let Some(&replacement) = col_map.get(c.name.as_str()) {
+                return replacement.clone();
+            }
+            expr.clone()
+        }
+        Expr::Not(inner) => Expr::Not(Box::new(substitute_cte_expr(
+            inner,
+            consumer_qual,
+            consumer_unaliased,
+            col_map,
+            shadowed_unqual,
+            in_subquery,
+        ))),
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => Expr::IsNull {
+            expr: Box::new(substitute_cte_expr(
+                inner,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            negated: *negated,
+        },
+        Expr::Collate {
+            expr: inner,
+            nocase,
+        } => Expr::Collate {
+            expr: Box::new(substitute_cte_expr(
+                inner,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            nocase: *nocase,
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(substitute_cte_expr(
+                left,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            op: *op,
+            right: Box::new(substitute_cte_expr(
+                right,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+        },
+        Expr::InList {
+            expr: lhs,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(substitute_cte_expr(
+                lhs,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            list: list
+                .iter()
+                .map(|item| {
+                    substitute_cte_expr(
+                        item,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    )
+                })
+                .collect(),
+            negated: *negated,
+        },
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => Expr::FuncCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| {
+                    substitute_cte_expr(
+                        a,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    )
+                })
+                .collect(),
+        },
+        Expr::Case {
+            branches,
+            else_expr,
+        } => Expr::Case {
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_cte_expr(
+                            c,
+                            consumer_qual,
+                            consumer_unaliased,
+                            col_map,
+                            shadowed_unqual,
+                            in_subquery,
+                        ),
+                        substitute_cte_expr(
+                            v,
+                            consumer_qual,
+                            consumer_unaliased,
+                            col_map,
+                            shadowed_unqual,
+                            in_subquery,
+                        ),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr.as_deref().map(|e| {
+                Box::new(substitute_cte_expr(
+                    e,
+                    consumer_qual,
+                    consumer_unaliased,
+                    col_map,
+                    shadowed_unqual,
+                    in_subquery,
+                ))
+            }),
+        },
+        Expr::GroupConcat(gc) => Expr::GroupConcat(Box::new(hpql_lang::ast::GroupConcat {
+            distinct: gc.distinct,
+            value: substitute_cte_expr(
+                &gc.value,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            ),
+            order_by: gc
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_cte_expr(
+                        &o.expr,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    ),
+                    order: o.order,
+                })
+                .collect(),
+            separator: substitute_cte_expr(
+                &gc.separator,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            ),
+        })),
+        Expr::FilteredAgg { agg, filter } => Expr::FilteredAgg {
+            agg: Box::new(substitute_cte_expr(
+                agg,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            filter: Box::new(substitute_cte_expr(
+                filter,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+        },
+        Expr::Window { func, over } => Expr::Window {
+            func: Box::new(substitute_cte_expr(
+                func,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            over: hpql_lang::ast::WindowSpec {
+                partition_by: over
+                    .partition_by
+                    .iter()
+                    .map(|p| {
+                        substitute_cte_expr(
+                            p,
+                            consumer_qual,
+                            consumer_unaliased,
+                            col_map,
+                            shadowed_unqual,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+                order_by: over
+                    .order_by
+                    .iter()
+                    .map(|o| OrderItem {
+                        expr: substitute_cte_expr(
+                            &o.expr,
+                            consumer_qual,
+                            consumer_unaliased,
+                            col_map,
+                            shadowed_unqual,
+                            in_subquery,
+                        ),
+                        order: o.order,
+                    })
+                    .collect(),
+                frame: over.frame,
+            },
+        },
+        Expr::ScalarSubquery(sub) => Expr::ScalarSubquery(Box::new(substitute_cte_in_subquery(
+            sub,
+            consumer_qual,
+            consumer_unaliased,
+            col_map,
+        ))),
+        Expr::ExistsSubquery { subquery, negated } => Expr::ExistsSubquery {
+            subquery: Box::new(substitute_cte_in_subquery(
+                subquery,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+            )),
+            negated: *negated,
+        },
+        Expr::InSubquery {
+            expr: lhs,
+            subquery,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(substitute_cte_expr(
+                lhs,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+                shadowed_unqual,
+                in_subquery,
+            )),
+            subquery: Box::new(substitute_cte_in_subquery(
+                subquery,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+            )),
+            negated: *negated,
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn substitute_cte_in_subquery(
+    sub: &GetQuery,
+    consumer_qual: &str,
+    consumer_unaliased: &str,
+    col_map: &HashMap<&str, &Expr>,
+) -> GetQuery {
+    let sub_quals = collect_query_qualifiers(sub);
+    if sub_quals.iter().any(|sq| {
+        sq == consumer_qual || (!consumer_unaliased.is_empty() && sq == consumer_unaliased)
+    }) {
+        return sub.clone();
+    }
+    let mut out = sub.clone();
+    if let Some(f) = &mut out.filter {
+        *f = substitute_cte_expr(f, consumer_qual, consumer_unaliased, col_map, None, true);
+    }
+    if let Some(h) = &mut out.having {
+        *h = substitute_cte_expr(h, consumer_qual, consumer_unaliased, col_map, None, true);
+    }
+    for g in &mut out.group_by {
+        *g = substitute_cte_expr(g, consumer_qual, consumer_unaliased, col_map, None, true);
+    }
+    for o in &mut out.order_by {
+        o.expr = substitute_cte_expr(
+            &o.expr,
+            consumer_qual,
+            consumer_unaliased,
+            col_map,
+            None,
+            true,
+        );
+    }
+    for j in &mut out.joins {
+        j.on = substitute_cte_expr(
+            &j.on,
+            consumer_qual,
+            consumer_unaliased,
+            col_map,
+            None,
+            true,
+        );
+    }
+    for item in &mut out.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            *expr =
+                substitute_cte_expr(expr, consumer_qual, consumer_unaliased, col_map, None, true);
+        }
+    }
+    out
 }

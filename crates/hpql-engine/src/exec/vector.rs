@@ -104,6 +104,7 @@ fn needs_distance(e: &Expr) -> bool {
         Expr::Binary { left, right, .. } => needs_distance(left) || needs_distance(right),
         Expr::InList { expr, list, .. } => needs_distance(expr) || list.iter().any(needs_distance),
         Expr::GroupConcat(group) => group.expressions().any(needs_distance),
+        Expr::FilteredAgg { agg, filter } => needs_distance(agg) || needs_distance(filter),
         Expr::FuncCall { args, .. } => args.iter().any(needs_distance),
         Expr::Case {
             branches,

@@ -611,6 +611,10 @@ impl Access<'_> {
                     self.expr_with_ctes(table, expr, ctes)?;
                 }
             }
+            Expr::FilteredAgg { agg, filter } => {
+                self.expr_with_ctes(table, agg, ctes)?;
+                self.expr_with_ctes(table, filter, ctes)?;
+            }
             Expr::FuncCall { args, .. } => {
                 for arg in args {
                     self.expr_with_ctes(table, arg, ctes)?;
@@ -649,6 +653,7 @@ fn expr_reads_columns(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_reads_columns)
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_reads_columns),
+        Expr::FilteredAgg { agg, filter } => expr_reads_columns(agg) || expr_reads_columns(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_reads_columns),
         _ => false,
     }

@@ -2103,4 +2103,236 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issue #51: resolves INDEXED BY sqlite_autoindex_<table>_<n> to PK and anonymous UNIQUE constraints', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+    db.executeSqlBatch(`
+      CREATE TABLE nodes (
+        node_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX nodes_thread_idx ON nodes (thread_id);
+      CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        tenant TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        UNIQUE (tenant, slug)
+      );
+      INSERT INTO nodes VALUES ('n1', 't1', '{"root":true}'), ('n2', 't1', '{"root":false}');
+      INSERT INTO runs VALUES ('r1', 't1', '{"rootNodeId":"n1"}');
+      INSERT INTO users VALUES (1, 'a@ex.com', 'ten', 's1'), (2, 'b@ex.com', 'ten', 's2');
+    `);
+
+    const q = `
+      SELECT payload_json FROM nodes
+      INDEXED BY sqlite_autoindex_nodes_1
+      WHERE thread_id = ?
+        AND node_id IN (
+          SELECT json_extract(payload_json, '$.rootNodeId')
+          FROM runs
+          WHERE thread_id = ? AND run_id = ?
+        )
+      ORDER BY node_id ASC
+    `;
+    const eqp = db
+      .querySql(`EXPLAIN QUERY PLAN ${q}`, ['t1', 't1', 'r1'])
+      .map((r) => r.detail)
+      .join('\n');
+    assert.match(eqp, /PK_MULTI_LOOKUP \(keys=1\)/);
+    assert.deepEqual(db.querySql(q, ['t1', 't1', 'r1']), [{ payload_json: '{"root":true}' }]);
+
+    const ps = db.prepareSql(q);
+    assert.deepEqual(ps.query(['t1', 't1', 'r1']), [{ payload_json: '{"root":true}' }]);
+
+    // INTEGER PRIMARY KEY table: _1 = inline UNIQUE (__uq_email), _2 = table UNIQUE (uq_users_1)
+    assert.deepEqual(
+      db.querySql("SELECT id FROM users INDEXED BY sqlite_autoindex_users_1 WHERE email = 'b@ex.com'"),
+      [{ id: 2 }]
+    );
+    assert.deepEqual(
+      db.querySql("SELECT id FROM users INDEXED BY sqlite_autoindex_users_2 WHERE tenant = 'ten' AND slug = 's1'"),
+      [{ id: 1 }]
+    );
+    assert.throws(
+      () => db.querySql('SELECT id FROM nodes INDEXED BY sqlite_autoindex_nodes_99'),
+      /no such index/i
+    );
+
+    db.close();
+  });
+
+  it('supports Issues #52-#56: NOT MATERIALIZED CTE flattening & LEFT JOIN streaming, aggregate FILTER (WHERE), MIN/MAX wrappers & WHERE scalar subquery folding, join empty-LHS/RHS pushdown/unique-PK reorder, and UPDATE untouched index skipping', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+    db.executeSqlBatch(`
+      CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY);
+      CREATE TABLE threads (
+        thread_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX threads_live_kind_idx ON threads ((json_extract(payload_json, '$.kind')), updated_at) WHERE deleted_at IS NULL;
+      CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX runs_thread_status_idx ON runs (thread_id, status);
+      CREATE TABLE messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX messages_thread_idx ON messages (thread_id);
+      CREATE TABLE items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        ordinal INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        inline_work_output INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX items_window_ordinal_idx ON items (thread_id, ordinal, turn_item_id, run_id, type, inline_work_output);
+      CREATE INDEX items_thread_type_idx ON items (thread_id, type, ordinal DESC);
+      CREATE INDEX items_active_run_idx ON items (thread_id, run_id, status, updated_at, turn_item_id) WHERE status IN ('pending', 'running', 'waiting');
+      INSERT INTO workspaces VALUES ('w1');
+    `);
+
+    const tx = db.beginTransaction();
+    for (let t = 0; t < 10; t++) {
+      tx.executeSql(
+        'INSERT INTO threads VALUES (?, ?, ?, NULL, ?)',
+        [`t${t}`, 'w1', `2026-01-${String(t + 1).padStart(2, '0')}`, JSON.stringify({ kind: 'chat' })]
+      );
+    }
+    for (let r = 0; r < 10; r++) {
+      tx.executeSql(
+        'INSERT INTO runs VALUES (?, ?, ?, ?)',
+        [`r${r}`, `t${r}`, r === 9 ? 'rolled_back' : r === 1 ? 'running' : 'completed', JSON.stringify({ userMessageId: `m${r}` })]
+      );
+      tx.executeSql(
+        'INSERT INTO messages VALUES (?, ?, ?)',
+        [`m${r}`, `t${r}`, JSON.stringify({ id: `m${r}`, ok: true })]
+      );
+    }
+    for (let i = 0; i < 300; i++) {
+      tx.executeSql(
+        'INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+        [
+          `ti-${String(i).padStart(4, '0')}`,
+          't1',
+          i % 10 === 9 ? 'r9' : 'r1',
+          i < 200 ? i : 1000000 + (i - 200),
+          i % 30 === 0 ? 'user_message' : i === 5 ? 'secret_request' : 'tool_call',
+          i === 5 ? 'waiting' : 'completed',
+          `2026-01-01T00:${String(i % 60).padStart(2, '0')}:00Z`,
+          JSON.stringify({ idx: i, pad: 'p'.repeat(512) }),
+        ]
+      );
+    }
+    tx.commit();
+
+    // #53: Aggregate FILTER (WHERE ...) + TOTAL()
+    const [pageMeta] = db.querySql(`
+      WITH filtered AS (SELECT thread_id, updated_at FROM threads WHERE deleted_at IS NULL),
+      page AS (SELECT thread_id, updated_at FROM filtered ORDER BY updated_at DESC LIMIT 3 OFFSET 2)
+      SELECT
+        COUNT(*) FILTER (WHERE updated_at > (SELECT MAX(updated_at) FROM page)) AS prev_c,
+        COUNT(*) FILTER (WHERE updated_at < (SELECT MIN(updated_at) FROM page)) AS next_c,
+        TOTAL(1) FILTER (WHERE 0) AS zero_total
+      FROM filtered
+    `);
+    assert.deepEqual(pageMeta, { prev_c: 2, next_c: 5, zero_total: 0 });
+
+    // #54: Wrapped MIN/MAX + folded WHERE scalar subqueries
+    const q54 = `
+      WITH bounds AS (SELECT 1000000 AS base)
+      SELECT COALESCE(MAX(ordinal) + 1, 0) AS next_ord
+      FROM items
+      WHERE thread_id = ?
+        AND ordinal BETWEEN (SELECT COALESCE(base, 0) FROM bounds)
+                        AND (SELECT COALESCE(base, 0) FROM bounds) + 999999
+    `;
+    const eqp54 = db.querySql(`EXPLAIN QUERY PLAN ${q54}`, ['t1']).map((r) => r.detail).join('\n');
+    assert.match(eqp54, /INDEX_RANGE_SCAN USING items_window_ordinal_idx/);
+    assert.match(eqp54, /STREAM MIN_MAX Desc/);
+    assert.deepEqual(db.querySql(q54, ['t1']), [{ next_ord: 1000100 }]);
+
+    // #55: getRunMessage unique RHS PK reorder + correlated CROSS JOIN empty-LHS / partial index RHS
+    const q55 = `
+      SELECT message.payload_json
+      FROM messages AS message
+      JOIN runs AS run ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+      WHERE run.thread_id = ? AND run.run_id = ? AND message.thread_id = ?
+    `;
+    const eqp55 = db.querySql(`EXPLAIN QUERY PLAN ${q55}`, ['t3', 'r3', 't3']).map((r) => r.detail).join('\n');
+    assert.match(eqp55, /REORDER INNER JOIN runs PK_LOOKUP -> messages/);
+    assert.deepEqual(db.querySql(q55, ['t3', 'r3', 't3']), [{ payload_json: '{"id":"m3","ok":true}' }]);
+
+    const secrets = db.querySql(`
+      SELECT t.thread_id, (
+        SELECT secret.turn_item_id
+        FROM runs r INDEXED BY runs_thread_status_idx
+        CROSS JOIN items secret INDEXED BY items_active_run_idx
+        WHERE r.thread_id = t.thread_id
+          AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+          AND secret.thread_id = t.thread_id AND secret.run_id = r.run_id
+          AND secret.status IN ('pending', 'running', 'waiting')
+          AND secret.type = 'secret_request' AND secret.status = 'waiting'
+        ORDER BY secret.updated_at DESC, secret.turn_item_id DESC
+        LIMIT 1
+      ) AS sec
+      FROM threads t
+      ORDER BY t.thread_id ASC
+    `);
+    assert.equal(secrets.find((r) => r.thread_id === 't1').sec, 'ti-0005');
+    assert.equal(secrets.find((r) => r.thread_id === 't0').sec, null);
+
+    // #56: UPDATE touching only updated_at skips untouched JSON expression index + preserves consistency
+    db.executeSql("UPDATE threads SET updated_at = '2026-09-09' WHERE thread_id = 't1'");
+    assert.equal(
+      db.queryOneSql("SELECT updated_at FROM threads WHERE json_extract(payload_json, '$.kind') = 'chat' AND thread_id = 't1'").updated_at,
+      '2026-09-09'
+    );
+
+    // #52: AS NOT MATERIALIZED CTE flattening + streaming LEFT JOIN + AS MATERIALIZED barrier
+    const q52 = `
+      WITH eligible_scan AS NOT MATERIALIZED (
+        SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type
+        FROM items AS item INDEXED BY items_window_ordinal_idx
+        LEFT JOIN runs AS run ON run.run_id = item.run_id
+        WHERE item.thread_id = 't1'
+          AND item.inline_work_output >= 0
+          AND (run.status IS NULL OR run.status <> 'rolled_back')
+      ), window_items AS NOT MATERIALIZED (
+        SELECT item_rowid, ordinal, turn_item_id, run_id, type FROM eligible_scan
+      )
+      SELECT item_rowid, ordinal, turn_item_id, run_id, type
+      FROM window_items
+      WHERE ordinal >= 0
+      ORDER BY ordinal DESC, turn_item_id DESC
+      LIMIT 10
+    `;
+    const eqp52 = db.querySql(`EXPLAIN QUERY PLAN ${q52}`).map((r) => r.detail).join('\n');
+    assert.match(eqp52, /INDEX_RANGE_SCAN USING items_window_ordinal_idx/);
+    assert.match(eqp52, /STREAM PAGE LEFT_PK_JOIN Desc/);
+    const rows52 = db.querySql(q52);
+    assert.equal(rows52.length, 10);
+    assert.equal(rows52[0].ordinal, 1000098);
+    assert.ok(rows52.every((r) => r.run_id !== 'r9'));
+
+    db.close();
+  });
 });

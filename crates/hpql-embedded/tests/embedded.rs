@@ -10698,3 +10698,1087 @@ fn issue50_push_uncorrelated_in_subquery_and_cartesian_index_multi_scan()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue51_sqlite_autoindex_indexed_by_pk_and_unique_constraints()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+
+    db.execute_sql_batch(
+        "CREATE TABLE orchestration_v2_projection_nodes (
+           node_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX nodes_thread_idx ON orchestration_v2_projection_nodes (thread_id);
+
+         CREATE TABLE orchestration_v2_projection_runs (
+           run_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX runs_thread_run_idx ON orchestration_v2_projection_runs (thread_id, run_id);
+
+         CREATE TABLE edges (
+           a TEXT NOT NULL,
+           b TEXT NOT NULL,
+           tag TEXT NOT NULL,
+           PRIMARY KEY (a, b)
+         );
+         CREATE INDEX edges_tag_idx ON edges (tag);
+
+         CREATE TABLE accounts (
+           id TEXT PRIMARY KEY,
+           email TEXT NOT NULL UNIQUE,
+           tenant_id TEXT NOT NULL,
+           slug TEXT NOT NULL,
+           UNIQUE (tenant_id, slug)
+         );
+         CREATE INDEX accounts_tenant_idx ON accounts (tenant_id);
+
+         CREATE TABLE int_accounts (
+           id INTEGER PRIMARY KEY,
+           email TEXT NOT NULL UNIQUE,
+           tenant_id TEXT NOT NULL,
+           slug TEXT NOT NULL,
+           UNIQUE (tenant_id, slug)
+         );
+         CREATE TABLE int_only (
+           id INTEGER PRIMARY KEY,
+           val TEXT NOT NULL
+         );
+
+         INSERT INTO orchestration_v2_projection_nodes VALUES
+           ('n1', 't1', '{\"kind\":\"root\"}'),
+           ('n2', 't1', '{\"kind\":\"child\"}'),
+           ('n3', 't2', '{\"kind\":\"other\"}');
+         INSERT INTO orchestration_v2_projection_runs VALUES
+           ('r1', 't1', '{\"rootNodeId\":\"n1\"}'),
+           ('r2', 't1', '{\"rootNodeId\":\"n_missing\"}');
+         INSERT INTO edges VALUES
+           ('a1', 'b1', 'hot'),
+           ('a1', 'b2', 'hot'),
+           ('a2', 'b1', 'cold');
+         INSERT INTO accounts VALUES
+           ('acc1', 'a@example.com', 'ten1', 'slug1'),
+           ('acc2', 'b@example.com', 'ten1', 'slug2');
+         INSERT INTO int_accounts VALUES
+           (1, 'a@example.com', 'ten1', 'slug1'),
+           (2, 'b@example.com', 'ten1', 'slug2');
+         INSERT INTO int_only VALUES (1, 'v1');",
+    )?;
+
+    let explain = |sql: &str,
+                   p: &std::collections::HashMap<String, Value>|
+     -> Result<String, Box<dyn std::error::Error>> {
+        Ok(db
+            .query_sql(&format!("EXPLAIN QUERY PLAN {sql}"), p)?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+
+    // 1. Exact T3 Code getTurnStartContext query with InSubquery pushdown + sqlite_autoindex_<table>_1
+    let q_turn = "SELECT payload_json FROM orchestration_v2_projection_nodes
+         INDEXED BY sqlite_autoindex_orchestration_v2_projection_nodes_1
+         WHERE thread_id = ?
+           AND node_id IN (
+             SELECT json_extract(payload_json, '$.rootNodeId')
+             FROM orchestration_v2_projection_runs
+             WHERE thread_id = ? AND run_id = ?
+           )
+         ORDER BY node_id ASC";
+    let turn_params = params! { "1" => "t1", "2" => "t1", "3" => "r1" };
+    let eqp_turn = explain(q_turn, &turn_params)?;
+    assert!(
+        eqp_turn.contains("PK_MULTI_LOOKUP (keys=1)"),
+        "expected PK_MULTI_LOOKUP (keys=1), got: {eqp_turn}"
+    );
+    let turn_rows = db.query_sql(q_turn, &turn_params)?;
+    assert_eq!(turn_rows.len(), 1);
+    assert_eq!(
+        turn_rows.first().unwrap().get::<String>("payload_json")?,
+        r#"{"kind":"root"}"#
+    );
+
+    // Same query via PreparedSql
+    let ps_turn = db.prepare_sql(q_turn)?;
+    let ps_rows = db.query_prepared_sql(&ps_turn, &turn_params)?;
+    assert_eq!(ps_rows.len(), 1);
+    assert_eq!(
+        ps_rows.first().unwrap().get::<String>("payload_json")?,
+        r#"{"kind":"root"}"#
+    );
+
+    // Empty subquery with sqlite_autoindex_<table>_1 returns 0 rows cleanly
+    let empty_turn = db.query_sql(
+        q_turn,
+        &params! { "1" => "t1", "2" => "t1", "3" => "r_nonexistent" },
+    )?;
+    assert!(empty_turn.is_empty());
+
+    // 2. PK_LOOKUP, PK_MULTI_LOOKUP, PK_RANGE_SCAN, PK FullScan suppression, case-insensitive, and MIN/MAX
+    assert!(
+        explain(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes
+             INDEXED BY sqlite_autoindex_orchestration_v2_projection_nodes_1
+             WHERE thread_id = 't1' AND node_id = 'n1'",
+            &params! {},
+        )?
+        .contains("PK_LOOKUP")
+    );
+    assert!(
+        explain(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes
+             INDEXED BY SQLITE_AUTOINDEX_ORCHESTRATION_V2_PROJECTION_NODES_1
+             WHERE thread_id = 't1' AND node_id > 'n1'",
+            &params! {},
+        )?
+        .contains("PK_RANGE_SCAN")
+    );
+    assert!(
+        explain(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes
+             INDEXED BY sqlite_autoindex_orchestration_v2_projection_nodes_1
+             WHERE thread_id = 't1'",
+            &params! {},
+        )?
+        .contains("FULL_SCAN")
+    );
+    assert!(
+        explain(
+            "SELECT MAX(node_id) AS m FROM orchestration_v2_projection_nodes
+             INDEXED BY sqlite_autoindex_orchestration_v2_projection_nodes_1",
+            &params! {},
+        )?
+        .contains("TABLE_MIN_MAX")
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(node_id) AS m FROM orchestration_v2_projection_nodes
+             INDEXED BY sqlite_autoindex_orchestration_v2_projection_nodes_1",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("m")?,
+        "n3"
+    );
+
+    // 3. Composite PK: sqlite_autoindex_edges_1 forces composite PK lookup/prefix scan over edges_tag_idx
+    assert!(
+        explain(
+            "SELECT b FROM edges INDEXED BY sqlite_autoindex_edges_1 WHERE tag = 'hot' AND a = 'a1'",
+            &params! {},
+        )?
+        .contains("PK_PREFIX_SCAN")
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT b FROM edges INDEXED BY sqlite_autoindex_edges_1 WHERE tag = 'hot' AND a = 'a1' ORDER BY b",
+            &params! {},
+        )?
+        .iter()
+        .map(|r| r.get::<String>("b").unwrap())
+        .collect::<Vec<_>>(),
+        vec!["b1", "b2"]
+    );
+
+    // 4. Non-rowid PK + anonymous UNIQUE constraints: _1 = PK, _2 = __uq_email, _3 = uq_accounts_1
+    assert!(
+        explain(
+            "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_1 WHERE tenant_id = 'ten1' AND id = 'acc1'",
+            &params! {},
+        )?
+        .contains("PK_LOOKUP")
+    );
+    assert!(
+        explain(
+            "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_2 WHERE email = 'b@example.com'",
+            &params! {},
+        )?
+        .contains("INDEX_SCAN USING __uq_email")
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_2 WHERE email = 'b@example.com'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("id")?,
+        "acc2"
+    );
+    assert!(
+        explain(
+            "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_3 WHERE tenant_id = 'ten1' AND slug = 'slug2'",
+            &params! {},
+        )?
+        .contains("INDEX_SCAN USING uq_accounts_1")
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_3 WHERE tenant_id = 'ten1' AND slug = 'slug2'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("id")?,
+        "acc2"
+    );
+
+    // 5. INTEGER PRIMARY KEY + anonymous UNIQUE constraints: _1 = __uq_email, _2 = uq_int_accounts_1
+    assert!(
+        explain(
+            "SELECT id FROM int_accounts INDEXED BY sqlite_autoindex_int_accounts_1 WHERE email = 'a@example.com'",
+            &params! {},
+        )?
+        .contains("INDEX_SCAN USING __uq_email")
+    );
+    assert!(
+        explain(
+            "SELECT id FROM int_accounts INDEXED BY sqlite_autoindex_int_accounts_2 WHERE tenant_id = 'ten1' AND slug = 'slug2'",
+            &params! {},
+        )?
+        .contains("INDEX_SCAN USING uq_int_accounts_1")
+    );
+
+    // 6. Out-of-range, wrong-table, slot 0, or INTEGER-PK-only autoindex names fail with `no such index`
+    for bad_sql in [
+        "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_0",
+        "SELECT id FROM accounts INDEXED BY sqlite_autoindex_accounts_4",
+        "SELECT id FROM accounts INDEXED BY sqlite_autoindex_other_1",
+        "SELECT id FROM int_accounts INDEXED BY sqlite_autoindex_int_accounts_3",
+        "SELECT id FROM int_only INDEXED BY sqlite_autoindex_int_only_1",
+    ] {
+        let err = db.query_sql(bad_sql, &params! {}).unwrap_err().to_string();
+        assert!(
+            err.contains("no such index"),
+            "expected `no such index` for `{bad_sql}`, got: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue53_aggregate_filter_where_and_total() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE threads (
+           thread_id TEXT PRIMARY KEY,
+           workspace TEXT NOT NULL,
+           updated_at TEXT NOT NULL,
+           score INTEGER,
+           deleted_at TEXT,
+           archived_at TEXT
+         );
+         INSERT INTO threads VALUES
+           ('t1', 'w1', '2026-01-05', 10, NULL, NULL),
+           ('t2', 'w1', '2026-01-04', 20, NULL, NULL),
+           ('t3', 'w1', '2026-01-03', 20, NULL, NULL),
+           ('t4', 'w2', '2026-01-02', NULL, NULL, NULL),
+           ('t5', 'w2', '2026-01-01', 5, NULL, NULL),
+           ('t6', 'w1', '2026-01-06', 99, '2026-01-06', NULL);",
+    )?;
+
+    // 1. Exact ProjectionStore.listThreads pagination query (COUNT(*) FILTER (WHERE ... (SELECT ...)))
+    let page_rows = db.query_sql(
+        "WITH filtered AS (
+           SELECT thread_id, updated_at
+           FROM threads
+           WHERE deleted_at IS NULL AND archived_at IS NULL
+         ),
+         page AS (
+           SELECT thread_id, updated_at
+           FROM filtered
+           ORDER BY updated_at DESC, thread_id DESC
+           LIMIT 2 OFFSET 1
+         )
+         SELECT
+           (SELECT COUNT(*) FROM filtered) AS total_count,
+           COUNT(*) FILTER (WHERE updated_at > (SELECT MAX(updated_at) FROM page)) AS has_prev_count,
+           COUNT(*) FILTER (WHERE updated_at < (SELECT MIN(updated_at) FROM page)) AS has_next_count
+         FROM filtered",
+        &params! {},
+    )?;
+    assert_eq!(page_rows.len(), 1);
+    let r = page_rows.first().unwrap();
+    assert_eq!(r.get::<i64>("total_count")?, 5);
+    assert_eq!(r.get::<i64>("has_prev_count")?, 1);
+    assert_eq!(r.get::<i64>("has_next_count")?, 2);
+
+    // 2. All aggregate families with FILTER (WHERE ...) + TOTAL() + GROUP BY + HAVING
+    let agg_rows = db.query_sql(
+        "SELECT
+           workspace,
+           COUNT(*) FILTER (WHERE deleted_at IS NULL) AS live_cnt,
+           COUNT(score) FILTER (WHERE deleted_at IS NULL) AS scored_cnt,
+           COUNT(DISTINCT score) FILTER (WHERE deleted_at IS NULL) AS distinct_scores,
+           SUM(score) FILTER (WHERE score >= 15 AND deleted_at IS NULL) AS big_sum,
+           TOTAL(score) FILTER (WHERE score > 1000) AS empty_total,
+           AVG(score) FILTER (WHERE deleted_at IS NULL) AS avg_live,
+           MIN(score) FILTER (WHERE deleted_at IS NULL) AS min_live,
+           MAX(score) FILTER (WHERE deleted_at IS NULL) AS max_live,
+           GROUP_CONCAT(thread_id ORDER BY thread_id ASC) FILTER (WHERE deleted_at IS NULL) AS ids,
+           json_group_array(thread_id) FILTER (WHERE score = 20) AS twenties,
+           json_group_object(thread_id, score) FILTER (WHERE score IS NOT NULL AND deleted_at IS NULL) AS obj
+         FROM threads
+         GROUP BY workspace
+         HAVING COUNT(*) FILTER (WHERE deleted_at IS NULL) >= 2
+         ORDER BY workspace ASC",
+        &params! {},
+    )?;
+    assert_eq!(agg_rows.len(), 2);
+    let w1 = agg_rows.get(0).unwrap();
+    assert_eq!(w1.get::<String>("workspace")?, "w1");
+    assert_eq!(w1.get::<i64>("live_cnt")?, 3);
+    assert_eq!(w1.get::<i64>("scored_cnt")?, 3);
+    assert_eq!(w1.get::<i64>("distinct_scores")?, 2);
+    assert_eq!(w1.get::<i64>("big_sum")?, 40);
+    assert!((w1.get::<f64>("empty_total")? - 0.0).abs() < 1e-9);
+    assert_eq!(w1.get::<i64>("min_live")?, 10);
+    assert_eq!(w1.get::<i64>("max_live")?, 20);
+    assert_eq!(w1.get::<String>("ids")?, "t1,t2,t3");
+    assert_eq!(w1.get::<String>("twenties")?, r#"["t2","t3"]"#);
+
+    let w2 = agg_rows.get(1).unwrap();
+    assert_eq!(w2.get::<String>("workspace")?, "w2");
+    assert_eq!(w2.get::<i64>("live_cnt")?, 2);
+    assert_eq!(w2.get::<i64>("scored_cnt")?, 1);
+    assert_eq!(w2.get::<Option<i64>>("big_sum")?, None);
+    assert!((w2.get::<f64>("empty_total")? - 0.0).abs() < 1e-9);
+    assert_eq!(w2.get::<String>("twenties")?, "[]");
+    assert_eq!(w2.get::<String>("obj")?, r#"{"t5":5}"#);
+
+    // 3. FILTER on empty table produces exact SQLite defaults
+    let empty_agg = db.query_sql(
+        "SELECT
+           COUNT(*) FILTER (WHERE score > 0) AS c,
+           SUM(score) FILTER (WHERE score > 0) AS s,
+           TOTAL(score) FILTER (WHERE score > 0) AS t,
+           json_group_array(thread_id) FILTER (WHERE score > 0) AS a,
+           json_group_object(thread_id, score) FILTER (WHERE score > 0) AS o
+         FROM threads WHERE 0",
+        &params! {},
+    )?;
+    let er = empty_agg.first().unwrap();
+    assert_eq!(er.get::<i64>("c")?, 0);
+    assert_eq!(er.get::<Option<i64>>("s")?, None);
+    assert!((er.get::<f64>("t")? - 0.0).abs() < 1e-9);
+    assert_eq!(er.get::<String>("a")?, "[]");
+    assert_eq!(er.get::<String>("o")?, "{}");
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue54_minmax_wrappers_and_where_scalar_subquery_folding()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE events (
+           seq INTEGER PRIMARY KEY,
+           stream_id TEXT NOT NULL,
+           stream_version INTEGER NOT NULL
+         );
+         CREATE INDEX events_stream_ver_idx ON events (stream_id, stream_version DESC);
+         CREATE TABLE turn_items (
+           turn_item_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           ordinal INTEGER NOT NULL,
+           payload TEXT NOT NULL
+         );
+         CREATE INDEX turn_items_thread_ord_idx ON turn_items (thread_id, ordinal);",
+    )?;
+
+    let explain = |sql: &str,
+                   p: &std::collections::HashMap<String, Value>|
+     -> Result<String, Box<dyn std::error::Error>> {
+        Ok(db
+            .query_sql(&format!("EXPLAIN QUERY PLAN {sql}"), p)?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+
+    // 1. Empty table wrapped MIN/MAX seek: COALESCE returns 0, bare MAX+1 returns NULL
+    assert_eq!(
+        db.query_sql(
+            "SELECT COALESCE(MAX(seq), 0) AS next_seq FROM events",
+            &params! {}
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("next_seq")?,
+        0
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT MAX(stream_version) + 1 AS next_ver FROM events WHERE stream_id = 's1'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<Option<i64>>("next_ver")?,
+        None
+    );
+
+    // Seed 2,000 events and 2,500 turn_items across two threads & ordinal bands
+    db.transaction(|tx| {
+        for i in 1_i64..=2000 {
+            tx.execute_sql(
+                "INSERT INTO events VALUES (?, ?, ?)",
+                &params! { "1" => i, "2" => format!("s{}", i % 5), "3" => i },
+            )?;
+        }
+        for i in 0_i64..2500 {
+            let ordinal = if i < 1500 {
+                1000 + i
+            } else {
+                1_000_000 + (i - 1500)
+            };
+            tx.execute_sql(
+                "INSERT INTO turn_items VALUES (?, ?, ?, ?)",
+                &params! {
+                    "1" => format!("ti-{i:04}"),
+                    "2" => if i % 4 == 0 { "t2" } else { "t1" },
+                    "3" => ordinal,
+                    "4" => "x"
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // 2. Unfiltered wrapped MIN/MAX uses TABLE_MIN_MAX
+    let eqp_unfiltered = explain("SELECT COALESCE(MAX(seq), 0) AS v FROM events", &params! {})?;
+    assert!(
+        eqp_unfiltered.contains("TABLE_MIN_MAX"),
+        "expected TABLE_MIN_MAX, got: {eqp_unfiltered}"
+    );
+    assert_eq!(
+        db.query_sql("SELECT COALESCE(MAX(seq), 0) AS v FROM events", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("v")?,
+        2000
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT COALESCE(MIN(seq) + 10, 0) AS v FROM events",
+            &params! {}
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("v")?,
+        11
+    );
+
+    // 3. Filtered wrapped MAX(stream_version) + 1 uses INDEX_SCAN + STREAM MIN_MAX
+    let q_ver = "SELECT MAX(stream_version) + 1 AS next_ver FROM events WHERE stream_id = ?";
+    let eqp_ver = explain(q_ver, &params! { "1" => "s1" })?;
+    assert!(
+        eqp_ver.contains("INDEX_SCAN USING events_stream_ver_idx")
+            && eqp_ver.contains("STREAM MIN_MAX"),
+        "expected INDEX_SCAN + STREAM MIN_MAX, got: {eqp_ver}"
+    );
+    assert_eq!(
+        db.query_sql(q_ver, &params! { "1" => "s1" })?
+            .first()
+            .unwrap()
+            .get::<i64>("next_ver")?,
+        1997
+    );
+
+    // 4. Uncorrelated scalar subqueries in WHERE BETWEEN fold before plan_access -> INDEX_RANGE_SCAN + STREAM MIN_MAX Desc
+    let q_band = "WITH bounds AS (
+           SELECT 1000000 AS base
+         )
+         SELECT MAX(ordinal) AS max_ord
+         FROM turn_items
+         WHERE thread_id = ?
+           AND ordinal BETWEEN (SELECT COALESCE(base, 0) FROM bounds)
+                           AND (SELECT COALESCE(base, 0) FROM bounds) + 999999";
+    let eqp_band = explain(q_band, &params! { "1" => "t1" })?;
+    assert!(
+        eqp_band.contains("INDEX_RANGE_SCAN USING turn_items_thread_ord_idx")
+            && eqp_band.contains("STREAM MIN_MAX Desc"),
+        "expected INDEX_RANGE_SCAN + STREAM MIN_MAX Desc, got: {eqp_band}"
+    );
+    assert_eq!(
+        db.query_sql(q_band, &params! { "1" => "t1" })?
+            .first()
+            .unwrap()
+            .get::<i64>("max_ord")?,
+        1_000_999
+    );
+    // Wrapped MAX + 1 with folded CTE scalar subqueries
+    let q_band_wrap = "WITH bounds AS (
+           SELECT 1000000 AS base
+         )
+         SELECT COALESCE(MAX(ordinal) + 1, 1000000) AS next_ord
+         FROM turn_items
+         WHERE thread_id = ?
+           AND ordinal BETWEEN (SELECT COALESCE(base, 0) FROM bounds)
+                           AND (SELECT COALESCE(base, 0) FROM bounds) + 999999";
+    assert_eq!(
+        db.query_sql(q_band_wrap, &params! { "1" => "t1" })?
+            .first()
+            .unwrap()
+            .get::<i64>("next_ord")?,
+        1_001_000
+    );
+    assert_eq!(
+        db.query_sql(q_band_wrap, &params! { "1" => "t_missing" })?
+            .first()
+            .unwrap()
+            .get::<i64>("next_ord")?,
+        1_000_000
+    );
+
+    // 5. Soundness: scalar subquery returning >1 row in a dead OR branch does not error eagerly
+    let dead_branch = db.query_sql(
+        "SELECT COUNT(*) AS c FROM events WHERE seq = 1 OR seq = (SELECT seq FROM events)",
+        &params! {},
+    );
+    // Row seq = 2 evaluates the OR right branch and raises multi-row error, while seq = 1 only
+    // never evaluates it if scoped to seq = 1:
+    assert!(dead_branch.is_err());
+    let safe_dead = db.query_sql(
+        "SELECT seq FROM events WHERE seq = 1 AND (1 = 1 OR seq = (SELECT seq FROM events))",
+        &params! {},
+    )?;
+    assert_eq!(safe_dead.len(), 1);
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue55_join_empty_lhs_rhs_pushdown_and_unique_pk_reorder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE threads (
+           thread_id TEXT PRIMARY KEY,
+           deleted_at TEXT,
+           archived_at TEXT
+         );
+         CREATE TABLE runs (
+           run_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           status TEXT NOT NULL,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX runs_thread_status_idx ON runs (thread_id, status);
+         CREATE TABLE messages (
+           message_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX messages_thread_idx ON messages (thread_id);
+         CREATE TABLE turn_items (
+           turn_item_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           type TEXT NOT NULL,
+           status TEXT NOT NULL,
+           updated_at TEXT NOT NULL,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX turn_items_active_run_idx
+           ON turn_items (thread_id, run_id, status, updated_at, turn_item_id)
+           WHERE status IN ('pending', 'running', 'waiting');",
+    )?;
+
+    db.transaction(|tx| {
+        for t in 0..20 {
+            tx.execute_sql(
+                "INSERT INTO threads VALUES (?, NULL, NULL)",
+                &params! { "1" => format!("t{t}") },
+            )?;
+        }
+        for i in 0..500 {
+            tx.execute_sql(
+                "INSERT INTO messages VALUES (?, ?, ?)",
+                &params! {
+                    "1" => format!("m{i}"),
+                    "2" => format!("t{}", i % 20),
+                    "3" => format!(r#"{{"id":"m{i}","text":"hello {i}"}}"#)
+                },
+            )?;
+            let status = if i == 42 { "running" } else { "completed" };
+            let payload = if i == 77 {
+                r#"{"userMessageId":null}"#.to_owned()
+            } else {
+                format!(r#"{{"userMessageId":"m{i}"}}"#)
+            };
+            tx.execute_sql(
+                "INSERT INTO runs VALUES (?, ?, ?, ?)",
+                &params! {
+                    "1" => format!("r{i}"),
+                    "2" => format!("t{}", i % 20),
+                    "3" => status,
+                    "4" => payload
+                },
+            )?;
+            let item_status = if i == 42 { "waiting" } else { "completed" };
+            let item_type = if i == 42 { "secret_request" } else { "message" };
+            tx.execute_sql(
+                "INSERT INTO turn_items VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &params! {
+                    "1" => format!("ti{i}"),
+                    "2" => format!("t{}", i % 20),
+                    "3" => format!("r{i}"),
+                    "4" => item_type,
+                    "5" => item_status,
+                    "6" => format!("2026-01-01T00:{:02}:00Z", i % 60),
+                    "7" => format!(r#"{{"secret":"s{i}"}}"#)
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let explain = |sql: &str,
+                   p: &std::collections::HashMap<String, Value>|
+     -> Result<String, Box<dyn std::error::Error>> {
+        Ok(db
+            .query_sql(&format!("EXPLAIN QUERY PLAN {sql}"), p)?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+
+    // 1. Bug 1 & Bug 2a: correlated CROSS JOIN with empty LHS (19 threads) and active LHS (1 thread)
+    //    + partial index INDEXED BY on RHS
+    let pending = db.query_sql(
+        "SELECT t.thread_id, (
+           SELECT secret.payload_json
+           FROM runs r INDEXED BY runs_thread_status_idx
+           CROSS JOIN turn_items secret INDEXED BY turn_items_active_run_idx
+           WHERE r.thread_id = t.thread_id
+             AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+             AND secret.thread_id = t.thread_id
+             AND secret.run_id = r.run_id
+             AND secret.status IN ('pending', 'running', 'waiting')
+             AND secret.type = 'secret_request'
+             AND secret.status = 'waiting'
+           ORDER BY secret.updated_at DESC, secret.turn_item_id DESC
+           LIMIT 1
+         ) AS s
+         FROM threads t
+         WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+         ORDER BY t.thread_id ASC",
+        &params! {},
+    )?;
+    assert_eq!(pending.len(), 20);
+    let active_row = pending
+        .iter()
+        .find(|r| r.get::<String>("thread_id").unwrap() == "t2")
+        .unwrap();
+    assert_eq!(
+        active_row.get::<Option<String>>("s")?,
+        Some(r#"{"secret":"s42"}"#.to_owned())
+    );
+    let idle_row = pending
+        .iter()
+        .find(|r| r.get::<String>("thread_id").unwrap() == "t0")
+        .unwrap();
+    assert_eq!(idle_row.get::<Option<String>>("s")?, None);
+
+    // Invalid INDEXED BY on RHS still raises error even when LHS is empty
+    assert!(
+        db.query_sql(
+            "SELECT secret.turn_item_id
+             FROM runs r
+             CROSS JOIN turn_items secret INDEXED BY does_not_exist
+             WHERE r.run_id = 'no_such_run'",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // 2. Bug 2b: getRunMessage unique RHS PK reorder -> REORDER INNER JOIN runs PK_LOOKUP -> messages
+    let q_msg = "SELECT message.payload_json
+         FROM messages AS message
+         JOIN runs AS run
+           ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+         WHERE run.thread_id = ? AND run.run_id = ?
+           AND message.thread_id = ?";
+    let eqp_msg = explain(q_msg, &params! { "1" => "t5", "2" => "r25", "3" => "t5" })?;
+    assert!(
+        eqp_msg.contains("REORDER INNER JOIN runs PK_LOOKUP -> messages"),
+        "expected unique RHS PK reorder, got: {eqp_msg}"
+    );
+    let matched = db.query_sql(q_msg, &params! { "1" => "t5", "2" => "r25", "3" => "t5" })?;
+    assert_eq!(matched.len(), 1);
+    assert_eq!(
+        matched.first().unwrap().get::<String>("payload_json")?,
+        r#"{"id":"m25","text":"hello 25"}"#
+    );
+    // Missing run_id -> 0 rows
+    assert!(
+        db.query_sql(
+            q_msg,
+            &params! { "1" => "t5", "2" => "r_missing", "3" => "t5" }
+        )?
+        .is_empty()
+    );
+    // Mismatched run.thread_id -> 0 rows
+    assert!(
+        db.query_sql(q_msg, &params! { "1" => "t0", "2" => "r25", "3" => "t5" })?
+            .is_empty()
+    );
+    // NULL userMessageId -> 0 rows (no scan!)
+    assert!(
+        db.query_sql(q_msg, &params! { "1" => "t17", "2" => "r77", "3" => "t17" })?
+            .is_empty()
+    );
+    // Aggregate COUNT(*) when reordered RHS is empty -> 0
+    assert_eq!(
+        db.query_sql(
+            "SELECT COUNT(*) AS c
+             FROM messages AS message
+             JOIN runs AS run
+               ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+             WHERE run.run_id = 'r_missing'",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<i64>("c")?,
+        0
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue56_update_skips_untouched_indexes_fts_and_fks_while_staying_consistent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE workspaces (
+           workspace_id TEXT PRIMARY KEY
+         );
+         CREATE TABLE threads (
+           thread_id TEXT PRIMARY KEY,
+           workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+           slug TEXT NOT NULL UNIQUE,
+           title TEXT NOT NULL,
+           updated_at TEXT NOT NULL,
+           deleted_at TEXT,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX threads_updated_idx ON threads (updated_at);
+         CREATE INDEX threads_live_kind_idx
+           ON threads ((json_extract(payload_json, '$.kind')), updated_at)
+           WHERE deleted_at IS NULL;
+         CREATE INDEX threads_tag_idx
+           ON threads ((json_extract(payload_json, '$.tag')))
+           WHERE json_extract(payload_json, '$.active') = 1;
+         CREATE VIRTUAL TABLE threads_fts USING fts5(title, content='threads', content_rowid='rowid');
+         CREATE TABLE runs (
+           run_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL REFERENCES threads(thread_id)
+         );
+         INSERT INTO workspaces VALUES ('w1'), ('w2');
+         INSERT INTO threads VALUES
+           ('t1', 'w1', 'alpha', 'First Thread', '2026-01-01', NULL, '{\"kind\":\"chat\",\"tag\":\"core\",\"active\":1}'),
+           ('t2', 'w1', 'beta', 'Second Thread', '2026-01-01', NULL, '{\"kind\":\"task\",\"tag\":\"ops\",\"active\":1}');
+         INSERT INTO threads_fts(rowid, title) SELECT rowid, title FROM threads;
+         INSERT INTO runs VALUES ('r1', 't1');",
+    )?;
+
+    // 1. Touching ONLY updated_at (fast path allowed despite incoming+outgoing FKs!) keeps all
+    //    untouched expression/partial/unique/FTS indexes intact & queryable.
+    db.execute_sql(
+        "UPDATE threads SET updated_at = '2026-02-01' WHERE thread_id = 't1'",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT thread_id, updated_at FROM threads WHERE json_extract(payload_json, '$.tag') = 'core' AND json_extract(payload_json, '$.active') = 1",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("updated_at")?,
+        "2026-02-01"
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT thread_id FROM threads WHERE json_extract(payload_json, '$.kind') = 'chat' AND deleted_at IS NULL ORDER BY updated_at DESC",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("thread_id")?,
+        "t1"
+    );
+
+    // 2. Updating payload_json DOES update the JSON expression & partial indexes
+    db.execute_sql(
+        "UPDATE threads SET payload_json = '{\"kind\":\"review\",\"tag\":\"newtag\",\"active\":1}' WHERE thread_id = 't1'",
+        &params! {},
+    )?;
+    assert!(
+        db.query_sql(
+            "SELECT thread_id FROM threads WHERE json_extract(payload_json, '$.tag') = 'core' AND json_extract(payload_json, '$.active') = 1",
+            &params! {},
+        )?
+        .is_empty()
+    );
+    assert_eq!(
+        db.query_sql(
+            "SELECT thread_id FROM threads WHERE json_extract(payload_json, '$.tag') = 'newtag' AND json_extract(payload_json, '$.active') = 1",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("thread_id")?,
+        "t1"
+    );
+
+    // 3. Updating UNIQUE / outgoing FK / incoming FK columns still strictly enforces constraints
+    assert!(
+        db.execute_sql(
+            "UPDATE threads SET slug = 'beta' WHERE thread_id = 't1'",
+            &params! {}
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_sql(
+            "UPDATE threads SET workspace_id = 'w_missing' WHERE thread_id = 't1'",
+            &params! {},
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_sql(
+            "UPDATE threads SET thread_id = 't1_renamed' WHERE thread_id = 't1'",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // 4. ON CONFLICT DO UPDATE touching only updated_at also preserves untouched indexes
+    db.execute_sql(
+        "INSERT INTO threads VALUES ('t1', 'w1', 'alpha', 'First Thread', '2026-03-01', NULL, '{\"kind\":\"ignored\"}')
+         ON CONFLICT(thread_id) DO UPDATE SET updated_at = excluded.updated_at",
+        &params! {},
+    )?;
+    assert_eq!(
+        db.query_sql(
+            "SELECT updated_at FROM threads WHERE json_extract(payload_json, '$.tag') = 'newtag' AND json_extract(payload_json, '$.active') = 1",
+            &params! {},
+        )?
+        .first()
+        .unwrap()
+        .get::<String>("updated_at")?,
+        "2026-03-01"
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue52_not_materialized_cte_flattening_streaming_left_join_and_positional_tuples()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::builder().strict_indexes(false).open_in_memory()?;
+    db.execute_sql_batch(
+        "CREATE TABLE runs (
+           run_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           status TEXT NOT NULL
+         );
+         CREATE TABLE items (
+           turn_item_id TEXT PRIMARY KEY,
+           thread_id TEXT NOT NULL,
+           run_id TEXT,
+           ordinal INTEGER NOT NULL,
+           type TEXT NOT NULL,
+           inline_work_output INTEGER NOT NULL DEFAULT 0,
+           payload_json TEXT NOT NULL
+         );
+         CREATE INDEX items_window_ordinal_idx
+           ON items (thread_id, ordinal, turn_item_id, run_id, type, inline_work_output);
+         CREATE INDEX items_thread_type_idx
+           ON items (thread_id, type, ordinal DESC);",
+    )?;
+
+    let big_payload = format!(r#"{{"body":"{}"}}"#, "x".repeat(2048));
+    db.transaction(|tx| {
+        for r in 0..20 {
+            let status = if r == 19 { "rolled_back" } else { "completed" };
+            tx.execute_sql(
+                "INSERT INTO runs VALUES (?, 't1', ?)",
+                &params! { "1" => format!("r{r}"), "2" => status },
+            )?;
+        }
+        for i in 0_i64..1000 {
+            let run_id: Value = if i == 999 {
+                Value::Null
+            } else {
+                Value::Str(format!("r{}", i % 20))
+            };
+            let item_type = if i % 50 == 0 {
+                "user_message"
+            } else {
+                "tool_call"
+            };
+            tx.execute_sql(
+                "INSERT INTO items VALUES (?, 't1', ?, ?, ?, 1, ?)",
+                &params! {
+                    "1" => format!("ti-{i:04}"),
+                    "2" => run_id,
+                    "3" => i,
+                    "4" => item_type,
+                    "5" => big_payload.clone()
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let explain = |sql: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(db
+            .query_sql(&format!("EXPLAIN QUERY PLAN {sql}"), &params! {})?
+            .iter()
+            .map(|r| r.get::<String>("detail").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+
+    // 1. Case A: 2-CTE AS NOT MATERIALIZED chain + LEFT JOIN runs + INDEXED BY + ORDER BY DESC LIMIT 50
+    let case_a = "WITH eligible_scan AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type
+           FROM items AS item INDEXED BY items_window_ordinal_idx
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           WHERE item.thread_id = 't1'
+             AND item.inline_work_output >= 0
+             AND (run.status IS NULL OR run.status <> 'rolled_back')
+         ), window_items AS NOT MATERIALIZED (
+           SELECT item_rowid, ordinal, turn_item_id, run_id, type FROM eligible_scan
+         )
+         SELECT item_rowid, ordinal, turn_item_id, run_id, type
+         FROM window_items
+         WHERE ordinal >= 0
+         ORDER BY ordinal DESC, turn_item_id DESC
+         LIMIT 50";
+    let eqp_a = explain(case_a)?;
+    assert!(
+        eqp_a.contains("INDEX_RANGE_SCAN USING items_window_ordinal_idx")
+            && eqp_a.contains("STREAM PAGE LEFT_PK_JOIN Desc"),
+        "expected flattened INDEX_RANGE_SCAN + STREAM PAGE LEFT_PK_JOIN Desc, got: {eqp_a}"
+    );
+    let res_a = db.query_sql(case_a, &params! {})?;
+    assert_eq!(res_a.len(), 50);
+    // First row is ordinal 999 (NULL run_id included!), ordinal 979/959 (r19 rolled_back) excluded!
+    assert_eq!(res_a.first().unwrap().get::<i64>("ordinal")?, 999);
+    assert!(res_a.first().unwrap().get::<i64>("item_rowid")? >= 1);
+    assert!(
+        res_a
+            .iter()
+            .all(|r| r.get::<Option<String>>("run_id").unwrap().as_deref() != Some("r19"))
+    );
+
+    // 2. Case B: NOT MATERIALIZED selecting payload_json, outer filters type='user_message' -> items_thread_type_idx
+    let case_b = "WITH eligible AS NOT MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.payload_json, item.ordinal, item.type
+           FROM items AS item
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           WHERE item.thread_id = 't1'
+             AND (run.status IS NULL OR run.status <> 'rolled_back')
+         )
+         SELECT ordinal, payload_json
+         FROM eligible
+         WHERE type = 'user_message'
+         ORDER BY ordinal DESC
+         LIMIT 10";
+    let eqp_b = explain(case_b)?;
+    assert!(
+        eqp_b.contains("INDEX_SCAN USING items_thread_type_idx")
+            && eqp_b.contains("STREAM PAGE LEFT_PK_JOIN Asc"),
+        "expected flattened INDEX_SCAN items_thread_type_idx + STREAM PAGE LEFT_PK_JOIN Asc, got: {eqp_b}"
+    );
+    let res_b = db.query_sql(case_b, &params! {})?;
+    assert_eq!(res_b.len(), 10);
+    assert_eq!(res_b.first().unwrap().get::<i64>("ordinal")?, 950);
+    assert_eq!(
+        res_b.first().unwrap().get::<String>("payload_json")?,
+        big_payload
+    );
+
+    // 3. Explicit AS MATERIALIZED barrier is honored and executes via positional tuples with identical results
+    let case_mat = "WITH eligible_scan AS MATERIALIZED (
+           SELECT item.rowid AS item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type
+           FROM items AS item
+           LEFT JOIN runs AS run ON run.run_id = item.run_id
+           WHERE item.thread_id = 't1'
+             AND (run.status IS NULL OR run.status <> 'rolled_back')
+         ), window_items AS MATERIALIZED (
+           SELECT item_rowid, ordinal, turn_item_id, run_id, type FROM eligible_scan
+         )
+         SELECT item_rowid, ordinal, turn_item_id, run_id, type
+         FROM window_items
+         WHERE ordinal >= 0
+         ORDER BY ordinal DESC, turn_item_id DESC
+         LIMIT 50";
+    let eqp_mat = explain(case_mat)?;
+    assert!(
+        eqp_mat.contains("CTE eligible_scan") && eqp_mat.contains("CTE_SCAN window_items"),
+        "AS MATERIALIZED must keep materialization barrier, got: {eqp_mat}"
+    );
+    let res_mat = db.query_sql(case_mat, &params! {})?;
+    assert_eq!(res_mat.len(), res_a.len());
+    for i in 0..res_a.len() {
+        assert_eq!(
+            res_mat.get(i).unwrap().get::<i64>("ordinal")?,
+            res_a.get(i).unwrap().get::<i64>("ordinal")?
+        );
+        assert_eq!(
+            res_mat.get(i).unwrap().get::<String>("turn_item_id")?,
+            res_a.get(i).unwrap().get::<String>("turn_item_id")?
+        );
+    }
+
+    // 4. Case C: 4-CTE chain flattens completely
+    let case_c = "WITH c1 AS NOT MATERIALIZED (
+           SELECT turn_item_id, ordinal, type FROM items WHERE thread_id = 't1'
+         ), c2 AS NOT MATERIALIZED (
+           SELECT turn_item_id, ordinal, type FROM c1 WHERE ordinal >= 100
+         ), c3 AS NOT MATERIALIZED (
+           SELECT turn_item_id, ordinal FROM c2 WHERE type = 'user_message'
+         ), c4 AS NOT MATERIALIZED (
+           SELECT turn_item_id, ordinal FROM c3
+         )
+         SELECT turn_item_id, ordinal FROM c4 ORDER BY ordinal DESC LIMIT 5";
+    let eqp_c = explain(case_c)?;
+    assert!(
+        eqp_c.contains("INDEX_RANGE_SCAN USING items_thread_type_idx")
+            && eqp_c.contains("STREAM PAGE"),
+        "expected 4-CTE chain to flatten to indexed streaming page, got: {eqp_c}"
+    );
+    let res_c = db.query_sql(case_c, &params! {})?;
+    assert_eq!(
+        res_c
+            .iter()
+            .map(|r| r.get::<i64>("ordinal").unwrap())
+            .collect::<Vec<_>>(),
+        vec![950, 900, 850, 800, 750]
+    );
+
+    Ok(())
+}

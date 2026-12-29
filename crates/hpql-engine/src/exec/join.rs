@@ -160,6 +160,13 @@ fn probe_key(value: &Value, target: &ColumnType, access: &Lookup) -> Vec<u8> {
     }
 }
 
+pub(super) fn probe_key_for_pk(value: &Value, target: &ColumnType) -> Option<Vec<u8>> {
+    if matches!(value, Value::Null) || !compatible_for_probe(target, value) {
+        return None;
+    }
+    Some(probe_key(value, target, &Lookup::Primary))
+}
+
 // Hash joins need one representation for equal integers of different widths.
 pub(super) fn hash_key(value: &Value) -> Vec<u8> {
     match value {
@@ -398,18 +405,17 @@ pub(super) fn restrict_links(
 }
 
 impl Engine {
-    // The bridge translates a comma join to INNER JOIN ... ON true. An
-    // unconditional equality in WHERE can select the same indexed candidates
-    // as ON. Keep the full WHERE to recheck every match and residual predicate.
+    // Extracts an equijoin `(left_col, right_col)` for `join` from `join.on`, or for
+    // `INNER JOIN` / `CROSS JOIN` / comma joins from unconditional `WHERE` conjuncts
+    // linking any already-in-scope left relation to `join`. The full `WHERE` predicate
+    // is still evaluated after joining to enforce all residual predicates.
     pub(super) fn join_equality(
-        &self,
-        session: &Session,
         q: &GetQuery,
         base: &TableDef,
         join: &JoinClause,
-    ) -> Result<Option<(ColRef, ColRef)>, HpqlError> {
+    ) -> Option<(ColRef, ColRef)> {
         if join.table_func.is_some() {
-            return Ok(None);
+            return None;
         }
         let prefix = join.alias.as_deref().unwrap_or(&join.table);
         let right_table_match = if join.alias.is_some() {
@@ -417,41 +423,32 @@ impl Engine {
         } else {
             &join.table
         };
-        if comma_join(q).is_none() {
-            return Ok(extract_equijoin_cols(&join.on, prefix, right_table_match));
+        if let Some(eq) = extract_equijoin_cols(&join.on, prefix, right_table_match) {
+            return Some(eq);
         }
-        let Some((l, r)) = q
-            .filter
-            .as_ref()
-            .and_then(|f| extract_equijoin_cols(f, prefix, right_table_match))
-        else {
-            return Ok(None);
-        };
-        let left = q.alias.as_deref().unwrap_or(&q.table);
-        if left == prefix
-            || l.qualifier.as_deref() != Some(left)
-            || r.qualifier.as_deref() != Some(prefix)
-        {
-            return Ok(None);
+        if join.kind != JoinKind::Inner {
+            return None;
         }
-        let right = self.session_table(session, &session.database, &join.table)?;
-        let pk = Self::pk_col(&right)?;
-        let integer = |t: &ColumnType| {
-            matches!(
-                t,
-                ColumnType::I16 | ColumnType::I32 | ColumnType::I64 | ColumnType::U32
-            )
-        };
-        if pk.name != r.name
-            || !integer(&pk.col_type)
-            || !base
-                .columns
-                .iter()
-                .any(|c| c.name == l.name && integer(&c.col_type))
-        {
-            return Ok(None);
+        let filter = q.filter.as_ref()?;
+        let mut allowed_left: Vec<&str> = Vec::with_capacity(2 + q.joins.len() * 2);
+        let base_qual = q.alias.as_deref().unwrap_or(&base.name);
+        allowed_left.push(base_qual);
+        if q.alias.is_none() {
+            allowed_left.push(&base.name);
         }
-        Ok(Some((l, r)))
+        for prev in &q.joins {
+            if std::ptr::eq(prev, join) {
+                break;
+            }
+            let pq = prev.alias.as_deref().unwrap_or(&prev.table);
+            allowed_left.push(pq);
+            if prev.alias.is_none() {
+                allowed_left.push(&prev.table);
+            }
+        }
+        // Only pull a WHERE equijoin when the LHS qualifier unambiguously refers to an
+        // already-joined relation (not the RHS itself, a later join, or an outer table).
+        super::extract_equijoin_cols_for_left(filter, prefix, right_table_match, &allowed_left)
     }
 
     pub(super) fn explain_join(
@@ -460,6 +457,7 @@ impl Engine {
         q: &GetQuery,
         base: &TableDef,
         join: &JoinClause,
+        params: &super::Params,
     ) -> Result<String, HpqlError> {
         let mut line = format!("JOIN {:?} {}", join.kind, join.table);
         if join.subquery.is_none() && join.table_func.is_none() {
@@ -470,8 +468,9 @@ impl Engine {
             } else {
                 &join.table
             };
-            if let Some((_, _, _, probe)) =
-                super::extract_right_index_probe(&join.on, prefix, right_table_match, &table)
+            if join.index_hint.is_none()
+                && let Some((_, _, _, probe)) =
+                    super::extract_right_index_probe(&join.on, prefix, right_table_match, &table)
             {
                 let key = match probe.access {
                     Lookup::Primary => "PRIMARY".into(),
@@ -480,7 +479,44 @@ impl Engine {
                 let _ = write!(line, " PROBE {key}");
                 return Ok(line);
             }
-            if let Some((_, right)) = self.join_equality(session, q, base, join)?
+            let rhs_filter = super::extract_rhs_single_table_filter(join, q.filter.as_ref(), None);
+            if rhs_filter.is_some() || join.index_hint.is_some() {
+                let mut rhs_q = super::synthetic_rhs_get_query(join, rhs_filter.clone());
+                rhs_q.allow_scan = true;
+                if let Ok(plan) = Self::plan_access(
+                    &table,
+                    None,
+                    rhs_filter.as_ref(),
+                    Some(&rhs_q),
+                    true,
+                    false,
+                    params,
+                ) && !matches!(plan, super::AccessPlan::FullScan)
+                {
+                    let desc = match plan {
+                        super::AccessPlan::PkLookup { .. }
+                        | super::AccessPlan::CompositePkLookup { .. } => "PK_LOOKUP".to_owned(),
+                        super::AccessPlan::PkMultiLookup { .. } => "PK_MULTI_LOOKUP".to_owned(),
+                        super::AccessPlan::PkPrefixScan { .. } => "PK_PREFIX_SCAN".to_owned(),
+                        super::AccessPlan::PkRangeScan { .. } => "PK_RANGE_SCAN".to_owned(),
+                        super::AccessPlan::IndexScan { index_name, .. } => {
+                            format!("INDEX_SCAN USING {index_name}")
+                        }
+                        super::AccessPlan::IndexRangeScan { index_name, .. } => {
+                            format!("INDEX_RANGE_SCAN USING {index_name}")
+                        }
+                        super::AccessPlan::IndexMultiScan { index_name, .. } => {
+                            format!("INDEX_MULTI_SCAN USING {index_name}")
+                        }
+                        _ => String::new(),
+                    };
+                    if !desc.is_empty() {
+                        let _ = write!(line, " {desc}");
+                        return Ok(line);
+                    }
+                }
+            }
+            if let Some((_, right)) = Self::join_equality(q, base, join)
                 && let Some((access, _)) = lookup_any(&table, &right.name)
             {
                 let key = match access {

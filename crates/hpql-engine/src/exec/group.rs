@@ -315,6 +315,14 @@ impl Engine {
                     expr: Expr::GroupConcat(_),
                     ..
                 } => "group_concat".into(),
+                SelectItem::Expr {
+                    expr: Expr::FilteredAgg { agg, .. },
+                    ..
+                } => match agg.as_ref() {
+                    Expr::FuncCall { name, .. } => name.to_ascii_lowercase(),
+                    Expr::GroupConcat(_) => "group_concat".into(),
+                    _ => format!("col_{idx}"),
+                },
                 _ => format!("col_{idx}"),
             })
             .collect();
