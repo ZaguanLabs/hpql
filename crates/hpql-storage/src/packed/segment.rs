@@ -11,18 +11,20 @@ use hpql_core::HpqlError;
 use hpql_crypto::PageCipher;
 
 use super::block::{
-    BlockBuilder, CompressScratch, TARGET_BLOCK_BYTES, compress_block_into, decode_varint,
-    encode_varint,
+    BlockBuilder, CompressScratch, OUTLIER_SHRINK_TARGET, OUTLIER_SHRINK_THRESHOLD,
+    TARGET_BLOCK_BYTES, compress_block_into, decode_varint, encode_varint,
 };
 use super::bloom::BloomFilter;
 use super::zonemap::{
-    BlockZoneMapBuilder, FlatTableZoneMaps, FlatTableZoneMapsBuilder, decode_flat_table_zonemaps,
-    skip_flat_table_zonemaps,
+    BlockZoneMapBuilder, FlatTableZoneMaps, StreamingTableZoneMapEncoder,
+    decode_flat_table_zonemaps, skip_flat_table_zonemaps,
 };
 
 const DATA_TABLE_BLOCK_BYTES: usize = 8 * 1024;
 const FTS_TABLE_BLOCK_BYTES: usize = 8 * 1024;
 const CHUNK_ENTRIES: usize = 8_192;
+const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CONTIG64_STRIDE: usize = 32;
 
 #[inline]
 pub(crate) fn target_block_bytes_for_table(name: &str) -> usize {
@@ -58,13 +60,22 @@ pub(crate) struct BlockRef {
 
 /// Compact physical block offset/length directory.
 ///
-/// Uses 4 bytes/block (`Contiguous`) whenever a table's blocks are stored back-to-back within
-/// 4 GiB (the 99.99% case), cutting block-directory RAM by 3x compared to `(u64, u32)`.
+/// - Uses 4 bytes/block (`Contiguous`, `dir_kind = 0x01`) whenever a table's blocks are stored
+///   back-to-back within 4 GiB (100% wire-compatible with `v0.6`–`v0.8.4`).
+/// - Uses 4.25 bytes/block (`Contiguous64`, `dir_kind = 0x02`) when a contiguous table exceeds
+///   4 GiB (e.g. a 30 GiB compacted table), avoiding the 3x RAM / 6x footer `Sparse` fallback.
+/// - Falls back to `Sparse` (`dir_kind = 0x00`, 12 bytes/block) only for non-contiguous blocks.
 #[derive(Debug, Clone)]
 pub(crate) enum BlockDirectory {
     Contiguous {
         base: u64,
         end_rel: Box<[u32]>,
+    },
+    Contiguous64 {
+        base: u64,
+        total_bytes: u64,
+        checkpoints: Box<[u64]>,
+        lens: Box<[u32]>,
     },
     Sparse {
         offsets: Box<[u64]>,
@@ -80,7 +91,7 @@ impl BlockDirectory {
         }
     }
 
-    fn from_vecs(offsets: Vec<u64>, lens: Vec<u32>) -> Self {
+    pub(crate) fn from_vecs(offsets: Vec<u64>, lens: Vec<u32>) -> Self {
         if offsets.is_empty() {
             return Self::empty();
         }
@@ -98,16 +109,33 @@ impl BlockDirectory {
             };
             cursor = next;
         }
-        if contiguous && u32::try_from(cursor - base).is_ok() {
-            let mut end_rel = Vec::with_capacity(lens.len());
-            let mut acc = 0u32;
-            for len in lens {
-                acc += len;
-                end_rel.push(acc);
+        if contiguous {
+            let span = cursor - base;
+            if u32::try_from(span).is_ok() {
+                let mut end_rel = Vec::with_capacity(lens.len());
+                let mut acc = 0u32;
+                for len in lens {
+                    acc += len;
+                    end_rel.push(acc);
+                }
+                return Self::Contiguous {
+                    base,
+                    end_rel: end_rel.into_boxed_slice(),
+                };
             }
-            return Self::Contiguous {
+            let mut checkpoints = Vec::with_capacity(lens.len().div_ceil(CONTIG64_STRIDE));
+            let mut acc = 0u64;
+            for (bi, &len) in lens.iter().enumerate() {
+                if bi % CONTIG64_STRIDE == 0 {
+                    checkpoints.push(acc);
+                }
+                acc += u64::from(len);
+            }
+            return Self::Contiguous64 {
                 base,
-                end_rel: end_rel.into_boxed_slice(),
+                total_bytes: span,
+                checkpoints: checkpoints.into_boxed_slice(),
+                lens: lens.into_boxed_slice(),
             };
         }
         Self::Sparse {
@@ -117,20 +145,21 @@ impl BlockDirectory {
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Contiguous { end_rel, .. } => end_rel.len(),
+            Self::Contiguous64 { lens, .. } => lens.len(),
             Self::Sparse { offsets, .. } => offsets.len(),
         }
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     #[inline]
-    fn get(&self, idx: usize) -> BlockRef {
+    pub(crate) fn get(&self, idx: usize) -> BlockRef {
         match self {
             Self::Contiguous { base, end_rel } => {
                 let start_rel = if idx == 0 { 0 } else { end_rel[idx - 1] };
@@ -138,6 +167,23 @@ impl BlockDirectory {
                 BlockRef {
                     offset: base + u64::from(start_rel),
                     len: end - start_rel,
+                }
+            }
+            Self::Contiguous64 {
+                base,
+                checkpoints,
+                lens,
+                ..
+            } => {
+                let group = idx / CONTIG64_STRIDE;
+                let start_bi = group * CONTIG64_STRIDE;
+                let mut rel = checkpoints[group];
+                for &l in &lens[start_bi..idx] {
+                    rel += u64::from(l);
+                }
+                BlockRef {
+                    offset: base + rel,
+                    len: lens[idx],
                 }
             }
             Self::Sparse { offsets, lens } => BlockRef {
@@ -148,9 +194,10 @@ impl BlockDirectory {
     }
 
     #[inline]
-    fn total_sealed_bytes(&self) -> u64 {
+    pub(crate) fn total_sealed_bytes(&self) -> u64 {
         match self {
             Self::Contiguous { end_rel, .. } => u64::from(end_rel.last().copied().unwrap_or(0)),
+            Self::Contiguous64 { total_bytes, .. } => *total_bytes,
             Self::Sparse { lens, .. } => lens.iter().map(|&l| u64::from(l)).sum(),
         }
     }
@@ -1061,14 +1108,14 @@ pub(crate) fn shortest_separator<'a>(prev_last: &[u8], next_first: &'a [u8]) -> 
     }
 }
 
-/// Contiguous zero-fragmentation arena holding compressed raw blocks for a chunk/table.
+/// Contiguous zero-fragmentation arena holding compressed raw blocks for a bounded chunk.
 #[derive(Default)]
 struct FlatBlocks {
     first_keys: Vec<u8>,
     bodies: Vec<u8>,
     /// `(fk_off, fk_len, body_off, body_len, flag)`
     meta: Vec<(u32, u32, u32, u32, u8)>,
-    zonemaps: FlatTableZoneMapsBuilder,
+    zonemaps: StreamingTableZoneMapEncoder,
 }
 
 impl FlatBlocks {
@@ -1099,19 +1146,54 @@ fn finish_raw_block_into(
     zm_builder: Option<&mut BlockZoneMapBuilder>,
     scratch: &mut CompressScratch,
     allow_shuffle: bool,
+    prev_block_last_key: &mut Vec<u8>,
     out: &mut FlatBlocks,
 ) {
     let (first, raw) = builder.finish_borrow();
+    let sep = shortest_separator(prev_block_last_key, first);
     let (flag, body) = compress_block_into(raw, scratch, allow_shuffle);
     if let Some(zb) = zm_builder {
-        zb.finish_into_flat(&mut out.zonemaps);
+        zb.finish_into_stream(&mut out.zonemaps);
     }
-    out.push(first, flag, body);
+    out.push(sep, flag, body);
+    scratch.trim_oversized();
+    prev_block_last_key.clear();
+    prev_block_last_key.extend_from_slice(builder.last_key());
     builder.reset();
+}
+
+fn compute_byte_bounded_ranges(
+    len: usize,
+    entry_bytes: impl Fn(usize) -> usize,
+) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut acc_bytes = 0usize;
+    let mut acc_entries = 0usize;
+    for i in 0..len {
+        let sz = entry_bytes(i);
+        if acc_entries > 0 && (acc_entries >= CHUNK_ENTRIES || acc_bytes + sz > CHUNK_BYTES) {
+            ranges.push((start, i));
+            start = i;
+            acc_bytes = 0;
+            acc_entries = 0;
+        }
+        acc_bytes += sz;
+        acc_entries += 1;
+    }
+    if start < len {
+        ranges.push((start, len));
+    }
+    ranges
 }
 
 fn build_chunk_live(
     entries: &[(Vec<u8>, Vec<u8>)],
+    start: usize,
+    end: usize,
     target_bytes: usize,
     want_zm: bool,
     allow_shuffle: bool,
@@ -1119,14 +1201,20 @@ fn build_chunk_live(
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
     let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
+    let mut prev_last_key = if start > 0 {
+        entries[start - 1].0.clone()
+    } else {
+        Vec::new()
+    };
     let mut blocks = FlatBlocks::default();
-    for (k, v) in entries {
+    for (k, v) in &entries[start..end] {
         if !builder.is_empty() && builder.estimated_size() + k.len() + v.len() + 16 > target_bytes {
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
                 &mut scratch,
                 allow_shuffle,
+                &mut prev_last_key,
                 &mut blocks,
             );
         }
@@ -1141,14 +1229,17 @@ fn build_chunk_live(
             zm_builder.as_mut(),
             &mut scratch,
             allow_shuffle,
+            &mut prev_last_key,
             &mut blocks,
         );
     }
-    (blocks, entries.len() as u64, false)
+    (blocks, (end - start) as u64, false)
 }
 
 fn build_chunk_versioned(
     entries: &[(Vec<u8>, Option<Vec<u8>>)],
+    start: usize,
+    end: usize,
     target_bytes: usize,
     want_zm: bool,
     allow_shuffle: bool,
@@ -1156,10 +1247,15 @@ fn build_chunk_versioned(
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
     let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
+    let mut prev_last_key = if start > 0 {
+        entries[start - 1].0.clone()
+    } else {
+        Vec::new()
+    };
     let mut blocks = FlatBlocks::default();
     let mut live_count = 0u64;
     let mut has_tombstones = false;
-    for (k, v) in entries {
+    for (k, v) in &entries[start..end] {
         if v.is_some() {
             live_count += 1;
         } else {
@@ -1174,6 +1270,7 @@ fn build_chunk_versioned(
                 zm_builder.as_mut(),
                 &mut scratch,
                 allow_shuffle,
+                &mut prev_last_key,
                 &mut blocks,
             );
         }
@@ -1188,6 +1285,7 @@ fn build_chunk_versioned(
             zm_builder.as_mut(),
             &mut scratch,
             allow_shuffle,
+            &mut prev_last_key,
             &mut blocks,
         );
     }
@@ -1205,6 +1303,11 @@ fn build_chunk_flat(
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
     let mut scratch = CompressScratch::with_capacity(target_bytes + 512);
+    let mut prev_last_key = if start > 0 {
+        flat.key(start - 1).to_vec()
+    } else {
+        Vec::new()
+    };
     let mut blocks = FlatBlocks::default();
     for i in start..end {
         let (k, v) = flat.pair(i);
@@ -1214,6 +1317,7 @@ fn build_chunk_flat(
                 zm_builder.as_mut(),
                 &mut scratch,
                 allow_shuffle,
+                &mut prev_last_key,
                 &mut blocks,
             );
         }
@@ -1228,6 +1332,7 @@ fn build_chunk_flat(
             zm_builder.as_mut(),
             &mut scratch,
             allow_shuffle,
+            &mut prev_last_key,
             &mut blocks,
         );
     }
@@ -1245,6 +1350,11 @@ fn build_chunk_flat_changes(
     let mut builder = BlockBuilder::new();
     let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
     let mut scratch = CompressScratch::default();
+    let mut prev_last_key = if start > 0 {
+        flat.key(start - 1).to_vec()
+    } else {
+        Vec::new()
+    };
     let mut blocks = FlatBlocks::default();
     let mut live_count = 0_u64;
     let mut has_tombstones = false;
@@ -1255,19 +1365,23 @@ fn build_chunk_flat_changes(
         } else {
             has_tombstones = true;
         }
-        if let Some(zb) = zm_builder.as_mut() {
-            zb.observe_entry(v);
-        }
-        builder.add(k, v);
-        if builder.estimated_size() >= target_block_bytes {
+        if !builder.is_empty()
+            && builder.estimated_size() + k.len() + v.map_or(0, <[u8]>::len) + 16
+                > target_block_bytes
+        {
             finish_raw_block_into(
                 &mut builder,
                 zm_builder.as_mut(),
                 &mut scratch,
                 allow_shuffle,
+                &mut prev_last_key,
                 &mut blocks,
             );
         }
+        if let Some(zb) = zm_builder.as_mut() {
+            zb.observe_entry(v);
+        }
+        builder.add(k, v);
     }
     if !builder.is_empty() {
         finish_raw_block_into(
@@ -1275,6 +1389,7 @@ fn build_chunk_flat_changes(
             zm_builder.as_mut(),
             &mut scratch,
             allow_shuffle,
+            &mut prev_last_key,
             &mut blocks,
         );
     }
@@ -1296,9 +1411,9 @@ fn build_table_chunk(
         TableEntries::FlatChanges(f) => {
             build_chunk_flat_changes(f, start, end, target, want_zm, is_data_table)
         }
-        TableEntries::Live(v) => build_chunk_live(&v[start..end], target, want_zm, is_data_table),
+        TableEntries::Live(v) => build_chunk_live(v, start, end, target, want_zm, is_data_table),
         TableEntries::Versioned(v) => {
-            build_chunk_versioned(&v[start..end], target, want_zm, is_data_table)
+            build_chunk_versioned(v, start, end, target, want_zm, is_data_table)
         }
     }
 }
@@ -1381,26 +1496,28 @@ pub(crate) fn build_segment_streaming(
         let table_last_key = entries.last_key().to_vec();
         let want_bloom = table_uses_bloom(&name);
 
-        let n_chunks = if len >= CHUNK_ENTRIES * 2 {
-            len.div_ceil(CHUNK_ENTRIES)
-        } else {
-            1
-        };
-        let step = len.div_ceil(n_chunks);
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
-        for c_idx in 0..n_chunks {
-            let start = c_idx * step;
-            let end = (start + step).min(len);
-            if start < end {
-                ranges.push((start, end));
+        let ranges = match &entries {
+            TableEntries::Flat(f) => compute_byte_bounded_ranges(len, |i| {
+                let (k, v) = f.pair(i);
+                k.len() + v.len()
+            }),
+            TableEntries::FlatChanges(f) => compute_byte_bounded_ranges(len, |i| {
+                let (k, v) = f.pair(i);
+                k.len() + v.map_or(0, <[u8]>::len)
+            }),
+            TableEntries::Live(v) => {
+                compute_byte_bounded_ranges(len, |i| v[i].0.len() + v[i].1.len())
             }
-        }
+            TableEntries::Versioned(v) => compute_byte_bounded_ranges(len, |i| {
+                v[i].0.len() + v[i].1.as_ref().map_or(0, Vec::len)
+            }),
+        };
 
         let mut key_builder = KeyIndexBuilder::new();
         let mut block_offsets: Vec<u64> = Vec::new();
         let mut block_lens: Vec<u32> = Vec::new();
         let want_zm = zone_maps_enabled && table_uses_zonemap(&name);
-        let mut zonemaps = FlatTableZoneMapsBuilder::new();
+        let mut zonemaps = StreamingTableZoneMapEncoder::new();
         let mut live_count = 0u64;
         let mut has_tombstones = false;
         let mut bloom: Option<BloomFilter> = None;
@@ -1459,7 +1576,7 @@ pub(crate) fn build_segment_streaming(
                 live_count += live;
                 has_tombstones |= tomb;
                 if want_zm && blocks.zonemaps.len() == blocks.len() {
-                    zonemaps.extend_from_builder(&blocks.zonemaps);
+                    zonemaps.extend_from(&blocks.zonemaps);
                 }
                 for b_idx in 0..blocks.len() {
                     let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
@@ -1486,6 +1603,13 @@ pub(crate) fn build_segment_streaming(
                     if sealed_out.len() >= STREAM_FLUSH_BYTES {
                         write_chunk(batch_start_off, &sealed_out)?;
                         sealed_out.clear();
+                        if sealed_out.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                            sealed_out.shrink_to(OUTLIER_SHRINK_TARGET);
+                        }
+                        if plain_scratch.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                            plain_scratch.clear();
+                            plain_scratch.shrink_to(OUTLIER_SHRINK_TARGET);
+                        }
                         batch_start_off = cursor;
                     }
                 }
@@ -1500,7 +1624,7 @@ pub(crate) fn build_segment_streaming(
         drop(entries);
 
         if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
-            pending_zms.insert(name.clone(), zonemaps.finish_encoded());
+            pending_zms.insert(name.clone(), zonemaps.finish_with_header());
         }
         table_map.insert(
             name,
@@ -1521,11 +1645,12 @@ pub(crate) fn build_segment_streaming(
     ))
 }
 
-/// Streaming segment builder for borrowed [`crate::FlatKvTable`]s with bounded-wave parallel
-/// per-table LZ4 compression and Bloom construction (FR-21).
+/// Streaming segment builder for borrowed [`crate::FlatKvTable`]s with bounded-wave byte-chunked
+/// parallel LZ4 compression and Bloom construction.
 ///
-/// Streams compressed blocks to disk in 64 KiB batches after each wave so transient memory
-/// remains bounded while saturating multi-core CPUs across wide-index bulk chunks.
+/// Splits each table into `<= 4 MiB` / `<= 8192`-entry sub-chunks compressed in bounded waves
+/// of up to 4 threads and immediately streamed in 64 KiB batches, capping transient `FlatBlocks`
+/// RAM at `<= 16 MiB` even on multi-hundred-MiB large-JSON bulk chunks.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn build_segment_direct_flat(
     segment_id: u64,
@@ -1546,154 +1671,151 @@ pub(crate) fn build_segment_direct_flat(
         return Ok((Segment::new(segment_id, HashMap::new()), 0));
     }
 
-    let total_entries: usize = non_empty.iter().map(|(_, f)| f.len()).sum();
-    let workers = if total_entries >= 4_096 {
-        thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(6)
-    } else {
-        1
-    };
-
-    if workers > 1 && (non_empty.len() >= 2 || total_entries >= CHUNK_ENTRIES * 2) {
-        // Schedule largest tables first in bounded parallel waves so big FTS / index tables
-        // compress concurrently alongside smaller tables with bounded transient memory.
-        let mut order: Vec<usize> = (0..non_empty.len()).collect();
-        order.sort_by(|&a, &b| non_empty[b].1.len().cmp(&non_empty[a].1.len()));
-
-        let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
-        let mut pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
-        let mut sealed_out: Vec<u8> =
-            Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
-        let mut cursor = base_offset;
-
-        for wave in order.chunks(workers) {
-            let built_wave: Vec<(&str, &crate::FlatKvTable, FlatBlocks, BloomFilter)> =
-                thread::scope(|scope| {
-                    let handles: Vec<_> = wave
-                        .iter()
-                        .map(|&idx| {
-                            let (name, flat) = non_empty[idx];
-                            scope.spawn(move || {
-                                let target = target_block_bytes_for_table(name);
-                                let want_bloom = !skip_bloom && table_uses_bloom(name);
-                                let bloom = if want_bloom {
-                                    BloomFilter::build((0..flat.len()).map(|i| flat.key(i)))
-                                } else {
-                                    BloomFilter::with_capacity(0)
-                                };
-                                let is_data_table = table_uses_zonemap(name);
-                                let want_zm = zone_maps_enabled && is_data_table;
-                                let (blocks, _, _) = build_chunk_flat(
-                                    flat,
-                                    0,
-                                    flat.len(),
-                                    target,
-                                    want_zm,
-                                    is_data_table,
-                                );
-                                (name, flat, blocks, bloom)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("flat segment worker should not panic"))
-                        .collect()
-                });
-
-            sealed_out.clear();
-            let mut batch_start_off = cursor;
-            for (name, flat, blocks, bloom) in built_wave {
-                let n = blocks.len();
-                let mut key_builder = KeyIndexBuilder::with_capacity(n);
-                let mut block_offsets: Vec<u64> = Vec::with_capacity(n);
-                let mut block_lens: Vec<u32> = Vec::with_capacity(n);
-                for b_idx in 0..n {
-                    let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
-                    let fk = &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
-                    let (flag, body) = blocks.block(b_idx);
-                    key_builder.push(fk);
-                    let before = sealed_out.len();
-                    seal_precompressed_into(
-                        flag,
-                        body,
-                        cursor,
-                        cipher,
-                        &mut plain_scratch,
-                        &mut sealed_out,
-                    )?;
-                    let sealed_len = sealed_out.len() - before;
-                    let len_u32 = u32::try_from(sealed_len)
-                        .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
-                    block_offsets.push(cursor);
-                    block_lens.push(len_u32);
-                    cursor = cursor
-                        .checked_add(u64::from(len_u32))
-                        .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
-                    if sealed_out.len() >= STREAM_FLUSH_BYTES {
-                        write_chunk(batch_start_off, &sealed_out)?;
-                        sealed_out.clear();
-                        batch_start_off = cursor;
-                    }
-                }
-                let table_last_key = flat.key(flat.len() - 1);
-                if n > 0 && blocks.zonemaps.len() == n {
-                    pending_zms.insert(name.to_owned(), blocks.zonemaps.finish_encoded());
-                }
-                table_map.insert(
-                    name.to_owned(),
-                    TableSegment::from_key_index(
-                        key_builder.finish(table_last_key),
-                        block_offsets,
-                        block_lens,
-                        bloom,
-                        flat.len() as u64,
-                        false,
-                    ),
-                );
-            }
-            if !sealed_out.is_empty() {
-                write_chunk(batch_start_off, &sealed_out)?;
-                sealed_out.clear();
-            }
-        }
-        return Ok((
-            Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
-            cursor - base_offset,
-        ));
-    }
-
+    let max_workers = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(4);
     let mut table_map: HashMap<String, TableSegment> = HashMap::with_capacity(non_empty.len());
     let mut pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
     let mut builder = BlockBuilder::new();
     let mut scratch = CompressScratch::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
-    let mut batch_start_off = base_offset;
     let mut cursor = base_offset;
 
     for (name, flat) in non_empty {
+        let len = flat.len();
         let target = target_block_bytes_for_table(name);
         let want_bloom = !skip_bloom && table_uses_bloom(name);
         let is_data_table = table_uses_zonemap(name);
         let want_zm = zone_maps_enabled && is_data_table;
-        let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-        let mut zonemaps = FlatTableZoneMapsBuilder::new();
-        let mut bloom = if want_bloom {
-            BloomFilter::with_capacity(flat.len())
-        } else {
-            BloomFilter::with_capacity(0)
-        };
+        let table_last_key = flat.key(len - 1);
+
+        let ranges = compute_byte_bounded_ranges(len, |i| {
+            let (k, v) = flat.pair(i);
+            k.len() + v.len()
+        });
+        let use_parallel_waves =
+            max_workers > 1 && (ranges.len() >= 2 || (want_bloom && len >= 4_096));
+
         let mut key_builder = KeyIndexBuilder::new();
         let mut block_offsets: Vec<u64> = Vec::new();
         let mut block_lens: Vec<u32> = Vec::new();
+        let mut zonemaps = StreamingTableZoneMapEncoder::new();
+        sealed_out.clear();
+        let mut batch_start_off = cursor;
+
+        if use_parallel_waves {
+            let mut bloom: Option<BloomFilter> = None;
+            for (wave_idx, wave) in ranges.chunks(max_workers).enumerate() {
+                let build_bloom_now = want_bloom && wave_idx == 0;
+                let (wave_bloom, wave_chunks): (Option<BloomFilter>, Vec<ChunkBuildOutput>) =
+                    thread::scope(|scope| {
+                        let bloom_handle = build_bloom_now.then(|| {
+                            scope.spawn(move || {
+                                BloomFilter::build((0..flat.len()).map(|i| flat.key(i)))
+                            })
+                        });
+                        let chunk_handles: Vec<_> = wave
+                            .iter()
+                            .map(|&(start, end)| {
+                                scope.spawn(move || {
+                                    build_chunk_flat(
+                                        flat,
+                                        start,
+                                        end,
+                                        target,
+                                        want_zm,
+                                        is_data_table,
+                                    )
+                                })
+                            })
+                            .collect();
+                        let b = bloom_handle
+                            .map(|h| h.join().expect("bloom worker thread should not panic"));
+                        let chunks = chunk_handles
+                            .into_iter()
+                            .map(|h| h.join().expect("flat segment worker should not panic"))
+                            .collect();
+                        (b, chunks)
+                    });
+                if let Some(b) = wave_bloom {
+                    bloom = Some(b);
+                }
+
+                for (blocks, _, _) in wave_chunks {
+                    if want_zm && blocks.zonemaps.len() == blocks.len() {
+                        zonemaps.extend_from(&blocks.zonemaps);
+                    }
+                    for b_idx in 0..blocks.len() {
+                        let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
+                        let fk =
+                            &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
+                        let (flag, body) = blocks.block(b_idx);
+                        key_builder.push(fk);
+                        let before = sealed_out.len();
+                        seal_precompressed_into(
+                            flag,
+                            body,
+                            cursor,
+                            cipher,
+                            &mut plain_scratch,
+                            &mut sealed_out,
+                        )?;
+                        let sealed_len = sealed_out.len() - before;
+                        let len_u32 = u32::try_from(sealed_len)
+                            .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
+                        block_offsets.push(cursor);
+                        block_lens.push(len_u32);
+                        cursor = cursor
+                            .checked_add(u64::from(len_u32))
+                            .ok_or_else(|| HpqlError::Storage("segment offset overflow".into()))?;
+                        if sealed_out.len() >= STREAM_FLUSH_BYTES {
+                            write_chunk(batch_start_off, &sealed_out)?;
+                            sealed_out.clear();
+                            if sealed_out.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                                sealed_out.shrink_to(OUTLIER_SHRINK_TARGET);
+                            }
+                            if plain_scratch.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                                plain_scratch.clear();
+                                plain_scratch.shrink_to(OUTLIER_SHRINK_TARGET);
+                            }
+                            batch_start_off = cursor;
+                        }
+                    }
+                }
+            }
+            if !sealed_out.is_empty() {
+                write_chunk(batch_start_off, &sealed_out)?;
+                sealed_out.clear();
+            }
+            if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
+                pending_zms.insert(name.to_owned(), zonemaps.finish_with_header());
+            }
+            table_map.insert(
+                name.to_owned(),
+                TableSegment::from_key_index(
+                    key_builder.finish(table_last_key),
+                    block_offsets,
+                    block_lens,
+                    bloom.unwrap_or_else(|| BloomFilter::with_capacity(0)),
+                    len as u64,
+                    false,
+                ),
+            );
+            continue;
+        }
+
+        let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
+        let mut bloom = if want_bloom {
+            BloomFilter::with_capacity(len)
+        } else {
+            BloomFilter::with_capacity(0)
+        };
         let mut prev_last_key: Vec<u8> = Vec::new();
 
         let mut flush_block = |builder: &mut BlockBuilder,
                                zm_builder: &mut Option<BlockZoneMapBuilder>,
-                               zonemaps: &mut FlatTableZoneMapsBuilder,
+                               zonemaps: &mut StreamingTableZoneMapEncoder,
                                scratch: &mut CompressScratch,
                                plain_scratch: &mut Vec<u8>,
                                sealed_out: &mut Vec<u8>,
@@ -1708,11 +1830,12 @@ pub(crate) fn build_segment_direct_flat(
             let sep = shortest_separator(prev_last_key, first);
             key_builder.push(sep);
             if let Some(zb) = zm_builder.as_mut() {
-                zb.finish_into_flat(zonemaps);
+                zb.finish_into_stream(zonemaps);
             }
             let (flag, body) = compress_block_into(raw, scratch, is_data_table);
             let before = sealed_out.len();
             seal_precompressed_into(flag, body, *cursor, cipher, plain_scratch, sealed_out)?;
+            scratch.trim_oversized();
             let sealed_len = sealed_out.len() - before;
             let len_u32 = u32::try_from(sealed_len)
                 .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
@@ -1727,12 +1850,19 @@ pub(crate) fn build_segment_direct_flat(
             if sealed_out.len() >= STREAM_FLUSH_BYTES {
                 write_chunk(*batch_start_off, sealed_out)?;
                 sealed_out.clear();
+                if sealed_out.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                    sealed_out.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
+                if plain_scratch.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                    plain_scratch.clear();
+                    plain_scratch.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
                 *batch_start_off = *cursor;
             }
             Ok(())
         };
 
-        for i in 0..flat.len() {
+        for i in 0..len {
             let (k, v) = flat.pair(i);
             if want_bloom {
                 bloom.insert_key(k);
@@ -1774,9 +1904,12 @@ pub(crate) fn build_segment_direct_flat(
                 &mut prev_last_key,
             )?;
         }
-        let table_last_key = flat.key(flat.len() - 1);
+        if !sealed_out.is_empty() {
+            write_chunk(batch_start_off, &sealed_out)?;
+            sealed_out.clear();
+        }
         if want_zm && !block_offsets.is_empty() && zonemaps.len() == block_offsets.len() {
-            pending_zms.insert(name.to_owned(), zonemaps.finish_encoded());
+            pending_zms.insert(name.to_owned(), zonemaps.finish_with_header());
         }
         table_map.insert(
             name.to_owned(),
@@ -1785,14 +1918,10 @@ pub(crate) fn build_segment_direct_flat(
                 block_offsets,
                 block_lens,
                 bloom,
-                flat.len() as u64,
+                len as u64,
                 false,
             ),
         );
-    }
-
-    if !sealed_out.is_empty() {
-        write_chunk(batch_start_off, &sealed_out)?;
     }
 
     Ok((
@@ -1830,12 +1959,19 @@ fn encode_segment_tables_v2(tables: &HashMap<String, TableSegment>, out: &mut Ve
         out.extend_from_slice(&tbl.keys.data);
         match &tbl.blocks {
             BlockDirectory::Contiguous { base, end_rel } => {
-                out.push(0x01); // contiguous varint lengths
+                out.push(0x01); // contiguous varint lengths (<= 4 GiB span)
                 out.extend_from_slice(&base.to_le_bytes());
                 let mut prev = 0u32;
                 for &er in end_rel {
                     encode_varint((er - prev) as usize, out);
                     prev = er;
+                }
+            }
+            BlockDirectory::Contiguous64 { base, lens, .. } => {
+                out.push(0x02); // contiguous varint lengths (> 4 GiB span)
+                out.extend_from_slice(&base.to_le_bytes());
+                for &len in lens {
+                    encode_varint(len as usize, out);
                 }
             }
             BlockDirectory::Sparse { offsets, lens } => {
@@ -1847,6 +1983,85 @@ fn encode_segment_tables_v2(tables: &HashMap<String, TableSegment>, out: &mut Ve
             }
         }
     }
+}
+
+fn stream_segment_tables_v2(
+    tables: &HashMap<String, TableSegment>,
+    write: &mut impl FnMut(&[u8]) -> Result<(), HpqlError>,
+) -> Result<(), HpqlError> {
+    let mut scratch = Vec::with_capacity(4096);
+    encode_varint(tables.len(), &mut scratch);
+    write(&scratch)?;
+    for (name, tbl) in tables {
+        scratch.clear();
+        encode_varint(name.len(), &mut scratch);
+        scratch.extend_from_slice(name.as_bytes());
+        scratch.extend_from_slice(&tbl.live_count.to_le_bytes());
+        scratch.push(u8::from(tbl.has_tombstones));
+        write(&scratch)?;
+
+        // Stream Bloom filter header + bits directly without copying the bitset.
+        scratch.clear();
+        tbl.bloom.encode_header_into(&mut scratch);
+        write(&scratch)?;
+        if !tbl.bloom.bits().is_empty() {
+            write(tbl.bloom.bits())?;
+        }
+
+        scratch.clear();
+        encode_varint(tbl.num_blocks(), &mut scratch);
+        let last_key = tbl.table_last_key();
+        encode_varint(last_key.len(), &mut scratch);
+        scratch.extend_from_slice(last_key);
+        encode_varint(tbl.keys.data.len(), &mut scratch);
+        write(&scratch)?;
+        if !tbl.keys.data.is_empty() {
+            write(&tbl.keys.data)?;
+        }
+
+        scratch.clear();
+        match &tbl.blocks {
+            BlockDirectory::Contiguous { base, end_rel } => {
+                scratch.push(0x01);
+                scratch.extend_from_slice(&base.to_le_bytes());
+                let mut prev = 0u32;
+                for &er in end_rel {
+                    encode_varint((er - prev) as usize, &mut scratch);
+                    prev = er;
+                    if scratch.len() >= 4000 {
+                        write(&scratch)?;
+                        scratch.clear();
+                    }
+                }
+            }
+            BlockDirectory::Contiguous64 { base, lens, .. } => {
+                scratch.push(0x02);
+                scratch.extend_from_slice(&base.to_le_bytes());
+                for &len in lens {
+                    encode_varint(len as usize, &mut scratch);
+                    if scratch.len() >= 4000 {
+                        write(&scratch)?;
+                        scratch.clear();
+                    }
+                }
+            }
+            BlockDirectory::Sparse { offsets, lens } => {
+                scratch.push(0x00);
+                for (&off, &len) in offsets.iter().zip(lens.iter()) {
+                    scratch.extend_from_slice(&off.to_le_bytes());
+                    scratch.extend_from_slice(&len.to_le_bytes());
+                    if scratch.len() >= 4000 {
+                        write(&scratch)?;
+                        scratch.clear();
+                    }
+                }
+            }
+        }
+        if !scratch.is_empty() {
+            write(&scratch)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1898,6 +2113,29 @@ fn decode_segment_tables_v2(
             BlockDirectory::Contiguous {
                 base,
                 end_rel: end_rel.into_boxed_slice(),
+            }
+        } else if dir_kind == 0x02 {
+            let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
+            let base = u64::from_le_bytes(*base_bytes);
+            rest = r;
+            let mut lens = Vec::with_capacity(blk_count);
+            let mut checkpoints = Vec::with_capacity(blk_count.div_ceil(CONTIG64_STRIDE));
+            let mut acc = 0u64;
+            for bi in 0..blk_count {
+                let (blen, r) = decode_varint(rest).ok_or_else(err)?;
+                let blen_u32 = u32::try_from(blen).map_err(|_| err())?;
+                if bi % CONTIG64_STRIDE == 0 {
+                    checkpoints.push(acc);
+                }
+                acc = acc.checked_add(u64::from(blen_u32)).ok_or_else(err)?;
+                lens.push(blen_u32);
+                rest = r;
+            }
+            BlockDirectory::Contiguous64 {
+                base,
+                total_bytes: acc,
+                checkpoints: checkpoints.into_boxed_slice(),
+                lens: lens.into_boxed_slice(),
             }
         } else if dir_kind == 0x00 {
             let mut offsets = Vec::with_capacity(blk_count);
@@ -1952,7 +2190,7 @@ fn skip_segment_tables_v2(mut input: &[u8]) -> Result<&[u8], HpqlError> {
         let (kdata_len, rest) = decode_varint(rest).ok_or_else(err)?;
         let rest = rest.get(kdata_len..).ok_or_else(err)?;
         let (&dir_kind, mut rest) = rest.split_first().ok_or_else(err)?;
-        if dir_kind == 0x01 {
+        if dir_kind == 0x01 || dir_kind == 0x02 {
             rest = rest.get(8..).ok_or_else(err)?;
             for _ in 0..blk_count {
                 let (_, r) = decode_varint(rest).ok_or_else(err)?;
@@ -2118,6 +2356,10 @@ pub(crate) fn decode_single_table_zonemaps(
     Ok(Some(zms))
 }
 
+pub(crate) fn estimate_segment_footer_len(seg: &Segment) -> usize {
+    28 + estimate_tables_encoded_len(&seg.tables)
+}
+
 /// Encodes one segment's table directory (`KeyIndex`, block directory, Bloom filters) into a
 /// compact immutable footer.
 ///
@@ -2125,7 +2367,7 @@ pub(crate) fn decode_single_table_zonemaps(
 ///   out-of-line zone-map pointer so `open()` stays identical in size and latency to V1.
 /// - When `zm_ref` is `None`, emits `SEG_FOOTER_V1` (byte-identical to `v0.7.17`).
 pub(crate) fn encode_segment_footer(seg: &Segment, zm_ref: Option<(u64, u32)>) -> Vec<u8> {
-    let est = 28 + estimate_tables_encoded_len(&seg.tables);
+    let est = estimate_segment_footer_len(seg);
     let mut out = Vec::with_capacity(est);
     if let Some((zm_offset, zm_len)) = zm_ref {
         out.extend_from_slice(SEG_FOOTER_V3_MAGIC);
@@ -2139,6 +2381,27 @@ pub(crate) fn encode_segment_footer(seg: &Segment, zm_ref: Option<(u64, u32)>) -
         encode_segment_tables_v2(&seg.tables, &mut out);
     }
     out
+}
+
+/// Streams a segment footer (`SEG_FOOTER_V3` or `SEG_FOOTER_V1`) directly into `write` in
+/// bounded ~4 KiB chunks with zero full-footer heap allocation.
+pub(crate) fn stream_segment_footer(
+    seg: &Segment,
+    zm_ref: Option<(u64, u32)>,
+    write: &mut impl FnMut(&[u8]) -> Result<(), HpqlError>,
+) -> Result<(), HpqlError> {
+    if let Some((zm_offset, zm_len)) = zm_ref {
+        write(SEG_FOOTER_V3_MAGIC)?;
+        write(&seg.id.to_le_bytes())?;
+        stream_segment_tables_v2(&seg.tables, write)?;
+        write(&zm_offset.to_le_bytes())?;
+        write(&zm_len.to_le_bytes())?;
+    } else {
+        write(SEG_FOOTER_V1_MAGIC)?;
+        write(&seg.id.to_le_bytes())?;
+        stream_segment_tables_v2(&seg.tables, write)?;
+    }
+    Ok(())
 }
 
 /// Decodes a self-contained segment footer (`SEG_FOOTER_V1`, `SEG_FOOTER_V2`, or

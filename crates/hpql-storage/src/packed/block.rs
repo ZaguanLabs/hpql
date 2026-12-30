@@ -17,6 +17,7 @@
 //! - Encrypted (`HPQLPKE1`): `XChaCha20-Poly1305(aad = db_id || domain || offset, [flags: 1B][payload])`
 
 use std::cmp::Ordering;
+use std::io;
 use std::sync::Arc;
 
 use hpql_core::HpqlError;
@@ -27,6 +28,8 @@ const RESTART_INTERVAL: usize = 8;
 const FLAG_LZ4: u8 = 0x01;
 const FLAG_SHUFFLE_LZ4: u8 = 0x02;
 const KNOWN_BLOCK_FLAGS: u8 = FLAG_LZ4 | FLAG_SHUFFLE_LZ4;
+pub(crate) const OUTLIER_SHRINK_THRESHOLD: usize = 256 * 1024;
+pub(crate) const OUTLIER_SHRINK_TARGET: usize = 64 * 1024;
 
 #[inline]
 pub(crate) fn encode_varint(mut n: usize, out: &mut Vec<u8>) {
@@ -137,9 +140,13 @@ impl BlockBuilder {
         &self.last_key
     }
 
-    /// Resets the builder for the next block while keeping its heap capacity.
+    /// Resets the builder for the next block while keeping bounded heap capacity
+    /// (trimming outlier multi-MiB allocations from huge JSON/blob rows).
     pub(crate) fn reset(&mut self) {
         self.buf.clear();
+        if self.buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+            self.buf.shrink_to(OUTLIER_SHRINK_TARGET);
+        }
         self.restarts.clear();
         self.first_key.clear();
         self.last_key.clear();
@@ -181,6 +188,22 @@ impl CompressScratch {
             comp: Vec::with_capacity(cap),
             shuf_in: Vec::new(),
             shuf_out: Vec::new(),
+        }
+    }
+
+    /// Trims outlier multi-MiB scratch capacities after compressing a huge row/block.
+    pub(crate) fn trim_oversized(&mut self) {
+        if self.comp.capacity() > OUTLIER_SHRINK_THRESHOLD {
+            self.comp.clear();
+            self.comp.shrink_to(OUTLIER_SHRINK_TARGET);
+        }
+        if self.shuf_in.capacity() > OUTLIER_SHRINK_THRESHOLD {
+            self.shuf_in.clear();
+            self.shuf_in.shrink_to(OUTLIER_SHRINK_TARGET);
+        }
+        if self.shuf_out.capacity() > OUTLIER_SHRINK_THRESHOLD {
+            self.shuf_out.clear();
+            self.shuf_out.shrink_to(OUTLIER_SHRINK_TARGET);
         }
     }
 }
@@ -747,6 +770,7 @@ impl BlockData {
 /// Reusable zero-allocation sequential cursor over unsealed blocks for streaming compaction.
 pub(crate) struct ReusableBlockCursor {
     raw: Vec<u8>,
+    sealed_buf: Vec<u8>,
     data_end: usize,
     pos: usize,
     cur_key: Vec<u8>,
@@ -758,12 +782,63 @@ impl ReusableBlockCursor {
     pub(crate) fn with_capacity(raw_cap: usize) -> Self {
         Self {
             raw: Vec::with_capacity(raw_cap),
+            sealed_buf: Vec::new(),
             data_end: 0,
             pos: 0,
             cur_key: Vec::with_capacity(64),
             cur_val_range: None,
             valid: false,
         }
+    }
+
+    /// Frees all heap backing buffers once a segment cursor reaches EOF so exhausted segments
+    /// do not pin high-water-mark buffers during K-way merge compaction.
+    pub(crate) fn release_buffers(&mut self) {
+        self.raw = Vec::new();
+        self.sealed_buf = Vec::new();
+        self.cur_key = Vec::new();
+        self.data_end = 0;
+        self.pos = 0;
+        self.cur_val_range = None;
+        self.valid = false;
+    }
+
+    /// Reads a sealed block of `len` bytes using a stack buffer (for `<= 12 KiB`) or this
+    /// cursor's reusable `sealed_buf` (avoiding per-block heap allocation on large JSON blocks),
+    /// then verifies and decompresses it into `self.raw`.
+    pub(crate) fn load_from_reader(
+        &mut self,
+        len: usize,
+        offset: u64,
+        cipher: Option<&PageCipher>,
+        read_exact: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> Result<(), HpqlError> {
+        if len <= 12_288 {
+            let mut stack_buf = [0u8; 12_288];
+            let sealed = &mut stack_buf[..len];
+            read_exact(sealed).map_err(|e| {
+                HpqlError::Storage(format!("block read failed at {offset}: {e}"))
+            })?;
+            if self.sealed_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                self.sealed_buf.clear();
+                self.sealed_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+            }
+            return self.load_sealed(sealed, offset, cipher);
+        }
+        self.sealed_buf.resize(len, 0);
+        read_exact(&mut self.sealed_buf).map_err(|e| {
+            HpqlError::Storage(format!("block read failed at {offset}: {e}"))
+        })?;
+        // Temporarily swap `sealed_buf` out so `load_sealed` can borrow `&mut self` cleanly.
+        let mut sealed = std::mem::take(&mut self.sealed_buf);
+        let res = self.load_sealed(&sealed, offset, cipher);
+        if sealed.capacity() > OUTLIER_SHRINK_THRESHOLD && len.saturating_mul(4) < sealed.capacity()
+        {
+            sealed.clear();
+            sealed.shrink_to(len.max(OUTLIER_SHRINK_TARGET));
+        }
+        self.sealed_buf = sealed;
+        res
     }
 
     /// Verifies and decompresses `sealed` directly into this cursor's reusable buffer.
@@ -825,6 +900,12 @@ impl ReusableBlockCursor {
             self.raw.truncate(n);
         } else {
             self.raw.extend_from_slice(body);
+        }
+        if self.raw.capacity() > OUTLIER_SHRINK_THRESHOLD
+            && self.raw.len().saturating_mul(4) < self.raw.capacity()
+        {
+            self.raw
+                .shrink_to(self.raw.len().max(OUTLIER_SHRINK_TARGET));
         }
 
         if self.raw.len() < 4 {

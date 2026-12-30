@@ -51,8 +51,9 @@ use crate::{
 };
 
 use block::{
-    BlockBuilder, BlockData, BlockHit, BlockStreamCursor, CompressScratch, ReusableBlockCursor,
-    compress_block_into, decode_varint, encode_varint, seal_metadata_block, unseal_block,
+    BlockBuilder, BlockData, BlockHit, BlockStreamCursor, CompressScratch, OUTLIER_SHRINK_TARGET,
+    OUTLIER_SHRINK_THRESHOLD, ReusableBlockCursor, compress_block_into, decode_varint,
+    encode_varint, seal_metadata_block, unseal_block,
 };
 use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
@@ -60,10 +61,11 @@ use segment::{
     BlockRef, KeyIndexBuilder, Segment, TableEntries, TableSegment, ZONEMAP_BLOCK_V2_MAGIC,
     build_segment_direct_flat, build_segment_streaming, decode_manifest_with_footers,
     encode_manifest, encode_segment_footer, encode_segment_zonemaps_raw,
-    extract_single_table_zonemaps_raw, index_segment_zonemaps, shortest_separator,
-    table_uses_bloom, table_uses_zonemap, target_block_bytes_for_table,
+    estimate_segment_footer_len, extract_single_table_zonemaps_raw, index_segment_zonemaps,
+    shortest_separator, stream_segment_footer, table_uses_bloom, table_uses_zonemap,
+    target_block_bytes_for_table,
 };
-use zonemap::{BlockZoneMapBuilder, FlatTableZoneMapsBuilder};
+use zonemap::{BlockZoneMapBuilder, StreamingTableZoneMapEncoder};
 
 const MAGIC_PLAIN: &[u8; 8] = b"HPQLPK1\0";
 const MAGIC_ENC: &[u8; 8] = b"HPQLPKE1";
@@ -251,17 +253,25 @@ impl StorageStats {
 /// Policy thresholds controlling [`PackedStorage::compact_if_needed`] and
 /// `Database::compact_if_needed`.
 ///
-/// Compaction runs when `force` is `true` or when **any** enabled threshold condition is met
-/// by the current [`StorageStats`].
+/// Compaction runs when `force` is `true` or when any enabled trigger condition is met:
+/// - **Dead-space trigger**: when *both* `min_dead_bytes` and `min_dead_ratio` are `Some`,
+///   **both** must be satisfied (`dead_bytes >= min_dead_bytes && dead_ratio() >= min_dead_ratio`),
+///   preventing both tiny-file thrashing and multi-thousand-x write amplification on multi-GiB
+///   databases. When only one of the two is `Some`, that threshold acts independently.
+/// - `max_segments`, `min_wal_bytes`, `reclaim_tombstones`, and `upgrade_format` act as
+///   independent OR triggers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactPolicy {
-    /// Trigger if `dead_bytes > 0 && dead_bytes >= min_dead_bytes` (default: `Some(4 MiB)`).
+    /// Minimum reclaimable dead bytes before dead-space compaction runs (default: `Some(4 MiB)`).
+    /// Combined with `min_dead_ratio` via `AND` when both are `Some`.
     pub min_dead_bytes: Option<u64>,
-    /// Trigger if `dead_bytes > 0 && dead_ratio() >= min_dead_ratio` (default: `Some(0.20)`).
+    /// Minimum reclaimable dead ratio (`0.0..=1.0`) before dead-space compaction runs
+    /// (default: `Some(0.20)`). Combined with `min_dead_bytes` via `AND` when both are `Some`.
     pub min_dead_ratio: Option<f64>,
-    /// Trigger if `segment_count > max_segments` (default: `Some(2)`).
+    /// Trigger if `segment_count > max_segments` (default: `Some(8)`).
     pub max_segments: Option<usize>,
-    /// Trigger if `wal_bytes > 0 && wal_bytes >= min_wal_bytes` (default: `Some(4 MiB)`).
+    /// Trigger if `wal_bytes > 0 && wal_bytes >= min_wal_bytes` (default: `None`, since
+    /// `PackedStorage` auto-flushes WAL at 16 MiB).
     pub min_wal_bytes: Option<u64>,
     /// Trigger if any table-segment carries deletion tombstones (default: `false`).
     pub reclaim_tombstones: bool,
@@ -276,8 +286,8 @@ impl Default for CompactPolicy {
         Self {
             min_dead_bytes: Some(4 * 1024 * 1024),
             min_dead_ratio: Some(0.20),
-            max_segments: Some(2),
-            min_wal_bytes: Some(4 * 1024 * 1024),
+            max_segments: Some(8),
+            min_wal_bytes: None,
             reclaim_tombstones: false,
             upgrade_format: true,
             force: false,
@@ -298,17 +308,18 @@ impl CompactPolicy {
         if self.reclaim_tombstones && stats.tombstone_tables > 0 {
             return true;
         }
-        if let Some(min_dead) = self.min_dead_bytes
-            && stats.dead_bytes > 0
-            && stats.dead_bytes >= min_dead
-        {
-            return true;
-        }
-        if let Some(min_ratio) = self.min_dead_ratio
-            && stats.dead_bytes > 0
-            && stats.dead_ratio() >= min_ratio
-        {
-            return true;
+        if stats.dead_bytes > 0 {
+            let dead_trigger = match (self.min_dead_bytes, self.min_dead_ratio) {
+                (Some(min_dead), Some(min_ratio)) => {
+                    stats.dead_bytes >= min_dead && stats.dead_ratio() >= min_ratio
+                }
+                (Some(min_dead), None) => stats.dead_bytes >= min_dead,
+                (None, Some(min_ratio)) => stats.dead_ratio() >= min_ratio,
+                (None, None) => false,
+            };
+            if dead_trigger {
+                return true;
+            }
         }
         if let Some(max_segs) = self.max_segments
             && stats.segment_count > max_segs
@@ -1377,23 +1388,12 @@ impl PackedInner {
         handle: BlockRef,
         cursor: &mut ReusableBlockCursor,
     ) -> Result<(), HpqlError> {
-        let len = handle.len as usize;
-        if len <= 12_288 {
-            let mut stack_buf = [0u8; 12_288];
-            let sealed = &mut stack_buf[..len];
-            store.read_exact_at(handle.offset, sealed).map_err(|e| {
-                HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
-            })?;
-            cursor.load_sealed(sealed, handle.offset, self.cipher.as_ref())
-        } else {
-            let mut sealed = vec![0u8; len];
-            store
-                .read_exact_at(handle.offset, &mut sealed)
-                .map_err(|e| {
-                    HpqlError::Storage(format!("block read failed at {}: {e}", handle.offset))
-                })?;
-            cursor.load_sealed(&sealed, handle.offset, self.cipher.as_ref())
-        }
+        cursor.load_from_reader(
+            handle.len as usize,
+            handle.offset,
+            self.cipher.as_ref(),
+            |buf| store.read_exact_at(handle.offset, buf),
+        )
     }
 
     fn load_block_uncached(
@@ -5420,19 +5420,23 @@ impl PackedStorage {
 
     /// Flushes any pending in-memory WAL entries into a compressed sorted segment.
     pub fn flush(&self) -> Result<(), HpqlError> {
-        self.require_writable()?;
-        {
-            let _w = self
-                .inner
-                .write_mu
-                .lock()
-                .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-            self.inner.flush_mem_locked()?;
-        }
+        self.flush_no_auto_compact()?;
         if let Err(err) = self.maybe_auto_compact() {
             tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
         }
         Ok(())
+    }
+
+    /// Flushes any pending in-memory WAL entries into a compressed sorted segment without
+    /// triggering opportunistic auto-compaction (used when callers explicitly control compaction).
+    pub fn flush_no_auto_compact(&self) -> Result<(), HpqlError> {
+        self.require_writable()?;
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        self.inner.flush_mem_locked()
     }
 
     /// Returns the bit-classed format feature flags stored in this database's file header.
@@ -5745,12 +5749,13 @@ impl PackedStorage {
             let is_data_table = table_uses_zonemap(&name);
             let want_zm = zm_enabled && is_data_table;
             let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-            let mut zonemaps = FlatTableZoneMapsBuilder::new();
+            let mut zonemaps = StreamingTableZoneMapEncoder::new();
             let mut key_builder = KeyIndexBuilder::new();
             let mut block_offsets: Vec<u64> = Vec::new();
             let mut block_lens: Vec<u32> = Vec::new();
             let mut prev_last_key: Vec<u8> = Vec::new();
             let mut cur_key: Vec<u8> = Vec::new();
+            let mut cur_val: Vec<u8> = Vec::new();
             let mut last_key: Vec<u8> = Vec::new();
             let mut live_count = 0u64;
             let mut has_tombstones = false;
@@ -5759,7 +5764,7 @@ impl PackedStorage {
 
             let flush_block = |builder: &mut BlockBuilder,
                                zm_builder: &mut Option<BlockZoneMapBuilder>,
-                               zonemaps: &mut FlatTableZoneMapsBuilder,
+                               zonemaps: &mut StreamingTableZoneMapEncoder,
                                compress_scratch: &mut CompressScratch,
                                plain_buf: &mut Vec<u8>,
                                write_buf: &mut Vec<u8>,
@@ -5774,7 +5779,7 @@ impl PackedStorage {
                 let sep = shortest_separator(prev_last_key, first);
                 key_builder.push(sep);
                 if let Some(zb) = zm_builder.as_mut() {
-                    zb.finish_into_flat(zonemaps);
+                    zb.finish_into_stream(zonemaps);
                 }
                 let (flag, body) = compress_block_into(raw, compress_scratch, is_data_table);
                 let before = write_buf.len();
@@ -5786,6 +5791,7 @@ impl PackedStorage {
                     plain_buf,
                     write_buf,
                 )?;
+                compress_scratch.trim_oversized();
                 let len_u32 = u32::try_from(write_buf.len() - before)
                     .map_err(|_| HpqlError::Storage("block exceeds 4 GiB limit".into()))?;
                 block_offsets.push(*cursor);
@@ -5801,6 +5807,13 @@ impl PackedStorage {
                         HpqlError::Storage(format!("minor compact write failed: {e}"))
                     })?;
                     write_buf.clear();
+                    if write_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                        write_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                    }
+                    if plain_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                        plain_buf.clear();
+                        plain_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                    }
                     *batch_start = *cursor;
                 }
                 Ok(())
@@ -5811,7 +5824,13 @@ impl PackedStorage {
                 if let Some(k) = sources[win_idx].peek_key() {
                     cur_key.extend_from_slice(k);
                 }
-                let val_opt = sources[win_idx].peek_val().map(<[u8]>::to_vec);
+                let has_val = if let Some(v) = sources[win_idx].peek_val() {
+                    cur_val.clear();
+                    cur_val.extend_from_slice(v);
+                    true
+                } else {
+                    false
+                };
                 sources[win_idx].advance()?;
                 if sources[win_idx].peek_key().is_some() {
                     heap.push(win_idx, &sources);
@@ -5826,10 +5845,11 @@ impl PackedStorage {
                         heap.push(dup_idx, &sources);
                     }
                 }
-                if val_opt.is_none() && drop_tombstones {
+                if !has_val && drop_tombstones {
                     continue;
                 }
-                let val_len = val_opt.as_ref().map_or(0, Vec::len);
+                let val_slice = has_val.then_some(cur_val.as_slice());
+                let val_len = val_slice.map_or(0, <[u8]>::len);
                 if !builder.is_empty()
                     && builder.estimated_size() + cur_key.len() + val_len + 16 > target_bytes
                 {
@@ -5851,7 +5871,7 @@ impl PackedStorage {
                 if want_bloom {
                     bloom.insert_key(&cur_key);
                 }
-                if val_opt.is_some() {
+                if val_slice.is_some() {
                     live_count += 1;
                 } else {
                     has_tombstones = true;
@@ -5859,9 +5879,15 @@ impl PackedStorage {
                 last_key.clear();
                 last_key.extend_from_slice(&cur_key);
                 if let Some(zb) = zm_builder.as_mut() {
-                    zb.observe_entry(val_opt.as_deref());
+                    zb.observe_entry(val_slice);
                 }
-                builder.add(&cur_key, val_opt.as_deref());
+                builder.add(&cur_key, val_slice);
+                if cur_val.capacity() > OUTLIER_SHRINK_THRESHOLD
+                    && cur_val.len().saturating_mul(4) < cur_val.capacity()
+                {
+                    cur_val.clear();
+                    cur_val.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
             }
 
             if !builder.is_empty() {
@@ -5888,7 +5914,7 @@ impl PackedStorage {
             }
             if !block_offsets.is_empty() {
                 if want_zm && zonemaps.len() == block_offsets.len() {
-                    merged_pending_zms.insert(name.clone(), zonemaps.finish_encoded());
+                    merged_pending_zms.insert(name.clone(), zonemaps.finish_with_header());
                 }
                 merged_tables.insert(
                     name,
@@ -6002,14 +6028,32 @@ impl PackedStorage {
     }
 
     /// Publishes any segments written while `defer_manifest` was enabled by writing one manifest
-    /// and atomically flipping the A/B superblock.
+    /// and atomically flipping the A/B superblock, then running opportunistic auto-compaction.
     pub fn publish_deferred_manifest(&self) -> Result<(), HpqlError> {
+        self.publish_deferred_manifest_with_auto_compact(true)
+    }
+
+    /// Publishes any segments written while `defer_manifest` was enabled, flushing any pending
+    /// in-memory entries (e.g. deferred catalog/sequence updates) atomically into the published
+    /// manifest before advancing `wal_start`. When `run_auto_compact` is `false`, skips
+    /// opportunistic compaction so callers (such as `import_sqlite_native(..., compact: false)`
+    /// or post-bulk trigger installers) stay in full control of when compaction runs.
+    pub fn publish_deferred_manifest_with_auto_compact(
+        &self,
+        run_auto_compact: bool,
+    ) -> Result<(), HpqlError> {
         self.require_writable()?;
         let write_guard = self
             .inner
             .write_mu
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        if !self.inner.mem_empty.load(Ordering::Acquire)
+            && let Err(e) = self.inner.flush_mem_locked()
+        {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(e);
+        }
         let (store, db_id, manifest_offset, segments, prev_slot, prev_gen, next_seg_id, cur_seq) = {
             let guard = self
                 .inner
@@ -6093,7 +6137,7 @@ impl PackedStorage {
             guard.allocated_len = guard.allocated_len.max(new_data_end);
         }
         drop(write_guard);
-        if let Err(err) = self.maybe_auto_compact() {
+        if run_auto_compact && let Err(err) = self.maybe_auto_compact() {
             tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
         }
         Ok(())
@@ -6264,7 +6308,7 @@ impl PackedStorage {
             old_slot,
             old_gen,
             old_segs,
-            mut per_table_segs,
+            mut per_table_seg_indices,
             num_segs,
             cur_seq,
             all_table_names,
@@ -6277,15 +6321,12 @@ impl PackedStorage {
             let old_segs = Arc::clone(&guard.segments);
             let num_segs = old_segs.len();
             let mut names: BTreeSet<String> = BTreeSet::new();
-            let mut by_table: HashMap<String, Vec<(usize, TableSegment)>> = HashMap::new();
+            let mut by_table: HashMap<String, Vec<usize>> = HashMap::new();
             for (seg_idx, seg) in old_segs.iter().enumerate() {
                 for (name, tbl) in &seg.tables {
                     if !tbl.is_empty() {
                         names.insert(name.clone());
-                        by_table
-                            .entry(name.clone())
-                            .or_default()
-                            .push((seg_idx, tbl.clone()));
+                        by_table.entry(name.clone()).or_default().push(seg_idx);
                     }
                 }
             }
@@ -6376,11 +6417,21 @@ impl PackedStorage {
         let table_names: Vec<String> = all_table_names.into_iter().collect();
 
         let compact_one_table = |name: String,
-                                 mut tbl_segs: Vec<(usize, TableSegment)>|
+                                 seg_indices: Vec<usize>|
          -> Result<
             Option<(String, TableSegment, CompactTableZoneMaps)>,
             HpqlError,
         > {
+            let mut tbl_segs: Vec<(usize, &TableSegment)> = seg_indices
+                .into_iter()
+                .filter_map(|seg_idx| {
+                    old_segs[seg_idx]
+                        .tables
+                        .get(&name)
+                        .filter(|t| !t.is_empty())
+                        .map(|t| (seg_idx, t))
+                })
+                .collect();
             let target_bytes = target_block_bytes_for_table(&name);
             let mem_entries = {
                 let guard = self
@@ -6558,6 +6609,19 @@ impl PackedStorage {
                                         ))
                                     })?;
                                 write_buf.clear();
+                                if write_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                                    write_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                                }
+                                if read_buf.capacity() > OUTLIER_SHRINK_THRESHOLD
+                                    && read_buf.len().saturating_mul(4) < read_buf.capacity()
+                                {
+                                    read_buf.clear();
+                                    read_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                                }
+                                if plain_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                                    plain_buf.clear();
+                                    plain_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                                }
                                 batch_start = cur_off;
                             }
                         }
@@ -6625,7 +6689,7 @@ impl PackedStorage {
             let is_data_table = table_uses_zonemap(&name);
             let want_zm = zm_enabled && is_data_table;
             let mut zm_builder = want_zm.then(BlockZoneMapBuilder::new);
-            let mut zonemaps = FlatTableZoneMapsBuilder::new();
+            let mut zonemaps = StreamingTableZoneMapEncoder::new();
             let mut compress_scratch = CompressScratch::with_capacity(target_bytes + 512);
             let mut plain_buf = Vec::with_capacity(target_bytes + 512);
             let mut last_key: Vec<u8> = Vec::new();
@@ -6714,12 +6778,23 @@ impl PackedStorage {
                     .map_err(|e| HpqlError::Storage(format!("compact block write failed: {e}")))?;
                 pending_bodies.clear();
                 pending_meta.clear();
+                if pending_bodies.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                    pending_bodies.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
+                if write_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                    write_buf.clear();
+                    write_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
+                if plain_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                    plain_buf.clear();
+                    plain_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+                }
                 Ok(())
             };
 
             let push_built_block = |builder: &mut BlockBuilder,
                                     zm_builder: &mut Option<BlockZoneMapBuilder>,
-                                    zonemaps: &mut FlatTableZoneMapsBuilder,
+                                    zonemaps: &mut StreamingTableZoneMapEncoder,
                                     compress_scratch: &mut CompressScratch,
                                     key_builder: &mut KeyIndexBuilder,
                                     prev_block_last_key: &mut Vec<u8>,
@@ -6734,13 +6809,14 @@ impl PackedStorage {
                 let sep = shortest_separator(prev_block_last_key, fk);
                 key_builder.push(sep);
                 if let Some(zb) = zm_builder.as_mut() {
-                    zb.finish_into_flat(zonemaps);
+                    zb.finish_into_stream(zonemaps);
                 }
                 let (flag, body) = compress_block_into(raw, compress_scratch, is_data_table);
                 let boff = u32::try_from(pending_bodies.len()).unwrap_or(u32::MAX);
                 let blen = u32::try_from(body.len()).unwrap_or(u32::MAX);
                 pending_bodies.extend_from_slice(body);
                 pending_meta.push((boff, blen, flag));
+                compress_scratch.trim_oversized();
                 prev_block_last_key.clear();
                 prev_block_last_key.extend_from_slice(builder.last_key());
                 builder.reset();
@@ -6837,7 +6913,8 @@ impl PackedStorage {
                 return Ok(None);
             }
             let zm_out = if want_zm && zonemaps.len() == block_offsets.len() {
-                CompactTableZoneMaps::Encoded(zonemaps.finish_encoded())
+                let (num_blocks, body) = zonemaps.finish_parts();
+                CompactTableZoneMaps::Encoded { num_blocks, body }
             } else {
                 CompactTableZoneMaps::None
             };
@@ -6857,13 +6934,18 @@ impl PackedStorage {
 
         // Compact tables in parallel across up to 4 cores (LPT order: largest tables first)
         // when the total sealed volume is >= 4 MiB, cutting multi-segment merge/copy latency
-        // by 3-4x while keeping per-thread scratch memory bounded.
-        let mut work_items: Vec<(u64, String, Vec<(usize, TableSegment)>)> = table_names
+        // by 3-4x while keeping per-thread scratch memory bounded and borrowing `&TableSegment`
+        // directly from `old_segs` with zero metadata cloning.
+        let mut work_items: Vec<(u64, String, Vec<usize>)> = table_names
             .into_iter()
             .map(|name| {
-                let segs = per_table_segs.remove(&name).unwrap_or_default();
-                let est_bytes: u64 = segs.iter().map(|(_, t)| t.total_sealed_bytes()).sum();
-                (est_bytes, name, segs)
+                let seg_indices = per_table_seg_indices.remove(&name).unwrap_or_default();
+                let est_bytes: u64 = seg_indices
+                    .iter()
+                    .filter_map(|&si| old_segs[si].tables.get(&name))
+                    .map(TableSegment::total_sealed_bytes)
+                    .sum();
+                (est_bytes, name, seg_indices)
             })
             .collect();
         let total_sealed_bytes: u64 = work_items.iter().map(|(b, _, _)| *b).sum();
@@ -7911,6 +7993,7 @@ impl<'a> CompactCursor<'a> {
         };
         while !cursor.is_valid() {
             if *next_block >= tbl.num_blocks() {
+                cursor.release_buffers();
                 break;
             }
             let handle = tbl.block_ref(*next_block);
@@ -8047,13 +8130,186 @@ fn compute_storage_stats(
 
 enum CompactTableZoneMaps {
     None,
-    Encoded(Vec<u8>),
+    Encoded {
+        num_blocks: usize,
+        body: Vec<u8>,
+    },
     /// Untouched pass-through table referencing `(old_seg_idx, expected_blocks)` slices
     /// in sorted disjoint order.
     PassThrough(Vec<(usize, usize)>),
 }
 
 const RESEAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STREAM_METADATA_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+const STREAM_METADATA_BUF_BYTES: usize = 64 * 1024;
+
+#[inline]
+const fn varint_encoded_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Streams an unencrypted `FLAG_RAW` (`0x00`) metadata record directly to `store` in bounded
+/// `64 KiB` chunks while computing its offset-bound CRC32C incrementally, then patches the
+/// 4-byte checksum header at `start_offset + 1`.
+struct StreamingRawRecordWriter<'a> {
+    store: &'a BackingStore,
+    start_offset: u64,
+    write_pos: u64,
+    crc: crc32fast::Hasher,
+    buf: Vec<u8>,
+}
+
+impl<'a> StreamingRawRecordWriter<'a> {
+    fn new(store: &'a BackingStore, start_offset: u64) -> Self {
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&[0x00u8]);
+        crc.update(&start_offset.to_le_bytes());
+        let mut buf = Vec::with_capacity(STREAM_METADATA_BUF_BYTES);
+        // Reserve 5-byte sealed header: [flag=0x00][crc32c placeholder: 4B]
+        buf.extend_from_slice(&[0u8; 5]);
+        Self {
+            store,
+            start_offset,
+            write_pos: start_offset,
+            crc,
+            buf,
+        }
+    }
+
+    fn flush_buf(&mut self) -> Result<(), HpqlError> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .write_all_at(self.write_pos, &self.buf)
+            .map_err(|e| HpqlError::Storage(format!("streaming metadata write failed: {e}")))?;
+        self.write_pos = self
+            .write_pos
+            .checked_add(self.buf.len() as u64)
+            .ok_or_else(|| HpqlError::Storage("streaming metadata offset overflow".into()))?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), HpqlError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.crc.update(bytes);
+        while !bytes.is_empty() {
+            let space = STREAM_METADATA_BUF_BYTES.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_buf()?;
+                continue;
+            }
+            let take = bytes.len().min(space);
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buf.len() >= STREAM_METADATA_BUF_BYTES {
+                self.flush_buf()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<u32, HpqlError> {
+        let Self {
+            store,
+            start_offset,
+            mut write_pos,
+            crc,
+            mut buf,
+        } = self;
+        let crc_bytes = crc.finalize().to_le_bytes();
+        if write_pos == start_offset {
+            buf[1..5].copy_from_slice(&crc_bytes);
+            if !buf.is_empty() {
+                store
+                    .write_all_at(write_pos, &buf)
+                    .map_err(|e| HpqlError::Storage(format!("streaming metadata write failed: {e}")))?;
+                write_pos = write_pos
+                    .checked_add(buf.len() as u64)
+                    .ok_or_else(|| HpqlError::Storage("streaming metadata offset overflow".into()))?;
+            }
+        } else {
+            if !buf.is_empty() {
+                store
+                    .write_all_at(write_pos, &buf)
+                    .map_err(|e| HpqlError::Storage(format!("streaming metadata write failed: {e}")))?;
+                write_pos = write_pos
+                    .checked_add(buf.len() as u64)
+                    .ok_or_else(|| HpqlError::Storage("streaming metadata offset overflow".into()))?;
+            }
+            store
+                .write_all_at(start_offset + 1, &crc_bytes)
+                .map_err(|e| {
+                    HpqlError::Storage(format!("streaming metadata crc patch failed: {e}"))
+                })?;
+        }
+        let total = write_pos
+            .checked_sub(start_offset)
+            .ok_or_else(|| HpqlError::Storage("streaming metadata length underflow".into()))?;
+        u32::try_from(total)
+            .map_err(|_| HpqlError::Storage("streaming metadata record exceeds 4 GiB".into()))
+    }
+}
+
+/// Seals and writes a metadata record (`raw`) at `offset`, avoiding a duplicate `sealed: Vec<u8>`
+/// allocation on large unencrypted records by writing `[flag][crc]` + compressed `body` directly
+/// from `CompressScratch`.
+fn write_sealed_metadata_direct(
+    store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    offset: u64,
+    raw: &[u8],
+) -> Result<u32, HpqlError> {
+    if cipher.is_some() {
+        let sealed = seal_metadata_block(raw, offset, cipher)?;
+        let len = u32::try_from(sealed.len())
+            .map_err(|_| HpqlError::Storage("metadata record exceeds 4 GiB".into()))?;
+        store
+            .write_all_at(offset, &sealed)
+            .map_err(|e| HpqlError::Storage(format!("metadata write failed: {e}")))?;
+        return Ok(len);
+    }
+    let mut scratch = CompressScratch::default();
+    let (flag, body) = compress_block_into(raw, &mut scratch, false);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&[flag]);
+    hasher.update(&offset.to_le_bytes());
+    hasher.update(body);
+    let crc = hasher.finalize().to_le_bytes();
+    let total = 5usize
+        .checked_add(body.len())
+        .ok_or_else(|| HpqlError::Storage("metadata length overflow".into()))?;
+    let len_u32 = u32::try_from(total)
+        .map_err(|_| HpqlError::Storage("metadata record exceeds 4 GiB".into()))?;
+    if total <= STREAM_METADATA_BUF_BYTES {
+        let mut out = Vec::with_capacity(total);
+        out.push(flag);
+        out.extend_from_slice(&crc);
+        out.extend_from_slice(body);
+        store
+            .write_all_at(offset, &out)
+            .map_err(|e| HpqlError::Storage(format!("metadata write failed: {e}")))?;
+    } else {
+        let mut hdr = [0u8; 5];
+        hdr[0] = flag;
+        hdr[1..5].copy_from_slice(&crc);
+        store
+            .write_all_at(offset, &hdr)
+            .map_err(|e| HpqlError::Storage(format!("metadata header write failed: {e}")))?;
+        store
+            .write_all_at(offset + 5, body)
+            .map_err(|e| HpqlError::Storage(format!("metadata body write failed: {e}")))?;
+    }
+    Ok(len_u32)
+}
 
 /// Copies a sealed metadata record from `(old_store, old_offset, old_len)` to
 /// `(dst_store, new_offset)` by verifying its CRC32C / AEAD tag and re-sealing the already-
@@ -8163,7 +8419,6 @@ fn reseal_raw_record(
     Ok(old_len)
 }
 
-#[allow(clippy::too_many_lines)]
 fn splice_and_write_compacted_zonemaps(
     old_store: &BackingStore,
     dst_store: &BackingStore,
@@ -8173,145 +8428,287 @@ fn splice_and_write_compacted_zonemaps(
     compact_zms: HashMap<String, CompactTableZoneMaps>,
     cursor: u64,
 ) -> Result<u64, HpqlError> {
-    enum ZmPayload<'a> {
-        Single(&'a [u8]),
-        Concat {
-            total_blocks: usize,
-            bodies: Vec<&'a [u8]>,
-        },
-    }
+    splice_and_write_compacted_zonemaps_with_threshold(
+        old_store,
+        dst_store,
+        cipher,
+        old_segs,
+        seg,
+        compact_zms,
+        cursor,
+        STREAM_METADATA_THRESHOLD_BYTES,
+    )
+}
 
-    let mut old_zm_blobs: Vec<Option<Vec<u8>>> = vec![None; old_segs.len()];
-    for zm in compact_zms.values() {
-        if let CompactTableZoneMaps::PassThrough(srcs) = zm {
-            for &(seg_idx, _) in srcs {
-                if old_zm_blobs[seg_idx].is_none() && old_segs[seg_idx].has_zonemaps() {
-                    old_zm_blobs[seg_idx] =
-                        old_segs[seg_idx].load_raw_zonemaps_blob(|off, len| {
-                            read_unsealed_record(old_store, cipher, off, len)
-                        })?;
-                }
-            }
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn splice_and_write_compacted_zonemaps_with_threshold(
+    old_store: &BackingStore,
+    dst_store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    old_segs: &[Arc<Segment>],
+    seg: &mut Segment,
+    mut compact_zms: HashMap<String, CompactTableZoneMaps>,
+    cursor: u64,
+    stream_threshold: usize,
+) -> Result<u64, HpqlError> {
+    fn load_cached_blob<'a>(
+        cached: &'a mut Option<(usize, Vec<u8>)>,
+        old_segs: &[Arc<Segment>],
+        old_store: &BackingStore,
+        cipher: Option<&PageCipher>,
+        seg_idx: usize,
+    ) -> Result<&'a [u8], HpqlError> {
+        let needs_load = !matches!(cached, Some((cur_idx, _)) if *cur_idx == seg_idx);
+        if needs_load {
+            // Drop previous blob BEFORE allocating the next so at most 1 segment blob is resident.
+            *cached = None;
+            let blob = old_segs[seg_idx]
+                .load_raw_zonemaps_blob(|off, len| read_unsealed_record(old_store, cipher, off, len))?
+                .ok_or_else(|| HpqlError::Corrupt("missing expected segment zone-map blob".into()))?;
+            *cached = Some((seg_idx, blob));
         }
+        Ok(cached.as_ref().expect("cached blob populated").1.as_slice())
     }
 
-    let mut old_zm_indexes: Vec<Option<HashMap<&str, &[u8]>>> =
-        Vec::with_capacity(old_zm_blobs.len());
-    for blob_opt in &old_zm_blobs {
-        match blob_opt {
-            Some(blob) => old_zm_indexes.push(Some(index_segment_zonemaps(blob)?)),
-            None => old_zm_indexes.push(None),
-        }
-    }
-
-    let mut entries: Vec<(&str, ZmPayload<'_>)> = Vec::with_capacity(compact_zms.len());
-    let mut est_bytes: usize = 8;
+    // Pass 1 (O(1 old segment blob) RAM): discover exact raw slice lengths for every
+    // PassThrough table without retaining all old segments' zone-map blobs simultaneously.
+    let mut seg_refs: HashMap<usize, Vec<(String, usize)>> = HashMap::new();
     for (name, zm) in &compact_zms {
         let expected_total = seg.tables.get(name).map_or(0, TableSegment::num_blocks);
         if expected_total == 0 {
             continue;
         }
+        if let CompactTableZoneMaps::PassThrough(srcs) = zm {
+            for &(seg_idx, expected_blocks) in srcs {
+                seg_refs
+                    .entry(seg_idx)
+                    .or_default()
+                    .push((name.clone(), expected_blocks));
+            }
+        }
+    }
+
+    let mut ordered_seg_ids: Vec<usize> = seg_refs.keys().copied().collect();
+    ordered_seg_ids.sort_unstable();
+    // Map `(seg_idx, table_name) -> (full_slice_len, body_len_after_count_varint)`
+    let mut slice_lens: HashMap<(usize, String), (usize, usize)> = HashMap::new();
+    // Keep the most recently loaded segment blob (O(1) slot) so 1-segment partial-edit
+    // compactions never re-read that single blob in Pass 2!
+    let mut cached_blob: Option<(usize, Vec<u8>)> = None;
+
+    for seg_idx in ordered_seg_ids {
+        if !old_segs[seg_idx].has_zonemaps() {
+            continue;
+        }
+        let Some(blob) = old_segs[seg_idx].load_raw_zonemaps_blob(|off, len| {
+            read_unsealed_record(old_store, cipher, off, len)
+        })?
+        else {
+            continue;
+        };
+        let idx = index_segment_zonemaps(&blob)?;
+        if let Some(tables_needed) = seg_refs.get(&seg_idx) {
+            for (name, expected_blocks) in tables_needed {
+                if let Some(&slice) = idx.get(name.as_str())
+                    && let Some((n, body)) = decode_varint(slice)
+                    && n == *expected_blocks
+                {
+                    slice_lens.insert((seg_idx, name.clone()), (slice.len(), body.len()));
+                }
+            }
+        }
+        drop(idx);
+        cached_blob = Some((seg_idx, blob));
+    }
+    drop(seg_refs);
+
+    // Build verified entry list with exact payload byte lengths.
+    let mut valid_entries: Vec<(String, usize, usize)> = Vec::with_capacity(compact_zms.len());
+    let mut body_sum_bytes: usize = 0;
+    let mut table_names: Vec<String> = compact_zms.keys().cloned().collect();
+    table_names.sort();
+    for name in table_names {
+        let expected_total = seg.tables.get(&name).map_or(0, TableSegment::num_blocks);
+        if expected_total == 0 {
+            continue;
+        }
+        let Some(zm) = compact_zms.get(&name) else {
+            continue;
+        };
         match zm {
             CompactTableZoneMaps::None => {}
-            CompactTableZoneMaps::Encoded(bytes) => {
-                if decode_varint(bytes).is_some_and(|(n, _)| n == expected_total) {
-                    est_bytes += 12 + name.len() + bytes.len();
-                    entries.push((name.as_str(), ZmPayload::Single(bytes.as_slice())));
+            CompactTableZoneMaps::Encoded { num_blocks, body } => {
+                if *num_blocks == expected_total {
+                    let payload_len = varint_encoded_len(*num_blocks) + body.len();
+                    body_sum_bytes += varint_encoded_len(name.len())
+                        + name.len()
+                        + varint_encoded_len(payload_len)
+                        + payload_len;
+                    valid_entries.push((name, payload_len, expected_total));
                 }
             }
             CompactTableZoneMaps::PassThrough(srcs) if srcs.len() == 1 => {
                 let (seg_idx, expected_blocks) = srcs[0];
                 if expected_blocks == expected_total
-                    && let Some(idx) = old_zm_indexes[seg_idx].as_ref()
-                    && let Some(&slice) = idx.get(name.as_str())
-                    && decode_varint(slice).is_some_and(|(n, _)| n == expected_blocks)
+                    && let Some(&(full_len, _)) = slice_lens.get(&(seg_idx, name.clone()))
                 {
-                    est_bytes += 12 + name.len() + slice.len();
-                    entries.push((name.as_str(), ZmPayload::Single(slice)));
+                    body_sum_bytes += varint_encoded_len(name.len())
+                        + name.len()
+                        + varint_encoded_len(full_len)
+                        + full_len;
+                    valid_entries.push((name, full_len, expected_total));
                 }
             }
             CompactTableZoneMaps::PassThrough(srcs) => {
                 let mut total_blocks = 0usize;
-                let mut bodies: Vec<&[u8]> = Vec::with_capacity(srcs.len());
-                let mut body_bytes = 0usize;
+                let mut concat_body_len = 0usize;
                 let mut ok = !srcs.is_empty();
                 for &(seg_idx, expected_blocks) in srcs {
-                    let Some(idx) = old_zm_indexes[seg_idx].as_ref() else {
-                        ok = false;
-                        break;
-                    };
-                    let Some(&slice) = idx.get(name.as_str()) else {
-                        ok = false;
-                        break;
-                    };
-                    let Some((n, body)) = decode_varint(slice) else {
-                        ok = false;
-                        break;
-                    };
-                    if n != expected_blocks {
+                    if let Some(&(_, blen)) = slice_lens.get(&(seg_idx, name.clone())) {
+                        total_blocks += expected_blocks;
+                        concat_body_len += blen;
+                    } else {
                         ok = false;
                         break;
                     }
-                    total_blocks += n;
-                    body_bytes += body.len();
-                    bodies.push(body);
                 }
                 if ok && total_blocks == expected_total {
-                    est_bytes += 22 + name.len() + body_bytes;
-                    entries.push((
-                        name.as_str(),
-                        ZmPayload::Concat {
-                            total_blocks,
-                            bodies,
-                        },
-                    ));
+                    let payload_len = varint_encoded_len(total_blocks) + concat_body_len;
+                    body_sum_bytes += varint_encoded_len(name.len())
+                        + name.len()
+                        + varint_encoded_len(payload_len)
+                        + payload_len;
+                    valid_entries.push((name, payload_len, expected_total));
                 }
             }
         }
     }
+    drop(slice_lens);
 
-    if entries.is_empty() {
+    if valid_entries.is_empty() {
         return Ok(cursor);
     }
 
-    let mut zm_raw = Vec::with_capacity(est_bytes);
-    zm_raw.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
-    encode_varint(entries.len(), &mut zm_raw);
-    let mut count_hdr = Vec::with_capacity(10);
-    for (name, payload) in entries {
-        encode_varint(name.len(), &mut zm_raw);
-        zm_raw.extend_from_slice(name.as_bytes());
-        match payload {
-            ZmPayload::Single(slice) => {
-                encode_varint(slice.len(), &mut zm_raw);
-                zm_raw.extend_from_slice(slice);
-            }
-            ZmPayload::Concat {
-                total_blocks,
-                bodies,
-            } => {
-                count_hdr.clear();
-                encode_varint(total_blocks, &mut count_hdr);
-                let body_sum: usize = bodies.iter().map(|b| b.len()).sum();
-                encode_varint(count_hdr.len() + body_sum, &mut zm_raw);
-                zm_raw.extend_from_slice(&count_hdr);
-                for body in bodies {
-                    zm_raw.extend_from_slice(body);
+    let total_raw_bytes =
+        ZONEMAP_BLOCK_V2_MAGIC.len() + varint_encoded_len(valid_entries.len()) + body_sum_bytes;
+
+    let zm_len = if cipher.is_none() && total_raw_bytes >= stream_threshold {
+        // Streaming O(1)-RAM path for large unencrypted zone-map containers: streams directly
+        // to `dst_store` in 64 KiB chunks with running CRC32C (`FLAG_RAW`), never holding
+        // `zm_raw`, `CompressScratch`, or `zm_sealed` in memory.
+        let mut writer = StreamingRawRecordWriter::new(dst_store, cursor);
+        let mut hdr = Vec::with_capacity(64);
+        hdr.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
+        encode_varint(valid_entries.len(), &mut hdr);
+        writer.write_all(&hdr)?;
+
+        for (name, payload_len, expected_total) in valid_entries {
+            let Some(zm) = compact_zms.remove(&name) else {
+                continue;
+            };
+            hdr.clear();
+            encode_varint(name.len(), &mut hdr);
+            hdr.extend_from_slice(name.as_bytes());
+            encode_varint(payload_len, &mut hdr);
+            writer.write_all(&hdr)?;
+
+            match zm {
+                CompactTableZoneMaps::None => {}
+                CompactTableZoneMaps::Encoded { num_blocks, body } => {
+                    hdr.clear();
+                    encode_varint(num_blocks, &mut hdr);
+                    writer.write_all(&hdr)?;
+                    writer.write_all(&body)?;
+                    drop(body);
+                }
+                CompactTableZoneMaps::PassThrough(srcs) if srcs.len() == 1 => {
+                    let blob =
+                        load_cached_blob(&mut cached_blob, old_segs, old_store, cipher, srcs[0].0)?;
+                    let slice = extract_single_table_zonemaps_raw(blob, &name)?
+                        .ok_or_else(|| HpqlError::Corrupt("missing table zone-map slice".into()))?;
+                    writer.write_all(slice)?;
+                }
+                CompactTableZoneMaps::PassThrough(srcs) => {
+                    hdr.clear();
+                    encode_varint(expected_total, &mut hdr);
+                    writer.write_all(&hdr)?;
+                    for (seg_idx, _) in srcs {
+                        let blob = load_cached_blob(
+                            &mut cached_blob,
+                            old_segs,
+                            old_store,
+                            cipher,
+                            seg_idx,
+                        )?;
+                        let slice = extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(
+                            || HpqlError::Corrupt("missing table zone-map slice".into()),
+                        )?;
+                        let (_, body) = decode_varint(slice).ok_or_else(|| {
+                            HpqlError::Corrupt("corrupt table zone-map block count".into())
+                        })?;
+                        writer.write_all(body)?;
+                    }
                 }
             }
         }
-    }
-    drop(old_zm_indexes);
-    drop(old_zm_blobs);
-    drop(compact_zms);
+        drop(cached_blob);
+        drop(compact_zms);
+        writer.finish()?
+    } else {
+        // Compact LZ4-compressed path for small/medium or encrypted zone maps, still loading
+        // at most 1 old segment blob at a time and dropping `Encoded` payloads as they copy.
+        let mut zm_raw = Vec::with_capacity(total_raw_bytes);
+        zm_raw.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
+        encode_varint(valid_entries.len(), &mut zm_raw);
+        for (name, payload_len, expected_total) in valid_entries {
+            let Some(zm) = compact_zms.remove(&name) else {
+                continue;
+            };
+            encode_varint(name.len(), &mut zm_raw);
+            zm_raw.extend_from_slice(name.as_bytes());
+            encode_varint(payload_len, &mut zm_raw);
+            match zm {
+                CompactTableZoneMaps::None => {}
+                CompactTableZoneMaps::Encoded { num_blocks, body } => {
+                    encode_varint(num_blocks, &mut zm_raw);
+                    zm_raw.extend_from_slice(&body);
+                    drop(body);
+                }
+                CompactTableZoneMaps::PassThrough(srcs) if srcs.len() == 1 => {
+                    let blob =
+                        load_cached_blob(&mut cached_blob, old_segs, old_store, cipher, srcs[0].0)?;
+                    let slice = extract_single_table_zonemaps_raw(blob, &name)?
+                        .ok_or_else(|| HpqlError::Corrupt("missing table zone-map slice".into()))?;
+                    zm_raw.extend_from_slice(slice);
+                }
+                CompactTableZoneMaps::PassThrough(srcs) => {
+                    encode_varint(expected_total, &mut zm_raw);
+                    for (seg_idx, _) in srcs {
+                        let blob = load_cached_blob(
+                            &mut cached_blob,
+                            old_segs,
+                            old_store,
+                            cipher,
+                            seg_idx,
+                        )?;
+                        let slice = extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(
+                            || HpqlError::Corrupt("missing table zone-map slice".into()),
+                        )?;
+                        let (_, body) = decode_varint(slice).ok_or_else(|| {
+                            HpqlError::Corrupt("corrupt table zone-map block count".into())
+                        })?;
+                        zm_raw.extend_from_slice(body);
+                    }
+                }
+            }
+        }
+        drop(cached_blob);
+        drop(compact_zms);
+        let written = write_sealed_metadata_direct(dst_store, cipher, cursor, &zm_raw)?;
+        drop(zm_raw);
+        written
+    };
 
-    let zm_sealed = seal_metadata_block(&zm_raw, cursor, cipher)?;
-    drop(zm_raw);
-    let zm_len = u32::try_from(zm_sealed.len())
-        .map_err(|_| HpqlError::Storage("segment zone maps exceed 4 GiB".into()))?;
-    dst_store
-        .write_all_at(cursor, &zm_sealed)
-        .map_err(|e| HpqlError::Storage(format!("segment zone-map write failed: {e}")))?;
     let zm_offset = cursor;
     let next_cursor = cursor
         .checked_add(u64::from(zm_len))
@@ -8326,20 +8723,54 @@ fn write_segment_footer(
     start_offset: u64,
     seg: &mut Segment,
 ) -> Result<u64, HpqlError> {
+    write_segment_footer_with_threshold(
+        store,
+        cipher,
+        start_offset,
+        seg,
+        STREAM_METADATA_THRESHOLD_BYTES,
+    )
+}
+
+fn write_segment_footer_with_threshold(
+    store: &BackingStore,
+    cipher: Option<&PageCipher>,
+    start_offset: u64,
+    seg: &mut Segment,
+    stream_threshold: usize,
+) -> Result<u64, HpqlError> {
     if seg.tables.is_empty() {
         return Ok(start_offset);
     }
     let mut cursor = start_offset;
     let zm_ref = if let Some(pending) = seg.take_pending_zonemaps() {
-        let zm_raw = encode_segment_zonemaps_raw(&pending);
-        drop(pending);
-        let zm_sealed = seal_metadata_block(&zm_raw, cursor, cipher)?;
-        drop(zm_raw);
-        let zm_len = u32::try_from(zm_sealed.len())
-            .map_err(|_| HpqlError::Storage("segment zone maps exceed 4 GiB".into()))?;
-        store
-            .write_all_at(cursor, &zm_sealed)
-            .map_err(|e| HpqlError::Storage(format!("segment zone-map write failed: {e}")))?;
+        let est_zm: usize = 8 + pending
+            .iter()
+            .map(|(n, p)| 12 + n.len() + p.len())
+            .sum::<usize>();
+        let zm_len = if cipher.is_none() && est_zm >= stream_threshold {
+            let mut writer = StreamingRawRecordWriter::new(store, cursor);
+            let mut hdr = Vec::with_capacity(64);
+            hdr.extend_from_slice(ZONEMAP_BLOCK_V2_MAGIC);
+            encode_varint(pending.len(), &mut hdr);
+            writer.write_all(&hdr)?;
+            for (name, payload) in pending {
+                hdr.clear();
+                encode_varint(name.len(), &mut hdr);
+                hdr.extend_from_slice(name.as_bytes());
+                encode_varint(payload.len(), &mut hdr);
+                writer.write_all(&hdr)?;
+                writer.write_all(&payload)?;
+                drop(payload);
+            }
+            writer.finish()?
+        } else {
+            let zm_raw = encode_segment_zonemaps_raw(&pending);
+            drop(pending);
+            let written = write_sealed_metadata_direct(store, cipher, cursor, &zm_raw)?;
+            drop(zm_raw);
+            written
+        };
         let zm_offset = cursor;
         cursor = cursor
             .checked_add(u64::from(zm_len))
@@ -8351,13 +8782,15 @@ fn write_segment_footer(
     };
 
     let footer_offset = cursor;
-    let footer_raw = encode_segment_footer(seg, zm_ref);
-    let footer_sealed = seal_metadata_block(&footer_raw, footer_offset, cipher)?;
-    let footer_len = u32::try_from(footer_sealed.len())
-        .map_err(|_| HpqlError::Storage("segment footer exceeds 4 GiB".into()))?;
-    store
-        .write_all_at(footer_offset, &footer_sealed)
-        .map_err(|e| HpqlError::Storage(format!("segment footer write failed: {e}")))?;
+    let est_footer = estimate_segment_footer_len(seg);
+    let footer_len = if cipher.is_none() && est_footer >= stream_threshold {
+        let mut writer = StreamingRawRecordWriter::new(store, footer_offset);
+        stream_segment_footer(seg, zm_ref, &mut |bytes| writer.write_all(bytes))?;
+        writer.finish()?
+    } else {
+        let footer_raw = encode_segment_footer(seg, zm_ref);
+        write_sealed_metadata_direct(store, cipher, footer_offset, &footer_raw)?
+    };
     seg.footer_offset = footer_offset;
     seg.footer_len = footer_len;
     footer_offset
@@ -10668,5 +11101,332 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn contiguous64_block_directory_roundtrips_above_4gib_and_matches_streaming_footer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use segment::{BlockDirectory, decode_segment_footer};
+
+        // 1. Span > 4 GiB (100 contiguous blocks * 64 MiB = 6.4 GiB) -> Contiguous64 (`dir_kind=0x02`).
+        let base = DATA_START_OFFSET;
+        let blk_len: u32 = 64 * 1024 * 1024;
+        let n_blocks = 100usize;
+        let mut offsets = Vec::with_capacity(n_blocks);
+        let mut lens = Vec::with_capacity(n_blocks);
+        let mut kb = KeyIndexBuilder::with_capacity(n_blocks);
+        let mut cur = base;
+        for i in 0..n_blocks {
+            offsets.push(cur);
+            lens.push(blk_len);
+            kb.push(format!("key_{i:06}").as_bytes());
+            cur += u64::from(blk_len);
+        }
+        let dir = BlockDirectory::from_vecs(offsets.clone(), lens.clone());
+        assert!(
+            matches!(dir, BlockDirectory::Contiguous64 { .. }),
+            "expected Contiguous64 for >4 GiB contiguous span, got {dir:?}"
+        );
+        assert_eq!(dir.len(), n_blocks);
+        assert_eq!(
+            dir.total_sealed_bytes(),
+            u64::from(blk_len) * (n_blocks as u64)
+        );
+        for i in [0, 1, 31, 32, 33, 63, 64, 99] {
+            let r = dir.get(i);
+            assert_eq!(r.offset, offsets[i]);
+            assert_eq!(r.len, lens[i]);
+        }
+
+        let mut tables = HashMap::new();
+        tables.insert(
+            ":tbl:default:huge_json".to_owned(),
+            TableSegment::from_key_index(
+                kb.finish(b"key_000099_z"),
+                offsets.clone(),
+                lens.clone(),
+                BloomFilter::with_capacity(128),
+                100,
+                false,
+            ),
+        );
+        let seg = Segment::new(7, tables);
+        let encoded = encode_segment_footer(&seg, None);
+        let mut streamed = Vec::new();
+        stream_segment_footer(&seg, None, &mut |chunk| {
+            streamed.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        assert_eq!(
+            encoded, streamed,
+            "stream_segment_footer must be byte-identical to encode_segment_footer"
+        );
+
+        let decoded = decode_segment_footer(&encoded, 7, DATA_START_OFFSET, 128)?;
+        let dtbl = &decoded.tables[":tbl:default:huge_json"];
+        assert!(matches!(dtbl.blocks, BlockDirectory::Contiguous64 { .. }));
+        assert_eq!(dtbl.num_blocks(), n_blocks);
+        for i in [0, 15, 31, 32, 64, 99] {
+            let r = dtbl.block_ref(i);
+            assert_eq!(r.offset, offsets[i]);
+            assert_eq!(r.len, lens[i]);
+        }
+
+        // 2. Span <= 4 GiB must continue emitting `Contiguous` (`dir_kind = 0x01`) for backward compat.
+        let small_dir = BlockDirectory::from_vecs(vec![base, base + 4096], vec![4096, 8192]);
+        assert!(matches!(small_dir, BlockDirectory::Contiguous { .. }));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn streaming_crc_zonemap_splice_and_footer_roundtrip_and_reject_bitflip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stream_meta_src.hpqldb");
+        let t_pass = ":tbl:default:pass_tbl";
+        let t_enc = ":tbl:default:enc_tbl";
+        let make_rows = |start: i64, count: i64| -> Vec<(Vec<u8>, Vec<u8>)> {
+            (start..start + count)
+                .map(|i| {
+                    (
+                        format!("k_{i:06}").into_bytes(),
+                        encode_test_zm_row(i, &format!("payload_{i:06}_{}", "x".repeat(400))),
+                    )
+                })
+                .collect()
+        };
+
+        let store = PackedStorage::open_unencrypted(&path, 0, Durability::None, true)?;
+        // Produce 3 disjoint segments with enough blocks that spliced ZM_V2 + footer exceed
+        // 64 KiB when streamed, exercising multi-chunk flush + header CRC32C patching.
+        store.set_bulk_defer_manifest(true);
+        store.bulk_put_sorted(vec![(t_pass.to_owned(), make_rows(0, 1_500))])?;
+        store.bulk_put_sorted(vec![(t_pass.to_owned(), make_rows(1_500, 1_500))])?;
+        store.bulk_put_sorted(vec![(t_pass.to_owned(), make_rows(3_000, 1_500))])?;
+        store.publish_deferred_manifest_with_auto_compact(false)?;
+        assert_eq!(store.segment_count(), 3);
+
+        let (old_store, old_segs) = {
+            let g = store.inner.state.read().unwrap();
+            (Arc::clone(&g.store), Arc::clone(&g.segments))
+        };
+        let mut total_blocks = 0usize;
+        let mut pass_srcs = Vec::new();
+        let mut kb = KeyIndexBuilder::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut fake_off = DATA_START_OFFSET;
+        for (si, seg) in old_segs.iter().enumerate() {
+            let tbl = &seg.tables[t_pass];
+            pass_srcs.push((si, tbl.num_blocks()));
+            for _ in 0..tbl.num_blocks() {
+                kb.push(format!("p_{total_blocks:06}").as_bytes());
+                offs.push(fake_off);
+                lens.push(4096);
+                fake_off += 4096;
+                total_blocks += 1;
+            }
+        }
+        // Build an Encoded table with 256 blocks using StreamingTableZoneMapEncoder.
+        let mut enc_zm = StreamingTableZoneMapEncoder::new();
+        let mut zb = BlockZoneMapBuilder::new();
+        let mut ekb = KeyIndexBuilder::new();
+        let mut eoffs = Vec::new();
+        let mut elens = Vec::new();
+        for bi in 0..256_i64 {
+            let row = encode_test_zm_row(bi * 10, &format!("enc_{bi:04}"));
+            zb.observe_entry(Some(&row));
+            zb.finish_into_stream(&mut enc_zm);
+            ekb.push(format!("e_{bi:06}").as_bytes());
+            eoffs.push(fake_off);
+            elens.push(4096);
+            fake_off += 4096;
+        }
+        let (enc_blocks, enc_body) = enc_zm.finish_parts();
+
+        let mut new_tables = HashMap::new();
+        new_tables.insert(
+            t_pass.to_owned(),
+            TableSegment::from_key_index(
+                kb.finish(b"p_z"),
+                offs,
+                lens,
+                BloomFilter::with_capacity(total_blocks),
+                4_500,
+                false,
+            ),
+        );
+        new_tables.insert(
+            t_enc.to_owned(),
+            TableSegment::from_key_index(
+                ekb.finish(b"e_z"),
+                eoffs,
+                elens,
+                BloomFilter::with_capacity(256),
+                256,
+                false,
+            ),
+        );
+
+        let mut seg_stream = Segment::new(10, new_tables.clone());
+        let mut seg_comp = Segment::new(10, new_tables);
+
+        let mut zms_stream = HashMap::new();
+        zms_stream.insert(
+            t_pass.to_owned(),
+            CompactTableZoneMaps::PassThrough(pass_srcs.clone()),
+        );
+        zms_stream.insert(
+            t_enc.to_owned(),
+            CompactTableZoneMaps::Encoded {
+                num_blocks: enc_blocks,
+                body: enc_body.clone(),
+            },
+        );
+        let mut zms_comp = HashMap::new();
+        zms_comp.insert(
+            t_pass.to_owned(),
+            CompactTableZoneMaps::PassThrough(pass_srcs),
+        );
+        zms_comp.insert(
+            t_enc.to_owned(),
+            CompactTableZoneMaps::Encoded {
+                num_blocks: enc_blocks,
+                body: enc_body,
+            },
+        );
+
+        let dst_stream = BackingStore::Memory(RwLock::new(Vec::new()));
+        let dst_comp = BackingStore::Memory(RwLock::new(Vec::new()));
+        let start = DATA_START_OFFSET;
+        let after_zm_stream = splice_and_write_compacted_zonemaps_with_threshold(
+            &old_store,
+            &dst_stream,
+            None,
+            &old_segs,
+            &mut seg_stream,
+            zms_stream,
+            start,
+            1, // force streaming FLAG_RAW path
+        )?;
+        let _after_zm_comp = splice_and_write_compacted_zonemaps_with_threshold(
+            &old_store,
+            &dst_comp,
+            None,
+            &old_segs,
+            &mut seg_comp,
+            zms_comp,
+            start,
+            usize::MAX, // force LZ4 compressed path
+        )?;
+
+        let (s_off, s_len) = seg_stream.out_of_line_zonemap_ref().expect("stream zm");
+        let (c_off, c_len) = seg_comp.out_of_line_zonemap_ref().expect("comp zm");
+        // Verify streaming wrote FLAG_RAW (0x00) and decoded bytes match compressed path identically.
+        let mut first_byte = [0u8; 1];
+        dst_stream.read_exact_at(s_off, &mut first_byte)?;
+        assert_eq!(first_byte[0], 0x00, "streaming metadata must write FLAG_RAW");
+        let raw_stream = read_unsealed_record(&dst_stream, None, s_off, s_len)?;
+        let raw_comp = read_unsealed_record(&dst_comp, None, c_off, c_len)?;
+        assert_eq!(raw_stream, raw_comp);
+        assert!(raw_stream.starts_with(ZONEMAP_BLOCK_V2_MAGIC));
+
+        // Stream footer as well and verify bit-for-bit parity with encoded footer + bit-flip detection.
+        let _after_f_stream = write_segment_footer_with_threshold(
+            &dst_stream,
+            None,
+            after_zm_stream,
+            &mut seg_stream,
+            1, // force streaming footer
+        )?;
+        let footer_raw = read_unsealed_record(
+            &dst_stream,
+            None,
+            seg_stream.footer_offset,
+            seg_stream.footer_len,
+        )?;
+        let expected_footer =
+            encode_segment_footer(&seg_stream, seg_stream.out_of_line_zonemap_ref());
+        assert_eq!(footer_raw, expected_footer);
+
+        // Bit-flip inside streamed zone-map payload must fail closed with Corrupt.
+        let flip_pos = s_off + u64::from(s_len / 2);
+        let mut b = [0u8; 1];
+        dst_stream.read_exact_at(flip_pos, &mut b)?;
+        b[0] ^= 0x80;
+        dst_stream.write_all_at(flip_pos, &b)?;
+        assert!(matches!(
+            read_unsealed_record(&dst_stream, None, s_off, s_len),
+            Err(HpqlError::Corrupt(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_policy_scales_without_thrashing_30gib_databases() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+        let default_pol = CompactPolicy::default();
+
+        // 15 GiB DB with 4 MiB dead bytes (0.026% dead ratio), 3 segments, 4 MiB WAL:
+        // default policy MUST NOT trigger a 3,750x rewrite.
+        let large_small_churn = StorageStats {
+            file_bytes: 15 * gib,
+            live_bytes: 15 * gib - 4 * mib,
+            dead_bytes: 4 * mib,
+            wal_bytes: 4 * mib,
+            mem_bytes: 4 * 1024 * 1024,
+            segment_count: 3,
+            tombstone_tables: 0,
+            zonemap_bytes: 100 * mib,
+            needs_format_upgrade: false,
+        };
+        assert!(!default_pol.should_compact(&large_small_churn));
+
+        // Same 15 GiB DB once dead bytes reach 20% (3 GiB): MUST trigger (<= 5x WA).
+        let large_20pct_dead = StorageStats {
+            dead_bytes: 3 * gib,
+            live_bytes: 12 * gib,
+            ..large_small_churn
+        };
+        assert!(default_pol.should_compact(&large_20pct_dead));
+
+        // Small 1 MiB DB with 300 KiB dead (30% ratio, < 4 MiB floor): skipped (no thrashing).
+        let tiny_high_ratio = StorageStats {
+            file_bytes: mib,
+            live_bytes: 700 * 1024,
+            dead_bytes: 300 * 1024,
+            wal_bytes: 0,
+            mem_bytes: 0,
+            segment_count: 2,
+            tombstone_tables: 0,
+            zonemap_bytes: 4096,
+            needs_format_upgrade: false,
+        };
+        assert!(!default_pol.should_compact(&tiny_high_ratio));
+
+        // Single-threshold policies still work independently when the paired field is `None`.
+        let ratio_only = CompactPolicy {
+            min_dead_bytes: None,
+            min_dead_ratio: Some(0.20),
+            max_segments: None,
+            min_wal_bytes: None,
+            reclaim_tombstones: false,
+            upgrade_format: false,
+            force: false,
+        };
+        assert!(ratio_only.should_compact(&tiny_high_ratio));
+
+        let bytes_only = CompactPolicy {
+            min_dead_bytes: Some(4 * mib),
+            min_dead_ratio: None,
+            max_segments: None,
+            min_wal_bytes: None,
+            reclaim_tombstones: false,
+            upgrade_format: false,
+            force: false,
+        };
+        assert!(bytes_only.should_compact(&large_small_churn));
     }
 }

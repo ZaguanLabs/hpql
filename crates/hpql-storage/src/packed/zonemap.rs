@@ -351,6 +351,7 @@ pub(crate) struct FlatTableZoneMapsBuilder {
 }
 
 impl FlatTableZoneMapsBuilder {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
@@ -365,11 +366,6 @@ impl FlatTableZoneMapsBuilder {
             block_offsets: Vec::new(),
             entries: Vec::with_capacity(est_blocks.saturating_mul(8)),
         }
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.num_blocks
     }
 
     pub(crate) fn push_block_cols(&mut self, cols: &[ColZoneSummary]) {
@@ -406,32 +402,6 @@ impl FlatTableZoneMapsBuilder {
         self.num_blocks += 1;
     }
 
-    pub(crate) fn extend_from_builder(&mut self, other: &Self) {
-        if other.num_blocks == 0 {
-            return;
-        }
-        if !self.mixed_widths
-            && !other.mixed_widths
-            && (self.num_blocks == 0 || self.uniform_cols == other.uniform_cols)
-        {
-            self.uniform_cols = other.uniform_cols;
-            self.entries.extend_from_slice(&other.entries);
-            self.num_blocks += other.num_blocks;
-            return;
-        }
-        for bi in 0..other.num_blocks {
-            let slice = if other.mixed_widths {
-                let s = other.block_offsets[bi] as usize;
-                let e = other.block_offsets[bi + 1] as usize;
-                &other.entries[s..e]
-            } else {
-                let stride = usize::from(other.uniform_cols.unwrap_or(0));
-                &other.entries[bi * stride..(bi + 1) * stride]
-            };
-            self.push_block_cols(slice);
-        }
-    }
-
     pub(crate) fn finish(self) -> FlatTableZoneMaps {
         if self.mixed_widths {
             FlatTableZoneMaps {
@@ -453,6 +423,7 @@ impl FlatTableZoneMapsBuilder {
     /// Encodes accumulated block summaries directly into compact wire bytes and drops the
     /// builder's `ColZoneSummary` arena immediately (avoiding an intermediate
     /// `FlatTableZoneMaps` allocation on write/compaction paths).
+    #[cfg(test)]
     pub(crate) fn finish_encoded(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + self.entries.len().saturating_mul(12));
         encode_varint(self.num_blocks, &mut out);
@@ -465,15 +436,71 @@ impl FlatTableZoneMapsBuilder {
                 let stride = usize::from(self.uniform_cols.unwrap_or(0));
                 &self.entries[bi * stride..(bi + 1) * stride]
             };
-            encode_varint(cols.len(), &mut out);
-            for c in cols {
-                out.push(c.flags);
-                if matches!(c.btag(), BTAG_INT | BTAG_FLOAT | BTAG_STR) {
-                    out.extend_from_slice(&c.min_raw);
-                    out.extend_from_slice(&c.max_raw);
-                }
-            }
+            encode_block_cols_wire(cols, &mut out);
         }
+        out
+    }
+}
+
+#[inline]
+fn encode_block_cols_wire(cols: &[ColZoneSummary], out: &mut Vec<u8>) {
+    encode_varint(cols.len(), out);
+    for c in cols {
+        out.push(c.flags);
+        if matches!(c.btag(), BTAG_INT | BTAG_FLOAT | BTAG_STR) {
+            out.extend_from_slice(&c.min_raw);
+            out.extend_from_slice(&c.max_raw);
+        }
+    }
+}
+
+/// Single-pass wire encoder for per-table zone maps.
+///
+/// Appends each finished block directly in compact wire format into one `Vec<u8>` without
+/// retaining a parallel `Vec<ColZoneSummary>` arena or reallocating in `finish()`, cutting
+/// slow-path compaction zone-map RAM in half.
+#[derive(Debug, Default)]
+pub(crate) struct StreamingTableZoneMapEncoder {
+    num_blocks: usize,
+    body: Vec<u8>,
+}
+
+impl StreamingTableZoneMapEncoder {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.num_blocks
+    }
+
+    #[inline]
+    pub(crate) fn push_block_cols(&mut self, cols: &[ColZoneSummary]) {
+        encode_block_cols_wire(cols, &mut self.body);
+        self.num_blocks += 1;
+    }
+
+    #[inline]
+    pub(crate) fn extend_from(&mut self, other: &Self) {
+        if other.num_blocks == 0 {
+            return;
+        }
+        self.body.extend_from_slice(&other.body);
+        self.num_blocks += other.num_blocks;
+    }
+
+    /// Consumes the encoder and returns `(num_blocks, wire_body)` with zero copies.
+    pub(crate) fn finish_parts(self) -> (usize, Vec<u8>) {
+        (self.num_blocks, self.body)
+    }
+
+    /// Encodes `[varint num_blocks][wire_body]` into a standalone table zone-map payload.
+    pub(crate) fn finish_with_header(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10 + self.body.len());
+        encode_varint(self.num_blocks, &mut out);
+        out.extend_from_slice(&self.body);
         out
     }
 }
@@ -589,9 +616,9 @@ impl BlockZoneMapBuilder {
         true
     }
 
-    /// Flushes the finished block summaries directly into `out` while retaining `self.cols`
-    /// capacity (zero per-block heap allocations).
-    pub(crate) fn finish_into_flat(&mut self, out: &mut FlatTableZoneMapsBuilder) {
+    /// Encodes the finished block summaries directly into wire bytes in `out` while retaining
+    /// `self.cols` capacity (zero per-block heap allocations and zero intermediate arena).
+    pub(crate) fn finish_into_stream(&mut self, out: &mut StreamingTableZoneMapEncoder) {
         if self.invalid || !self.observed_any {
             out.push_block_cols(&[]);
         } else {

@@ -989,6 +989,18 @@ fn eval_default_for_import(col: &ColumnDef) -> Value {
         .map_or(Value::Null, hpql_core::ColumnDefault::value)
 }
 
+#[inline]
+fn approx_row_bytes(row: &[Value]) -> usize {
+    row.iter()
+        .map(|v| match v {
+            Value::Str(s) | Value::Json(s) => s.len().saturating_add(32),
+            Value::Bytes(b) => b.len().saturating_add(32),
+            Value::VecF32(vec) => vec.len().saturating_mul(4).saturating_add(32),
+            _ => 24,
+        })
+        .fold(24usize, usize::saturating_add)
+}
+
 fn coerce_sqlite_import_value(val: Value, col: &ColumnDef) -> Value {
     if matches!(val, Value::Null) {
         return val;
@@ -1238,9 +1250,16 @@ impl Database {
             .collect();
 
         // 3. Stream all physical tables & readable FTS5 virtual tables through a single BulkLoader.
+        //    Gate each decoded `batch` by BOTH `batch_rows` and a bounded byte budget (`<= 32 MiB`)
+        //    so tables with large JSON/BLOB rows never accumulate gigabytes of `Vec<Vec<Value>>`
+        //    or overflow `FlatKvTable`'s 4 GiB arena before `flush_chunk()` runs.
+        //    Disable opportunistic auto-compaction inside `loader.finish()` so `options.compact`
+        //    is strictly respected and post-load triggers fold into a single clean compaction pass.
+        let batch_byte_limit = (flush_bytes / 4).clamp(1024 * 1024, 32 * 1024 * 1024);
         let engine = self.engine()?;
         let mut loader = self.bulk_loader();
         loader.set_skip_fk_checks(true);
+        loader.set_auto_compact_on_finish(false);
 
         for tbl_entry in &physical_tables {
             if tbl_entry.rootpage == 0 {
@@ -1248,7 +1267,8 @@ impl Database {
             }
             let tbl_def = engine.get_table(&self.default_db, &tbl_entry.name)?;
             let without_rowid = is_without_rowid_ddl(&tbl_entry.sql);
-            let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(16_384));
+            let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(1_024));
+            let mut batch_bytes: usize = 0;
 
             if without_rowid {
                 let col_map = without_rowid_record_map(&tbl_def);
@@ -1265,10 +1285,13 @@ impl Database {
                                 coerce_sqlite_import_value(val, &tbl_def.columns[col_idx]);
                         }
                     }
+                    batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&out));
                     batch.push(out);
                     total_rows += 1;
-                    if batch.len() >= batch_rows {
-                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
+                    if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+                        let next_cap = batch.len().clamp(64, batch_rows);
+                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+                        batch_bytes = 0;
                         loader.extend(&tbl_entry.name, chunk);
                         if loader.buffered_bytes() >= flush_bytes {
                             loader.flush_chunk()?;
@@ -1280,10 +1303,13 @@ impl Database {
                 let layout = RowidTableLayout::from_table_def(&tbl_def, &tbl_entry.sql);
                 reader.walk_table_btree(tbl_entry.rootpage, &mut |cell_rowid, rec| {
                     let out = layout.map_record(cell_rowid, rec, &tbl_def);
+                    batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&out));
                     batch.push(out);
                     total_rows += 1;
-                    if batch.len() >= batch_rows {
-                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
+                    if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+                        let next_cap = batch.len().clamp(64, batch_rows);
+                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+                        batch_bytes = 0;
                         loader.extend(&tbl_entry.name, chunk);
                         if loader.buffered_bytes() >= flush_bytes {
                             loader.flush_chunk()?;
@@ -1294,9 +1320,10 @@ impl Database {
             }
             if !batch.is_empty() {
                 loader.extend(&tbl_entry.name, batch);
-                if loader.buffered_bytes() >= flush_bytes {
-                    loader.flush_chunk()?;
-                }
+            }
+            loader.finish_table(&tbl_entry.name);
+            if loader.buffered_bytes() >= flush_bytes {
+                loader.flush_chunk()?;
             }
         }
 
@@ -1333,7 +1360,8 @@ impl Database {
                         .skip(1) // col 0 is `rowid`
                         .map(|c| backing_def.columns.iter().position(|bc| bc.name == c.name))
                         .collect();
-                    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(16_384));
+                    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(1_024));
+                    let mut batch_bytes: usize = 0;
                     reader.walk_table_btree(backing_entry.rootpage, &mut |cell_rowid, rec| {
                         let mapped = backing_layout.map_record(cell_rowid, rec, &backing_def);
                         let doc_rowid = rowid_src_idx
@@ -1353,11 +1381,14 @@ impl Database {
                             fts_row
                                 .push(coerce_sqlite_import_value(val, &vtab_def.columns[pos + 1]));
                         }
+                        batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&fts_row));
                         batch.push(fts_row);
                         total_rows += 1;
-                        if batch.len() >= batch_rows {
+                        if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+                            let next_cap = batch.len().clamp(64, batch_rows);
                             let chunk =
-                                std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
+                                std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+                            batch_bytes = 0;
                             loader.extend(&vtab.name, chunk);
                             if loader.buffered_bytes() >= flush_bytes {
                                 loader.flush_chunk()?;
@@ -1367,9 +1398,10 @@ impl Database {
                     })?;
                     if !batch.is_empty() {
                         loader.extend(&vtab.name, batch);
-                        if loader.buffered_bytes() >= flush_bytes {
-                            loader.flush_chunk()?;
-                        }
+                    }
+                    loader.finish_table(&vtab.name);
+                    if loader.buffered_bytes() >= flush_bytes {
+                        loader.flush_chunk()?;
                     }
                 }
                 None => {
@@ -1380,7 +1412,8 @@ impl Database {
                     };
                     let vtab_def = engine.get_table(&self.default_db, &vtab.name)?;
                     let expected_cols = vtab_def.columns.len();
-                    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(16_384));
+                    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(1_024));
+                    let mut batch_bytes: usize = 0;
                     reader.walk_table_btree(content_root, &mut |cell_rowid, rec| {
                         let mut fts_row = Vec::with_capacity(expected_cols);
                         fts_row.push(Value::I64(cell_rowid));
@@ -1388,11 +1421,14 @@ impl Database {
                             let val = rec.get(ci).cloned().unwrap_or(Value::Null);
                             fts_row.push(coerce_sqlite_import_value(val, &vtab_def.columns[ci]));
                         }
+                        batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&fts_row));
                         batch.push(fts_row);
                         total_rows += 1;
-                        if batch.len() >= batch_rows {
+                        if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+                            let next_cap = batch.len().clamp(64, batch_rows);
                             let chunk =
-                                std::mem::replace(&mut batch, Vec::with_capacity(batch_rows));
+                                std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+                            batch_bytes = 0;
                             loader.extend(&vtab.name, chunk);
                             if loader.buffered_bytes() >= flush_bytes {
                                 loader.flush_chunk()?;
@@ -1402,14 +1438,17 @@ impl Database {
                     })?;
                     if !batch.is_empty() {
                         loader.extend(&vtab.name, batch);
-                        if loader.buffered_bytes() >= flush_bytes {
-                            loader.flush_chunk()?;
-                        }
+                    }
+                    loader.finish_table(&vtab.name);
+                    if loader.buffered_bytes() >= flush_bytes {
+                        loader.flush_chunk()?;
                     }
                 }
             }
         }
 
+        // Release SQLite source file handles and `-wal` page index map before final publish/compact.
+        drop(reader);
         loader.finish()?;
 
         // 5. Create triggers AFTER bulk load so triggers do not fire on migrated rows
@@ -1419,12 +1458,18 @@ impl Database {
             trigger_count += 1;
         }
 
-        // 6. Restore durability, compact only if multiple segments remain, and checkpoint.
+        // 6. Restore durability; when `options.compact` is enabled, fold all bulk segments and
+        //    post-load triggers into one clean segment in a single pass; when `false`, flush
+        //    without auto-compacting and sync durably.
         dur_guard.restore()?;
-        if options.compact && self.segment_count()? > 1 {
+        if options.compact {
             let _ = self.compact()?;
+            self.checkpoint()?;
+        } else {
+            let storage = self.storage_ref()?;
+            storage.flush_no_auto_compact()?;
+            storage.sync_durable()?;
         }
-        self.checkpoint()?;
 
         Ok(SqliteImportStats {
             tables: table_count,

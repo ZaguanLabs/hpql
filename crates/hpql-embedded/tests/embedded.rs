@@ -13781,3 +13781,183 @@ con.close()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn import_sqlite_native_large_json_deferred_sequences_and_compact_flag()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hpql_embedded::{CompactPolicy, SqliteImportOptions};
+
+    let dir = tempfile::tempdir()?;
+    let sqlite_src = dir.path().join("large_json.sqlite");
+    let py_status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import json, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("""
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    payload JSON NOT NULL
+)
+""")
+con.execute("CREATE INDEX idx_events_kind ON events (kind)")
+con.execute("CREATE INDEX idx_events_tag ON events (json_extract(payload, '$.tag'))")
+con.execute("""
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    body TEXT NOT NULL
+)
+""")
+con.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER)")
+con.execute("""
+CREATE TRIGGER trg_events_audit AFTER INSERT ON events
+BEGIN
+    INSERT INTO audit_log (event_id) VALUES (NEW.id);
+END
+""")
+# 24 rows * ~300 KiB JSON (~7.2 MiB): exercises byte-budgeted batching (>256 KiB/row),
+# zero-alloc JSON validation, multi-chunk flush_bytes=1 MiB, and deferred sequences.
+pad = "0123456789abcdef" * 19_000  # ~304 KiB
+for i in range(1, 25):
+    doc = json.dumps({"seq": i, "tag": f"t{i % 4}", "blob": f"{i:04d}_" + pad})
+    con.execute("INSERT INTO events (id, kind, payload) VALUES (?, ?, ?)", (i * 10, f"k{i % 3}", doc))
+for i in range(1, 401):
+    con.execute("INSERT INTO notes (body) VALUES (?)", (f"note_{i:04d}_" + ("n" * 4096),))
+con.commit()
+con.close()
+"#,
+        )
+        .arg(&sqlite_src)
+        .status()?;
+    assert!(
+        py_status.success(),
+        "python3 large-JSON SQLite fixture generation failed"
+    );
+
+    // 1. `compact: false` with `flush_bytes = 1 MiB`:
+    //    - Must NOT compact silently inside `loader.finish()` or `checkpoint()`.
+    //    - Must defer `AUTO_INCREMENT` sequences (no 2x `_sys:meta` segment doubling!).
+    //    - Must preserve all 300 KiB JSON payloads, expression index queries, and sequences.
+    let no_compact_path = dir.path().join("imported_nocompact.hpqldb");
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .strict_indexes(false)
+            .cache_bytes(0)
+            .open(&no_compact_path)?;
+        let stats = db.import_sqlite_native(
+            &sqlite_src,
+            &SqliteImportOptions {
+                flush_bytes: 1024 * 1024,
+                batch_rows: 16_384,
+                compact: false,
+            },
+        )?;
+        assert_eq!(stats.tables, 3);
+        assert_eq!(stats.indexes, 2);
+        assert_eq!(stats.triggers, 1);
+        // 24 events + 400 notes + 24 audit_log rows (created by SQLite trigger during fixture build;
+        // HPQL importer installs triggers AFTER bulk load so they must NOT double-fire).
+        assert_eq!(stats.rows, 448);
+
+        let segs = db.segment_count()?;
+        assert!(
+            segs > 1,
+            "compact: false must NOT auto-compact to 1 segment (got segs={segs})"
+        );
+        // ~9 MiB raw data / 1 MiB flush_bytes => ~8-10 data chunks + 1 DDL + 1 final meta/trigger
+        // (with 2x sequence doubling this would have been ~20+ segments).
+        assert!(
+            segs <= 14,
+            "deferred sequences should avoid 2x _sys:meta segment doubling (got segs={segs})"
+        );
+
+        let sample = db.query_sql(
+            "SELECT id, kind, json_extract(payload, '$.tag') AS tag, length(payload) AS plen FROM events WHERE json_extract(payload, '$.tag') = 't2' ORDER BY id",
+            &params! {},
+        )?;
+        assert_eq!(sample.len(), 6);
+        assert_eq!(sample.get(0).unwrap().get::<i64>("id")?, 20);
+        assert!(sample.get(0).unwrap().get::<i64>("plen")? > 300_000);
+    }
+
+    // Reopen and verify deferred `AUTOINCREMENT` watermark persisted cleanly and trigger fires.
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .strict_indexes(false)
+            .open(&no_compact_path)?;
+        db.execute_sql(
+            "INSERT INTO events (kind, payload) VALUES ('post', '{\"seq\":999,\"tag\":\"post\"}')",
+            &params! {},
+        )?;
+        let next_id: i64 = db
+            .query_sql("SELECT MAX(id) AS m FROM events", &params! {})?
+            .first()
+            .unwrap()
+            .get("m")?;
+        assert_eq!(
+            next_id, 241,
+            "AUTOINCREMENT must resume past migrated max id 240"
+        );
+        let audit_cnt: i64 = db
+            .query_sql("SELECT COUNT(*) AS c FROM audit_log", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(
+            audit_cnt, 25,
+            "24 migrated audit rows + 1 new trigger firing (trigger must not double-fire during import)"
+        );
+    }
+
+    // 2. `compact: true` with `flush_bytes = 1 MiB` and triggers:
+    //    Must fold all bulk segments AND post-load trigger into 1 single clean segment!
+    let compact_path = dir.path().join("imported_compact.hpqldb");
+    {
+        let db = Database::builder()
+            .unencrypted()
+            .strict_indexes(false)
+            .cache_bytes(0)
+            .open(&compact_path)?;
+        let stats = db.import_sqlite_native(
+            &sqlite_src,
+            &SqliteImportOptions {
+                flush_bytes: 1024 * 1024,
+                batch_rows: 16_384,
+                compact: true,
+            },
+        )?;
+        assert_eq!(stats.rows, 448);
+        let st = db.storage_stats()?;
+        assert_eq!(
+            st.segment_count, 1,
+            "compact: true with triggers must finish in 1 clean segment (stats={st:?})"
+        );
+        assert_eq!(st.dead_bytes, 0);
+        assert_eq!(st.wal_bytes, 0);
+        assert!(!db.compact_if_needed(CompactPolicy::default())?);
+
+        let note_cnt: i64 = db
+            .query_sql("SELECT COUNT(*) AS c FROM notes", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(note_cnt, 400);
+        db.execute_sql(
+            "INSERT INTO events (kind, payload) VALUES ('after', '{\"tag\":\"ok\"}')",
+            &params! {},
+        )?;
+        let audit_cnt: i64 = db
+            .query_sql("SELECT COUNT(*) AS c FROM audit_log", &params! {})?
+            .first()
+            .unwrap()
+            .get("c")?;
+        assert_eq!(audit_cnt, 25);
+    }
+
+    Ok(())
+}

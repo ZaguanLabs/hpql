@@ -122,10 +122,20 @@ impl BloomFilter {
         5 + self.bits.len()
     }
 
-    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+    #[inline]
+    pub(crate) fn bits(&self) -> &[u8] {
+        &self.bits
+    }
+
+    #[inline]
+    pub(crate) fn encode_header_into(&self, out: &mut Vec<u8>) {
         out.push(self.k);
         let len = u32::try_from(self.bits.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&len.to_le_bytes());
+    }
+
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+        self.encode_header_into(out);
         out.extend_from_slice(&self.bits);
     }
 

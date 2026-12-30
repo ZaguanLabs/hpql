@@ -421,6 +421,7 @@ pub struct BulkLoader<'a> {
     tracker: BulkUniqueTracker,
     committed_rows: usize,
     defer_active: bool,
+    auto_compact_on_finish: bool,
 }
 
 impl Drop for BulkLoader<'_> {
@@ -439,6 +440,20 @@ impl BulkLoader<'_> {
     /// enabling the parallel zero-allocation sorted bulk path on tables with `REFERENCES`.
     pub(crate) fn set_skip_fk_checks(&mut self, skip: bool) -> &mut Self {
         self.batch.set_skip_fk_checks(skip);
+        self
+    }
+
+    /// Controls whether [`Self::finish`] runs opportunistic auto-compaction immediately upon
+    /// publishing the deferred manifest (defaults to `true`).
+    pub(crate) fn set_auto_compact_on_finish(&mut self, enabled: bool) -> &mut Self {
+        self.auto_compact_on_finish = enabled;
+        self
+    }
+
+    /// Marks `table` complete so its flat bulk arenas are released as soon as its remaining
+    /// buffered rows are flushed (or immediately if already empty).
+    pub fn finish_table(&mut self, table: &str) -> &mut Self {
+        self.batch.mark_table_finished(table);
         self
     }
 
@@ -529,13 +544,26 @@ impl BulkLoader<'_> {
             let n = res?;
             self.committed_rows = self.committed_rows.saturating_add(n);
         }
-        // Release all flat arenas and Bloom filters before manifest serialization!
+        let deferred_seqs = self.batch.take_deferred_sequences();
+        // Release all flat arenas and Bloom filters before sequence/manifest serialization!
         self.batch = StreamingBulkBatch::new();
         self.tracker = BulkUniqueTracker::new();
-        self.defer_active = false;
         if self.committed_rows > 0 {
-            storage.publish_deferred_manifest()?;
+            if !deferred_seqs.is_empty() {
+                let prev_dur = self.db.durability()?;
+                if prev_dur != Durability::None {
+                    self.db.set_durability(Durability::None)?;
+                }
+                let seq_res = self.db.engine()?.flush_deferred_sequences(&deferred_seqs);
+                if prev_dur != Durability::None {
+                    let _ = self.db.set_durability(prev_dur);
+                }
+                seq_res?;
+            }
+            self.defer_active = false;
+            storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)?;
         } else {
+            self.defer_active = false;
             storage.set_bulk_defer_manifest(false);
         }
         Ok(self.committed_rows)
@@ -554,6 +582,7 @@ pub struct OwnedBulkLoader {
     tracker: BulkUniqueTracker,
     committed_rows: usize,
     defer_active: bool,
+    auto_compact_on_finish: bool,
 }
 
 impl Drop for OwnedBulkLoader {
@@ -571,6 +600,13 @@ impl OwnedBulkLoader {
     /// external database.
     pub fn set_skip_fk_checks(&mut self, skip: bool) -> &mut Self {
         self.batch.set_skip_fk_checks(skip);
+        self
+    }
+
+    /// Marks `table` complete so its flat bulk arenas are released as soon as its remaining
+    /// buffered rows are flushed (or immediately if already empty).
+    pub fn finish_table(&mut self, table: &str) -> &mut Self {
+        self.batch.mark_table_finished(table);
         self
     }
 
@@ -653,12 +689,25 @@ impl OwnedBulkLoader {
             let n = res?;
             self.committed_rows = self.committed_rows.saturating_add(n);
         }
+        let deferred_seqs = self.batch.take_deferred_sequences();
         self.batch = StreamingBulkBatch::new();
         self.tracker = BulkUniqueTracker::new();
-        self.defer_active = false;
         if self.committed_rows > 0 {
-            storage.publish_deferred_manifest()?;
+            if !deferred_seqs.is_empty() {
+                let prev_dur = self.db.durability()?;
+                if prev_dur != Durability::None {
+                    self.db.set_durability(Durability::None)?;
+                }
+                let seq_res = self.db.engine()?.flush_deferred_sequences(&deferred_seqs);
+                if prev_dur != Durability::None {
+                    let _ = self.db.set_durability(prev_dur);
+                }
+                seq_res?;
+            }
+            self.defer_active = false;
+            storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)?;
         } else {
+            self.defer_active = false;
             storage.set_bulk_defer_manifest(false);
         }
         Ok(self.committed_rows)
@@ -1428,12 +1477,15 @@ impl Database {
     /// Creates a [`BulkLoader`] for high-speed sorted multi-table cold builds.
     #[must_use]
     pub fn bulk_loader(&self) -> BulkLoader<'_> {
+        let mut batch = StreamingBulkBatch::new();
+        batch.set_defer_sequence_advances(true);
         BulkLoader {
             db: self,
-            batch: StreamingBulkBatch::new(),
+            batch,
             tracker: BulkUniqueTracker::new(),
             committed_rows: 0,
             defer_active: false,
+            auto_compact_on_finish: true,
         }
     }
 
@@ -1441,12 +1493,15 @@ impl Database {
     /// multi-batch streaming ingestion pipelines can keep one bulk loader alive across threads.
     #[must_use]
     pub fn bulk_loader_owned(self: &Arc<Self>) -> OwnedBulkLoader {
+        let mut batch = StreamingBulkBatch::new();
+        batch.set_defer_sequence_advances(true);
         OwnedBulkLoader {
             db: Arc::clone(self),
-            batch: StreamingBulkBatch::new(),
+            batch,
             tracker: BulkUniqueTracker::new(),
             committed_rows: 0,
             defer_active: false,
+            auto_compact_on_finish: true,
         }
     }
 

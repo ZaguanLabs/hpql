@@ -711,6 +711,7 @@ struct StreamingTableBuffer {
     row_count: usize,
     use_fallback: bool,
     has_expr_eval: bool,
+    finished: bool,
     fallback_rows: Vec<Vec<Value>>,
 }
 
@@ -745,6 +746,8 @@ pub struct StreamingBulkBatch {
     row_json: crate::eval::RowJsonCache,
     buffered_rows: usize,
     skip_fk_checks: bool,
+    defer_sequence_advances: bool,
+    deferred_sequences: BTreeMap<(String, String), i64>,
     first_err: Option<HpqlError>,
 }
 
@@ -775,6 +778,8 @@ impl StreamingBulkBatch {
             row_json: crate::eval::RowJsonCache::default(),
             buffered_rows: 0,
             skip_fk_checks: false,
+            defer_sequence_advances: false,
+            deferred_sequences: BTreeMap::new(),
             first_err: None,
         }
     }
@@ -784,6 +789,33 @@ impl StreamingBulkBatch {
     /// tables declaring `REFERENCES`).
     pub fn set_skip_fk_checks(&mut self, skip: bool) {
         self.skip_fk_checks = skip;
+    }
+
+    /// When enabled, accumulates `AUTO_INCREMENT` high-water marks in memory across
+    /// intermediate `flush_streaming_bulk` chunks instead of persisting `_sys:meta` catalog
+    /// WAL frames/segments on every chunk. Callers must persist the returned map via
+    /// [`Engine::flush_deferred_sequences`] before publishing the deferred manifest.
+    pub fn set_defer_sequence_advances(&mut self, defer: bool) {
+        self.defer_sequence_advances = defer;
+    }
+
+    /// Takes all accumulated deferred `AUTO_INCREMENT` sequence watermarks.
+    #[must_use]
+    pub fn take_deferred_sequences(&mut self) -> BTreeMap<(String, String), i64> {
+        std::mem::take(&mut self.deferred_sequences)
+    }
+
+    /// Marks `table` as complete so its flat arenas are dropped as soon as its remaining
+    /// buffered rows are flushed (or immediately if already empty), preventing multi-table
+    /// migrations from retaining `O(tables * chunk_bytes)` dead `Vec` capacity.
+    pub fn mark_table_finished(&mut self, table: &str) {
+        if let Some(pos) = self.tables.iter().position(|t| t.table_name == table) {
+            if self.tables[pos].row_count == 0 {
+                self.tables.swap_remove(pos);
+            } else {
+                self.tables[pos].finished = true;
+            }
+        }
     }
 
     #[must_use]
@@ -864,6 +896,7 @@ impl StreamingBulkBatch {
             row_count: 0,
             use_fallback,
             has_expr_eval,
+            finished: false,
             fallback_rows: Vec::new(),
         });
         Ok(pos)
@@ -875,6 +908,7 @@ impl StreamingBulkBatch {
         db: &str,
         pos: usize,
         mut vals: Vec<Value>,
+        prevalidated_non_auto: bool,
     ) -> Result<(), HpqlError> {
         let tb = &mut self.tables[pos];
         if tb.use_fallback {
@@ -883,8 +917,10 @@ impl StreamingBulkBatch {
             self.buffered_rows += 1;
             return Ok(());
         }
-        Engine::normalize_positional_row(&tb.tbl, &mut vals)?;
-        engine.coerce_positional_row(
+        if !prevalidated_non_auto {
+            Engine::normalize_positional_row(&tb.tbl, &mut vals)?;
+        }
+        engine.coerce_positional_row_with_skip(
             db,
             &tb.tbl,
             &tb.pk_indices,
@@ -892,6 +928,7 @@ impl StreamingBulkBatch {
             &mut tb.max_auto_pk,
             None,
             false,
+            prevalidated_non_auto,
         )?;
         self.pk_buf.clear();
         Engine::encode_pk_from_positional_into(&tb.tbl, &tb.pk_indices, &vals, &mut self.pk_buf);
@@ -951,7 +988,7 @@ impl StreamingBulkBatch {
         }
         match self.get_or_init_table(engine, db, table) {
             Ok(pos) => {
-                if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+                if let Err(e) = self.encode_one_row(engine, db, pos, row, false) {
                     self.first_err = Some(e);
                 }
             }
@@ -979,12 +1016,20 @@ impl StreamingBulkBatch {
         }
         // Pre-reserve contiguous AUTO_INCREMENT / hidden-rowid IDs in a single catalog update
         // (avoiding per-64-row catalog writes AND preserving exact input rowid order across
-        // parallel workers).
-        if let Err(e) = Self::preassign_auto_sequences(engine, db, &self.tables[pos].tbl, &mut rows)
-        {
-            self.first_err = Some(e);
-            return;
-        }
+        // parallel workers). Also avoids redundant non-auto column re-coercion (e.g. JSON
+        // re-validation) inside `encode_sorted_chunk` when `preassign_auto_sequences` already ran.
+        let prevalidated_non_auto = match Self::preassign_auto_sequences(
+            engine,
+            db,
+            &self.tables[pos].tbl,
+            &mut rows,
+        ) {
+            Ok(done) => done,
+            Err(e) => {
+                self.first_err = Some(e);
+                return;
+            }
+        };
         let count = rows.len();
         let workers = if count >= 256 {
             std::thread::available_parallelism()
@@ -996,7 +1041,7 @@ impl StreamingBulkBatch {
         };
         if workers <= 1 {
             for row in rows {
-                if let Err(e) = self.encode_one_row(engine, db, pos, row) {
+                if let Err(e) = self.encode_one_row(engine, db, pos, row, prevalidated_non_auto) {
                     self.first_err = Some(e);
                     return;
                 }
@@ -1021,7 +1066,15 @@ impl StreamingBulkBatch {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
                 handles.push(scope.spawn(move || {
-                    engine.encode_sorted_chunk(db, tbl_ref, pk_ref, idx_ref, fts_ref, chunk)
+                    engine.encode_sorted_chunk(
+                        db,
+                        tbl_ref,
+                        pk_ref,
+                        idx_ref,
+                        fts_ref,
+                        chunk,
+                        prevalidated_non_auto,
+                    )
                 }));
             }
             let mut parts = Vec::with_capacity(handles.len());
@@ -1078,9 +1131,9 @@ impl StreamingBulkBatch {
         db: &str,
         tbl: &TableDef,
         rows: &mut [Vec<Value>],
-    ) -> Result<(), HpqlError> {
+    ) -> Result<bool, HpqlError> {
         let Some(auto_col_idx) = tbl.columns.iter().position(|c| c.auto_increment) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut need_seq = 0usize;
         for vals in rows.iter_mut() {
@@ -1108,7 +1161,7 @@ impl StreamingBulkBatch {
             }
         }
         if need_seq == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let first_id = engine.reserve_sequence_batch(db, tbl, need_seq)?;
         let mut next_id = first_id;
@@ -1126,7 +1179,7 @@ impl StreamingBulkBatch {
                 next_id += 1;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -7415,12 +7468,26 @@ impl Engine {
                 let _pub = self.publication.write().map_err(vector::poisoned)?;
                 self.storage.bulk_put_flat_sorted_ref(&refs)?;
                 self.bump_write_generation();
-                self.advance_sequences_after_bulk(&sequence_advances)?;
+                if batch.defer_sequence_advances {
+                    for (k, id) in sequence_advances {
+                        batch
+                            .deferred_sequences
+                            .entry(k)
+                            .and_modify(|cur| *cur = (*cur).max(id))
+                            .or_insert(id);
+                    }
+                } else {
+                    self.advance_sequences_after_bulk(&sequence_advances)?;
+                }
                 if let Ok(mut scopes) = self.scopes.lock() {
                     scopes.invalidate_all();
                 }
-                // Clear arenas while retaining backing capacity for subsequent chunks!
+                // Clear active arenas while retaining backing capacity for tables still being
+                // streamed, and immediately drop arenas for finished or idle tables so
+                // multi-table imports never retain O(tables * chunk_bytes) dead capacity.
+                let mut was_active = vec![false; batch.tables.len()];
                 for &tb_idx in &active_indices {
+                    was_active[tb_idx] = true;
                     let tb = &mut batch.tables[tb_idx];
                     tb.data_pairs.clear();
                     for p in &mut tb.idx_pairs {
@@ -7430,6 +7497,12 @@ impl Engine {
                         p.clear();
                     }
                 }
+                let mut idx = 0usize;
+                batch.tables.retain(|tb| {
+                    let keep = was_active[idx] && !tb.finished;
+                    idx += 1;
+                    keep
+                });
             }
         }
 
@@ -7438,6 +7511,23 @@ impl Engine {
                 total_rows.saturating_add(self.bulk_insert_positional(db, &table_name, rows)?);
         }
         Ok(total_rows)
+    }
+
+    /// Persists accumulated deferred `AUTO_INCREMENT` high-water marks once at the end of a
+    /// multi-chunk [`StreamingBulkBatch`] bulk load.
+    pub fn flush_deferred_sequences(
+        &self,
+        advances: &BTreeMap<(String, String), i64>,
+    ) -> Result<(), HpqlError> {
+        if advances.is_empty() {
+            return Ok(());
+        }
+        let _ddl = self
+            .ddl_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+        let _pub = self.publication.write().map_err(vector::poisoned)?;
+        self.advance_sequences_after_bulk(advances)
     }
 
     /// Streaming multi-chunk sorted bulk load sharing a [`BulkUniqueTracker`] across chunks
@@ -7516,7 +7606,7 @@ impl Engine {
         Ok(total_rows)
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    #[allow(clippy::too_many_lines, clippy::type_complexity, clippy::too_many_arguments)]
     fn encode_sorted_chunk(
         &self,
         db: &str,
@@ -7525,6 +7615,7 @@ impl Engine {
         resolved_indexes: &[ResolvedPositionalIndex],
         resolved_fts: &[fts::ResolvedFulltextIndex],
         rows: Vec<Vec<Value>>,
+        prevalidated_non_auto: bool,
     ) -> Result<
         (
             FlatKvTable,
@@ -7575,8 +7666,10 @@ impl Engine {
         });
 
         for mut vals in rows {
-            Self::normalize_positional_row(tbl, &mut vals)?;
-            self.coerce_positional_row(
+            if !prevalidated_non_auto {
+                Self::normalize_positional_row(tbl, &mut vals)?;
+            }
+            self.coerce_positional_row_with_skip(
                 db,
                 tbl,
                 pk_indices,
@@ -7584,6 +7677,7 @@ impl Engine {
                 &mut max_auto_pk,
                 None,
                 false,
+                prevalidated_non_auto,
             )?;
             pk_buf.clear();
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_buf);
@@ -7669,7 +7763,8 @@ impl Engine {
 
         let (mut data_pairs, idx_pairs, fts_pairs, unique_prefixes, max_auto_pk) =
             if !table_has_existing && count >= 1_024 && workers > 1 {
-                StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
+                let prevalidated =
+                    StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
                 let chunk_size = count.div_ceil(workers);
                 let mut chunks: Vec<Vec<Vec<Value>>> = Vec::with_capacity(workers);
                 while !rows.is_empty() {
@@ -7686,7 +7781,15 @@ impl Engine {
                     let mut handles = Vec::with_capacity(chunks.len());
                     for chunk in chunks {
                         handles.push(scope.spawn(move || {
-                            self.encode_sorted_chunk(db, tbl, pk_ref, idx_ref, fts_ref, chunk)
+                            self.encode_sorted_chunk(
+                                db,
+                                tbl,
+                                pk_ref,
+                                idx_ref,
+                                fts_ref,
+                                chunk,
+                                prevalidated,
+                            )
                         }));
                     }
                     let mut parts = Vec::with_capacity(handles.len());
@@ -7727,7 +7830,8 @@ impl Engine {
                     max_auto_pk,
                 )
             } else if !table_has_existing {
-                StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
+                let prevalidated =
+                    StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
                 self.encode_sorted_chunk(
                     db,
                     tbl,
@@ -7735,6 +7839,7 @@ impl Engine {
                     &resolved_indexes,
                     &resolved_fts,
                     rows,
+                    prevalidated,
                 )?
             } else {
                 let mut data_pairs = FlatKvTable::with_capacity(count, count.saturating_mul(160));
@@ -8303,26 +8408,52 @@ impl Engine {
         pk_indices: &[usize],
         vals: &mut [Value],
         max_auto_pk: &mut Option<i64>,
-        mut tx: Option<&mut ActiveTx>,
+        tx: Option<&mut ActiveTx>,
         sqlite_mode: bool,
     ) -> Result<(), HpqlError> {
+        self.coerce_positional_row_with_skip(
+            db,
+            tbl,
+            pk_indices,
+            vals,
+            max_auto_pk,
+            tx,
+            sqlite_mode,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coerce_positional_row_with_skip(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        pk_indices: &[usize],
+        vals: &mut [Value],
+        max_auto_pk: &mut Option<i64>,
+        mut tx: Option<&mut ActiveTx>,
+        sqlite_mode: bool,
+        skip_non_auto_coercion: bool,
+    ) -> Result<(), HpqlError> {
         // Coerce all non-PK columns first so malformed rows never consume sequence IDs.
-        for (i, col) in tbl.columns.iter().enumerate() {
-            if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
-                continue;
+        if !skip_non_auto_coercion {
+            for (i, col) in tbl.columns.iter().enumerate() {
+                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
+                    continue;
+                }
+                let v = &vals[i];
+                if (col.nullable && matches!(v, Value::Null))
+                    || (fast_read::value_matches_col_type(v, &col.col_type)
+                        && !matches!(
+                            col.col_type,
+                            ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                        ))
+                {
+                    continue;
+                }
+                let raw = std::mem::replace(&mut vals[i], Value::Null);
+                vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
             }
-            let v = &vals[i];
-            if (col.nullable && matches!(v, Value::Null))
-                || (fast_read::value_matches_col_type(v, &col.col_type)
-                    && !matches!(
-                        col.col_type,
-                        ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
-                    ))
-            {
-                continue;
-            }
-            let raw = std::mem::replace(&mut vals[i], Value::Null);
-            vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
         }
         for (i, col) in tbl.columns.iter().enumerate() {
             if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {

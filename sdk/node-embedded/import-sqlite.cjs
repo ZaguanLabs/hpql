@@ -14,6 +14,8 @@ function importSqliteNative(sqlitePath, targetPathOrDb, options = {}) {
     encryption: { mode: 'none' },
     durability: 'none',
     strictIndexes: false,
+    cacheBytes: 0,
+    searchCacheBytes: 0,
   };
   const dst = ownedTarget ? Database.open(targetPathOrDb, openOptions) : targetPathOrDb;
   const prevDurability = !ownedTarget ? dst.durability : null;
@@ -48,6 +50,8 @@ async function importSqliteNativeAsync(sqlitePath, targetPathOrDb, options = {})
     encryption: { mode: 'none' },
     durability: 'none',
     strictIndexes: false,
+    cacheBytes: 0,
+    searchCacheBytes: 0,
   };
   const dst = ownedTarget ? Database.open(targetPathOrDb, openOptions) : targetPathOrDb;
   const prevDurability = !ownedTarget ? dst.durability : null;

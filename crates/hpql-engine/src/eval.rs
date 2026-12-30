@@ -2524,10 +2524,12 @@ pub fn coerce_value(
             actual: format!("`{s}`"),
         }),
         (ColumnType::Json, Value::Json(j) | Value::Str(j)) => {
-            charge(j.len().saturating_mul(4), (j.len() / 64).max(1))?;
-            serde_json::from_str::<serde_json::Value>(&j).map_err(|_| HpqlError::TypeMismatch {
-                expected: "valid json".to_owned(),
-                actual: j.clone(),
+            charge(j.len(), (j.len() / 64).max(1))?;
+            serde_json::from_str::<serde::de::IgnoredAny>(&j).map_err(|_| {
+                HpqlError::TypeMismatch {
+                    expected: "valid json".to_owned(),
+                    actual: j.clone(),
+                }
             })?;
             Ok(Value::Json(j))
         }
