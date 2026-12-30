@@ -1007,3 +1007,398 @@ fn diff_32_probe_join_ignores_collate_nocase() {
         &[],
     );
 }
+
+// ============================================================================
+// 8. SQLite Quirks Audit Fixes (Phases 1-4 Differential Parity)
+// ============================================================================
+
+#[test]
+fn diff_33_like_case_insensitive_and_non_string_like_glob() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, n INTEGER)",
+        "CREATE INDEX idx_t_s ON t (s)",
+        "INSERT INTO t VALUES (1, 'Alpha', 100), (2, 'alpha', 105), (3, 'ALPHA', 200), (4, 'Beta', 150)",
+    ];
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE s LIKE 'alp%' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t NOT INDEXED WHERE s LIKE 'alp%' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE s LIKE 'A_P%' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE n LIKE '1%' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE n GLOB '1*0' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT 123 LIKE '1%3', 123 GLOB '1?3', 'abc' LIKE 123",
+        &[],
+    );
+}
+
+#[test]
+fn diff_34_group_concat_and_string_agg_sqlite_syntax() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, name TEXT, tag TEXT)",
+        "INSERT INTO t VALUES \
+         (1, 1, 'a', 'x'), (2, 1, 'b', 'x'), (3, 1, NULL, 'y'), (4, 1, 'c', 'y'), \
+         (5, 2, NULL, NULL), (6, 3, 'only', 'z')",
+    ];
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(name) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(name, '|') FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(name, '-' ORDER BY id DESC) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(DISTINCT tag) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(name, NULL) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, GROUP_CONCAT(name, 0) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, STRING_AGG(name, ';') FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+}
+
+#[test]
+fn diff_35_json_arrows_booleans_and_valid() {
+    let setup = [
+        "CREATE TABLE j (id INTEGER PRIMARY KEY, doc TEXT)",
+        r#"INSERT INTO j VALUES (1, '{"a":1,"s":"hi","n":null,"b":true,"arr":[10,20,30],"nested":{"k":"v"}}')"#,
+    ];
+    assert_diff_eq(
+        &setup,
+        "SELECT doc -> 'a', doc ->> 'a', doc -> 's', doc ->> 's', doc -> 'n', doc ->> 'n', doc -> 'b', doc ->> 'b' FROM j",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT doc -> '$.s', doc ->> '$.s', doc -> 'arr' -> 0, doc -> 'arr' ->> 1, doc -> 'arr' ->> -1, doc -> 'nested' ->> 'k' FROM j",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        r#"SELECT '{"x":"hello"}' -> 'x', '{"x":"hello"}' ->> 'x', '[7,8,9]' -> -1, '[7,8,9]' ->> 0"#,
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT json_array(1 = 1, 1 = 2, NULL), json_object('a', 1 = 1, 'b', 1 = 2)",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        r#"SELECT json_valid(123), json_valid(1.5), json_valid('{"a":1}'), json_valid('bad'), json_valid(NULL)"#,
+        &[],
+    );
+}
+
+#[test]
+fn diff_36_collate_nocase_ddl_indexes_aggregates_and_windows() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, grp TEXT COLLATE NOCASE, score INTEGER)",
+        "CREATE INDEX idx_t_name ON t (name)",
+        "INSERT INTO t VALUES (1, 'alpha', 'g1', 10), (2, 'ALPHA', 'G1', 20), (3, 'Beta', 'g1', 30), (4, 'gamma', 'g2', 40)",
+        "CREATE TABLE t2 (id INTEGER PRIMARY KEY, raw TEXT)",
+        "CREATE INDEX idx_t2_raw_nc ON t2 (raw COLLATE NOCASE)",
+        "INSERT INTO t2 VALUES (1, 'Apple'), (2, 'apple'), (3, 'Banana')",
+    ];
+    // Indexed vs unindexed equality, range, IN, and COLLATE BINARY override
+    assert_diff_eq(&setup, "SELECT id FROM t WHERE name = 'Alpha' ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t NOT INDEXED WHERE name = 'Alpha' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE name COLLATE BINARY = 'alpha' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE name > 'alpha' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t NOT INDEXED WHERE name > 'alpha' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE name BETWEEN 'a' AND 'beta' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE name IN ('ALPHA', 'GAMMA') ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t2 WHERE raw COLLATE NOCASE = 'APPLE' ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t2 NOT INDEXED WHERE raw COLLATE NOCASE = 'APPLE' ORDER BY id",
+        &[],
+    );
+    // RHS COLLATE NOCASE on IN list, BETWEEN, NULLIF, scalar MIN/MAX
+    assert_diff_eq(
+        &setup,
+        "SELECT 'a' IN ('A' COLLATE NOCASE), 'b' BETWEEN 'A' COLLATE NOCASE AND 'C', NULLIF('abc', 'ABC' COLLATE NOCASE)",
+        &[],
+    );
+    // GROUP BY, DISTINCT, aggregate MIN/MAX, and window PARTITION BY / RANK
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, COUNT(*), SUM(score) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT COUNT(*) FROM (SELECT DISTINCT name FROM t)",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id, RANK() OVER (PARTITION BY grp ORDER BY name) FROM t ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id, SUM(score) OVER (PARTITION BY grp ORDER BY name) FROM t ORDER BY id",
+        &[],
+    );
+}
+
+#[test]
+fn diff_37_affinity_float_int_precision_text_and_unary_plus() {
+    let setup = [
+        "CREATE TABLE nums (id INTEGER PRIMARY KEY, n INTEGER, f REAL)",
+        "CREATE INDEX idx_nums_n ON nums (n)",
+        "CREATE INDEX idx_nums_f ON nums (f)",
+        "INSERT INTO nums VALUES (1, 1, 1.0), (2, 2, 9007199254740992.0), (3, 3, 2.5)",
+        "CREATE TABLE codes (id INTEGER PRIMARY KEY, code TEXT)",
+        "CREATE INDEX idx_codes_code ON codes (code)",
+        "INSERT INTO codes VALUES (1, '1'), (2, '01'), (3, '2'), (4, '10'), (5, 'a')",
+    ];
+    // F64 probes on INTEGER PK & secondary index (=, IN, ranges)
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE id = 1.0", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE id = 1.5", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE id IN (1.0, 1.5, 3.0) ORDER BY id", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n = 1.0", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n = 1.5", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n > 1.5 ORDER BY id", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n >= 1.5 ORDER BY id", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n < 2.5 ORDER BY id", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n <= 1.5 ORDER BY id", &[]);
+    // Large I64 (2^53 + 1) vs REAL (F64) indexed column
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM nums WHERE f = 9007199254740992",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM nums WHERE f = 9007199254740993",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM nums WHERE f < 9007199254740993 ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM nums WHERE f >= 9007199254740993 ORDER BY id",
+        &[],
+    );
+    // TEXT column vs no-affinity numeric literal/param vs INTEGER-affinity CAST/outer column
+    assert_diff_eq(&setup, "SELECT id FROM codes WHERE code = 1 ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM codes WHERE code = ? ORDER BY id",
+        &[NormVal::Int(1)],
+    );
+    assert_diff_eq(&setup, "SELECT id FROM codes WHERE code > 2 ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM codes WHERE code = CAST(1 AS INTEGER) ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM codes WHERE code > CAST(2 AS INTEGER) ORDER BY id",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT nums.id, EXISTS(SELECT 1 FROM codes WHERE codes.code = nums.n AND codes.code = '01') FROM nums ORDER BY nums.id",
+        &[],
+    );
+    // Unary `+` strips column affinity
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE +n = '1'", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM nums WHERE n = '1'", &[]);
+    assert_diff_eq(&setup, "SELECT id FROM codes WHERE +code = 1", &[]);
+}
+
+#[test]
+fn diff_38_cross_type_ordering_truthiness_and_is_true_false() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO t VALUES (1, '1'), (2, '0'), (3, '1abc'), (4, 'abc'), (5, ' 2.5x'), (6, NULL)",
+    ];
+    // Cross-type storage-class ordering: NULL < NUM < TEXT < BLOB
+    assert_diff_eq(
+        &setup,
+        "SELECT 1 < 'a', 'a' > 1, 1 < X'00', 'z' < X'00', 1.5 < '0', '0' > 999",
+        &[],
+    );
+    // Numeric string truthiness in WHERE, NOT, IIF, CASE
+    assert_diff_eq(&setup, "SELECT id FROM t WHERE s ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id, NOT s, IIF(s, 'T', 'F') FROM t ORDER BY id",
+        &[],
+    );
+    // IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE
+    assert_diff_eq(
+        &setup,
+        "SELECT 2 IS TRUE, 0 IS TRUE, NULL IS TRUE, NULL IS NOT TRUE, 0 IS FALSE, 2 IS FALSE, NULL IS FALSE, NULL IS NOT FALSE",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id, s IS TRUE, s IS FALSE, s IS NOT TRUE FROM t ORDER BY id",
+        &[],
+    );
+}
+
+#[test]
+fn diff_39_aggregates_ordinals_and_numeric_group_distinct() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, name TEXT, val TEXT, score INTEGER)",
+        "INSERT INTO t VALUES \
+         (1, 1, 'a', '10', 5), (2, 1, 'b', '2.5', 20), (3, 1, 'c', 'abc', 15), \
+         (4, 2, 'd', '7', 30), (5, 2, 'e', NULL, 10)",
+    ];
+    // SUM/AVG coerce numeric strings and treat non-numeric strings as 0
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, SUM(val), AVG(val) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    // Bare column selection with MIN/MAX
+    assert_diff_eq(
+        &setup,
+        "SELECT name, MAX(score) FROM t",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, name, MIN(score) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, name, MAX(score) FROM t GROUP BY grp ORDER BY grp",
+        &[],
+    );
+    // Positional GROUP BY 1 / ORDER BY 1
+    assert_diff_eq(
+        &setup,
+        "SELECT grp, COUNT(*) AS cnt FROM t GROUP BY 1 ORDER BY 1 DESC",
+        &[],
+    );
+    // Numeric equivalence (1 == 1.0) in GROUP BY and SELECT DISTINCT
+    assert_diff_eq(
+        &setup,
+        "WITH u(x) AS (SELECT 1 UNION ALL SELECT 1.0 UNION ALL SELECT 2) SELECT COUNT(*) FROM (SELECT DISTINCT x FROM u)",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "WITH u(x) AS (SELECT 1 UNION ALL SELECT 1.0 UNION ALL SELECT 2) SELECT COUNT(*) FROM (SELECT x FROM u GROUP BY x)",
+        &[],
+    );
+}
+
+#[test]
+fn diff_40_sqlite_scalar_functions_and_datetime() {
+    let setup: [&str; 0] = [];
+    // concat skips NULLs
+    assert_diff_eq(
+        &setup,
+        "SELECT concat('a', NULL, 'b', 1), concat(NULL, NULL)",
+        &[],
+    );
+    // substr SQLite pos=0, negative len, negative pos past start, numeric coercion
+    assert_diff_eq(
+        &setup,
+        "SELECT substr('abcdef', 0, 3), substr('abcdef', 3, -2), substr('abcdef', -10, 3), substr('abcdef', -2, 5), substr(12345, 2, 2)",
+        &[],
+    );
+    // 1-arg trim/ltrim/rtrim strips ASCII spaces only
+    assert_diff_eq(
+        &setup,
+        "SELECT trim('  hi  '), length(trim(char(9) || ' a ' || char(10))), length(ltrim(char(9) || ' a')), length(rtrim('a ' || char(10)))",
+        &[],
+    );
+    // round negative digits clamped to 0 and always returns REAL
+    assert_diff_eq(
+        &setup,
+        "SELECT round(123.456, -1), round(5), round(2.5), round(1.25, 1)",
+        &[],
+    );
+    // CAST AS NUMERIC & CAST(real AS TEXT)
+    assert_diff_eq(
+        &setup,
+        "SELECT CAST('12abc' AS NUMERIC), CAST('12.0' AS NUMERIC), CAST('12.5abc' AS NUMERIC), CAST('abc' AS NUMERIC), CAST(1.0 AS TEXT), CAST(-0.0 AS TEXT)",
+        &[],
+    );
+    // datetime subsec, fractional month/year, extra strftime specifiers
+    assert_diff_eq(
+        &setup,
+        "SELECT datetime('2024-01-01 00:00:00.250', 'subsec'), time('12:34:56.789', 'subsec'), date('2024-01-01', '+1.5 months'), strftime('%F %T %R %u %U', '2024-03-05 09:05:07')",
+        &[],
+    );
+}

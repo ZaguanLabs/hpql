@@ -1436,8 +1436,9 @@ impl Database {
     }
 }
 
-/// Maps `WITHOUT ROWID` index B-tree record slots (`[PK cols..., remaining cols...]`)
-/// to HPQL `TableDef::columns` indices.
+/// Maps `WITHOUT ROWID` index B-tree record slots (`[PK cols..., remaining stored cols...]`)
+/// to HPQL `TableDef::columns` indices, skipping `VIRTUAL` generated columns which `SQLite`
+/// omits from on-disk records.
 fn without_rowid_record_map(tbl: &TableDef) -> Vec<usize> {
     let mut map = Vec::with_capacity(tbl.columns.len());
     let mut seen = vec![false; tbl.columns.len()];
@@ -1448,7 +1449,7 @@ fn without_rowid_record_map(tbl: &TableDef) -> Vec<usize> {
         }
     }
     for (ci, col) in tbl.columns.iter().enumerate() {
-        if !col.hidden && !seen[ci] {
+        if !col.hidden && !col.is_virtual_generated() && !seen[ci] {
             map.push(ci);
         }
     }
@@ -1456,9 +1457,11 @@ fn without_rowid_record_map(tbl: &TableDef) -> Vec<usize> {
 }
 
 struct RowidTableLayout {
-    col_count: usize,
     /// Leading synthetic `rowid` column added by HPQL for PK-less `SQLite` tables.
     synthetic_leading_rowid: bool,
+    /// Ordered mapping from `SQLite` on-disk record slot index to HPQL `TableDef::columns` index
+    /// (excluding hidden columns and `VIRTUAL` generated columns omitted from on-disk records).
+    record_col_map: Vec<usize>,
     /// Single-column integer PK (`INTEGER PRIMARY KEY`) that `SQLite` stores as NULL in the record
     /// and carries in the B-tree cell's `rowid`.
     integer_pk_idx: Option<usize>,
@@ -1489,10 +1492,21 @@ impl RowidTableLayout {
             } else {
                 None
             };
+        let record_col_map: Vec<usize> = tbl
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|&(ci, col)| {
+                !(synthetic_leading_rowid && ci == 0)
+                    && Some(ci) != hidden_rowid_idx
+                    && !col.is_virtual_generated()
+            })
+            .map(|(ci, _)| ci)
+            .collect();
         let defaults = tbl.columns.iter().map(eval_default_for_import).collect();
         Self {
-            col_count: tbl.columns.len(),
             synthetic_leading_rowid,
+            record_col_map,
             integer_pk_idx,
             hidden_rowid_idx,
             defaults,
@@ -1501,15 +1515,13 @@ impl RowidTableLayout {
 
     fn map_record(&self, cell_rowid: i64, rec: Vec<Value>, tbl: &TableDef) -> Vec<Value> {
         let mut out = self.defaults.clone();
-        let dst_offset = usize::from(self.synthetic_leading_rowid);
         if self.synthetic_leading_rowid {
             out[0] = Value::I64(cell_rowid);
         }
         for (i, val) in rec.into_iter().enumerate() {
-            let ci = i + dst_offset;
-            if ci >= self.col_count || Some(ci) == self.hidden_rowid_idx {
+            let Some(&ci) = self.record_col_map.get(i) else {
                 break;
-            }
+            };
             out[ci] = coerce_sqlite_import_value(val, &tbl.columns[ci]);
         }
         if let Some(pk_i) = self.integer_pk_idx

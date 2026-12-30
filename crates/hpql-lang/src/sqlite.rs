@@ -504,12 +504,12 @@ fn is_reserved_hpql_ident(s: &str) -> bool {
 
 fn parse_pragma(sql: &str) -> SqlitePlan {
     let rest = sql["PRAGMA".len()..].trim();
-    // Optional schema prefix `main.foo`
-    let rest = rest
-        .strip_prefix("main.")
-        .or_else(|| rest.strip_prefix("MAIN."))
-        .unwrap_or(rest)
-        .trim();
+    // Optional schema prefix `main.foo` (ASCII case-insensitive)
+    let rest = if rest.len() > 5 && rest.as_bytes()[..5].eq_ignore_ascii_case(b"main.") {
+        rest[5..].trim()
+    } else {
+        rest
+    };
     if let Some(eq_pos) = rest.find('=') {
         let name = unquote_ident(&rest[..eq_pos]).to_ascii_lowercase();
         let val = rest[eq_pos + 1..]
@@ -534,11 +534,22 @@ fn parse_pragma(sql: &str) -> SqlitePlan {
         } else {
             Some(unquote_ident(raw_arg.trim_matches('\'')))
         };
-        return SqlitePlan::Pragma {
-            name,
-            arg,
-            is_set: false,
-        };
+        let is_set = arg.is_some()
+            && matches!(
+                name.as_str(),
+                "foreign_keys"
+                    | "recursive_triggers"
+                    | "synchronous"
+                    | "busy_timeout"
+                    | "auto_vacuum"
+                    | "journal_mode"
+                    | "cache_size"
+                    | "temp_store"
+                    | "user_version"
+                    | "application_id"
+                    | "page_size"
+            );
+        return SqlitePlan::Pragma { name, arg, is_set };
     }
     let name = unquote_ident(rest).to_ascii_lowercase();
     SqlitePlan::Pragma {
@@ -696,77 +707,159 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    rewrite_json_arrows(&out)
+    let arrows = rewrite_json_arrows(&out);
+    rewrite_sqlite_group_concat(&arrows)
 }
 
-/// Rewrites `SQLite` JSON arrow operators `expr ->> path` and `expr -> path` into `json_extract(expr, path)`.
+/// Rewrites `SQLite` JSON arrow operators:
+/// - `expr -> path` -> `json_arrow(expr, path)` (returns JSON-encoded text)
+/// - `expr ->> '$...'` -> `json_extract(expr, '$...')` (preserves expression-index matching)
+/// - `expr ->> path` -> `json_arrow_text(expr, path)` (unquoted SQL scalar with shorthand/int support)
+#[allow(clippy::too_many_lines)]
 fn rewrite_json_arrows(s: &str) -> String {
     if !s.contains("->") {
         return s.to_owned();
     }
-    let bytes = s.as_bytes();
     let mut cur = s.to_owned();
-    // Iteratively replace left-most unquoted `->` / `->>`
-    for _ in 0..32 {
+    for _ in 0..64 {
         let cb = cur.as_bytes();
-        let mut arrow_pos: Option<(usize, usize)> = None;
         let mut i = 0usize;
-        while i + 1 < cb.len() {
-            if matches!(cb[i], b'\'' | b'"' | b'`') {
-                i = scan_quoted_end(cb, i);
+        let mut last_atom: Option<(usize, usize)> = None;
+        let mut prev_was_ident = false;
+        let mut found: Option<(usize, usize, usize, usize)> = None;
+
+        while i < cb.len() {
+            let b = cb[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
                 continue;
             }
-            if cb[i] == b'-' && cb[i + 1] == b'>' {
-                let len = if cb.get(i + 2) == Some(&b'>') { 3 } else { 2 };
-                arrow_pos = Some((i, len));
+            if b == b'-' && cb.get(i + 1) == Some(&b'>') {
+                if let Some((ls, le)) = last_atom {
+                    let alen = if cb.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+                    found = Some((ls, le, i, alen));
+                }
                 break;
             }
+            if b == b'\'' {
+                let end = scan_quoted_end(cb, i);
+                last_atom = Some((i, end));
+                prev_was_ident = false;
+                i = end;
+                continue;
+            }
+            if matches!(b, b'"' | b'`') {
+                let end = scan_quoted_end(cb, i);
+                if let Some((ls, le)) = last_atom
+                    && cur[le..i].trim() == "."
+                {
+                    last_atom = Some((ls, end));
+                } else {
+                    last_atom = Some((i, end));
+                }
+                prev_was_ident = true;
+                i = end;
+                continue;
+            }
+            if b == b'('
+                && let Some(close) = find_matching_paren(&cur, i)
+            {
+                let end = close + 1;
+                if prev_was_ident
+                    && let Some((ls, le)) = last_atom
+                    && cur[le..i].trim().is_empty()
+                {
+                    last_atom = Some((ls, end));
+                } else {
+                    last_atom = Some((i, end));
+                }
+                prev_was_ident = false;
+                i = end;
+                continue;
+            }
+            if b == b'.' && last_atom.is_some() {
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') {
+                let start = i;
+                while i < cb.len() && (cb[i].is_ascii_alphanumeric() || matches!(cb[i], b'_' | b'$'))
+                {
+                    i += 1;
+                }
+                let word = &cur[start..i];
+                let is_kw = matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "SELECT"
+                        | "FROM"
+                        | "WHERE"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "AS"
+                        | "ON"
+                        | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "CASE"
+                        | "IN"
+                        | "IS"
+                        | "SET"
+                        | "BY"
+                        | "HAVING"
+                        | "VALUES"
+                        | "RETURNING"
+                        | "DISTINCT"
+                );
+                if is_kw {
+                    last_atom = None;
+                    prev_was_ident = false;
+                } else if let Some((ls, le)) = last_atom
+                    && cur[le..start].trim() == "."
+                {
+                    last_atom = Some((ls, i));
+                    prev_was_ident = true;
+                } else {
+                    last_atom = Some((start, i));
+                    prev_was_ident = !word.starts_with('$') && !b.is_ascii_digit();
+                }
+                continue;
+            }
+            last_atom = None;
+            prev_was_ident = false;
             i += 1;
         }
-        let Some((pos, alen)) = arrow_pos else {
+
+        let Some((lhs_start, lhs_end, pos, alen)) = found else {
             break;
         };
-        // Find LHS atom before `pos`
-        let mut lhs_end = pos;
-        while lhs_end > 0 && cb[lhs_end - 1].is_ascii_whitespace() {
-            lhs_end -= 1;
-        }
-        let mut lhs_start = lhs_end;
-        if lhs_start > 0 && cb[lhs_start - 1] == b')' {
-            let mut depth = 1usize;
-            lhs_start -= 1;
-            while lhs_start > 0 && depth > 0 {
-                lhs_start -= 1;
-                if cb[lhs_start] == b')' {
-                    depth += 1;
-                } else if cb[lhs_start] == b'(' {
-                    depth -= 1;
-                }
-            }
-            while lhs_start > 0
-                && (cb[lhs_start - 1].is_ascii_alphanumeric() || cb[lhs_start - 1] == b'_')
-            {
-                lhs_start -= 1;
-            }
-        } else {
-            while lhs_start > 0
-                && (cb[lhs_start - 1].is_ascii_alphanumeric()
-                    || matches!(cb[lhs_start - 1], b'_' | b'.' | b'`' | b'$'))
-            {
-                lhs_start -= 1;
-            }
-        }
-        // Find RHS atom after `pos + alen`
+
         let mut rhs_start = pos + alen;
         while rhs_start < cb.len() && cb[rhs_start].is_ascii_whitespace() {
             rhs_start += 1;
         }
-        let rhs_end = if rhs_start < cb.len() && cb[rhs_start] == b'\'' {
+        let rhs_end = if rhs_start < cb.len() && matches!(cb[rhs_start], b'\'' | b'"' | b'`') {
             scan_quoted_end(cb, rhs_start)
+        } else if rhs_start < cb.len() && cb[rhs_start] == b'(' {
+            find_matching_paren(&cur, rhs_start).map_or(rhs_start, |c| c + 1)
         } else {
             let mut e = rhs_start;
-            while e < cb.len() && (cb[e].is_ascii_alphanumeric() || matches!(cb[e], b'_' | b'$')) {
+            if e < cb.len() && matches!(cb[e], b'-' | b'+') {
                 e += 1;
+                while e < cb.len() && cb[e].is_ascii_whitespace() {
+                    e += 1;
+                }
+            }
+            while e < cb.len()
+                && (cb[e].is_ascii_alphanumeric() || matches!(cb[e], b'_' | b'$' | b'.'))
+            {
+                e += 1;
+            }
+            if e < cb.len()
+                && cb[e] == b'('
+                && let Some(c) = find_matching_paren(&cur, e)
+            {
+                e = c + 1;
             }
             e
         };
@@ -775,14 +868,110 @@ fn rewrite_json_arrows(s: &str) -> String {
         }
         let lhs = &cur[lhs_start..lhs_end];
         let rhs = &cur[rhs_start..rhs_end];
-        let mut next = String::with_capacity(cur.len() + 16);
+        let func_name = if alen == 3 {
+            if rhs.len() >= 3 && rhs.starts_with("'$") && rhs.ends_with('\'') {
+                "json_extract"
+            } else {
+                "json_arrow_text"
+            }
+        } else {
+            "json_arrow"
+        };
+        let mut next = String::with_capacity(cur.len() + 20);
         next.push_str(&cur[..lhs_start]);
-        let _ = write!(next, "json_extract({lhs}, {rhs})");
+        let _ = write!(next, "{func_name}({lhs}, {rhs})");
         next.push_str(&cur[rhs_end..]);
         cur = next;
     }
-    let _ = bytes;
     cur
+}
+
+/// Rewrites `SQLite` 2-argument `GROUP_CONCAT([DISTINCT] expr, sep [ORDER BY ...])` and
+/// `STRING_AGG([DISTINCT] expr, sep [ORDER BY ...])` into HPQL's
+/// `GROUP_CONCAT([DISTINCT] expr [ORDER BY ...] SEPARATOR sep)`.
+fn rewrite_sqlite_group_concat(s: &str) -> String {
+    let lower_check = s.to_ascii_lowercase();
+    if !lower_check.contains("group_concat") && !lower_check.contains("string_agg") {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let end = scan_quoted_end(bytes, i);
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            let is_gc = word.eq_ignore_ascii_case("group_concat");
+            let is_sa = word.eq_ignore_ascii_case("string_agg");
+            if is_gc || is_sa {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'('
+                    && let Some(close) = find_matching_paren(s, j)
+                {
+                    let inner_raw = &s[j + 1..close];
+                    let inner = rewrite_sqlite_group_concat(inner_raw);
+                    if find_top_level_kw(&inner, "SEPARATOR").is_none() {
+                        let (distinct_kw, rest) =
+                            if let Some(after) = strip_kw_prefix(&inner, "DISTINCT") {
+                                ("DISTINCT ", after.trim_start())
+                            } else {
+                                ("", inner.trim())
+                            };
+                        let order_pos = find_top_level_kw_pair(rest, "ORDER", "BY");
+                        let (args_part, order_part) = match order_pos {
+                            Some(op) => (rest[..op].trim(), Some(rest[op..].trim())),
+                            None => (rest, None),
+                        };
+                        let parts = split_top_level_commas(args_part);
+                        if parts.len() == 2 {
+                            out.push_str("GROUP_CONCAT(");
+                            out.push_str(distinct_kw);
+                            out.push_str(parts[0].trim());
+                            if let Some(ord) = order_part {
+                                out.push(' ');
+                                out.push_str(ord);
+                            }
+                            out.push_str(" SEPARATOR ");
+                            out.push_str(parts[1].trim());
+                            out.push(')');
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    if is_sa {
+                        out.push_str("GROUP_CONCAT(");
+                    } else {
+                        out.push_str(word);
+                        out.push('(');
+                    }
+                    out.push_str(&inner);
+                    out.push(')');
+                    i = close + 1;
+                    continue;
+                }
+            }
+            out.push_str(word);
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 // ---------- Top-level helpers for balanced scanning & clause splitting ----------
@@ -1011,18 +1200,18 @@ fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
             let prev_dot = start > 0 && bytes[start - 1] == b'.';
             if !prev_dot {
                 match lower.as_str() {
-                    "pragma_table_info" | "pragma_table_xinfo" => {
+                    "pragma_table_info"
+                    | "pragma_table_xinfo"
+                    | "pragma_index_list"
+                    | "pragma_index_info"
+                    | "pragma_foreign_key_list" => {
                         let after = sql[i..].trim_start();
                         if after.starts_with('(') {
                             let paren_off = sql.len() - after.len();
                             if let Some(close) = find_matching_paren(sql, paren_off) {
                                 let arg_expr = sql[paren_off + 1..close].trim().to_owned();
                                 let vtbl = format!("__pragma_ti_{}", specs.len());
-                                let pragma_name = if lower == "pragma_table_xinfo" {
-                                    "table_xinfo"
-                                } else {
-                                    "table_info"
-                                };
+                                let pragma_name = lower.strip_prefix("pragma_").unwrap_or(&lower);
                                 specs.push(PragmaTableSpec {
                                     virtual_table: vtbl.clone(),
                                     pragma: pragma_name.to_owned(),
@@ -1038,12 +1227,22 @@ fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
                     | "pragma_page_size"
                     | "pragma_page_count"
                     | "pragma_freelist_count"
-                    | "pragma_data_version" => {
+                    | "pragma_data_version"
+                    | "pragma_user_version"
+                    | "pragma_application_id"
+                    | "pragma_foreign_keys"
+                    | "pragma_synchronous"
+                    | "pragma_journal_mode" => {
                         let (vtbl, pragma_name) = match lower.as_str() {
                             "pragma_database_list" => ("pragma_database_list", "database_list"),
                             "pragma_page_size" => ("pragma_page_size", "page_size"),
                             "pragma_page_count" => ("pragma_page_count", "page_count"),
                             "pragma_data_version" => ("pragma_data_version", "data_version"),
+                            "pragma_user_version" => ("pragma_user_version", "user_version"),
+                            "pragma_application_id" => ("pragma_application_id", "application_id"),
+                            "pragma_foreign_keys" => ("pragma_foreign_keys", "foreign_keys"),
+                            "pragma_synchronous" => ("pragma_synchronous", "synchronous"),
+                            "pragma_journal_mode" => ("pragma_journal_mode", "journal_mode"),
                             _ => ("pragma_freelist_count", "freelist_count"),
                         };
                         // Consume optional empty `()` after no-arg pragma TVF
@@ -1176,8 +1375,41 @@ fn try_match_session_scalar(sql: &str) -> Option<SqlitePlan> {
 }
 
 fn references_sqlite_schema(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    lower.contains("sqlite_master") || lower.contains("sqlite_schema")
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i = scan_quoted_end(bytes, i);
+            continue;
+        }
+        if matches!(b, b'"' | b'`') {
+            let end = scan_quoted_end(bytes, i);
+            let inner = &sql[i + 1..end.saturating_sub(1)];
+            if inner.eq_ignore_ascii_case("sqlite_master")
+                || inner.eq_ignore_ascii_case("sqlite_schema")
+            {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("sqlite_master")
+                || word.eq_ignore_ascii_case("sqlite_schema")
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Rewrites `bm25(...)` calls (outside quoted literals) into the hidden `rank` column produced
@@ -2515,10 +2747,14 @@ fn translate_create(
 struct ParsedSqliteCol {
     name: String,
     hpql_type: String,
+    is_exact_integer: bool,
     nullable: bool,
     primary_key: bool,
+    pk_desc: bool,
     auto_increment: bool,
+    explicit_autoincrement: bool,
     unique: bool,
+    collate_nocase: bool,
     default_sql: Option<String>,
     generated_sql: Option<String>,
     fk_sql: Option<String>,
@@ -2600,7 +2836,45 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             if let Some(end) = find_matching_paren(r, 0) {
                 let uq_cols: Vec<String> = split_top_level_commas(&r[1..end])
                     .into_iter()
-                    .map(|c| quote_hpql_ident(c.split_whitespace().next().unwrap_or("")))
+                    .map(|c| {
+                        let c_trim = c.trim();
+                        let Ok((tok, rem)) = take_ident_token(c_trim) else {
+                            return quote_hpql_ident(c_trim);
+                        };
+                        let ident = quote_hpql_ident(tok);
+                        let mut rem_s = rem.trim_start();
+                        let mut has_nocase = false;
+                        let mut is_desc = false;
+                        while !rem_s.is_empty() {
+                            if let Some(a) = strip_kw_prefix(rem_s, "COLLATE")
+                                && let Ok((cname, after_c)) = take_ident_token(a.trim_start())
+                            {
+                                has_nocase = unquote_ident(cname).eq_ignore_ascii_case("NOCASE");
+                                rem_s = after_c.trim_start();
+                                continue;
+                            }
+                            if let Some(a) = strip_kw_prefix(rem_s, "DESC") {
+                                is_desc = true;
+                                rem_s = a.trim_start();
+                                continue;
+                            }
+                            if let Some(a) = strip_kw_prefix(rem_s, "ASC") {
+                                rem_s = a.trim_start();
+                                continue;
+                            }
+                            let (_, next) = take_any_token(rem_s);
+                            rem_s = next.trim_start();
+                        }
+                        let mut expr = if has_nocase {
+                            format!("{ident} COLLATE NOCASE")
+                        } else {
+                            ident
+                        };
+                        if is_desc {
+                            expr.push_str(" DESC");
+                        }
+                        expr
+                    })
                     .collect();
                 let idx_name = format!("uq_{table_name}_{}", extra_indexes.len() + 1);
                 extra_indexes.push(format!("UNIQUE INDEX {idx_name} ({})", uq_cols.join(", ")));
@@ -2637,12 +2911,16 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         // Parse optional SQLite column type (may be multi-word like `DOUBLE PRECISION` or `VARCHAR(255)`)
         let (raw_type, after_type) = take_sqlite_col_type(rem);
         rem = after_type.trim_start();
-        let (hpql_type, is_integer_type) = map_sqlite_type(&raw_type);
+        let (hpql_type, _is_integer_type) = map_sqlite_type(&raw_type);
+        let is_exact_integer = raw_type.eq_ignore_ascii_case("INTEGER");
 
         let mut not_null = false;
         let mut primary_key = false;
+        let mut pk_desc = false;
         let mut auto_increment = false;
+        let mut explicit_autoincrement = false;
         let mut unique = false;
+        let mut collate_nocase = false;
         let mut default_sql: Option<String> = None;
         let mut generated_sql: Option<String> = None;
         let mut fk_sql: Option<String> = None;
@@ -2660,22 +2938,25 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
                 primary_key = true;
                 not_null = true;
                 rem = a.trim_start();
-                if let Some(d) =
-                    strip_kw_prefix(rem, "ASC").or_else(|| strip_kw_prefix(rem, "DESC"))
-                {
+                if let Some(d) = strip_kw_prefix(rem, "ASC") {
+                    rem = d.trim_start();
+                } else if let Some(d) = strip_kw_prefix(rem, "DESC") {
+                    pk_desc = true;
                     rem = d.trim_start();
                 }
                 if let Some(ai) = strip_kw_prefix(rem, "AUTOINCREMENT") {
                     auto_increment = true;
+                    explicit_autoincrement = true;
                     rem = ai.trim_start();
-                } else if is_integer_type {
-                    // SQLite `INTEGER PRIMARY KEY` auto-generates rowids when omitted on INSERT.
+                } else if is_exact_integer && !pk_desc && !without_rowid {
+                    // SQLite exact `INTEGER PRIMARY KEY` (non-DESC, non-WITHOUT ROWID) auto-generates rowids.
                     auto_increment = true;
                 }
                 continue;
             }
             if let Some(a) = strip_kw_prefix(rem, "AUTOINCREMENT") {
                 auto_increment = true;
+                explicit_autoincrement = true;
                 rem = a.trim_start();
                 continue;
             }
@@ -2696,7 +2977,12 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
                 continue;
             }
             if let Some(a) = strip_kw_prefix(rem, "COLLATE") {
-                let (_, after_c) = take_ident_token(a.trim_start())?;
+                let (cname, after_c) = take_ident_token(a.trim_start())?;
+                if unquote_ident(cname).eq_ignore_ascii_case("NOCASE") {
+                    collate_nocase = true;
+                } else if unquote_ident(cname).eq_ignore_ascii_case("BINARY") {
+                    collate_nocase = false;
+                }
                 rem = after_c.trim_start();
                 continue;
             }
@@ -2754,13 +3040,24 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         cols.push(ParsedSqliteCol {
             name: col_name,
             hpql_type,
+            is_exact_integer,
             nullable: !not_null && !primary_key,
             primary_key,
+            pk_desc,
             auto_increment,
+            explicit_autoincrement,
             unique,
+            collate_nocase,
             default_sql,
             generated_sql,
             fk_sql,
+        });
+    }
+
+    if without_rowid && cols.iter().any(|c| c.explicit_autoincrement) {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "AUTOINCREMENT not allowed on WITHOUT ROWID tables".to_owned(),
         });
     }
 
@@ -2775,23 +3072,27 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     }
 
     let has_any_pk = !table_pk.is_empty() || cols.iter().any(|c| c.primary_key);
-    let has_int_single_pk = if table_pk.is_empty() {
+    let has_rowid_alias_pk = if without_rowid {
+        false
+    } else if table_pk.is_empty() {
         let pk_cols: Vec<&ParsedSqliteCol> = cols.iter().filter(|c| c.primary_key).collect();
-        pk_cols.len() == 1 && pk_cols[0].hpql_type == "i64"
+        pk_cols.len() == 1 && pk_cols[0].is_exact_integer && !pk_cols[0].pk_desc
     } else {
         table_pk.len() == 1
             && cols
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(&table_pk[0]))
-                .is_some_and(|c| c.hpql_type == "i64")
+                .is_some_and(|c| c.is_exact_integer)
     };
     let mut hpql_items: Vec<String> = Vec::new();
     if !has_any_pk && !without_rowid {
-        hpql_items.push("rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned());
+        hpql_items.push("rowid i64 PRIMARY KEY AUTO_INCREMENT HIDDEN".to_owned());
     }
 
+    let single_table_pk_rowid = !without_rowid && table_pk.len() == 1 && has_rowid_alias_pk;
     for c in &cols {
-        let nullable = c.nullable && !table_pk.iter().any(|p| p.eq_ignore_ascii_case(&c.name));
+        let is_tbl_pk = table_pk.iter().any(|p| p.eq_ignore_ascii_case(&c.name));
+        let nullable = c.nullable && !is_tbl_pk;
         let mut line = format!(
             "{} {}{}",
             quote_hpql_ident(&c.name),
@@ -2800,12 +3101,17 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         );
         if c.primary_key && table_pk.is_empty() {
             line.push_str(" PRIMARY KEY");
-            if c.auto_increment {
+            if c.auto_increment && !without_rowid {
                 line.push_str(" AUTO_INCREMENT");
             }
+        } else if single_table_pk_rowid && is_tbl_pk {
+            line.push_str(" PRIMARY KEY AUTO_INCREMENT");
         }
-        if c.unique && !c.primary_key {
+        if c.unique && !c.primary_key && !is_tbl_pk {
             line.push_str(" UNIQUE");
+        }
+        if c.collate_nocase {
+            line.push_str(" COLLATE NOCASE");
         }
         if let Some(def) = &c.default_sql {
             let _ = write!(line, " DEFAULT {def}");
@@ -2819,14 +3125,14 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         hpql_items.push(line);
     }
 
-    if !without_rowid && has_any_pk && !has_int_single_pk {
+    if !without_rowid && has_any_pk && !has_rowid_alias_pk {
         hpql_items.push(format!(
             "{} i64 UNIQUE AUTO_INCREMENT HIDDEN",
             quote_hpql_ident(hpql_core::HIDDEN_ROWID_COLUMN)
         ));
     }
 
-    if !table_pk.is_empty() {
+    if !table_pk.is_empty() && !single_table_pk_rowid {
         let pk_list = table_pk
             .iter()
             .map(|p| quote_hpql_ident(p))
@@ -2847,8 +3153,9 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     hpql_items.extend(extra_indexes);
 
     let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    let wr_suffix = if without_rowid { " WITHOUT ROWID" } else { "" };
     Ok(SqlitePlan::Hpql(format!(
-        "CREATE TABLE {ine}{} {{ {} }};",
+        "CREATE TABLE {ine}{} {{ {} }}{wr_suffix};",
         quote_hpql_ident(&table_name),
         hpql_items.join(", ")
     )))

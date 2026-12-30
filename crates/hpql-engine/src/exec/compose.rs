@@ -337,8 +337,8 @@ fn hash_partition_value(v: &Value, state: &mut impl Hasher) {
     match v {
         Value::Null => 0_u8.hash(state),
         Value::Bool(b) => {
-            1_u8.hash(state);
-            u8::from(*b).hash(state);
+            2_u8.hash(state);
+            f64::from(u8::from(*b)).to_bits().hash(state);
         }
         Value::I32(n) => {
             2_u8.hash(state);
@@ -720,7 +720,9 @@ fn eval_window_avg(
         let mut i = 0usize;
         while i < entries.len() {
             let mut j = i + 1;
-            while j < entries.len() && order_keys_equal(&entries[j].1, &entries[i].1) {
+            while j < entries.len()
+                && order_keys_equal(&entries[j].1, &entries[i].1, &over.order_by)
+            {
                 j += 1;
             }
             for (row_idx, _) in &entries[i..j] {
@@ -811,7 +813,9 @@ fn eval_window_extremum(
         let mut i = 0usize;
         while i < entries.len() {
             let mut j = i + 1;
-            while j < entries.len() && order_keys_equal(&entries[j].1, &entries[i].1) {
+            while j < entries.len()
+                && order_keys_equal(&entries[j].1, &entries[i].1, &over.order_by)
+            {
                 j += 1;
             }
             for (row_idx, _) in &entries[i..j] {
@@ -828,11 +832,21 @@ fn eval_window_extremum(
     Ok(())
 }
 
-fn order_keys_equal(a: &[Value], b: &[Value]) -> bool {
+fn order_keys_equal(a: &[Value], b: &[Value], order: &[OrderItem]) -> bool {
+    let sqlite_mode = crate::eval::is_sqlite_mode();
     a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+        && a.iter().zip(b).zip(order).all(|((x, y), item)| match (x, y) {
             (Value::Null, Value::Null) => true,
             (Value::Null, _) | (_, Value::Null) => false,
+            (Value::Str(ls), Value::Str(rs))
+                if matches!(item.expr, Expr::Collate { nocase: true, .. }) =>
+            {
+                if sqlite_mode {
+                    ls.eq_ignore_ascii_case(rs)
+                } else {
+                    ls.to_lowercase() == rs.to_lowercase()
+                }
+            }
             _ => values_equal(x, y),
         })
 }
@@ -917,12 +931,22 @@ pub(super) fn evaluate_windows(
     let mut keep_mask: Option<Vec<bool>> = None;
 
     for plan in &plans {
+        let sqlite_mode = crate::eval::is_sqlite_mode();
         let mut partitions: HashMap<PartitionKey, Vec<usize>> = HashMap::new();
         for (row_idx, row) in rows.iter().enumerate() {
             let mut pkey = Vec::with_capacity(plan.over.partition_by.len());
             let mut key_bytes = 64usize;
             for expr in &plan.over.partition_by {
-                let v = eval_expr(expr, Some(row), params)?;
+                let mut v = eval_expr(expr, Some(row), params)?;
+                if matches!(expr, Expr::Collate { nocase: true, .. })
+                    && let Value::Str(s) = v
+                {
+                    v = Value::Str(if sqlite_mode {
+                        s.to_ascii_lowercase()
+                    } else {
+                        s.to_lowercase()
+                    });
+                }
                 key_bytes += heap_bytes(&v) + 24;
                 pkey.push(v);
             }
@@ -984,7 +1008,7 @@ pub(super) fn evaluate_windows(
                     for (pos, (row_idx, okeys)) in entries.iter().enumerate() {
                         if pos > 0
                             && !plan.over.order_by.is_empty()
-                            && !order_keys_equal(okeys, &entries[pos - 1].1)
+                            && !order_keys_equal(okeys, &entries[pos - 1].1, &plan.over.order_by)
                         {
                             cur_rank = pos + 1;
                         }
@@ -1005,7 +1029,7 @@ pub(super) fn evaluate_windows(
                     for (pos, (row_idx, okeys)) in entries.iter().enumerate() {
                         if pos > 0
                             && !plan.over.order_by.is_empty()
-                            && !order_keys_equal(okeys, &entries[pos - 1].1)
+                            && !order_keys_equal(okeys, &entries[pos - 1].1, &plan.over.order_by)
                         {
                             cur_rank += 1;
                         }
@@ -1070,7 +1094,11 @@ pub(super) fn evaluate_windows(
                         while i < entries.len() {
                             let mut j = i + 1;
                             while j < entries.len()
-                                && order_keys_equal(&entries[j].1, &entries[i].1)
+                                && order_keys_equal(
+                                    &entries[j].1,
+                                    &entries[i].1,
+                                    &plan.over.order_by,
+                                )
                             {
                                 j += 1;
                             }
@@ -1170,7 +1198,11 @@ pub(super) fn evaluate_windows(
                         while i < entries.len() {
                             let mut j = i + 1;
                             while j < entries.len()
-                                && order_keys_equal(&entries[j].1, &entries[i].1)
+                                && order_keys_equal(
+                                    &entries[j].1,
+                                    &entries[i].1,
+                                    &plan.over.order_by,
+                                )
                             {
                                 j += 1;
                             }

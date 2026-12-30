@@ -106,6 +106,7 @@ impl QueryResult {
 
 /// Per-session execution state.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Session {
     pub id: u64,
     pub database: String,
@@ -125,6 +126,9 @@ pub struct Session {
     /// When `true` (default), triggers may fire themselves recursively up to `MAX_TRIGGER_DEPTH`.
     /// Controlled in `SQLite` compatibility mode via `PRAGMA recursive_triggers`.
     pub recursive_triggers: bool,
+    /// When `true` (default), foreign key checks and cascades are enforced.
+    /// Controlled in `SQLite` compatibility mode via `PRAGMA foreign_keys = ON|OFF`.
+    pub foreign_keys: bool,
     tx: Option<ActiveTx>,
     snapshot: Option<hpql_storage::Transaction>,
     pinned: Option<vector::Pinned>,
@@ -146,6 +150,7 @@ impl Default for Session {
             last_insert_rowid: None,
             sqlite_mode: false,
             recursive_triggers: true,
+            foreign_keys: true,
             tx: None,
             snapshot: None,
             pinned: None,
@@ -562,7 +567,7 @@ impl ResolvedPositionalIndex {
                     for (ci, cname) in cols {
                         map.insert(cname.clone(), vals.get(*ci).cloned().unwrap_or(Value::Null));
                     }
-                    let v = eval_expr(expr, Some(&map), &empty_params)?;
+                    let v = normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
                     if matches!(v, Value::Null) {
                         has_null = true;
                     }
@@ -642,7 +647,7 @@ impl ResolvedPositionalIndex {
                     for (ci, cname) in cols {
                         map.insert(cname.clone(), lookup(*ci));
                     }
-                    let v = eval_expr(expr, Some(&map), &empty_params)?;
+                    let v = normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
                     if matches!(v, Value::Null) {
                         has_null = true;
                     }
@@ -2171,6 +2176,7 @@ impl Engine {
             session.total_changes,
             session.sqlite_mode,
         );
+        let _fk_guard = crate::eval::ScopedFkGuard::enter(session.foreign_keys);
 
         if let Some(tx) = &session.tx
             && !Arc::ptr_eq(&tx.locks.manager, &self.locks)
@@ -3664,15 +3670,40 @@ impl Engine {
             if col.unique && (!col.primary_key || is_composite_pk) {
                 let name = format!("__uq_{}", col.name);
                 if !out.iter().any(|i| i.name == name) {
+                    let key_exprs = if col.collate_nocase {
+                        vec![Some(format!("`{}` COLLATE NOCASE", col.name))]
+                    } else {
+                        Vec::new()
+                    };
                     out.push(IndexDef {
                         name,
                         columns: vec![(col.name.clone(), SortOrder::Asc)],
                         unique: true,
                         include: Vec::new(),
                         where_sql: None,
-                        key_exprs: Vec::new(),
+                        key_exprs,
                     });
                 }
+            }
+        }
+        if table.columns.iter().any(|c| c.collate_nocase) {
+            for idx in &mut out {
+                let mut promoted = false;
+                for (slot, (col_name, _)) in idx.columns.iter().enumerate() {
+                    if idx.key_expr_at(slot).is_none()
+                        && table
+                            .columns
+                            .iter()
+                            .any(|c| c.name == *col_name && c.collate_nocase)
+                    {
+                        if idx.key_exprs.len() < idx.columns.len() {
+                            idx.key_exprs.resize(idx.columns.len(), None);
+                        }
+                        idx.key_exprs[slot] = Some(format!("`{col_name}` COLLATE NOCASE"));
+                        promoted = true;
+                    }
+                }
+                let _ = promoted;
             }
         }
         out
@@ -3949,6 +3980,8 @@ impl Engine {
                 name: name.to_owned(),
                 tables: BTreeMap::new(),
                 sequences: BTreeMap::new(),
+                user_version: 0,
+                application_id: 0,
             },
         );
         self.commit_catalog_locked(&mut cat, next)?;
@@ -5944,13 +5977,13 @@ impl Engine {
         }
         let joins = get.map_or(&[][..], |q| q.joins.as_slice());
         let mut eq_preds = filter.map_or_else(Vec::new, |f| {
-            collect_eq_predicates_with_joins(f, &table.name, alias, joins, outer, params)
+            collect_eq_predicates_with_joins(f, Some(table), &table.name, alias, joins, outer, params)
         });
         let mut in_preds = filter.map_or_else(Vec::new, |f| {
-            collect_in_predicates(f, &table.name, alias, joins, outer, params)
+            collect_in_predicates(f, Some(table), &table.name, alias, joins, outer, params)
         });
         let mut range_preds = filter.map_or_else(Vec::new, |f| {
-            collect_range_predicates(f, &table.name, alias, joins, outer, params)
+            collect_range_predicates(f, Some(table), &table.name, alias, joins, outer, params)
         });
         if let Some(f) = filter {
             let derived = crate::opt::derive_sargables(table, alias, f, joins, outer, params);
@@ -6028,38 +6061,47 @@ impl Engine {
             } else {
                 // 1. Single-column primary key exact or IN-list lookup
                 if let Some((_, val)) = eq_preds.iter().find(|(col, _)| col == &pk_col.name) {
-                    let probed = crate::eval::apply_sqlite_numeric_affinity(val, &pk_col.col_type)
-                        .unwrap_or_else(|| val.clone());
-                    if matches!(probed, Value::Null)
-                        || coerce_value(probed.clone(), &pk_col.col_type, false, &pk_col.name)
-                            .is_ok()
-                    {
-                        return Ok(AccessPlan::PkLookup { key_val: probed });
-                    }
-                    // A non-coercible probe across incompatible type families (e.g. json_extract
-                    // returning an integer or bool for a TEXT PK) can never match any row; avoid
-                    // both spurious TypeMismatch errors and FullScan fallbacks.
-                    // In SQLite mode, a numeric probe against a TEXT PK can still match multiple
-                    // text representations (e.g. `'1'` and `'01'` for `1`) via numeric affinity.
-                    let sqlite_text_num_probe = crate::eval::is_sqlite_mode()
-                        && is_text_column_type(&pk_col.col_type)
-                        && crate::eval::is_numeric_value(&probed);
-                    let numeric_cross_probe = matches!(
-                        (&pk_col.col_type, &probed),
-                        (
-                            ColumnType::I16
-                                | ColumnType::U32
-                                | ColumnType::I32
-                                | ColumnType::I64
-                                | ColumnType::F64
-                                | ColumnType::Decimal { .. },
-                            Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
-                        )
-                    );
-                    if !sqlite_text_num_probe && !numeric_cross_probe {
+                    if matches!(val, Value::Null) {
                         return Ok(AccessPlan::PkLookup {
                             key_val: Value::Null,
                         });
+                    }
+                    match crate::eval::coerce_exact_eq_probe(
+                        val,
+                        &pk_col.col_type,
+                        false,
+                        &pk_col.name,
+                    ) {
+                        crate::eval::EqProbe::Match(coerced) => {
+                            return Ok(AccessPlan::PkLookup { key_val: coerced });
+                        }
+                        crate::eval::EqProbe::Impossible => {
+                            return Ok(AccessPlan::PkLookup {
+                                key_val: Value::Null,
+                            });
+                        }
+                        crate::eval::EqProbe::Passthrough(probed) => {
+                            let numeric_cross_probe = matches!(
+                                (&pk_col.col_type, &probed),
+                                (
+                                    ColumnType::I16
+                                        | ColumnType::U32
+                                        | ColumnType::I32
+                                        | ColumnType::I64
+                                        | ColumnType::F64
+                                        | ColumnType::Decimal { .. },
+                                    Value::I32(_)
+                                        | Value::I64(_)
+                                        | Value::F64(_)
+                                        | Value::Decimal { .. }
+                                )
+                            );
+                            if !numeric_cross_probe {
+                                return Ok(AccessPlan::PkLookup {
+                                    key_val: Value::Null,
+                                });
+                            }
+                        }
                     }
                 }
                 if let Some((_, vals)) = in_preds.iter().find(|(col, _)| col == &pk_col.name) {
@@ -6706,6 +6748,12 @@ impl Engine {
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut explain_q = std::borrow::Cow::Borrowed(q);
+        if let Some(rewritten) = self.apply_column_collations_to_get(session, &tbl, &explain_q) {
+            explain_q = std::borrow::Cow::Owned(rewritten);
+        }
+        if let Some(rewritten) = resolve_order_ordinals(&tbl, &explain_q)? {
+            explain_q = std::borrow::Cow::Owned(rewritten);
+        }
         if !q.joins.is_empty() {
             let mut pruned = q.clone();
             if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
@@ -8210,10 +8258,12 @@ impl Engine {
         }
         if let Some(max_id) = max_auto_pk {
             if sqlite_mode {
-                tx.tx_sequences
+                let floor = self.committed_sequence_floor(db, &tbl.name)?;
+                let entry = tx
+                    .tx_sequences
                     .entry((db.to_owned(), tbl.name.clone()))
-                    .and_modify(|cur| *cur = (*cur).max(max_id))
-                    .or_insert(max_id);
+                    .or_insert(floor);
+                *entry = (*entry).max(max_id);
             }
             tx.sequence_advances
                 .entry((db.to_owned(), tbl.name.clone()))
@@ -8336,13 +8386,14 @@ impl Engine {
         let data_table = Self::data_table_name(db, &tbl.name);
         let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
         let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
-        let id_col_idx = if tbl.is_composite_pk() {
-            tbl.hidden_rowid_col_index()
+        let id_col_idx = if tbl.without_rowid {
+            None
+        } else if let Some(h) = tbl.hidden_rowid_col_index() {
+            Some(h)
+        } else if tbl.is_composite_pk() {
+            None
         } else {
-            tbl.columns
-                .iter()
-                .position(|c| c.primary_key)
-                .or_else(|| tbl.hidden_rowid_col_index())
+            tbl.columns.iter().position(|c| c.primary_key)
         };
         let mut reported_id: Option<i64> = None;
 
@@ -8460,10 +8511,12 @@ impl Engine {
         }
         if let Some(max_id) = max_auto_pk {
             if sqlite_mode {
-                tx.tx_sequences
+                let floor = self.committed_sequence_floor(db, &tbl.name)?;
+                let entry = tx
+                    .tx_sequences
                     .entry((db.to_owned(), tbl.name.clone()))
-                    .and_modify(|cur| *cur = (*cur).max(max_id))
-                    .or_insert(max_id);
+                    .or_insert(floor);
+                *entry = (*entry).max(max_id);
             }
             tx.sequence_advances
                 .entry((db.to_owned(), tbl.name.clone()))
@@ -8862,7 +8915,7 @@ impl Engine {
         for (slot, (col, _)) in idx.columns.iter().enumerate() {
             let val = if let Some(expr_sql) = idx.key_expr_at(slot) {
                 let expr = cached_partial_where_expr(expr_sql)?;
-                eval_expr(&expr, Some(row), &empty_params)?
+                normalize_expr_index_val(&expr, eval_expr(&expr, Some(row), &empty_params)?)
             } else {
                 row.get(col).cloned().unwrap_or(Value::Null)
             };
@@ -8882,7 +8935,8 @@ impl Engine {
         for (slot, (col, order)) in idx.columns.iter().enumerate() {
             if let Some(expr_sql) = idx.key_expr_at(slot) {
                 let expr = cached_partial_where_expr(expr_sql)?;
-                let val = eval_expr(&expr, Some(row), &empty_params)?;
+                let val =
+                    normalize_expr_index_val(&expr, eval_expr(&expr, Some(row), &empty_params)?);
                 charge(16 + heap_bytes(&val), 0)?;
                 encode_index_component(&val, *order, &mut key);
             } else {
@@ -9181,7 +9235,10 @@ impl Engine {
                 &incoming_fks,
                 returning_immediate,
             )? {
-                if was_inserted && (session.sqlite_mode || last_insert_id.is_none()) {
+                if was_inserted
+                    && !tbl.without_rowid
+                    && (session.sqlite_mode || last_insert_id.is_none())
+                {
                     let pk_id = if tbl.is_composite_pk() {
                         None
                     } else {
@@ -9290,13 +9347,31 @@ impl Engine {
             row.insert(col.name.clone(), coerced);
         }
         let mut pk_inputs = Vec::with_capacity(pk_cols.len());
+        let is_single_rowid_pk = !tbl.without_rowid
+            && hidden_rowid_col.is_none()
+            && pk_cols.len() == 1
+            && matches!(
+                pk_cols[0].col_type,
+                ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64
+            );
         for &pk_col in &pk_cols {
             let col_idx = tbl
                 .columns
                 .iter()
                 .position(|c| c.name == pk_col.name)
                 .ok_or_else(|| HpqlError::Storage("missing pk column".into()))?;
-            pk_inputs.push((col_idx, pk_col, incoming.remove(&pk_col.name)));
+            let val = incoming.remove(&pk_col.name).or_else(|| {
+                if is_single_rowid_pk {
+                    let alias = incoming
+                        .keys()
+                        .find(|k| hpql_core::is_rowid_alias(k))
+                        .cloned();
+                    alias.and_then(|k| incoming.remove(&k))
+                } else {
+                    None
+                }
+            });
+            pk_inputs.push((col_idx, pk_col, val));
         }
         let hidden_rowid_in = hidden_rowid_col.and_then(|(_, hcol)| {
             incoming.remove(&hcol.name).or_else(|| {
@@ -9331,6 +9406,9 @@ impl Engine {
                         let coerced = input_value(pk_col, None)?;
                         row.insert(pk_col.name.clone(), coerced);
                     }
+                }
+                Some(Value::Null) if pk_col.auto_increment && crate::eval::is_sqlite_mode() => {
+                    pending_auto_cols.push(col_idx);
                 }
                 Some(value) => {
                     let coerced = input_value(pk_col, Some(value))?;
@@ -9869,14 +9947,16 @@ impl Engine {
             session.writer()?,
         )?;
         if let Some(id) = explicit_auto_id {
-            let tx = session.writer()?;
             if sqlite_mode {
+                let floor = self.committed_sequence_floor(&db, &tbl.name)?;
+                let tx = session.writer()?;
                 let entry = tx
                     .tx_sequences
                     .entry((db.clone(), tbl.name.clone()))
-                    .or_insert(id);
+                    .or_insert(floor);
                 *entry = (*entry).max(id);
             }
+            let tx = session.writer()?;
             let entry = tx
                 .sequence_advances
                 .entry((db.clone(), tbl.name.clone()))
@@ -10100,6 +10180,9 @@ impl Engine {
         tbl: &TableDef,
         row: &RowMap,
     ) -> Result<(), HpqlError> {
+        if !crate::eval::foreign_keys_enabled() {
+            return Ok(());
+        }
         for col in &tbl.columns {
             if let Some(fk) = &col.foreign_key
                 && let Some(val) = row.get(&col.name)
@@ -10754,6 +10837,12 @@ impl Engine {
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut effective_q = std::borrow::Cow::Borrowed(q);
+        if let Some(rewritten) = self.apply_column_collations_to_get(session, &tbl, &effective_q) {
+            effective_q = std::borrow::Cow::Owned(rewritten);
+        }
+        if let Some(rewritten) = resolve_order_ordinals(&tbl, &effective_q)? {
+            effective_q = std::borrow::Cow::Owned(rewritten);
+        }
         if !q.joins.is_empty() {
             let mut pruned = q.clone();
             if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
@@ -11329,7 +11418,40 @@ impl Engine {
             // DISTINCT is evaluated on the projected values, before OFFSET/LIMIT.
             // Retain matching source rows so a cursor still uses the original PK.
             let (columns, mut projected) = project(&rows)?;
-            group::deduplicate(&mut projected, Some(&mut rows))?;
+            let nocase_cols: Vec<bool> = select_items
+                .iter()
+                .flat_map(|item| match item {
+                    SelectItem::Star => tbl
+                        .columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.collate_nocase)
+                        .chain(joined_schemas.iter().flat_map(|j| vec![false; j.columns.len()]))
+                        .collect::<Vec<_>>(),
+                    SelectItem::TableStar(qual) => {
+                        if let Some(j) = joined_schemas.iter().find(|j| {
+                            j.qualifier == *qual || j.unaliased_table.as_deref() == Some(qual)
+                        }) {
+                            vec![false; j.columns.len()]
+                        } else {
+                            tbl.columns
+                                .iter()
+                                .filter(|c| !c.hidden)
+                                .map(|c| c.collate_nocase)
+                                .collect()
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        vec![matches!(expr, Expr::Collate { nocase: true, .. })]
+                    }
+                    SelectItem::Nested(_) => vec![false],
+                })
+                .collect();
+            if nocase_cols.iter().any(|&b| b) {
+                group::deduplicate_with_nocase(&mut projected, Some(&mut rows), &nocase_cols)?;
+            } else {
+                group::deduplicate(&mut projected, Some(&mut rows))?;
+            }
             let (range, cursor) = page_range(&rows, pk_name, q, params, false)?;
             if q.for_update {
                 self.acquire_for_update_locks(session, tbl, pk_name, &rows[range.clone()])?;
@@ -11439,11 +11561,13 @@ impl Engine {
                 charge(key_vals.len().saturating_mul(64), key_vals.len())?;
                 let mut keys = Vec::with_capacity(key_vals.len());
                 for kv in key_vals {
-                    let candidate =
-                        crate::eval::apply_sqlite_numeric_affinity(kv, &pk_col.col_type)
-                            .unwrap_or_else(|| kv.clone());
-                    if let Ok(coerced) =
-                        coerce_value(candidate, &pk_col.col_type, false, &pk_col.name)
+                    if let crate::eval::EqProbe::Match(coerced) =
+                        crate::eval::coerce_exact_eq_probe(
+                            kv,
+                            &pk_col.col_type,
+                            false,
+                            &pk_col.name,
+                        )
                     {
                         keys.push(encode_key_value(&coerced));
                     }
@@ -11857,8 +11981,14 @@ impl Engine {
             // Push single-table RHS WHERE/ON conjuncts, join.index_hint (including partial
             // indexes and sqlite_autoindex_*), and small-LHS equijoin key sets through the
             // full relational planner.
-            let (rhs_filter, rhs_params, always_empty) =
-                Self::build_rhs_join_filter(join, where_filter, outer_row, left_rows, params)?;
+            let (rhs_filter, rhs_params, always_empty) = Self::build_rhs_join_filter(
+                join,
+                &right_tbl,
+                where_filter,
+                outer_row,
+                left_rows,
+                params,
+            )?;
             if always_empty {
                 return Ok((cols, Vec::new()));
             }
@@ -12040,9 +12170,10 @@ impl Engine {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn build_rhs_join_filter(
         join: &hpql_lang::ast::JoinClause,
+        right_tbl: &TableDef,
         where_filter: Option<&Expr>,
         outer_row: Option<&RowMap>,
         left_rows: &[RowMap],
@@ -12107,6 +12238,30 @@ impl Engine {
                 }
                 if distinct_vals.is_empty() {
                     return Ok((None, None, true));
+                }
+                if crate::eval::is_sqlite_mode()
+                    && distinct_vals.iter().any(crate::eval::is_numeric_value)
+                {
+                    let inner_rhs = match &rhs_key_expr {
+                        Expr::Collate { expr, .. } => expr.as_ref(),
+                        other => other,
+                    };
+                    if let Expr::Col(rc) = inner_rhs
+                        && right_tbl
+                            .resolve_column_name(&rc.name)
+                            .and_then(|n| right_tbl.columns.iter().find(|c| c.name == n))
+                            .is_some_and(|c| {
+                                matches!(
+                                    c.col_type,
+                                    ColumnType::Str { .. }
+                                        | ColumnType::Char(_)
+                                        | ColumnType::MediumText
+                                        | ColumnType::LongText
+                                )
+                            })
+                    {
+                        continue;
+                    }
                 }
                 let pred = if distinct_vals.len() == 1 {
                     let val = distinct_vals.pop().unwrap_or(Value::Null);
@@ -14473,22 +14628,28 @@ impl Engine {
             )?
         };
         let mut effective_q = std::borrow::Cow::Borrowed(q);
+        if tbl.columns.iter().any(|c| c.collate_nocase) {
+            let specs = collect_single_table_nocase_specs(&tbl, q.alias.as_deref());
+            let mut rewritten = q.clone();
+            rewritten.filter = tag_nocase_expr(&q.filter, &specs);
+            effective_q = std::borrow::Cow::Owned(rewritten);
+        }
         let mut effective_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
-        if expr_has_subquery(&q.filter)
+        if expr_has_subquery(&effective_q.filter)
             && let Some(pushed) = self.push_uncorrelated_in_subqueries(
                 session,
                 &tbl,
-                q.alias.as_deref(),
-                &q.filter,
+                effective_q.alias.as_deref(),
+                &effective_q.filter,
                 params,
-                q.allow_scan,
+                effective_q.allow_scan,
                 &ctes,
                 false,
             )?
         {
             always_false = pushed.always_false;
-            let mut rewritten = q.clone();
+            let mut rewritten = effective_q.into_owned();
             rewritten.filter = pushed.filter;
             effective_q = std::borrow::Cow::Owned(rewritten);
             if let Some(lp) = pushed.params {
@@ -16053,22 +16214,28 @@ impl Engine {
             )?
         };
         let mut effective_q = std::borrow::Cow::Borrowed(q);
+        if tbl.columns.iter().any(|c| c.collate_nocase) {
+            let specs = collect_single_table_nocase_specs(&tbl, q.alias.as_deref());
+            let mut rewritten = q.clone();
+            rewritten.filter = tag_nocase_expr(&q.filter, &specs);
+            effective_q = std::borrow::Cow::Owned(rewritten);
+        }
         let mut effective_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
-        if expr_has_subquery(&q.filter)
+        if expr_has_subquery(&effective_q.filter)
             && let Some(pushed) = self.push_uncorrelated_in_subqueries(
                 session,
                 &tbl,
-                q.alias.as_deref(),
-                &q.filter,
+                effective_q.alias.as_deref(),
+                &effective_q.filter,
                 params,
-                q.allow_scan,
+                effective_q.allow_scan,
                 &ctes,
                 false,
             )?
         {
             always_false = pushed.always_false;
-            let mut rewritten = q.clone();
+            let mut rewritten = effective_q.into_owned();
             rewritten.filter = pushed.filter;
             effective_q = std::borrow::Cow::Owned(rewritten);
             if let Some(lp) = pushed.params {
@@ -16591,10 +16758,91 @@ impl Engine {
         session: &Session,
         db: &str,
     ) -> Result<HashMap<String, Vec<IncomingFk>>, HpqlError> {
+        if !session.foreign_keys {
+            return Ok(HashMap::new());
+        }
         if let Some(pending) = session.pending_catalog() {
             return Ok(Self::build_incoming_fks_map(pending, db));
         }
         self.incoming_fks_map(db)
+    }
+
+    /// Reads persistent `SQLite` database-level integer metadata (`user_version` or `application_id`).
+    pub fn get_db_pragma_i64(
+        &self,
+        db: &str,
+        key: &str,
+        session: Option<&Session>,
+    ) -> Result<i64, HpqlError> {
+        let cat = match session {
+            Some(s) => self.session_catalog_snapshot(s)?,
+            None => self.catalog_snapshot()?,
+        };
+        let Some(db_meta) = cat.databases.get(db) else {
+            return Ok(0);
+        };
+        Ok(match key {
+            "user_version" => db_meta.user_version,
+            "application_id" => db_meta.application_id,
+            _ => 0,
+        })
+    }
+
+    /// Persists `SQLite` database-level integer metadata (`user_version` or `application_id`),
+    /// participating in the active transaction when `session` has one open.
+    pub fn set_db_pragma_i64(
+        &self,
+        db: &str,
+        key: &str,
+        val: i64,
+        session: Option<&mut Session>,
+    ) -> Result<(), HpqlError> {
+        if let Some(sess) = session
+            && sess.in_transaction()
+        {
+            let mut next = self.session_catalog_snapshot(sess)?;
+            if let Some(db_meta) = next.databases.get_mut(db) {
+                match key {
+                    "user_version" => db_meta.user_version = val,
+                    "application_id" => db_meta.application_id = val,
+                    _ => return Ok(()),
+                }
+                sess.writer()?.pending_catalog = Some(next);
+            }
+            return Ok(());
+        }
+        let mut cat = self
+            .catalog
+            .write()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let mut next = cat.clone();
+        if let Some(db_meta) = next.databases.get_mut(db) {
+            match key {
+                "user_version" => db_meta.user_version = val,
+                "application_id" => db_meta.application_id = val,
+                _ => return Ok(()),
+            }
+            next.save(self.storage.as_ref())?;
+            *cat = next;
+        }
+        Ok(())
+    }
+
+    fn committed_sequence_floor(&self, db: &str, table: &str) -> Result<i64, HpqlError> {
+        let cached = self.sequences.lock()?.issued_for(db, table);
+        if let Some(issued) = cached {
+            return Ok(issued.max(0));
+        }
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+        let durable = cat
+            .databases
+            .get(db)
+            .and_then(|d| d.sequences.get(table).copied())
+            .unwrap_or(0);
+        Ok(durable.max(0))
     }
 
     fn incoming_fks_map(&self, db: &str) -> Result<HashMap<String, Vec<IncomingFk>>, HpqlError> {
@@ -17174,10 +17422,13 @@ fn charge_decompression(bytes: &[u8]) -> Result<(), HpqlError> {
 pub(super) fn attach_rowid_alias(tbl: &TableDef, map: &mut RowMap) {
     if tbl.hidden_rowid_col().is_none()
         && let Some(real_col) = tbl.rowid_column_name()
-        && !map.contains_key("rowid")
         && let Some(v) = map.get(real_col).cloned()
     {
-        map.insert("rowid".to_owned(), v);
+        if map.contains_key("rowid") {
+            map.insert("__hpql_rowid_alias".to_owned(), v);
+        } else {
+            map.insert("rowid".to_owned(), v);
+        }
     }
 }
 
@@ -17271,11 +17522,19 @@ fn sort_rows(
 
 // Aggregate results and fallback values can have different numeric types.
 fn compare_keys(a: &[Value], b: &[Value], order: &[OrderItem]) -> std::cmp::Ordering {
+    let sqlite_mode = crate::eval::is_sqlite_mode();
     for ((left, right), item) in a.iter().zip(b).zip(order) {
         let ord = if matches!(item.expr, Expr::Collate { nocase: true, .. })
             && let (Value::Str(ls), Value::Str(rs)) = (left, right)
         {
-            ls.to_lowercase().cmp(&rs.to_lowercase())
+            if sqlite_mode {
+                ls.as_bytes()
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(rs.as_bytes().iter().map(u8::to_ascii_lowercase))
+            } else {
+                ls.to_lowercase().cmp(&rs.to_lowercase())
+            }
         } else {
             compare_values(left, right)
         };
@@ -17777,6 +18036,32 @@ fn is_foldable_probe_expr(
     }
 }
 
+fn sqlite_numeric_affinity_blocks_text_index(
+    table: Option<&TableDef>,
+    col_name: &str,
+    probe_expr: &Expr,
+    val: &Value,
+) -> bool {
+    let Some(tbl) = table else {
+        return false;
+    };
+    crate::eval::is_sqlite_mode()
+        && crate::eval::expr_has_col_affinity(probe_expr)
+        && crate::eval::is_numeric_value(val)
+        && tbl
+            .resolve_column_name(col_name)
+            .and_then(|n| tbl.columns.iter().find(|c| c.name == n))
+            .is_some_and(|c| {
+                matches!(
+                    c.col_type,
+                    ColumnType::Str { .. }
+                        | ColumnType::Char(_)
+                        | ColumnType::MediumText
+                        | ColumnType::LongText
+                )
+            })
+}
+
 fn collect_eq_predicates(
     expr: &Expr,
     table_name: &str,
@@ -17784,11 +18069,12 @@ fn collect_eq_predicates(
     outer: Option<&RowMap>,
     params: &Params,
 ) -> Vec<(String, Value)> {
-    collect_eq_predicates_with_joins(expr, table_name, alias, &[], outer, params)
+    collect_eq_predicates_with_joins(expr, None, table_name, alias, &[], outer, params)
 }
 
 fn collect_eq_predicates_with_joins(
     expr: &Expr,
+    table: Option<&TableDef>,
     table_name: &str,
     alias: Option<&str>,
     joins: &[hpql_lang::ast::JoinClause],
@@ -17803,10 +18089,10 @@ fn collect_eq_predicates_with_joins(
             right,
         } => {
             out.extend(collect_eq_predicates_with_joins(
-                left, table_name, alias, joins, outer, params,
+                left, table, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_eq_predicates_with_joins(
-                right, table_name, alias, joins, outer, params,
+                right, table, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary {
@@ -17817,11 +18103,13 @@ fn collect_eq_predicates_with_joins(
             if let Expr::Col(col) = left.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
+                && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, right, &val)
             {
                 out.push((col.name.clone(), val));
             } else if let Expr::Col(col) = right.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
+                && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, left, &val)
             {
                 out.push((col.name.clone(), val));
             }
@@ -17878,6 +18166,13 @@ fn select_column_names(
                 expr: Expr::Col(ColRef { name, .. }),
                 ..
             } => cols.push(name.clone()),
+            SelectItem::Expr {
+                expr: Expr::Collate { expr, .. },
+                ..
+            } => match expr.as_ref() {
+                Expr::Col(ColRef { name, .. }) => cols.push(name.clone()),
+                _ => cols.push(format!("col_{i}")),
+            },
             SelectItem::Expr { .. } => cols.push(format!("col_{i}")),
             SelectItem::Nested(n) => cols.push(n.relation.clone()),
         }
@@ -18177,6 +18472,8 @@ fn eval_aggregate_func(
         "JSON_GROUP_ARRAY" => eval_json_group_array_aggregate(distinct, args, bucket, ctx),
         "JSON_GROUP_OBJECT" => eval_json_group_object_aggregate(args, bucket, ctx),
         "MIN" | "MAX" if args.len() >= 2 => {
+            let nocase = args.iter().find_map(crate::eval::expr_collation).unwrap_or(false);
+            let sqlite_mode = crate::eval::is_sqlite_mode();
             let mut best: Option<Value> = None;
             for arg in args {
                 let v = eval_aggregate_expr(arg, bucket, ctx)?;
@@ -18186,7 +18483,20 @@ fn eval_aggregate_func(
                 best = Some(match best {
                     None => v,
                     Some(curr) => {
-                        let ord = compare_values(&v, &curr);
+                        let ord = if nocase
+                            && let (Value::Str(a), Value::Str(b)) = (&v, &curr)
+                        {
+                            if sqlite_mode {
+                                a.as_bytes()
+                                    .iter()
+                                    .map(u8::to_ascii_lowercase)
+                                    .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
+                            } else {
+                                a.to_lowercase().cmp(&b.to_lowercase())
+                            }
+                        } else {
+                            compare_values(&v, &curr)
+                        };
                         let take_new = if name.eq_ignore_ascii_case("MIN") {
                             ord == std::cmp::Ordering::Less
                         } else {
@@ -18203,6 +18513,8 @@ fn eval_aggregate_func(
                 offset: 0,
                 message: format!("{name}() expects 1 argument"),
             })?;
+            let nocase = crate::eval::expr_collation(arg).unwrap_or(false);
+            let sqlite_mode = crate::eval::is_sqlite_mode();
             let mut best: Option<Value> = None;
             for r in bucket {
                 let v = ctx.eval_row(arg, r)?;
@@ -18212,7 +18524,20 @@ fn eval_aggregate_func(
                 best = Some(match best {
                     None => v,
                     Some(curr) => {
-                        let ord = compare_values(&v, &curr);
+                        let ord = if nocase
+                            && let (Value::Str(a), Value::Str(b)) = (&v, &curr)
+                        {
+                            if sqlite_mode {
+                                a.as_bytes()
+                                    .iter()
+                                    .map(u8::to_ascii_lowercase)
+                                    .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
+                            } else {
+                                a.to_lowercase().cmp(&b.to_lowercase())
+                            }
+                        } else {
+                            compare_values(&v, &curr)
+                        };
                         let take_new = if name.eq_ignore_ascii_case("MIN") {
                             ord == std::cmp::Ordering::Less
                         } else {
@@ -18397,6 +18722,7 @@ fn eval_count_aggregate(
     Ok(Value::I64(count))
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_sum_avg_aggregate(
     name: &str,
     distinct: bool,
@@ -18414,9 +18740,23 @@ fn eval_sum_avg_aggregate(
     let mut decimal: Option<(i128, u8)> = None;
     let mut floating = None;
     let mut count = 0_u64;
+    let sqlite_mode = crate::eval::is_sqlite_mode();
     for r in bucket {
+        let parse_sqlite_sum_text = |raw: &str| {
+            let trimmed = raw.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+            if let Ok(n) = trimmed.parse::<i64>() {
+                Value::I64(n)
+            } else {
+                Value::F64(crate::eval::parse_sqlite_leading_f64(raw))
+            }
+        };
         let val = match ctx.eval_row(arg, r)? {
             Value::Bool(v) => Value::I64(i64::from(v)),
+            Value::Str(ref s) | Value::Json(ref s) if sqlite_mode => parse_sqlite_sum_text(s),
+            Value::Bytes(ref b) if sqlite_mode => {
+                let s = String::from_utf8_lossy(b);
+                parse_sqlite_sum_text(&s)
+            }
             other => other,
         };
         if !matches!(
@@ -18812,6 +19152,7 @@ fn decode_live_rows(tbl: &TableDef, raw_rows: &[Vec<u8>]) -> Result<Vec<RowMap>,
 
 fn collect_in_predicates(
     expr: &Expr,
+    table: Option<&TableDef>,
     table_name: &str,
     alias: Option<&str>,
     joins: &[hpql_lang::ast::JoinClause],
@@ -18826,10 +19167,10 @@ fn collect_in_predicates(
             right,
         } => {
             out.extend(collect_in_predicates(
-                left, table_name, alias, joins, outer, params,
+                left, table, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_in_predicates(
-                right, table_name, alias, joins, outer, params,
+                right, table, table_name, alias, joins, outer, params,
             ));
         }
         Expr::InList {
@@ -18843,7 +19184,9 @@ fn collect_in_predicates(
                 let mut vals = Vec::with_capacity(list.len());
                 let mut all_ok = true;
                 for item in list {
-                    if let Some(v) = probe_value(item, table_name, alias, joins, outer, params) {
+                    if let Some(v) = probe_value(item, table_name, alias, joins, outer, params)
+                        && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, item, &v)
+                    {
                         vals.push(v);
                     } else {
                         all_ok = false;
@@ -18860,12 +19203,240 @@ fn collect_in_predicates(
     out
 }
 
+fn collect_single_table_nocase_specs(tbl: &TableDef, alias: Option<&str>) -> NocaseColSpecs {
+    let mut specs = NocaseColSpecs::default();
+    let qual = alias.unwrap_or(&tbl.name).to_owned();
+    for c in &tbl.columns {
+        if c.collate_nocase {
+            specs.qualified.push((qual.clone(), c.name.clone()));
+            if alias.is_some() {
+                specs.qualified.push((tbl.name.clone(), c.name.clone()));
+            }
+            specs.unqualified.push(c.name.clone());
+        }
+    }
+    specs
+}
+
+#[derive(Default)]
+struct NocaseColSpecs {
+    qualified: Vec<(String, String)>,
+    unqualified: Vec<String>,
+}
+
+impl NocaseColSpecs {
+    fn is_empty(&self) -> bool {
+        self.qualified.is_empty() && self.unqualified.is_empty()
+    }
+
+    fn matches(&self, col: &ColRef) -> bool {
+        if let Some(q) = &col.qualifier {
+            self.qualified
+                .iter()
+                .any(|(tq, cn)| tq.eq_ignore_ascii_case(q) && cn.eq_ignore_ascii_case(&col.name))
+        } else {
+            self.unqualified
+                .iter()
+                .any(|cn| cn.eq_ignore_ascii_case(&col.name))
+        }
+    }
+}
+
+fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
+    match expr {
+        Expr::Col(c) if specs.matches(c) => Expr::Collate {
+            expr: Box::new(expr.clone()),
+            nocase: true,
+        },
+        Expr::Not(inner) => Expr::Not(Box::new(tag_nocase_expr(inner, specs))),
+        Expr::IsNull { expr: inner, negated } => Expr::IsNull {
+            expr: Box::new(tag_nocase_expr(inner, specs)),
+            negated: *negated,
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(tag_nocase_expr(left, specs)),
+            op: *op,
+            right: Box::new(tag_nocase_expr(right, specs)),
+        },
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(tag_nocase_expr(inner, specs)),
+            list: list.iter().map(|e| tag_nocase_expr(e, specs)).collect(),
+            negated: *negated,
+        },
+        Expr::InSubquery {
+            expr: inner,
+            subquery,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(tag_nocase_expr(inner, specs)),
+            subquery: subquery.clone(),
+            negated: *negated,
+        },
+        Expr::Case {
+            branches,
+            else_expr,
+        } => Expr::Case {
+            branches: branches
+                .iter()
+                .map(|(c, v)| (tag_nocase_expr(c, specs), tag_nocase_expr(v, specs)))
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(tag_nocase_expr(e, specs))),
+        },
+        Expr::FuncCall {
+            name,
+            distinct,
+            args,
+        } => Expr::FuncCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args.iter().map(|a| tag_nocase_expr(a, specs)).collect(),
+        },
+        Expr::Window { func, over } => Expr::Window {
+            func: Box::new(tag_nocase_expr(func, specs)),
+            over: hpql_lang::ast::WindowSpec {
+                partition_by: over
+                    .partition_by
+                    .iter()
+                    .map(|e| tag_nocase_expr(e, specs))
+                    .collect(),
+                order_by: over
+                    .order_by
+                    .iter()
+                    .map(|o| OrderItem {
+                        expr: tag_nocase_expr(&o.expr, specs),
+                        order: o.order,
+                    })
+                    .collect(),
+                frame: over.frame,
+            },
+        },
+        Expr::GroupConcat(g) => Expr::GroupConcat(Box::new(hpql_lang::ast::GroupConcat {
+            distinct: g.distinct,
+            value: tag_nocase_expr(&g.value, specs),
+            order_by: g
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: tag_nocase_expr(&o.expr, specs),
+                    order: o.order,
+                })
+                .collect(),
+            separator: tag_nocase_expr(&g.separator, specs),
+        })),
+        Expr::FilteredAgg { agg, filter } => Expr::FilteredAgg {
+            agg: Box::new(tag_nocase_expr(agg, specs)),
+            filter: Box::new(tag_nocase_expr(filter, specs)),
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn resolve_order_ordinals(tbl: &TableDef, q: &GetQuery) -> Result<Option<GetQuery>, HpqlError> {
+    if !q.order_by.iter().any(|o| matches!(o.expr, Expr::Int(_))) {
+        return Ok(None);
+    }
+    let mut expanded: Vec<Expr> = Vec::new();
+    for item in &q.select {
+        match item {
+            SelectItem::Star => {
+                for c in tbl.columns.iter().filter(|c| !c.hidden) {
+                    expanded.push(Expr::Col(ColRef {
+                        qualifier: None,
+                        name: c.name.clone(),
+                    }));
+                }
+            }
+            SelectItem::Expr { expr, .. } => expanded.push(expr.clone()),
+            _ => expanded.push(Expr::Null),
+        }
+    }
+    let mut rewritten = q.clone();
+    let sqlite_mode = crate::eval::is_sqlite_mode();
+    for o in &mut rewritten.order_by {
+        if let Expr::Int(ord) = o.expr {
+            if ord >= 1
+                && let Ok(idx) = usize::try_from(ord - 1)
+                && idx < expanded.len()
+            {
+                o.expr = expanded[idx].clone();
+            } else if sqlite_mode {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("ORDER BY term out of range: {ord}"),
+                });
+            }
+        }
+    }
+    Ok(Some(rewritten))
+}
+
+impl Engine {
+    fn apply_column_collations_to_get(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+    ) -> Option<GetQuery> {
+        let mut specs = collect_single_table_nocase_specs(tbl, q.alias.as_deref());
+        for j in &q.joins {
+            if j.subquery.is_none()
+                && j.table_func.is_none()
+                && let Ok(jtbl) = self.session_table(session, &session.database, &j.table)
+            {
+                let jqual = j.alias.as_deref().unwrap_or(&jtbl.name);
+                for c in &jtbl.columns {
+                    if c.collate_nocase {
+                        specs.qualified.push((jqual.to_owned(), c.name.clone()));
+                        if j.alias.is_some() {
+                            specs.qualified.push((jtbl.name.clone(), c.name.clone()));
+                        }
+                        if !tbl.columns.iter().any(|bc| bc.name.eq_ignore_ascii_case(&c.name)) {
+                            specs.unqualified.push(c.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if specs.is_empty() {
+            return None;
+        }
+        let mut out = q.clone();
+        if let Some(f) = &out.filter {
+            out.filter = Some(tag_nocase_expr(f, &specs));
+        }
+        for j in &mut out.joins {
+            j.on = tag_nocase_expr(&j.on, &specs);
+        }
+        for o in &mut out.order_by {
+            o.expr = tag_nocase_expr(&o.expr, &specs);
+        }
+        for g in &mut out.group_by {
+            *g = tag_nocase_expr(g, &specs);
+        }
+        if let Some(h) = &out.having {
+            out.having = Some(tag_nocase_expr(h, &specs));
+        }
+        for item in &mut out.select {
+            if let SelectItem::Expr { expr, .. } = item {
+                *expr = tag_nocase_expr(expr, &specs);
+            }
+        }
+        Some(out)
+    }
+}
+
 fn coerce_for_table_col(table: &TableDef, col_name: &str, val: &Value) -> Value {
     if let Some(col) = table.columns.iter().find(|c| c.name == col_name) {
-        let candidate = crate::eval::apply_sqlite_numeric_affinity(val, &col.col_type)
-            .unwrap_or_else(|| val.clone());
-        if let Ok(coerced) = coerce_value(candidate, &col.col_type, col.nullable, &col.name) {
-            return coerced;
+        match crate::eval::coerce_exact_eq_probe(val, &col.col_type, col.nullable, &col.name) {
+            crate::eval::EqProbe::Match(coerced) => return coerced,
+            crate::eval::EqProbe::Impossible => return Value::Null,
+            crate::eval::EqProbe::Passthrough(v) => return v,
         }
     }
     val.clone()
@@ -20288,6 +20859,7 @@ pub(super) fn next_key_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 
 fn collect_range_predicates(
     expr: &Expr,
+    table: Option<&TableDef>,
     table_name: &str,
     alias: Option<&str>,
     joins: &[hpql_lang::ast::JoinClause],
@@ -20302,10 +20874,10 @@ fn collect_range_predicates(
             right,
         } => {
             out.extend(collect_range_predicates(
-                left, table_name, alias, joins, outer, params,
+                left, table, table_name, alias, joins, outer, params,
             ));
             out.extend(collect_range_predicates(
-                right, table_name, alias, joins, outer, params,
+                right, table, table_name, alias, joins, outer, params,
             ));
         }
         Expr::Binary { left, op, right }
@@ -20315,12 +20887,14 @@ fn collect_range_predicates(
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
+                && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, right, &val)
             {
                 out.push((col.name.clone(), *op, val));
             } else if let Expr::Col(col) = right.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
+                && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, left, &val)
             {
                 let flipped = match op {
                     BinOp::Lt => BinOp::Gt,
@@ -20342,11 +20916,13 @@ fn collect_range_predicates(
             {
                 if let Some(lo) = probe_value(&args[1], table_name, alias, joins, outer, params)
                     && !matches!(lo, Value::Null)
+                    && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, &args[1], &lo)
                 {
                     out.push((col.name.clone(), BinOp::GtEq, lo));
                 }
                 if let Some(hi) = probe_value(&args[2], table_name, alias, joins, outer, params)
                     && !matches!(hi, Value::Null)
+                    && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, &args[2], &hi)
                 {
                     out.push((col.name.clone(), BinOp::LtEq, hi));
                 }
@@ -20359,6 +20935,7 @@ fn collect_range_predicates(
 
 /// Computes `(start_key_inclusive, end_key_exclusive)` for range predicates on a single
 /// primary-key or trailing index column. Returns `None` if no valid range bound exists.
+#[allow(clippy::too_many_lines)]
 pub(super) fn compute_col_range_bounds(
     prefix: &[u8],
     col_def: &ColumnDef,
@@ -20383,15 +20960,109 @@ pub(super) fn compute_col_range_bounds(
         if matches!(raw_val, Value::Null) {
             continue;
         }
+        let mut eff_op = *op;
         let candidate = crate::eval::apply_sqlite_numeric_affinity(raw_val, &col_def.col_type)
             .unwrap_or_else(|| raw_val.clone());
-        let Ok(coerced) = coerce_value(
-            candidate,
-            &col_def.col_type,
-            col_def.nullable,
-            &col_def.name,
-        ) else {
-            continue;
+        let coerced = if crate::eval::is_sqlite_mode()
+            && is_text_column_type(&col_def.col_type)
+            && crate::eval::is_numeric_value(&candidate)
+            && let Some(text) = crate::eval::sqlite_num_to_text(&candidate)
+        {
+            match coerce_value(
+                Value::Str(text),
+                &col_def.col_type,
+                col_def.nullable,
+                &col_def.name,
+            ) {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
+        } else if matches!(col_def.col_type, ColumnType::F64)
+            && let Value::I64(n) = candidate
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let f = n as f64;
+            let cmp = crate::eval::compare_decimal_f64(i128::from(n), 0, f);
+            eff_op = match (eff_op, cmp) {
+                (BinOp::Lt, std::cmp::Ordering::Greater) => BinOp::LtEq,
+                (BinOp::LtEq, std::cmp::Ordering::Less) => BinOp::Lt,
+                (BinOp::Gt, std::cmp::Ordering::Less) => BinOp::GtEq,
+                (BinOp::GtEq, std::cmp::Ordering::Greater) => BinOp::Gt,
+                (other, _) => other,
+            };
+            Value::F64(f)
+        } else if matches!(
+            col_def.col_type,
+            ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64
+        ) && let Value::F64(f) = candidate
+        {
+            if f.is_nan() {
+                return Some((vec![0xFF], Some(vec![0x00])));
+            }
+            let (min_v, max_v, max_excl_f): (i64, i64, f64) = match col_def.col_type {
+                ColumnType::I16 => (i64::from(i16::MIN), i64::from(i16::MAX), f64::from(i16::MAX) + 1.0),
+                ColumnType::U32 => (0, i64::from(u32::MAX), f64::from(u32::MAX) + 1.0),
+                ColumnType::I32 => (i64::from(i32::MIN), i64::from(i32::MAX), f64::from(i32::MAX) + 1.0),
+                _ => (i64::MIN, i64::MAX, 9_223_372_036_854_775_808.0),
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let min_f = min_v as f64;
+            if f < min_f {
+                if matches!(eff_op, BinOp::Lt | BinOp::LtEq) {
+                    return Some((vec![0xFF], Some(vec![0x00])));
+                }
+                continue;
+            }
+            if f >= max_excl_f {
+                if matches!(eff_op, BinOp::Gt | BinOp::GtEq) {
+                    return Some((vec![0xFF], Some(vec![0x00])));
+                }
+                continue;
+            }
+            let int_bound = if f.fract() == 0.0 {
+                #[allow(clippy::cast_possible_truncation)]
+                let n = (f as i64).clamp(min_v, max_v);
+                n
+            } else {
+                match eff_op {
+                    BinOp::Lt | BinOp::LtEq => {
+                        eff_op = BinOp::LtEq;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = (f.floor() as i64).clamp(min_v, max_v);
+                        n
+                    }
+                    BinOp::Gt | BinOp::GtEq => {
+                        eff_op = BinOp::GtEq;
+                        let c = f.ceil();
+                        if c >= max_excl_f {
+                            return Some((vec![0xFF], Some(vec![0x00])));
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = (c as i64).clamp(min_v, max_v);
+                        n
+                    }
+                    _ => continue,
+                }
+            };
+            match coerce_value(
+                Value::I64(int_bound),
+                &col_def.col_type,
+                col_def.nullable,
+                &col_def.name,
+            ) {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
+        } else {
+            match coerce_value(
+                candidate,
+                &col_def.col_type,
+                col_def.nullable,
+                &col_def.name,
+            ) {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
         };
         if matches!(coerced, Value::Null) {
             continue;
@@ -20405,7 +21076,7 @@ pub(super) fn compute_col_range_bounds(
             encode_index_component(&coerced, order, &mut full);
         }
         // Map SQL inequality to byte-order `[start, end)` depending on column sort direction.
-        let (is_lower, inclusive) = match (order, op) {
+        let (is_lower, inclusive) = match (order, eff_op) {
             (SortOrder::Asc, BinOp::GtEq) | (SortOrder::Desc, BinOp::LtEq) => (true, true),
             (SortOrder::Asc, BinOp::Gt) | (SortOrder::Desc, BinOp::Lt) => (true, false),
             (SortOrder::Asc, BinOp::Lt) | (SortOrder::Desc, BinOp::Gt) => (false, false),
@@ -20843,7 +21514,8 @@ fn tighten_keyset_range_bounds(
                     matched_all = false;
                     break;
                 }
-                encode_index_component(val, *ord, &mut full);
+                let coerced = coerce_expr_index_probe(&parsed, val);
+                encode_index_component(&coerced, *ord, &mut full);
             } else {
                 let col_match = matches!(
                     term_expr,
@@ -20916,7 +21588,21 @@ fn expr_produces_bool(expr: &Expr) -> bool {
     )
 }
 
+fn normalize_expr_index_val(expr: &Expr, val: Value) -> Value {
+    if matches!(expr, Expr::Collate { nocase: true, .. })
+        && let Value::Str(s) = val
+    {
+        return Value::Str(s.to_ascii_lowercase());
+    }
+    val
+}
+
 fn coerce_expr_index_probe(expr: &Expr, val: &Value) -> Value {
+    if matches!(expr, Expr::Collate { nocase: true, .. })
+        && let Value::Str(s) = val
+    {
+        return Value::Str(s.to_ascii_lowercase());
+    }
     if expr_produces_bool(expr) {
         return match val {
             Value::I64(0) | Value::I32(0) => Value::Bool(false),
@@ -21095,16 +21781,6 @@ fn select_best_index_plan(
                     break;
                 }
             } else if let Some((c, v)) = eq_preds.iter().find(|(c, _)| c == col) {
-                if crate::eval::is_sqlite_mode()
-                    && crate::eval::is_numeric_value(v)
-                    && table
-                        .columns
-                        .iter()
-                        .find(|cd| &cd.name == col)
-                        .is_some_and(|cd| is_text_column_type(&cd.col_type))
-                {
-                    break;
-                }
                 if in_slots.is_empty() {
                     eq.push(MatchedEq::Col(c, v));
                 } else {
@@ -21115,16 +21791,6 @@ fn select_best_index_plan(
                 .filter(|(c, _)| c == col)
                 .min_by_key(|(_, v)| v.len())
             {
-                if crate::eval::is_sqlite_mode()
-                    && vals.iter().any(crate::eval::is_numeric_value)
-                    && table
-                        .columns
-                        .iter()
-                        .find(|cd| &cd.name == col)
-                        .is_some_and(|cd| is_text_column_type(&cd.col_type))
-                {
-                    break;
-                }
                 let next_prod = in_product.saturating_mul(vals.len().max(1));
                 if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
                     break;
@@ -21135,12 +21801,7 @@ fn select_best_index_plan(
                 let col_def = table.columns.iter().find(|c| &c.name == col);
                 let col_bounds: Vec<(BinOp, Value)> = range_preds
                     .iter()
-                    .filter(|(c, _, v)| {
-                        c == col
-                            && !(crate::eval::is_sqlite_mode()
-                                && crate::eval::is_numeric_value(v)
-                                && col_def.is_some_and(|cd| is_text_column_type(&cd.col_type)))
-                    })
+                    .filter(|(c, _, _)| c == col)
                     .map(|(_, op, v)| (*op, v.clone()))
                     .collect();
                 if !col_bounds.is_empty()
@@ -21254,7 +21915,20 @@ fn select_best_index_plan(
         match matched {
             MatchedEq::Col(col, val) => {
                 charge(size_of::<Value>() + heap_bytes(val), 1)?;
-                prefix_vals.push(coerce_for_table_col(table, col, val));
+                if let Some(cd) = table.columns.iter().find(|c| c.name == *col) {
+                    match crate::eval::coerce_exact_eq_probe(val, &cd.col_type, cd.nullable, &cd.name) {
+                        crate::eval::EqProbe::Match(coerced) => prefix_vals.push(coerced),
+                        crate::eval::EqProbe::Impossible => {
+                            return Ok(Some(AccessPlan::IndexMultiScan {
+                                index_name: choice.idx.name.clone(),
+                                prefixes: Vec::new(),
+                            }));
+                        }
+                        crate::eval::EqProbe::Passthrough(v) => prefix_vals.push(v),
+                    }
+                } else {
+                    prefix_vals.push(val.clone());
+                }
             }
             MatchedEq::Expr(val) => {
                 charge(size_of::<Value>() + heap_bytes(&val), 1)?;
@@ -21359,9 +22033,23 @@ fn select_best_index_plan(
                 let mut comps = Vec::new();
                 match slot {
                     InSlot::Col(col, values) => {
+                        let col_def = table.columns.iter().find(|c| c.name == *col);
                         for val in &values {
                             charge(80 + heap_bytes(val), 1)?;
-                            let coerced = coerce_for_table_col(table, col, val);
+                            let coerced = if let Some(cd) = col_def {
+                                match crate::eval::coerce_exact_eq_probe(
+                                    val,
+                                    &cd.col_type,
+                                    cd.nullable,
+                                    &cd.name,
+                                ) {
+                                    crate::eval::EqProbe::Impossible => continue,
+                                    crate::eval::EqProbe::Match(v)
+                                    | crate::eval::EqProbe::Passthrough(v) => v,
+                                }
+                            } else {
+                                val.clone()
+                            };
                             let mut comp = Vec::new();
                             encode_index_component(&coerced, slot_order, &mut comp);
                             if seen.insert(comp.clone()) {

@@ -128,14 +128,20 @@ fn cast_real(v: &Value) -> Result<Value, HpqlError> {
     }
 }
 
-pub(super) fn value_to_text(v: &Value) -> Result<String, HpqlError> {
+pub(crate) fn value_to_text(v: &Value) -> Result<String, HpqlError> {
     let out = match v {
         Value::Str(s) | Value::Json(s) => s.clone(),
         Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
         Value::I32(n) => n.to_string(),
         Value::I64(n) => n.to_string(),
-        Value::F64(f) => format!("{f}"),
+        Value::F64(f) => {
+            if super::is_sqlite_mode() {
+                super::format_sqlite_f64(*f)
+            } else {
+                format!("{f}")
+            }
+        }
         Value::Decimal { mantissa, scale } => {
             if *scale == 0 {
                 mantissa.to_string()
@@ -176,6 +182,60 @@ fn cast_blob(v: &Value) -> Result<Value, HpqlError> {
 }
 
 fn cast_numeric(v: &Value) -> Result<Value, HpqlError> {
+    if super::is_sqlite_mode() {
+        return match v {
+            Value::Null | Value::I32(_) | Value::I64(_) | Value::Decimal { .. } => Ok(v.clone()),
+            Value::Bool(b) => Ok(Value::I64(i64::from(*b))),
+            Value::F64(f) => {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(f)
+                {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let i = *f as i64;
+                    #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+                    if (i as f64) == *f {
+                        return Ok(Value::I64(i));
+                    }
+                }
+                Ok(Value::F64(*f))
+            }
+            Value::Str(s) | Value::Json(s) => {
+                charge(0, 1 + s.len() / 64)?;
+                let f = super::parse_sqlite_leading_f64(s);
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+                {
+                    // Preserve full 64-bit integer precision if leading prefix is a plain integer.
+                    let trimmed = s.trim_start_matches(|c: char| {
+                        matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+                    });
+                    let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+                    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+                    let next_byte = digits.as_bytes().get(len).copied();
+                    if len > 0 && !matches!(next_byte, Some(b'.' | b'e' | b'E')) {
+                        let prefix = &trimmed[..trimmed.len() - digits.len() + len];
+                        if let Ok(i) = prefix.parse::<i64>() {
+                            return Ok(Value::I64(i));
+                        }
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let i = f as i64;
+                    #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+                    if (i as f64) == f {
+                        return Ok(Value::I64(i));
+                    }
+                }
+                Ok(Value::F64(if f.is_finite() { f } else { 0.0 }))
+            }
+            Value::Bytes(b) => {
+                let s = String::from_utf8_lossy(b);
+                cast_numeric(&Value::Str(s.into_owned()))
+            }
+            other => cast_real(other),
+        };
+    }
     match v {
         Value::Null | Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. } => {
             Ok(v.clone())
@@ -195,6 +255,65 @@ fn cast_numeric(v: &Value) -> Result<Value, HpqlError> {
         }
         other => cast_real(other),
     }
+}
+
+fn sqlite_slice_bounds(total_len: usize, pos: i64, len: Option<i64>) -> (usize, usize) {
+    let total = i128::try_from(total_len).unwrap_or(i128::MAX);
+    let mut start: i128 = match pos.cmp(&0) {
+        std::cmp::Ordering::Greater => i128::from(pos) - 1,
+        std::cmp::Ordering::Less => total + i128::from(pos),
+        std::cmp::Ordering::Equal => -1,
+    };
+    let mut count: i128 = match len {
+        None => total.saturating_sub(start.max(0)),
+        Some(l) if l < 0 => {
+            let take = -i128::from(l);
+            start -= take;
+            take
+        }
+        Some(l) => i128::from(l),
+    };
+    if start < 0 {
+        count += start;
+        start = 0;
+    }
+    if count <= 0 || start >= total {
+        return (0, 0);
+    }
+    let end = (start + count).min(total);
+    let s = usize::try_from(start).unwrap_or(total_len);
+    let e = usize::try_from(end).unwrap_or(total_len);
+    (s, e)
+}
+
+fn substring_sqlite(s: &str, pos: i64, len: Option<i64>) -> Result<Value, HpqlError> {
+    charge(0, 1 + s.len() / 64)?;
+    let char_count = s.chars().count();
+    let (start_c, end_c) = sqlite_slice_bounds(char_count, pos, len);
+    if start_c >= end_c {
+        return Ok(Value::Str(String::new()));
+    }
+    let start_b = s
+        .char_indices()
+        .nth(start_c)
+        .map_or(s.len(), |(idx, _)| idx);
+    let end_b = if end_c >= char_count {
+        s.len()
+    } else {
+        s.char_indices().nth(end_c).map_or(s.len(), |(idx, _)| idx)
+    };
+    charge(end_b.saturating_sub(start_b), 0)?;
+    Ok(Value::Str(s[start_b..end_b].to_owned()))
+}
+
+fn substring_bytes_sqlite(b: &[u8], pos: i64, len: Option<i64>) -> Result<Value, HpqlError> {
+    charge(0, 1 + b.len() / 64)?;
+    let (start, end) = sqlite_slice_bounds(b.len(), pos, len);
+    if start >= end {
+        return Ok(Value::Bytes(Vec::new()));
+    }
+    charge(end - start, 0)?;
+    Ok(Value::Bytes(b[start..end].to_vec()))
 }
 
 fn substring(s: &str, pos: i64, len: i64) -> Result<Value, HpqlError> {
@@ -226,6 +345,12 @@ fn substring(s: &str, pos: i64, len: i64) -> Result<Value, HpqlError> {
 fn trim_str(s: &str, chars: Option<&str>, left: bool, right: bool) -> Result<Value, HpqlError> {
     charge(s.len(), 1 + s.len() / 64)?;
     let out = match chars {
+        None if super::is_sqlite_mode() => match (left, right) {
+            (true, true) => s.trim_matches(' '),
+            (true, false) => s.trim_start_matches(' '),
+            (false, true) => s.trim_end_matches(' '),
+            (false, false) => s,
+        },
         None => match (left, right) {
             (true, true) => s.trim(),
             (true, false) => s.trim_start(),
@@ -597,10 +722,30 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
         }
         ("octet_length", [v]) => value_to_text(v)?.len(),
         ("substring" | "substr", [Value::Str(s), pos]) => {
+            if super::is_sqlite_mode() {
+                return substring_sqlite(s, integer(pos)?, None);
+            }
             return substring(s, integer(pos)?, i64::MAX);
         }
         ("substring" | "substr", [Value::Str(s), pos, len]) => {
+            if super::is_sqlite_mode() {
+                return substring_sqlite(s, integer(pos)?, Some(integer(len)?));
+            }
             return substring(s, integer(pos)?, integer(len)?);
+        }
+        ("substring" | "substr", [Value::Bytes(b), pos]) if super::is_sqlite_mode() => {
+            return substring_bytes_sqlite(b, integer(pos)?, None);
+        }
+        ("substring" | "substr", [Value::Bytes(b), pos, len]) if super::is_sqlite_mode() => {
+            return substring_bytes_sqlite(b, integer(pos)?, Some(integer(len)?));
+        }
+        ("substring" | "substr", [v, pos]) if super::is_sqlite_mode() => {
+            let s = value_to_text(v)?;
+            return substring_sqlite(&s, integer(pos)?, None);
+        }
+        ("substring" | "substr", [v, pos, len]) if super::is_sqlite_mode() => {
+            let s = value_to_text(v)?;
+            return substring_sqlite(&s, integer(pos)?, Some(integer(len)?));
         }
         ("locate", [Value::Str(needle), Value::Str(haystack)]) => {
             charge(0, 1 + (needle.len() + haystack.len()) / 64)?;

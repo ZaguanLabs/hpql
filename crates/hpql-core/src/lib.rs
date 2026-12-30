@@ -274,6 +274,9 @@ pub struct ColumnDef {
     /// Optional `GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]` definition.
     #[serde(default)]
     pub generated: Option<GeneratedColumnDef>,
+    /// When `true`, the column was declared with `COLLATE NOCASE`.
+    #[serde(default)]
+    pub collate_nocase: bool,
 }
 
 impl ColumnDef {
@@ -427,6 +430,9 @@ pub struct TableDef {
     pub triggers: Vec<TriggerDef>,
     #[serde(default)]
     pub check_constraints: Vec<CheckConstraintDef>,
+    /// When `true`, this table was declared `WITHOUT ROWID` and has no implicit rowid alias.
+    #[serde(default)]
+    pub without_rowid: bool,
 }
 
 impl TableDef {
@@ -512,6 +518,9 @@ impl TableDef {
     /// the table has no integer rowid backing (e.g. `WITHOUT ROWID` or legacy table).
     #[must_use]
     pub fn rowid_column_name(&self) -> Option<&str> {
+        if self.without_rowid {
+            return None;
+        }
         if let Some(h) = self.hidden_rowid_col() {
             return Some(h.name.as_str());
         }
@@ -538,6 +547,13 @@ impl TableDef {
         if let Some(c) = self.columns.iter().find(|c| c.name == name) {
             return Some(c.name.as_str());
         }
+        if let Some(c) = self
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            return Some(c.name.as_str());
+        }
         if is_rowid_alias(name) {
             return self.rowid_column_name();
         }
@@ -549,6 +565,13 @@ impl TableDef {
     #[must_use]
     pub fn resolve_column_index(&self, name: &str) -> Option<usize> {
         if let Some(idx) = self.columns.iter().position(|c| c.name == name) {
+            return Some(idx);
+        }
+        if let Some(idx) = self
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+        {
             return Some(idx);
         }
         if is_rowid_alias(name)

@@ -769,6 +769,7 @@ pub struct Database {
     sqlite_busy_timeout_ms: AtomicU64,
     sqlite_auto_vacuum: AtomicU64,
     sqlite_recursive_triggers: AtomicBool,
+    sqlite_foreign_keys: AtomicBool,
 }
 
 impl std::fmt::Debug for Database {
@@ -928,6 +929,7 @@ impl Database {
             sqlite_busy_timeout_ms: AtomicU64::new(5000),
             sqlite_auto_vacuum: AtomicU64::new(0),
             sqlite_recursive_triggers: AtomicBool::new(true),
+            sqlite_foreign_keys: AtomicBool::new(true),
         })
     }
 
@@ -950,6 +952,9 @@ impl Database {
         session.strict_indexes = self.strict_indexes;
         session.recursive_triggers = self
             .sqlite_recursive_triggers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        session.foreign_keys = self
+            .sqlite_foreign_keys
             .load(std::sync::atomic::Ordering::Relaxed);
         session.last_changes = self.last_changes.load(std::sync::atomic::Ordering::Relaxed);
         session.total_changes = self
@@ -2328,7 +2333,11 @@ impl EmbeddedTx<'_> {
 
     fn commit(&mut self) -> Result<(), HpqlError> {
         self.finished = true;
-        self.engine.commit_tx_session(&mut self.session)
+        let res = self.engine.commit_tx_session(&mut self.session);
+        if res.is_ok() {
+            self.db.sync_sqlite_session(&self.session);
+        }
+        res
     }
 
     fn rollback(&mut self) -> Result<(), HpqlError> {

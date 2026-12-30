@@ -448,7 +448,9 @@ impl Database {
                     let res = engine.execute_str(sess, hpql, params);
                     sess.strict_indexes = prev;
                     sess.sqlite_mode = prev_sqlite;
-                    self.sync_sqlite_session(sess);
+                    if !sess.in_transaction() {
+                        self.sync_sqlite_session(sess);
+                    }
                     map_query_result(res?)
                 } else {
                     let mut sess = self.new_sqlite_session();
@@ -509,7 +511,9 @@ impl Database {
                     }
                     sess.strict_indexes = prev;
                     sess.sqlite_mode = prev_sqlite;
-                    self.sync_sqlite_session(sess);
+                    if !sess.in_transaction() {
+                        self.sync_sqlite_session(sess);
+                    }
                 } else {
                     let mut sess = self.new_sqlite_session();
                     engine.begin_tx_session(&mut sess)?;
@@ -552,9 +556,12 @@ impl Database {
                 }
                 if let Some(sess) = tx_session {
                     let prev = sess.strict_indexes;
+                    let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
+                    sess.sqlite_mode = true;
                     let res = self.engine()?.execute_str(sess, hpql, params);
                     sess.strict_indexes = prev;
+                    sess.sqlite_mode = prev_sqlite;
                     return Ok(map_query_result(res?));
                 }
                 let mut sess = self.new_sqlite_session();
@@ -584,9 +591,12 @@ impl Database {
                 let ddl = format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;");
                 if let Some(sess) = tx_session {
                     let prev = sess.strict_indexes;
+                    let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
+                    sess.sqlite_mode = true;
                     let res = self.engine()?.execute_str(sess, &ddl, params);
                     sess.strict_indexes = prev;
+                    sess.sqlite_mode = prev_sqlite;
                     return Ok(map_query_result(res?));
                 }
                 let mut sess = self.new_sqlite_session();
@@ -730,7 +740,7 @@ impl Database {
                     FulltextTokenizer::UnicodeCjk => " TOKENIZER unicode_cjk",
                     _ => "",
                 };
-                let mut defs = vec!["rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned()];
+                let mut defs = vec!["rowid i64 PRIMARY KEY AUTO_INCREMENT HIDDEN".to_owned()];
                 let mut fts_cols = Vec::with_capacity(columns.len());
                 for c in columns {
                     defs.push(format!("`{c}` str?"));
@@ -743,9 +753,12 @@ impl Database {
                 let ddl = format!("CREATE TABLE {ine}`{table}` {{ {} }};", defs.join(", "));
                 if let Some(sess) = tx_session {
                     let prev = sess.strict_indexes;
+                    let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
+                    sess.sqlite_mode = true;
                     let res = self.engine()?.execute_str(sess, &ddl, &Params::new());
                     sess.strict_indexes = prev;
+                    sess.sqlite_mode = prev_sqlite;
                     return Ok(map_query_result(res?));
                 }
                 let mut sess = self.new_sqlite_session();
@@ -819,27 +832,31 @@ impl Database {
                     owned_cat = self.engine()?.catalog_snapshot()?;
                     &owned_cat
                 };
+                let is_xinfo = name == "table_xinfo";
                 let Some(tbl) = cat
                     .databases
                     .get(&self.default_db)
                     .and_then(|d| d.tables.get(tbl_name))
                 else {
+                    let mut cols = vec![
+                        "cid".into(),
+                        "name".into(),
+                        "type".into(),
+                        "notnull".into(),
+                        "dflt_value".into(),
+                        "pk".into(),
+                    ];
+                    if is_xinfo {
+                        cols.push("hidden".into());
+                    }
                     return Ok(ExecOutcome::Rows(Rows::new(
-                        vec![
-                            "cid".into(),
-                            "name".into(),
-                            "type".into(),
-                            "notnull".into(),
-                            "dflt_value".into(),
-                            "pk".into(),
-                        ],
+                        cols,
                         Vec::new(),
                         None,
                         0,
                         None,
                     )));
                 };
-                let is_xinfo = name == "table_xinfo";
                 let pk_names = tbl.pk_column_names();
                 let mut rows = Vec::with_capacity(tbl.columns.len());
                 for (cid, col) in tbl
@@ -971,7 +988,226 @@ impl Database {
                     ),
                 ))
             }
-            "foreign_keys" => Ok(single_row_outcome("foreign_keys", Value::I64(1))),
+            "foreign_keys" => {
+                if is_set && let Some(v) = arg {
+                    let enabled = match v.to_ascii_uppercase().as_str() {
+                        "ON" | "TRUE" | "YES" | "1" => true,
+                        "OFF" | "FALSE" | "NO" | "0" => false,
+                        _ => v.parse::<i64>().is_ok_and(|n| n != 0),
+                    };
+                    self.sqlite_foreign_keys.store(enabled, Ordering::Relaxed);
+                    if let Some(sess) = tx_session.as_deref_mut() {
+                        sess.foreign_keys = enabled;
+                    }
+                }
+                let enabled = tx_session.as_deref().map_or_else(
+                    || self.sqlite_foreign_keys.load(Ordering::Relaxed),
+                    |s| s.foreign_keys,
+                );
+                Ok(single_row_outcome(
+                    "foreign_keys",
+                    Value::I64(i64::from(enabled)),
+                ))
+            }
+            "user_version" | "application_id" => {
+                if is_set
+                    && let Some(v) = arg
+                    && let Ok(parsed) = v.parse::<i64>()
+                {
+                    self.engine()?.set_db_pragma_i64(
+                        &self.default_db,
+                        name,
+                        parsed,
+                        tx_session.as_deref_mut(),
+                    )?;
+                }
+                let current = self.engine()?.get_db_pragma_i64(
+                    &self.default_db,
+                    name,
+                    tx_session.as_deref(),
+                )?;
+                Ok(single_row_outcome(name, Value::I64(current)))
+            }
+            "index_list" => {
+                let tbl_name = arg.ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: "PRAGMA index_list requires a table name".to_owned(),
+                })?;
+                let owned_cat;
+                let cat = if let Some(c) = cat_override {
+                    c
+                } else {
+                    owned_cat = self.engine()?.catalog_snapshot()?;
+                    &owned_cat
+                };
+                let cols = vec![
+                    "seq".into(),
+                    "name".into(),
+                    "unique".into(),
+                    "origin".into(),
+                    "partial".into(),
+                ];
+                let Some(tbl) = cat
+                    .databases
+                    .get(&self.default_db)
+                    .and_then(|d| d.tables.get(tbl_name))
+                else {
+                    return Ok(ExecOutcome::Rows(Rows::new(cols, Vec::new(), None, 0, None)));
+                };
+                let mut rows = Vec::new();
+                let mut seq = 0_i64;
+                for idx in &tbl.indexes {
+                    rows.push(Row {
+                        values: vec![
+                            Value::I64(seq),
+                            Value::Str(idx.name.clone()),
+                            Value::I64(i64::from(idx.unique)),
+                            Value::Str("c".into()),
+                            Value::I64(i64::from(idx.where_sql.is_some())),
+                        ],
+                    });
+                    seq += 1;
+                }
+                let is_comp = tbl.is_composite_pk();
+                for col in &tbl.columns {
+                    if !col.hidden && col.unique && (!col.primary_key || is_comp) {
+                        rows.push(Row {
+                            values: vec![
+                                Value::I64(seq),
+                                Value::Str(format!("__uq_{}", col.name)),
+                                Value::I64(1),
+                                Value::Str("u".into()),
+                                Value::I64(0),
+                            ],
+                        });
+                        seq += 1;
+                    }
+                }
+                Ok(ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None)))
+            }
+            "index_info" => {
+                let idx_name = arg.ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: "PRAGMA index_info requires an index name".to_owned(),
+                })?;
+                let owned_cat;
+                let cat = if let Some(c) = cat_override {
+                    c
+                } else {
+                    owned_cat = self.engine()?.catalog_snapshot()?;
+                    &owned_cat
+                };
+                let cols = vec!["seqno".into(), "cid".into(), "name".into()];
+                let mut rows = Vec::new();
+                if let Some(db) = cat.databases.get(&self.default_db) {
+                    'outer: for tbl in db.tables.values() {
+                        if let Some(idx) = tbl.indexes.iter().find(|i| i.name == idx_name) {
+                            for (seqno, (cname, _)) in idx.columns.iter().enumerate() {
+                                let is_expr = idx.key_expr_at(seqno).is_some();
+                                let cid = if is_expr {
+                                    -2_i64
+                                } else {
+                                    tbl.columns
+                                        .iter()
+                                        .filter(|c| !c.hidden)
+                                        .position(|c| c.name == *cname)
+                                        .map_or(-1_i64, |p| i64::try_from(p).unwrap_or(-1))
+                                };
+                                let col_out = if is_expr {
+                                    Value::Null
+                                } else {
+                                    Value::Str(cname.clone())
+                                };
+                                rows.push(Row {
+                                    values: vec![
+                                        Value::I64(i64::try_from(seqno).unwrap_or(0)),
+                                        Value::I64(cid),
+                                        col_out,
+                                    ],
+                                });
+                            }
+                            break 'outer;
+                        }
+                        if let Some(uq_col) = idx_name.strip_prefix("__uq_")
+                            && let Some((cid, col)) = tbl
+                                .columns
+                                .iter()
+                                .filter(|c| !c.hidden)
+                                .enumerate()
+                                .find(|(_, c)| c.name == uq_col && c.unique)
+                        {
+                            rows.push(Row {
+                                values: vec![
+                                    Value::I64(0),
+                                    Value::I64(i64::try_from(cid).unwrap_or(0)),
+                                    Value::Str(col.name.clone()),
+                                ],
+                            });
+                            break 'outer;
+                        }
+                    }
+                }
+                Ok(ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None)))
+            }
+            "foreign_key_list" => {
+                let tbl_name = arg.ok_or_else(|| HpqlError::Syntax {
+                    offset: 0,
+                    message: "PRAGMA foreign_key_list requires a table name".to_owned(),
+                })?;
+                let owned_cat;
+                let cat = if let Some(c) = cat_override {
+                    c
+                } else {
+                    owned_cat = self.engine()?.catalog_snapshot()?;
+                    &owned_cat
+                };
+                let cols = vec![
+                    "id".into(),
+                    "seq".into(),
+                    "table".into(),
+                    "from".into(),
+                    "to".into(),
+                    "on_update".into(),
+                    "on_delete".into(),
+                    "match".into(),
+                ];
+                let Some(tbl) = cat
+                    .databases
+                    .get(&self.default_db)
+                    .and_then(|d| d.tables.get(tbl_name))
+                else {
+                    return Ok(ExecOutcome::Rows(Rows::new(cols, Vec::new(), None, 0, None)));
+                };
+                let fmt_action = |a: hpql_core::FkAction| -> &'static str {
+                    match a {
+                        hpql_core::FkAction::Cascade => "CASCADE",
+                        hpql_core::FkAction::SetNull => "SET NULL",
+                        hpql_core::FkAction::Restrict => "RESTRICT",
+                        _ => "NO ACTION",
+                    }
+                };
+                let mut rows = Vec::new();
+                let mut id = 0_i64;
+                for col in &tbl.columns {
+                    if let Some(fk) = &col.foreign_key {
+                        rows.push(Row {
+                            values: vec![
+                                Value::I64(id),
+                                Value::I64(0),
+                                Value::Str(fk.target_table.clone()),
+                                Value::Str(col.name.clone()),
+                                Value::Str(fk.target_column.clone()),
+                                Value::Str(fmt_action(fk.on_update).into()),
+                                Value::Str(fmt_action(fk.on_delete).into()),
+                                Value::Str("NONE".into()),
+                            ],
+                        });
+                        id += 1;
+                    }
+                }
+                Ok(ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None)))
+            }
+            "integrity_check" | "quick_check" => Ok(single_row_outcome(name, Value::Str("ok".into()))),
             "recursive_triggers" => {
                 if is_set && let Some(v) = arg {
                     let enabled = match v.to_ascii_uppercase().as_str() {
@@ -1036,7 +1272,7 @@ impl Database {
         if include_sqlite_schema {
             mem.execute(
                 "CREATE TABLE sqlite_schema {
-                    id i64 PRIMARY KEY AUTO_INCREMENT,
+                    id i64 PRIMARY KEY AUTO_INCREMENT HIDDEN,
                     type str,
                     name str,
                     tbl_name str,
@@ -1105,8 +1341,24 @@ impl Database {
             )?;
             let pragma_rows = outcome.into_rows()?;
             let ddl = match spec.pragma.as_str() {
-                "table_info" | "table_xinfo" => format!(
+                "table_info" => format!(
                     "CREATE TABLE `{}` {{ cid i64 PRIMARY KEY, name str, type str, notnull i64, dflt_value str?, pk i64 }};",
+                    spec.virtual_table
+                ),
+                "table_xinfo" => format!(
+                    "CREATE TABLE `{}` {{ cid i64 PRIMARY KEY, name str, type str, notnull i64, dflt_value str?, pk i64, hidden i64 }};",
+                    spec.virtual_table
+                ),
+                "index_list" => format!(
+                    "CREATE TABLE `{}` {{ seq i64 PRIMARY KEY, name str, `unique` i64, origin str, partial i64 }};",
+                    spec.virtual_table
+                ),
+                "index_info" => format!(
+                    "CREATE TABLE `{}` {{ seqno i64 PRIMARY KEY, cid i64, name str? }};",
+                    spec.virtual_table
+                ),
+                "foreign_key_list" => format!(
+                    "CREATE TABLE `{}` {{ id i64 PRIMARY KEY, seq i64, `table` str, `from` str, `to` str, on_update str, on_delete str, `match` str }};",
                     spec.virtual_table
                 ),
                 "database_list" => format!(
@@ -1127,6 +1379,26 @@ impl Database {
                 ),
                 "data_version" => format!(
                     "CREATE TABLE `{}` {{ data_version i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "user_version" => format!(
+                    "CREATE TABLE `{}` {{ user_version i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "application_id" => format!(
+                    "CREATE TABLE `{}` {{ application_id i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "foreign_keys" => format!(
+                    "CREATE TABLE `{}` {{ foreign_keys i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "synchronous" => format!(
+                    "CREATE TABLE `{}` {{ synchronous i64 PRIMARY KEY }};",
+                    spec.virtual_table
+                ),
+                "journal_mode" => format!(
+                    "CREATE TABLE `{}` {{ journal_mode str PRIMARY KEY }};",
                     spec.virtual_table
                 ),
                 _ => continue,
@@ -1400,7 +1672,9 @@ impl OwnedEmbeddedTx {
             self.session.strict_indexes = prev;
             self.session.sqlite_mode = prev_sqlite;
             let out = normalize_sqlite_outcome(res?);
-            self.db.sync_sqlite_session(&self.session);
+            if !self.session.in_transaction() {
+                self.db.sync_sqlite_session(&self.session);
+            }
             return Ok(out);
         }
         self.db

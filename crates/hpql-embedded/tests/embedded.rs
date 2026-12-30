@@ -9622,7 +9622,9 @@ fn issue_46_sqlite_integer_rowid_affinity_coercion_with_numeric_strings()
             .is_empty()
     );
 
-    // SQLite spec fidelity: untyped literals `1 = '1'` remain false (0), and TEXT col vs int param stays false
+    // SQLite spec fidelity: untyped literals `1 = '1'` remain false (0);
+    // TEXT col vs no-affinity int param applies TEXT affinity (`10` -> `'10'`),
+    // while `10.0` (`'10.0'`) and affinity-stripped `+id = 10` do not match `'10'`.
     assert_eq!(
         db.query_sql("SELECT 1 = '1' AS eq", &params! {})?
             .first()
@@ -9634,8 +9636,16 @@ fn issue_46_sqlite_integer_rowid_affinity_coercion_with_numeric_strings()
         "INSERT INTO t (id, n, f) VALUES ('10', 10, 10.0)",
         &params! {},
     )?;
+    assert_eq!(
+        ids(db.query_sql("SELECT id FROM t WHERE id = ?", &params! { "1" => 10_i64 })?),
+        vec!["10"]
+    );
     assert!(
-        db.query_sql("SELECT id FROM t WHERE id = ?", &params! { "1" => 10_i64 })?
+        db.query_sql("SELECT id FROM t WHERE id = ?", &params! { "1" => 10.0_f64 })?
+            .is_empty()
+    );
+    assert!(
+        db.query_sql("SELECT id FROM t WHERE +id = ?", &params! { "1" => 10_i64 })?
             .is_empty()
     );
 
@@ -13379,6 +13389,395 @@ fn embedded_storage_stats_clean_compact_noop_and_compact_if_needed_policy()
             .get("c")?;
         assert_eq!(count, 1_499);
     }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sqlite_quirks_rowid_without_rowid_autoincrement_and_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("sqlite_quirks_ddl.hpqldb");
+    let db = Database::builder().unencrypted().open(&db_path)?;
+
+    // 1. PK-less table hides synthetic `rowid` from SELECT * and PRAGMA table_info,
+    //    exposes it in SELECT rowid and PRAGMA table_xinfo (hidden = 1).
+    db.execute_sql("CREATE TABLE pkless (a TEXT, b INTEGER)", &params! {})?;
+    db.execute_sql("INSERT INTO pkless VALUES ('x', 10), ('y', 20)", &params! {})?;
+    let star_rows = db.query_sql("SELECT * FROM pkless ORDER BY rowid", &params! {})?;
+    assert_eq!(star_rows.columns(), &["a", "b"]);
+    assert_eq!(star_rows.len(), 2);
+    let rid_rows = db.query_sql("SELECT rowid, a FROM pkless ORDER BY rowid", &params! {})?;
+    assert_eq!(rid_rows.get(0).unwrap().get::<i64>("rowid")?, 1);
+    assert_eq!(rid_rows.get(1).unwrap().get::<i64>("rowid")?, 2);
+    let ti = db.query_sql("PRAGMA table_info(pkless)", &params! {})?;
+    assert_eq!(ti.len(), 2);
+    let txi = db.query_sql("PRAGMA table_xinfo(pkless)", &params! {})?;
+    assert_eq!(txi.columns().len(), 7);
+    assert_eq!(txi.len(), 2);
+    let txi_tvf = db.query_sql(
+        "SELECT name, hidden FROM pragma_table_xinfo('pkless') ORDER BY cid",
+        &params! {},
+    )?;
+    assert_eq!(txi_tvf.len(), 2);
+
+    // 2. FTS5 table hides synthetic `rowid` from SELECT * while allowing SELECT rowid.
+    db.execute_sql("CREATE VIRTUAL TABLE docs USING fts5(title, body)", &params! {})?;
+    db.execute_sql(
+        "INSERT INTO docs (title, body) VALUES ('hello', 'world')",
+        &params! {},
+    )?;
+    let fts_star = db.query_sql("SELECT * FROM docs", &params! {})?;
+    assert_eq!(fts_star.columns(), &["title", "body"]);
+    let fts_rid = db.query_sql("SELECT rowid, title FROM docs", &params! {})?;
+    assert_eq!(fts_rid.get(0).unwrap().get::<i64>("rowid")?, 1);
+
+    // 3. WITHOUT ROWID rejects AUTOINCREMENT, does not auto-generate PK,
+    //    leaves last_insert_rowid() unchanged, and rejects OLD.rowid/NEW.rowid in triggers.
+    assert!(
+        db.execute_sql(
+            "CREATE TABLE bad_wr (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT) WITHOUT ROWID",
+            &params! {},
+        )
+        .is_err()
+    );
+    db.execute_sql(
+        "CREATE TABLE wr (id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID",
+        &params! {},
+    )?;
+    assert!(
+        db.execute_sql("INSERT INTO wr (v) VALUES ('missing_pk')", &params! {})
+            .is_err()
+    );
+    let prev_rid = db.last_insert_rowid();
+    db.execute_sql("INSERT INTO wr VALUES (77, 'ok')", &params! {})?;
+    assert_eq!(db.last_insert_rowid(), prev_rid);
+    db.execute_sql("CREATE TABLE wr_log (msg TEXT)", &params! {})?;
+    assert!(
+        db.execute_sql(
+            "CREATE TRIGGER tr_wr AFTER INSERT ON wr BEGIN INSERT INTO wr_log VALUES (CAST(NEW.rowid AS TEXT)); END",
+            &params! {},
+        )
+        .is_err()
+    );
+
+    // 4. Exact `INTEGER PRIMARY KEY` (inline or single table-level) aliases rowid and accepts NULL
+    //    and `INSERT (rowid, ...)`, whereas `INT PRIMARY KEY` and `INTEGER PRIMARY KEY DESC` do not.
+    db.execute_sql(
+        "CREATE TABLE ipk (id INTEGER PRIMARY KEY, v TEXT)",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO ipk VALUES (NULL, 'auto1')", &params! {})?;
+    db.execute_sql("INSERT INTO ipk (rowid, v) VALUES (10, 'via_rowid')", &params! {})?;
+    let ipk_rows = db.query_sql("SELECT id, rowid, v FROM ipk ORDER BY id", &params! {})?;
+    assert_eq!(ipk_rows.get(0).unwrap().get::<i64>("id")?, 1);
+    assert_eq!(ipk_rows.get(1).unwrap().get::<i64>("id")?, 10);
+    assert_eq!(ipk_rows.get(1).unwrap().get::<i64>("rowid")?, 10);
+
+    db.execute_sql(
+        "CREATE TABLE tbl_ipk (id INTEGER, v TEXT, PRIMARY KEY (id))",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO tbl_ipk (v) VALUES ('from_tbl_pk')", &params! {})?;
+    assert_eq!(
+        db.query_sql("SELECT id FROM tbl_ipk", &params! {})?
+            .first()
+            .unwrap()
+            .get::<i64>("id")?,
+        1
+    );
+
+    db.execute_sql(
+        "CREATE TABLE non_ipk (id INT PRIMARY KEY, v TEXT)",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO non_ipk VALUES (42, 'x')", &params! {})?;
+    let non_ipk = db.query_sql("SELECT id, rowid FROM non_ipk", &params! {})?;
+    assert_eq!(non_ipk.first().unwrap().get::<i64>("id")?, 42);
+    assert_eq!(non_ipk.first().unwrap().get::<i64>("rowid")?, 1);
+
+    db.execute_sql(
+        "CREATE TABLE desc_ipk (id INTEGER PRIMARY KEY DESC, v TEXT)",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO desc_ipk VALUES (99, 'd')", &params! {})?;
+    let desc_ipk = db.query_sql("SELECT id, rowid FROM desc_ipk", &params! {})?;
+    assert_eq!(desc_ipk.first().unwrap().get::<i64>("id")?, 99);
+    assert_eq!(desc_ipk.first().unwrap().get::<i64>("rowid")?, 1);
+
+    // 5. User column named `rowid` shadows `rowid`, while `_rowid_` and `oid` still alias `id`.
+    db.execute_sql(
+        "CREATE TABLE shadowed (id INTEGER PRIMARY KEY, rowid TEXT)",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO shadowed VALUES (5, 'custom_txt')", &params! {})?;
+    let sh = db.query_sql("SELECT rowid, _rowid_, oid FROM shadowed", &params! {})?;
+    assert_eq!(sh.first().unwrap().get::<String>("rowid")?, "custom_txt");
+    assert_eq!(sh.first().unwrap().get::<i64>("_rowid_")?, 5);
+    assert_eq!(sh.first().unwrap().get::<i64>("oid")?, 5);
+
+    // 6. Explicit negative / small PK insert does not rewind sequence floor below committed high-water mark.
+    db.execute_sql(
+        "CREATE TABLE seq_t (id INTEGER PRIMARY KEY, v TEXT)",
+        &params! {},
+    )?;
+    db.execute_sql("INSERT INTO seq_t (v) VALUES ('one'), ('two')", &params! {})?;
+    db.write_transaction(|tx| {
+        tx.execute_sql("INSERT INTO seq_t VALUES (-5, 'neg')", &params! {})?;
+        tx.execute_sql("INSERT INTO seq_t (v) VALUES ('three')", &params! {})?;
+        Ok(())
+    })?;
+    db.execute_sql(
+        "INSERT INTO seq_t VALUES (-10, 'neg2'), (NULL, 'four')",
+        &params! {},
+    )?;
+    let seq_ids: Vec<i64> = db
+        .query_sql("SELECT id FROM seq_t ORDER BY id", &params! {})?
+        .iter()
+        .map(|r| r.get::<i64>("id").unwrap())
+        .collect();
+    assert_eq!(seq_ids, vec![-10, -5, 1, 2, 3, 4]);
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sqlite_quirks_pragmas_catalog_tx_counters_and_import()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("sqlite_quirks_pragmas.hpqldb");
+
+    {
+        let db = Database::builder().unencrypted().open(&db_path)?;
+
+        // 1. PRAGMA foreign_keys = OFF / ON and paren syntax genuinely toggle FK checks.
+        db.execute_sql("CREATE TABLE p (id INTEGER PRIMARY KEY)", &params! {})?;
+        db.execute_sql(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+            &params! {},
+        )?;
+        assert!(
+            db.execute_sql("INSERT INTO c VALUES (1, 999)", &params! {})
+                .is_err()
+        );
+        db.execute_sql("PRAGMA foreign_keys(0)", &params! {})?;
+        assert_eq!(
+            db.query_sql("PRAGMA foreign_keys", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("foreign_keys")?,
+            0
+        );
+        assert_eq!(
+            db.query_sql("SELECT foreign_keys FROM pragma_foreign_keys()", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("foreign_keys")?,
+            0
+        );
+        db.execute_sql("INSERT INTO c VALUES (1, 999)", &params! {})?;
+        db.execute_sql("PRAGMA main.foreign_keys = ON", &params! {})?;
+        assert!(
+            db.execute_sql("INSERT INTO c VALUES (2, 888)", &params! {})
+                .is_err()
+        );
+
+        // 2. Persistent PRAGMA user_version / application_id (both `=` and paren forms + TVFs).
+        db.execute_sql("PRAGMA user_version = 42", &params! {})?;
+        db.execute_sql("PRAGMA application_id(1337)", &params! {})?;
+        assert_eq!(
+            db.query_sql("PRAGMA user_version", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("user_version")?,
+            42
+        );
+        assert_eq!(
+            db.query_sql("SELECT user_version FROM pragma_user_version()", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("user_version")?,
+            42
+        );
+        assert_eq!(
+            db.query_sql(
+                "SELECT application_id FROM pragma_application_id()",
+                &params! {}
+            )?
+            .first()
+            .unwrap()
+            .get::<i64>("application_id")?,
+            1337
+        );
+
+        // 3. PRAGMA index_list / index_info / foreign_key_list / integrity_check + missing table_xinfo.
+        db.execute_sql(
+            "CREATE UNIQUE INDEX idx_c_pid ON c (pid)",
+            &params! {},
+        )?;
+        let il = db.query_sql("PRAGMA index_list(c)", &params! {})?;
+        assert_eq!(il.len(), 1);
+        assert_eq!(il.first().unwrap().get::<String>("name")?, "idx_c_pid");
+        assert_eq!(il.first().unwrap().get::<i64>("unique")?, 1);
+        let il_tvf = db.query_sql(
+            "SELECT name FROM pragma_index_list('c')",
+            &params! {},
+        )?;
+        assert_eq!(il_tvf.first().unwrap().get::<String>("name")?, "idx_c_pid");
+
+        let ii = db.query_sql("PRAGMA index_info(idx_c_pid)", &params! {})?;
+        assert_eq!(ii.len(), 1);
+        assert_eq!(ii.first().unwrap().get::<String>("name")?, "pid");
+        let idx_info_tvf = db.query_sql(
+            "SELECT name FROM pragma_index_info('idx_c_pid')",
+            &params! {},
+        )?;
+        assert_eq!(idx_info_tvf.first().unwrap().get::<String>("name")?, "pid");
+
+        let fkl = db.query_sql("PRAGMA foreign_key_list(c)", &params! {})?;
+        assert_eq!(fkl.len(), 1);
+        assert_eq!(fkl.first().unwrap().get::<String>("table")?, "p");
+        assert_eq!(fkl.first().unwrap().get::<String>("from")?, "pid");
+        assert_eq!(fkl.first().unwrap().get::<String>("to")?, "id");
+        let fkl_tvf = db.query_sql(
+            "SELECT \"table\", \"from\" FROM pragma_foreign_key_list('c')",
+            &params! {},
+        )?;
+        assert_eq!(fkl_tvf.first().unwrap().get::<String>("table")?, "p");
+
+        assert_eq!(
+            db.query_sql("PRAGMA integrity_check", &params! {})?
+                .first()
+                .unwrap()
+                .get::<String>("integrity_check")?,
+            "ok"
+        );
+        assert_eq!(
+            db.query_sql("PRAGMA quick_check", &params! {})?
+                .first()
+                .unwrap()
+                .get::<String>("quick_check")?,
+            "ok"
+        );
+        let missing_txi = db.query_sql("PRAGMA table_xinfo(no_such_table)", &params! {})?;
+        assert!(missing_txi.is_empty());
+        assert_eq!(missing_txi.columns().len(), 7);
+
+        // 4. sqlite_master `m.*` hides internal synthetic `id`, and string literal `'sqlite_master'` works.
+        let sm = db.query_sql(
+            "SELECT m.* FROM sqlite_master m WHERE m.name = 'p'",
+            &params! {},
+        )?;
+        assert_eq!(sm.columns(), &["type", "name", "tbl_name", "rootpage", "sql"]);
+        assert_eq!(sm.len(), 1);
+        let lit = db.query_sql("SELECT 'sqlite_master' AS tag FROM c", &params! {})?;
+        assert_eq!(lit.first().unwrap().get::<String>("tag")?, "sqlite_master");
+
+        // 5. CreateIndex inside EmbeddedTx preserves sqlite_mode for numeric-affinity partial predicates.
+        db.execute_sql(
+            "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag INTEGER, val TEXT)",
+            &params! {},
+        )?;
+        db.execute_sql(
+            "INSERT INTO flags VALUES (1, 1, 'hit'), (2, 0, 'miss')",
+            &params! {},
+        )?;
+        db.write_transaction(|tx| {
+            tx.execute_sql(
+                "CREATE INDEX idx_flags_one ON flags (val) WHERE flag = '1'",
+                &params! {},
+            )?;
+            Ok(())
+        })?;
+        let flagged = db.query_sql(
+            "SELECT id FROM flags WHERE flag = '1' AND val = 'hit'",
+            &params! {},
+        )?;
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged.first().unwrap().get::<i64>("id")?, 1);
+
+        // 6. Rolled-back EmbeddedTx must not leak DML counters into Database.
+        let changes_before = db.last_changes();
+        let total_before = db.total_changes();
+        let rid_before = db.last_insert_rowid();
+        let _ = db.write_transaction(|tx| {
+            tx.execute_sql("INSERT INTO p VALUES (100), (101)", &params! {})?;
+            Err::<(), _>(hpql_core::HpqlError::Storage("force rollback".into()))
+        });
+        assert_eq!(db.last_changes(), changes_before);
+        assert_eq!(db.total_changes(), total_before);
+        assert_eq!(db.last_insert_rowid(), rid_before);
+        db.write_transaction(|tx| {
+            tx.execute_sql("INSERT INTO p VALUES (200)", &params! {})?;
+            Ok(())
+        })?;
+        assert_eq!(db.last_changes(), 1);
+        assert_eq!(db.total_changes(), total_before + 1);
+        assert_eq!(db.last_insert_rowid(), 200);
+    }
+
+    // Reopen and verify persistent PRAGMA user_version & application_id survived restart.
+    {
+        let db = Database::builder().unencrypted().open(&db_path)?;
+        assert_eq!(
+            db.query_sql("PRAGMA user_version", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("user_version")?,
+            42
+        );
+        assert_eq!(
+            db.query_sql("PRAGMA application_id", &params! {})?
+                .first()
+                .unwrap()
+                .get::<i64>("application_id")?,
+            1337
+        );
+    }
+
+    // 7. Native SQLite importer with VIRTUAL generated columns before regular columns
+    //    (both rowid and WITHOUT ROWID tables) must not shift columns.
+    let sqlite_src = dir.path().join("gen_virt.sqlite");
+    let py_status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE t_gen (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, label TEXT)")
+con.execute("INSERT INTO t_gen (id, a, label) VALUES (1, 10, 'first'), (2, 25, 'second')")
+con.execute("CREATE TABLE wr_gen (k TEXT PRIMARY KEY, x INTEGER, vx INTEGER GENERATED ALWAYS AS (x + 1) VIRTUAL, tag TEXT) WITHOUT ROWID")
+con.execute("INSERT INTO wr_gen (k, x, tag) VALUES ('k1', 7, 'alpha'), ('k2', 9, 'beta')")
+con.commit()
+con.close()
+"#,
+        )
+        .arg(&sqlite_src)
+        .status()?;
+    assert!(py_status.success(), "python3 sqlite3 fixture generation failed");
+
+    let imported_path = dir.path().join("imported.hpqldb");
+    let imported = Database::builder().unencrypted().open(&imported_path)?;
+    imported.import_sqlite_native(&sqlite_src, &hpql_embedded::SqliteImportOptions::default())?;
+    let r1 = imported.query_sql("SELECT id, a, v, label FROM t_gen ORDER BY id", &params! {})?;
+    assert_eq!(r1.len(), 2);
+    assert_eq!(r1.get(0).unwrap().get::<i64>("a")?, 10);
+    assert_eq!(r1.get(0).unwrap().get::<i64>("v")?, 20);
+    assert_eq!(r1.get(0).unwrap().get::<String>("label")?, "first");
+    assert_eq!(r1.get(1).unwrap().get::<i64>("a")?, 25);
+    assert_eq!(r1.get(1).unwrap().get::<i64>("v")?, 50);
+    assert_eq!(r1.get(1).unwrap().get::<String>("label")?, "second");
+
+    let r2 = imported.query_sql("SELECT k, x, vx, tag FROM wr_gen ORDER BY k", &params! {})?;
+    assert_eq!(r2.len(), 2);
+    assert_eq!(r2.get(0).unwrap().get::<i64>("x")?, 7);
+    assert_eq!(r2.get(0).unwrap().get::<i64>("vx")?, 8);
+    assert_eq!(r2.get(0).unwrap().get::<String>("tag")?, "alpha");
+    assert_eq!(r2.get(1).unwrap().get::<i64>("x")?, 9);
+    assert_eq!(r2.get(1).unwrap().get::<i64>("vx")?, 10);
+    assert_eq!(r2.get(1).unwrap().get::<String>("tag")?, "beta");
 
     Ok(())
 }

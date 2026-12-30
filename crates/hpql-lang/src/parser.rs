@@ -788,6 +788,13 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let without_rowid = if self.eat_kw("WITHOUT") {
+            self.expect_kw("ROWID")?;
+            true
+        } else {
+            false
+        };
+
         Ok(Statement::CreateTable {
             table: TableDef {
                 name,
@@ -799,6 +806,7 @@ impl<'a> Parser<'a> {
                 ttl_column,
                 triggers: Vec::new(),
                 check_constraints,
+                without_rowid,
             },
             if_not_exists,
         })
@@ -890,6 +898,7 @@ impl<'a> Parser<'a> {
         let mut foreign_key = None;
         let mut default_value = None;
         let mut generated = None;
+        let mut collate_nocase = false;
 
         loop {
             let constraint_name = if self.eat_kw("CONSTRAINT") {
@@ -906,6 +915,17 @@ impl<'a> Parser<'a> {
                 unique = true;
             } else if self.eat_kw("HIDDEN") {
                 hidden = true;
+            } else if self.eat_kw("COLLATE") {
+                let cname = self.expect_ident()?;
+                if cname.eq_ignore_ascii_case("NOCASE") {
+                    collate_nocase = true;
+                } else if cname.eq_ignore_ascii_case("BINARY") {
+                    collate_nocase = false;
+                } else {
+                    return Err(self.err(format!(
+                        "unsupported collation `{cname}` (supported: NOCASE, BINARY)"
+                    )));
+                }
             } else if self.eat_kw("DEFAULT") {
                 if default_value.is_some() {
                     return Err(self.err("duplicate DEFAULT"));
@@ -963,6 +983,7 @@ impl<'a> Parser<'a> {
             foreign_key,
             default_value,
             generated,
+            collate_nocase,
         })
     }
 
@@ -2857,7 +2878,15 @@ impl<'a> Parser<'a> {
             return self.parse_unary_minus();
         }
         if self.eat_kind(&TokenKind::Plus) {
-            return self.nested(Self::parse_primary);
+            let inner = self.nested(Self::parse_primary)?;
+            return Ok(match inner {
+                Expr::Int(_) | Expr::Float(_) => inner,
+                other => Expr::FuncCall {
+                    name: "unary_plus".into(),
+                    distinct: false,
+                    args: vec![other],
+                },
+            });
         }
         if self.eat_kw("TRUE") {
             return Ok(Expr::Bool(true));
@@ -2989,19 +3018,19 @@ impl<'a> Parser<'a> {
         }
         let order_by = self.parse_order_by()?;
         let separator = if self.eat_kw("SEPARATOR") {
-            let sep = self.parse_expr()?;
-            if !matches!(sep, Expr::Param(_) | Expr::Str(_)) {
-                return Err(self.err("expected a string or parameter after SEPARATOR"));
-            }
-            sep
+            self.parse_expr()?
         } else {
             Expr::Str(",".into())
         };
         self.expect_kind(&TokenKind::RParen)?;
-        let value = Expr::FuncCall {
-            name: "concat".into(),
-            distinct: false,
-            args,
+        let value = if args.len() == 1 {
+            args.into_iter().next().expect("single arg")
+        } else {
+            Expr::FuncCall {
+                name: "concat".into(),
+                distinct: false,
+                args,
+            }
         };
         let gc = Expr::GroupConcat(Box::new(crate::ast::GroupConcat {
             distinct,

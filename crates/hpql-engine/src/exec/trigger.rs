@@ -32,6 +32,12 @@ fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<V
         return Ok(row.get(&real.name).cloned().unwrap_or(Value::Null));
     }
     if is_rowid_alias(col_name) {
+        if tbl.without_rowid {
+            return Err(HpqlError::Storage(format!(
+                "no such column `{col_name}` on WITHOUT ROWID table `{}`",
+                tbl.name
+            )));
+        }
         if let Some(h) = tbl.hidden_rowid_col() {
             return match row.get(&h.name) {
                 Some(v) if !matches!(v, Value::Null) => Ok(v.clone()),
@@ -283,7 +289,7 @@ fn validate_trigger_refs_expr(
                         .columns
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(&col.name))
-                    && !is_rowid_alias(&col.name)
+                    && (tbl.without_rowid || !is_rowid_alias(&col.name))
                 {
                     return Err(HpqlError::Storage(format!(
                         "trigger `{trigger_name}` references unknown column `{q}.{}` on `{}`",

@@ -31,6 +31,8 @@ function importSqliteNative(sqlitePath, targetPathOrDb, options = {}) {
   } finally {
     if (ownedTarget) {
       dst.close();
+    } else if (prevDurability !== null && prevDurability !== 'none') {
+      dst.setDurability(prevDurability);
     }
   }
 }
@@ -63,6 +65,8 @@ async function importSqliteNativeAsync(sqlitePath, targetPathOrDb, options = {})
   } finally {
     if (ownedTarget) {
       dst.close();
+    } else if (prevDurability !== null && prevDurability !== 'none') {
+      dst.setDurability(prevDurability);
     }
   }
 }

@@ -539,6 +539,9 @@ fn derive_string_prefix_bounds(
             }
         }
         BinOp::Like => {
+            if crate::eval::is_sqlite_mode() {
+                return;
+            }
             let wildcard_pos = pat.find(['%', '_']);
             let prefix = match wildcard_pos {
                 None => {

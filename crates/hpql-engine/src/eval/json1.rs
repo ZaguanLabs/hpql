@@ -125,6 +125,8 @@ pub(super) fn evaluate(op: &str, args: &[Value]) -> Result<Value, HpqlError> {
         "json" => eval_json(args),
         "json_valid" => eval_json_valid(args),
         "json_extract" => eval_json_extract(args),
+        "json_arrow" => eval_json_arrow(args, true),
+        "json_arrow_text" => eval_json_arrow(args, false),
         "json_type" => eval_json_type(args),
         "json_array_length" => eval_json_array_length(args),
         "json_object" => eval_json_object(args),
@@ -283,7 +285,77 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
             let valid = serde_json::from_str::<JsonValue>(s).is_ok();
             Ok(Value::I64(i64::from(valid)))
         }
+        Value::I32(_) | Value::I64(_) | Value::Bool(_) if super::is_sqlite_mode() => {
+            Ok(Value::I64(1))
+        }
+        Value::F64(f) if super::is_sqlite_mode() => Ok(Value::I64(i64::from(f.is_finite()))),
+        Value::Bytes(b) if super::is_sqlite_mode() => {
+            charge(b.len(), 1 + b.len() / 64)?;
+            let valid = std::str::from_utf8(b)
+                .is_ok_and(|s| serde_json::from_str::<JsonValue>(s).is_ok());
+            Ok(Value::I64(i64::from(valid)))
+        }
         _ => Ok(Value::I64(0)),
+    }
+}
+
+fn eval_json_arrow(args: &[Value], return_json: bool) -> Result<Value, HpqlError> {
+    let [doc_val, path_val] = args else {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "JSON arrow operator expects 2 arguments".to_owned(),
+        });
+    };
+    let Some(doc) = parse_json_input(doc_val)? else {
+        return Ok(Value::Null);
+    };
+    let segs = match path_val {
+        Value::Null => return Ok(Value::Null),
+        Value::I64(i) => {
+            if *i >= 0 {
+                vec![PathSeg::Index(usize::try_from(*i).unwrap_or(usize::MAX))]
+            } else if let Some(abs) = i.checked_neg().and_then(|n| usize::try_from(n).ok()) {
+                vec![PathSeg::FromEnd(abs)]
+            } else {
+                return Ok(Value::Null);
+            }
+        }
+        Value::I32(i) => {
+            let n = i64::from(*i);
+            if n >= 0 {
+                vec![PathSeg::Index(usize::try_from(n).unwrap_or(usize::MAX))]
+            } else {
+                vec![PathSeg::FromEnd(usize::try_from(-n).unwrap_or(usize::MAX))]
+            }
+        }
+        Value::Bool(b) if super::is_sqlite_mode() => {
+            vec![PathSeg::Index(usize::from(*b))]
+        }
+        Value::Str(s) | Value::Json(s) => {
+            if s.starts_with('$') {
+                parse_path(s)?
+            } else {
+                vec![PathSeg::Field(s.clone())]
+            }
+        }
+        other => {
+            let text = super::strings::value_to_text(other)?;
+            if text.starts_with('$') {
+                parse_path(&text)?
+            } else {
+                vec![PathSeg::Field(text)]
+            }
+        }
+    };
+    match lookup_path(&doc, &segs) {
+        Some(found) => {
+            if return_json {
+                serialize_json_value(found)
+            } else {
+                json_to_hpql_value(found)
+            }
+        }
+        None => Ok(Value::Null),
     }
 }
 
@@ -971,7 +1043,11 @@ fn json_type_name(v: &JsonValue) -> &'static str {
 fn json_to_hpql_value(v: &JsonValue) -> Result<Value, HpqlError> {
     match v {
         JsonValue::Null => Ok(Value::Null),
-        JsonValue::Bool(b) => Ok(Value::Bool(*b)),
+        JsonValue::Bool(b) => Ok(if super::is_sqlite_mode() {
+            Value::I64(i64::from(*b))
+        } else {
+            Value::Bool(*b)
+        }),
         JsonValue::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(Value::I64(i))
@@ -996,7 +1072,11 @@ fn json_to_hpql_value(v: &JsonValue) -> Result<Value, HpqlError> {
 pub(crate) fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
     match v {
         Value::Null => Ok(JsonValue::Null),
-        Value::Bool(b) => Ok(JsonValue::Bool(*b)),
+        Value::Bool(b) => Ok(if super::is_sqlite_mode() {
+            JsonValue::Number(u8::from(*b).into())
+        } else {
+            JsonValue::Bool(*b)
+        }),
         Value::I32(n) => Ok(JsonValue::Number((*n).into())),
         Value::I64(n) => Ok(JsonValue::Number((*n).into())),
         Value::F64(f) => Ok(Number::from_f64(*f).map_or(JsonValue::Null, JsonValue::Number)),

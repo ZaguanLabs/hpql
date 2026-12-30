@@ -300,6 +300,7 @@ fn apply_modifier(mut utc: UtcTime, raw_mod: &str, subsec: &mut bool) -> Option<
         "month" | "months" => {
             #[allow(clippy::cast_possible_truncation)]
             let whole = val.trunc() as i64;
+            let frac_days = (val - val.trunc()) * 30.0;
             let (year, mo, day, hour, min, sec, us) = utc.decompose();
             let total_months = year * 12 + (i64::from(mo) - 1) + whole;
             let ny = total_months.div_euclid(12);
@@ -312,11 +313,16 @@ fn apply_modifier(mut utc: UtcTime, raw_mod: &str, subsec: &mut bool) -> Option<
             };
             let mut out = UtcTime::from_parts(ny, nmo, day.min(max_d), hour, min, sec, us);
             out.secs = out.secs.saturating_add(extra_days * SECS_PER_DAY);
-            Some(out)
+            if frac_days == 0.0 {
+                Some(out)
+            } else {
+                UtcTime::from_unix_secs_f64(out.to_unix_f64() + frac_days * 86_400.0)
+            }
         }
         "year" | "years" => {
             #[allow(clippy::cast_possible_truncation)]
             let whole = val.trunc() as i64;
+            let frac_days = (val - val.trunc()) * 365.0;
             let (year, mo, day, hour, min, sec, us) = utc.decompose();
             let ny = year + whole;
             let max_d = days_in_month(ny, mo);
@@ -327,7 +333,11 @@ fn apply_modifier(mut utc: UtcTime, raw_mod: &str, subsec: &mut bool) -> Option<
             };
             let mut out = UtcTime::from_parts(ny, mo, day.min(max_d), hour, min, sec, us);
             out.secs = out.secs.saturating_add(extra_days * SECS_PER_DAY);
-            Some(out)
+            if frac_days == 0.0 {
+                Some(out)
+            } else {
+                UtcTime::from_unix_secs_f64(out.to_unix_f64() + frac_days * 86_400.0)
+            }
         }
         _ => None,
     }
@@ -417,8 +427,9 @@ fn resolve_datetime(args: &[Value]) -> Result<Option<(UtcTime, bool)>, HpqlError
     Ok(Some((t, subsec)))
 }
 
-fn format_strftime(fmt: &str, t: UtcTime) -> Result<String, HpqlError> {
-    let (y, mo, d, h, min, sec, us) = t.decompose();
+#[allow(clippy::too_many_lines)]
+fn format_strftime(fmt: &str, utc: UtcTime) -> Result<String, HpqlError> {
+    let (year, mo, day, hour, min, sec, us) = utc.decompose();
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut chars = fmt.chars();
     while let Some(ch) = chars.next() {
@@ -429,16 +440,16 @@ fn format_strftime(fmt: &str, t: UtcTime) -> Result<String, HpqlError> {
         match chars.next() {
             Some('%') | None => out.push('%'),
             Some('Y') => {
-                let _ = write!(out, "{y:04}");
+                let _ = write!(out, "{year:04}");
             }
             Some('m') => {
                 let _ = write!(out, "{mo:02}");
             }
             Some('d') => {
-                let _ = write!(out, "{d:02}");
+                let _ = write!(out, "{day:02}");
             }
             Some('H') => {
-                let _ = write!(out, "{h:02}");
+                let _ = write!(out, "{hour:02}");
             }
             Some('M') => {
                 let _ = write!(out, "{min:02}");
@@ -447,26 +458,70 @@ fn format_strftime(fmt: &str, t: UtcTime) -> Result<String, HpqlError> {
                 let _ = write!(out, "{sec:02}");
             }
             Some('s') => {
-                let _ = write!(out, "{}", t.secs);
+                let _ = write!(out, "{}", utc.secs);
             }
             Some('f') => {
                 let ms = us / 1_000;
                 let _ = write!(out, "{sec:02}.{ms:03}");
             }
             Some('w') => {
-                let _ = write!(out, "{}", t.weekday());
+                let _ = write!(out, "{}", utc.weekday());
             }
             Some('j') => {
-                let _ = write!(out, "{:03}", t.day_of_year());
+                let _ = write!(out, "{:03}", utc.day_of_year());
             }
             Some('J') => {
-                let _ = write!(out, "{:.10}", t.to_julian_day());
+                let _ = write!(out, "{:.10}", utc.to_julian_day());
             }
             Some('W') => {
-                let doy = t.day_of_year();
-                let dow_mon = (t.weekday() + 6) % 7; // 0=Mon..6=Sun
+                let doy = utc.day_of_year();
+                let dow_mon = (utc.weekday() + 6) % 7; // 0=Mon..6=Sun
                 let week = (doy + 6 - dow_mon) / 7;
                 let _ = write!(out, "{week:02}");
+            }
+            Some('U') => {
+                let doy = utc.day_of_year();
+                let week = (doy + 6 - utc.weekday()) / 7;
+                let _ = write!(out, "{week:02}");
+            }
+            Some('u') => {
+                let iso_dow = if utc.weekday() == 0 { 7 } else { utc.weekday() };
+                let _ = write!(out, "{iso_dow}");
+            }
+            Some('F') => {
+                let _ = write!(out, "{year:04}-{mo:02}-{day:02}");
+            }
+            Some('T') => {
+                let _ = write!(out, "{hour:02}:{min:02}:{sec:02}");
+            }
+            Some('R') => {
+                let _ = write!(out, "{hour:02}:{min:02}");
+            }
+            Some('e') => {
+                let _ = write!(out, "{day:2}");
+            }
+            Some('k') => {
+                let _ = write!(out, "{hour:2}");
+            }
+            Some('I') => {
+                let h12 = match hour % 12 {
+                    0 => 12,
+                    rem => rem,
+                };
+                let _ = write!(out, "{h12:02}");
+            }
+            Some('l') => {
+                let h12 = match hour % 12 {
+                    0 => 12,
+                    rem => rem,
+                };
+                let _ = write!(out, "{h12:2}");
+            }
+            Some('p') => {
+                out.push_str(if hour < 12 { "AM" } else { "PM" });
+            }
+            Some('P') => {
+                out.push_str(if hour < 12 { "am" } else { "pm" });
             }
             Some(other) => {
                 out.push('%');
@@ -517,11 +572,13 @@ pub(crate) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             None => Value::Null,
         }),
         "time" => Ok(match resolve_datetime(values)? {
-            Some((t, _)) => Value::Str(format_strftime("%H:%M:%S", t)?),
+            Some((t, true)) => Value::Str(format_strftime("%H:%M:%f", t)?),
+            Some((t, false)) => Value::Str(format_strftime("%H:%M:%S", t)?),
             None => Value::Null,
         }),
         "datetime" => Ok(match resolve_datetime(values)? {
-            Some((t, _)) => Value::Str(format_strftime("%Y-%m-%d %H:%M:%S", t)?),
+            Some((t, true)) => Value::Str(format_strftime("%Y-%m-%d %H:%M:%f", t)?),
+            Some((t, false)) => Value::Str(format_strftime("%Y-%m-%d %H:%M:%S", t)?),
             None => Value::Null,
         }),
         _ => Err(HpqlError::Syntax {

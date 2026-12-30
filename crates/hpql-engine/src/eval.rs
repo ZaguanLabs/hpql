@@ -6,6 +6,7 @@ pub(crate) mod datetime;
 mod json1;
 pub mod jsonb;
 mod strings;
+pub(crate) use strings::value_to_text;
 
 pub(crate) use json1::{
     CompiledJsonPath, RowJsonCache, ScopedJsonCacheGuard, compile_json_path, extract_from_parsed,
@@ -71,6 +72,29 @@ pub(crate) fn strip_raise_prefix(err: HpqlError) -> HpqlError {
 
 thread_local! {
     static SESSION_DML_STATE: Cell<(u64, i64, u64, bool)> = const { Cell::new((0, 0, 0, false)) };
+    static FOREIGN_KEYS_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Scoped RAII guard controlling whether foreign key checks/cascades run for the active statement.
+pub(crate) struct ScopedFkGuard {
+    prev: bool,
+}
+
+impl ScopedFkGuard {
+    pub(crate) fn enter(enabled: bool) -> Self {
+        let prev = FOREIGN_KEYS_ENABLED.replace(enabled);
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedFkGuard {
+    fn drop(&mut self) {
+        FOREIGN_KEYS_ENABLED.set(self.prev);
+    }
+}
+
+pub(crate) fn foreign_keys_enabled() -> bool {
+    FOREIGN_KEYS_ENABLED.get()
 }
 
 /// Scoped RAII guard exposing a session's `changes()`, `last_insert_rowid()`,
@@ -178,6 +202,135 @@ pub(crate) fn parse_sqlite_numeric_str(input: &str) -> Option<Value> {
     Some(Value::F64(float_val))
 }
 
+/// Canonical `SQLite` text representation of a numeric [`Value`] (`1.0` -> `"1.0"`,
+/// `-0.0` -> `"0.0"`, `1` -> `"1"`).
+pub(crate) fn sqlite_num_to_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_owned()),
+        Value::I32(n) => Some(n.to_string()),
+        Value::I64(n) => Some(n.to_string()),
+        Value::F64(f) => Some(format_sqlite_f64(*f)),
+        Value::Decimal { .. } => strings::value_to_text(v).ok(),
+        _ => None,
+    }
+}
+
+/// Formats an `f64` using `SQLite` `CAST(real AS TEXT)` conventions (`-0.0` -> `"0.0"`,
+/// exact integer values get `.0`, e.g. `1.0` -> `"1.0"`).
+pub(crate) fn format_sqlite_f64(f: f64) -> String {
+    if f == 0.0 {
+        return "0.0".to_owned();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-Inf".to_owned()
+        } else {
+            "Inf".to_owned()
+        };
+    }
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    let abs = f.abs();
+    if !(1e-4..1e15).contains(&abs) {
+        let s = format!("{f:.14e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let trimmed_mant = if let Some((int_p, frac_p)) = mant.split_once('.') {
+                let ftrim = frac_p.trim_end_matches('0');
+                if ftrim.is_empty() {
+                    format!("{int_p}.0")
+                } else {
+                    format!("{int_p}.{ftrim}")
+                }
+            } else {
+                mant.to_owned()
+            };
+            let exp_val: i32 = exp.parse().unwrap_or(0);
+            let sign = if exp_val < 0 { "-" } else { "+" };
+            return format!("{trimmed_mant}e{sign}{:02}", exp_val.abs());
+        }
+    }
+    let s = format!("{f}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
+/// Exact probe coercion result for PK / secondary index equality & `IN` lookups.
+pub(crate) enum EqProbe {
+    /// Value coerced cleanly to the column's exact storage type.
+    Match(Value),
+    /// No stored row in this column can ever equal the probe (e.g. `1.5` vs `INTEGER`,
+    /// or `2^53 + 1` vs `F64`).
+    Impossible,
+    /// Value could not be coerced cleanly (non-numeric cross-type fallback).
+    Passthrough(Value),
+}
+
+/// Coerces an equality / `IN` lookup probe against `col_type` without losing precision or
+/// emitting mismatched key-type tags (`0x04` F64 vs `0x03` I64).
+pub(crate) fn coerce_exact_eq_probe(
+    val: &Value,
+    col_type: &ColumnType,
+    nullable: bool,
+    col_name: &str,
+) -> EqProbe {
+    if matches!(val, Value::Null) {
+        return EqProbe::Impossible;
+    }
+    let candidate = apply_sqlite_numeric_affinity(val, col_type).unwrap_or_else(|| val.clone());
+    if is_sqlite_mode()
+        && matches!(
+            col_type,
+            ColumnType::Str { .. }
+                | ColumnType::Char(_)
+                | ColumnType::MediumText
+                | ColumnType::LongText
+        )
+        && is_numeric_value(&candidate)
+        && let Some(text) = sqlite_num_to_text(&candidate)
+    {
+        return match coerce_value(Value::Str(text), col_type, nullable, col_name) {
+            Ok(v) => EqProbe::Match(v),
+            Err(_) => EqProbe::Impossible,
+        };
+    }
+    match (col_type, &candidate) {
+        (
+            ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
+            Value::F64(f),
+        ) => {
+            if !f.is_finite()
+                || f.fract() != 0.0
+                || *f < -9_223_372_036_854_775_808.0
+                || *f >= 9_223_372_036_854_775_808.0
+            {
+                return EqProbe::Impossible;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let n = *f as i64;
+            match coerce_value(Value::I64(n), col_type, nullable, col_name) {
+                Ok(v) => EqProbe::Match(v),
+                Err(_) => EqProbe::Impossible,
+            }
+        }
+        (ColumnType::F64, Value::I64(n)) => {
+            #[allow(clippy::cast_precision_loss)]
+            let f = *n as f64;
+            if compare_decimal_f64(i128::from(*n), 0, f) != Ordering::Equal {
+                return EqProbe::Impossible;
+            }
+            EqProbe::Match(Value::F64(f))
+        }
+        _ => match coerce_value(candidate, col_type, nullable, col_name) {
+            Ok(v) => EqProbe::Match(v),
+            Err(_) => EqProbe::Passthrough(val.clone()),
+        },
+    }
+}
+
 /// Applies `SQLite` `INTEGER`/`REAL`/`NUMERIC` column affinity to a string comparison probe
 /// when `SQLite` compatibility mode is active.
 pub(crate) fn apply_sqlite_numeric_affinity(val: &Value, col_type: &ColumnType) -> Option<Value> {
@@ -203,14 +356,55 @@ pub(crate) fn apply_sqlite_numeric_affinity(val: &Value, col_type: &ColumnType) 
     }
 }
 
-/// Returns `true` when an expression carries `SQLite` column/CAST numeric affinity.
+/// Parses a leading `SQLite` numeric prefix (`cast_real` rules) for truthiness and `SUM`/`AVG`
+/// string coercion. Non-numeric text yields `0.0`.
+pub(crate) fn parse_sqlite_leading_f64(raw: &str) -> f64 {
+    let s = raw.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    if !has_digit {
+        return 0.0;
+    }
+    s[..i].parse::<f64>().unwrap_or(0.0)
+}
+
+/// Returns `true` when an expression carries `SQLite` column/CAST affinity.
 pub(crate) fn expr_has_col_affinity(expr: &Expr) -> bool {
     match expr {
         Expr::Col(_) => true,
         Expr::Collate { expr, .. } => expr_has_col_affinity(expr),
         Expr::FuncCall { name, .. } => matches!(
             name.to_ascii_lowercase().as_str(),
-            "cast_signed" | "cast_int" | "cast_real" | "cast_numeric"
+            "cast_signed" | "cast_int" | "cast_real" | "cast_numeric" | "cast_text"
         ),
         _ => false,
     }
@@ -236,6 +430,22 @@ pub(crate) fn sqlite_affinity_values_equal(
             && let Some(coerced) = parse_sqlite_numeric_str(s)
         {
             return values_equal(&coerced, r);
+        }
+        if left_is_col
+            && !right_is_col
+            && matches!(l, Value::Str(_) | Value::Json(_))
+            && is_numeric_value(r)
+            && let Some(text) = sqlite_num_to_text(r)
+        {
+            return values_equal(l, &Value::Str(text));
+        }
+        if right_is_col
+            && !left_is_col
+            && matches!(r, Value::Str(_) | Value::Json(_))
+            && is_numeric_value(l)
+            && let Some(text) = sqlite_num_to_text(l)
+        {
+            return values_equal(&Value::Str(text), r);
         }
     }
     values_equal(l, r)
@@ -274,6 +484,22 @@ pub(crate) fn sqlite_affinity_cmp_values(
             && let Some(coerced) = parse_sqlite_numeric_str(s)
         {
             return eval_binary_values(&coerced, op, r);
+        }
+        if left_is_col
+            && !right_is_col
+            && matches!(l, Value::Str(_) | Value::Json(_))
+            && is_numeric_value(r)
+            && let Some(text) = sqlite_num_to_text(r)
+        {
+            return eval_binary_values(l, op, &Value::Str(text));
+        }
+        if right_is_col
+            && !left_is_col
+            && matches!(r, Value::Str(_) | Value::Json(_))
+            && is_numeric_value(l)
+            && let Some(text) = sqlite_num_to_text(l)
+        {
+            return eval_binary_values(&Value::Str(text), op, r);
         }
     }
     eval_binary_values(l, op, r)
@@ -435,6 +661,11 @@ pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
             if let Some(v) = map.get(&format!("{q}.{}", hpql_core::HIDDEN_ROWID_COLUMN)) {
                 return v.clone();
             }
+            if !col.name.eq_ignore_ascii_case("rowid")
+                && let Some(v) = map.get(&format!("{q}.__hpql_rowid_alias"))
+            {
+                return v.clone();
+            }
             if let Some(v) = map.get(&format!("{q}.rowid")) {
                 return v.clone();
             }
@@ -450,6 +681,11 @@ pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
     }
     if hpql_core::is_rowid_alias(&col.name) {
         if let Some(v) = map.get(hpql_core::HIDDEN_ROWID_COLUMN) {
+            return v.clone();
+        }
+        if !col.name.eq_ignore_ascii_case("rowid")
+            && let Some(v) = map.get("__hpql_rowid_alias")
+        {
             return v.clone();
         }
         if let Some(v) = map.get("rowid") {
@@ -504,7 +740,11 @@ where
         if matches!(rhs, Value::Null) {
             saw_null = true;
         } else {
-            let eq = if nocase {
+            let item_nocase = nocase || expr_collation(item).unwrap_or(false);
+            let eq = if item_nocase
+                && matches!(lhs, Value::Str(_))
+                && matches!(rhs, Value::Str(_))
+            {
                 values_equal_nocase(lhs, &rhs)?
             } else {
                 sqlite_affinity_values_equal(lhs, lhs_is_col, &rhs, expr_has_col_affinity(item))
@@ -531,6 +771,9 @@ pub(crate) fn expr_collation(expr: &Expr) -> Option<bool> {
 pub(crate) fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlError> {
     if let (Value::Str(a), Value::Str(b)) = (l, r) {
         charge(a.len() + b.len(), 1)?;
+        if is_sqlite_mode() {
+            return Ok(a.eq_ignore_ascii_case(b));
+        }
         return Ok(a.to_lowercase() == b.to_lowercase());
     }
     Ok(values_equal(l, r))
@@ -539,6 +782,14 @@ pub(crate) fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlErro
 fn sql_compare_nocase(l: &Value, r: &Value) -> Result<Option<Ordering>, HpqlError> {
     if let (Value::Str(a), Value::Str(b)) = (l, r) {
         charge(a.len() + b.len(), 1)?;
+        if is_sqlite_mode() {
+            return Ok(Some(
+                a.as_bytes()
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase)),
+            ));
+        }
         return Ok(Some(a.to_lowercase().cmp(&b.to_lowercase())));
     }
     Ok(sql_compare_values(l, r))
@@ -580,6 +831,17 @@ where
 
     let l = eval(left)?;
     let r = eval(right)?;
+    if is_sqlite_mode()
+        && matches!(op, BinOp::Is | BinOp::IsNot)
+        && let Expr::Bool(expected) = right
+    {
+        let matched = as_tribool(&l) == Some(*expected);
+        return Ok(Value::Bool(if op == BinOp::Is {
+            matched
+        } else {
+            !matched
+        }));
+    }
     let nocase = expr_collation(left)
         .or_else(|| expr_collation(right))
         .unwrap_or(false);
@@ -597,6 +859,9 @@ where
                 | BinOp::Gt
                 | BinOp::GtEq
         )
+        && !(is_sqlite_mode()
+            && ((left_is_col && is_numeric_value(&l) && matches!(r, Value::Str(_)))
+                || (right_is_col && is_numeric_value(&r) && matches!(l, Value::Str(_)))))
     {
         return eval_binary_values_nocase(&l, op, &r);
     }
@@ -701,18 +966,42 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             }
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::Like => match (l, r) {
-            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, false)?)),
-            _ => Ok(Value::Bool(false)),
-        },
+        BinOp::Like => {
+            if is_sqlite_mode() {
+                let hay = strings::value_to_text(l)?;
+                let pat = strings::value_to_text(r)?;
+                Ok(Value::Bool(checked_like_mode(
+                    &hay,
+                    &pat,
+                    LikeCase::AsciiInsensitive,
+                )?))
+            } else {
+                match (l, r) {
+                    (Value::Str(hay), Value::Str(pat)) => {
+                        Ok(Value::Bool(checked_like(hay, pat, false)?))
+                    }
+                    _ => Ok(Value::Bool(false)),
+                }
+            }
+        }
         BinOp::ILike => match (l, r) {
             (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
             _ => Ok(Value::Bool(false)),
         },
-        BinOp::Glob => match (l, r) {
-            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(strings::checked_glob(hay, pat)?)),
-            _ => Ok(Value::Bool(false)),
-        },
+        BinOp::Glob => {
+            if is_sqlite_mode() {
+                let hay = strings::value_to_text(l)?;
+                let pat = strings::value_to_text(r)?;
+                Ok(Value::Bool(strings::checked_glob(&hay, &pat)?))
+            } else {
+                match (l, r) {
+                    (Value::Str(hay), Value::Str(pat)) => {
+                        Ok(Value::Bool(strings::checked_glob(hay, pat)?))
+                    }
+                    _ => Ok(Value::Bool(false)),
+                }
+            }
+        }
         BinOp::BitAnd => Ok(Value::I64(bit_int(l)? & bit_int(r)?)),
         BinOp::BitOr => Ok(Value::I64(bit_int(l)? | bit_int(r)?)),
         BinOp::Shl => {
@@ -880,6 +1169,16 @@ pub(crate) fn eval_round(
             Value::Null => return Ok(Value::Null),
             Value::I64(n) => n,
             Value::I32(n) => i64::from(n),
+            Value::F64(f) if is_sqlite_mode() => {
+                #[allow(clippy::cast_possible_truncation)]
+                let n = f.trunc() as i64;
+                n
+            }
+            Value::Str(s) if is_sqlite_mode() => {
+                #[allow(clippy::cast_possible_truncation)]
+                let n = parse_sqlite_leading_f64(&s).trunc() as i64;
+                n
+            }
             _ => {
                 return Err(HpqlError::TypeMismatch {
                     expected: "integer precision".into(),
@@ -895,6 +1194,28 @@ pub(crate) fn eval_round(
         }
     };
     let value = evaluate(&args[0])?;
+    if is_sqlite_mode() {
+        let digits = digits.max(0);
+        let f = match value {
+            Value::Null => return Ok(Value::Null),
+            Value::F64(v) => v,
+            #[allow(clippy::cast_precision_loss)]
+            Value::I64(v) => v as f64,
+            Value::I32(v) => f64::from(v),
+            Value::Bool(b) => f64::from(u8::from(b)),
+            Value::Str(ref s) | Value::Json(ref s) => parse_sqlite_leading_f64(s),
+            Value::Bytes(ref b) => parse_sqlite_leading_f64(&String::from_utf8_lossy(b)),
+            other => float_number(&other)?,
+        };
+        let exponent = i32::try_from(digits.clamp(0, 308)).unwrap_or(0);
+        let scale = 10f64.powi(exponent);
+        let scaled = f * scale;
+        if !scaled.is_finite() {
+            return Ok(Value::F64(f));
+        }
+        let result = scaled.round() / scale;
+        return Ok(Value::F64(if result == 0.0 { 0.0 } else { result }));
+    }
     match value {
         Value::Null => Ok(Value::Null),
         Value::F64(v) => {
@@ -929,20 +1250,31 @@ fn eval_concat<R: RowLookup + Copy>(
             message: "concat() expects at least one argument".into(),
         });
     }
+    let sqlite_mode = is_sqlite_mode();
     let mut out = String::new();
     for arg in args {
-        let part = match eval_expr_with_lookup(arg, row, params)? {
-            Value::Null => return Ok(Value::Null),
-            Value::Str(s) => s,
-            Value::Bool(v) => u8::from(v).to_string(),
-            Value::I32(v) => v.to_string(),
-            Value::I64(v) => v.to_string(),
-            Value::F64(v) => v.to_string(),
-            _ => {
-                return Err(HpqlError::TypeMismatch {
-                    expected: "string or number".into(),
-                    actual: "unsupported concat() operand".into(),
-                });
+        let val = eval_expr_with_lookup(arg, row, params)?;
+        if matches!(val, Value::Null) {
+            if sqlite_mode {
+                continue;
+            }
+            return Ok(Value::Null);
+        }
+        let part = if sqlite_mode {
+            strings::value_to_text(&val)?
+        } else {
+            match val {
+                Value::Str(s) => s,
+                Value::Bool(v) => u8::from(v).to_string(),
+                Value::I32(v) => v.to_string(),
+                Value::I64(v) => v.to_string(),
+                Value::F64(v) => v.to_string(),
+                _ => {
+                    return Err(HpqlError::TypeMismatch {
+                        expected: "string or number".into(),
+                        actual: "unsupported concat() operand".into(),
+                    });
+                }
             }
         };
         charge(part.len(), 1)?;
@@ -992,23 +1324,34 @@ fn eval_between<R: RowLookup + Copy>(
         });
     };
     let lhs_is_col = expr_has_col_affinity(expr);
+    let lhs_coll = expr_collation(expr);
     let value = eval_expr_with_lookup(expr, row, params)?;
     let lo_val = eval_expr_with_lookup(lower, row, params)?;
     let hi_val = eval_expr_with_lookup(upper, row, params)?;
-    let low = sqlite_affinity_cmp_values(
-        &value,
-        lhs_is_col,
-        BinOp::GtEq,
-        &lo_val,
-        expr_has_col_affinity(lower),
-    )?;
-    let high = sqlite_affinity_cmp_values(
-        &value,
-        lhs_is_col,
-        BinOp::LtEq,
-        &hi_val,
-        expr_has_col_affinity(upper),
-    )?;
+    let low_nocase = lhs_coll.or_else(|| expr_collation(lower)).unwrap_or(false);
+    let high_nocase = lhs_coll.or_else(|| expr_collation(upper)).unwrap_or(false);
+    let low = if low_nocase && matches!(value, Value::Str(_)) && matches!(lo_val, Value::Str(_)) {
+        eval_binary_values_nocase(&value, BinOp::GtEq, &lo_val)?
+    } else {
+        sqlite_affinity_cmp_values(
+            &value,
+            lhs_is_col,
+            BinOp::GtEq,
+            &lo_val,
+            expr_has_col_affinity(lower),
+        )?
+    };
+    let high = if high_nocase && matches!(value, Value::Str(_)) && matches!(hi_val, Value::Str(_)) {
+        eval_binary_values_nocase(&value, BinOp::LtEq, &hi_val)?
+    } else {
+        sqlite_affinity_cmp_values(
+            &value,
+            lhs_is_col,
+            BinOp::LtEq,
+            &hi_val,
+            expr_has_col_affinity(upper),
+        )?
+    };
     Ok(match (low, high) {
         (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
         (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
@@ -1093,6 +1436,15 @@ fn eval_func<R: RowLookup + Copy>(
         op @ ("if" | "iif" | "if_eq_else_value" | "if_lt_else_value") => {
             eval_conditional(if op == "iif" { "if" } else { op }, args, row, params)
         }
+        "unary_plus" => {
+            let [arg] = args else {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "unary_plus() expects 1 argument".to_owned(),
+                });
+            };
+            eval_expr_with_lookup(arg, row, params)
+        }
         "nullif" => {
             let [a, b] = args else {
                 return Err(HpqlError::Syntax {
@@ -1102,11 +1454,25 @@ fn eval_func<R: RowLookup + Copy>(
             };
             let va = eval_expr_with_lookup(a, row, params)?;
             let vb = eval_expr_with_lookup(b, row, params)?;
-            if !matches!(va, Value::Null) && !matches!(vb, Value::Null) && values_equal(&va, &vb) {
-                Ok(Value::Null)
-            } else {
-                Ok(va)
+            if !matches!(va, Value::Null) && !matches!(vb, Value::Null) {
+                let nocase = expr_collation(a)
+                    .or_else(|| expr_collation(b))
+                    .unwrap_or(false);
+                let eq = if nocase && matches!(va, Value::Str(_)) && matches!(vb, Value::Str(_)) {
+                    values_equal_nocase(&va, &vb)?
+                } else {
+                    sqlite_affinity_values_equal(
+                        &va,
+                        expr_has_col_affinity(a),
+                        &vb,
+                        expr_has_col_affinity(b),
+                    )
+                };
+                if eq {
+                    return Ok(Value::Null);
+                }
             }
+            Ok(va)
         }
         op @ ("julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime") => {
             let values = args
@@ -1115,9 +1481,9 @@ fn eval_func<R: RowLookup + Copy>(
                 .collect::<Result<Vec<_>, _>>()?;
             datetime::evaluate(op, &values)
         }
-        op @ ("json" | "json_valid" | "json_extract" | "json_type" | "json_array_length"
-        | "json_object" | "json_array" | "json_set" | "json_insert" | "json_replace"
-        | "json_remove" | "json_patch" | "json_quote") => {
+        op @ ("json" | "json_valid" | "json_extract" | "json_arrow" | "json_arrow_text"
+        | "json_type" | "json_array_length" | "json_object" | "json_array" | "json_set"
+        | "json_insert" | "json_replace" | "json_remove" | "json_patch" | "json_quote") => {
             let values = args
                 .iter()
                 .map(|arg| eval_expr_with_lookup(arg, row, params))
@@ -1267,6 +1633,8 @@ const KNOWN_SCALAR_FUNCTIONS: &[&str] = &[
     "json",
     "json_array",
     "json_array_length",
+    "json_arrow",
+    "json_arrow_text",
     "json_extract",
     "json_insert",
     "json_object",
@@ -1356,6 +1724,10 @@ fn eval_scalar_min_max<R: RowLookup + Copy>(
     row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
+    let nocase = args
+        .iter()
+        .find_map(expr_collation)
+        .unwrap_or(false);
     let mut best: Option<Value> = None;
     for arg in args {
         let v = eval_expr_with_lookup(arg, row, params)?;
@@ -1365,7 +1737,11 @@ fn eval_scalar_min_max<R: RowLookup + Copy>(
         best = Some(match best {
             None => v,
             Some(curr) => {
-                let ord = compare_values(&v, &curr);
+                let ord = if nocase && matches!((&v, &curr), (Value::Str(_), Value::Str(_))) {
+                    sql_compare_nocase(&v, &curr)?.unwrap_or(Ordering::Equal)
+                } else {
+                    compare_values(&v, &curr)
+                };
                 let take_new = if is_min {
                     ord == Ordering::Less
                 } else {
@@ -1469,6 +1845,13 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeCase {
+    Sensitive,
+    AsciiInsensitive,
+    UnicodeInsensitive,
+}
+
 /// Wildcard matcher for SQL `LIKE` / `ILIKE` (`%` = any sequence, `_` = any char).
 #[must_use]
 pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
@@ -1476,19 +1859,31 @@ pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool
 }
 
 fn checked_like(text: &str, pattern: &str, case_insensitive: bool) -> Result<bool, HpqlError> {
+    checked_like_mode(
+        text,
+        pattern,
+        if case_insensitive {
+            LikeCase::UnicodeInsensitive
+        } else {
+            LikeCase::Sensitive
+        },
+    )
+}
+
+fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, HpqlError> {
     charge(
-        (text.len() + pattern.len()).saturating_mul(if case_insensitive { 8 } else { 4 }),
+        (text.len() + pattern.len()).saturating_mul(if mode == LikeCase::Sensitive { 4 } else { 8 }),
         0,
     )?;
-    let t: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
+    let t: Vec<char> = match mode {
+        LikeCase::UnicodeInsensitive => text.to_lowercase().chars().collect(),
+        LikeCase::AsciiInsensitive => text.chars().map(|c| c.to_ascii_lowercase()).collect(),
+        LikeCase::Sensitive => text.chars().collect(),
     };
-    let p: Vec<char> = if case_insensitive {
-        pattern.to_lowercase().chars().collect()
-    } else {
-        pattern.chars().collect()
+    let p: Vec<char> = match mode {
+        LikeCase::UnicodeInsensitive => pattern.to_lowercase().chars().collect(),
+        LikeCase::AsciiInsensitive => pattern.chars().map(|c| c.to_ascii_lowercase()).collect(),
+        LikeCase::Sensitive => pattern.chars().collect(),
     };
 
     let (mut text_idx, mut pat_idx) = (0usize, 0usize);
@@ -1520,13 +1915,22 @@ fn checked_like(text: &str, pattern: &str, case_insensitive: bool) -> Result<boo
 
 /// Returns whether a value evaluates to boolean true.
 #[must_use]
-pub const fn is_truthy(v: &Value) -> bool {
+pub fn is_truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
         Value::I64(n) => *n != 0,
         Value::I32(n) => *n != 0,
         Value::F64(f) => *f != 0.0 && !f.is_nan(),
         Value::Decimal { mantissa, .. } => *mantissa != 0,
+        Value::Str(s) | Value::Json(s) if is_sqlite_mode() => {
+            let f = parse_sqlite_leading_f64(s);
+            f != 0.0 && !f.is_nan()
+        }
+        Value::Bytes(b) if is_sqlite_mode() => {
+            let s = String::from_utf8_lossy(b);
+            let f = parse_sqlite_leading_f64(&s);
+            f != 0.0 && !f.is_nan()
+        }
         _ => false,
     }
 }
@@ -1618,7 +2022,34 @@ pub fn sql_compare_values(a: &Value, b: &Value) -> Option<Ordering> {
             .map(|p| p.as_bytes().cmp(u.as_bytes())),
         (Value::Json(a), Value::Str(b)) | (Value::Str(a), Value::Json(b)) => Some(a.cmp(b)),
         _ if value_type_rank(a) == value_type_rank(b) => Some(compare_values(a, b)),
+        _ if is_sqlite_mode() => Some(compare_values_sqlite(a, b)),
         _ => None,
+    }
+}
+
+fn sqlite_type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) | Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. } => 1,
+        Value::Date(_) => 2,
+        Value::Timestamp(_) => 3,
+        Value::Str(_) | Value::Json(_) => 4,
+        Value::Uuid(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::VecF32(_) => 8,
+        Value::NestedRows(_) => 9,
+        _ => 10,
+    }
+}
+
+fn compare_values_sqlite(a: &Value, b: &Value) -> Ordering {
+    let rank_ord = sqlite_type_rank(a).cmp(&sqlite_type_rank(b));
+    if !rank_ord.is_eq() {
+        return rank_ord;
+    }
+    match (a, b) {
+        (Value::Json(x), Value::Str(y)) | (Value::Str(x), Value::Json(y)) => x.cmp(y),
+        _ => compare_values(a, b),
     }
 }
 
@@ -1719,7 +2150,7 @@ fn compare_f64_canonical(x: f64, y: f64) -> Ordering {
     x.partial_cmp(&y).unwrap_or(Ordering::Equal)
 }
 
-fn compare_decimal_f64(m: i128, s: u8, f: f64) -> Ordering {
+pub(crate) fn compare_decimal_f64(m: i128, s: u8, f: f64) -> Ordering {
     if f.is_nan() || f.is_infinite() {
         return if f.is_sign_negative() {
             Ordering::Greater

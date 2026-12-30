@@ -2289,19 +2289,13 @@ fn encode_i64_key_stack(v: i64) -> [u8; 9] {
 fn encode_value_for_key(
     val: &Value,
     expected: &hpql_core::ColumnType,
-) -> Result<Option<Vec<u8>>, HpqlError> {
+) -> Option<Vec<u8>> {
     if value_matches_col_type(val, expected) {
-        return Ok(Some(encode_key_value(val)));
+        return Some(encode_key_value(val));
     }
-    let candidate =
-        crate::eval::apply_sqlite_numeric_affinity(val, expected).unwrap_or_else(|| val.clone());
-    if value_matches_col_type(&candidate, expected) {
-        return Ok(Some(encode_key_value(&candidate)));
-    }
-    match super::coerce_value(candidate, expected, true, "key") {
-        Ok(coerced) => Ok(Some(encode_key_value(&coerced))),
-        Err(HpqlError::TypeMismatch { .. }) => Ok(None),
-        Err(e) => Err(e),
+    match crate::eval::coerce_exact_eq_probe(val, expected, true, "key") {
+        crate::eval::EqProbe::Match(coerced) => Some(encode_key_value(&coerced)),
+        crate::eval::EqProbe::Impossible | crate::eval::EqProbe::Passthrough(_) => None,
     }
 }
 
@@ -2350,12 +2344,13 @@ fn encode_prefix_from_templates(
             encode_index_component(raw, *order, &mut out);
         } else {
             all_exact = false;
-            let candidate = crate::eval::apply_sqlite_numeric_affinity(raw, col_type)
-                .unwrap_or_else(|| raw.clone());
-            match super::coerce_value(candidate, col_type, *nullable, "key") {
-                Ok(coerced) => encode_index_component(&coerced, *order, &mut out),
-                Err(HpqlError::TypeMismatch { .. }) => return Ok(None),
-                Err(e) => return Err(e),
+            match crate::eval::coerce_exact_eq_probe(raw, col_type, *nullable, "key") {
+                crate::eval::EqProbe::Match(coerced) => {
+                    encode_index_component(&coerced, *order, &mut out);
+                }
+                crate::eval::EqProbe::Impossible | crate::eval::EqProbe::Passthrough(_) => {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -2417,7 +2412,7 @@ impl Engine {
         let Ok(tbl) = self.get_table(db, &q.table) else {
             return Ok(None);
         };
-        if tbl.has_virtual_generated_columns() {
+        if tbl.has_virtual_generated_columns() || tbl.columns.iter().any(|c| c.collate_nocase) {
             return Ok(None);
         }
         if tbl.ttl_column.is_some() {
@@ -3036,7 +3031,7 @@ impl Engine {
                             stack_i64 = encode_i64_key_stack(*n);
                             &stack_i64
                         } else {
-                            let Some(encoded) = encode_value_for_key(raw_key, pk_type)? else {
+                            let Some(encoded) = encode_value_for_key(raw_key, pk_type) else {
                                 return Ok(false);
                             };
                             heap_key = encoded;
@@ -3562,7 +3557,7 @@ impl Engine {
                             stack_i64 = encode_i64_key_stack(*n);
                             &stack_i64
                         } else {
-                            let Some(encoded) = encode_value_for_key(raw_key, pk_type)? else {
+                            let Some(encoded) = encode_value_for_key(raw_key, pk_type) else {
                                 return Ok(None);
                             };
                             heap_key = encoded;
@@ -4396,7 +4391,7 @@ impl Engine {
         if let AccessPlan::PkLookup { key_val } = plan {
             let mut rows = Vec::new();
             if !matches!(key_val, Value::Null) && limit != Some(0) && offset == 0 {
-                let Some(pk_bytes) = encode_value_for_key(key_val, &tbl.columns[pk_idx].col_type)?
+                let Some(pk_bytes) = encode_value_for_key(key_val, &tbl.columns[pk_idx].col_type)
                 else {
                     return Ok(None);
                 };
@@ -4882,17 +4877,14 @@ impl Engine {
                 let mut seen = HashSet::with_capacity(key_vals.len());
                 let mut keys = Vec::with_capacity(key_vals.len());
                 for kv in key_vals {
-                    let candidate = crate::eval::apply_sqlite_numeric_affinity(
-                        kv,
-                        &tbl.columns[pk_idx].col_type,
-                    )
-                    .unwrap_or_else(|| kv.clone());
-                    if let Ok(coerced) = super::coerce_value(
-                        candidate,
-                        &tbl.columns[pk_idx].col_type,
-                        false,
-                        &tbl.columns[pk_idx].name,
-                    ) {
+                    if let crate::eval::EqProbe::Match(coerced) =
+                        crate::eval::coerce_exact_eq_probe(
+                            kv,
+                            &tbl.columns[pk_idx].col_type,
+                            false,
+                            &tbl.columns[pk_idx].name,
+                        )
+                    {
                         let k = encode_key_value(&coerced);
                         if seen.insert(k.clone()) {
                             keys.push(k);

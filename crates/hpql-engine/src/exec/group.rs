@@ -96,10 +96,10 @@ impl Hash for DistinctValue {
     }
 }
 
-/// Use the same typed equality as Row and Vec<Value>. The storage key codec
-/// merges some types and concatenates fields, so it cannot represent this key.
-#[derive(PartialEq)]
-struct Key<T>(T);
+/// Deduplication / grouping key. In `SQLite` mode, numeric equivalence classes
+/// (`I32`, `I64`, `Bool`, `F64`, `Decimal`) unify (`1 == 1.0 == -0.0`) just like
+/// [`DistinctValue`]; in native HPQL mode, strict typed equality is preserved.
+struct Key<T>(T, bool);
 
 impl<T: AsRef<[Value]>> Key<T> {
     fn new(values: T) -> Option<Self> {
@@ -109,11 +109,41 @@ impl<T: AsRef<[Value]>> Key<T> {
             .as_ref()
             .iter()
             .all(|v| v.eq(v))
-            .then_some(Self(values))
+            .then_some(Self(values, crate::eval::is_sqlite_mode()))
     }
 }
 
-impl<T: PartialEq> Eq for Key<T> {}
+impl<T: AsRef<[Value]>> PartialEq for Key<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.0.as_ref();
+        let b = other.0.as_ref();
+        if a.len() != b.len() {
+            return false;
+        }
+        if !self.1 {
+            return a == b;
+        }
+        let is_num = |v: &Value| {
+            matches!(
+                v,
+                Value::Bool(_)
+                    | Value::I32(_)
+                    | Value::I64(_)
+                    | Value::F64(_)
+                    | Value::Decimal { .. }
+            )
+        };
+        a.iter().zip(b).all(|(x, y)| {
+            if is_num(x) && is_num(y) {
+                values_equal(x, y)
+            } else {
+                x == y
+            }
+        })
+    }
+}
+
+impl<T: AsRef<[Value]>> Eq for Key<T> {}
 
 impl<T: AsRef<[Value]>> Hash for Key<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -121,7 +151,21 @@ impl<T: AsRef<[Value]>> Hash for Key<T> {
             0_u64.hash(state);
             return;
         }
-        hash_values(self.0.as_ref(), state);
+        if self.1 {
+            let vals = self.0.as_ref();
+            vals.len().hash(state);
+            for v in vals {
+                if let Some(bits) = canonical_numeric_hash_bits(v) {
+                    1_u8.hash(state);
+                    bits.hash(state);
+                } else {
+                    2_u8.hash(state);
+                    hash_values(std::slice::from_ref(v), state);
+                }
+            }
+        } else {
+            hash_values(self.0.as_ref(), state);
+        }
     }
 }
 
@@ -159,11 +203,43 @@ pub(super) fn deduplicate(
     rows: &mut Vec<Row>,
     source: Option<&mut Vec<RowMap>>,
 ) -> Result<(), HpqlError> {
+    deduplicate_with_nocase(rows, source, &[])
+}
+
+pub(super) fn deduplicate_with_nocase(
+    rows: &mut Vec<Row>,
+    source: Option<&mut Vec<RowMap>>,
+    nocase_cols: &[bool],
+) -> Result<(), HpqlError> {
+    let any_nocase = nocase_cols.iter().any(|&b| b);
+    let sqlite_mode = crate::eval::is_sqlite_mode();
     let mut seen = HashSet::new();
     let mut keep = Vec::with_capacity(rows.len());
     for row in rows.iter() {
         charge(1, row.values.len().max(1))?;
-        let unique = Key::new(row.values.as_slice()).is_none_or(|key| seen.insert(key));
+        let unique = if any_nocase {
+            let norm: Vec<Value> = row
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if nocase_cols.get(i).copied().unwrap_or(false)
+                        && let Value::Str(s) = v
+                    {
+                        Value::Str(if sqlite_mode {
+                            s.to_ascii_lowercase()
+                        } else {
+                            s.to_lowercase()
+                        })
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            Key::new(norm).is_none_or(|key| seen.insert(key))
+        } else {
+            Key::new(row.values.clone()).is_none_or(|key| seen.insert(key))
+        };
         if unique {
             charge(48, 0)?;
         }
@@ -402,10 +478,12 @@ fn buckets<'a>(
         return Ok(vec![rows.iter().collect()]);
     }
     if let [single] = columns
+        && !matches!(single, Expr::Collate { nocase: true, .. })
         && let Some(fast_groups) = try_fast_single_col_buckets(rows, single, params)?
     {
         return Ok(fast_groups);
     }
+    let sqlite_mode = crate::eval::is_sqlite_mode();
     let mut positions = HashMap::new();
     let mut groups: Vec<Vec<&RowMap>> = Vec::new();
     for row in rows {
@@ -413,7 +491,16 @@ fn buckets<'a>(
         let values = columns
             .iter()
             .map(|column| {
-                let value = super::eval_expr(column, Some(row), params)?;
+                let mut value = super::eval_expr(column, Some(row), params)?;
+                if matches!(column, Expr::Collate { nocase: true, .. })
+                    && let Value::Str(s) = value
+                {
+                    value = Value::Str(if sqlite_mode {
+                        s.to_ascii_lowercase()
+                    } else {
+                        s.to_lowercase()
+                    });
+                }
                 charge(heap_bytes(&value), 0)?;
                 Ok(value)
             })
@@ -437,6 +524,14 @@ fn order_key(
     bucket: &[&RowMap],
     ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
+    if let Expr::Int(ord) = expr
+        && *ord >= 1
+        && let Ok(idx) = usize::try_from(*ord - 1)
+        && idx < values.len()
+    {
+        charge(heap_bytes(&values[idx]), 0)?;
+        return Ok(values[idx].clone());
+    }
     // Reuse an aggregate already computed for the SELECT list, including aliases.
     for (i, item) in select.iter().enumerate() {
         charge(0, 1)?;
@@ -454,12 +549,20 @@ fn order_key(
     eval_aggregate_expr(expr, bucket, ctx)
 }
 
-// A GROUP BY name may refer to a computed projection, e.g. HOUR(ts) AS label.
-// An actual input column takes precedence over a same-named alias.
+// A GROUP BY term may be a 1-based positional ordinal (`GROUP BY 1`) or a computed
+// projection alias (`HOUR(ts) AS label`). An actual input column takes precedence over
+// a same-named alias.
 fn group_terms<'a>(rows: &[RowMap], q: &'a GetQuery) -> Vec<&'a Expr> {
     q.group_by
         .iter()
         .map(|term| {
+            if let Expr::Int(ord) = term
+                && *ord >= 1
+                && let Ok(idx) = usize::try_from(*ord - 1)
+                && let Some(SelectItem::Expr { expr, .. }) = q.select.get(idx)
+            {
+                return expr;
+            }
             if let Expr::Col(col) = term
                 && col.qualifier.is_none()
                 && !rows.first().is_some_and(|row| row.contains_key(&col.name))
@@ -538,6 +641,13 @@ impl Engine {
                     expr: Expr::Col(c), ..
                 } => c.name.clone(),
                 SelectItem::Expr {
+                    expr: Expr::Collate { expr, .. },
+                    ..
+                } => match expr.as_ref() {
+                    Expr::Col(c) => c.name.clone(),
+                    _ => format!("col_{idx}"),
+                },
+                SelectItem::Expr {
                     expr: Expr::FuncCall { name, .. },
                     ..
                 } => name.to_ascii_lowercase(),
@@ -565,9 +675,75 @@ impl Engine {
             ctes,
             cache: &mut sub_cache,
         };
+        // SQLite bare-column MIN/MAX selection: when SELECT contains a single top-level
+        // MIN(expr) or MAX(expr) aggregate, bare columns evaluate against the row that
+        // attained the minimum/maximum value rather than `bucket[0]`.
+        let sqlite_minmax_target: Option<(bool, &Expr)> = if crate::eval::is_sqlite_mode() {
+            let mut found: Option<(bool, &Expr)> = None;
+            let mut ambiguous = false;
+            for item in &q.select {
+                if let SelectItem::Expr { expr, .. } = item
+                    && let Expr::FuncCall { name, args, .. } = expr
+                    && args.len() == 1
+                    && (name.eq_ignore_ascii_case("MIN") || name.eq_ignore_ascii_case("MAX"))
+                {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some((name.eq_ignore_ascii_case("MIN"), &args[0]));
+                }
+            }
+            if ambiguous { None } else { found }
+        } else {
+            None
+        };
+
         let mut keyed = Vec::new();
         let mut out_rows = Vec::with_capacity(groups.len());
-        for (depth, bucket) in groups {
+        for (depth, mut bucket) in groups {
+            if let Some((is_min, target_arg)) = sqlite_minmax_target
+                && bucket.len() > 1
+            {
+                let nocase = matches!(target_arg, Expr::Collate { nocase: true, .. });
+                let mut best_pos: Option<usize> = None;
+                let mut best_val: Option<Value> = None;
+                for (i, row) in bucket.iter().enumerate() {
+                    let v = ctx.eval_row(target_arg, row)?;
+                    if matches!(v, Value::Null) {
+                        continue;
+                    }
+                    let take = match &best_val {
+                        None => true,
+                        Some(curr) => {
+                            let ord = if nocase
+                                && let (Value::Str(a), Value::Str(b)) = (&v, curr)
+                            {
+                                a.as_bytes()
+                                    .iter()
+                                    .map(u8::to_ascii_lowercase)
+                                    .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
+                            } else {
+                                super::compare_values(&v, curr)
+                            };
+                            if is_min {
+                                ord == std::cmp::Ordering::Less
+                            } else {
+                                ord == std::cmp::Ordering::Greater
+                            }
+                        }
+                    };
+                    if take {
+                        best_val = Some(v);
+                        best_pos = Some(i);
+                    }
+                }
+                if let Some(pos) = best_pos
+                    && pos > 0
+                {
+                    bucket.swap(0, pos);
+                }
+            }
             let mut cached_select: Vec<Option<Value>> = Vec::new();
             if let Some(having_expr) = &q.having
                 && !eval_having_expr_with_select(
@@ -624,7 +800,24 @@ impl Engine {
             out_rows.extend(keyed.into_iter().map(|(_, row)| row));
         }
         if q.distinct {
-            deduplicate(&mut out_rows, None)?;
+            let nocase_cols: Vec<bool> = q
+                .select
+                .iter()
+                .map(|item| {
+                    matches!(
+                        item,
+                        SelectItem::Expr {
+                            expr: Expr::Collate { nocase: true, .. },
+                            ..
+                        }
+                    )
+                })
+                .collect();
+            if nocase_cols.iter().any(|&b| b) {
+                deduplicate_with_nocase(&mut out_rows, None, &nocase_cols)?;
+            } else {
+                deduplicate(&mut out_rows, None)?;
+            }
         }
         let offset = q.offset.unwrap_or_default().min(out_rows.len());
         out_rows.drain(..offset);
@@ -648,11 +841,17 @@ pub(super) fn concatenate(
     bucket: &[&RowMap],
     ctx: &mut AggCtx<'_>,
 ) -> Result<Value, HpqlError> {
-    let Value::Str(separator) = super::eval_expr(&group.separator, None, ctx.params)? else {
-        return Err(HpqlError::TypeMismatch {
-            expected: "string separator".into(),
-            actual: "non-string separator".into(),
-        });
+    let sqlite_mode = crate::eval::is_sqlite_mode();
+    let const_separator = if sqlite_mode {
+        None
+    } else {
+        let Value::Str(separator) = super::eval_expr(&group.separator, None, ctx.params)? else {
+            return Err(HpqlError::TypeMismatch {
+                expected: "string separator".into(),
+                actual: "non-string separator".into(),
+            });
+        };
+        Some(separator)
     };
     let n = bucket.len();
     let order = &group.order_by;
@@ -663,31 +862,46 @@ pub(super) fn concatenate(
     )?;
     let mut parts = Vec::with_capacity(n);
     for row in bucket {
-        let Value::Str(part) = ctx.eval_row(&group.value, row)? else {
+        let val = ctx.eval_row(&group.value, row)?;
+        if matches!(val, Value::Null) {
             continue;
+        }
+        let part = match val {
+            Value::Str(s) | Value::Json(s) => s,
+            other => crate::eval::value_to_text(&other)?,
+        };
+        let row_sep = if sqlite_mode {
+            match ctx.eval_row(&group.separator, row)? {
+                Value::Null => String::new(),
+                Value::Str(s) | Value::Json(s) => s,
+                other => crate::eval::value_to_text(&other)?,
+            }
+        } else {
+            String::new()
         };
         let keys = order
             .iter()
             .map(|item| ctx.eval_row(&item.expr, row))
             .collect::<Result<Vec<_>, _>>()?;
-        parts.push((keys, part));
+        parts.push((keys, part, row_sep));
     }
     if parts.is_empty() {
         return Ok(Value::Null);
     }
     if !order.is_empty() {
-        parts.sort_by(|(a, _), (b, _)| compare_keys(a, b, order));
+        parts.sort_by(|(a, _, _), (b, _, _)| compare_keys(a, b, order));
     }
     let mut out = String::new();
     let mut first = true;
     let mut seen = HashSet::new();
-    for (_, part) in &parts {
+    for (_, part, row_sep) in &parts {
         if group.distinct && !seen.insert(part) {
             continue;
         }
         if !first {
-            charge(separator.len(), 1)?;
-            out.push_str(&separator);
+            let sep = const_separator.as_deref().unwrap_or(row_sep.as_str());
+            charge(sep.len(), 1)?;
+            out.push_str(sep);
         }
         charge(part.len(), 1)?;
         out.push_str(part);

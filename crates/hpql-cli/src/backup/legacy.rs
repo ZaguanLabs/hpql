@@ -61,6 +61,7 @@ impl From<OldCatalog> for Catalog {
                         foreign_key: c.foreign_key,
                         default_value: None,
                         generated: None,
+                        collate_nocase: false,
                     })
                     .collect();
                 tables.insert(
@@ -75,6 +76,7 @@ impl From<OldCatalog> for Catalog {
                         ttl_column: table.ttl_column,
                         triggers: Vec::new(),
                         check_constraints: Vec::new(),
+                        without_rowid: false,
                     },
                 );
             }
@@ -84,6 +86,8 @@ impl From<OldCatalog> for Catalog {
                     name: db.name,
                     tables,
                     sequences: db.sequences,
+                    user_version: 0,
+                    application_id: 0,
                 },
             );
         }
