@@ -17,8 +17,8 @@ use hpql_crypto::MasterKey;
 
 use crate::transaction::{Read, StagedTable};
 use crate::{
-    BatchOp, DiskReserve, KvPairs, ReadView, RedbStorage, RowScan, RowVisitor, StorageEngine,
-    Transaction,
+    BatchOp, DiskReserve, HeaderFeatures, KvPairs, ReadView, RedbStorage, RowScan, RowVisitor,
+    StorageEngine, Transaction,
 };
 
 /// Filename for the internal system catalog/auth database inside a data directory.
@@ -182,6 +182,12 @@ impl MultiDbInner {
         };
         match opened {
             Ok(store) => {
+                if !exists {
+                    let sys_features = self.system.header_features();
+                    if sys_features != HeaderFeatures::ZERO {
+                        store.ensure_header_features(sys_features)?;
+                    }
+                }
                 let arc = Arc::new(store);
                 guard.insert(db.to_owned(), DbSlot::Open(Arc::clone(&arc)));
                 Ok(arc)
@@ -791,6 +797,32 @@ fn validate_reads_against_live(
 impl StorageEngine for MultiDbStorage {
     fn writer_healthy(&self) -> bool {
         self.inner.system.writer_healthy()
+    }
+
+    fn header_features(&self) -> HeaderFeatures {
+        self.inner.system.header_features()
+    }
+
+    fn ensure_header_features(&self, required: HeaderFeatures) -> Result<(), HpqlError> {
+        self.inner.system.ensure_header_features(required)?;
+        let open_stores: Vec<Arc<RedbStorage>> = {
+            let guard = self
+                .inner
+                .dbs
+                .read()
+                .map_err(|_| HpqlError::Storage("database registry lock poisoned".into()))?;
+            guard
+                .values()
+                .filter_map(|slot| match slot {
+                    DbSlot::Open(store) if store.writer_healthy() => Some(Arc::clone(store)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for store in open_stores {
+            store.ensure_header_features(required)?;
+        }
+        Ok(())
     }
 
     fn is_multi_db(&self) -> bool {

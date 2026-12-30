@@ -1107,6 +1107,23 @@ pub trait StorageEngine: ReadView {
             .collect();
         self.bulk_put_flat_sorted(owned)
     }
+
+    /// Returns `true` when this storage handle was opened strictly read-only.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Returns the format feature flags currently persisted in this store's header.
+    fn header_features(&self) -> HeaderFeatures {
+        HeaderFeatures::ZERO
+    }
+
+    /// Durably ensures that at least `required` format feature bits are recorded in the
+    /// database header (and authenticated by the superblock when `incompat != 0`) before any
+    /// subsequent commit writes data relying on those features.
+    fn ensure_header_features(&self, _required: HeaderFeatures) -> Result<(), HpqlError> {
+        Ok(())
+    }
 }
 
 /// Native approximate nearest-neighbor vector index abstraction.

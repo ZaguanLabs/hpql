@@ -330,6 +330,9 @@ impl MasterReader {
         } else {
             let catalog: Catalog =
                 serde_json::from_slice(&first).context("invalid backup catalog")?;
+            catalog
+                .validate_open(false)
+                .context("backup catalog requires a newer HPQL version")?;
             let catalog_json = if is_v5 {
                 first
             } else {
@@ -541,6 +544,9 @@ impl IndexReader {
         let catalog_json = stream.read_next()?;
         let catalog: Catalog =
             serde_json::from_slice(&catalog_json).context("invalid index catalog")?;
+        catalog
+            .validate_open(false)
+            .context("index catalog requires a newer HPQL version")?;
         let tables_order = collect_table_order(&catalog);
         let hasher = StateHasher::new(&catalog_json);
         Ok(Self {
@@ -735,6 +741,9 @@ impl DiffReader {
         let catalog_json = stream.read_next()?;
         let catalog: Catalog =
             serde_json::from_slice(&catalog_json).context("invalid diff catalog")?;
+        catalog
+            .validate_open(false)
+            .context("diff catalog requires a newer HPQL version")?;
         let tables_order = collect_table_order(&catalog);
         Ok(Self {
             stream,

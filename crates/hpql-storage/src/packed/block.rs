@@ -26,7 +26,7 @@ use hpql_crypto::PageCipher;
 pub(crate) const TARGET_BLOCK_BYTES: usize = 4 * 1024;
 const RESTART_INTERVAL: usize = 8;
 const FLAG_LZ4: u8 = 0x01;
-const FLAG_SHUFFLE_LZ4: u8 = 0x02;
+pub(crate) const FLAG_SHUFFLE_LZ4: u8 = 0x02;
 const KNOWN_BLOCK_FLAGS: u8 = FLAG_LZ4 | FLAG_SHUFFLE_LZ4;
 pub(crate) const OUTLIER_SHRINK_THRESHOLD: usize = 256 * 1024;
 pub(crate) const OUTLIER_SHRINK_TARGET: usize = 64 * 1024;

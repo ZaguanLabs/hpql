@@ -2030,3 +2030,223 @@ fn fault_bulk_direct_flat_and_large_commit_enospc_short_writes() {
         );
     }
 }
+
+/// Exhaustive write-by-write crash sweep of in-place `HPQLFT01` feature upgrades (`Case A`:
+/// `ZERO -> INCOMPAT_CATALOG_SEMANTICS | INCOMPAT_AUTH_HEADER` and chained upgrade
+/// `+INCOMPAT_CONTIGUOUS64_DIR`) across plain `HPQLPK1`, encrypted `HPQLPKE1`, and `HPQLENC2`!
+///
+/// At EVERY single write boundary and sync failure under both `CleanPowerLoss` and
+/// `ProcessSigkill`, recovery MUST succeed with ZERO data loss and `header_features()` MUST
+/// equal either `prev_features` or `next_features`, and subsequent commits MUST succeed.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fault_header_feature_upgrade_crash_sweep_packed_and_hpqlenc2() {
+    use crate::HeaderFeatures;
+
+    let key = MasterKey::generate();
+    let path = Path::new("/db/feat_upgrade.hpqldb");
+
+    // --- Part 1: PackedStorage (HPQLPK1 unencrypted & HPQLPKE1 encrypted) ---
+    for encrypted in [false, true] {
+        let label = if encrypted { "HPQLPKE1" } else { "HPQLPK1" };
+        let key_opt = encrypted.then_some(&key);
+
+        let base_fs = FaultFs::new();
+        let mut oracle = Oracle::new();
+        {
+            let store = open_packed_sim(&base_fs, path, key_opt, Durability::Full, true)
+                .expect("create");
+            for i in 0..8_i64 {
+                let k = format!("seed:{i:02}").into_bytes();
+                let v = format!("val_{i:02}").into_bytes();
+                store.put(TBL_DATA, &k, &v).expect("seed put");
+                oracle_put(&mut oracle, TBL_DATA, k, v);
+            }
+            store.flush().expect("seed flush");
+            // Also leave a pending WAL entry before upgrade so `ensure_header_features`
+            // exercises memtable flush + 3-step Case A upgrade together!
+            store.put(TBL_DATA, b"wal_before", b"durable").expect("wal put");
+            oracle_put(&mut oracle, TBL_DATA, b"wal_before".to_vec(), b"durable".to_vec());
+        }
+
+        let stages: &[(HeaderFeatures, HeaderFeatures)] = &[
+            (
+                HeaderFeatures::ZERO,
+                HeaderFeatures {
+                    compat: 0,
+                    ro_compat: 0,
+                    incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                        | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+                },
+            ),
+            (
+                HeaderFeatures {
+                    compat: 0,
+                    ro_compat: 0,
+                    incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                        | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+                },
+                HeaderFeatures {
+                    compat: 0,
+                    ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                    incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                        | HeaderFeatures::INCOMPAT_CONTIGUOUS64_DIR
+                        | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+                },
+            ),
+        ];
+
+        let mut stage_base = base_fs.snapshot_crash(CrashModel::CleanPowerLoss);
+        for (stage_idx, &(prev_feat, next_feat)) in stages.iter().enumerate() {
+            let probe_fs = stage_base.snapshot_crash(CrashModel::CleanPowerLoss);
+            let probe_writes = {
+                let s = open_packed_sim(&probe_fs, path, key_opt, Durability::Full, false)
+                    .expect("probe reopen");
+                assert_eq!(s.header_features(), prev_feat);
+                let w0 = probe_fs.write_count();
+                s.ensure_header_features(next_feat).expect("probe upgrade");
+                assert_eq!(s.header_features(), next_feat);
+                probe_fs.write_count() - w0
+            };
+            assert!(
+                probe_writes >= 3,
+                "[{label} stage {stage_idx}] expected >=3 writes for Case A upgrade, got {probe_writes}"
+            );
+
+            for rel in 1..=probe_writes {
+                let fs = stage_base.snapshot_crash(CrashModel::CleanPowerLoss);
+                let s = open_packed_sim(&fs, path, key_opt, Durability::Full, false)
+                    .expect("reopen");
+                let w0 = fs.write_count();
+                // Fail cleanly BEFORE writing `rel` (0 partial bytes) so we sweep every
+                // atomic write boundary (before Step 1, between Step 1 & 2, between Step 2 & 3).
+                fs.add_rule(FaultRule::ShortWrite {
+                    on_write_idx: w0 + rel,
+                    keep_bytes: 0,
+                    err_kind: io::ErrorKind::WriteZero,
+                });
+                let upgrade_res = s.ensure_header_features(next_feat);
+                for model in [CrashModel::CleanPowerLoss, CrashModel::ProcessSigkill] {
+                    let crashed = fs.snapshot_crash(model);
+                    let rec = open_packed_sim(&crashed, path, key_opt, Durability::Full, false)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "[{label} stage {stage_idx}] recovery FAILED at write #{rel} ({model:?}): {e}"
+                            )
+                        });
+                    let got_feat = rec.header_features();
+                    assert!(
+                        got_feat == prev_feat || got_feat == next_feat,
+                        "[{label} stage {stage_idx}] unexpected features {got_feat:?} at write #{rel} ({model:?})"
+                    );
+                    if upgrade_res.is_ok() {
+                        assert_eq!(got_feat, next_feat);
+                    }
+                    assert_oracle_eq(
+                        &read_all_tables(&rec, &[TBL_DATA]).expect("scan"),
+                        &oracle,
+                        &format!("{label} stage {stage_idx} write #{rel} {model:?}"),
+                    );
+                    // Post-recovery writes & flush MUST continue working cleanly!
+                    rec.put(TBL_DATA, b"post_crash", b"ok").expect("post put");
+                    rec.flush().expect("post flush");
+                    drop(rec);
+                    let recheck = open_packed_sim(&crashed, path, key_opt, Durability::Full, false)
+                        .expect("reopen after post-crash write");
+                    assert_eq!(
+                        recheck.get(TBL_DATA, b"post_crash").expect("get").as_deref(),
+                        Some(b"ok".as_slice())
+                    );
+                }
+                drop(s);
+            }
+
+            // Advance baseline to completed stage for chained upgrade testing.
+            stage_base = probe_fs.snapshot_crash(CrashModel::CleanPowerLoss);
+        }
+    }
+
+    // --- Part 2: HPQLENC2 (`RedbStorage` / `EncryptedFileBackend`) ---
+    {
+        let enc_path = Path::new("/db/enc2_feat_upgrade.hpqldb");
+        let base_fs = FaultFs::new();
+        let mut oracle = Oracle::new();
+        {
+            let db = RedbStorage::open_encrypted_sim(
+                &base_fs,
+                enc_path,
+                &key,
+                1 << 20,
+                Durability::Full,
+            )
+            .expect("create enc2");
+            db.put("items", b"k1", b"v1").expect("put k1");
+            oracle_put(&mut oracle, "items", b"k1".to_vec(), b"v1".to_vec());
+        }
+        let baseline = base_fs.snapshot_crash(CrashModel::CleanPowerLoss);
+        let next_feat = HeaderFeatures {
+            compat: 0,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+        };
+        let probe_fs = baseline.snapshot_crash(CrashModel::CleanPowerLoss);
+        let probe_writes = {
+            let db = RedbStorage::open_existing_encrypted_sim(
+                &probe_fs,
+                enc_path,
+                &key,
+                1 << 20,
+                Durability::Full,
+            )
+            .expect("probe enc2");
+            let w0 = probe_fs.write_count();
+            db.ensure_header_features(next_feat).expect("enc2 upgrade");
+            probe_fs.write_count() - w0
+        };
+        assert!(probe_writes >= 3, "expected >=3 writes for HPQLENC2 Case A upgrade");
+
+        for rel in 1..=probe_writes {
+            let fs = baseline.snapshot_crash(CrashModel::CleanPowerLoss);
+            let db = RedbStorage::open_existing_encrypted_sim(
+                &fs,
+                enc_path,
+                &key,
+                1 << 20,
+                Durability::Full,
+            )
+            .expect("reopen enc2");
+            let w0 = fs.write_count();
+            fs.add_rule(FaultRule::ShortWrite {
+                on_write_idx: w0 + rel,
+                keep_bytes: 0,
+                err_kind: io::ErrorKind::WriteZero,
+            });
+            let _ = db.ensure_header_features(next_feat);
+            for model in [CrashModel::CleanPowerLoss, CrashModel::ProcessSigkill] {
+                let crashed = fs.snapshot_crash(model);
+                let rec = RedbStorage::open_existing_encrypted_sim(
+                    &crashed,
+                    enc_path,
+                    &key,
+                    1 << 20,
+                    Durability::Full,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("[HPQLENC2] recovery FAILED at write #{rel} ({model:?}): {e}")
+                });
+                let got_feat = rec.header_features();
+                assert!(
+                    got_feat == HeaderFeatures::ZERO || got_feat == next_feat,
+                    "[HPQLENC2] unexpected features {got_feat:?} at write #{rel} ({model:?})"
+                );
+                assert_oracle_eq(
+                    &read_all_tables(&rec, &["items"]).expect("scan enc2"),
+                    &oracle,
+                    &format!("HPQLENC2 write #{rel} {model:?}"),
+                );
+            }
+            drop(db);
+        }
+    }
+}

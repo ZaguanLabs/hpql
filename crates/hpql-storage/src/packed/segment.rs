@@ -11,8 +11,9 @@ use hpql_core::HpqlError;
 use hpql_crypto::PageCipher;
 
 use super::block::{
-    BlockBuilder, CompressScratch, OUTLIER_SHRINK_TARGET, OUTLIER_SHRINK_THRESHOLD,
-    TARGET_BLOCK_BYTES, compress_block_into, decode_varint, encode_varint,
+    BlockBuilder, CompressScratch, FLAG_SHUFFLE_LZ4, OUTLIER_SHRINK_TARGET,
+    OUTLIER_SHRINK_THRESHOLD, TARGET_BLOCK_BYTES, compress_block_into, decode_varint,
+    encode_varint,
 };
 use super::bloom::BloomFilter;
 use super::zonemap::{
@@ -806,6 +807,8 @@ pub(crate) struct Segment {
     pub(crate) data_bytes: u64,
     /// Out-of-line / lazy per-table column zone maps (0 idle bytes until first pruned scan).
     pub(crate) zonemaps: LazyZoneMaps,
+    /// `true` if any data block emitted in this segment uses `FLAG_SHUFFLE_LZ4` (`0x02`).
+    pub(crate) uses_shuffle_lz4: bool,
 }
 
 impl Segment {
@@ -834,6 +837,7 @@ impl Segment {
             footer_len: 0,
             data_bytes,
             zonemaps,
+            uses_shuffle_lz4: false,
         }
     }
 
@@ -855,7 +859,16 @@ impl Segment {
             footer_len,
             data_bytes,
             zonemaps,
+            uses_shuffle_lz4: false,
         }
+    }
+
+    /// Returns `true` if any table in this segment uses `BlockDirectory::Contiguous64` (`dir_kind = 0x02`).
+    #[inline]
+    pub(crate) fn uses_contiguous64(&self) -> bool {
+        self.tables
+            .values()
+            .any(|t| matches!(t.blocks, BlockDirectory::Contiguous64 { .. }))
     }
 
     /// Returns `true` if this segment carries persisted or pending zone maps.
@@ -1490,6 +1503,7 @@ pub(crate) fn build_segment_streaming(
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
     let mut cursor = base_offset;
+    let mut uses_shuffle_lz4 = false;
 
     for (name, entries) in non_empty {
         let len = entries.len();
@@ -1582,6 +1596,9 @@ pub(crate) fn build_segment_streaming(
                     let (fk_off, fk_len, _, _, _) = blocks.meta[b_idx];
                     let fk = &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
                     let (flag, body) = blocks.block(b_idx);
+                    if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                        uses_shuffle_lz4 = true;
+                    }
                     key_builder.push(fk);
                     let before = sealed_out.len();
                     seal_precompressed_into(
@@ -1639,10 +1656,9 @@ pub(crate) fn build_segment_streaming(
         );
     }
 
-    Ok((
-        Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
-        cursor - base_offset,
-    ))
+    let mut seg = Segment::with_pending_zonemaps(segment_id, table_map, pending_zms);
+    seg.uses_shuffle_lz4 = uses_shuffle_lz4;
+    Ok((seg, cursor - base_offset))
 }
 
 /// Streaming segment builder for borrowed [`crate::FlatKvTable`]s with bounded-wave byte-chunked
@@ -1681,6 +1697,7 @@ pub(crate) fn build_segment_direct_flat(
     let mut plain_scratch = Vec::with_capacity(TARGET_BLOCK_BYTES + 512);
     let mut sealed_out: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + TARGET_BLOCK_BYTES + 512);
     let mut cursor = base_offset;
+    let mut uses_shuffle_lz4 = false;
 
     for (name, flat) in non_empty {
         let len = flat.len();
@@ -1751,6 +1768,9 @@ pub(crate) fn build_segment_direct_flat(
                         let fk =
                             &blocks.first_keys[fk_off as usize..fk_off as usize + fk_len as usize];
                         let (flag, body) = blocks.block(b_idx);
+                        if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                            uses_shuffle_lz4 = true;
+                        }
                         key_builder.push(fk);
                         let before = sealed_out.len();
                         seal_precompressed_into(
@@ -1833,6 +1853,9 @@ pub(crate) fn build_segment_direct_flat(
                 zb.finish_into_stream(zonemaps);
             }
             let (flag, body) = compress_block_into(raw, scratch, is_data_table);
+            if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                uses_shuffle_lz4 = true;
+            }
             let before = sealed_out.len();
             seal_precompressed_into(flag, body, *cursor, cipher, plain_scratch, sealed_out)?;
             scratch.trim_oversized();
@@ -1924,10 +1947,9 @@ pub(crate) fn build_segment_direct_flat(
         );
     }
 
-    Ok((
-        Segment::with_pending_zonemaps(segment_id, table_map, pending_zms),
-        cursor - base_offset,
-    ))
+    let mut seg = Segment::with_pending_zonemaps(segment_id, table_map, pending_zms);
+    seg.uses_shuffle_lz4 = uses_shuffle_lz4;
+    Ok((seg, cursor - base_offset))
 }
 
 fn estimate_tables_encoded_len(tables: &HashMap<String, TableSegment>) -> usize {

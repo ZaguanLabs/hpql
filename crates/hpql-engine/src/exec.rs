@@ -1288,10 +1288,24 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     /// Opens an [`Engine`] backed by `storage`, loading catalog metadata and rebuilding vector indexes.
     pub fn open(storage: Arc<dyn StorageEngine>) -> Result<Self, HpqlError> {
+        let read_only = storage.is_read_only();
         let catalog = Catalog::load(storage.as_ref())?;
+        catalog.validate_open(read_only)?;
         let generation = Catalog::load_schema_generation(storage.as_ref())?;
         let needs_index_migration =
             catalog.index_encoding_version < crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
+        if read_only && needs_index_migration {
+            return Err(HpqlError::Storage(
+                "legacy index encoding v0 requires read-write open to migrate before read-only access"
+                    .into(),
+            ));
+        }
+        if !read_only {
+            let req = catalog.required_storage_features();
+            if req != hpql_storage::HeaderFeatures::ZERO {
+                storage.ensure_header_features(req)?;
+            }
+        }
         let degraded: BTreeSet<String> = if storage.is_multi_db() {
             storage
                 .degraded_databases()
@@ -1373,7 +1387,17 @@ impl Engine {
     /// Reloads catalog metadata and clears cached table definitions after an external
     /// storage snapshot refresh (e.g. a concurrent read-only reader refreshing after DDL).
     pub fn reload_catalog(&self) -> Result<(), HpqlError> {
+        let read_only = self.storage.is_read_only();
         let catalog = Catalog::load(self.storage.as_ref())?;
+        catalog.validate_open(read_only)?;
+        if read_only
+            && catalog.index_encoding_version < crate::catalog::CURRENT_INDEX_ENCODING_VERSION
+        {
+            return Err(HpqlError::Storage(
+                "legacy index encoding v0 requires read-write open to migrate before read-only access"
+                    .into(),
+            ));
+        }
         let generation = Catalog::load_schema_generation(self.storage.as_ref())?;
         let mut any_fk = false;
         let mut any_tracked = false;
@@ -1428,13 +1452,8 @@ impl Engine {
         }
         let mut next = cat.clone();
         next.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
-        let bytes = serde_json::to_vec(&next)
-            .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
-        self.storage.apply_batch(&[BatchOp::Put {
-            table: crate::catalog::META_TABLE.into(),
-            key: crate::catalog::CATALOG_KEY.into(),
-            value: bytes,
-        }])?;
+        next.sync_required_features();
+        next.save(self.storage.as_ref())?;
         *cat = next;
         Ok(())
     }
@@ -2762,8 +2781,13 @@ impl Engine {
                 }
             }
             let next_gen = tx.generation + 1;
+            next_cat.sync_required_features();
             next_cat.stage_in_tx(&mut tx.data, Some(next_gen))?;
+            let req_features = next_cat.required_storage_features();
             drop(tx.pinned);
+            if req_features != hpql_storage::HeaderFeatures::ZERO {
+                self.storage.ensure_header_features(req_features)?;
+            }
             let writing = tx.data.has_writes();
             if writing {
                 self.scopes
@@ -2895,7 +2919,8 @@ impl Engine {
         Ok(())
     }
 
-    fn commit_catalog_locked(&self, cat: &mut Catalog, next: Catalog) -> Result<u64, HpqlError> {
+    fn commit_catalog_locked(&self, cat: &mut Catalog, mut next: Catalog) -> Result<u64, HpqlError> {
+        next.sync_required_features();
         let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
         let _seq = CommitSeqGuard::enter(&self.schema_commit_seq);
         next.save_with_generation(self.storage.as_ref(), next_gen)?;
@@ -4199,8 +4224,13 @@ impl Engine {
                 .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
             let mut next = cat.clone();
             next.databases.remove(name);
+            next.sync_required_features();
             let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
             next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let req_features = next.required_storage_features();
+            if req_features != hpql_storage::HeaderFeatures::ZERO {
+                self.storage.ensure_header_features(req_features)?;
+            }
             let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
             match self.storage.commit(tx) {
                 Ok(()) => {
@@ -4936,8 +4966,13 @@ impl Engine {
                     }
                 }
             }
+            next.sync_required_features();
             let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
             next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let req_features = next.required_storage_features();
+            if req_features != hpql_storage::HeaderFeatures::ZERO {
+                self.storage.ensure_header_features(req_features)?;
+            }
             let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
             match self.storage.commit(tx) {
                 Ok(()) => {
@@ -5473,8 +5508,13 @@ impl Engine {
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
                 .tables
                 .insert(name.clone(), tbl.clone());
+            next.sync_required_features();
             let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
             next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let req_features = next.required_storage_features();
+            if req_features != hpql_storage::HeaderFeatures::ZERO {
+                self.storage.ensure_header_features(req_features)?;
+            }
             let _seq = CommitSeqGuard::enter(&self.schema_commit_seq);
             match self.storage.commit(tx) {
                 Ok(()) => {
@@ -5764,8 +5804,13 @@ impl Engine {
             })?;
             db_meta.tables.remove(name);
             db_meta.sequences.remove(name);
+            next.sync_required_features();
             let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
             next.stage_in_tx(&mut tx, Some(next_gen))?;
+            let req_features = next.required_storage_features();
+            if req_features != hpql_storage::HeaderFeatures::ZERO {
+                self.storage.ensure_header_features(req_features)?;
+            }
             let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
             match self.storage.commit(tx) {
                 Ok(()) => {
@@ -16953,6 +16998,7 @@ impl Engine {
                 "application_id" => db_meta.application_id = val,
                 _ => return Ok(()),
             }
+            next.sync_required_features();
             next.save(self.storage.as_ref())?;
             *cat = next;
         }

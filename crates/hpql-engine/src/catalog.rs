@@ -4,14 +4,19 @@
 
 use std::collections::BTreeMap;
 
-use hpql_core::{HpqlError, TableDef};
-use hpql_storage::{BatchOp, StorageEngine};
+use hpql_core::{GeneratedStorage, HpqlError, TableDef};
+use hpql_storage::{BatchOp, HeaderFeatures, StorageEngine};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const META_TABLE: &str = "__hpql_meta";
 pub(crate) const CATALOG_KEY: &[u8] = b"catalog_v1";
 pub(crate) const SCHEMA_GEN_KEY: &[u8] = b"schema_gen_v1";
 pub(crate) const CURRENT_INDEX_ENCODING_VERSION: u8 = 1;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 
 /// Scoped privileges modeled after `MariaDB`'s `GRANT` / `REVOKE` system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +98,15 @@ pub struct Catalog {
     /// Index key encoding version (`0` = legacy `0x00`-delimited, `1` = byte-stuffed + binary sortable).
     #[serde(default)]
     pub index_encoding_version: u8,
+    /// Forward-compatible catalog feature flags safe for older readers and writers to ignore.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub compat_features: u32,
+    /// Read-only-compatible catalog feature flags (older readers may open read-only; older writers must refuse).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ro_compat_features: u32,
+    /// Incompatible catalog feature flags (older readers and writers must both refuse).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub incompat_features: u32,
 }
 
 impl Default for Catalog {
@@ -112,11 +126,140 @@ impl Default for Catalog {
             databases,
             users: BTreeMap::new(),
             index_encoding_version: CURRENT_INDEX_ENCODING_VERSION,
+            compat_features: 0,
+            ro_compat_features: 0,
+            incompat_features: 0,
         }
     }
 }
 
 impl Catalog {
+    /// `RO_COMPAT` bit 0: catalog contains write-enforced schema/DB metadata (`CHECK` constraints,
+    /// `STORED` generated columns, or non-zero `PRAGMA user_version` / `application_id`).
+    pub const RO_COMPAT_SCHEMA_META: u32 = 1 << 0;
+
+    /// `INCOMPAT` bit 0: at least one column uses `COLLATE NOCASE` (lowercased index keys on disk).
+    pub const INCOMPAT_COLLATE_NOCASE: u32 = 1 << 0;
+    /// `INCOMPAT` bit 1: at least one table uses `WITHOUT ROWID` primary key layout/semantics.
+    pub const INCOMPAT_WITHOUT_ROWID: u32 = 1 << 1;
+    /// `INCOMPAT` bit 2: at least one column is `GENERATED ALWAYS AS (...) VIRTUAL` (stored as `NULL`).
+    pub const INCOMPAT_GENERATED_VIRTUAL: u32 = 1 << 2;
+
+    /// Bitmask of all catalog `ro_compat_features` bits understood by this version.
+    pub const KNOWN_RO_COMPAT_FEATURES: u32 = Self::RO_COMPAT_SCHEMA_META;
+    /// Bitmask of all catalog `incompat_features` bits understood by this version.
+    pub const KNOWN_INCOMPAT_FEATURES: u32 = Self::INCOMPAT_COLLATE_NOCASE
+        | Self::INCOMPAT_WITHOUT_ROWID
+        | Self::INCOMPAT_GENERATED_VIRTUAL;
+
+    /// Validates that this HPQL build understands the catalog's `index_encoding_version` and
+    /// `ro_compat_features` / `incompat_features` bitmasks for the requested access mode.
+    pub fn validate_open(&self, read_only: bool) -> Result<(), HpqlError> {
+        if self.index_encoding_version > CURRENT_INDEX_ENCODING_VERSION {
+            return Err(HpqlError::Storage(format!(
+                "database uses unsupported catalog index encoding version {} (max supported: {}); upgrade HPQL before opening",
+                self.index_encoding_version, CURRENT_INDEX_ENCODING_VERSION
+            )));
+        }
+        let unknown_incompat = self.incompat_features & !Self::KNOWN_INCOMPAT_FEATURES;
+        if unknown_incompat != 0 {
+            return Err(HpqlError::Storage(format!(
+                "database catalog requires unsupported incompatible features (0x{unknown_incompat:08x}); upgrade HPQL before opening"
+            )));
+        }
+        if !read_only {
+            let unknown_ro_compat = self.ro_compat_features & !Self::KNOWN_RO_COMPAT_FEATURES;
+            if unknown_ro_compat != 0 {
+                return Err(HpqlError::Storage(format!(
+                    "database catalog uses unsupported read-only-compatible features (0x{unknown_ro_compat:08x}); open read-only or upgrade HPQL before writing"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the `(ro_compat_features, incompat_features)` bitmasks required by the active
+    /// schema definitions and persistent database metadata in this catalog.
+    #[must_use]
+    pub fn compute_required_features(&self) -> (u32, u32) {
+        let mut ro_compat = 0u32;
+        let mut incompat = 0u32;
+        for db in self.databases.values() {
+            if db.user_version != 0 || db.application_id != 0 {
+                ro_compat |= Self::RO_COMPAT_SCHEMA_META;
+            }
+            for table in db.tables.values() {
+                if !table.check_constraints.is_empty() {
+                    ro_compat |= Self::RO_COMPAT_SCHEMA_META;
+                }
+                if table.without_rowid {
+                    incompat |= Self::INCOMPAT_WITHOUT_ROWID;
+                }
+                for col in &table.columns {
+                    if col.collate_nocase {
+                        incompat |= Self::INCOMPAT_COLLATE_NOCASE;
+                    }
+                    if let Some(gen_col) = &col.generated {
+                        match gen_col.storage {
+                            GeneratedStorage::Stored => {
+                                ro_compat |= Self::RO_COMPAT_SCHEMA_META;
+                            }
+                            GeneratedStorage::Virtual | _ => {
+                                incompat |= Self::INCOMPAT_GENERATED_VIRTUAL;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (ro_compat, incompat)
+    }
+
+    /// Synchronizes known `ro_compat_features` and `incompat_features` bits with the current
+    /// schema while preserving any unknown higher-version bits.
+    pub fn sync_required_features(&mut self) {
+        let (req_ro, req_incompat) = self.compute_required_features();
+        self.ro_compat_features =
+            (self.ro_compat_features & !Self::KNOWN_RO_COMPAT_FEATURES) | req_ro;
+        self.incompat_features =
+            (self.incompat_features & !Self::KNOWN_INCOMPAT_FEATURES) | req_incompat;
+    }
+
+    /// Returns the storage-level `HPQLFT01` [`HeaderFeatures`] required to protect this catalog
+    /// from silent misinterpretation by older binaries.
+    #[must_use]
+    pub fn required_storage_features(&self) -> HeaderFeatures {
+        let (req_ro, req_incompat) = self.compute_required_features();
+        let all_ro = req_ro | self.ro_compat_features;
+        let all_incompat = req_incompat | self.incompat_features;
+        let mut features = HeaderFeatures::ZERO;
+        if all_ro != 0 {
+            features.ro_compat |= HeaderFeatures::RO_COMPAT_SCHEMA_META;
+        }
+        if all_incompat != 0 || self.index_encoding_version > CURRENT_INDEX_ENCODING_VERSION {
+            features.incompat |=
+                HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS | HeaderFeatures::INCOMPAT_AUTH_HEADER;
+        }
+        features
+    }
+
+    fn serialize_synced(&self) -> Result<Vec<u8>, HpqlError> {
+        let (req_ro, req_incompat) = self.compute_required_features();
+        let synced_ro = (self.ro_compat_features & !Self::KNOWN_RO_COMPAT_FEATURES) | req_ro;
+        let synced_incompat =
+            (self.incompat_features & !Self::KNOWN_INCOMPAT_FEATURES) | req_incompat;
+        if synced_ro == self.ro_compat_features && synced_incompat == self.incompat_features {
+            serde_json::to_vec(self)
+                .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))
+        } else {
+            let mut copy = self.clone();
+            copy.ro_compat_features = synced_ro;
+            copy.incompat_features = synced_incompat;
+            serde_json::to_vec(&copy)
+                .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))
+        }
+    }
+
     /// Loads the catalog from `storage`, or initializes a fresh default catalog.
     pub fn load(storage: &dyn hpql_storage::ReadView) -> Result<Self, HpqlError> {
         match storage.get(META_TABLE, CATALOG_KEY)? {
@@ -143,8 +286,11 @@ impl Catalog {
 
     /// Persists the catalog atomically into `storage`.
     pub fn save(&self, storage: &dyn StorageEngine) -> Result<(), HpqlError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
+        let req = self.required_storage_features();
+        if req != HeaderFeatures::ZERO {
+            storage.ensure_header_features(req)?;
+        }
+        let bytes = self.serialize_synced()?;
         storage.put(META_TABLE, CATALOG_KEY, &bytes)
     }
 
@@ -154,8 +300,11 @@ impl Catalog {
         storage: &dyn StorageEngine,
         generation: u64,
     ) -> Result<(), HpqlError> {
-        let value = serde_json::to_vec(self)
-            .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
+        let req = self.required_storage_features();
+        if req != HeaderFeatures::ZERO {
+            storage.ensure_header_features(req)?;
+        }
+        let value = self.serialize_synced()?;
         storage.apply_batch(&[
             BatchOp::Put {
                 table: META_TABLE.into(),
@@ -176,8 +325,7 @@ impl Catalog {
         tx: &mut hpql_storage::Transaction,
         generation: Option<u64>,
     ) -> Result<(), HpqlError> {
-        let value = serde_json::to_vec(self)
-            .map_err(|e| HpqlError::Storage(format!("catalog serialization failed: {e}")))?;
+        let value = self.serialize_synced()?;
         let mut ops = Vec::with_capacity(2);
         ops.push(BatchOp::Put {
             table: META_TABLE.into(),

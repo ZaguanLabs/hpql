@@ -13961,3 +13961,109 @@ con.close()
 
     Ok(())
 }
+
+#[test]
+fn embedded_sqlite_ddl_header_features_rollback_and_ro_refresh_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use hpql_core::HpqlError;
+    use hpql_storage::HeaderFeatures;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("embedded_features.hpqldb");
+
+    let rw = Database::builder()
+        .unencrypted()
+        .strict_indexes(false)
+        .open(&path)?;
+    rw.execute_sql(
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, name TEXT)",
+        &params! {},
+    )?;
+    rw.execute_sql("INSERT INTO plain (id, name) VALUES (1, 'a')", &params! {})?;
+
+    let read_disk_features = |p: &std::path::Path| -> HeaderFeatures {
+        let raw = std::fs::read(p).unwrap();
+        HeaderFeatures::decode_from_header(&raw[..4096]).unwrap()
+    };
+
+    // Plain SQLite table leaves HPQLFT01 zeroed.
+    assert_eq!(read_disk_features(&path), HeaderFeatures::ZERO);
+
+    // Rolled-back SQLite WITHOUT ROWID / COLLATE NOCASE DDL must NOT stamp HPQLFT01.
+    let rb_res: Result<(), HpqlError> = rw.transaction(|tx| {
+        tx.execute_sql(
+            "CREATE TABLE rb (k TEXT PRIMARY KEY COLLATE NOCASE, v TEXT) WITHOUT ROWID",
+            &params! {},
+        )?;
+        Err(HpqlError::Storage("intentional rollback".into()))
+    });
+    assert!(rb_res.is_err());
+    assert_eq!(read_disk_features(&path), HeaderFeatures::ZERO);
+
+    let ro = Database::builder()
+        .unencrypted()
+        .read_only(true)
+        .strict_indexes(false)
+        .open(&path)?;
+
+    // PRAGMA user_version stamps RO_COMPAT_SCHEMA_META and refreshes cleanly on RO.
+    rw.execute_sql("PRAGMA user_version = 9", &params! {})?;
+    assert_eq!(
+        read_disk_features(&path),
+        HeaderFeatures {
+            compat: 0,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: 0,
+        }
+    );
+    assert!(ro.refresh_snapshot()?);
+    let uv: i64 = ro
+        .query_sql("PRAGMA user_version", &params! {})?
+        .first()
+        .unwrap()
+        .get("user_version")?;
+    assert_eq!(uv, 9);
+
+    // Committed WITHOUT ROWID + COLLATE NOCASE stamps INCOMPAT_CATALOG_SEMANTICS | INCOMPAT_AUTH_HEADER
+    // and refreshes cleanly on concurrent RO handle.
+    rw.execute_sql(
+        "CREATE TABLE kv (k TEXT PRIMARY KEY COLLATE NOCASE, v TEXT) WITHOUT ROWID",
+        &params! {},
+    )?;
+    rw.execute_sql(
+        "INSERT INTO kv (k, v) VALUES ('Alice', 'secret')",
+        &params! {},
+    )?;
+    let disk_f = read_disk_features(&path);
+    assert_eq!(disk_f.ro_compat, HeaderFeatures::RO_COMPAT_SCHEMA_META);
+    assert_eq!(
+        disk_f.incompat,
+        HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS | HeaderFeatures::INCOMPAT_AUTH_HEADER
+    );
+    assert!(ro.refresh_snapshot()?);
+    let got: String = ro
+        .query_sql("SELECT v FROM kv WHERE k = 'alice'", &params! {})?
+        .first()
+        .unwrap()
+        .get("v")?;
+    assert_eq!(got, "secret");
+
+    // Same-inode future unknown `incompat` upgrade MUST fail closed on `ro.refresh_snapshot()`.
+    drop(rw);
+    let mut raw = std::fs::read(&path)?;
+    HeaderFeatures {
+        compat: 0,
+        ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+        incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+            | HeaderFeatures::INCOMPAT_AUTH_HEADER
+            | 0x0000_0080,
+    }
+    .encode_into_header(&mut raw[..4096]);
+    std::fs::write(&path, &raw)?;
+    assert!(
+        ro.refresh_snapshot().is_err(),
+        "RO refresh_snapshot must reject unknown incompat header feature"
+    );
+
+    Ok(())
+}

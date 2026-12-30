@@ -28,10 +28,12 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hpql_crypto::{MasterKey, NONCE_LEN, PageCipher, random_db_id};
 use redb::StorageBackend;
+
+use crate::packed::{FEATURE_BLOCK_OFFSET, HeaderFeatures};
 
 const HEADER_MAGIC_V1: &[u8; 8] = b"HPQLENC1";
 const HEADER_MAGIC_V2: &[u8; 8] = b"HPQLENC2";
@@ -78,6 +80,7 @@ pub fn has_encrypted_magic(path: &Path) -> io::Result<bool> {
 
 struct SuperblockMeta {
     db_id: [u8; 16],
+    features: HeaderFeatures,
     sb_cipher: PageCipher,
     active_slot: u8,
     generation: u64,
@@ -233,6 +236,17 @@ fn superblock_aad(db_id: &[u8; 16], slot: u8) -> [u8; 28] {
     aad
 }
 
+fn superblock_aad_auth(db_id: &[u8; 16], slot: u8, features: HeaderFeatures) -> [u8; 40] {
+    let mut aad = [0u8; 40];
+    aad[..11].copy_from_slice(b"HPQLENC2-SB");
+    aad[11..27].copy_from_slice(db_id);
+    aad[27] = slot;
+    aad[28..32].copy_from_slice(&features.compat.to_le_bytes());
+    aad[32..36].copy_from_slice(&features.ro_compat.to_le_bytes());
+    aad[36..40].copy_from_slice(&features.incompat.to_le_bytes());
+    aad
+}
+
 fn slot_offset(slot: u8) -> u64 {
     if slot == 0 {
         V2_SLOT_A_OFFSET
@@ -245,10 +259,16 @@ fn decode_superblock(
     sb_cipher: &PageCipher,
     db_id: &[u8; 16],
     slot: u8,
+    features: HeaderFeatures,
     sealed: &[u8; V2_SB_SEALED_LEN],
 ) -> Option<(u64, u64, [u8; LOGICAL_BLOCK_LEN])> {
-    let aad = superblock_aad(db_id, slot);
-    let plain = sb_cipher.decrypt_authenticated(&aad, sealed).ok()?;
+    let plain = if features.auth_header() {
+        let aad = superblock_aad_auth(db_id, slot, features);
+        sb_cipher.decrypt_authenticated(&aad, sealed).ok()?
+    } else {
+        let aad = superblock_aad(db_id, slot);
+        sb_cipher.decrypt_authenticated(&aad, sealed).ok()?
+    };
     if plain.len() != V2_SB_PLAIN_LEN {
         return None;
     }
@@ -266,6 +286,7 @@ fn encode_superblock(
     sb_cipher: &PageCipher,
     db_id: &[u8; 16],
     slot: u8,
+    features: HeaderFeatures,
     generation: u64,
     logical_len: u64,
     block_0: &[u8; LOGICAL_BLOCK_LEN],
@@ -274,10 +295,17 @@ fn encode_superblock(
     plain[0..8].copy_from_slice(&generation.to_le_bytes());
     plain[8..16].copy_from_slice(&logical_len.to_le_bytes());
     plain[16..].copy_from_slice(block_0);
-    let aad = superblock_aad(db_id, slot);
-    sb_cipher
-        .encrypt_authenticated(&aad, &plain)
-        .map_err(|e| io::Error::other(e.to_string()))
+    if features.auth_header() {
+        let aad = superblock_aad_auth(db_id, slot, features);
+        sb_cipher
+            .encrypt_authenticated(&aad, &plain)
+            .map_err(|e| io::Error::other(e.to_string()))
+    } else {
+        let aad = superblock_aad(db_id, slot);
+        sb_cipher
+            .encrypt_authenticated(&aad, &plain)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
 }
 
 fn lock(file: &File) -> io::Result<()> {
@@ -530,7 +558,15 @@ impl EncryptedFileBackend {
         let mut prefix = vec![0u8; usize::try_from(V2_DATA_OFFSET).unwrap_or(20_480)];
         prefix[0..8].copy_from_slice(HEADER_MAGIC_V2);
         prefix[8..24].copy_from_slice(&db_id);
-        let sealed_slot_a = encode_superblock(&sb_cipher, &db_id, 0, 1, 0, &block_0)?;
+        let sealed_slot_a = encode_superblock(
+            &sb_cipher,
+            &db_id,
+            0,
+            HeaderFeatures::ZERO,
+            1,
+            0,
+            &block_0,
+        )?;
         let slot_a_start = usize::try_from(V2_SLOT_A_OFFSET).unwrap_or(4096);
         prefix[slot_a_start..slot_a_start + V2_SB_SEALED_LEN].copy_from_slice(&sealed_slot_a);
         file.write_all_at_raw(0, &prefix)?;
@@ -549,6 +585,7 @@ impl EncryptedFileBackend {
             format: FormatState::V2 {
                 meta: Mutex::new(SuperblockMeta {
                     db_id,
+                    features: HeaderFeatures::ZERO,
                     sb_cipher,
                     active_slot: 0,
                     generation: 1,
@@ -559,23 +596,28 @@ impl EncryptedFileBackend {
         })
     }
 
-    fn read_v2_db_id(file: &EncFile, phys_len: u64) -> io::Result<[u8; 16]> {
+    fn read_v2_header(file: &EncFile, phys_len: u64) -> io::Result<([u8; 16], HeaderFeatures)> {
         if phys_len < V2_DATA_OFFSET {
             return Err(invalid("truncated encrypted database superblock"));
         }
-        let mut header_rest = vec![0u8; usize::try_from(V2_HEADER_LEN - 8).unwrap_or(4088)];
-        file.read_exact_at_raw(8, &mut header_rest)?;
-        let mut db_id = [0u8; 16];
-        db_id.copy_from_slice(&header_rest[0..16]);
-        if header_rest[16..].iter().any(|&b| b != 0) {
+        let mut header = vec![0u8; usize::try_from(V2_HEADER_LEN).unwrap_or(4096)];
+        file.read_exact_at_raw(0, &mut header)?;
+        if &header[0..8] != HEADER_MAGIC_V2 || header[24..28].iter().any(|&b| b != 0) {
             return Err(invalid("invalid encrypted database v2 header"));
         }
-        Ok(db_id)
+        let features = HeaderFeatures::decode_from_header(&header)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        features
+            .validate_open(false)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&header[8..24]);
+        Ok((db_id, features))
     }
 
     fn open_v2(file: EncFile, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
-        let db_id = Self::read_v2_db_id(&file, phys_len)?;
-        Self::open_v2_with_key(file, master_key, db_id, phys_len)
+        let (db_id, features) = Self::read_v2_header(&file, phys_len)?;
+        Self::open_v2_with_key(file, master_key, db_id, features, phys_len)
     }
 
     fn open_v2_with_passphrase(
@@ -583,15 +625,16 @@ impl EncryptedFileBackend {
         passphrase: &[u8],
         phys_len: u64,
     ) -> io::Result<Self> {
-        let db_id = Self::read_v2_db_id(&file, phys_len)?;
+        let (db_id, features) = Self::read_v2_header(&file, phys_len)?;
         let master_key = derive_passphrase_key(passphrase, &db_id)?;
-        Self::open_v2_with_key(file, &master_key, db_id, phys_len)
+        Self::open_v2_with_key(file, &master_key, db_id, features, phys_len)
     }
 
     fn open_v2_with_key(
         file: EncFile,
         master_key: &MasterKey,
         db_id: [u8; 16],
+        features: HeaderFeatures,
         mut phys_len: u64,
     ) -> io::Result<Self> {
         let cipher = PageCipher::new_v2(master_key, V2_PAGE_DOMAIN, db_id);
@@ -602,8 +645,8 @@ impl EncryptedFileBackend {
         file.read_exact_at_raw(V2_SLOT_A_OFFSET, &mut primary_buf)?;
         file.read_exact_at_raw(V2_SLOT_B_OFFSET, &mut backup_buf)?;
 
-        let primary_slot = decode_superblock(&sb_cipher, &db_id, 0, &primary_buf);
-        let backup_slot = decode_superblock(&sb_cipher, &db_id, 1, &backup_buf);
+        let primary_slot = decode_superblock(&sb_cipher, &db_id, 0, features, &primary_buf);
+        let backup_slot = decode_superblock(&sb_cipher, &db_id, 1, features, &backup_buf);
 
         let mut candidates: Vec<(u8, u64, u64, [u8; LOGICAL_BLOCK_LEN])> = Vec::with_capacity(2);
         if let Some((ga, la, ba)) = primary_slot {
@@ -657,6 +700,7 @@ impl EncryptedFileBackend {
             format: FormatState::V2 {
                 meta: Mutex::new(SuperblockMeta {
                     db_id,
+                    features,
                     sb_cipher,
                     active_slot,
                     generation,
@@ -821,6 +865,7 @@ impl EncryptedFileBackend {
             &meta.sb_cipher,
             &meta.db_id,
             next_slot,
+            meta.features,
             next_gen,
             new_logical_len,
             new_block_0,
@@ -999,6 +1044,178 @@ impl EncryptedFileBackend {
             self.stage_superblock_v2(new_len, &b0)?;
         }
         Ok(())
+    }
+
+    /// Returns the `HPQLFT01` feature flags recorded in this encrypted file's header.
+    #[must_use]
+    pub fn header_features(&self) -> HeaderFeatures {
+        match &self.format {
+            FormatState::V1 => HeaderFeatures::ZERO,
+            FormatState::V2 { meta, .. } => {
+                meta.lock().map_or(HeaderFeatures::ZERO, |m| m.features)
+            }
+        }
+    }
+
+    /// Crash-safely ensures that at least `required` feature bits are recorded in `HPQLFT01`
+    /// and cryptographically bound into the `HPQLENC2` A/B superblock AEAD when `incompat != 0`.
+    #[allow(clippy::too_many_lines)]
+    pub fn ensure_header_features(&self, required: HeaderFeatures) -> io::Result<()> {
+        let FormatState::V2 { meta, block_0 } = &self.format else {
+            return Ok(());
+        };
+        {
+            let m = meta
+                .lock()
+                .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
+            if m.features.contains(required)
+                && (m.features.incompat == 0 || m.features.auth_header())
+            {
+                return Ok(());
+            }
+        }
+        let _guard = self
+            .write_mu
+            .lock()
+            .map_err(|_| io::Error::other("storage lock poisoned"))?;
+        let dirty = meta
+            .lock()
+            .map_err(|_| io::Error::other("superblock meta lock poisoned"))?
+            .sb_dirty;
+        if dirty {
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            let b0 = *block_0
+                .read()
+                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+            let cur_len = self.logical_len.load(Ordering::Acquire);
+            if let Err(e) = self.commit_superblock_v2(cur_len, &b0) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+        }
+
+        let mut m = meta
+            .lock()
+            .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
+        if m.features.contains(required)
+            && (m.features.incompat == 0 || m.features.auth_header())
+        {
+            return Ok(());
+        }
+        let prev_features = m.features;
+        let next_features = prev_features.union_normalized(required);
+        if next_features == prev_features {
+            return Ok(());
+        }
+        let feat_block = next_features.encode_block_bytes();
+        let feat_off = u64::try_from(FEATURE_BLOCK_OFFSET).unwrap_or(28);
+        let aad_changed = prev_features.sb_auth_features() != next_features.sb_auth_features();
+        if aad_changed {
+            let b0 = *block_0
+                .read()
+                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+            let cur_len = self.logical_len.load(Ordering::Acquire);
+            let prev_slot = m.active_slot;
+            let next_slot = prev_slot ^ 1;
+            let gen1 = m
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("superblock generation overflow"))?;
+            let sealed1 = encode_superblock(
+                &m.sb_cipher,
+                &m.db_id,
+                next_slot,
+                next_features,
+                gen1,
+                cur_len,
+                &b0,
+            )?;
+            if let Err(e) = self.write_all_pos(slot_offset(next_slot), &sealed1) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.write_all_pos(feat_off, &feat_block) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            let gen2 = gen1
+                .checked_add(1)
+                .ok_or_else(|| invalid("superblock generation overflow"))?;
+            let sealed2 = encode_superblock(
+                &m.sb_cipher,
+                &m.db_id,
+                prev_slot,
+                next_features,
+                gen2,
+                cur_len,
+                &b0,
+            )?;
+            if let Err(e) = self.write_all_pos(slot_offset(prev_slot), &sealed2) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            m.features = next_features;
+            m.active_slot = prev_slot;
+            m.generation = gen2;
+            m.sb_dirty = false;
+        } else {
+            if let Err(e) = self.write_all_pos(feat_off, &feat_block) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            m.features = next_features;
+        }
+        Ok(())
+    }
+}
+
+/// Shared wrapper allowing [`crate::RedbStorage`] to retain direct access to its
+/// [`EncryptedFileBackend`] for `HPQLFT01` header feature inspection and upgrades.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedEncryptedBackend(pub(crate) Arc<EncryptedFileBackend>);
+
+impl StorageBackend for SharedEncryptedBackend {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+
+    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.0.read(offset, len)
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self, eventual: bool) -> io::Result<()> {
+        self.0.sync_data(eventual)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
     }
 }
 

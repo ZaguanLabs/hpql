@@ -22,8 +22,9 @@ use redb::{
 };
 
 use crate::{
-    BatchOp, DiskReserve, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine, Transaction,
-    encrypted::{EncryptedFileBackend, has_encrypted_magic},
+    BatchOp, DiskReserve, HeaderFeatures, KvPairs, ReadView, RowScan, RowVisitor, StorageEngine,
+    Transaction,
+    encrypted::{EncryptedFileBackend, SharedEncryptedBackend, has_encrypted_magic},
     transaction::Read,
 };
 
@@ -85,6 +86,7 @@ struct CommitRequest {
 /// `redb`-backed ACID storage engine with group-commit write batching.
 pub struct RedbStorage {
     db: Arc<Database>,
+    encrypted: Option<Arc<EncryptedFileBackend>>,
     revision: Arc<AtomicU64>,
     durability: Arc<AtomicU8>,
     writer_tx: Option<mpsc::Sender<CommitRequest>>,
@@ -112,16 +114,24 @@ impl std::fmt::Debug for RedbStorage {
 }
 
 impl RedbStorage {
-    fn from_database(db: Database) -> Result<Self, HpqlError> {
-        Self::start_writer_with_durability(db, None, Durability::Full)
+    fn from_database(
+        db: Database,
+        encrypted: Option<Arc<EncryptedFileBackend>>,
+    ) -> Result<Self, HpqlError> {
+        Self::start_writer_with_durability(db, encrypted, None, Durability::Full)
     }
 
-    fn start_writer(db: Database, disk: Option<Arc<DiskReserve>>) -> Result<Self, HpqlError> {
-        Self::start_writer_with_durability(db, disk, Durability::Full)
+    fn start_writer(
+        db: Database,
+        encrypted: Option<Arc<EncryptedFileBackend>>,
+        disk: Option<Arc<DiskReserve>>,
+    ) -> Result<Self, HpqlError> {
+        Self::start_writer_with_durability(db, encrypted, disk, Durability::Full)
     }
 
     fn start_writer_with_durability(
         db: Database,
+        encrypted: Option<Arc<EncryptedFileBackend>>,
         disk: Option<Arc<DiskReserve>>,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
@@ -152,6 +162,7 @@ impl RedbStorage {
 
         Ok(Self {
             db,
+            encrypted,
             revision,
             durability: durability_flag,
             writer_tx: Some(writer_tx),
@@ -188,8 +199,8 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
-        Self::start_writer_with_durability(db, None, durability)
+        let (db, enc) = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens an existing encrypted `redb` database with explicit cache and durability.
@@ -199,11 +210,11 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::existing(path, master_key),
             cache_bytes,
         )?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens or creates a **passphrase-protected** `HPQLENC2` database with explicit cache and durability.
@@ -213,11 +224,11 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::open_with_passphrase(path, passphrase),
             cache_bytes,
         )?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens an existing passphrase-protected `HPQLENC2` database with explicit cache and durability.
@@ -227,11 +238,11 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::existing_with_passphrase(path, passphrase),
             cache_bytes,
         )?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens or creates an **unencrypted** local `redb` database at `path`.
@@ -254,7 +265,7 @@ impl RedbStorage {
             .set_cache_size(cache_bytes)
             .create(path)
             .map_err(|e| HpqlError::Storage(format!("failed to open unencrypted database: {e}")))?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, None, None, durability)
     }
 
     /// Opens an existing **unencrypted** local `redb` database without creating a missing file.
@@ -274,7 +285,7 @@ impl RedbStorage {
             .set_cache_size(cache_bytes)
             .open(path)
             .map_err(|e| HpqlError::Storage(format!("failed to open unencrypted database: {e}")))?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, None, None, durability)
     }
 
     /// Opens or creates an **unencrypted** local `redb` database (default 16 MiB cache, `Full` durability).
@@ -300,8 +311,8 @@ impl RedbStorage {
         cache_bytes: usize,
         disk: Option<Arc<DiskReserve>>,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
-        Self::start_writer(db, disk)
+        let (db, enc) = Self::database(EncryptedFileBackend::open(path, master_key), cache_bytes)?;
+        Self::start_writer(db, Some(enc), disk)
     }
 
     pub(crate) fn open_existing_with_disk(
@@ -310,11 +321,11 @@ impl RedbStorage {
         cache_bytes: usize,
         disk: Option<Arc<DiskReserve>>,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::existing(path, master_key),
             cache_bytes,
         )?;
-        Self::start_writer(db, disk)
+        Self::start_writer(db, Some(enc), disk)
     }
 
     pub fn disk_reserve(&self) -> Option<Arc<DiskReserve>> {
@@ -324,9 +335,12 @@ impl RedbStorage {
     fn database(
         backend: std::io::Result<EncryptedFileBackend>,
         cache_bytes: usize,
-    ) -> Result<Database, HpqlError> {
-        let backend = backend
-            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted backend: {e}")))?;
+    ) -> Result<(Database, Arc<EncryptedFileBackend>), HpqlError> {
+        let backend = Arc::new(
+            backend.map_err(|e| {
+                HpqlError::Storage(format!("failed to open encrypted backend: {e}"))
+            })?,
+        );
         // redb expects complete pages, including when reconstructing its layout
         // after an interrupted shutdown. Reject a partial length before repair.
         let len = backend
@@ -335,30 +349,32 @@ impl RedbStorage {
         if len % 4096 != 0 {
             return Err(HpqlError::Storage("incomplete database page".into()));
         }
-        Database::builder()
+        let db = Database::builder()
             .set_cache_size(cache_bytes)
-            .create_with_backend(backend)
-            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))
+            .create_with_backend(SharedEncryptedBackend(Arc::clone(&backend)))
+            .map_err(|e| HpqlError::Storage(format!("failed to open encrypted database: {e}")))?;
+        Ok((db, backend))
     }
 
     /// Open an existing database for offline maintenance. Never initialize a missing file.
     pub fn open_existing(path: &Path, key: &MasterKey) -> Result<Self, HpqlError> {
-        Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)
-            .and_then(Self::from_database)
+        let (db, enc) = Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)?;
+        Self::from_database(db, Some(enc))
     }
 
     /// Initialize an empty, private staging file supplied by the caller.
     pub fn initialize_encrypted(file: std::fs::File, key: &MasterKey) -> Result<Self, HpqlError> {
-        Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::initialize(file, key),
             64 * 1024 * 1024,
-        )
-        .and_then(Self::from_database)
+        )?;
+        Self::from_database(db, Some(enc))
     }
 
     /// Reopen a closed staging database and verify the committed tree before publication.
     pub fn verify_staged(path: &Path, key: &MasterKey) -> Result<(), HpqlError> {
-        let mut db = Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)?;
+        let (mut db, _enc) =
+            Self::database(EncryptedFileBackend::existing(path, key), 64 * 1024 * 1024)?;
         if !db
             .check_integrity()
             .map_err(|e| HpqlError::Storage(e.to_string()))?
@@ -377,11 +393,11 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::open_sim(fs, path, master_key),
             cache_bytes,
         )?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens an existing encrypted `redb` database on a simulated [`crate::fault_sim::FaultFs`].
@@ -393,11 +409,11 @@ impl RedbStorage {
         cache_bytes: usize,
         durability: Durability,
     ) -> Result<Self, HpqlError> {
-        let db = Self::database(
+        let (db, enc) = Self::database(
             EncryptedFileBackend::existing_sim(fs, path, master_key),
             cache_bytes,
         )?;
-        Self::start_writer_with_durability(db, None, durability)
+        Self::start_writer_with_durability(db, Some(enc), None, durability)
     }
 
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` (default 64 MiB cache).
@@ -416,7 +432,7 @@ impl RedbStorage {
         path: impl AsRef<Path>,
         master_key: &MasterKey,
     ) -> Result<bool, HpqlError> {
-        let mut db = Self::database(
+        let (mut db, _enc) = Self::database(
             EncryptedFileBackend::existing(path.as_ref(), master_key),
             64 * 1024 * 1024,
         )?;
@@ -430,7 +446,7 @@ impl RedbStorage {
         path: impl AsRef<Path>,
         passphrase: &[u8],
     ) -> Result<bool, HpqlError> {
-        let mut db = Self::database(
+        let (mut db, _enc) = Self::database(
             EncryptedFileBackend::existing_with_passphrase(path.as_ref(), passphrase),
             64 * 1024 * 1024,
         )?;
@@ -477,7 +493,7 @@ impl RedbStorage {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .map_err(|e| HpqlError::Storage(format!("failed to create in-memory database: {e}")))?;
-        Self::from_database(db)
+        Self::from_database(db, None)
     }
 }
 
@@ -1262,6 +1278,30 @@ impl StorageEngine for RedbStorage {
             && self.disk.as_deref().is_none_or(DiskReserve::ready)
     }
 
+    fn header_features(&self) -> HeaderFeatures {
+        self.encrypted
+            .as_deref()
+            .map_or(HeaderFeatures::ZERO, EncryptedFileBackend::header_features)
+    }
+
+    fn ensure_header_features(&self, required: HeaderFeatures) -> Result<(), HpqlError> {
+        let Some(ref enc) = self.encrypted else {
+            return Ok(());
+        };
+        if !self.writer_healthy() {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".into(),
+            ));
+        }
+        if let Err(e) = enc.ensure_header_features(required) {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::Storage(format!(
+                "encrypted header feature upgrade failed: {e}"
+            )));
+        }
+        Ok(())
+    }
+
     fn begin_transaction(&self) -> Result<Transaction, HpqlError> {
         // Read the revision BEFORE pinning. Racing a commit can only cause
         // extra validation, never label an old snapshot with a newer revision.
@@ -1385,7 +1425,7 @@ mod tests {
         let backend = SyncProbe::default();
         let state = Arc::clone(&backend.state);
         let db = Database::builder().create_with_backend(backend).unwrap();
-        (RedbStorage::from_database(db).unwrap(), state)
+        (RedbStorage::from_database(db, None).unwrap(), state)
     }
 
     #[test]
@@ -1397,7 +1437,7 @@ mod tests {
         let database = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .unwrap();
-        let db = RedbStorage::start_writer(database, Some(disk)).unwrap();
+        let db = RedbStorage::start_writer(database, None, Some(disk)).unwrap();
         db.put("t", b"key", b"first").unwrap();
         std::fs::remove_file(&marker).unwrap();
         assert!(!db.writer_healthy());

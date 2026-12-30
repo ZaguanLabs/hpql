@@ -332,3 +332,289 @@ fn packed_storage_reopen_and_compaction_preserve_all_indexes_verified_by_explain
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
+-> Result<(), HpqlError> {
+    use hpql_storage::{HeaderFeatures, StorageEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Plain table + rolled-back COLLATE NOCASE DDL MUST leave HeaderFeatures::ZERO and
+    //    omit zero catalog feature fields from serialized JSON.
+    let plain_path = dir.path().join("plain_and_rollback.hpqldb");
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &plain_path,
+            1 << 20,
+            Durability::Full,
+            true,
+        )?);
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        let mut s = Session::default();
+        exec(&engine, &mut s, "TABLE plain_t { id i64 PRIMARY KEY, v str };");
+        assert_eq!(store.header_features(), HeaderFeatures::ZERO);
+        let snap = engine.snapshot()?;
+        assert_eq!(snap.catalog().ro_compat_features, 0);
+        assert_eq!(snap.catalog().incompat_features, 0);
+        let cat_json = serde_json::to_string(snap.catalog()).unwrap();
+        assert!(!cat_json.contains("incompat_features"));
+        assert!(!cat_json.contains("ro_compat_features"));
+
+        // Transactional DDL that rolls back MUST NOT stamp HPQLFT01 or Catalog!
+        exec(&engine, &mut s, "BEGIN;");
+        exec(
+            &engine,
+            &mut s,
+            "TABLE rolled_back { id i64 PRIMARY KEY, email str COLLATE NOCASE };",
+        );
+        exec(&engine, &mut s, "ROLLBACK;");
+        assert_eq!(
+            store.header_features(),
+            HeaderFeatures::ZERO,
+            "rolled-back COLLATE NOCASE DDL must not stamp HPQLFT01"
+        );
+    }
+
+    // 2. RO_COMPAT features (CHECK, STORED generated, PRAGMA user_version) set ONLY
+    //    RO_COMPAT_SCHEMA_META without unnecessary incompat bits.
+    let ro_compat_path = dir.path().join("ro_compat.hpqldb");
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &ro_compat_path,
+            1 << 20,
+            Durability::Full,
+            true,
+        )?);
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        let mut s = Session::default();
+        exec(
+            &engine,
+            &mut s,
+            "TABLE checked { id i64 PRIMARY KEY, qty i64 CHECK (qty > 0), dbl i64 GENERATED ALWAYS AS (qty * 2) STORED };",
+        );
+        assert_eq!(
+            store.header_features(),
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: 0,
+            }
+        );
+        let snap = engine.snapshot()?;
+        assert_eq!(snap.catalog().ro_compat_features, Catalog::RO_COMPAT_SCHEMA_META);
+        assert_eq!(snap.catalog().incompat_features, 0);
+    }
+    let pragma_path = dir.path().join("pragma_meta.hpqldb");
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &pragma_path,
+            1 << 20,
+            Durability::Full,
+            true,
+        )?);
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        engine.set_db_pragma_i64("default", "user_version", 42, None)?;
+        assert_eq!(
+            store.header_features().ro_compat,
+            HeaderFeatures::RO_COMPAT_SCHEMA_META
+        );
+        assert_eq!(store.header_features().incompat, 0);
+        assert_eq!(
+            engine.snapshot()?.catalog().ro_compat_features,
+            Catalog::RO_COMPAT_SCHEMA_META
+        );
+    }
+
+    // 3. Committed INCOMPAT features (COLLATE NOCASE in transactional DDL, WITHOUT ROWID,
+    //    VIRTUAL generated column) set exact Catalog bits AND HPQLFT01 INCOMPAT + AUTH_HEADER.
+    let incompat_path = dir.path().join("incompat_ddl.hpqldb");
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &incompat_path,
+            1 << 20,
+            Durability::Full,
+            true,
+        )?);
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        let mut s = Session::default();
+
+        // Transactional DDL commit must NOT cause OCC TransactionConflict when upgrading header!
+        exec(&engine, &mut s, "BEGIN;");
+        exec(
+            &engine,
+            &mut s,
+            "TABLE users { id i64 PRIMARY KEY, email str COLLATE NOCASE, INDEX idx_e (email) };",
+        );
+        exec(&engine, &mut s, "COMMIT;");
+
+        assert_eq!(
+            store.header_features().incompat,
+            HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS | HeaderFeatures::INCOMPAT_AUTH_HEADER
+        );
+        let cat1 = engine.snapshot()?.catalog().clone();
+        assert_eq!(cat1.incompat_features, Catalog::INCOMPAT_COLLATE_NOCASE);
+
+        // Add VIRTUAL generated column via ALTER TABLE -> also adds INCOMPAT_GENERATED_VIRTUAL.
+        exec(
+            &engine,
+            &mut s,
+            "ALTER TABLE users ADD COLUMN tag str GENERATED ALWAYS AS (lower(email)) VIRTUAL;",
+        );
+        let cat2 = engine.snapshot()?.catalog().clone();
+        assert_eq!(
+            cat2.incompat_features,
+            Catalog::INCOMPAT_COLLATE_NOCASE | Catalog::INCOMPAT_GENERATED_VIRTUAL
+        );
+    }
+
+    // 4. Pre-patch DB reconciliation: Catalog with `without_rowid = true` persisted while
+    //    `HPQLFT01 == ZERO` is automatically upgraded on RW `Engine::open`!
+    let reconcile_path = dir.path().join("reconcile_prepatch.hpqldb");
+    {
+        let store = PackedStorage::open_unencrypted(&reconcile_path, 1 << 20, Durability::Full, true)?;
+        let mut cat = Catalog::default();
+        let tbl = hpql_core::TableDef {
+            name: "kv".into(),
+            columns: vec![
+                hpql_core::ColumnDef {
+                    name: "k".into(),
+                    col_type: ColumnType::Str { max_len: None },
+                    nullable: false,
+                    primary_key: true,
+                    auto_increment: false,
+                    unique: false,
+                    hidden: false,
+                    foreign_key: None,
+                    default_value: None,
+                    generated: None,
+                    collate_nocase: false,
+                },
+                hpql_core::ColumnDef {
+                    name: "v".into(),
+                    col_type: ColumnType::Str { max_len: None },
+                    nullable: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    unique: false,
+                    hidden: false,
+                    foreign_key: None,
+                    default_value: None,
+                    generated: None,
+                    collate_nocase: false,
+                },
+            ],
+            primary_key_columns: vec!["k".into()],
+            indexes: Vec::new(),
+            vector_indexes: Vec::new(),
+            fulltext_indexes: Vec::new(),
+            ttl_column: None,
+            triggers: Vec::new(),
+            check_constraints: Vec::new(),
+            without_rowid: true,
+        };
+        cat.databases
+            .get_mut("default")
+            .unwrap()
+            .tables
+            .insert("kv".into(), tbl);
+        // Write raw pre-patch JSON directly to storage without calling `Catalog::save`.
+        let raw = serde_json::to_vec(&cat).unwrap();
+        store.put("__hpql_meta", b"catalog_v1", &raw)?;
+        assert_eq!(store.header_features(), HeaderFeatures::ZERO);
+    }
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &reconcile_path,
+            1 << 20,
+            Durability::Full,
+            false,
+        )?);
+        let _engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        assert_eq!(
+            store.header_features().incompat,
+            HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS | HeaderFeatures::INCOMPAT_AUTH_HEADER
+        );
+    }
+
+    // 5. Future catalog versions & unknown catalog flags fail closed on open, reload_catalog,
+    //    and restore_batches!
+    let future_path = dir.path().join("future_cat.hpqldb");
+    {
+        let store = Arc::new(PackedStorage::open_unencrypted(
+            &future_path,
+            1 << 20,
+            Durability::Full,
+            true,
+        )?);
+        let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
+        let mut s = Session::default();
+        exec(&engine, &mut s, "TABLE t { id i64 PRIMARY KEY };");
+        drop(engine);
+
+        // Open a concurrent RO Engine BEFORE mutating the catalog on disk.
+        let ro_store = Arc::new(PackedStorage::open_unencrypted_read_only(&future_path, 1 << 20)?);
+        let ro_engine = Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>)?;
+
+        // (a) Future `index_encoding_version = 2`: rejected by open (RO & RW), reload_catalog, restore_batches.
+        let mut future_v2 = Catalog::load(store.as_ref())?;
+        future_v2.index_encoding_version = 2;
+        store.put(
+            "__hpql_meta",
+            b"catalog_v1",
+            &serde_json::to_vec(&future_v2).unwrap(),
+        )?;
+        assert!(ro_store.refresh_snapshot()?);
+        assert!(ro_engine.reload_catalog().is_err());
+        assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
+        assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_err());
+        let staging = Engine::open(Arc::new(hpql_storage::RedbStorage::in_memory()?))?;
+        assert!(staging.restore_batches::<HpqlError>(future_v2, |_, _| Ok(None)).is_err());
+
+        // (b) Unknown `Catalog.incompat_features`: rejected by open (RO & RW), reload_catalog, restore_batches.
+        let mut future_incompat = Catalog::load(store.as_ref())?;
+        future_incompat.index_encoding_version = 1;
+        future_incompat.incompat_features = 1 << 16;
+        store.put(
+            "__hpql_meta",
+            b"catalog_v1",
+            &serde_json::to_vec(&future_incompat).unwrap(),
+        )?;
+        assert!(ro_store.refresh_snapshot()?);
+        assert!(ro_engine.reload_catalog().is_err());
+        assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
+        assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_err());
+        assert!(staging.restore_batches::<HpqlError>(future_incompat, |_, _| Ok(None)).is_err());
+
+        // (c) Unknown `Catalog.ro_compat_features`: ALLOWED on RO open & reload_catalog,
+        //     REJECTED on RW open & restore_batches!
+        let mut future_ro = Catalog::load(store.as_ref())?;
+        future_ro.incompat_features = 0;
+        future_ro.ro_compat_features = 1 << 16;
+        store.put(
+            "__hpql_meta",
+            b"catalog_v1",
+            &serde_json::to_vec(&future_ro).unwrap(),
+        )?;
+        assert!(ro_store.refresh_snapshot()?);
+        ro_engine.reload_catalog()?;
+        assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_ok());
+        assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
+        assert!(staging.restore_batches::<HpqlError>(future_ro, |_, _| Ok(None)).is_err());
+
+        // (d) Legacy v0 catalog (`index_encoding_version = 0`): rejected on RO open & RO reload_catalog!
+        let mut legacy_v0 = Catalog::load(store.as_ref())?;
+        legacy_v0.ro_compat_features = 0;
+        legacy_v0.index_encoding_version = 0;
+        store.put(
+            "__hpql_meta",
+            b"catalog_v1",
+            &serde_json::to_vec(&legacy_v0).unwrap(),
+        )?;
+        assert!(ro_store.refresh_snapshot()?);
+        assert!(ro_engine.reload_catalog().is_err());
+        assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_err());
+    }
+    Ok(())
+}

@@ -94,9 +94,10 @@ impl Engine {
             .ddl_mu
             .lock()
             .map_err(|_| invalid("ddl lock poisoned"))?;
-        let (tx, catalog) = self.sequences.snapshot(self.storage.as_ref())?;
+        let (tx, mut catalog) = self.sequences.snapshot(self.storage.as_ref())?;
         let cutoff = now_micros();
         validate_catalog(&catalog)?;
+        catalog.sync_required_features();
         Ok(Snapshot {
             catalog,
             tx,
@@ -143,6 +144,7 @@ impl Engine {
         mut read: impl FnMut(&str, &str) -> Result<Option<Vec<RowMap>>, E>,
     ) -> Result<(usize, usize), E> {
         validate_catalog(&catalog)?;
+        catalog.validate_open(false)?;
         catalog.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
         let _ddl = self
             .ddl_mu
@@ -200,6 +202,7 @@ impl Engine {
         const CHUNK_ROWS: usize = 1024;
         let mut catalog = snapshot.catalog().clone();
         validate_catalog(&catalog)?;
+        catalog.validate_open(false)?;
         catalog.index_encoding_version = crate::catalog::CURRENT_INDEX_ENCODING_VERSION;
         let _ddl = self
             .ddl_mu

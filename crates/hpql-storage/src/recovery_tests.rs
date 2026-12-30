@@ -288,4 +288,154 @@ fn legacy_v1_database_opens_and_upgrades_on_compact() -> TestResult {
     Ok(())
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hpqlenc2_header_features_auth_aad_and_multi_db_propagation() -> TestResult {
+    use crate::{HeaderFeatures, MultiDbStorage};
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("enc_features.hpqldb");
+    let key = MasterKey::generate();
+
+    // 1. Create HPQLENC2 DB, upgrade RO_COMPAT (Case B) then INCOMPAT (Case A with AEAD AAD).
+    {
+        let store = RedbStorage::open_encrypted(&db_path, &key)?;
+        assert_eq!(store.header_features(), HeaderFeatures::ZERO);
+        store.put("items", b"k1", b"v1")?;
+
+        store.ensure_header_features(HeaderFeatures {
+            compat: 0,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: 0,
+        })?;
+        assert_eq!(
+            store.header_features(),
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: 0,
+            }
+        );
+
+        store.ensure_header_features(HeaderFeatures {
+            compat: 0,
+            ro_compat: 0,
+            incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+        })?;
+        assert_eq!(
+            store.header_features(),
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                    | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+            }
+        );
+        store.put("items", b"k2", b"v2")?;
+    }
+
+    // 2. Reopen verifies persisted features and authenticated superblocks.
+    {
+        let reopened = RedbStorage::open_existing(&db_path, &key)?;
+        assert_eq!(
+            reopened.header_features(),
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                    | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+            }
+        );
+        assert_eq!(reopened.get("items", b"k1")?, Some(b"v1".to_vec()));
+        assert_eq!(reopened.get("items", b"k2")?, Some(b"v2".to_vec()));
+    }
+
+    let clean = fs::read(&db_path)?;
+
+    // 3. Tampering attacks against HPQLENC2 `HPQLFT01` MUST all fail closed!
+    // (a) Strip `HPQLFT01` bytes 28..52 to all zeros -> AEAD mismatch!
+    let mut stripped = clean.clone();
+    stripped[28..52].fill(0);
+    fs::write(&db_path, &stripped)?;
+    assert!(
+        RedbStorage::open_existing(&db_path, &key).is_err(),
+        "HPQLENC2 accepted stripped HPQLFT01 header"
+    );
+
+    // (b) Forge valid CRC32 clearing `INCOMPAT_AUTH_HEADER` -> AEAD mismatch!
+    let mut cleared_auth = clean.clone();
+    HeaderFeatures {
+        compat: 0,
+        ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+        incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+    }
+    .encode_into_header(&mut cleared_auth[..4096]);
+    fs::write(&db_path, &cleared_auth)?;
+    assert!(
+        RedbStorage::open_existing(&db_path, &key).is_err(),
+        "HPQLENC2 accepted forged header without INCOMPAT_AUTH_HEADER"
+    );
+
+    // (c) Unknown `incompat` bit -> rejected before superblock open!
+    let mut unknown_incompat = clean.clone();
+    HeaderFeatures {
+        compat: 0,
+        ro_compat: 0,
+        incompat: 0x0000_0080,
+    }
+    .encode_into_header(&mut unknown_incompat[..4096]);
+    fs::write(&db_path, &unknown_incompat)?;
+    let err = RedbStorage::open_existing(&db_path, &key).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported incompatible"),
+        "expected incompat error, got: {err}"
+    );
+
+    // (d) Unknown `ro_compat` bit -> rejected on RW open!
+    let mut unknown_ro = clean.clone();
+    HeaderFeatures {
+        compat: 0,
+        ro_compat: 0x0000_0080,
+        incompat: 0,
+    }
+    .encode_into_header(&mut unknown_ro[..4096]);
+    fs::write(&db_path, &unknown_ro)?;
+    let err = RedbStorage::open_existing(&db_path, &key).unwrap_err();
+    assert!(
+        err.to_string().contains("read-only-compatible"),
+        "expected ro_compat error, got: {err}"
+    );
+
+    // 4. MultiDbStorage propagates `ensure_header_features` across system, existing user DBs,
+    //    and newly created user DBs.
+    let multi_dir = dir.path().join("multi");
+    {
+        let multi = MultiDbStorage::open_encrypted(&multi_dir, &key, 16 * 1024 * 1024)?;
+        multi.create_database("app")?;
+        multi.put("db:app:tbl:t", b"1", b"one")?;
+        multi.ensure_header_features(HeaderFeatures {
+            compat: 0,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+        })?;
+        // Create another database AFTER the upgrade; it must inherit system features!
+        multi.create_database("later")?;
+        multi.put("db:later:tbl:t", b"2", b"two")?;
+    }
+    let expected = HeaderFeatures {
+        compat: 0,
+        ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+        incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+    };
+    for rel in ["system.hpqldb", "databases/app.hpqldb", "databases/later.hpqldb"] {
+        let store = RedbStorage::open_existing(&multi_dir.join(rel), &key)?;
+        assert_eq!(
+            store.header_features(),
+            expected,
+            "missing header features on {rel}"
+        );
+    }
+    Ok(())
+}
+
 use std::io;

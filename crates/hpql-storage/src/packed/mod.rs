@@ -51,9 +51,9 @@ use crate::{
 };
 
 use block::{
-    BlockBuilder, BlockData, BlockHit, BlockStreamCursor, CompressScratch, OUTLIER_SHRINK_TARGET,
-    OUTLIER_SHRINK_THRESHOLD, ReusableBlockCursor, compress_block_into, decode_varint,
-    encode_varint, seal_metadata_block, unseal_block,
+    BlockBuilder, BlockData, BlockHit, BlockStreamCursor, CompressScratch, FLAG_SHUFFLE_LZ4,
+    OUTLIER_SHRINK_TARGET, OUTLIER_SHRINK_THRESHOLD, ReusableBlockCursor, compress_block_into,
+    decode_varint, encode_varint, seal_metadata_block, unseal_block,
 };
 use bloom::BloomFilter;
 use cache::{BlockCache, RowCache};
@@ -72,13 +72,14 @@ const MAGIC_ENC: &[u8; 8] = b"HPQLPKE1";
 const WAL_MAGIC: &[u8; 4] = b"HPWL";
 const WAL_MAGIC_V2: &[u8; 4] = b"HPW2";
 const FEATURE_BLOCK_MAGIC: &[u8; 8] = b"HPQLFT01";
-const FEATURE_BLOCK_OFFSET: usize = 28;
-const FEATURE_BLOCK_END: usize = 52;
+pub(crate) const FEATURE_BLOCK_OFFSET: usize = 28;
+pub(crate) const FEATURE_BLOCK_END: usize = 52;
 
-/// Bit-classed forward/backward-compatibility feature flags persisted in the `PackedStorage`
-/// file header (`HPQLFT01` block at bytes `28..52`).
+/// Bit-classed forward/backward-compatibility feature flags persisted in the database
+/// file header (`HPQLFT01` block at bytes `28..52` on both `HPQLPK1`/`HPQLPKE1` and `HPQLENC2`).
 ///
-/// - `compat`: optional features safe for older binaries to ignore on both reads and writes.
+/// - `compat`: optional features safe for older binaries to ignore on both reads and writes
+///   (pre-`HPQLFT01` `v0.6.x`–`v0.7.x` binaries still reject any non-zero `28..4096`).
 /// - `ro_compat`: features safe for older binaries to ignore on `read_only` opens, but rejected
 ///   on read-write opens to prevent silent format degradation.
 /// - `incompat`: features requiring a newer binary for *both* read-only and read-write opens.
@@ -100,11 +101,37 @@ impl HeaderFeatures {
         incompat: 0,
     };
 
+    /// `compat` bit: one or more data blocks use 4-byte shuffle+LZ4 (`FLAG_SHUFFLE_LZ4 = 0x02`).
+    /// Understood by `v0.8.0+`; setting this bit prevents pre-`HPQLFT01` `v0.7.x` binaries from
+    /// opening `zone_maps(false)` (`SEG_FOOTER_V1`) files and misparsing `0x02` blocks as raw.
+    pub const COMPAT_SHUFFLE_LZ4: u32 = 1 << 0;
+
+    /// `ro_compat` bit: catalog uses write-side schema invariants or metadata (`CHECK` constraints,
+    /// `STORED` generated columns, non-zero `user_version`/`application_id`) that older read-only
+    /// readers can safely read but older read-write binaries would violate or strip on DDL.
+    pub const RO_COMPAT_SCHEMA_META: u32 = 1 << 0;
+
+    /// `incompat` bit: superblock AAD (`HPQLPKE1` / `HPQLENC2`) and CRC32C (`HPQLPK1`)
+    /// cryptographically bind all 12 bytes of `(compat, ro_compat, incompat)`, preventing
+    /// header flag stripping or tampering. Automatically set whenever any `incompat` bit is active.
+    pub const INCOMPAT_AUTH_HEADER: u32 = 1 << 0;
+
+    /// `incompat` bit: one or more segments use `BlockDirectory::Contiguous64` (`dir_kind = 0x02`)
+    /// for contiguous tables exceeding 4 GiB.
+    pub const INCOMPAT_CONTIGUOUS64_DIR: u32 = 1 << 1;
+
+    /// `incompat` bit: catalog uses post-`v0.8.4` / read-critical schema semantics (`COLLATE NOCASE`
+    /// lowercased index keys, `WITHOUT ROWID`, `VIRTUAL` generated columns, or catalog-level
+    /// `incompat_features`) that older readers would silently misinterpret.
+    pub const INCOMPAT_CATALOG_SEMANTICS: u32 = 1 << 2;
+
     /// Bitmask of `ro_compat` features understood by this binary.
-    pub const KNOWN_RO_COMPAT: u32 = 0;
+    pub const KNOWN_RO_COMPAT: u32 = Self::RO_COMPAT_SCHEMA_META;
 
     /// Bitmask of `incompat` features understood by this binary.
-    pub const KNOWN_INCOMPAT: u32 = 0;
+    pub const KNOWN_INCOMPAT: u32 = Self::INCOMPAT_AUTH_HEADER
+        | Self::INCOMPAT_CONTIGUOUS64_DIR
+        | Self::INCOMPAT_CATALOG_SEMANTICS;
 
     /// Returns `true` when no feature bits are set.
     #[must_use]
@@ -112,20 +139,71 @@ impl HeaderFeatures {
         self.compat == 0 && self.ro_compat == 0 && self.incompat == 0
     }
 
-    /// Writes the feature block into a 4 KiB header buffer (no-op when [`Self::is_zero`]).
+    /// Returns `true` when superblock AAD / CRC32C binds this feature set.
+    #[must_use]
+    pub const fn auth_header(self) -> bool {
+        (self.incompat & Self::INCOMPAT_AUTH_HEADER) != 0
+    }
+
+    /// Returns `Some(self)` iff superblock authentication binds `(compat, ro_compat, incompat)`.
+    #[must_use]
+    pub(crate) const fn sb_auth_features(self) -> Option<Self> {
+        if self.auth_header() { Some(self) } else { None }
+    }
+
+    /// Returns `true` when every bit set in `required` is already present in `self`.
+    #[must_use]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.compat & required.compat) == required.compat
+            && (self.ro_compat & required.ro_compat) == required.ro_compat
+            && (self.incompat & required.incompat) == required.incompat
+    }
+
+    /// Computes the union of `self` and `required`, automatically enabling
+    /// [`Self::INCOMPAT_AUTH_HEADER`] whenever any `incompat` bit is non-zero.
+    #[must_use]
+    pub const fn union_normalized(self, required: Self) -> Self {
+        let compat = self.compat | required.compat;
+        let ro_compat = self.ro_compat | required.ro_compat;
+        let mut incompat = self.incompat | required.incompat;
+        if incompat != 0 {
+            incompat |= Self::INCOMPAT_AUTH_HEADER;
+        }
+        Self {
+            compat,
+            ro_compat,
+            incompat,
+        }
+    }
+
+    /// Encodes the 24-byte `HPQLFT01` block (`28..52`), or 24 zero bytes when [`Self::is_zero`].
+    #[must_use]
+    pub(crate) fn encode_block_bytes(self) -> [u8; FEATURE_BLOCK_END - FEATURE_BLOCK_OFFSET] {
+        let mut block = [0u8; FEATURE_BLOCK_END - FEATURE_BLOCK_OFFSET];
+        if self.is_zero() {
+            return block;
+        }
+        block[0..8].copy_from_slice(FEATURE_BLOCK_MAGIC);
+        block[8..12].copy_from_slice(&self.compat.to_le_bytes());
+        block[12..16].copy_from_slice(&self.ro_compat.to_le_bytes());
+        block[16..20].copy_from_slice(&self.incompat.to_le_bytes());
+        let crc = crc32fast::hash(&block[0..20]);
+        block[20..24].copy_from_slice(&crc.to_le_bytes());
+        block
+    }
+
+    /// Writes the feature block into a 4 KiB header buffer, zeroing bytes `28..` first so
+    /// [`Self::ZERO`] always clears any stale `HPQLFT01` block and trailing bytes remain zero.
     pub fn encode_into_header(self, header: &mut [u8]) {
-        if self.is_zero() || header.len() < FEATURE_BLOCK_END {
+        if header.len() < FEATURE_BLOCK_END {
             return;
         }
-        header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 8].copy_from_slice(FEATURE_BLOCK_MAGIC);
-        header[FEATURE_BLOCK_OFFSET + 8..FEATURE_BLOCK_OFFSET + 12]
-            .copy_from_slice(&self.compat.to_le_bytes());
-        header[FEATURE_BLOCK_OFFSET + 12..FEATURE_BLOCK_OFFSET + 16]
-            .copy_from_slice(&self.ro_compat.to_le_bytes());
-        header[FEATURE_BLOCK_OFFSET + 16..FEATURE_BLOCK_OFFSET + 20]
-            .copy_from_slice(&self.incompat.to_le_bytes());
-        let crc = crc32fast::hash(&header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_OFFSET + 20]);
-        header[FEATURE_BLOCK_OFFSET + 20..FEATURE_BLOCK_END].copy_from_slice(&crc.to_le_bytes());
+        header[FEATURE_BLOCK_OFFSET..].fill(0);
+        if self.is_zero() {
+            return;
+        }
+        let block = self.encode_block_bytes();
+        header[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_END].copy_from_slice(&block);
     }
 
     /// Decodes and authenticates the optional feature block from a 4 KiB file header.
@@ -967,21 +1045,43 @@ fn sb_aad(db_id: &[u8; 16], slot: u8) -> [u8; 28] {
     aad
 }
 
+fn sb_aad_auth(db_id: &[u8; 16], slot: u8, features: HeaderFeatures) -> [u8; 40] {
+    let mut aad = [0u8; 40];
+    aad[..11].copy_from_slice(b"HPQLPKE1-SB");
+    aad[11..27].copy_from_slice(db_id);
+    aad[27] = slot;
+    aad[28..32].copy_from_slice(&features.compat.to_le_bytes());
+    aad[32..36].copy_from_slice(&features.ro_compat.to_le_bytes());
+    aad[36..40].copy_from_slice(&features.incompat.to_le_bytes());
+    aad
+}
+
 fn seal_superblock(
     sb: &Superblock,
     db_id: &[u8; 16],
     slot: u8,
+    features: HeaderFeatures,
     sb_cipher: Option<&PageCipher>,
 ) -> Result<Vec<u8>, HpqlError> {
     let plain = sb.encode_plain();
     if let Some(c) = sb_cipher {
-        let aad = sb_aad(db_id, slot);
-        c.encrypt_authenticated(&aad, &plain)
+        if features.auth_header() {
+            let aad = sb_aad_auth(db_id, slot, features);
+            c.encrypt_authenticated(&aad, &plain)
+        } else {
+            let aad = sb_aad(db_id, slot);
+            c.encrypt_authenticated(&aad, &plain)
+        }
     } else {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(b"HPQLPK1-SB");
         hasher.update(db_id);
         hasher.update(&[slot]);
+        if features.auth_header() {
+            hasher.update(&features.compat.to_le_bytes());
+            hasher.update(&features.ro_compat.to_le_bytes());
+            hasher.update(&features.incompat.to_le_bytes());
+        }
         hasher.update(&plain);
         let crc = hasher.finalize();
         let mut out = Vec::with_capacity(SB_PLAIN_SEALED_LEN);
@@ -995,11 +1095,17 @@ fn unseal_superblock(
     sealed: &[u8],
     db_id: &[u8; 16],
     slot: u8,
+    features: HeaderFeatures,
     sb_cipher: Option<&PageCipher>,
 ) -> Option<Superblock> {
     if let Some(c) = sb_cipher {
-        let aad = sb_aad(db_id, slot);
-        let plain = c.decrypt_authenticated(&aad, sealed).ok()?;
+        let plain = if features.auth_header() {
+            let aad = sb_aad_auth(db_id, slot, features);
+            c.decrypt_authenticated(&aad, sealed).ok()?
+        } else {
+            let aad = sb_aad(db_id, slot);
+            c.decrypt_authenticated(&aad, sealed).ok()?
+        };
         Superblock::decode_plain(&plain)
     } else {
         if sealed.len() != SB_PLAIN_SEALED_LEN {
@@ -1011,11 +1117,37 @@ fn unseal_superblock(
         hasher.update(b"HPQLPK1-SB");
         hasher.update(db_id);
         hasher.update(&[slot]);
+        if features.auth_header() {
+            hasher.update(&features.compat.to_le_bytes());
+            hasher.update(&features.ro_compat.to_le_bytes());
+            hasher.update(&features.incompat.to_le_bytes());
+        }
         hasher.update(plain);
         if hasher.finalize() != expected_crc {
             return None;
         }
         Superblock::decode_plain(plain)
+    }
+}
+
+/// Computes the full `HeaderFeatures` required by `cur_features` plus all active `segments`.
+fn required_storage_features(
+    cur_features: HeaderFeatures,
+    segments: &[Arc<Segment>],
+) -> HeaderFeatures {
+    let mut req = HeaderFeatures::ZERO;
+    for seg in segments {
+        if seg.uses_contiguous64() {
+            req.incompat |= HeaderFeatures::INCOMPAT_CONTIGUOUS64_DIR;
+        }
+        if seg.uses_shuffle_lz4 {
+            req.compat |= HeaderFeatures::COMPAT_SHUFFLE_LZ4;
+        }
+    }
+    if cur_features.contains(req) && (cur_features.incompat == 0 || cur_features.auth_header()) {
+        cur_features
+    } else {
+        cur_features.union_normalized(req)
     }
 }
 
@@ -3663,6 +3795,177 @@ impl PackedInner {
         }
     }
 
+    /// Commits a superblock transition and any newly required `HPQLFT01` header feature flags
+    /// crash-safely. Caller MUST hold `self.write_mu`.
+    ///
+    /// - When `next_features == prev_features`: single A/B superblock flip (`prev_slot ^ 1`).
+    /// - When `next_features` changes superblock AAD/CRC (`INCOMPAT_AUTH_HEADER` added or any bit
+    ///   changed while `INCOMPAT_AUTH_HEADER` is active):
+    ///   1. Write `next_slot` (`gen = prev_gen + 1`) sealed with `next_features` + sync.
+    ///   2. Write `HPQLFT01` (`28..52`) for `next_features` + sync.
+    ///   3. Write `prev_slot` (`gen = prev_gen + 2`) sealed with `next_features` + sync.
+    ///
+    ///   Crash before Step 2 recovers cleanly to `prev_slot` (`prev_features`); crash after Step 2
+    ///   recovers cleanly to `next_slot` (`next_features`) with older readers rejected at header check.
+    /// - When `next_features` keeps the legacy superblock AAD/CRC (adding `compat` or `ro_compat`
+    ///   without `INCOMPAT_AUTH_HEADER`):
+    ///   1. Write `HPQLFT01` (`28..52`) + sync.
+    ///   2. Write `next_slot` (`gen = prev_gen + 1`) + sync.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn commit_superblock_with_features_locked(
+        &self,
+        store: &BackingStore,
+        db_id: &[u8; 16],
+        prev_slot: u8,
+        prev_gen: u64,
+        prev_features: HeaderFeatures,
+        next_features: HeaderFeatures,
+        sb_template: Superblock,
+        durability: Durability,
+        context: &str,
+    ) -> Result<(u8, u64), HpqlError> {
+        let next_slot = prev_slot ^ 1;
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+        let sb1 = Superblock {
+            generation: next_gen,
+            ..sb_template
+        };
+        let _suppress = hpql_core::budget::suppress_interrupts();
+        if next_features == prev_features {
+            let sb_sealed = seal_superblock(
+                &sb1,
+                db_id,
+                next_slot,
+                next_features,
+                self.sb_cipher.as_ref(),
+            )?;
+            if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} superblock write failed: {e}"
+                )));
+            }
+            if durability == Durability::Full
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} superblock sync failed after write: {e}"
+                )));
+            }
+            return Ok((next_slot, next_gen));
+        }
+
+        let feat_block = next_features.encode_block_bytes();
+        let feat_offset = u64::try_from(FEATURE_BLOCK_OFFSET).unwrap_or(28);
+        let aad_changed = prev_features.sb_auth_features() != next_features.sb_auth_features();
+        if aad_changed {
+            let sb1_sealed = seal_superblock(
+                &sb1,
+                db_id,
+                next_slot,
+                next_features,
+                self.sb_cipher.as_ref(),
+            )?;
+            if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb1_sealed) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "{context} feature-upgrade superblock write failed: {e}"
+                )));
+            }
+            if durability != Durability::None
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "{context} feature-upgrade superblock sync failed: {e}"
+                )));
+            }
+            if let Err(e) = store.write_all_at(feat_offset, &feat_block) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} header feature write failed: {e}"
+                )));
+            }
+            if durability != Durability::None
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} header feature sync failed after write: {e}"
+                )));
+            }
+            let gen2 = next_gen
+                .checked_add(1)
+                .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
+            let sb2 = Superblock {
+                generation: gen2,
+                ..sb_template
+            };
+            let sb2_sealed = seal_superblock(
+                &sb2,
+                db_id,
+                prev_slot,
+                next_features,
+                self.sb_cipher.as_ref(),
+            )?;
+            if let Err(e) = store.write_all_at(slot_offset(prev_slot), &sb2_sealed) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} secondary superblock reseal write failed: {e}"
+                )));
+            }
+            if durability != Durability::None
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} secondary superblock reseal sync failed: {e}"
+                )));
+            }
+            Ok((prev_slot, gen2))
+        } else {
+            if let Err(e) = store.write_all_at(feat_offset, &feat_block) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "{context} header feature write failed: {e}"
+                )));
+            }
+            if durability != Durability::None
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "{context} header feature sync failed: {e}"
+                )));
+            }
+            let sb1_sealed = seal_superblock(
+                &sb1,
+                db_id,
+                next_slot,
+                next_features,
+                self.sb_cipher.as_ref(),
+            )?;
+            if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb1_sealed) {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} superblock write failed: {e}"
+                )));
+            }
+            if durability == Durability::Full
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "{context} superblock sync failed after write: {e}"
+                )));
+            }
+            Ok((next_slot, next_gen))
+        }
+    }
+
     /// Direct borrowed-arena segment writer (skips `FlatBlocks` intermediate copy and allows
     /// callers to reuse `FlatKvTable` buffers across streaming chunks).
     #[allow(clippy::too_many_lines)]
@@ -3672,7 +3975,7 @@ impl PackedInner {
         new_seq: u64,
     ) -> Result<(), HpqlError> {
         self.ensure_writer_healthy()?;
-        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+        let (store, db_id, prev_features, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
                 .read()
@@ -3680,6 +3983,7 @@ impl PackedInner {
             (
                 Arc::clone(&guard.store),
                 guard.db_id,
+                guard.features,
                 guard.wal_end,
                 u64::from(guard.next_seg_id),
                 Arc::clone(&guard.segments),
@@ -3762,12 +4066,9 @@ impl PackedInner {
             return Err(HpqlError::Storage(format!("segment sync failed: {e}")));
         }
 
-        let next_slot = prev_slot ^ 1;
-        let next_gen = prev_gen
-            .checked_add(1)
-            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
-        let sb = Superblock {
-            generation: next_gen,
+        let next_features = required_storage_features(prev_features, &next_segments);
+        let sb_template = Superblock {
+            generation: 0,
             manifest_offset,
             manifest_len,
             next_seg_id,
@@ -3775,30 +4076,26 @@ impl PackedInner {
             wal_start: new_data_end,
             commit_seq: new_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock write failed: {e}"
-            )));
-        }
-        if durability == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock sync failed after write: {e}"
-            )));
-        }
+        let (final_slot, final_gen) = self.commit_superblock_with_features_locked(
+            &store,
+            &db_id,
+            prev_slot,
+            prev_gen,
+            prev_features,
+            next_features,
+            sb_template,
+            durability,
+            "segment",
+        )?;
 
         let mut guard = self
             .state
             .write()
             .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.features = next_features;
         guard.segments = Arc::new(next_segments);
-        guard.active_slot = next_slot;
-        guard.generation = next_gen;
+        guard.active_slot = final_slot;
+        guard.generation = final_gen;
         guard.next_seg_id = next_seg_id;
         guard.manifest_offset = manifest_offset;
         guard.manifest_len = manifest_len;
@@ -3819,7 +4116,7 @@ impl PackedInner {
         new_seq: u64,
     ) -> Result<(), HpqlError> {
         self.ensure_writer_healthy()?;
-        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
+        let (store, db_id, prev_features, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
                 .read()
@@ -3827,6 +4124,7 @@ impl PackedInner {
             (
                 Arc::clone(&guard.store),
                 guard.db_id,
+                guard.features,
                 guard.wal_end,
                 u64::from(guard.next_seg_id),
                 Arc::clone(&guard.segments),
@@ -3913,12 +4211,9 @@ impl PackedInner {
             return Err(HpqlError::Storage(format!("segment sync failed: {e}")));
         }
 
-        let next_slot = prev_slot ^ 1;
-        let next_gen = prev_gen
-            .checked_add(1)
-            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
-        let sb = Superblock {
-            generation: next_gen,
+        let next_features = required_storage_features(prev_features, &next_segments);
+        let sb_template = Superblock {
+            generation: 0,
             manifest_offset,
             manifest_len,
             next_seg_id,
@@ -3926,35 +4221,31 @@ impl PackedInner {
             wal_start: new_data_end,
             commit_seq: new_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock write failed: {e}"
-            )));
-        }
-        if durability == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock sync failed after write: {e}"
-            )));
-        }
+        let (final_slot, final_gen) = self.commit_superblock_with_features_locked(
+            &store,
+            &db_id,
+            prev_slot,
+            prev_gen,
+            prev_features,
+            next_features,
+            sb_template,
+            durability,
+            "segment",
+        )?;
 
         let mut guard = self
             .state
             .write()
             .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.features = next_features;
         guard.segments = Arc::new(next_segments);
         if clear_mem {
             guard.mem.clear();
             guard.mem_bytes = 0;
             self.mem_empty.store(true, Ordering::Release);
         }
-        guard.active_slot = next_slot;
-        guard.generation = next_gen;
+        guard.active_slot = final_slot;
+        guard.generation = final_gen;
         guard.next_seg_id = next_seg_id;
         guard.manifest_offset = manifest_offset;
         guard.manifest_len = manifest_len;
@@ -5092,6 +5383,62 @@ impl PackedStorage {
         self.inner.read_only
     }
 
+    /// Compares file length and the 12 KiB `(header || slot A || slot B)` prefix of two
+    /// backing stores to detect atomic-rename replacement on platforms without Unix inode IDs.
+    #[cfg(any(test, not(unix)))]
+    fn stores_differ_at_prefix(a: &BackingStore, b: &BackingStore) -> bool {
+        let Ok(len_a) = a.len() else {
+            return true;
+        };
+        let Ok(len_b) = b.len() else {
+            return true;
+        };
+        if len_a != len_b {
+            return true;
+        }
+        let prefix_len = usize::try_from(DATA_START_OFFSET).unwrap_or(12_288);
+        if len_a < DATA_START_OFFSET {
+            return true;
+        }
+        let mut buf_a = vec![0u8; prefix_len];
+        let mut buf_b = vec![0u8; prefix_len];
+        if a.read_exact_at(0, &mut buf_a).is_err() || b.read_exact_at(0, &mut buf_b).is_err() {
+            return true;
+        }
+        buf_a != buf_b
+    }
+
+    fn read_packed_header(
+        store: &BackingStore,
+    ) -> Result<(bool, [u8; 16], HeaderFeatures), HpqlError> {
+        let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
+        store
+            .read_exact_at(0, &mut header)
+            .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
+        let magic = &header[0..8];
+        let is_encrypted_file = if magic == MAGIC_ENC {
+            true
+        } else if magic == MAGIC_PLAIN {
+            false
+        } else if magic == b"HPQLENC1" || magic == b"HPQLENC2" {
+            return Err(HpqlError::Storage(
+                "database uses legacy HPQLENC format (open with RedbStorage or migrate)".into(),
+            ));
+        } else {
+            return Err(HpqlError::Corrupt("invalid packed database header".into()));
+        };
+        let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+        if crc32fast::hash(&header[0..24]) != expected_crc {
+            return Err(HpqlError::Corrupt(
+                "corrupt packed database header checksum".into(),
+            ));
+        }
+        let features = HeaderFeatures::decode_from_header(&header)?;
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&header[8..24]);
+        Ok((is_encrypted_file, db_id, features))
+    }
+
     /// Re-checks the on-disk file (including inode replacement after compaction, superblock
     /// generation advances, and newly appended WAL frames) and refreshes the visible snapshot
     /// if another process committed new data.
@@ -5110,7 +5457,7 @@ impl PackedStorage {
             .write_mu
             .lock()
             .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
-        let (cur_store, cur_db_id, cur_gen, cur_wal_end) = {
+        let (cur_store, cur_db_id, cur_features, cur_gen, cur_wal_end) = {
             let guard = self
                 .inner
                 .state
@@ -5119,11 +5466,14 @@ impl PackedStorage {
             (
                 Arc::clone(&guard.store),
                 guard.db_id,
+                guard.features,
                 guard.generation,
                 guard.wal_end,
             )
         };
 
+        #[allow(unused_mut)]
+        let mut preopened_replacement: Option<Arc<BackingStore>> = None;
         let inode_changed = {
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(ref fs) = self.inner.sim_fs {
@@ -5143,8 +5493,20 @@ impl PackedStorage {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = path;
-                    false
+                    if let Ok(file) = open_read_only_file(path) {
+                        let probe = Arc::new(BackingStore::File {
+                            file,
+                            io_mu: Mutex::new(()),
+                        });
+                        if Self::stores_differ_at_prefix(&cur_store, &probe) {
+                            preopened_replacement = Some(probe);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 }
             }
             #[cfg(not(any(test, feature = "fault-injection")))]
@@ -5161,14 +5523,28 @@ impl PackedStorage {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = path;
-                    false
+                    if let Ok(file) = open_read_only_file(path) {
+                        let probe = Arc::new(BackingStore::File {
+                            file,
+                            io_mu: Mutex::new(()),
+                        });
+                        if Self::stores_differ_at_prefix(&cur_store, &probe) {
+                            preopened_replacement = Some(probe);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 }
             }
         };
 
         if inode_changed {
-            let new_store = {
+            let new_store = if let Some(probe) = preopened_replacement {
+                probe
+            } else {
                 #[cfg(any(test, feature = "fault-injection"))]
                 if let Some(ref fs) = self.inner.sim_fs {
                     let sim = fs.open_read_only(path).map_err(|e| {
@@ -5205,47 +5581,55 @@ impl PackedStorage {
                     "truncated packed database header or superblock".into(),
                 ));
             }
-            let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
-            new_store
-                .read_exact_at(0, &mut header)
-                .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
-            let magic = &header[0..8];
-            let is_encrypted_file = if magic == MAGIC_ENC {
-                true
-            } else if magic == MAGIC_PLAIN {
-                false
-            } else {
-                return Err(HpqlError::Corrupt("invalid packed database header".into()));
-            };
+            let (is_encrypted_file, new_db_id, mut features) = Self::read_packed_header(&new_store)?;
             if is_encrypted_file != self.inner.cipher.is_some() {
                 return Err(HpqlError::Storage(
                     "database encryption mode changed; reopen required".into(),
                 ));
             }
-            let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-            if crc32fast::hash(&header[0..24]) != expected_crc {
-                return Err(HpqlError::Corrupt(
-                    "corrupt packed database header checksum".into(),
-                ));
-            }
-            let features = HeaderFeatures::decode_from_header(&header)?;
-            features.validate_open(self.inner.read_only)?;
-            let mut new_db_id = [0u8; 16];
-            new_db_id.copy_from_slice(&header[8..24]);
             if is_encrypted_file && new_db_id != cur_db_id {
                 return Err(HpqlError::Storage(
                     "encrypted database identity changed; reopen required".into(),
                 ));
             }
-            let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
+            features.validate_open(self.inner.read_only)?;
+            let (active_slot, sb, segments) = match Self::load_active_superblock_and_manifest(
                 &new_store,
                 &new_db_id,
                 is_encrypted_file,
+                features,
                 self.inner.sb_cipher.as_ref(),
                 self.inner.cipher.as_ref(),
                 file_len,
                 &[],
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(first_err) => {
+                    let (enc2, db_id2, features2) = Self::read_packed_header(&new_store)?;
+                    if enc2 == is_encrypted_file
+                        && db_id2 == new_db_id
+                        && features2 != features
+                    {
+                        features2.validate_open(self.inner.read_only)?;
+                        features = features2;
+                        let file_len2 = new_store.len().map_err(|e| {
+                            HpqlError::Storage(format!("failed to stat database: {e}"))
+                        })?;
+                        Self::load_active_superblock_and_manifest(
+                            &new_store,
+                            &new_db_id,
+                            is_encrypted_file,
+                            features,
+                            self.inner.sb_cipher.as_ref(),
+                            self.inner.cipher.as_ref(),
+                            file_len2,
+                            &[],
+                        )?
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+            };
             let mut next_state = MutableState {
                 store: new_store,
                 db_id: new_db_id,
@@ -5293,14 +5677,65 @@ impl PackedStorage {
         let file_len = cur_store
             .len()
             .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
-        let candidates = Self::read_superblock_candidates(
+        if file_len < DATA_START_OFFSET {
+            return Err(HpqlError::Corrupt(
+                "truncated packed database header or superblock".into(),
+            ));
+        }
+        let (is_encrypted_file, disk_db_id, mut disk_features) =
+            Self::read_packed_header(&cur_store)?;
+        if is_encrypted_file != self.inner.cipher.is_some() {
+            return Err(HpqlError::Storage(
+                "database encryption mode changed; reopen required".into(),
+            ));
+        }
+        if is_encrypted_file && disk_db_id != cur_db_id {
+            return Err(HpqlError::Storage(
+                "encrypted database identity changed; reopen required".into(),
+            ));
+        }
+        disk_features.validate_open(self.inner.read_only)?;
+        let candidates = match Self::read_superblock_candidates(
             &cur_store,
             &cur_db_id,
-            self.inner.cipher.is_some(),
+            is_encrypted_file,
+            disk_features,
             self.inner.sb_cipher.as_ref(),
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(first_err) => {
+                // Re-read header once in case a concurrent writer completed an in-place
+                // Case A feature upgrade between our header read and superblock read.
+                let (enc2, db_id2, features2) = Self::read_packed_header(&cur_store)?;
+                if enc2 == is_encrypted_file
+                    && (!is_encrypted_file || db_id2 == cur_db_id)
+                    && features2 != disk_features
+                {
+                    features2.validate_open(self.inner.read_only)?;
+                    disk_features = features2;
+                    Self::read_superblock_candidates(
+                        &cur_store,
+                        &cur_db_id,
+                        is_encrypted_file,
+                        disk_features,
+                        self.inner.sb_cipher.as_ref(),
+                    )?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
         let (active_slot, sb) = candidates[0];
         if sb.generation == cur_gen && file_len == cur_wal_end {
+            if disk_features != cur_features {
+                let mut guard = self
+                    .inner
+                    .state
+                    .write()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                guard.features = disk_features;
+                return Ok(true);
+            }
             return Ok(false);
         }
         if sb.generation == cur_gen
@@ -5317,6 +5752,8 @@ impl PackedStorage {
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             let start_wal = guard.wal_end;
             let prev_seq = commit_seq;
+            let prev_features = guard.features;
+            guard.features = disk_features;
             Self::replay_wal_into_state(
                 &cur_store,
                 self.inner.cipher.as_ref(),
@@ -5326,7 +5763,10 @@ impl PackedStorage {
                 &mut commit_seq,
                 true,
             )?;
-            if guard.wal_end == start_wal && commit_seq == prev_seq {
+            if guard.wal_end == start_wal
+                && commit_seq == prev_seq
+                && prev_features == disk_features
+            {
                 return Ok(false);
             }
             let mem_empty = guard.mem.is_empty();
@@ -5336,28 +5776,56 @@ impl PackedStorage {
         }
 
         // Superblock generation advanced (or file length shrank after tail truncation): reload manifest + WAL.
-        let (prev_segments, prev_features) = {
+        let prev_segments = {
             let guard = self
                 .inner
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            (Arc::clone(&guard.segments), guard.features)
+            Arc::clone(&guard.segments)
         };
         let _ = active_slot;
-        let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
+        let (active_slot, sb, segments) = match Self::load_active_superblock_and_manifest(
             &cur_store,
             &cur_db_id,
-            self.inner.cipher.is_some(),
+            is_encrypted_file,
+            disk_features,
             self.inner.sb_cipher.as_ref(),
             self.inner.cipher.as_ref(),
             file_len,
             &prev_segments,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(first_err) => {
+                let (enc2, db_id2, features2) = Self::read_packed_header(&cur_store)?;
+                if enc2 == is_encrypted_file
+                    && (!is_encrypted_file || db_id2 == cur_db_id)
+                    && features2 != disk_features
+                {
+                    features2.validate_open(self.inner.read_only)?;
+                    disk_features = features2;
+                    let file_len2 = cur_store.len().map_err(|e| {
+                        HpqlError::Storage(format!("failed to stat database: {e}"))
+                    })?;
+                    Self::load_active_superblock_and_manifest(
+                        &cur_store,
+                        &cur_db_id,
+                        is_encrypted_file,
+                        disk_features,
+                        self.inner.sb_cipher.as_ref(),
+                        self.inner.cipher.as_ref(),
+                        file_len2,
+                        &prev_segments,
+                    )?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
         let mut next_state = MutableState {
             store: cur_store,
             db_id: cur_db_id,
-            features: prev_features,
+            features: disk_features,
             file_epoch: 0,
             segments: Arc::new(segments),
             mem: HashMap::new(),
@@ -5448,6 +5916,146 @@ impl PackedStorage {
             .map_or(HeaderFeatures::ZERO, |g| g.features)
     }
 
+    /// Durably ensures that at least `required` format feature bits are recorded in `HPQLFT01`
+    /// (and authenticated in the superblock AAD/CRC whenever any `incompat` bit is present)
+    /// without changing `commit_seq`.
+    #[allow(clippy::too_many_lines)]
+    pub fn ensure_header_features(&self, required: HeaderFeatures) -> Result<(), HpqlError> {
+        {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if guard.features.contains(required)
+                && (guard.features.incompat == 0 || guard.features.auth_header())
+            {
+                return Ok(());
+            }
+        }
+        self.require_writable()?;
+        let _w = self
+            .inner
+            .write_mu
+            .lock()
+            .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
+        {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            if guard.features.contains(required)
+                && (guard.features.incompat == 0 || guard.features.auth_header())
+            {
+                return Ok(());
+            }
+        }
+        if !self.inner.mem_empty.load(Ordering::Acquire) {
+            self.inner.flush_mem_locked()?;
+        }
+        let (
+            store,
+            db_id,
+            prev_features,
+            prev_slot,
+            prev_gen,
+            mut manifest_offset,
+            mut manifest_len,
+            next_seg_id,
+            mut data_end,
+            wal_end,
+            segments,
+            cur_seq,
+        ) = {
+            let guard = self
+                .inner
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            (
+                Arc::clone(&guard.store),
+                guard.db_id,
+                guard.features,
+                guard.active_slot,
+                guard.generation,
+                guard.manifest_offset,
+                guard.manifest_len,
+                guard.next_seg_id,
+                guard.data_end,
+                guard.wal_end,
+                Arc::clone(&guard.segments),
+                self.inner.commit_seq.load(Ordering::Acquire),
+            )
+        };
+        let next_features = prev_features.union_normalized(required);
+        if next_features == prev_features {
+            return Ok(());
+        }
+        let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
+        let deferred = self.inner.defer_manifest.load(Ordering::Acquire);
+        if deferred {
+            let manifest_raw = encode_manifest(&segments);
+            let manifest_sealed =
+                seal_metadata_block(&manifest_raw, wal_end, self.inner.cipher.as_ref())?;
+            let new_mlen = u32::try_from(manifest_sealed.len())
+                .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
+            if let Err(e) = store.write_all_at(wal_end, &manifest_sealed) {
+                self.inner.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "feature-upgrade manifest write failed: {e}"
+                )));
+            }
+            if durability != Durability::None
+                && let Err(e) = store.sync_data()
+            {
+                self.inner.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!(
+                    "feature-upgrade manifest sync failed: {e}"
+                )));
+            }
+            manifest_offset = wal_end;
+            manifest_len = new_mlen;
+            data_end = wal_end + u64::from(new_mlen);
+        }
+        let sb_template = Superblock {
+            generation: 0,
+            manifest_offset,
+            manifest_len,
+            next_seg_id,
+            data_end,
+            wal_start: data_end,
+            commit_seq: cur_seq,
+        };
+        let (final_slot, final_gen) = self.inner.commit_superblock_with_features_locked(
+            &store,
+            &db_id,
+            prev_slot,
+            prev_gen,
+            prev_features,
+            next_features,
+            sb_template,
+            durability,
+            "feature upgrade",
+        )?;
+        let mut guard = self
+            .inner
+            .state
+            .write()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.features = next_features;
+        guard.active_slot = final_slot;
+        guard.generation = final_gen;
+        if deferred {
+            guard.manifest_offset = manifest_offset;
+            guard.manifest_len = manifest_len;
+            guard.data_end = data_end;
+            guard.wal_end = data_end;
+            guard.allocated_len = guard.allocated_len.max(data_end);
+        }
+        Ok(())
+    }
+
     /// Returns the number of immutable compressed segments currently active in this store.
     #[must_use]
     pub fn segment_count(&self) -> usize {
@@ -5486,11 +6094,12 @@ impl PackedStorage {
         } else {
             0
         };
+        let target_features = required_storage_features(guard.features, &guard.segments);
         Ok(compute_storage_stats(
             &guard,
             file_bytes,
             zm_enabled,
-            guard.features,
+            target_features,
         ))
     }
 
@@ -5615,7 +6224,17 @@ impl PackedStorage {
         if !self.inner.mem_empty.load(Ordering::Acquire) {
             self.inner.flush_mem_locked()?;
         }
-        let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen, cur_seq) = {
+        let (
+            store,
+            db_id,
+            prev_features,
+            base_offset,
+            seg_id,
+            prev_segments,
+            prev_slot,
+            prev_gen,
+            cur_seq,
+        ) = {
             let guard = self
                 .inner
                 .state
@@ -5624,6 +6243,7 @@ impl PackedStorage {
             (
                 Arc::clone(&guard.store),
                 guard.db_id,
+                guard.features,
                 guard.wal_end,
                 u64::from(guard.next_seg_id),
                 Arc::clone(&guard.segments),
@@ -5686,6 +6306,7 @@ impl PackedStorage {
 
         let zm_enabled = self.inner.zone_maps_enabled.load(Ordering::Acquire);
         let mut cursor = base_offset;
+        let mut merged_uses_shuffle_lz4 = false;
         let mut merged_tables: HashMap<String, TableSegment> =
             HashMap::with_capacity(table_names.len());
         let mut merged_pending_zms: HashMap<String, Vec<u8>> = HashMap::new();
@@ -5701,6 +6322,9 @@ impl PackedStorage {
             // Single-segment table with no tombstones to drop: reuse immutable blocks in-place!
             if tbl_segs.len() == 1 && (!drop_tombstones || !tbl_segs[0].1.has_tombstones) {
                 let (rel_idx, tbl) = tbl_segs.into_iter().next().unwrap();
+                if prev_segments[lo + rel_idx].uses_shuffle_lz4 {
+                    merged_uses_shuffle_lz4 = true;
+                }
                 if zm_enabled
                     && table_uses_zonemap(&name)
                     && prev_segments[lo + rel_idx].has_zonemaps()
@@ -5762,18 +6386,18 @@ impl PackedStorage {
             let mut batch_start = cursor;
             write_buf.clear();
 
-            let flush_block = |builder: &mut BlockBuilder,
-                               zm_builder: &mut Option<BlockZoneMapBuilder>,
-                               zonemaps: &mut StreamingTableZoneMapEncoder,
-                               compress_scratch: &mut CompressScratch,
-                               plain_buf: &mut Vec<u8>,
-                               write_buf: &mut Vec<u8>,
-                               batch_start: &mut u64,
-                               cursor: &mut u64,
-                               key_builder: &mut KeyIndexBuilder,
-                               block_offsets: &mut Vec<u64>,
-                               block_lens: &mut Vec<u32>,
-                               prev_last_key: &mut Vec<u8>|
+            let mut flush_block = |builder: &mut BlockBuilder,
+                                   zm_builder: &mut Option<BlockZoneMapBuilder>,
+                                   zonemaps: &mut StreamingTableZoneMapEncoder,
+                                   compress_scratch: &mut CompressScratch,
+                                   plain_buf: &mut Vec<u8>,
+                                   write_buf: &mut Vec<u8>,
+                                   batch_start: &mut u64,
+                                   cursor: &mut u64,
+                                   key_builder: &mut KeyIndexBuilder,
+                                   block_offsets: &mut Vec<u64>,
+                                   block_lens: &mut Vec<u32>,
+                                   prev_last_key: &mut Vec<u8>|
              -> Result<(), HpqlError> {
                 let (first, raw) = builder.finish_borrow();
                 let sep = shortest_separator(prev_last_key, first);
@@ -5782,6 +6406,9 @@ impl PackedStorage {
                     zb.finish_into_stream(zonemaps);
                 }
                 let (flag, body) = compress_block_into(raw, compress_scratch, is_data_table);
+                if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                    merged_uses_shuffle_lz4 = true;
+                }
                 let before = write_buf.len();
                 segment::seal_precompressed_into(
                     flag,
@@ -5933,6 +6560,7 @@ impl PackedStorage {
 
         let mut merged_seg =
             Segment::with_pending_zonemaps(seg_id, merged_tables, merged_pending_zms);
+        merged_seg.uses_shuffle_lz4 = merged_uses_shuffle_lz4;
         if !merged_seg.tables.is_empty() {
             cursor =
                 write_segment_footer(&store, self.inner.cipher.as_ref(), cursor, &mut merged_seg)?;
@@ -5964,12 +6592,9 @@ impl PackedStorage {
                 .sync_data()
                 .map_err(|e| HpqlError::Storage(format!("minor compact sync failed: {e}")))?;
         }
-        let next_slot = prev_slot ^ 1;
-        let next_gen = prev_gen
-            .checked_add(1)
-            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
-        let sb = Superblock {
-            generation: next_gen,
+        let next_features = required_storage_features(prev_features, &next_segments);
+        let sb_template = Superblock {
+            generation: 0,
             manifest_offset,
             manifest_len,
             next_seg_id,
@@ -5977,32 +6602,28 @@ impl PackedStorage {
             wal_start: new_data_end,
             commit_seq: cur_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
         tail_guard.armed = false;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
-            self.inner.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "minor compact superblock write failed: {e}"
-            )));
-        }
-        if durability == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.inner.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "minor compact superblock sync failed after write: {e}"
-            )));
-        }
+        let (final_slot, final_gen) = self.inner.commit_superblock_with_features_locked(
+            &store,
+            &db_id,
+            prev_slot,
+            prev_gen,
+            prev_features,
+            next_features,
+            sb_template,
+            durability,
+            "minor compact",
+        )?;
 
         let mut guard = self
             .inner
             .state
             .write()
             .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        guard.features = next_features;
         guard.segments = Arc::new(next_segments);
-        guard.active_slot = next_slot;
-        guard.generation = next_gen;
+        guard.active_slot = final_slot;
+        guard.generation = final_gen;
         guard.next_seg_id = next_seg_id;
         guard.manifest_offset = manifest_offset;
         guard.manifest_len = manifest_len;
@@ -6054,7 +6675,17 @@ impl PackedStorage {
             self.inner.writer_failed.store(true, Ordering::Release);
             return Err(e);
         }
-        let (store, db_id, manifest_offset, segments, prev_slot, prev_gen, next_seg_id, cur_seq) = {
+        let (
+            store,
+            db_id,
+            prev_features,
+            manifest_offset,
+            segments,
+            prev_slot,
+            prev_gen,
+            next_seg_id,
+            cur_seq,
+        ) = {
             let guard = self
                 .inner
                 .state
@@ -6063,6 +6694,7 @@ impl PackedStorage {
             (
                 Arc::clone(&guard.store),
                 guard.db_id,
+                guard.features,
                 guard.wal_end,
                 Arc::clone(&guard.segments),
                 guard.active_slot,
@@ -6092,12 +6724,9 @@ impl PackedStorage {
             self.inner.writer_failed.store(true, Ordering::Release);
             return Err(HpqlError::Storage(format!("manifest sync failed: {e}")));
         }
-        let next_slot = prev_slot ^ 1;
-        let next_gen = prev_gen
-            .checked_add(1)
-            .ok_or_else(|| HpqlError::Storage("superblock generation overflow".into()))?;
-        let sb = Superblock {
-            generation: next_gen,
+        let next_features = required_storage_features(prev_features, &segments);
+        let sb_template = Superblock {
+            generation: 0,
             manifest_offset,
             manifest_len,
             next_seg_id,
@@ -6105,22 +6734,17 @@ impl PackedStorage {
             wal_start: new_data_end,
             commit_seq: cur_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
-            self.inner.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock write failed: {e}"
-            )));
-        }
-        if durability == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.inner.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "superblock sync failed after write: {e}"
-            )));
-        }
+        let (final_slot, final_gen) = self.inner.commit_superblock_with_features_locked(
+            &store,
+            &db_id,
+            prev_slot,
+            prev_gen,
+            prev_features,
+            next_features,
+            sb_template,
+            durability,
+            "deferred manifest",
+        )?;
         self.inner.defer_manifest.store(false, Ordering::Release);
         {
             let mut guard = self
@@ -6128,8 +6752,9 @@ impl PackedStorage {
                 .state
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            guard.active_slot = next_slot;
-            guard.generation = next_gen;
+            guard.features = next_features;
+            guard.active_slot = final_slot;
+            guard.generation = final_gen;
             guard.manifest_offset = manifest_offset;
             guard.manifest_len = manifest_len;
             guard.data_end = new_data_end;
@@ -6260,8 +6885,9 @@ impl PackedStorage {
                 .len()
                 .map_err(|e| HpqlError::Storage(format!("compact stat failed: {e}")))?;
             let cur_features = guard.features;
+            let required_features = required_storage_features(cur_features, &guard.segments);
             if !force {
-                let stats = compute_storage_stats(&guard, file_len, zm_enabled, cur_features);
+                let stats = compute_storage_stats(&guard, file_len, zm_enabled, required_features);
                 let mem_is_empty = guard.mem.values().all(BTreeMap::is_empty);
                 let has_empty_tables = guard
                     .segments
@@ -6414,6 +7040,7 @@ impl PackedStorage {
             .map_err(|e| HpqlError::Storage(format!("compact header write failed: {e}")))?;
 
         let next_file_off = Mutex::new(DATA_START_OFFSET);
+        let compact_uses_shuffle = AtomicBool::new(false);
         let table_names: Vec<String> = all_table_names.into_iter().collect();
 
         let compact_one_table = |name: String,
@@ -6568,6 +7195,9 @@ impl PackedStorage {
                                 }
                                 (flag, body)
                             };
+                            if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                                compact_uses_shuffle.store(true, Ordering::Relaxed);
+                            }
 
                             if let Some(cur) = cursor_opt.as_mut() {
                                 cur.load_body(flag, body)?;
@@ -6812,6 +7442,9 @@ impl PackedStorage {
                     zb.finish_into_stream(zonemaps);
                 }
                 let (flag, body) = compress_block_into(raw, compress_scratch, is_data_table);
+                if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+                    compact_uses_shuffle.store(true, Ordering::Relaxed);
+                }
                 let boff = u32::try_from(pending_bodies.len()).unwrap_or(u32::MAX);
                 let blen = u32::try_from(body.len()).unwrap_or(u32::MAX);
                 pending_bodies.extend_from_slice(body);
@@ -7021,6 +7654,7 @@ impl PackedStorage {
             Vec::new()
         } else {
             let mut seg = Segment::new(1, table_map);
+            seg.uses_shuffle_lz4 = compact_uses_shuffle.load(Ordering::Acquire);
             let old_tbl_zm_count = old_segs.first().map_or(0, |s| {
                 s.tables
                     .iter()
@@ -7110,6 +7744,18 @@ impl PackedStorage {
         let next_gen = old_gen.saturating_add(1).max(2);
         let next_seg_id = if next_segments.is_empty() { 1 } else { 2 };
         let next_commit_seq = cur_seq.max(1);
+        let final_features = required_storage_features(cur_features, &next_segments);
+        if final_features != cur_features {
+            let feat_block = final_features.encode_block_bytes();
+            dst_store
+                .write_all_at(
+                    u64::try_from(FEATURE_BLOCK_OFFSET).unwrap_or(28),
+                    &feat_block,
+                )
+                .map_err(|e| {
+                    HpqlError::Storage(format!("compact header feature write failed: {e}"))
+                })?;
+        }
         let sb = Superblock {
             generation: next_gen,
             manifest_offset,
@@ -7119,7 +7765,13 @@ impl PackedStorage {
             wal_start: new_data_end,
             commit_seq: next_commit_seq,
         };
-        let sb_sealed = seal_superblock(&sb, &old_db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        let sb_sealed = seal_superblock(
+            &sb,
+            &old_db_id,
+            next_slot,
+            final_features,
+            self.inner.sb_cipher.as_ref(),
+        )?;
         dst_store
             .write_all_at(slot_offset(next_slot), &sb_sealed)
             .map_err(|e| HpqlError::Storage(format!("compact superblock write failed: {e}")))?;
@@ -7175,6 +7827,7 @@ impl PackedStorage {
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             guard.store = Arc::new(dst_store);
+            guard.features = final_features;
             guard.file_epoch = guard.file_epoch.wrapping_add(1);
             guard.segments = Arc::new(next_segments);
             guard.mem.clear();
@@ -7293,7 +7946,13 @@ impl PackedStorage {
             wal_start: DATA_START_OFFSET,
             commit_seq: 0,
         };
-        let sb_sealed = seal_superblock(&sb, &db_id, 0, sb_cipher.as_ref())?;
+        let sb_sealed = seal_superblock(
+            &sb,
+            &db_id,
+            0,
+            HeaderFeatures::ZERO,
+            sb_cipher.as_ref(),
+        )?;
         let slot_a = usize::try_from(SLOT_A_OFFSET).unwrap_or(4096);
         prefix[slot_a..slot_a + sb_sealed.len()].copy_from_slice(&sb_sealed);
 
@@ -7352,6 +8011,7 @@ impl PackedStorage {
         store: &BackingStore,
         db_id: &[u8; 16],
         is_encrypted_file: bool,
+        features: HeaderFeatures,
         sb_cipher: Option<&PageCipher>,
     ) -> Result<Vec<(u8, Superblock)>, HpqlError> {
         let sb_len = if is_encrypted_file {
@@ -7368,8 +8028,8 @@ impl PackedStorage {
             .read_exact_at(SLOT_B_OFFSET, &mut backup_buf)
             .map_err(|e| HpqlError::Storage(format!("failed to read superblock B: {e}")))?;
 
-        let sb_a = unseal_superblock(&primary_buf, db_id, 0, sb_cipher);
-        let sb_b = unseal_superblock(&backup_buf, db_id, 1, sb_cipher);
+        let sb_a = unseal_superblock(&primary_buf, db_id, 0, features, sb_cipher);
+        let sb_b = unseal_superblock(&backup_buf, db_id, 1, features, sb_cipher);
         match (sb_a, sb_b) {
             (Some(a), Some(b)) => {
                 if b.generation > a.generation {
@@ -7390,17 +8050,24 @@ impl PackedStorage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_active_superblock_and_manifest(
         store: &BackingStore,
         db_id: &[u8; 16],
         is_encrypted_file: bool,
+        features: HeaderFeatures,
         sb_cipher: Option<&PageCipher>,
         cipher: Option<&PageCipher>,
         file_len: u64,
         reuse: &[Arc<Segment>],
     ) -> Result<(u8, Superblock, Vec<Arc<Segment>>), HpqlError> {
-        let candidates =
-            Self::read_superblock_candidates(store, db_id, is_encrypted_file, sb_cipher)?;
+        let candidates = Self::read_superblock_candidates(
+            store,
+            db_id,
+            is_encrypted_file,
+            features,
+            sb_cipher,
+        )?;
         let has_fallback = candidates.len() > 1;
         let mut first_err: Option<HpqlError> = None;
 
@@ -7550,7 +8217,10 @@ impl PackedStorage {
                         if store
                             .read_exact_at(frame_off + 16, &mut payload_buf)
                             .is_ok()
-                            && unseal_raw(&payload_buf, frame_off + 16, cipher).is_ok()
+                            && !matches!(
+                                unseal_raw_classified(&payload_buf, frame_off + 16, cipher),
+                                Err(UnsealRawError::Integrity(_))
+                            )
                         {
                             return true;
                         }
@@ -7584,6 +8254,33 @@ impl PackedStorage {
             }
             let is_v2 = &fhdr[0..4] == WAL_MAGIC_V2;
             if !is_v2 && &fhdr[0..4] != WAL_MAGIC {
+                if &fhdr[0..3] == b"HPW" {
+                    let sealed_len =
+                        u32::from_le_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]) as usize;
+                    let frame_seq =
+                        u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
+                    let expected_seq = commit_seq.checked_add(1);
+                    let frame_end = cursor.saturating_add(16).saturating_add(sealed_len as u64);
+                    if sealed_len > 0 && frame_end <= file_len && expected_seq == Some(frame_seq) {
+                        sealed_buf.resize(sealed_len, 0);
+                        let payload_authenticated = store
+                            .read_exact_at(cursor + 16, &mut sealed_buf)
+                            .is_ok()
+                            && !matches!(
+                                unseal_raw_classified(&sealed_buf, cursor + 16, cipher),
+                                Err(UnsealRawError::Integrity(_))
+                            );
+                        if payload_authenticated || fhdr[3].is_ascii_alphanumeric() {
+                            return Err(HpqlError::Storage(format!(
+                                "unsupported WAL frame format `{}{}{}{}` at offset {cursor}; upgrade HPQL before opening",
+                                fhdr[0] as char,
+                                fhdr[1] as char,
+                                fhdr[2] as char,
+                                fhdr[3] as char,
+                            )));
+                        }
+                    }
+                }
                 if !Self::trailing_is_all_zero(store, cursor, file_len)
                     && Self::has_valid_wal_frame_after(
                         store,
@@ -7618,24 +8315,34 @@ impl PackedStorage {
             if store.read_exact_at(cursor + 16, &mut sealed_buf).is_err() {
                 break;
             }
-            let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher) else {
-                // If non-zero bytes or another valid WAL frame follow this frame, this is
-                // mid-WAL corruption -> fail closed. An all-zero tail is a preallocated WAL
-                // extent after a torn final frame.
-                if (frame_end < file_len && !Self::trailing_is_all_zero(store, frame_end, file_len))
-                    || Self::has_valid_wal_frame_after(
-                        store,
-                        cipher,
-                        cursor + 4,
-                        file_len,
-                        *commit_seq,
-                    )
-                {
-                    return Err(HpqlError::Corrupt(
-                        "WAL frame integrity verification failed (corruption or tampering)".into(),
-                    ));
+            let raw_ops = match unseal_raw_classified(&sealed_buf, cursor + 16, cipher) {
+                Ok(raw) => raw,
+                Err(UnsealRawError::UnsupportedFormat(err)) => {
+                    // Authenticated frame uses a newer compression/encoding flag: fail closed
+                    // immediately so neither RO silently drops it nor RW truncates it away!
+                    return Err(err);
                 }
-                break;
+                Err(UnsealRawError::Integrity(_)) => {
+                    // If non-zero bytes or another valid WAL frame follow this frame, this is
+                    // mid-WAL corruption -> fail closed. An all-zero tail is a preallocated WAL
+                    // extent after a torn final frame.
+                    if (frame_end < file_len
+                        && !Self::trailing_is_all_zero(store, frame_end, file_len))
+                        || Self::has_valid_wal_frame_after(
+                            store,
+                            cipher,
+                            cursor + 4,
+                            file_len,
+                            *commit_seq,
+                        )
+                    {
+                        return Err(HpqlError::Corrupt(
+                            "WAL frame integrity verification failed (corruption or tampering)"
+                                .into(),
+                        ));
+                    }
+                    break;
+                }
             };
             // Authenticated payload succeeded; enforce contiguous `frame_seq == expected_seq`
             // so any bit-flip in the unencrypted 8-byte sequence header fails closed rather
@@ -7725,22 +8432,7 @@ impl PackedStorage {
             ));
         }
 
-        let mut header = vec![0u8; usize::try_from(HEADER_LEN).unwrap_or(4096)];
-        store
-            .read_exact_at(0, &mut header)
-            .map_err(|e| HpqlError::Storage(format!("failed to read database header: {e}")))?;
-        let magic = &header[0..8];
-        let is_encrypted_file = if magic == MAGIC_ENC {
-            true
-        } else if magic == MAGIC_PLAIN {
-            false
-        } else if magic == b"HPQLENC1" || magic == b"HPQLENC2" {
-            return Err(HpqlError::Storage(
-                "database uses legacy HPQLENC format (open with RedbStorage or migrate)".into(),
-            ));
-        } else {
-            return Err(HpqlError::Corrupt("invalid packed database header".into()));
-        };
+        let (is_encrypted_file, db_id, mut features) = Self::read_packed_header(&store)?;
 
         if is_encrypted_file && !key_source.is_encrypted() {
             return Err(HpqlError::Storage(
@@ -7752,18 +8444,8 @@ impl PackedStorage {
                 "database is unencrypted; open without an encryption key or passphrase".into(),
             ));
         }
-
-        let expected_crc = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-        if crc32fast::hash(&header[0..24]) != expected_crc {
-            return Err(HpqlError::Corrupt(
-                "corrupt packed database header checksum".into(),
-            ));
-        }
-        let features = HeaderFeatures::decode_from_header(&header)?;
         features.validate_open(read_only)?;
 
-        let mut db_id = [0u8; 16];
-        db_id.copy_from_slice(&header[8..24]);
         let ciphers = key_source
             .resolve_ciphers(db_id)
             .map_err(|e| HpqlError::Crypto(e.to_string()))?;
@@ -7772,15 +8454,41 @@ impl PackedStorage {
             None => (None, None),
         };
 
-        let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
+        let (active_slot, sb, segments) = match Self::load_active_superblock_and_manifest(
             &store,
             &db_id,
             is_encrypted_file,
+            features,
             sb_cipher.as_ref(),
             cipher.as_ref(),
             file_len,
             &[],
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(first_err) if read_only => {
+                let (enc2, db_id2, features2) = Self::read_packed_header(&store)?;
+                if enc2 == is_encrypted_file && db_id2 == db_id && features2 != features {
+                    features2.validate_open(read_only)?;
+                    features = features2;
+                    let file_len2 = store.len().map_err(|e| {
+                        HpqlError::Storage(format!("failed to stat database: {e}"))
+                    })?;
+                    Self::load_active_superblock_and_manifest(
+                        &store,
+                        &db_id,
+                        is_encrypted_file,
+                        features,
+                        sb_cipher.as_ref(),
+                        cipher.as_ref(),
+                        file_len2,
+                        &[],
+                    )?
+                } else {
+                    return Err(first_err);
+                }
+            }
+            Err(first_err) => return Err(first_err),
+        };
 
         let store = Arc::new(store);
         let mut state = MutableState {
@@ -8076,12 +8784,12 @@ fn compute_storage_stats(
     guard: &MutableState,
     file_bytes: u64,
     zm_enabled: bool,
-    cur_features: HeaderFeatures,
+    target_features: HeaderFeatures,
 ) -> StorageStats {
     let mut seg_live_bytes: u64 = 0;
     let mut zonemap_bytes: u64 = 0;
     let mut tombstone_tables: usize = 0;
-    let mut needs_format_upgrade = guard.features != cur_features;
+    let mut needs_format_upgrade = guard.features != target_features;
 
     for seg in guard.segments.iter() {
         let zm_len = u64::from(seg.out_of_line_zonemap_ref().map_or(0, |(_, len)| len));
@@ -8858,21 +9566,30 @@ fn seal_raw_uncompressed(
     }
 }
 
-fn unseal_raw(
+enum UnsealRawError {
+    Integrity(HpqlError),
+    UnsupportedFormat(HpqlError),
+}
+
+fn unseal_raw_classified(
     sealed: &[u8],
     offset: u64,
     cipher: Option<&PageCipher>,
-) -> Result<Vec<u8>, HpqlError> {
+) -> Result<Vec<u8>, UnsealRawError> {
     let decrypted;
     let (flag, body): (u8, &[u8]) = if let Some(c) = cipher {
-        decrypted = c.decrypt_page(offset, sealed)?;
+        decrypted = c
+            .decrypt_page(offset, sealed)
+            .map_err(UnsealRawError::Integrity)?;
         let (&flag, rest) = decrypted
             .split_first()
-            .ok_or_else(|| HpqlError::Corrupt("empty encrypted record".into()))?;
+            .ok_or_else(|| UnsealRawError::Integrity(HpqlError::Corrupt("empty encrypted record".into())))?;
         (flag, rest)
     } else {
         if sealed.len() < 5 {
-            return Err(HpqlError::Corrupt("truncated record".into()));
+            return Err(UnsealRawError::Integrity(HpqlError::Corrupt(
+                "truncated record".into(),
+            )));
         }
         let flag = sealed[0];
         let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
@@ -8882,27 +9599,45 @@ fn unseal_raw(
         hasher.update(&offset.to_le_bytes());
         hasher.update(body);
         if hasher.finalize() != expected_crc {
-            return Err(HpqlError::Corrupt(format!(
+            return Err(UnsealRawError::Integrity(HpqlError::Corrupt(format!(
                 "record checksum mismatch at offset {offset} (corruption detected)"
-            )));
+            ))));
         }
         (flag, body)
     };
     if (flag & !0x03) != 0 {
-        return Err(HpqlError::Corrupt(format!(
-            "unsupported record compression flags 0x{flag:02x}"
+        return Err(UnsealRawError::UnsupportedFormat(HpqlError::Storage(
+            format!(
+                "unsupported record compression flags 0x{flag:02x}; upgrade HPQL to read this database"
+            ),
         )));
     }
     if (flag & 0x02) != 0 {
-        let shuffled = lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Corrupt(format!("LZ4 shuffle decompression failed: {e}")))?;
+        let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
+            UnsealRawError::Integrity(HpqlError::Corrupt(format!(
+                "LZ4 shuffle decompression failed: {e}"
+            )))
+        })?;
         Ok(codec::byte_unshuffle_4(&shuffled))
     } else if (flag & 0x01) != 0 {
-        lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Corrupt(format!("LZ4 decompression failed: {e}")))
+        lz4_flex::decompress_size_prepended(body).map_err(|e| {
+            UnsealRawError::Integrity(HpqlError::Corrupt(format!(
+                "LZ4 decompression failed: {e}"
+            )))
+        })
     } else {
         Ok(body.to_vec())
     }
+}
+
+fn unseal_raw(
+    sealed: &[u8],
+    offset: u64,
+    cipher: Option<&PageCipher>,
+) -> Result<Vec<u8>, HpqlError> {
+    unseal_raw_classified(sealed, offset, cipher).map_err(|e| match e {
+        UnsealRawError::Integrity(err) | UnsealRawError::UnsupportedFormat(err) => err,
+    })
 }
 
 fn sibling_temp_path(path: &Path) -> PathBuf {
@@ -9060,6 +9795,18 @@ impl ReadView for PackedStorage {
 impl StorageEngine for PackedStorage {
     fn writer_healthy(&self) -> bool {
         !self.inner.writer_failed.load(Ordering::Acquire)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
+    fn header_features(&self) -> HeaderFeatures {
+        PackedStorage::header_features(self)
+    }
+
+    fn ensure_header_features(&self, required: HeaderFeatures) -> Result<(), HpqlError> {
+        PackedStorage::ensure_header_features(self, required)
     }
 
     fn begin_transaction(&self) -> Result<Transaction, HpqlError> {
@@ -9421,6 +10168,7 @@ mod tests {
                 footer_len: 0,
                 data_bytes: bytes,
                 zonemaps: segment::LazyZoneMaps::None,
+                uses_shuffle_lz4: false,
             })
         };
         // Big base + 4 small L0 segments -> picks ONLY the 4 small L0 segments (`1..=4`).
@@ -10217,7 +10965,13 @@ mod tests {
                 wal_start: new_end,
                 commit_seq: cur_seq,
             };
-            let sb_sealed = seal_superblock(&sb, &db_id, next_slot, None)?;
+            let sb_sealed = seal_superblock(
+                &sb,
+                &db_id,
+                next_slot,
+                HeaderFeatures::ZERO,
+                None,
+            )?;
             bs.write_all_at(slot_offset(next_slot), &sb_sealed)?;
         }
 
@@ -10722,7 +11476,13 @@ mod tests {
                 wal_start: new_end,
                 commit_seq: cur_seq,
             };
-            let sb_sealed = seal_superblock(&sb, &db_id, next_slot, None)?;
+            let sb_sealed = seal_superblock(
+                &sb,
+                &db_id,
+                next_slot,
+                HeaderFeatures::ZERO,
+                None,
+            )?;
             bs.write_all_at(slot_offset(next_slot), &sb_sealed)?;
         }
 
@@ -11428,5 +12188,433 @@ mod tests {
             force: false,
         };
         assert!(bytes_only.should_compact(&large_small_churn));
+    }
+
+    #[test]
+    fn header_features_zero_clears_stale_bytes_and_auth_header_blocks_tampering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. `ZERO.encode_into_header` must clear any stale `HPQLFT01` block and trailing bytes.
+        let mut hdr = vec![0xEEu8; 4096];
+        let nonzero = HeaderFeatures {
+            compat: HeaderFeatures::COMPAT_SHUFFLE_LZ4,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+        };
+        nonzero.encode_into_header(&mut hdr);
+        assert_eq!(HeaderFeatures::decode_from_header(&hdr)?, nonzero);
+        HeaderFeatures::ZERO.encode_into_header(&mut hdr);
+        assert!(hdr[FEATURE_BLOCK_OFFSET..].iter().all(|&b| b == 0));
+        assert_eq!(
+            HeaderFeatures::decode_from_header(&hdr)?,
+            HeaderFeatures::ZERO
+        );
+
+        // 2. For both plain (`HPQLPK1`) and encrypted (`HPQLPKE1`), `INCOMPAT_AUTH_HEADER`
+        //    binds all 12 feature bytes into superblock authentication (CRC32C / AEAD AAD).
+        let dir = tempfile::tempdir()?;
+        let key = MasterKey::generate();
+        for encrypted in [false, true] {
+            let path = dir.path().join(if encrypted {
+                "auth_enc.hpqldb"
+            } else {
+                "auth_plain.hpqldb"
+            });
+            {
+                let store = if encrypted {
+                    PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::Full, true)?
+                } else {
+                    PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, true)?
+                };
+                store.put("items", b"k1", b"v1")?;
+                store.ensure_header_features(HeaderFeatures {
+                    compat: 0,
+                    ro_compat: 0,
+                    incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+                })?;
+                let expected = HeaderFeatures {
+                    compat: 0,
+                    ro_compat: 0,
+                    incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                        | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+                };
+                assert_eq!(store.header_features(), expected);
+                store.put("items", b"k2", b"v2")?;
+            }
+
+            let open_mode = |ro: bool| {
+                if encrypted {
+                    if ro {
+                        PackedStorage::open_encrypted_read_only(&path, &key, 1 << 20)
+                    } else {
+                        PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::Full, false)
+                    }
+                } else if ro {
+                    PackedStorage::open_unencrypted_read_only(&path, 1 << 20)
+                } else {
+                    PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, false)
+                }
+            };
+
+            // Legitimate reopen succeeds on both RO and RW.
+            {
+                let ro = open_mode(true)?;
+                assert_eq!(ro.get("items", b"k1")?.as_deref(), Some(b"v1".as_slice()));
+                assert_eq!(ro.get("items", b"k2")?.as_deref(), Some(b"v2".as_slice()));
+                assert!(ro.header_features().auth_header());
+                assert_ne!(
+                    ro.header_features().incompat & HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+                    0
+                );
+            }
+            let clean = std::fs::read(&path)?;
+
+            // Attack A: strip bytes 28..52 to all zeros -> superblock auth MUST fail closed!
+            let mut stripped = clean.clone();
+            stripped[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_END].fill(0);
+            std::fs::write(&path, &stripped)?;
+            assert!(open_mode(true).is_err(), "stripped header opened RO");
+            assert!(open_mode(false).is_err(), "stripped header opened RW");
+
+            // Attack B: rewrite `HPQLFT01` with valid CRC32 but clearing `INCOMPAT_AUTH_HEADER`!
+            let mut cleared_auth = clean.clone();
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: 0,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+            }
+            .encode_into_header(&mut cleared_auth[..4096]);
+            std::fs::write(&path, &cleared_auth)?;
+            assert!(open_mode(true).is_err(), "cleared auth bit opened RO");
+            assert!(open_mode(false).is_err(), "cleared auth bit opened RW");
+
+            // Attack C: mutate `compat` with valid CRC32 while keeping `INCOMPAT_AUTH_HEADER`!
+            let mut mutated_compat = clean.clone();
+            HeaderFeatures {
+                compat: 0x0000_0040,
+                ro_compat: 0,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                    | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+            }
+            .encode_into_header(&mut mutated_compat[..4096]);
+            std::fs::write(&path, &mutated_compat)?;
+            assert!(open_mode(true).is_err(), "mutated compat opened RO");
+            assert!(open_mode(false).is_err(), "mutated compat opened RW");
+
+            // Restore clean image and confirm recovery still works.
+            std::fs::write(&path, &clean)?;
+            let rw = open_mode(false)?;
+            assert_eq!(rw.get("items", b"k2")?.as_deref(), Some(b"v2".as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn refresh_snapshot_enforces_in_place_feature_upgrades_and_prefix_diff_detects_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let key = MasterKey::generate();
+        for encrypted in [false, true] {
+            let path = dir.path().join(if encrypted {
+                "refresh_feat_enc.hpqldb"
+            } else {
+                "refresh_feat_plain.hpqldb"
+            });
+            let rw = if encrypted {
+                PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::Full, true)?
+            } else {
+                PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, true)?
+            };
+            rw.put("items", b"k1", b"v1")?;
+
+            let ro = if encrypted {
+                PackedStorage::open_encrypted_read_only(&path, &key, 1 << 20)?
+            } else {
+                PackedStorage::open_unencrypted_read_only(&path, 1 << 20)?
+            };
+            assert_eq!(ro.header_features(), HeaderFeatures::ZERO);
+
+            // 1. Same-inode RO_COMPAT upgrade (Case B) propagates to `ro.header_features()`.
+            rw.ensure_header_features(HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: 0,
+            })?;
+            assert!(ro.refresh_snapshot()?);
+            assert_eq!(
+                ro.header_features().ro_compat,
+                HeaderFeatures::RO_COMPAT_SCHEMA_META
+            );
+
+            // 2. Incremental WAL tail replay preserves updated `features`.
+            rw.put("items", b"k2", b"v2")?;
+            assert!(ro.refresh_snapshot()?);
+            assert_eq!(ro.get("items", b"k2")?.as_deref(), Some(b"v2".as_slice()));
+            assert_eq!(
+                ro.header_features().ro_compat,
+                HeaderFeatures::RO_COMPAT_SCHEMA_META
+            );
+
+            // 3. Same-inode Case A upgrade (`INCOMPAT_CATALOG_SEMANTICS | INCOMPAT_AUTH_HEADER`)
+            //    advances superblock and refreshes cleanly on concurrent RO handle.
+            rw.ensure_header_features(HeaderFeatures {
+                compat: 0,
+                ro_compat: 0,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+            })?;
+            rw.put("items", b"k3", b"v3")?;
+            assert!(ro.refresh_snapshot()?);
+            assert_eq!(ro.get("items", b"k3")?.as_deref(), Some(b"v3".as_slice()));
+            assert!(ro.header_features().auth_header());
+            assert_ne!(
+                ro.header_features().incompat & HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS,
+                0
+            );
+
+            // 4. Verify `stores_differ_at_prefix` (non-Unix atomic-rename replacement detector).
+            let old_store = {
+                let g = ro.inner.state.read().unwrap();
+                Arc::clone(&g.store)
+            };
+            let same_probe = BackingStore::File {
+                file: open_read_only_file(&path)?,
+                #[cfg(not(unix))]
+                io_mu: Mutex::new(()),
+            };
+            assert!(
+                !PackedStorage::stores_differ_at_prefix(&old_store, &same_probe),
+                "identical file must not report prefix diff"
+            );
+            rw.compact_in_place()?;
+            let replaced_probe = BackingStore::File {
+                file: open_read_only_file(&path)?,
+                #[cfg(not(unix))]
+                io_mu: Mutex::new(()),
+            };
+            assert!(
+                PackedStorage::stores_differ_at_prefix(&old_store, &replaced_probe),
+                "compacted replacement must report prefix diff"
+            );
+            assert!(ro.refresh_snapshot()?);
+            assert_eq!(ro.get("items", b"k3")?.as_deref(), Some(b"v3".as_slice()));
+
+            // Drop writer before raw-disk tampering on the same inode.
+            drop(rw);
+            let clean = std::fs::read(&path)?;
+
+            // 5. Same-inode unknown `incompat` upgrade MUST fail closed on `refresh_snapshot`!
+            let mut future_incompat = clean.clone();
+            HeaderFeatures {
+                compat: 0,
+                ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+                incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                    | HeaderFeatures::INCOMPAT_AUTH_HEADER
+                    | 0x0000_0080,
+            }
+            .encode_into_header(&mut future_incompat[..4096]);
+            std::fs::write(&path, &future_incompat)?;
+            let err = ro.refresh_snapshot().unwrap_err();
+            assert!(
+                matches!(err, HpqlError::Storage(_))
+                    && err.to_string().contains("unsupported incompatible"),
+                "expected incompatible feature rejection, got: {err}"
+            );
+
+            // 6. Same-inode `HPQLFT01` strip MUST fail closed on `refresh_snapshot`!
+            let mut stripped = clean.clone();
+            stripped[FEATURE_BLOCK_OFFSET..FEATURE_BLOCK_END].fill(0);
+            std::fs::write(&path, &stripped)?;
+            assert!(
+                ro.refresh_snapshot().is_err(),
+                "same-inode stripped HPQLFT01 must fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn replay_wal_fails_closed_on_future_magic_and_unknown_compression_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let key = MasterKey::generate();
+        for encrypted in [false, true] {
+            let path = dir.path().join(if encrypted {
+                "wal_future_enc.hpqldb"
+            } else {
+                "wal_future_plain.hpqldb"
+            });
+            let (db_id, base_end, cipher) = {
+                let store = if encrypted {
+                    PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::Full, true)?
+                } else {
+                    PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, true)?
+                };
+                store.put("items", b"k1", b"v1")?;
+                let g = store.inner.state.read().unwrap();
+                let db_id = g.db_id;
+                let wal_end = g.wal_end;
+                let cipher = encrypted.then(|| {
+                    KeySource::Key(&key)
+                        .resolve_ciphers(db_id)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                });
+                (db_id, wal_end, cipher)
+            };
+            let _ = db_id;
+            let clean = std::fs::read(&path)?;
+            assert_eq!(clean.len() as u64, base_end);
+
+            let open_mode = |ro: bool| {
+                if encrypted {
+                    if ro {
+                        PackedStorage::open_encrypted_read_only(&path, &key, 1 << 20)
+                    } else {
+                        PackedStorage::open_encrypted(&path, &key, 1 << 20, Durability::Full, false)
+                    }
+                } else if ro {
+                    PackedStorage::open_unencrypted_read_only(&path, 1 << 20)
+                } else {
+                    PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Full, false)
+                }
+            };
+
+            // Case 1: future WAL magic `HPW3` with contiguous seq=2 and authenticated payload.
+            {
+                let payload_off = base_end + 16;
+                let sealed =
+                    seal_metadata_block(b"future-wal-v3-ops", payload_off, cipher.as_ref())?;
+                let mut mutated = clean.clone();
+                mutated.extend_from_slice(b"HPW3");
+                mutated.extend_from_slice(&u32::try_from(sealed.len()).unwrap().to_le_bytes());
+                mutated.extend_from_slice(&2u64.to_le_bytes());
+                mutated.extend_from_slice(&sealed);
+                let expected_len = mutated.len() as u64;
+                std::fs::write(&path, &mutated)?;
+
+                let read_only_err = open_mode(true).unwrap_err();
+                assert!(
+                    matches!(read_only_err, HpqlError::Storage(_)),
+                    "RO must reject HPW3 fail-closed, got: {read_only_err}"
+                );
+                let read_write_err = open_mode(false).unwrap_err();
+                assert!(
+                    matches!(read_write_err, HpqlError::Storage(_)),
+                    "RW must reject HPW3 fail-closed, got: {read_write_err}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&path)?.len(),
+                    expected_len,
+                    "RW open MUST NOT truncate unrecognized HPW3 WAL frame!"
+                );
+            }
+
+            // Case 2: authenticated `HPW2` WAL frame carrying unsupported compression flag 0x04.
+            {
+                let payload_off = base_end + 16;
+                let raw_body = b"future-zstd-compressed-ops";
+                let unknown_flag = 0x04u8;
+                let sealed = if let Some(ref c) = cipher {
+                    let mut plain = Vec::with_capacity(1 + raw_body.len());
+                    plain.push(unknown_flag);
+                    plain.extend_from_slice(raw_body);
+                    c.encrypt_page(payload_off, &plain)?
+                } else {
+                    let mut hasher = crc32fast::Hasher::new();
+                    hasher.update(&[unknown_flag]);
+                    hasher.update(&payload_off.to_le_bytes());
+                    hasher.update(raw_body);
+                    let mut out = Vec::with_capacity(5 + raw_body.len());
+                    out.push(unknown_flag);
+                    out.extend_from_slice(&hasher.finalize().to_le_bytes());
+                    out.extend_from_slice(raw_body);
+                    out
+                };
+                let mut mutated = clean.clone();
+                mutated.extend_from_slice(WAL_MAGIC_V2);
+                mutated.extend_from_slice(&u32::try_from(sealed.len()).unwrap().to_le_bytes());
+                mutated.extend_from_slice(&2u64.to_le_bytes());
+                mutated.extend_from_slice(&sealed);
+                let expected_len = mutated.len() as u64;
+                std::fs::write(&path, &mutated)?;
+
+                let read_only_err = open_mode(true).unwrap_err();
+                assert!(
+                    matches!(read_only_err, HpqlError::Storage(_))
+                        && read_only_err
+                            .to_string()
+                            .contains("unsupported record compression flags"),
+                    "RO must fail closed on unknown WAL compression flag, got: {read_only_err}"
+                );
+                let read_write_err = open_mode(false).unwrap_err();
+                assert!(
+                    matches!(read_write_err, HpqlError::Storage(_))
+                        && read_write_err
+                            .to_string()
+                            .contains("unsupported record compression flags"),
+                    "RW must fail closed on unknown WAL compression flag, got: {read_write_err}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&path)?.len(),
+                    expected_len,
+                    "RW open MUST NOT truncate authenticated unknown-flag WAL frame!"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shuffle_lz4_sets_compat_feature_and_stale_header_triggers_needs_format_upgrade()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shuffle_compat.hpqldb");
+
+        // Write structured 4-byte-aligned `:tbl:` rows that strongly favor `FLAG_SHUFFLE_LZ4`.
+        let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, true)?;
+        let mut flat = crate::FlatKvTable::new();
+        for i in 0..1500_u32 {
+            let k = format!("{i:08}").into_bytes();
+            let mut v = Vec::with_capacity(64);
+            for col in 0..16_u32 {
+                let n = i.wrapping_mul(17).wrapping_add(col * 1000);
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            flat.push(&k, &v)?;
+        }
+        store.bulk_put_flat_sorted(vec![("db:default:tbl:metrics".to_owned(), flat)])?;
+        assert_ne!(
+            store.header_features().compat & HeaderFeatures::COMPAT_SHUFFLE_LZ4,
+            0,
+            "expected FLAG_SHUFFLE_LZ4 segment to set COMPAT_SHUFFLE_LZ4 in HPQLFT01"
+        );
+        assert!(!store.storage_stats()?.needs_format_upgrade);
+
+        // Simulate a segment whose in-memory `features` lacked `COMPAT_SHUFFLE_LZ4`:
+        // `storage_stats().needs_format_upgrade` must report `true` and `compact_if_needed`
+        // must rewrite and upgrade the header!
+        {
+            let mut g = store.inner.state.write().unwrap();
+            g.features = HeaderFeatures::ZERO;
+        }
+        assert!(store.storage_stats()?.needs_format_upgrade);
+        assert!(store.compact_if_needed(CompactPolicy::default())?);
+        assert_ne!(
+            store.header_features().compat & HeaderFeatures::COMPAT_SHUFFLE_LZ4,
+            0
+        );
+        assert!(!store.storage_stats()?.needs_format_upgrade);
+        drop(store);
+
+        // Reopen verifies the upgraded `HPQLFT01` persisted on disk.
+        let reopened = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, false)?;
+        assert_ne!(
+            reopened.header_features().compat & HeaderFeatures::COMPAT_SHUFFLE_LZ4,
+            0
+        );
+        Ok(())
     }
 }

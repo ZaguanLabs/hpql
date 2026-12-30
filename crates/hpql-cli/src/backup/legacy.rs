@@ -95,6 +95,9 @@ impl From<OldCatalog> for Catalog {
             databases,
             users: old.users,
             index_encoding_version: 0,
+            compat_features: 0,
+            ro_compat_features: 0,
+            incompat_features: 0,
         }
     }
 }

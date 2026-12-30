@@ -1532,3 +1532,139 @@ fn encrypted_restore_keeps_ids_consumed_by_rollback() -> Result<()> {
     assert_eq!(last_insert_id, Some(3));
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn backup_and_restore_reject_future_catalog_features_and_preserve_known_features() -> Result<()> {
+    use hpql_storage::{HeaderFeatures, StorageEngine};
+
+    let dir = tempfile::tempdir()?;
+    let key = MasterKey::generate();
+
+    // 1. Database with COLLATE NOCASE + CHECK: backup embeds catalog features and restore
+    //    stamps HPQLFT01 on the restored HPQLENC2 file!
+    let src_path = dir.path().join("src_features.hpqldb");
+    let src_store = Arc::new(RedbStorage::open_encrypted(&src_path, &key)?);
+    let src_engine = Engine::open(Arc::clone(&src_store) as Arc<dyn StorageEngine>)?;
+    let mut s = Session::default();
+    let p = Params::new();
+    src_engine.execute_str(
+        &mut s,
+        "TABLE accounts { id i64 PRIMARY KEY, email str COLLATE NOCASE, balance i64 CHECK (balance >= 0), INDEX idx_email (email) };",
+        &p,
+    )?;
+    src_engine.execute_str(
+        &mut s,
+        "PUT accounts { id: 1, email: 'Alice@Example.com', balance: 100 };",
+        &p,
+    )?;
+
+    let bak_path = dir.path().join("features.hpqlbak");
+    create_backup(&src_engine, &bak_path, Some(&key))?;
+
+    let restored_path = dir.path().join("restored_features.hpqldb");
+    restore_backup(
+        &restored_path,
+        &key,
+        &bak_path,
+        Some(&key),
+        false,
+        false,
+        None,
+    )?;
+    let restored_store = RedbStorage::open_existing(&restored_path, &key)?;
+    assert_eq!(
+        restored_store.header_features(),
+        HeaderFeatures {
+            compat: 0,
+            ro_compat: HeaderFeatures::RO_COMPAT_SCHEMA_META,
+            incompat: HeaderFeatures::INCOMPAT_CATALOG_SEMANTICS
+                | HeaderFeatures::INCOMPAT_AUTH_HEADER,
+        }
+    );
+    drop(restored_store);
+
+    // 2. Helper to craft an authentic HPQLBAK5 archive with an arbitrary Catalog payload.
+    let write_archive_with_catalog = |out_path: &Path, cat: &Catalog| -> Result<()> {
+        let cat_json = serde_json::to_vec(cat)?;
+        let archive_id = [0x42u8; 16];
+        let (nonce, stream) = key.archive_encryptor_with_domain(V5_DOMAIN)?;
+        let mut file = fs::File::create(out_path)?;
+        file.write_all(MAGIC)?;
+        file.write_all(&archive_id)?;
+        file.write_all(&nonce)?;
+        let mut writer =
+            stream::StreamWriter::new(file, stream, v5_aad(&archive_id).to_vec(), true);
+        writer.write_next(&cat_json)?;
+        let hasher = StateHasher::new(&cat_json);
+        let footer = postcard::to_allocvec(&MasterFooter {
+            tables: 0,
+            rows: 0,
+            state_hash: hasher.finish()?,
+        })?;
+        writer.finish(&footer)?;
+        Ok(())
+    };
+
+    // (a) Future `index_encoding_version = 2` -> restore MUST fail closed!
+    let future_ver = Catalog {
+        index_encoding_version: 2,
+        ..Catalog::default()
+    };
+    let bak_ver = dir.path().join("future_ver.hpqlbak");
+    write_archive_with_catalog(&bak_ver, &future_ver)?;
+    assert!(
+        restore_backup(
+            &dir.path().join("out_ver.hpqldb"),
+            &key,
+            &bak_ver,
+            Some(&key),
+            false,
+            false,
+            None,
+        )
+        .is_err()
+    );
+
+    // (b) Unknown `Catalog.incompat_features` -> restore MUST fail closed!
+    let future_incompat = Catalog {
+        incompat_features: 1 << 16,
+        ..Catalog::default()
+    };
+    let bak_incompat = dir.path().join("future_incompat.hpqlbak");
+    write_archive_with_catalog(&bak_incompat, &future_incompat)?;
+    assert!(
+        restore_backup(
+            &dir.path().join("out_incompat.hpqldb"),
+            &key,
+            &bak_incompat,
+            Some(&key),
+            false,
+            false,
+            None,
+        )
+        .is_err()
+    );
+
+    // (c) Unknown `Catalog.ro_compat_features` -> restore MUST fail closed!
+    let future_ro = Catalog {
+        ro_compat_features: 1 << 16,
+        ..Catalog::default()
+    };
+    let bak_ro = dir.path().join("future_ro.hpqlbak");
+    write_archive_with_catalog(&bak_ro, &future_ro)?;
+    assert!(
+        restore_backup(
+            &dir.path().join("out_ro.hpqldb"),
+            &key,
+            &bak_ro,
+            Some(&key),
+            false,
+            false,
+            None,
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
