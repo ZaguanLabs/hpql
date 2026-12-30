@@ -59,7 +59,7 @@ use crate::eval::{
     DecodedKeySlot, Params, RowMap, as_tribool, coerce_value, compare_values,
     decode_index_component, decode_index_component_slot, decode_key_value_typed,
     encode_index_component, encode_key_value, encode_key_value_into, eval_binary_values,
-    eval_binary_with, eval_expr, eval_in_list_with, first_non_null, heap_bytes,
+    eval_binary_with, eval_expr, eval_in_list_collated, first_non_null, heap_bytes,
     is_decodable_index_type, is_truthy, now_micros, rescale_decimal_checked, resolve_col,
     values_equal,
 };
@@ -5864,7 +5864,12 @@ impl Engine {
                     // A non-coercible probe across incompatible type families (e.g. json_extract
                     // returning an integer or bool for a TEXT PK) can never match any row; avoid
                     // both spurious TypeMismatch errors and FullScan fallbacks.
-                    if !matches!(
+                    // In SQLite mode, a numeric probe against a TEXT PK can still match multiple
+                    // text representations (e.g. `'1'` and `'01'` for `1`) via numeric affinity.
+                    let sqlite_text_num_probe = crate::eval::is_sqlite_mode()
+                        && is_text_column_type(&pk_col.col_type)
+                        && crate::eval::is_numeric_value(&probed);
+                    let numeric_cross_probe = matches!(
                         (&pk_col.col_type, &probed),
                         (
                             ColumnType::I16
@@ -5875,7 +5880,8 @@ impl Engine {
                                 | ColumnType::Decimal { .. },
                             Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::Decimal { .. }
                         )
-                    ) {
+                    );
+                    if !sqlite_text_num_probe && !numeric_cross_probe {
                         return Ok(AccessPlan::PkLookup {
                             key_val: Value::Null,
                         });
@@ -9952,7 +9958,22 @@ impl Engine {
                 if q.for_update {
                     self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
                 }
-                return self.exec_grouped(session, &rows, q, params, effective_scan, ctes);
+                let schema_cols = collect_table_schema_cols(&tbl, &joined_schemas);
+                return self.exec_grouped(
+                    session,
+                    &rows,
+                    q,
+                    &schema_cols,
+                    params,
+                    effective_scan,
+                    ctes,
+                );
+            }
+            if q.having.is_some() {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "HAVING clause on a non-aggregate query".to_owned(),
+                });
             }
             let win_select = if has_window_functions(&q.select) {
                 Some(evaluate_windows(&mut rows, &q.select, params, top_n_hint)?)
@@ -10121,13 +10142,39 @@ impl Engine {
         let need_table_qual = !q.joins.is_empty()
             || filter_has_subq
             || aliases_need_qual
+            || q.having.as_ref().is_some_and(expr_has_subquery)
             || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
             || q.select.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             )
             || outer_row.is_some();
         if !page_qualified && (q.alias.is_some() || need_table_qual) {
-            qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row)?;
+            if outer_row.is_some() {
+                let mut reserved: HashSet<String> =
+                    tbl.columns.iter().map(|c| c.name.clone()).collect();
+                for j in &q.joins {
+                    if let Some(mat) = ctes.get(&j.table) {
+                        for c in mat.columns.iter().take(mat.visible_cols) {
+                            reserved.insert(c.clone());
+                        }
+                    } else if let Ok(jtbl) =
+                        self.session_table(session, &session.database, &j.table)
+                    {
+                        for c in &jtbl.columns {
+                            reserved.insert(c.name.clone());
+                        }
+                    }
+                }
+                qualify_base_rows_with_reserved(
+                    &mut rows,
+                    &tbl.name,
+                    q.alias.as_deref(),
+                    outer_row,
+                    Some(&reserved),
+                )?;
+            } else {
+                qualify_base_rows(&mut rows, &tbl.name, q.alias.as_deref(), outer_row)?;
+            }
         }
 
         // Execute indexed INNER / LEFT JOINs (physical tables, CTEs, or derived subqueries).
@@ -10261,7 +10308,22 @@ impl Engine {
             if q.for_update {
                 self.acquire_for_update_locks(session, &tbl, pk_name, &rows)?;
             }
-            return self.exec_grouped(session, &rows, q, params, effective_scan, ctes);
+            let schema_cols = collect_table_schema_cols(&tbl, &joined_schemas);
+            return self.exec_grouped(
+                session,
+                &rows,
+                q,
+                &schema_cols,
+                params,
+                effective_scan,
+                ctes,
+            );
+        }
+        if q.having.is_some() {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "HAVING clause on a non-aggregate query".to_owned(),
+            });
         }
 
         let win_select = if has_window_functions(&q.select) {
@@ -11721,6 +11783,7 @@ impl Engine {
         }
 
         let probe_has_subq = expr_has_subquery(probe_expr);
+        let probe_is_col = crate::eval::expr_has_col_affinity(probe_expr);
         let mut out = Vec::with_capacity(left_rows.len());
         let mut sub_cache = subquery::SubqueryCache::default();
         for lrow in left_rows {
@@ -11745,7 +11808,13 @@ impl Engine {
                     if let Some(bucket) = hash_map.get(&join::hash_key(&probe_val)) {
                         for rrow in bucket {
                             let rhs_val = resolve_col(&right_unqual, Some(rrow));
-                            if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val)
+                            if matches!(rhs_val, Value::Null)
+                                || !crate::eval::sqlite_affinity_values_equal(
+                                    &rhs_val,
+                                    true,
+                                    &probe_val,
+                                    probe_is_col,
+                                )
                             {
                                 continue;
                             }
@@ -11776,7 +11845,14 @@ impl Engine {
                 } else if right_family.is_some() {
                     for rrow in right_rows {
                         let rhs_val = resolve_col(&right_unqual, Some(rrow));
-                        if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val) {
+                        if matches!(rhs_val, Value::Null)
+                            || !crate::eval::sqlite_affinity_values_equal(
+                                &rhs_val,
+                                true,
+                                &probe_val,
+                                probe_is_col,
+                            )
+                        {
                             continue;
                         }
                         charge_join(lrow, rrow, right_prefix)?;
@@ -11848,6 +11924,7 @@ impl Engine {
         let need_int_pk_rowid =
             right_tbl.hidden_rowid_col().is_none() && right_tbl.rowid_column_name().is_some();
         let probe_has_subq = expr_has_subquery(probe_expr);
+        let probe_is_col = crate::eval::expr_has_col_affinity(probe_expr);
         let mut out = Vec::with_capacity(left_rows.len());
         let mut sub_cache = subquery::SubqueryCache::default();
         let mut fallback_scan: Option<Vec<RowMap>> = None;
@@ -11883,7 +11960,14 @@ impl Engine {
                     }
                     for rrow in &rrows {
                         let rhs_val = resolve_col(&right_unqual, Some(rrow));
-                        if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val) {
+                        if matches!(rhs_val, Value::Null)
+                            || !crate::eval::sqlite_affinity_values_equal(
+                                &rhs_val,
+                                true,
+                                &probe_val,
+                                probe_is_col,
+                            )
+                        {
                             continue;
                         }
                         charge_join(lrow, rrow, right_prefix)?;
@@ -11926,7 +12010,13 @@ impl Engine {
                     if let Some(rows) = &fallback_scan {
                         for rrow in rows {
                             let rhs_val = resolve_col(&right_unqual, Some(rrow));
-                            if matches!(rhs_val, Value::Null) || !values_equal(&rhs_val, &probe_val)
+                            if matches!(rhs_val, Value::Null)
+                                || !crate::eval::sqlite_affinity_values_equal(
+                                    &rhs_val,
+                                    true,
+                                    &probe_val,
+                                    probe_is_col,
+                                )
                             {
                                 continue;
                             }
@@ -12560,25 +12650,18 @@ impl Engine {
             Expr::Binary { left, op, right }
                 if expr_has_subquery(left) || expr_has_subquery(right) =>
             {
-                let l = self.eval_expr_with_subquery_and_ctes(
-                    session,
-                    left,
-                    row,
-                    params,
-                    allow_scan,
-                    cache.as_deref_mut(),
-                    ctes,
-                )?;
-                let r = self.eval_expr_with_subquery_and_ctes(
-                    session, right, row, params, allow_scan, cache, ctes,
-                )?;
-                Ok(as_tribool(&crate::eval::sqlite_affinity_cmp_values(
-                    &l,
-                    crate::eval::expr_has_col_affinity(left),
-                    *op,
-                    &r,
-                    crate::eval::expr_has_col_affinity(right),
-                )?))
+                let val = eval_binary_with(left, *op, right, &mut |e| {
+                    self.eval_expr_with_subquery_and_ctes(
+                        session,
+                        e,
+                        row,
+                        params,
+                        allow_scan,
+                        cache.as_deref_mut(),
+                        ctes,
+                    )
+                })?;
+                Ok(as_tribool(&val))
             }
             _ if expr_has_subquery(expr) => {
                 Ok(as_tribool(&self.eval_expr_with_subquery_and_ctes(
@@ -12701,11 +12784,47 @@ impl Engine {
             ctes,
         )?;
         let lhs_is_col = crate::eval::expr_has_col_affinity(lhs_expr);
+        let nocase = crate::eval::expr_collation(lhs_expr).unwrap_or(false);
+        self.eval_in_subquery_3vl_with_lhs(
+            session,
+            lhs,
+            InSubqueryOpts {
+                lhs_is_col,
+                nocase,
+                negated,
+            },
+            subquery,
+            Some(row),
+            params,
+            allow_scan,
+            cache,
+            ctes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_in_subquery_3vl_with_lhs(
+        &self,
+        session: &Session,
+        lhs: Value,
+        opts: InSubqueryOpts,
+        subquery: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        allow_scan: bool,
+        mut cache: Option<&mut subquery::SubqueryCache>,
+        ctes: &CteEnv,
+    ) -> Result<Option<bool>, HpqlError> {
+        let InSubqueryOpts {
+            lhs_is_col,
+            nocase,
+            negated,
+        } = opts;
         let key = std::ptr::from_ref(subquery) as usize;
         if let Some(c) = cache.as_deref()
             && let Some(cached) = c.in_sets.get(&key)
         {
-            return Ok(cached.eval(lhs, lhs_is_col, negated));
+            return cached.eval(lhs, lhs_is_col, nocase, negated);
         }
         let known_correlated = cache
             .as_deref()
@@ -12726,21 +12845,14 @@ impl Engine {
                 return Ok(Some(negated));
             };
             let cached = subquery::CachedInSubquery::from_rows(sub_rows)?;
-            let out = cached.eval(lhs, lhs_is_col, negated);
+            let out = cached.eval(lhs, lhs_is_col, nocase, negated)?;
             if let Some(c) = cache {
                 c.in_sets.insert(key, cached);
             }
             return Ok(out);
         }
-        let QueryResult::Rows { rows: sub_rows, .. } = self.exec_get_with_context(
-            session,
-            subquery,
-            Some(row),
-            params,
-            allow_scan,
-            ctes,
-            None,
-        )?
+        let QueryResult::Rows { rows: sub_rows, .. } = self
+            .exec_get_with_context(session, subquery, outer_row, params, allow_scan, ctes, None)?
         else {
             return Ok(Some(negated));
         };
@@ -12754,12 +12866,16 @@ impl Engine {
         for r in &sub_rows {
             match r.values.first() {
                 Some(Value::Null) | None => saw_null = true,
-                Some(v)
-                    if crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false) =>
-                {
-                    return Ok(Some(!negated));
+                Some(v) => {
+                    let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
+                        crate::eval::values_equal_nocase(&lhs, v)?
+                    } else {
+                        crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false)
+                    };
+                    if eq {
+                        return Ok(Some(!negated));
+                    }
                 }
-                _ => {}
             }
         }
         if saw_null {
@@ -12799,6 +12915,30 @@ impl Engine {
                         ctes,
                     )
                 })
+            }
+            Expr::FuncCall {
+                name,
+                distinct: false,
+                args,
+            } if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
+                && args.len() == 3 =>
+            {
+                let cond = self
+                    .eval_filter_3vl(
+                        session,
+                        None,
+                        &args[0],
+                        row,
+                        params,
+                        allow_scan,
+                        cache.as_deref_mut(),
+                        ctes,
+                    )?
+                    .unwrap_or(false);
+                let branch = if cond { &args[1] } else { &args[2] };
+                self.eval_expr_with_subquery_and_ctes(
+                    session, branch, row, params, allow_scan, cache, ctes,
+                )
             }
             Expr::FuncCall {
                 name,
@@ -16269,38 +16409,67 @@ fn select_column_names(
     Ok(cols)
 }
 
+fn collect_table_schema_cols(tbl: &TableDef, joined_schemas: &[JoinedSchema]) -> Vec<String> {
+    let mut cols: Vec<String> = tbl
+        .columns
+        .iter()
+        .filter(|c| !c.hidden)
+        .map(|c| c.name.clone())
+        .collect();
+    if let Some(rid) = tbl.rowid_column_name()
+        && !cols.iter().any(|c| c == rid)
+    {
+        cols.push(rid.to_owned());
+    }
+    for js in joined_schemas {
+        cols.extend(js.columns.iter().cloned());
+    }
+    cols
+}
+
+fn expr_has_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => true,
+        // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
+        Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
+            "COUNT" | "SUM" | "AVG" | "TOTAL" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => true,
+            "MIN" | "MAX" if args.len() <= 1 => true,
+            _ => args.iter().any(expr_has_aggregate),
+        },
+        Expr::Binary { left, right, .. } => expr_has_aggregate(left) || expr_has_aggregate(right),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_has_aggregate(inner)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_aggregate(expr) || list.iter().any(expr_has_aggregate)
+        }
+        Expr::InSubquery { expr, .. } => expr_has_aggregate(expr),
+        Expr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, r)| expr_has_aggregate(c) || expr_has_aggregate(r))
+                || else_expr.as_deref().is_some_and(expr_has_aggregate)
+        }
+        _ => false,
+    }
+}
+
 fn has_aggregates(select: &[SelectItem]) -> bool {
     // LIMIT must apply to the aggregate result, never to its input rows.
     // Descend through scalar wrappers while keeping subqueries in their own scope.
-    fn aggregate(expr: &Expr) -> bool {
-        match expr {
-            Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => true,
-            // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
-            Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
-                "COUNT" | "SUM" | "AVG" | "TOTAL" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => {
-                    true
-                }
-                "MIN" | "MAX" if args.len() <= 1 => true,
-                _ => args.iter().any(aggregate),
-            },
-            Expr::Binary { left, right, .. } => aggregate(left) || aggregate(right),
-            Expr::Not(inner)
-            | Expr::IsNull { expr: inner, .. }
-            | Expr::Collate { expr: inner, .. } => aggregate(inner),
-            Expr::InList { expr, list, .. } => aggregate(expr) || list.iter().any(aggregate),
-            Expr::Case {
-                branches,
-                else_expr,
-            } => {
-                branches.iter().any(|(c, r)| aggregate(c) || aggregate(r))
-                    || else_expr.as_deref().is_some_and(aggregate)
-            }
-            _ => false,
-        }
-    }
     select
         .iter()
-        .any(|item| matches!(item, SelectItem::Expr { expr, .. } if aggregate(expr)))
+        .any(|item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_aggregate(expr)))
+}
+
+#[derive(Clone, Copy)]
+struct InSubqueryOpts {
+    lhs_is_col: bool,
+    nocase: bool,
+    negated: bool,
 }
 
 struct AggCtx<'a> {
@@ -16352,6 +16521,7 @@ fn eval_having_expr_with_select(
     select: &[SelectItem],
     rolled_up_terms: &[&Expr],
     bucket: &[&RowMap],
+    schema_cols: &[String],
     ctx: &mut AggCtx<'_>,
     select_cache: &mut Vec<Option<Value>>,
 ) -> Result<bool, HpqlError> {
@@ -16359,7 +16529,9 @@ fn eval_having_expr_with_select(
     collect_unqualified_col_names(expr, &mut ref_names);
     let mut alias_hits: Vec<(String, usize)> = Vec::new();
     for name in &ref_names {
-        if bucket.first().is_some_and(|r| r.contains_key(name)) {
+        if bucket.first().is_some_and(|r| r.contains_key(name))
+            || schema_cols.iter().any(|c| c == name)
+        {
             continue;
         }
         if alias_hits.iter().any(|(n, _)| n == name) {
@@ -16434,15 +16606,45 @@ fn eval_aggregate_expr(
             let is_null = matches!(eval_aggregate_expr(expr, bucket, ctx)?, Value::Null);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
+        Expr::Collate { expr: inner, .. } => eval_aggregate_expr(inner, bucket, ctx),
         Expr::InList {
             expr,
             list,
             negated,
         } => {
             let lhs_is_col = crate::eval::expr_has_col_affinity(expr);
+            let nocase = crate::eval::expr_collation(expr).unwrap_or(false);
             let lhs = eval_aggregate_expr(expr, bucket, ctx)?;
-            eval_in_list_with(&lhs, lhs_is_col, list, *negated, &mut |item| {
+            eval_in_list_collated(&lhs, lhs_is_col, list, *negated, nocase, &mut |item| {
                 eval_aggregate_expr(item, bucket, ctx)
+            })
+        }
+        Expr::InSubquery {
+            expr: lhs_expr,
+            subquery,
+            negated,
+        } => {
+            let lhs = eval_aggregate_expr(lhs_expr, bucket, ctx)?;
+            let lhs_is_col = crate::eval::expr_has_col_affinity(lhs_expr);
+            let nocase = crate::eval::expr_collation(lhs_expr).unwrap_or(false);
+            let res = ctx.engine.eval_in_subquery_3vl_with_lhs(
+                ctx.session,
+                lhs,
+                InSubqueryOpts {
+                    lhs_is_col,
+                    nocase,
+                    negated: *negated,
+                },
+                subquery,
+                bucket.first().copied(),
+                ctx.params,
+                ctx.allow_scan,
+                Some(&mut *ctx.cache),
+                ctx.ctes,
+            )?;
+            Ok(match res {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
             })
         }
         Expr::Case {
@@ -16546,12 +16748,18 @@ fn eval_aggregate_func(
             }
             Ok(best.unwrap_or(Value::Null))
         }
+        "IIF" | "IF" if !distinct && args.len() == 3 => {
+            let cond = is_truthy(&eval_aggregate_expr(&args[0], bucket, ctx)?);
+            let branch = if cond { &args[1] } else { &args[2] };
+            eval_aggregate_expr(branch, bucket, ctx)
+        }
         "LOWER" | "UPPER" => {
             let arg = args.first().ok_or_else(|| HpqlError::Syntax {
                 offset: 0,
                 message: format!("{name}() expects 1 argument"),
             })?;
             match eval_aggregate_expr(arg, bucket, ctx)? {
+                Value::Null => Ok(Value::Null),
                 Value::Str(s) => {
                     charge(s.len().saturating_mul(3), 1)?;
                     if name.eq_ignore_ascii_case("LOWER") {
@@ -16568,6 +16776,36 @@ fn eval_aggregate_func(
         }
         _ => {
             let first = bucket.first().copied();
+            if args
+                .iter()
+                .any(|a| expr_has_aggregate(a) || expr_has_subquery(a))
+            {
+                let mut local_params = ctx.params.clone();
+                let mut rewritten_args = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    if expr_has_aggregate(arg) || expr_has_subquery(arg) {
+                        let v = eval_aggregate_expr(arg, bucket, ctx)?;
+                        let pname = format!("__hpql_agg_arg_{i}");
+                        local_params.insert(pname.clone(), v);
+                        let param_expr = Expr::Param(pname);
+                        rewritten_args.push(match crate::eval::expr_collation(arg) {
+                            Some(nocase) => Expr::Collate {
+                                expr: Box::new(param_expr),
+                                nocase,
+                            },
+                            None => param_expr,
+                        });
+                    } else {
+                        rewritten_args.push(arg.clone());
+                    }
+                }
+                let rewritten = Expr::FuncCall {
+                    name: name.to_owned(),
+                    distinct,
+                    args: rewritten_args,
+                };
+                return eval_expr(&rewritten, first, &local_params);
+            }
             ctx.eval_opt_row(expr, first)
         }
     }
@@ -17016,6 +17254,16 @@ fn qualify_base_rows(
     alias: Option<&str>,
     outer_row: Option<&RowMap>,
 ) -> Result<(), HpqlError> {
+    qualify_base_rows_with_reserved(rows, table_name, alias, outer_row, None)
+}
+
+fn qualify_base_rows_with_reserved(
+    rows: &mut [RowMap],
+    table_name: &str,
+    alias: Option<&str>,
+    outer_row: Option<&RowMap>,
+    reserved_unqual: Option<&HashSet<String>>,
+) -> Result<(), HpqlError> {
     let extra = outer_row.map_or(0, row_bytes);
     let active_qual = alias.unwrap_or(table_name);
     for r in rows {
@@ -17030,7 +17278,13 @@ fn qualify_base_rows(
         }
         if let Some(outer) = outer_row {
             for (ok, ov) in outer {
-                if ok.contains('.') && !r.contains_key(ok) {
+                if ok.contains('.') {
+                    if !r.contains_key(ok) {
+                        r.insert(ok.clone(), ov.clone());
+                    }
+                } else if !r.contains_key(ok)
+                    && reserved_unqual.is_none_or(|res| !res.contains(ok.as_str()))
+                {
                     r.insert(ok.clone(), ov.clone());
                 }
             }
@@ -17767,6 +18021,10 @@ enum PartialAtom {
         negated: bool,
         vals: Vec<Value>,
     },
+    Truthy {
+        col: String,
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17837,6 +18095,12 @@ fn negate_norm_pred(pred: NormPred) -> NormPred {
                 vals,
             })
         }
+        NormPred::Atom(PartialAtom::Truthy { col, negated }) => {
+            NormPred::Atom(PartialAtom::Truthy {
+                col,
+                negated: !negated,
+            })
+        }
         other @ NormPred::Raw(_) => NormPred::Not(Box::new(other)),
     }
 }
@@ -17881,19 +18145,17 @@ fn normalize_partial_expr(
             if let Expr::Col(col) = inner.as_ref()
                 && qualifier_matches_table(col.qualifier.as_deref(), table, alias)
             {
-                return NormPred::Atom(PartialAtom::Cmp {
+                return NormPred::Atom(PartialAtom::Truthy {
                     col: col.name.clone(),
-                    op: BinOp::Eq,
-                    val: Value::Bool(false),
+                    negated: true,
                 });
             }
             negate_norm_pred(normalize_partial_expr(inner, table, alias, params))
         }
         Expr::Col(col) if qualifier_matches_table(col.qualifier.as_deref(), table, alias) => {
-            NormPred::Atom(PartialAtom::Cmp {
+            NormPred::Atom(PartialAtom::Truthy {
                 col: col.name.clone(),
-                op: BinOp::Eq,
-                val: Value::Bool(true),
+                negated: false,
             })
         }
         Expr::IsNull {
@@ -18001,8 +18263,25 @@ fn atom_col(atom: &PartialAtom) -> &str {
     match atom {
         PartialAtom::Cmp { col, .. }
         | PartialAtom::IsNull { col, .. }
-        | PartialAtom::InList { col, .. } => col,
+        | PartialAtom::InList { col, .. }
+        | PartialAtom::Truthy { col, .. } => col,
     }
+}
+
+/// Returns `true` when cross-value implication between `a` and `b` is sound under both
+/// strict HPQL typing and `SQLite` column numeric affinity (which coerces numeric-looking
+/// strings like `'1'` / `'1.0'` when compared against a numeric column).
+fn partial_vals_affinity_safe(a: &Value, b: &Value) -> bool {
+    let a_num = crate::eval::is_numeric_value(a);
+    let b_num = crate::eval::is_numeric_value(b);
+    if a_num && b_num {
+        return true;
+    }
+    if a_num != b_num {
+        return false;
+    }
+    let is_num_str = |v: &Value| matches!(v, Value::Str(s) if crate::eval::parse_sqlite_numeric_str(s).is_some());
+    !is_num_str(a) && !is_num_str(b)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -18014,7 +18293,8 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
         return true;
     }
     match (have, need) {
-        (PartialAtom::Cmp { .. }, PartialAtom::IsNull { negated: true, .. }) => true,
+        (PartialAtom::Cmp { .. }, PartialAtom::IsNull { negated: true, .. })
+        | (PartialAtom::Truthy { .. }, PartialAtom::IsNull { negated: true, .. }) => true,
         (PartialAtom::InList { vals, .. }, PartialAtom::IsNull { negated: true, .. }) => {
             !vals.is_empty()
         }
@@ -18025,7 +18305,10 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
                 ..
             },
             PartialAtom::Cmp { op, val: w, .. },
-        ) if !matches!(v, Value::Null) && !matches!(w, Value::Null) => {
+        ) if !matches!(v, Value::Null)
+            && !matches!(w, Value::Null)
+            && partial_vals_affinity_safe(v, w) =>
+        {
             matches!(eval_binary_values(v, *op, w), Ok(Value::Bool(true)))
         }
         (
@@ -18039,9 +18322,9 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
                 vals,
                 ..
             },
-        ) if !matches!(v, Value::Null) => vals
-            .iter()
-            .any(|w| !matches!(w, Value::Null) && values_equal(v, w)),
+        ) if !matches!(v, Value::Null) => vals.iter().any(|w| {
+            !matches!(w, Value::Null) && partial_vals_affinity_safe(v, w) && values_equal(v, w)
+        }),
         (
             PartialAtom::Cmp {
                 op: BinOp::Eq,
@@ -18053,9 +18336,9 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
                 vals,
                 ..
             },
-        ) if !matches!(v, Value::Null) => !vals
-            .iter()
-            .any(|w| matches!(w, Value::Null) || values_equal(v, w)),
+        ) if !matches!(v, Value::Null) => vals.iter().all(|w| {
+            !matches!(w, Value::Null) && partial_vals_affinity_safe(v, w) && !values_equal(v, w)
+        }),
         (
             PartialAtom::InList {
                 col,
@@ -18086,9 +18369,9 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
                 val: w,
                 ..
             },
-        ) if !matches!(w, Value::Null) && !vals.iter().any(|v| matches!(v, Value::Null)) => {
-            vals.iter().any(|v| values_equal(v, w))
-        }
+        ) if !matches!(w, Value::Null) && !vals.iter().any(|v| matches!(v, Value::Null)) => vals
+            .iter()
+            .any(|v| partial_vals_affinity_safe(v, w) && values_equal(v, w)),
         (
             PartialAtom::Cmp {
                 op: h_op,
@@ -18100,33 +18383,40 @@ fn atom_implies(have: &PartialAtom, need: &PartialAtom) -> bool {
                 val: n_val,
                 ..
             },
-        ) if !matches!(h_val, Value::Null) && !matches!(n_val, Value::Null) => match (h_op, n_op) {
-            (BinOp::Gt, BinOp::Gt | BinOp::GtEq | BinOp::NotEq) | (BinOp::GtEq, BinOp::GtEq) => {
-                matches!(
-                    eval_binary_values(h_val, BinOp::GtEq, n_val),
-                    Ok(Value::Bool(true))
-                )
+        ) if !matches!(h_val, Value::Null)
+            && !matches!(n_val, Value::Null)
+            && partial_vals_affinity_safe(h_val, n_val) =>
+        {
+            match (h_op, n_op) {
+                (BinOp::Gt, BinOp::Gt | BinOp::GtEq | BinOp::NotEq)
+                | (BinOp::GtEq, BinOp::GtEq) => {
+                    matches!(
+                        eval_binary_values(h_val, BinOp::GtEq, n_val),
+                        Ok(Value::Bool(true))
+                    )
+                }
+                (BinOp::GtEq, BinOp::Gt | BinOp::NotEq) => {
+                    matches!(
+                        eval_binary_values(h_val, BinOp::Gt, n_val),
+                        Ok(Value::Bool(true))
+                    )
+                }
+                (BinOp::Lt, BinOp::Lt | BinOp::LtEq | BinOp::NotEq)
+                | (BinOp::LtEq, BinOp::LtEq) => {
+                    matches!(
+                        eval_binary_values(h_val, BinOp::LtEq, n_val),
+                        Ok(Value::Bool(true))
+                    )
+                }
+                (BinOp::LtEq, BinOp::Lt | BinOp::NotEq) => {
+                    matches!(
+                        eval_binary_values(h_val, BinOp::Lt, n_val),
+                        Ok(Value::Bool(true))
+                    )
+                }
+                _ => false,
             }
-            (BinOp::GtEq, BinOp::Gt | BinOp::NotEq) => {
-                matches!(
-                    eval_binary_values(h_val, BinOp::Gt, n_val),
-                    Ok(Value::Bool(true))
-                )
-            }
-            (BinOp::Lt, BinOp::Lt | BinOp::LtEq | BinOp::NotEq) | (BinOp::LtEq, BinOp::LtEq) => {
-                matches!(
-                    eval_binary_values(h_val, BinOp::LtEq, n_val),
-                    Ok(Value::Bool(true))
-                )
-            }
-            (BinOp::LtEq, BinOp::Lt | BinOp::NotEq) => {
-                matches!(
-                    eval_binary_values(h_val, BinOp::Lt, n_val),
-                    Ok(Value::Bool(true))
-                )
-            }
-            _ => false,
-        },
+        }
         _ => false,
     }
 }
@@ -18296,6 +18586,16 @@ pub(crate) fn partial_index_implies_expr(
     let have = normalize_partial_expr(idx_where, table, None, None);
     let need = normalize_partial_expr(query_conjunct, table, alias, params);
     norm_implies(&have, &need)
+}
+
+const fn is_text_column_type(ct: &ColumnType) -> bool {
+    matches!(
+        ct,
+        ColumnType::Str { .. }
+            | ColumnType::Char(_)
+            | ColumnType::MediumText
+            | ColumnType::LongText
+    )
 }
 
 pub(super) fn is_ordered_column_type(ct: &ColumnType) -> bool {
@@ -19139,6 +19439,16 @@ fn select_best_index_plan(
                     break;
                 }
             } else if let Some((c, v)) = eq_preds.iter().find(|(c, _)| c == col) {
+                if crate::eval::is_sqlite_mode()
+                    && crate::eval::is_numeric_value(v)
+                    && table
+                        .columns
+                        .iter()
+                        .find(|cd| &cd.name == col)
+                        .is_some_and(|cd| is_text_column_type(&cd.col_type))
+                {
+                    break;
+                }
                 if in_slots.is_empty() {
                     eq.push(MatchedEq::Col(c, v));
                 } else {
@@ -19149,6 +19459,16 @@ fn select_best_index_plan(
                 .filter(|(c, _)| c == col)
                 .min_by_key(|(_, v)| v.len())
             {
+                if crate::eval::is_sqlite_mode()
+                    && vals.iter().any(crate::eval::is_numeric_value)
+                    && table
+                        .columns
+                        .iter()
+                        .find(|cd| &cd.name == col)
+                        .is_some_and(|cd| is_text_column_type(&cd.col_type))
+                {
+                    break;
+                }
                 let next_prod = in_product.saturating_mul(vals.len().max(1));
                 if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
                     break;
@@ -19156,17 +19476,19 @@ fn select_best_index_plan(
                 in_product = next_prod;
                 in_slots.push(InSlot::Col(c, vals.clone()));
             } else if in_slots.is_empty() {
+                let col_def = table.columns.iter().find(|c| &c.name == col);
                 let col_bounds: Vec<(BinOp, Value)> = range_preds
                     .iter()
-                    .filter(|(c, _, _)| c == col)
+                    .filter(|(c, _, v)| {
+                        c == col
+                            && !(crate::eval::is_sqlite_mode()
+                                && crate::eval::is_numeric_value(v)
+                                && col_def.is_some_and(|cd| is_text_column_type(&cd.col_type)))
+                    })
                     .map(|(_, op, v)| (*op, v.clone()))
                     .collect();
                 if !col_bounds.is_empty()
-                    && table
-                        .columns
-                        .iter()
-                        .find(|c| &c.name == col)
-                        .is_some_and(|cd| is_ordered_column_type(&cd.col_type))
+                    && col_def.is_some_and(|cd| is_ordered_column_type(&cd.col_type))
                 {
                     trailing = Trailing::RangeCol {
                         col_name: col.clone(),
@@ -20330,6 +20652,12 @@ fn extract_right_expr_probe(
         else {
             continue;
         };
+        if crate::eval::expr_collation(left)
+            .or_else(|| crate::eval::expr_collation(right))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let cand = match (left.as_ref(), right.as_ref()) {
             (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
                 if col_matches_right(rc, right_prefix, right_table)
@@ -20395,6 +20723,12 @@ fn extract_right_index_probe<'a>(
         else {
             continue;
         };
+        if crate::eval::expr_collation(left)
+            .or_else(|| crate::eval::expr_collation(right))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let cand = match (left.as_ref(), right.as_ref()) {
             (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
                 if col_matches_right(rc, right_prefix, right_table)

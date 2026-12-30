@@ -121,7 +121,7 @@ pub(super) fn execute(
         if !names.is_empty() {
             return Err(invalid("cannot increment counters in an aggregate"));
         }
-        return engine.exec_grouped(session, &rows, q, params, allow_scan, ctes);
+        return engine.exec_grouped(session, &rows, q, &columns, params, allow_scan, ctes);
     }
     if q.having.is_some() {
         return Err(invalid("HAVING requires grouping"));

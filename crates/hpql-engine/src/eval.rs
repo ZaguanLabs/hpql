@@ -431,19 +431,6 @@ pub(crate) fn as_tribool(v: &Value) -> Option<bool> {
     }
 }
 
-pub(crate) fn eval_in_list_with<F>(
-    lhs: &Value,
-    lhs_is_col: bool,
-    list: &[Expr],
-    negated: bool,
-    eval: &mut F,
-) -> Result<Value, HpqlError>
-where
-    F: FnMut(&Expr) -> Result<Value, HpqlError>,
-{
-    eval_in_list_collated(lhs, lhs_is_col, list, negated, false, eval)
-}
-
 pub(crate) fn eval_in_list_collated<F>(
     lhs: &Value,
     lhs_is_col: bool,
@@ -487,14 +474,14 @@ where
     }
 }
 
-fn expr_collation(expr: &Expr) -> Option<bool> {
+pub(crate) fn expr_collation(expr: &Expr) -> Option<bool> {
     match expr {
         Expr::Collate { nocase, .. } => Some(*nocase),
         _ => None,
     }
 }
 
-fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlError> {
+pub(crate) fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlError> {
     if let (Value::Str(a), Value::Str(b)) = (l, r) {
         charge(a.len() + b.len(), 1)?;
         return Ok(a.to_lowercase() == b.to_lowercase());
@@ -569,7 +556,11 @@ where
     sqlite_affinity_cmp_values(&l, left_is_col, op, &r, right_is_col)
 }
 
-fn eval_binary_values_nocase(l: &Value, op: BinOp, r: &Value) -> Result<Value, HpqlError> {
+pub(crate) fn eval_binary_values_nocase(
+    l: &Value,
+    op: BinOp,
+    r: &Value,
+) -> Result<Value, HpqlError> {
     match op {
         BinOp::Is => match (l, r) {
             (Value::Null, Value::Null) => Ok(Value::Bool(true)),
@@ -1480,6 +1471,8 @@ pub const fn is_truthy(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::I64(n) => *n != 0,
         Value::I32(n) => *n != 0,
+        Value::F64(f) => *f != 0.0 && !f.is_nan(),
+        Value::Decimal { mantissa, .. } => *mantissa != 0,
         _ => false,
     }
 }
@@ -1500,7 +1493,7 @@ const fn value_type_rank(v: &Value) -> u8 {
     }
 }
 
-const fn is_numeric_value(v: &Value) -> bool {
+pub(crate) const fn is_numeric_value(v: &Value) -> bool {
     value_type_rank(v) == 1
 }
 

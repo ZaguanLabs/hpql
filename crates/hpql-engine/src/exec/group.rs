@@ -506,6 +506,7 @@ impl Engine {
         session: &Session,
         rows: &[RowMap],
         q: &GetQuery,
+        schema_cols: &[String],
         params: &Params,
         allow_scan: bool,
         ctes: &CteEnv,
@@ -574,6 +575,7 @@ impl Engine {
                     &q.select,
                     &terms[depth..],
                     &bucket,
+                    schema_cols,
                     &mut ctx,
                     &mut cached_select,
                 )?

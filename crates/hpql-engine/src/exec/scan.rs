@@ -297,6 +297,7 @@ pub(super) struct MinMaxSpec {
     pub(super) column: String,
     pub(super) col_idx: usize,
     pub(super) index_name: Option<String>,
+    pub(super) is_max: bool,
     pub(super) reverse: bool,
     pub(super) wrapper: Option<Expr>,
 }
@@ -484,6 +485,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
                     column: target.out_col,
                     col_idx: target.col_idx,
                     index_name: None,
+                    is_max: target.is_max,
                     reverse: target.is_max,
                     wrapper: target.wrapper,
                 });
@@ -504,6 +506,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
                         column: target.out_col,
                         col_idx: target.col_idx,
                         index_name: Some(idx.name),
+                        is_max: target.is_max,
                         reverse,
                         wrapper: target.wrapper,
                     });
@@ -519,6 +522,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
             column: target.out_col,
             col_idx: target.col_idx,
             index_name: None,
+            is_max: target.is_max,
             reverse: target.is_max,
             wrapper: target.wrapper,
         });
@@ -536,6 +540,7 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
                 column: target.out_col,
                 col_idx: target.col_idx,
                 index_name: Some(idx.name),
+                is_max: target.is_max,
                 reverse,
                 wrapper: target.wrapper,
             });
@@ -714,9 +719,12 @@ impl Engine {
                             .unwrap_or(Value::Null)
                     };
                     if matches!(val, Value::Null) {
-                        // In `reverse` order for MAX on an ASC index (or MIN on DESC), NULLs sit
-                        // at the opposite end, so seeing NULL on the first entry means all NULLs.
-                        if spec.index_name.is_some() && spec.reverse {
+                        // NULL always encodes with tag 0x00 (smallest in ASC, inverted to 0xFF =
+                        // largest in DESC). MAX scans largest-to-smallest (reverse=true on ASC,
+                        // reverse=false on DESC) so NULL sits at the end and seeing NULL first
+                        // means every row is NULL. MIN scans smallest-to-largest (reverse=false
+                        // on ASC, reverse=true on DESC) so NULLs come first and must be skipped.
+                        if spec.index_name.is_some() && spec.is_max {
                             return Ok(false);
                         }
                         return Ok(true);
@@ -2191,11 +2199,21 @@ impl Engine {
                                     fallback_scans[step_idx] = Some(scanned);
                                 }
                                 if let Some(scanned) = &fallback_scans[step_idx] {
+                                    let probe_is_col = match &step.probe_key {
+                                        LeftPkProbeKey::Col(_) => true,
+                                        LeftPkProbeKey::Expr { expr, .. } => {
+                                            crate::eval::expr_has_col_affinity(expr)
+                                        }
+                                    };
                                     for cand in scanned {
-                                        if cand
-                                            .get(&step.pk_col_name)
-                                            .is_some_and(|pv| super::values_equal(pv, &lv))
-                                        {
+                                        if cand.get(&step.pk_col_name).is_some_and(|pv| {
+                                            crate::eval::sqlite_affinity_values_equal(
+                                                pv,
+                                                true,
+                                                &lv,
+                                                probe_is_col,
+                                            )
+                                        }) {
                                             matched_rrow = Some(cand.clone());
                                             break;
                                         }

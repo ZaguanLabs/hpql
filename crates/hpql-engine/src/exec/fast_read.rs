@@ -89,6 +89,9 @@ impl PosPred {
             Self::InList {
                 negated, values, ..
             } => {
+                if values.is_empty() {
+                    return Ok(Some(*negated));
+                }
                 if matches!(lhs, Value::Null) {
                     return Ok(None);
                 }
@@ -324,6 +327,9 @@ impl PredTemplate {
                 negated,
                 values,
             } => {
+                if values.is_empty() {
+                    return Ok(*negated);
+                }
                 let lhs = view.decode_col(*col)?;
                 if matches!(lhs, Value::Null) {
                     return Ok(false);
@@ -366,6 +372,9 @@ impl PredTemplate {
                 negated,
                 values,
             } => {
+                if values.is_empty() {
+                    return Ok(*negated);
+                }
                 let lhs = row.get(*col).unwrap_or(&Value::Null);
                 if matches!(lhs, Value::Null) {
                     return Ok(false);
@@ -2581,12 +2590,12 @@ impl Engine {
         }
 
         // Extract equality and range predicates on columns to select PK or best secondary index once.
-        let mut eq_map: Vec<(usize, ConstOrParam)> = Vec::new();
+        let mut eq_map: Vec<(usize, usize, ConstOrParam)> = Vec::new();
         let mut range_map: Vec<(usize, BinOp, ConstOrParam)> = Vec::new();
-        for p in &preds {
+        for (pred_idx, p) in preds.iter().enumerate() {
             if let PredTemplate::Bin { col, op, rhs } = p {
                 match op {
-                    BinOp::Eq => eq_map.push((*col, rhs.clone())),
+                    BinOp::Eq => eq_map.push((pred_idx, *col, rhs.clone())),
                     BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
                         range_map.push((*col, *op, rhs.clone()));
                     }
@@ -2595,20 +2604,14 @@ impl Engine {
             }
         }
 
-        let access = if let Some((_, key_cp)) = eq_map.iter().find(|(c, _)| *c == pk_idx) {
+        let access = if let Some((pk_pred_idx, _, key_cp)) =
+            eq_map.iter().find(|(_, c, _)| *c == pk_idx)
+        {
             let residual_preds = preds
                 .iter()
-                .filter(|p| {
-                    !matches!(
-                        p,
-                        PredTemplate::Bin {
-                            col,
-                            op: BinOp::Eq,
-                            ..
-                        } if *col == pk_idx
-                    )
-                })
-                .cloned()
+                .enumerate()
+                .filter(|&(idx, _)| idx != *pk_pred_idx)
+                .map(|(_, p)| p.clone())
                 .collect();
             CompiledAccess::PkLookup {
                 key: key_cp.clone(),
@@ -2639,15 +2642,17 @@ impl Engine {
                     .and_then(|w| super::cached_partial_where_expr(w).ok());
                 let mut prefix_exprs = Vec::new();
                 let mut prefix_cols = Vec::new();
+                let mut consumed_eq_preds = Vec::new();
                 let mut trailing_range: Option<TrailingRangeSpec> = None;
                 for (cname, ord) in &idx.columns {
                     let Some(cidx) = tbl.columns.iter().position(|c| &c.name == cname) else {
                         break;
                     };
-                    if let Some((_, cp)) = eq_map.iter().find(|(c, _)| *c == cidx) {
+                    if let Some((pred_idx, _, cp)) = eq_map.iter().find(|(_, c, _)| *c == cidx) {
                         let cdef = &tbl.columns[cidx];
                         prefix_exprs.push((cp.clone(), *ord, cdef.col_type.clone(), cdef.nullable));
                         prefix_cols.push(cidx);
+                        consumed_eq_preds.push(*pred_idx);
                     } else {
                         let col_bounds: Vec<(BinOp, ConstOrParam)> = range_map
                             .iter()
@@ -2706,15 +2711,9 @@ impl Engine {
 
                 let residual_preds: Vec<PredTemplate> = preds
                     .iter()
-                    .filter(|p| {
-                        if matches!(
-                            p,
-                            PredTemplate::Bin {
-                                col,
-                                op: BinOp::Eq,
-                                ..
-                            } if prefix_cols.contains(col)
-                        ) {
+                    .enumerate()
+                    .filter(|&(pred_idx, p)| {
+                        if consumed_eq_preds.contains(&pred_idx) {
                             return false;
                         }
                         if let Some(iw) = idx_where_expr.as_deref()
@@ -2725,7 +2724,7 @@ impl Engine {
                         }
                         true
                     })
-                    .cloned()
+                    .map(|(_, p)| p.clone())
                     .collect();
 
                 let covering = if ordered_reverse.is_some() {
@@ -5076,6 +5075,9 @@ fn eval_covering_pred(
         PredTemplate::InList {
             negated, values, ..
         } => {
+            if values.is_empty() {
+                return Ok(*negated);
+            }
             if matches!(lhs, Value::Null) {
                 return Ok(false);
             }

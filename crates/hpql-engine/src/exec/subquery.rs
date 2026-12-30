@@ -105,28 +105,45 @@ impl CachedInSubquery {
         })
     }
 
-    pub(super) fn eval(&self, lhs: Value, lhs_is_col: bool, negated: bool) -> Option<bool> {
+    pub(super) fn eval(
+        &self,
+        lhs: Value,
+        lhs_is_col: bool,
+        nocase: bool,
+        negated: bool,
+    ) -> Result<Option<bool>, HpqlError> {
         if self.empty {
-            return Some(negated);
+            return Ok(Some(negated));
         }
         if matches!(lhs, Value::Null) {
-            return None;
+            return Ok(None);
         }
-        let found = if let Some((fam, set)) = &self.fast_set
+        let found = if !nocase
+            && let Some((fam, set)) = &self.fast_set
             && join::hash_family(&lhs) == *fam
         {
             DistinctValue::new(lhs).is_some_and(|key| set.contains(&key))
         } else {
-            self.values
-                .iter()
-                .any(|v| crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false))
+            let mut matched = false;
+            for v in &self.values {
+                let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
+                    crate::eval::values_equal_nocase(&lhs, v)?
+                } else {
+                    crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false)
+                };
+                if eq {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
         };
         if found {
-            Some(!negated)
+            Ok(Some(!negated))
         } else if self.has_null {
-            None
+            Ok(None)
         } else {
-            Some(negated)
+            Ok(Some(negated))
         }
     }
 }
@@ -522,9 +539,12 @@ fn check_query_clauses(
 }
 
 fn check_col(col: &ColRef, scopes: &[LocalScope]) -> bool {
-    // Unqualified columns are never inherited from `outer_row` in `qualify_base_rows`.
     let Some(qual) = col.qualifier.as_deref() else {
-        return true;
+        return scopes.iter().rev().any(|scope| {
+            scope.tables.values().any(|tbl| {
+                tbl.has_column(&col.name) || (scope.allow_distance && col.name == "_distance")
+            })
+        });
     };
     scopes.iter().rev().any(|scope| {
         scope.tables.get(qual).is_some_and(|tbl| {
@@ -769,6 +789,7 @@ fn is_inner_plain_col(
     (matches_inner && has_col(&c.name)).then(|| c.clone())
 }
 
+#[allow(clippy::too_many_lines)]
 fn analyze_single_corr_eq(
     engine: &Engine,
     db: &str,
@@ -827,6 +848,12 @@ fn analyze_single_corr_eq(
         else {
             continue;
         };
+        if crate::eval::expr_collation(left)
+            .or_else(|| crate::eval::expr_collation(right))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let pair = if let Some(icol) =
             is_inner_plain_col(left, inner_qual, &sub.table, has_alias, &has_col)
             && !expr_refs_inner_scope(right, inner_qual, &sub.table, &has_col)
@@ -900,7 +927,7 @@ fn combine_not_null_filter(inner_col: &ColRef, residual: Option<Expr>) -> Expr {
 /// via a cached single-pass decorrelated key set. Returns `Ok(Some(exists))`
 /// when answered via the decorrelated hash set, or `Ok(None)` to run the
 /// regular row-by-row correlated path.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn try_eval_decorrelated_exists(
     engine: &Engine,
     session: &Session,
@@ -912,7 +939,11 @@ pub(super) fn try_eval_decorrelated_exists(
     cache: &mut SubqueryCache,
     ctes: &CteEnv,
 ) -> Result<Option<bool>, HpqlError> {
-    if !crate::opt::plan_opt_enabled() || !allow_scan || sub.limit == Some(0) {
+    if !crate::opt::plan_opt_enabled()
+        || !allow_scan
+        || sub.limit == Some(0)
+        || has_aggregates(&sub.select)
+    {
         return Ok(None);
     }
 

@@ -1932,6 +1932,8 @@ impl Engine {
         let need_table_qual = !q.joins.is_empty()
             || aliases_need_qual
             || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || q.having.as_ref().is_some_and(expr_has_subquery)
+            || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
             || q.select.iter().any(
                 |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
             )
@@ -2038,7 +2040,18 @@ impl Engine {
         }
 
         if !q.group_by.is_empty() || has_aggregates(&q.select) {
-            return self.exec_grouped(session, &rows, q, params, allow_scan, ctes);
+            let mut schema_cols: Vec<String> =
+                cte.columns[..cte.visible_cols.min(cte.columns.len())].to_vec();
+            for js in &joined_schemas {
+                schema_cols.extend(js.columns.iter().cloned());
+            }
+            return self.exec_grouped(session, &rows, q, &schema_cols, params, allow_scan, ctes);
+        }
+        if q.having.is_some() {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "HAVING clause on a non-aggregate query".to_owned(),
+            });
         }
 
         let effective_select = if has_window_functions(&q.select) {
@@ -2503,7 +2516,17 @@ impl Engine {
             }
             let right_prefix = j.alias.as_deref().unwrap_or(&j.table);
             let right_table = if j.alias.is_some() { "" } else { &j.table };
-            if !join_on_is_at_most_one_row(&j.on, right_prefix, right_table, &right_tbl) {
+            if !self.join_on_is_at_most_one_row(
+                session,
+                q,
+                idx,
+                base_tbl.as_deref(),
+                &j.on,
+                right_prefix,
+                right_table,
+                &right_tbl,
+                ctes,
+            ) {
                 continue;
             }
             if query_references_join(
@@ -2961,6 +2984,47 @@ impl Engine {
 
             let lookup_map: HashMap<&str, &Expr> =
                 local_col_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+
+            // Pre-check `j.on` before mutating `consumer`: if the CTE contains internal joins
+            // (e.g. `x LEFT JOIN y`) and the outer `ON` references any of those internal joins
+            // (e.g. `COALESCE(y.v, 0)`), attaching `new_on` onto the CTE's base table `x` would
+            // evaluate it before `y` is joined. Skip inlining this join in that case.
+            if !cq.joins.is_empty() {
+                let preview_on = substitute_cte_expr(
+                    &consumer.joins[j_idx].on,
+                    &join_qual,
+                    join_unaliased,
+                    &lookup_map,
+                    None,
+                    true,
+                );
+                let cte_base_tbl = self
+                    .session_table(session, &session.database, &cq.table)
+                    .ok();
+                let refs_cte_join = cq.joins.iter().any(|cj| {
+                    let cj_qual = cj.alias.as_deref().unwrap_or(&cj.table);
+                    super::expr_uses_qualifier(&preview_on, cj_qual)
+                        || (cj.alias.is_none()
+                            && super::expr_uses_qualifier(&preview_on, &cj.table))
+                }) || {
+                    let mut unqual = Vec::new();
+                    super::collect_unqualified_col_names(&preview_on, &mut unqual);
+                    unqual.iter().any(|name| {
+                        cte_base_tbl
+                            .as_deref()
+                            .is_none_or(|t| t.resolve_column_name(name).is_none())
+                            && cq.joins.iter().any(|cj| {
+                                self.session_table(session, &session.database, &cj.table)
+                                    .ok()
+                                    .is_none_or(|jt| jt.resolve_column_name(name).is_some())
+                            })
+                    })
+                };
+                if refs_cte_join {
+                    j_idx += 1;
+                    continue;
+                }
+            }
 
             // Rewrite all qualified references to `join_qual` across `consumer` (`in_subquery = true`
             // restricts substitution strictly to qualified `join_qual.col` references!).
@@ -3843,70 +3907,308 @@ fn rename_qualifier_in_subquery(
     }
 }
 
-fn join_on_is_at_most_one_row(
-    on: &Expr,
-    right_prefix: &str,
-    right_table: &str,
-    right_tbl: &hpql_core::TableDef,
-) -> bool {
-    let mut conjuncts = Vec::new();
-    super::collect_and_conjuncts(on, &mut conjuncts);
-    let has_col = |name: &str| right_tbl.resolve_column_name(name).is_some();
-    let mut equated_cols: HashSet<&str> = HashSet::new();
+fn is_text_col_type(ct: &hpql_core::ColumnType) -> bool {
+    matches!(
+        ct,
+        hpql_core::ColumnType::Str { .. }
+            | hpql_core::ColumnType::Char(_)
+            | hpql_core::ColumnType::MediumText
+            | hpql_core::ColumnType::LongText
+    )
+}
 
-    for conj in conjuncts {
-        let Expr::Binary {
-            left,
-            op: BinOp::Eq,
-            right,
-        } = conj
-        else {
-            continue;
+impl Engine {
+    fn col_is_guaranteed_text(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        join_limit: usize,
+        base_tbl: Option<&hpql_core::TableDef>,
+        col: &ColRef,
+        ctes: &CteEnv,
+    ) -> bool {
+        let base_qual = q.alias.as_deref().unwrap_or(&q.table);
+        let check_tbl = |tbl: &hpql_core::TableDef| -> Option<bool> {
+            let resolved = tbl.resolve_column_name(&col.name)?;
+            let cdef = tbl.columns.iter().find(|c| c.name == resolved)?;
+            Some(is_text_col_type(&cdef.col_type))
         };
-        let rc_opt = match (left.as_ref(), right.as_ref()) {
-            (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
-                if super::col_matches_right(rc, right_prefix, right_table)
-                    && !super::expr_refs_right_cols(
-                        probe,
-                        right_prefix,
-                        right_table,
-                        &has_col,
-                        false,
-                    ) =>
-            {
-                Some(rc)
+        if let Some(qual) = col.qualifier.as_deref() {
+            if qual == base_qual || (q.alias.is_none() && qual == q.table) {
+                return base_tbl.and_then(check_tbl).unwrap_or(false);
             }
-            _ => None,
-        };
-        if let Some(rc) = rc_opt
-            && let Some(resolved) = right_tbl.resolve_column_name(&rc.name)
+            for j in &q.joins[..join_limit] {
+                let j_qual = j.alias.as_deref().unwrap_or(&j.table);
+                if qual == j_qual || (j.alias.is_none() && qual == j.table) {
+                    if j.subquery.is_some() || j.table_func.is_some() || ctes.contains_key(&j.table)
+                    {
+                        return false;
+                    }
+                    return self
+                        .session_table(session, &session.database, &j.table)
+                        .ok()
+                        .as_deref()
+                        .and_then(check_tbl)
+                        .unwrap_or(false);
+                }
+            }
+            return false;
+        }
+        // Unqualified column: must resolve unambiguously to a text column across base + prior joins.
+        let mut found_text = false;
+        if let Some(bt) = base_tbl
+            && let Some(is_txt) = check_tbl(bt)
         {
-            equated_cols.insert(resolved);
+            if !is_txt {
+                return false;
+            }
+            found_text = true;
+        } else if base_tbl.is_none() {
+            return false;
+        }
+        for j in &q.joins[..join_limit] {
+            if j.subquery.is_some() || j.table_func.is_some() || ctes.contains_key(&j.table) {
+                return false;
+            }
+            let Ok(jtbl) = self.session_table(session, &session.database, &j.table) else {
+                return false;
+            };
+            if let Some(is_txt) = check_tbl(&jtbl) {
+                if !is_txt {
+                    return false;
+                }
+                found_text = true;
+            }
+        }
+        found_text
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn probe_is_guaranteed_text_or_null(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        join_limit: usize,
+        base_tbl: Option<&hpql_core::TableDef>,
+        expr: &Expr,
+        ctes: &CteEnv,
+        depth: usize,
+    ) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match expr {
+            Expr::Str(_) | Expr::Null => true,
+            Expr::Collate { expr: inner, .. } => self.probe_is_guaranteed_text_or_null(
+                session,
+                q,
+                join_limit,
+                base_tbl,
+                inner,
+                ctes,
+                depth + 1,
+            ),
+            Expr::Col(col) => {
+                self.col_is_guaranteed_text(session, q, join_limit, base_tbl, col, ctes)
+            }
+            Expr::FuncCall { name, args, .. } => match name.to_ascii_lowercase().as_str() {
+                "coalesce" | "ifnull" => {
+                    !args.is_empty()
+                        && args.iter().all(|a| {
+                            self.probe_is_guaranteed_text_or_null(
+                                session,
+                                q,
+                                join_limit,
+                                base_tbl,
+                                a,
+                                ctes,
+                                depth + 1,
+                            )
+                        })
+                }
+                "nullif" if args.len() == 2 => self.probe_is_guaranteed_text_or_null(
+                    session,
+                    q,
+                    join_limit,
+                    base_tbl,
+                    &args[0],
+                    ctes,
+                    depth + 1,
+                ),
+                "iif" | "if" if args.len() == 3 => {
+                    self.probe_is_guaranteed_text_or_null(
+                        session,
+                        q,
+                        join_limit,
+                        base_tbl,
+                        &args[1],
+                        ctes,
+                        depth + 1,
+                    ) && self.probe_is_guaranteed_text_or_null(
+                        session,
+                        q,
+                        join_limit,
+                        base_tbl,
+                        &args[2],
+                        ctes,
+                        depth + 1,
+                    )
+                }
+                "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "substr" | "substring"
+                | "replace" | "concat" | "printf" | "cast_text" | "hex" => true,
+                _ => false,
+            },
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches.iter().all(|(_, res)| {
+                    self.probe_is_guaranteed_text_or_null(
+                        session,
+                        q,
+                        join_limit,
+                        base_tbl,
+                        res,
+                        ctes,
+                        depth + 1,
+                    )
+                }) && else_expr.as_deref().is_none_or(|e| {
+                    self.probe_is_guaranteed_text_or_null(
+                        session,
+                        q,
+                        join_limit,
+                        base_tbl,
+                        e,
+                        ctes,
+                        depth + 1,
+                    )
+                })
+            }
+            Expr::ScalarSubquery(sub) => {
+                if !sub.set_ops.is_empty()
+                    || sub.derived.is_some()
+                    || sub.table_func.is_some()
+                    || !sub.ctes.is_empty()
+                    || ctes.contains_key(&sub.table)
+                    || sub.select.len() != 1
+                {
+                    return false;
+                }
+                let SelectItem::Expr { expr: sel_expr, .. } = &sub.select[0] else {
+                    return false;
+                };
+                let Ok(sub_base) = self.session_table(session, &session.database, &sub.table)
+                else {
+                    return false;
+                };
+                self.probe_is_guaranteed_text_or_null(
+                    session,
+                    sub,
+                    sub.joins.len(),
+                    Some(&sub_base),
+                    sel_expr,
+                    ctes,
+                    depth + 1,
+                )
+            }
+            _ => false,
         }
     }
-    if equated_cols.is_empty() {
-        return false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_on_is_at_most_one_row(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        join_idx: usize,
+        base_tbl: Option<&hpql_core::TableDef>,
+        on: &Expr,
+        right_prefix: &str,
+        right_table: &str,
+        right_tbl: &hpql_core::TableDef,
+        ctes: &CteEnv,
+    ) -> bool {
+        let mut conjuncts = Vec::new();
+        super::collect_and_conjuncts(on, &mut conjuncts);
+        let has_col = |name: &str| right_tbl.resolve_column_name(name).is_some();
+        let mut equated_cols: HashSet<&str> = HashSet::new();
+
+        for conj in conjuncts {
+            let Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } = conj
+            else {
+                continue;
+            };
+            // Case-insensitive collation can match multiple case-distinct rows in a
+            // case-sensitive UNIQUE/PK index (e.g. `'abc'` and `'ABC'`).
+            if crate::eval::expr_collation(left)
+                .or_else(|| crate::eval::expr_collation(right))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let rc_opt = match (left.as_ref(), right.as_ref()) {
+                (Expr::Col(rc), probe) | (probe, Expr::Col(rc))
+                    if super::col_matches_right(rc, right_prefix, right_table)
+                        && !super::expr_refs_right_cols(
+                            probe,
+                            right_prefix,
+                            right_table,
+                            &has_col,
+                            false,
+                        ) =>
+                {
+                    Some((rc, probe))
+                }
+                _ => None,
+            };
+            if let Some((rc, probe)) = rc_opt
+                && let Some(resolved) = right_tbl.resolve_column_name(&rc.name)
+            {
+                // Under SQLite numeric affinity, distinct text values like `'1'` and `'01'` in a
+                // UNIQUE/PK TEXT column can both match a single numeric probe `1`. Allow
+                // elimination only when the probe expression is provably text or NULL.
+                if session.sqlite_mode
+                    && right_tbl
+                        .columns
+                        .iter()
+                        .any(|c| c.name == resolved && is_text_col_type(&c.col_type))
+                    && !self.probe_is_guaranteed_text_or_null(
+                        session, q, join_idx, base_tbl, probe, ctes, 0,
+                    )
+                {
+                    continue;
+                }
+                equated_cols.insert(resolved);
+            }
+        }
+        if equated_cols.is_empty() {
+            return false;
+        }
+        let pk_cols = right_tbl.pk_column_names();
+        if !pk_cols.is_empty() && pk_cols.iter().all(|pk| equated_cols.contains(pk)) {
+            return true;
+        }
+        if right_tbl
+            .rowid_column_name()
+            .is_some_and(|rid| equated_cols.contains(rid))
+        {
+            return true;
+        }
+        Self::all_indexes(right_tbl).into_iter().any(|idx| {
+            idx.unique
+                && idx.where_sql.is_none()
+                && !idx.has_expr_keys()
+                && !idx.columns.is_empty()
+                && idx
+                    .columns
+                    .iter()
+                    .all(|(c, _)| equated_cols.contains(c.as_str()))
+        })
     }
-    let pk_cols = right_tbl.pk_column_names();
-    if !pk_cols.is_empty() && pk_cols.iter().all(|pk| equated_cols.contains(pk)) {
-        return true;
-    }
-    if right_tbl
-        .rowid_column_name()
-        .is_some_and(|rid| equated_cols.contains(rid))
-    {
-        return true;
-    }
-    Engine::all_indexes(right_tbl).into_iter().any(|idx| {
-        idx.unique
-            && idx.where_sql.is_none()
-            && !idx.has_expr_keys()
-            && !idx.columns.is_empty()
-            && idx
-                .columns
-                .iter()
-                .all(|(c, _)| equated_cols.contains(c.as_str()))
-    })
 }
 
 fn query_references_join(
