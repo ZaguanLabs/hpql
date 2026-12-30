@@ -368,6 +368,38 @@ impl RedbStorage {
         Ok(())
     }
 
+    /// Opens or creates an encrypted `redb` database on a simulated [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_encrypted_sim(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::open_sim(fs, path, master_key),
+            cache_bytes,
+        )?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
+    /// Opens an existing encrypted `redb` database on a simulated [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_existing_encrypted_sim(
+        fs: &crate::fault_sim::FaultFs,
+        path: &Path,
+        master_key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+    ) -> Result<Self, HpqlError> {
+        let db = Self::database(
+            EncryptedFileBackend::existing_sim(fs, path, master_key),
+            cache_bytes,
+        )?;
+        Self::start_writer_with_durability(db, None, durability)
+    }
+
     /// Opens or creates an **encrypted-at-rest** `redb` database at `path` (default 64 MiB cache).
     pub fn open_encrypted(
         path: impl AsRef<Path>,

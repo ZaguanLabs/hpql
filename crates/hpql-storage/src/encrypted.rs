@@ -21,9 +21,9 @@
 //! concurrency locking) and upgrade to `HPQLENC2` on `hpql compact` or `hpql restore`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 #[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
+use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -81,6 +81,7 @@ struct SuperblockMeta {
     sb_cipher: PageCipher,
     active_slot: u8,
     generation: u64,
+    sb_dirty: bool,
 }
 
 enum FormatState {
@@ -91,10 +92,73 @@ enum FormatState {
     },
 }
 
+enum EncFile {
+    Os(File),
+    #[cfg(any(test, feature = "fault-injection"))]
+    Sim(crate::fault_sim::SimFile),
+}
+
+impl EncFile {
+    fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::Os(f) => Ok(f.metadata()?.len()),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.len(),
+        }
+    }
+
+    fn read_exact_at_raw(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Os(f) => read_exact_pos_raw(f, offset, buf),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.read_exact_at(offset, buf),
+        }
+    }
+
+    fn write_all_at_raw(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Os(f) => f.write_all_at(buf, offset),
+            #[cfg(not(unix))]
+            Self::Os(f) => {
+                let mut clone = f.try_clone()?;
+                clone.seek(SeekFrom::Start(offset))?;
+                clone.write_all(buf)
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.write_all_at(offset, buf),
+        }
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        match self {
+            Self::Os(f) => f.set_len(len),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.set_len(len),
+        }
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        match self {
+            Self::Os(f) => f.sync_data(),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.sync_data(),
+        }
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        match self {
+            Self::Os(f) => f.sync_all(),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(s) => s.sync_all(),
+        }
+    }
+}
+
 /// Encrypted file storage backend for `redb` implementing [`StorageBackend`].
 pub struct EncryptedFileBackend {
     cipher: PageCipher,
-    file: File,
+    file: EncFile,
     logical_len: AtomicU64,
     phys_len: AtomicU64,
     /// Serializes concurrent writers/truncates; acquired BEFORE `block_locks`.
@@ -103,7 +167,18 @@ pub struct EncryptedFileBackend {
     block_locks: Box<[RwLock<()>]>,
     #[cfg(not(unix))]
     file_io_mu: Mutex<()>,
+    io_failed: std::sync::atomic::AtomicBool,
     format: FormatState,
+}
+
+impl Drop for EncryptedFileBackend {
+    fn drop(&mut self) {
+        // Flush any buffered clean-close superblock update when no prior write/sync failed.
+        if !self.io_failed.load(Ordering::Acquire) && matches!(self.format, FormatState::V2 { .. })
+        {
+            let _ = self.sync_data(false);
+        }
+    }
 }
 
 impl std::fmt::Debug for EncryptedFileBackend {
@@ -317,7 +392,7 @@ impl EncryptedFileBackend {
     pub fn open(path: impl AsRef<Path>, master_key: &MasterKey) -> io::Result<Self> {
         let path = path.as_ref();
         let (file, created) = open_locked(path, true)?;
-        let backend = Self::from_locked(file, master_key, created)?;
+        let backend = Self::from_locked(EncFile::Os(file), master_key, created)?;
         #[cfg(unix)]
         if created {
             let parent = path
@@ -354,20 +429,48 @@ impl EncryptedFileBackend {
 
     pub(crate) fn existing(path: &Path, master_key: &MasterKey) -> io::Result<Self> {
         let (file, _) = open_locked(path, false)?;
-        Self::from_locked(file, master_key, false)
+        Self::from_locked(EncFile::Os(file), master_key, false)
     }
 
     pub(crate) fn initialize(file: File, master_key: &MasterKey) -> io::Result<Self> {
         lock(&file)?;
-        Self::from_locked(file, master_key, true)
+        Self::from_locked(EncFile::Os(file), master_key, true)
     }
 
-    fn from_locked_passphrase(
-        mut file: File,
-        passphrase: &[u8],
-        created: bool,
+    /// Opens or creates an encrypted backend on a simulated [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_sim(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
     ) -> io::Result<Self> {
-        let phys_len = file.metadata()?.len();
+        let path = path.as_ref();
+        let (sim, created) = fs.open_rw(path, true)?;
+        let backend = Self::from_locked(EncFile::Sim(sim), master_key, created)?;
+        if created {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs.dir_sync(parent)?;
+        }
+        Ok(backend)
+    }
+
+    /// Opens an existing encrypted backend on a simulated [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn existing_sim(
+        fs: &crate::fault_sim::FaultFs,
+        path: &Path,
+        master_key: &MasterKey,
+    ) -> io::Result<Self> {
+        let (sim, _) = fs.open_rw(path, false)?;
+        Self::from_locked(EncFile::Sim(sim), master_key, false)
+    }
+
+    fn from_locked_passphrase(file: File, passphrase: &[u8], created: bool) -> io::Result<Self> {
+        let file = EncFile::Os(file);
+        let phys_len = file.len()?;
         if created {
             if phys_len != 0 {
                 return Err(invalid("expected an empty staging file"));
@@ -380,7 +483,7 @@ impl EncryptedFileBackend {
             return Err(invalid("truncated encrypted database header"));
         }
         let mut magic = [0u8; 8];
-        file.read_exact(&mut magic)?;
+        file.read_exact_at_raw(0, &mut magic)?;
         match &magic {
             HEADER_MAGIC_V2 => Self::open_v2_with_passphrase(file, passphrase, phys_len),
             HEADER_MAGIC_V1 => Err(invalid(
@@ -390,8 +493,8 @@ impl EncryptedFileBackend {
         }
     }
 
-    fn from_locked(mut file: File, master_key: &MasterKey, created: bool) -> io::Result<Self> {
-        let phys_len = file.metadata()?.len();
+    fn from_locked(file: EncFile, master_key: &MasterKey, created: bool) -> io::Result<Self> {
+        let phys_len = file.len()?;
         if created {
             if phys_len != 0 {
                 return Err(invalid("expected an empty staging file"));
@@ -402,7 +505,7 @@ impl EncryptedFileBackend {
             return Err(invalid("truncated encrypted database header"));
         }
         let mut magic = [0u8; 8];
-        file.read_exact(&mut magic)?;
+        file.read_exact_at_raw(0, &mut magic)?;
         match &magic {
             HEADER_MAGIC_V2 => Self::open_v2(file, master_key, phys_len),
             HEADER_MAGIC_V1 => Self::open_v1(file, master_key, phys_len),
@@ -410,13 +513,13 @@ impl EncryptedFileBackend {
         }
     }
 
-    fn create_v2(file: File, master_key: &MasterKey) -> io::Result<Self> {
+    fn create_v2(file: EncFile, master_key: &MasterKey) -> io::Result<Self> {
         let db_id = random_db_id().map_err(|e| io::Error::other(e.to_string()))?;
         Self::create_v2_with_id(file, master_key, db_id)
     }
 
     fn create_v2_with_id(
-        mut file: File,
+        file: EncFile,
         master_key: &MasterKey,
         db_id: [u8; 16],
     ) -> io::Result<Self> {
@@ -430,7 +533,7 @@ impl EncryptedFileBackend {
         let sealed_slot_a = encode_superblock(&sb_cipher, &db_id, 0, 1, 0, &block_0)?;
         let slot_a_start = usize::try_from(V2_SLOT_A_OFFSET).unwrap_or(4096);
         prefix[slot_a_start..slot_a_start + V2_SB_SEALED_LEN].copy_from_slice(&sealed_slot_a);
-        file.write_all(&prefix)?;
+        file.write_all_at_raw(0, &prefix)?;
         file.sync_all()?;
 
         Ok(Self {
@@ -442,24 +545,26 @@ impl EncryptedFileBackend {
             block_locks: make_stripes(),
             #[cfg(not(unix))]
             file_io_mu: Mutex::new(()),
+            io_failed: std::sync::atomic::AtomicBool::new(false),
             format: FormatState::V2 {
                 meta: Mutex::new(SuperblockMeta {
                     db_id,
                     sb_cipher,
                     active_slot: 0,
                     generation: 1,
+                    sb_dirty: false,
                 }),
                 block_0: Box::new(RwLock::new(block_0)),
             },
         })
     }
 
-    fn read_v2_db_id(file: &mut File, phys_len: u64) -> io::Result<[u8; 16]> {
+    fn read_v2_db_id(file: &EncFile, phys_len: u64) -> io::Result<[u8; 16]> {
         if phys_len < V2_DATA_OFFSET {
             return Err(invalid("truncated encrypted database superblock"));
         }
         let mut header_rest = vec![0u8; usize::try_from(V2_HEADER_LEN - 8).unwrap_or(4088)];
-        file.read_exact(&mut header_rest)?;
+        file.read_exact_at_raw(8, &mut header_rest)?;
         let mut db_id = [0u8; 16];
         db_id.copy_from_slice(&header_rest[0..16]);
         if header_rest[16..].iter().any(|&b| b != 0) {
@@ -468,23 +573,23 @@ impl EncryptedFileBackend {
         Ok(db_id)
     }
 
-    fn open_v2(mut file: File, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
-        let db_id = Self::read_v2_db_id(&mut file, phys_len)?;
+    fn open_v2(file: EncFile, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
+        let db_id = Self::read_v2_db_id(&file, phys_len)?;
         Self::open_v2_with_key(file, master_key, db_id, phys_len)
     }
 
     fn open_v2_with_passphrase(
-        mut file: File,
+        file: EncFile,
         passphrase: &[u8],
         phys_len: u64,
     ) -> io::Result<Self> {
-        let db_id = Self::read_v2_db_id(&mut file, phys_len)?;
+        let db_id = Self::read_v2_db_id(&file, phys_len)?;
         let master_key = derive_passphrase_key(passphrase, &db_id)?;
         Self::open_v2_with_key(file, &master_key, db_id, phys_len)
     }
 
     fn open_v2_with_key(
-        file: File,
+        file: EncFile,
         master_key: &MasterKey,
         db_id: [u8; 16],
         mut phys_len: u64,
@@ -494,40 +599,44 @@ impl EncryptedFileBackend {
 
         let mut primary_buf = [0u8; V2_SB_SEALED_LEN];
         let mut backup_buf = [0u8; V2_SB_SEALED_LEN];
-        read_exact_pos_raw(&file, V2_SLOT_A_OFFSET, &mut primary_buf)?;
-        read_exact_pos_raw(&file, V2_SLOT_B_OFFSET, &mut backup_buf)?;
+        file.read_exact_at_raw(V2_SLOT_A_OFFSET, &mut primary_buf)?;
+        file.read_exact_at_raw(V2_SLOT_B_OFFSET, &mut backup_buf)?;
 
         let primary_slot = decode_superblock(&sb_cipher, &db_id, 0, &primary_buf);
         let backup_slot = decode_superblock(&sb_cipher, &db_id, 1, &backup_buf);
 
-        let (active_slot, generation, logical_len, block_0) = match (primary_slot, backup_slot) {
-            (Some((ga, la, ba)), Some((gb, lb, bb))) => {
-                if gb > ga {
-                    (1u8, gb, lb, bb)
-                } else {
-                    (0u8, ga, la, ba)
-                }
-            }
-            (Some((ga, la, ba)), None) => (0u8, ga, la, ba),
-            (None, Some((gb, lb, bb))) => (1u8, gb, lb, bb),
-            (None, None) => {
-                return Err(invalid(
-                    "encrypted database superblock authentication failed (wrong key or corruption)",
-                ));
-            }
-        };
+        let mut candidates: Vec<(u8, u64, u64, [u8; LOGICAL_BLOCK_LEN])> = Vec::with_capacity(2);
+        if let Some((ga, la, ba)) = primary_slot {
+            candidates.push((0u8, ga, la, ba));
+        }
+        if let Some((gb, lb, bb)) = backup_slot {
+            candidates.push((1u8, gb, lb, bb));
+        }
+        if candidates.is_empty() {
+            return Err(invalid(
+                "encrypted database superblock authentication failed (wrong key or corruption)",
+            ));
+        }
+        candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-        if logical_len == 0 {
-            return Err(invalid(
-                "encrypted database size mismatch or incomplete initialization",
-            ));
+        let mut chosen = None;
+        let mut last_err = invalid("encrypted database size mismatch or incomplete initialization");
+        for (slot, generation, logical_len, block_0) in candidates {
+            if logical_len == 0 {
+                last_err = invalid("encrypted database size mismatch or incomplete initialization");
+                continue;
+            }
+            let expected_phys = physical_length_v2(logical_len)?;
+            if phys_len < expected_phys {
+                last_err = invalid("encrypted database truncated below committed logical length");
+                continue;
+            }
+            chosen = Some((slot, generation, logical_len, block_0, expected_phys));
+            break;
         }
-        let expected_phys = physical_length_v2(logical_len)?;
-        if phys_len < expected_phys {
-            return Err(invalid(
-                "encrypted database truncated below committed logical length",
-            ));
-        }
+        let Some((active_slot, generation, logical_len, block_0, expected_phys)) = chosen else {
+            return Err(last_err);
+        };
         if phys_len > expected_phys {
             // Safely reclaim uncommitted trailing physical blocks after a crash/ENOSPC.
             file.set_len(expected_phys)?;
@@ -544,24 +653,26 @@ impl EncryptedFileBackend {
             block_locks: make_stripes(),
             #[cfg(not(unix))]
             file_io_mu: Mutex::new(()),
+            io_failed: std::sync::atomic::AtomicBool::new(false),
             format: FormatState::V2 {
                 meta: Mutex::new(SuperblockMeta {
                     db_id,
                     sb_cipher,
                     active_slot,
                     generation,
+                    sb_dirty: false,
                 }),
                 block_0: Box::new(RwLock::new(block_0)),
             },
         })
     }
 
-    fn open_v1(mut file: File, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
+    fn open_v1(file: EncFile, master_key: &MasterKey, phys_len: u64) -> io::Result<Self> {
         if phys_len < HEADER_LEN_V1 {
             return Err(invalid("invalid encrypted database header"));
         }
         let mut header_rest = [0u8; 56];
-        file.read_exact(&mut header_rest)?;
+        file.read_exact_at_raw(8, &mut header_rest)?;
         if header_rest[8..].iter().any(|&b| b != 0) {
             return Err(invalid("invalid encrypted database header"));
         }
@@ -580,13 +691,14 @@ impl EncryptedFileBackend {
             block_locks: make_stripes(),
             #[cfg(not(unix))]
             file_io_mu: Mutex::new(()),
+            io_failed: std::sync::atomic::AtomicBool::new(false),
             format: FormatState::V1,
         })
     }
 
     #[cfg(unix)]
     fn read_sealed_at(&self, phys_offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.read_exact_at(buf, phys_offset)
+        self.file.read_exact_at_raw(phys_offset, buf)
     }
 
     #[cfg(not(unix))]
@@ -595,14 +707,12 @@ impl EncryptedFileBackend {
             .file_io_mu
             .lock()
             .map_err(|_| io::Error::other("file io lock poisoned"))?;
-        let mut f = self.file.try_clone()?;
-        f.seek(SeekFrom::Start(phys_offset))?;
-        f.read_exact(buf)
+        self.file.read_exact_at_raw(phys_offset, buf)
     }
 
     #[cfg(unix)]
     fn write_all_pos(&self, phys_offset: u64, buf: &[u8]) -> io::Result<()> {
-        self.file.write_all_at(buf, phys_offset)
+        self.file.write_all_at_raw(phys_offset, buf)
     }
 
     #[cfg(not(unix))]
@@ -611,9 +721,7 @@ impl EncryptedFileBackend {
             .file_io_mu
             .lock()
             .map_err(|_| io::Error::other("file io lock poisoned"))?;
-        let mut f = self.file.try_clone()?;
-        f.seek(SeekFrom::Start(phys_offset))?;
-        f.write_all(buf)
+        self.file.write_all_at_raw(phys_offset, buf)
     }
 
     fn write_logical_len_v1(&self, logical_len: u64) -> io::Result<()> {
@@ -720,6 +828,7 @@ impl EncryptedFileBackend {
         self.write_all_pos(slot_offset(next_slot), &sealed)?;
         meta.active_slot = next_slot;
         meta.generation = next_gen;
+        meta.sb_dirty = false;
         let _stripe0 = self.block_locks[0]
             .write()
             .map_err(|_| io::Error::other("block stripe lock poisoned"))?;
@@ -731,12 +840,38 @@ impl EncryptedFileBackend {
         Ok(())
     }
 
+    fn stage_superblock_v2(
+        &self,
+        new_logical_len: u64,
+        new_block_0: &[u8; LOGICAL_BLOCK_LEN],
+    ) -> io::Result<()> {
+        let FormatState::V2 { meta, block_0 } = &self.format else {
+            return Ok(());
+        };
+        let mut meta = meta
+            .lock()
+            .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
+        let _stripe0 = self.block_locks[0]
+            .write()
+            .map_err(|_| io::Error::other("block stripe lock poisoned"))?;
+        let mut cache = block_0
+            .write()
+            .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+        *cache = *new_block_0;
+        self.logical_len.store(new_logical_len, Ordering::Release);
+        meta.sb_dirty = true;
+        Ok(())
+    }
+
     fn fill_sparse_v2(&self, up_to_block_exclusive: u64) -> io::Result<()> {
         let phys = self.phys_len.load(Ordering::Acquire);
         let allocated_data_blocks = phys.saturating_sub(V2_DATA_OFFSET) / PHYSICAL_BLOCK_LEN;
         let zero_block = [0u8; LOGICAL_BLOCK_LEN];
         for block_id in (allocated_data_blocks + 1)..up_to_block_exclusive {
-            self.write_data_block_locked(block_id, &zero_block)?;
+            if let Err(e) = self.write_data_block_locked(block_id, &zero_block) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -761,13 +896,26 @@ impl EncryptedFileBackend {
                     let mut block =
                         self.read_block_unlocked(self.phys_len.load(Ordering::Acquire), id)?;
                     block[tail..].fill(0);
-                    self.write_data_block_locked(id, &block)?;
+                    if let Err(e) = self.write_data_block_locked(id, &block) {
+                        self.io_failed.store(true, Ordering::Release);
+                        return Err(e);
+                    }
                 }
             }
-            // Commit the smaller logical length durably BEFORE shrinking the OS file so
-            // a crash between superblock commit and ftruncate recovers cleanly.
-            self.commit_superblock_v2(len, &b0)?;
-            self.file.sync_data()?;
+            // Flush modified tail and any pending data blocks BEFORE committing the smaller
+            // superblock, then durably commit the superblock BEFORE shrinking the OS file.
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.commit_superblock_v2(len, &b0) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
             let mut guards = Vec::with_capacity(STRIPE_COUNT);
             for stripe in &self.block_locks {
                 guards.push(
@@ -776,13 +924,19 @@ impl EncryptedFileBackend {
                         .map_err(|_| io::Error::other("block stripe lock poisoned"))?,
                 );
             }
-            self.file.set_len(new_phys_len)?;
+            if let Err(e) = self.file.set_len(new_phys_len) {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
             self.phys_len.store(new_phys_len, Ordering::Release);
             drop(guards);
+            let _ = self.file.sync_data();
         } else if len > old_len {
             let new_blocks = data_blocks_v2(len);
             self.fill_sparse_v2(new_blocks + 1)?;
-            self.commit_superblock_v2(len, &b0)?;
+            // Defer superblock persistence until `sync_data()` so data blocks and `i_size`
+            // are synced on disk BEFORE the superblock references them!
+            self.stage_superblock_v2(len, &b0)?;
         }
         Ok(())
     }
@@ -825,7 +979,10 @@ impl EncryptedFileBackend {
                 };
                 block[in_block..in_block + to_write]
                     .copy_from_slice(&data[data_pos..data_pos + to_write]);
-                self.write_data_block_locked(block_id, &block)?;
+                if let Err(e) = self.write_data_block_locked(block_id, &block) {
+                    self.io_failed.store(true, Ordering::Release);
+                    return Err(e);
+                }
             }
 
             cursor += to_write as u64;
@@ -835,7 +992,11 @@ impl EncryptedFileBackend {
         let old_len = self.logical_len.load(Ordering::Acquire);
         let new_len = old_len.max(end);
         if b0_dirty || new_len > old_len {
-            self.commit_superblock_v2(new_len, &b0)?;
+            // Keep updated `block_0` / `logical_len` staged in memory until `sync_data()` flushes
+            // all data blocks durably first. This prevents `redb`'s ascending-offset write buffer
+            // (which writes page 0 before data pages 1..N) from publishing a superblock pointing
+            // to uncommitted or torn encrypted data blocks!
+            self.stage_superblock_v2(new_len, &b0)?;
         }
         Ok(())
     }
@@ -930,6 +1091,39 @@ impl StorageBackend for EncryptedFileBackend {
     }
 
     fn sync_data(&self, _eventual: bool) -> io::Result<()> {
+        let _guard = self
+            .write_mu
+            .lock()
+            .map_err(|_| io::Error::other("storage lock poisoned"))?;
+        if let FormatState::V2 { meta, block_0 } = &self.format {
+            // Barrier 1: make all data blocks and file-size growth durable BEFORE flipping
+            // the A/B superblock slot so a torn/partial write or crash can never expose a
+            // superblock referencing unwritten or torn encrypted data blocks.
+            if let Err(e) = self.file.sync_data() {
+                self.io_failed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            let dirty = meta
+                .lock()
+                .map_err(|_| io::Error::other("superblock meta lock poisoned"))?
+                .sb_dirty;
+            if dirty {
+                let b0 = *block_0
+                    .read()
+                    .map_err(|_| io::Error::other("superblock cache lock poisoned"))?;
+                let cur_len = self.logical_len.load(Ordering::Acquire);
+                if let Err(e) = self.commit_superblock_v2(cur_len, &b0) {
+                    self.io_failed.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                // Barrier 2: make the newly written A/B superblock slot durable before returning.
+                if let Err(e) = self.file.sync_data() {
+                    self.io_failed.store(true, Ordering::Release);
+                    return Err(e);
+                }
+            }
+            return Ok(());
+        }
         self.file.sync_data()
     }
 

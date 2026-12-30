@@ -217,6 +217,24 @@ pub struct StorageStats {
     pub needs_format_upgrade: bool,
 }
 
+/// On-disk byte-range layout snapshot for deterministic fault-injection bit-flip tests.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Debug, Clone)]
+pub struct PackedLayoutSnapshot {
+    pub is_encrypted: bool,
+    pub active_slot: u8,
+    pub generation: u64,
+    pub sb_len: usize,
+    pub manifest_offset: u64,
+    pub manifest_len: u64,
+    pub data_end: u64,
+    pub wal_start: u64,
+    pub wal_end: u64,
+    pub footers: Vec<(u64, u64)>,
+    pub zonemaps: Vec<(u64, u64)>,
+    pub data_blocks: Vec<(u64, u64)>,
+}
+
 impl StorageStats {
     /// Fraction of `file_bytes` that is dead/reclaimable (`0.0..=1.0`).
     #[must_use]
@@ -717,6 +735,8 @@ enum BackingStore {
         io_mu: Mutex<()>,
     },
     Memory(RwLock<Vec<u8>>),
+    #[cfg(any(test, feature = "fault-injection"))]
+    Sim(crate::fault_sim::SimFile),
 }
 
 impl std::fmt::Debug for BackingStore {
@@ -724,6 +744,8 @@ impl std::fmt::Debug for BackingStore {
         match self {
             Self::File { .. } => f.write_str("BackingStore::File"),
             Self::Memory(_) => f.write_str("BackingStore::Memory"),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(_) => f.write_str("BackingStore::Sim"),
         }
     }
 }
@@ -731,7 +753,12 @@ impl std::fmt::Debug for BackingStore {
 impl BackingStore {
     #[inline]
     const fn is_file(&self) -> bool {
-        matches!(self, Self::File { .. })
+        match self {
+            Self::File { .. } => true,
+            Self::Memory(_) => false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(_) => true,
+        }
     }
 
     /// Extends a file-backed store from `start` to `end` with real zeroed blocks and syncs
@@ -757,6 +784,8 @@ impl BackingStore {
                 .read()
                 .map_err(|_| io::Error::other("memory store lock poisoned"))?
                 .len() as u64),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.len(),
         }
     }
 
@@ -788,6 +817,8 @@ impl BackingStore {
                 buf.copy_from_slice(&guard[start..end]);
                 Ok(())
             }
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.read_exact_at(offset, buf),
         }
     }
 
@@ -819,6 +850,8 @@ impl BackingStore {
                 guard[start..end].copy_from_slice(data);
                 Ok(())
             }
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.write_all_at(offset, data),
         }
     }
 
@@ -834,6 +867,8 @@ impl BackingStore {
                 guard.resize(new_len, 0);
                 Ok(())
             }
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.set_len(len),
         }
     }
 
@@ -841,6 +876,8 @@ impl BackingStore {
         match self {
             Self::File { file, .. } => file.sync_data(),
             Self::Memory(_) => Ok(()),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.sync_data(),
         }
     }
 
@@ -848,6 +885,8 @@ impl BackingStore {
         match self {
             Self::File { file, .. } => file.sync_all(),
             Self::Memory(_) => Ok(()),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => sim.sync_all(),
         }
     }
 
@@ -859,6 +898,8 @@ impl BackingStore {
                 Ok(Some((m.dev(), m.ino())))
             }
             Self::Memory(_) => Ok(None),
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Sim(sim) => Ok(Some((0, sim.inode_id()))),
         }
     }
 }
@@ -1291,6 +1332,8 @@ struct PackedInner {
     /// Holds the sibling `<path>.lock` exclusive lock on Windows for the lifetime of
     /// a writable `PackedStorage` (`None` on Unix and for read-only / in-memory stores).
     _lock_file: Option<File>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    sim_fs: Option<crate::fault_sim::FaultFs>,
     cipher: Option<PageCipher>,
     sb_cipher: Option<PageCipher>,
     cache: BlockCache,
@@ -1302,7 +1345,7 @@ struct PackedInner {
     mem_empty: AtomicBool,
     durability: AtomicU8,
     defer_manifest: AtomicBool,
-    mem_flush_bytes: usize,
+    mem_flush_bytes: AtomicUsize,
     auto_compact_segments: AtomicUsize,
     zone_maps_enabled: AtomicBool,
     writer_failed: AtomicBool,
@@ -3594,6 +3637,32 @@ impl PackedInner {
         Ok(out)
     }
 
+    fn ensure_writer_healthy(&self) -> Result<(), HpqlError> {
+        if self.writer_failed.load(Ordering::Acquire) {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Truncates uncommitted bytes written beyond `base_offset` after a pre-superblock I/O error
+    /// so subsequent WAL appends cannot leave non-zero garbage past `wal_end`. If truncation
+    /// itself fails, halts the writer so recovery remains clean.
+    fn rollback_uncommitted_tail(&self, store: &BackingStore, base_offset: u64) {
+        match store.set_len(base_offset) {
+            Ok(()) => {
+                let _ = store.sync_data();
+                if let Ok(mut guard) = self.state.write() {
+                    guard.allocated_len = guard.allocated_len.min(base_offset);
+                }
+            }
+            Err(_) => {
+                self.writer_failed.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// Direct borrowed-arena segment writer (skips `FlatBlocks` intermediate copy and allows
     /// callers to reuse `FlatKvTable` buffers across streaming chunks).
     #[allow(clippy::too_many_lines)]
@@ -3602,6 +3671,7 @@ impl PackedInner {
         tables_input: &[(&str, &crate::FlatKvTable)],
         new_seq: u64,
     ) -> Result<(), HpqlError> {
+        self.ensure_writer_healthy()?;
         let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
@@ -3621,7 +3691,7 @@ impl PackedInner {
         // With MANIFEST_V3 per-segment footers, Bloom filters are stored once per segment
         // footer rather than repeated in the top-level manifest — always build them so
         // bulk-load uniqueness probes and post-ingest resolution queries stay fast!
-        let (mut segment, seg_total_bytes) = build_segment_direct_flat(
+        let (mut segment, seg_total_bytes) = match build_segment_direct_flat(
             seg_id,
             tables_input,
             base_offset,
@@ -3633,10 +3703,22 @@ impl PackedInner {
                     .write_all_at(off, bytes)
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
             },
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.rollback_uncommitted_tail(&store, base_offset);
+                return Err(e);
+            }
+        };
         let mut cursor = base_offset + seg_total_bytes;
         if !segment.tables.is_empty() {
-            cursor = write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment)?;
+            match write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment) {
+                Ok(next) => cursor = next,
+                Err(e) => {
+                    self.rollback_uncommitted_tail(&store, base_offset);
+                    return Err(e);
+                }
+            }
         }
         let manifest_offset = cursor;
 
@@ -3666,16 +3748,18 @@ impl PackedInner {
             seal_metadata_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        store
-            .write_all_at(manifest_offset, &manifest_sealed)
-            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+        if let Err(e) = store.write_all_at(manifest_offset, &manifest_sealed) {
+            self.rollback_uncommitted_tail(&store, base_offset);
+            return Err(HpqlError::Storage(format!("manifest write failed: {e}")));
+        }
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
-        if durability != Durability::None {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
+        if durability != Durability::None
+            && let Err(e) = store.sync_data()
+        {
+            self.rollback_uncommitted_tail(&store, base_offset);
+            return Err(HpqlError::Storage(format!("segment sync failed: {e}")));
         }
 
         let next_slot = prev_slot ^ 1;
@@ -3693,9 +3777,12 @@ impl PackedInner {
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
         let _suppress = hpql_core::budget::suppress_interrupts();
-        store
-            .write_all_at(slot_offset(next_slot), &sb_sealed)
-            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock write failed: {e}"
+            )));
+        }
         if durability == Durability::Full
             && let Err(e) = store.sync_data()
         {
@@ -3731,6 +3818,7 @@ impl PackedInner {
         clear_mem: bool,
         new_seq: u64,
     ) -> Result<(), HpqlError> {
+        self.ensure_writer_healthy()?;
         let (store, db_id, base_offset, seg_id, prev_segments, prev_slot, prev_gen) = {
             let guard = self
                 .state
@@ -3747,7 +3835,7 @@ impl PackedInner {
             )
         };
 
-        let (mut segment, seg_total_bytes) = build_segment_streaming(
+        let (mut segment, seg_total_bytes) = match build_segment_streaming(
             seg_id,
             tables_input,
             base_offset,
@@ -3758,10 +3846,22 @@ impl PackedInner {
                     .write_all_at(chunk_off, chunk_bytes)
                     .map_err(|e| HpqlError::Storage(format!("segment write failed: {e}")))
             },
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.rollback_uncommitted_tail(&store, base_offset);
+                return Err(e);
+            }
+        };
         let mut cursor = base_offset + seg_total_bytes;
         if !segment.tables.is_empty() {
-            cursor = write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment)?;
+            match write_segment_footer(&store, self.cipher.as_ref(), cursor, &mut segment) {
+                Ok(next) => cursor = next,
+                Err(e) => {
+                    self.rollback_uncommitted_tail(&store, base_offset);
+                    return Err(e);
+                }
+            }
         }
         let manifest_offset = cursor;
 
@@ -3799,16 +3899,18 @@ impl PackedInner {
             seal_metadata_block(&manifest_raw, manifest_offset, self.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        store
-            .write_all_at(manifest_offset, &manifest_sealed)
-            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+        if let Err(e) = store.write_all_at(manifest_offset, &manifest_sealed) {
+            self.rollback_uncommitted_tail(&store, base_offset);
+            return Err(HpqlError::Storage(format!("manifest write failed: {e}")));
+        }
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.durability.load(Ordering::Acquire));
-        if durability != Durability::None {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("segment sync failed: {e}")))?;
+        if durability != Durability::None
+            && let Err(e) = store.sync_data()
+        {
+            self.rollback_uncommitted_tail(&store, base_offset);
+            return Err(HpqlError::Storage(format!("segment sync failed: {e}")));
         }
 
         let next_slot = prev_slot ^ 1;
@@ -3826,9 +3928,12 @@ impl PackedInner {
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.sb_cipher.as_ref())?;
         let _suppress = hpql_core::budget::suppress_interrupts();
-        store
-            .write_all_at(slot_offset(next_slot), &sb_sealed)
-            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
+            self.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock write failed: {e}"
+            )));
+        }
         if durability == Durability::Full
             && let Err(e) = store.sync_data()
         {
@@ -3964,7 +4069,7 @@ impl PackedInner {
                         .sum::<usize>()
             })
             .sum();
-        if grouped_bytes >= self.mem_flush_bytes {
+        if grouped_bytes >= self.mem_flush_bytes.load(Ordering::Acquire) {
             if !self.mem_empty.load(Ordering::Acquire) {
                 self.flush_mem_locked()?;
             }
@@ -4086,12 +4191,15 @@ impl PackedInner {
             state.allocated_len = state.allocated_len.max(state.wal_end);
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
-            state.mem_bytes >= self.mem_flush_bytes
+            state.mem_bytes >= self.mem_flush_bytes.load(Ordering::Acquire)
                 || state.wal_end.saturating_sub(state.data_end) >= DEFAULT_WAL_FLUSH_BYTES
         };
 
-        if should_flush {
-            self.flush_mem_locked()?;
+        if should_flush && let Err(err) = self.flush_mem_locked() {
+            tracing::warn!(
+                error = %err,
+                "opportunistic memtable flush failed after durable WAL commit"
+            );
         }
         Ok(())
     }
@@ -4102,11 +4210,7 @@ impl PackedInner {
         if ops.is_empty() {
             return Ok(());
         }
-        if self.writer_failed.load(Ordering::Acquire) {
-            return Err(HpqlError::Storage(
-                "storage writer halted after previous I/O failure; reopen required".into(),
-            ));
-        }
+        self.ensure_writer_healthy()?;
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
         let (store, wal_offset) = {
             let guard = self
@@ -4157,12 +4261,15 @@ impl PackedInner {
             guard.allocated_len = guard.allocated_len.max(guard.wal_end);
             self.mem_empty.store(false, Ordering::Release);
             self.commit_seq.store(next_seq, Ordering::Release);
-            guard.mem_bytes >= self.mem_flush_bytes
+            guard.mem_bytes >= self.mem_flush_bytes.load(Ordering::Acquire)
                 || guard.wal_end.saturating_sub(guard.data_end) >= DEFAULT_WAL_FLUSH_BYTES
         };
 
-        if should_flush {
-            self.flush_mem_locked()?;
+        if should_flush && let Err(err) = self.flush_mem_locked() {
+            tracing::warn!(
+                error = %err,
+                "opportunistic memtable flush failed after durable WAL commit"
+            );
         }
         Ok(())
     }
@@ -4792,6 +4899,193 @@ impl PackedStorage {
         )
     }
 
+    /// Opens or creates an unencrypted `PackedStorage` backed by [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_sim_unencrypted(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal_sim(
+            fs,
+            path.as_ref(),
+            KeySource::None,
+            cache_bytes,
+            durability,
+            create_if_missing,
+            false,
+        )
+    }
+
+    /// Opens an existing unencrypted `PackedStorage` read-only on [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_sim_unencrypted_read_only(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal_sim(
+            fs,
+            path.as_ref(),
+            KeySource::None,
+            cache_bytes,
+            Durability::None,
+            false,
+            true,
+        )
+    }
+
+    /// Opens or creates an encrypted `PackedStorage` backed by [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_sim_encrypted(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        key: &MasterKey,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal_sim(
+            fs,
+            path.as_ref(),
+            KeySource::Key(key),
+            cache_bytes,
+            durability,
+            create_if_missing,
+            false,
+        )
+    }
+
+    /// Opens an existing encrypted `PackedStorage` read-only on [`crate::fault_sim::FaultFs`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn open_sim_encrypted_read_only(
+        fs: &crate::fault_sim::FaultFs,
+        path: impl AsRef<Path>,
+        key: &MasterKey,
+        cache_bytes: usize,
+    ) -> Result<Self, HpqlError> {
+        Self::open_internal_sim(
+            fs,
+            path.as_ref(),
+            KeySource::Key(key),
+            cache_bytes,
+            Durability::None,
+            false,
+            true,
+        )
+    }
+
+    /// Overrides the in-memory memtable auto-flush threshold (bytes) for deterministic tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_mem_flush_bytes_for_test(&self, bytes: usize) {
+        self.inner
+            .mem_flush_bytes
+            .store(bytes.max(1), Ordering::Release);
+    }
+
+    /// Returns exact on-disk byte ranges of active headers, superblocks, segments, footers,
+    /// zone maps, data blocks, manifest, and WAL region for deterministic bit-flip testing.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn debug_layout_snapshot(&self) -> Result<PackedLayoutSnapshot, HpqlError> {
+        let guard = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+        let is_encrypted = self.inner.cipher.is_some();
+        let sb_len = if is_encrypted {
+            SB_ENC_SEALED_LEN
+        } else {
+            SB_PLAIN_SEALED_LEN
+        };
+        let mut footers = Vec::new();
+        let mut zonemaps = Vec::new();
+        let mut data_blocks = Vec::new();
+        for seg in guard.segments.iter() {
+            if seg.footer_len > 0 {
+                footers.push((seg.footer_offset, u64::from(seg.footer_len)));
+            }
+            if let Some((zm_off, zm_len)) = seg.out_of_line_zonemap_ref() {
+                zonemaps.push((zm_off, u64::from(zm_len)));
+            }
+            for tbl in seg.tables.values() {
+                for bi in 0..tbl.num_blocks() {
+                    let br = tbl.block_ref(bi);
+                    data_blocks.push((br.offset, u64::from(br.len)));
+                }
+            }
+        }
+        Ok(PackedLayoutSnapshot {
+            is_encrypted,
+            active_slot: guard.active_slot,
+            generation: guard.generation,
+            sb_len,
+            manifest_offset: guard.manifest_offset,
+            manifest_len: u64::from(guard.manifest_len),
+            data_end: guard.data_end,
+            wal_start: guard.data_end,
+            wal_end: guard.wal_end,
+            footers,
+            zonemaps,
+            data_blocks,
+        })
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn open_internal_sim(
+        fs: &crate::fault_sim::FaultFs,
+        path: &Path,
+        key_source: KeySource<'_>,
+        cache_bytes: usize,
+        durability: Durability,
+        create_if_missing: bool,
+        read_only: bool,
+    ) -> Result<Self, HpqlError> {
+        let (sim_file, created) = if read_only {
+            let f = fs.open_read_only(path).map_err(|e| {
+                HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
+            })?;
+            (f, false)
+        } else {
+            fs.open_rw(path, create_if_missing).map_err(|e| {
+                HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))
+            })?
+        };
+        let store = BackingStore::Sim(sim_file);
+        let mut inner = if created {
+            let inner = Self::init_new(
+                Some(path.to_path_buf()),
+                None,
+                store,
+                key_source,
+                cache_bytes,
+                durability,
+            )?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let _ = fs.dir_sync(parent);
+            inner
+        } else {
+            Self::open_existing(
+                Some(path.to_path_buf()),
+                None,
+                store,
+                key_source,
+                cache_bytes,
+                durability,
+                read_only,
+            )?
+        };
+        inner.sim_fs = Some(fs.clone());
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
     /// Returns whether this storage handle was opened in read-only mode.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
@@ -4830,31 +5124,79 @@ impl PackedStorage {
             )
         };
 
-        // Detect inode replacement (e.g. writer process ran `compact()` and atomically renamed).
-        #[cfg(unix)]
-        let inode_changed = path
-            .symlink_metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .zip(cur_store.file_identity().ok().flatten())
-            .is_some_and(|(path_meta, (dev, ino))| {
-                (dev, ino) != (path_meta.dev(), path_meta.ino())
-            });
-        #[cfg(not(unix))]
         let inode_changed = {
-            let _ = path;
-            false
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(ref fs) = self.inner.sim_fs {
+                fs.file_identity(path)
+                    .zip(cur_store.file_identity().ok().flatten())
+                    .is_some_and(|(cur, held)| cur != held)
+            } else {
+                #[cfg(unix)]
+                {
+                    path.symlink_metadata()
+                        .ok()
+                        .filter(std::fs::Metadata::is_file)
+                        .zip(cur_store.file_identity().ok().flatten())
+                        .is_some_and(|(path_meta, (dev, ino))| {
+                            (dev, ino) != (path_meta.dev(), path_meta.ino())
+                        })
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    false
+                }
+            }
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            {
+                #[cfg(unix)]
+                {
+                    path.symlink_metadata()
+                        .ok()
+                        .filter(std::fs::Metadata::is_file)
+                        .zip(cur_store.file_identity().ok().flatten())
+                        .is_some_and(|(path_meta, (dev, ino))| {
+                            (dev, ino) != (path_meta.dev(), path_meta.ino())
+                        })
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    false
+                }
+            }
         };
 
         if inode_changed {
-            let file = open_read_only_file(path).map_err(|e| {
-                HpqlError::Storage(format!("failed to reopen `{}`: {e}", path.display()))
-            })?;
-            let new_store = Arc::new(BackingStore::File {
-                file,
-                #[cfg(not(unix))]
-                io_mu: Mutex::new(()),
-            });
+            let new_store = {
+                #[cfg(any(test, feature = "fault-injection"))]
+                if let Some(ref fs) = self.inner.sim_fs {
+                    let sim = fs.open_read_only(path).map_err(|e| {
+                        HpqlError::Storage(format!("failed to reopen `{}`: {e}", path.display()))
+                    })?;
+                    Arc::new(BackingStore::Sim(sim))
+                } else {
+                    let file = open_read_only_file(path).map_err(|e| {
+                        HpqlError::Storage(format!("failed to reopen `{}`: {e}", path.display()))
+                    })?;
+                    Arc::new(BackingStore::File {
+                        file,
+                        #[cfg(not(unix))]
+                        io_mu: Mutex::new(()),
+                    })
+                }
+                #[cfg(not(any(test, feature = "fault-injection")))]
+                {
+                    let file = open_read_only_file(path).map_err(|e| {
+                        HpqlError::Storage(format!("failed to reopen `{}`: {e}", path.display()))
+                    })?;
+                    Arc::new(BackingStore::File {
+                        file,
+                        #[cfg(not(unix))]
+                        io_mu: Mutex::new(()),
+                    })
+                }
+            };
             let file_len = new_store
                 .len()
                 .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
@@ -4895,18 +5237,15 @@ impl PackedStorage {
                     "encrypted database identity changed; reopen required".into(),
                 ));
             }
-            let (active_slot, sb) = Self::read_active_superblock(
+            let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
                 &new_store,
                 &new_db_id,
                 is_encrypted_file,
                 self.inner.sb_cipher.as_ref(),
+                self.inner.cipher.as_ref(),
+                file_len,
+                &[],
             )?;
-            if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
-                return Err(HpqlError::Corrupt(
-                    "packed database truncated below committed data boundary".into(),
-                ));
-            }
-            let segments = Self::load_manifest(&new_store, &sb, self.inner.cipher.as_ref(), &[])?;
             let mut next_state = MutableState {
                 store: new_store,
                 db_id: new_db_id,
@@ -4954,21 +5293,21 @@ impl PackedStorage {
         let file_len = cur_store
             .len()
             .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
-        let (active_slot, sb) = Self::read_active_superblock(
+        let candidates = Self::read_superblock_candidates(
             &cur_store,
             &cur_db_id,
             self.inner.cipher.is_some(),
             self.inner.sb_cipher.as_ref(),
         )?;
+        let (active_slot, sb) = candidates[0];
         if sb.generation == cur_gen && file_len == cur_wal_end {
             return Ok(false);
         }
-        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
-            return Err(HpqlError::Corrupt(
-                "packed database truncated below committed data boundary".into(),
-            ));
-        }
-        if sb.generation == cur_gen && file_len > cur_wal_end {
+        if sb.generation == cur_gen
+            && sb.data_end <= file_len
+            && sb.wal_start >= DATA_START_OFFSET
+            && file_len > cur_wal_end
+        {
             // Incremental WAL tail replay on the same superblock generation.
             let mut commit_seq = self.inner.commit_seq.load(Ordering::Acquire);
             let mut guard = self
@@ -5005,8 +5344,16 @@ impl PackedStorage {
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             (Arc::clone(&guard.segments), guard.features)
         };
-        let segments =
-            Self::load_manifest(&cur_store, &sb, self.inner.cipher.as_ref(), &prev_segments)?;
+        let _ = active_slot;
+        let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
+            &cur_store,
+            &cur_db_id,
+            self.inner.cipher.is_some(),
+            self.inner.sb_cipher.as_ref(),
+            self.inner.cipher.as_ref(),
+            file_len,
+            &prev_segments,
+        )?;
         let mut next_state = MutableState {
             store: cur_store,
             db_id: cur_db_id,
@@ -5068,7 +5415,7 @@ impl PackedStorage {
                 "database is open in read-only mode".into(),
             ));
         }
-        Ok(())
+        self.inner.ensure_writer_healthy()
     }
 
     /// Flushes any pending in-memory WAL entries into a compressed sorted segment.
@@ -5082,7 +5429,10 @@ impl PackedStorage {
                 .map_err(|_| HpqlError::Storage("write lock poisoned".into()))?;
             self.inner.flush_mem_locked()?;
         }
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 
     /// Returns the bit-classed format feature flags stored in this database's file header.
@@ -5238,6 +5588,20 @@ impl PackedStorage {
     /// merged run would push file space amplification past 1.5x live data (above 64 MiB).
     #[allow(clippy::too_many_lines)]
     pub fn compact_minor(&self) -> Result<bool, HpqlError> {
+        struct UncommittedTailGuard<'a> {
+            inner: &'a PackedInner,
+            store: &'a BackingStore,
+            base_offset: u64,
+            armed: bool,
+        }
+        impl Drop for UncommittedTailGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.inner
+                        .rollback_uncommitted_tail(self.store, self.base_offset);
+                }
+            }
+        }
         self.require_writable()?;
         let write_guard = self
             .inner
@@ -5295,6 +5659,12 @@ impl PackedStorage {
         }
 
         // Preserve tombstones whenever older segments (`0..lo`) exist beneath the merged tier.
+        let mut tail_guard = UncommittedTailGuard {
+            inner: &self.inner,
+            store: &store,
+            base_offset,
+            armed: true,
+        };
         let drop_tombstones = lo == 0;
         let mut by_table: HashMap<String, Vec<(usize, TableSegment)>> = HashMap::new();
         for (rel_idx, seg) in prev_segments[lo..=hi].iter().enumerate() {
@@ -5582,12 +5952,14 @@ impl PackedStorage {
             commit_seq: cur_seq,
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
+        tail_guard.armed = false;
         let _suppress = hpql_core::budget::suppress_interrupts();
-        store
-            .write_all_at(slot_offset(next_slot), &sb_sealed)
-            .map_err(|e| {
-                HpqlError::Storage(format!("minor compact superblock write failed: {e}"))
-            })?;
+        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "minor compact superblock write failed: {e}"
+            )));
+        }
         if durability == Durability::Full
             && let Err(e) = store.sync_data()
         {
@@ -5633,7 +6005,6 @@ impl PackedStorage {
     /// and atomically flipping the A/B superblock.
     pub fn publish_deferred_manifest(&self) -> Result<(), HpqlError> {
         self.require_writable()?;
-        self.inner.defer_manifest.store(false, Ordering::Release);
         let write_guard = self
             .inner
             .write_mu
@@ -5661,16 +6032,21 @@ impl PackedStorage {
             seal_metadata_block(&manifest_raw, manifest_offset, self.inner.cipher.as_ref())?;
         let manifest_len = u32::try_from(manifest_sealed.len())
             .map_err(|_| HpqlError::Storage("manifest exceeds 4 GiB".into()))?;
-        store
-            .write_all_at(manifest_offset, &manifest_sealed)
-            .map_err(|e| HpqlError::Storage(format!("manifest write failed: {e}")))?;
+        // Any I/O failure here leaves in-memory deferred `segments` and `wal_end` diverged
+        // from the on-disk superblock; halt the writer so no subsequent commit can write
+        // WAL frames at an unreachable offset and silently vanish on recovery.
+        if let Err(e) = store.write_all_at(manifest_offset, &manifest_sealed) {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::Storage(format!("manifest write failed: {e}")));
+        }
 
         let new_data_end = manifest_offset + u64::from(manifest_len);
         let durability = Durability::from_u8(self.inner.durability.load(Ordering::Acquire));
-        if durability != Durability::None {
-            store
-                .sync_data()
-                .map_err(|e| HpqlError::Storage(format!("manifest sync failed: {e}")))?;
+        if durability != Durability::None
+            && let Err(e) = store.sync_data()
+        {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::Storage(format!("manifest sync failed: {e}")));
         }
         let next_slot = prev_slot ^ 1;
         let next_gen = prev_gen
@@ -5687,9 +6063,12 @@ impl PackedStorage {
         };
         let sb_sealed = seal_superblock(&sb, &db_id, next_slot, self.inner.sb_cipher.as_ref())?;
         let _suppress = hpql_core::budget::suppress_interrupts();
-        store
-            .write_all_at(slot_offset(next_slot), &sb_sealed)
-            .map_err(|e| HpqlError::Storage(format!("superblock write failed: {e}")))?;
+        if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
+            self.inner.writer_failed.store(true, Ordering::Release);
+            return Err(HpqlError::CommitOutcomeUnknown(format!(
+                "superblock write failed: {e}"
+            )));
+        }
         if durability == Durability::Full
             && let Err(e) = store.sync_data()
         {
@@ -5698,6 +6077,7 @@ impl PackedStorage {
                 "superblock sync failed after write: {e}"
             )));
         }
+        self.inner.defer_manifest.store(false, Ordering::Release);
         {
             let mut guard = self
                 .inner
@@ -5713,7 +6093,10 @@ impl PackedStorage {
             guard.allocated_len = guard.allocated_len.max(new_data_end);
         }
         drop(write_guard);
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 
     /// Offline crash-safe compaction: merges all segments and WAL into one optimal-density
@@ -5788,6 +6171,27 @@ impl PackedStorage {
 
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn compact_in_place_inner(&self, force: bool) -> Result<CompactOutcome, HpqlError> {
+        struct CompactTempGuard<'a> {
+            tmp_path: PathBuf,
+            armed: bool,
+            #[cfg(any(test, feature = "fault-injection"))]
+            sim_fs: Option<&'a crate::fault_sim::FaultFs>,
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            _marker: std::marker::PhantomData<&'a ()>,
+        }
+        impl Drop for CompactTempGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                #[cfg(any(test, feature = "fault-injection"))]
+                if let Some(fs) = self.sim_fs {
+                    let _ = fs.remove_file(&self.tmp_path);
+                    return;
+                }
+                let _ = std::fs::remove_file(&self.tmp_path);
+            }
+        }
         self.require_writable()?;
         let Some(path) = self.inner.path.as_deref() else {
             return Ok(CompactOutcome::Skipped);
@@ -5901,18 +6305,60 @@ impl PackedStorage {
         };
 
         // Open and exclusively lock the sibling temp file BEFORE rename so there is zero lock gap.
+        // RAII guard declared BEFORE `dst_store` so on error `dst_store` closes first and the
+        // sibling `.compact.tmp` file is automatically removed (preventing ENOSPC disk leaks).
         let tmp_path = sibling_temp_path(path);
-        let _ = std::fs::remove_file(&tmp_path);
-        let tmp_file = open_compact_temp(&tmp_path).map_err(|e| {
-            HpqlError::Storage(format!(
-                "failed to create compact temp `{}`: {e}",
-                tmp_path.display()
-            ))
-        })?;
-        let dst_store = BackingStore::File {
-            file: tmp_file,
-            #[cfg(not(unix))]
-            io_mu: Mutex::new(()),
+        let mut tmp_guard = CompactTempGuard {
+            tmp_path: tmp_path.clone(),
+            armed: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            sim_fs: self.inner.sim_fs.as_ref(),
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            _marker: std::marker::PhantomData,
+        };
+        let dst_store = {
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(ref fs) = self.inner.sim_fs {
+                let _ = fs.remove_file(&tmp_path);
+                let tmp_sim = fs.create_new(&tmp_path).map_err(|e| {
+                    HpqlError::Storage(format!(
+                        "failed to create compact temp `{}`: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+                tmp_guard.armed = true;
+                BackingStore::Sim(tmp_sim)
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                let tmp_file = open_compact_temp(&tmp_path).map_err(|e| {
+                    HpqlError::Storage(format!(
+                        "failed to create compact temp `{}`: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+                tmp_guard.armed = true;
+                BackingStore::File {
+                    file: tmp_file,
+                    #[cfg(not(unix))]
+                    io_mu: Mutex::new(()),
+                }
+            }
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                let tmp_file = open_compact_temp(&tmp_path).map_err(|e| {
+                    HpqlError::Storage(format!(
+                        "failed to create compact temp `{}`: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+                tmp_guard.armed = true;
+                BackingStore::File {
+                    file: tmp_file,
+                    #[cfg(not(unix))]
+                    io_mu: Mutex::new(()),
+                }
+            }
         };
         let is_encrypted = self.inner.cipher.is_some();
         let mut prefix = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(12_288)];
@@ -6604,14 +7050,40 @@ impl PackedStorage {
             .len()
             .map_err(|e| HpqlError::Storage(format!("compact len failed: {e}")))?;
 
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
-        #[cfg(unix)]
-        if durability != Durability::None
-            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Ok(dir) = File::open(parent)
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(ref fs) = self.inner.sim_fs {
+            fs.rename(&tmp_path, path)
+                .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
+            tmp_guard.armed = false;
+            if durability != Durability::None {
+                let _ = fs.dir_sync(parent);
+            }
+        } else {
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
+            tmp_guard.armed = false;
+            #[cfg(unix)]
+            if durability != Durability::None
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
         {
-            let _ = dir.sync_all();
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| HpqlError::Storage(format!("compact rename failed: {e}")))?;
+            tmp_guard.armed = false;
+            #[cfg(unix)]
+            if durability != Durability::None
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
         }
 
         {
@@ -6679,10 +7151,14 @@ impl PackedStorage {
                 durability,
             )?;
             #[cfg(unix)]
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-                && let Ok(dir) = File::open(parent)
             {
-                let _ = dir.sync_all();
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
             }
             inner
         } else {
@@ -6754,6 +7230,8 @@ impl PackedStorage {
             path,
             read_only: false,
             _lock_file: lock_file,
+            #[cfg(any(test, feature = "fault-injection"))]
+            sim_fs: None,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
@@ -6781,19 +7259,19 @@ impl PackedStorage {
             mem_empty: AtomicBool::new(true),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
-            mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            mem_flush_bytes: AtomicUsize::new(DEFAULT_MEM_FLUSH_BYTES),
             auto_compact_segments: AtomicUsize::new(0),
             zone_maps_enabled: AtomicBool::new(true),
             writer_failed: AtomicBool::new(false),
         })
     }
 
-    fn read_active_superblock(
+    fn read_superblock_candidates(
         store: &BackingStore,
         db_id: &[u8; 16],
         is_encrypted_file: bool,
         sb_cipher: Option<&PageCipher>,
-    ) -> Result<(u8, Superblock), HpqlError> {
+    ) -> Result<Vec<(u8, Superblock)>, HpqlError> {
         let sb_len = if is_encrypted_file {
             SB_ENC_SEALED_LEN
         } else {
@@ -6813,13 +7291,13 @@ impl PackedStorage {
         match (sb_a, sb_b) {
             (Some(a), Some(b)) => {
                 if b.generation > a.generation {
-                    Ok((1u8, b))
+                    Ok(vec![(1u8, b), (0u8, a)])
                 } else {
-                    Ok((0u8, a))
+                    Ok(vec![(0u8, a), (1u8, b)])
                 }
             }
-            (Some(a), None) => Ok((0u8, a)),
-            (None, Some(b)) => Ok((1u8, b)),
+            (Some(a), None) => Ok(vec![(0u8, a)]),
+            (None, Some(b)) => Ok(vec![(1u8, b)]),
             (None, None) => Err(if is_encrypted_file {
                 HpqlError::Crypto(
                     "superblock authentication failed (wrong key/passphrase or corruption)".into(),
@@ -6828,6 +7306,64 @@ impl PackedStorage {
                 HpqlError::Corrupt("superblock checksum failed (corruption detected)".into())
             }),
         }
+    }
+
+    fn load_active_superblock_and_manifest(
+        store: &BackingStore,
+        db_id: &[u8; 16],
+        is_encrypted_file: bool,
+        sb_cipher: Option<&PageCipher>,
+        cipher: Option<&PageCipher>,
+        file_len: u64,
+        reuse: &[Arc<Segment>],
+    ) -> Result<(u8, Superblock, Vec<Arc<Segment>>), HpqlError> {
+        let candidates =
+            Self::read_superblock_candidates(store, db_id, is_encrypted_file, sb_cipher)?;
+        let has_fallback = candidates.len() > 1;
+        let mut first_err: Option<HpqlError> = None;
+
+        for (idx, &(slot, sb)) in candidates.iter().enumerate() {
+            if sb.wal_start < DATA_START_OFFSET {
+                return Err(HpqlError::Corrupt(
+                    "packed database superblock has invalid wal_start".into(),
+                ));
+            }
+            if sb.data_end > file_len {
+                let err = HpqlError::Corrupt(
+                    "packed database truncated below committed data boundary".into(),
+                );
+                if idx == 0 && has_fallback {
+                    first_err = Some(err);
+                    continue;
+                }
+                return Err(first_err.unwrap_or(err));
+            }
+            match Self::load_manifest(store, &sb, cipher, reuse) {
+                Ok(segments) => return Ok((slot, sb, segments)),
+                Err(err) => {
+                    // Only fall back to the alternate A/B slot when the higher-generation slot's
+                    // manifest region is completely unwritten (all zeros from preallocated space
+                    // after an out-of-order fsync barrier). Any non-zero corrupted manifest or
+                    // segment footer fails closed immediately so bit-flips never silently roll back.
+                    let manifest_unwritten = sb.manifest_len > 0
+                        && sb
+                            .manifest_offset
+                            .checked_add(u64::from(sb.manifest_len))
+                            .is_some_and(|end| {
+                                end <= file_len
+                                    && Self::trailing_is_all_zero(store, sb.manifest_offset, end)
+                            });
+                    if idx == 0 && has_fallback && manifest_unwritten {
+                        first_err = Some(err);
+                        continue;
+                    }
+                    return Err(first_err.unwrap_or(err));
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| {
+            HpqlError::Corrupt("failed to load active superblock and manifest".into())
+        }))
     }
 
     fn load_manifest(
@@ -6878,6 +7414,75 @@ impl PackedStorage {
         true
     }
 
+    /// Scans `[start..file_len]` in bounded 64 KiB windows to detect whether any valid
+    /// authenticated WAL frame (`HPWL`/`HPW2`, `frame_seq > min_seq`, valid CRC32C/AEAD)
+    /// exists past an invalid/corrupt header at `cursor`. Only invoked on non-EOF/non-zero
+    /// WAL termination paths so normal recovery pays zero overhead.
+    fn has_valid_wal_frame_after(
+        store: &BackingStore,
+        cipher: Option<&PageCipher>,
+        start: u64,
+        file_len: u64,
+        min_seq: u64,
+    ) -> bool {
+        const CHUNK: usize = 64 * 1024;
+        const OVERLAP: usize = 16;
+        if start.saturating_add(16) > file_len {
+            return false;
+        }
+        let mut pos = start;
+        let mut buf = vec![0u8; CHUNK + OVERLAP];
+        let mut payload_buf: Vec<u8> = Vec::new();
+        while pos + 16 <= file_len {
+            let to_read =
+                usize::try_from((file_len - pos).min(buf.len() as u64)).unwrap_or(buf.len());
+            if store.read_exact_at(pos, &mut buf[..to_read]).is_err() {
+                return false;
+            }
+            let scan_limit = to_read.saturating_sub(15);
+            for i in 0..scan_limit {
+                if buf[i] == b'H'
+                    && buf[i + 1] == b'P'
+                    && buf[i + 2] == b'W'
+                    && (buf[i + 3] == b'2' || buf[i + 3] == b'L')
+                {
+                    let frame_off = pos + i as u64;
+                    let sealed_len =
+                        u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]])
+                            as usize;
+                    let frame_seq = u64::from_le_bytes([
+                        buf[i + 8],
+                        buf[i + 9],
+                        buf[i + 10],
+                        buf[i + 11],
+                        buf[i + 12],
+                        buf[i + 13],
+                        buf[i + 14],
+                        buf[i + 15],
+                    ]);
+                    let frame_end = frame_off
+                        .saturating_add(16)
+                        .saturating_add(sealed_len as u64);
+                    if sealed_len > 0 && frame_end <= file_len && frame_seq > min_seq {
+                        payload_buf.resize(sealed_len, 0);
+                        if store
+                            .read_exact_at(frame_off + 16, &mut payload_buf)
+                            .is_ok()
+                            && unseal_raw(&payload_buf, frame_off + 16, cipher).is_ok()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if to_read < buf.len() {
+                break;
+            }
+            pos += (to_read - OVERLAP) as u64;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_lines)]
     fn replay_wal_into_state(
         store: &BackingStore,
@@ -6897,12 +7502,34 @@ impl PackedStorage {
             }
             let is_v2 = &fhdr[0..4] == WAL_MAGIC_V2;
             if !is_v2 && &fhdr[0..4] != WAL_MAGIC {
+                if !Self::trailing_is_all_zero(store, cursor, file_len)
+                    && Self::has_valid_wal_frame_after(
+                        store,
+                        cipher,
+                        cursor + 4,
+                        file_len,
+                        *commit_seq,
+                    )
+                {
+                    return Err(HpqlError::Corrupt(
+                        "WAL frame header corrupted before subsequent committed frame".into(),
+                    ));
+                }
                 break;
             }
             let sealed_len = u32::from_le_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]) as usize;
             let frame_seq = u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
+            let expected_seq = commit_seq
+                .checked_add(1)
+                .ok_or_else(|| HpqlError::Corrupt("WAL commit sequence overflow".into()))?;
             let frame_end = cursor.saturating_add(16).saturating_add(sealed_len as u64);
-            if frame_end > file_len || frame_seq <= *commit_seq {
+            if frame_end > file_len {
+                if Self::has_valid_wal_frame_after(store, cipher, cursor + 4, file_len, *commit_seq)
+                {
+                    return Err(HpqlError::Corrupt(
+                        "WAL frame length corrupted before subsequent committed frame".into(),
+                    ));
+                }
                 break;
             }
             sealed_buf.resize(sealed_len, 0);
@@ -6910,15 +7537,32 @@ impl PackedStorage {
                 break;
             }
             let Ok(raw_ops) = unseal_raw(&sealed_buf, cursor + 16, cipher) else {
-                // If non-zero bytes follow this frame, this is mid-WAL corruption -> fail closed.
-                // An all-zero tail is a preallocated WAL extent after a torn final frame.
-                if frame_end < file_len && !Self::trailing_is_all_zero(store, frame_end, file_len) {
+                // If non-zero bytes or another valid WAL frame follow this frame, this is
+                // mid-WAL corruption -> fail closed. An all-zero tail is a preallocated WAL
+                // extent after a torn final frame.
+                if (frame_end < file_len && !Self::trailing_is_all_zero(store, frame_end, file_len))
+                    || Self::has_valid_wal_frame_after(
+                        store,
+                        cipher,
+                        cursor + 4,
+                        file_len,
+                        *commit_seq,
+                    )
+                {
                     return Err(HpqlError::Corrupt(
                         "WAL frame integrity verification failed (corruption or tampering)".into(),
                     ));
                 }
                 break;
             };
+            // Authenticated payload succeeded; enforce contiguous `frame_seq == expected_seq`
+            // so any bit-flip in the unencrypted 8-byte sequence header fails closed rather
+            // than silently corrupting `commit_seq` or dropping subsequent WAL frames.
+            if frame_seq != expected_seq {
+                return Err(HpqlError::Corrupt(format!(
+                    "WAL frame sequence mismatch: expected {expected_seq}, got {frame_seq}"
+                )));
+            }
             if is_v2 {
                 // Decode WAL2 directly into `state.mem` without allocating an intermediate Vec.
                 let err = || HpqlError::Corrupt("corrupt WAL v2 frame".into());
@@ -6967,10 +7611,12 @@ impl PackedStorage {
         }
         state.wal_end = cursor;
         if !read_only && cursor < file_len {
-            // Reclaim uncommitted/torn trailing bytes or preallocated zero tail after crash.
+            // Reclaim uncommitted/torn trailing bytes or preallocated zero tail after crash
+            // and sync the truncated boundary so a subsequent crash cannot resurrect stale tail bytes.
             store
                 .set_len(cursor)
                 .map_err(|e| HpqlError::Storage(format!("WAL tail truncate failed: {e}")))?;
+            let _ = store.sync_data();
             state.allocated_len = cursor;
         } else {
             state.allocated_len = file_len.max(cursor);
@@ -7044,16 +7690,15 @@ impl PackedStorage {
             None => (None, None),
         };
 
-        let (active_slot, sb) =
-            Self::read_active_superblock(&store, &db_id, is_encrypted_file, sb_cipher.as_ref())?;
-
-        if sb.data_end > file_len || sb.wal_start < DATA_START_OFFSET {
-            return Err(HpqlError::Corrupt(
-                "packed database truncated below committed data boundary".into(),
-            ));
-        }
-
-        let segments = Self::load_manifest(&store, &sb, cipher.as_ref(), &[])?;
+        let (active_slot, sb, segments) = Self::load_active_superblock_and_manifest(
+            &store,
+            &db_id,
+            is_encrypted_file,
+            sb_cipher.as_ref(),
+            cipher.as_ref(),
+            file_len,
+            &[],
+        )?;
 
         let store = Arc::new(store);
         let mut state = MutableState {
@@ -7091,6 +7736,8 @@ impl PackedStorage {
             path,
             read_only,
             _lock_file: lock_file,
+            #[cfg(any(test, feature = "fault-injection"))]
+            sim_fs: None,
             cipher,
             sb_cipher,
             cache: BlockCache::new(block_cache_bytes),
@@ -7102,7 +7749,7 @@ impl PackedStorage {
             mem_empty: AtomicBool::new(mem_empty),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
-            mem_flush_bytes: DEFAULT_MEM_FLUSH_BYTES,
+            mem_flush_bytes: AtomicUsize::new(DEFAULT_MEM_FLUSH_BYTES),
             auto_compact_segments: AtomicUsize::new(0),
             zone_maps_enabled: AtomicBool::new(true),
             writer_failed: AtomicBool::new(false),
@@ -8015,7 +8662,7 @@ impl StorageEngine for PackedStorage {
                 .iter()
                 .map(|(t, st)| t.len() + st.approx_bytes())
                 .sum();
-            if total_bytes >= self.inner.mem_flush_bytes {
+            if total_bytes >= self.inner.mem_flush_bytes.load(Ordering::Acquire) {
                 if self.inner.writer_failed.load(Ordering::Acquire) {
                     return Err(HpqlError::Storage(
                         "storage writer halted after previous I/O failure; reopen required".into(),
@@ -8048,7 +8695,10 @@ impl StorageEngine for PackedStorage {
                     .commit_grouped_ops_locked(grouped, &mut wal_buf)?;
             }
         }
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
@@ -8124,7 +8774,10 @@ impl StorageEngine for PackedStorage {
         self.inner
             .write_segment_locked(converted, false, next_seq)?;
         drop(write_guard);
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 
     fn bulk_put_flat_sorted_ref(
@@ -8145,7 +8798,10 @@ impl StorageEngine for PackedStorage {
         self.inner
             .write_segment_direct_flat_locked(tables, next_seq)?;
         drop(write_guard);
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 
     fn bulk_put_sorted(&self, tables: Vec<(String, KvPairs)>) -> Result<(), HpqlError> {
@@ -8168,7 +8824,10 @@ impl StorageEngine for PackedStorage {
         self.inner
             .write_segment_locked(converted, false, next_seq)?;
         drop(write_guard);
-        self.maybe_auto_compact()
+        if let Err(err) = self.maybe_auto_compact() {
+            tracing::warn!(error = %err, "opportunistic auto-compaction failed after durable commit");
+        }
+        Ok(())
     }
 }
 

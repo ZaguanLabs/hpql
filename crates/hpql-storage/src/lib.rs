@@ -9,6 +9,8 @@
 mod disk;
 pub use disk::DiskReserve;
 pub mod encrypted;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod fault_sim;
 pub mod keyspace;
 pub mod multi_db;
 pub mod packed;
@@ -1224,5 +1226,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod fault_injection_tests;
 #[cfg(test)]
 mod recovery_tests;
