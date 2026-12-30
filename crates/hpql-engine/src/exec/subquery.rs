@@ -218,7 +218,7 @@ struct LocalScope {
 /// enclosing outer row and contains no non-deterministic generator functions.
 pub(super) fn is_uncorrelated(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     sub: &GetQuery,
     outer_ctes: &CteEnv,
 ) -> bool {
@@ -228,7 +228,7 @@ pub(super) fn is_uncorrelated(
         let cols: HashSet<String> = mat.columns.iter().take(mat.visible_cols).cloned().collect();
         cte_scopes.insert(name.clone(), ScopeTable::Columns(cols));
     }
-    check_query(engine, db, sub, &mut scopes, &cte_scopes)
+    check_query(engine, session, sub, &mut scopes, &cte_scopes)
 }
 
 fn infer_select_columns(
@@ -267,7 +267,7 @@ fn infer_select_columns(
 
 fn build_local_tables(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     q: &GetQuery,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
@@ -276,13 +276,14 @@ fn build_local_tables(
     let base_qual = q.alias.as_deref().unwrap_or(&q.table);
 
     if let Some(derived) = &q.derived {
-        let derived_cols = check_query_and_columns(engine, db, &derived.query, scopes, cte_scopes)?;
+        let derived_cols =
+            check_query_and_columns(engine, session, &derived.query, scopes, cte_scopes)?;
         tables.insert(base_qual.to_owned(), ScopeTable::Columns(derived_cols));
     } else if let Some(tf) = &q.table_func {
         if !tf
             .args
             .iter()
-            .all(|a| check_expr(engine, db, a, scopes, cte_scopes))
+            .all(|a| check_expr(engine, session, a, scopes, cte_scopes))
         {
             return None;
         }
@@ -300,14 +301,16 @@ fn build_local_tables(
     } else if let Some(cte_tbl) = cte_scopes.get(&q.table) {
         tables.insert(base_qual.to_owned(), cte_tbl.clone());
     } else {
-        let base_tbl = engine.get_table(db, &q.table).ok()?;
+        let base_tbl = engine
+            .session_table(session, &session.database, &q.table)
+            .ok()?;
         tables.insert(base_qual.to_owned(), ScopeTable::Physical(base_tbl));
     }
 
     for join in &q.joins {
         let qual = join.alias.as_deref().unwrap_or(&join.table);
         if let Some(jsub) = &join.subquery {
-            let jcols = check_query_and_columns(engine, db, jsub, scopes, cte_scopes)?;
+            let jcols = check_query_and_columns(engine, session, jsub, scopes, cte_scopes)?;
             tables.insert(qual.to_owned(), ScopeTable::Columns(jcols));
         } else if let Some(jtf) = &join.table_func {
             // Check join table-func args against preceding tables in THIS query + local scopes.
@@ -318,7 +321,7 @@ fn build_local_tables(
             let args_ok = jtf
                 .args
                 .iter()
-                .all(|a| check_expr_strict_unqualified(engine, db, a, scopes, cte_scopes));
+                .all(|a| check_expr_strict_unqualified(engine, session, a, scopes, cte_scopes));
             scopes.pop();
             if !args_ok {
                 return None;
@@ -331,7 +334,9 @@ fn build_local_tables(
         } else if let Some(cte_tbl) = cte_scopes.get(&join.table) {
             tables.insert(qual.to_owned(), cte_tbl.clone());
         } else {
-            let jtbl = engine.get_table(db, &join.table).ok()?;
+            let jtbl = engine
+                .session_table(session, &session.database, &join.table)
+                .ok()?;
             tables.insert(qual.to_owned(), ScopeTable::Physical(jtbl));
         }
     }
@@ -341,17 +346,17 @@ fn build_local_tables(
 
 fn check_query(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     q: &GetQuery,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
 ) -> bool {
-    check_query_and_columns(engine, db, q, scopes, cte_scopes).is_some()
+    check_query_and_columns(engine, session, q, scopes, cte_scopes).is_some()
 }
 
 fn check_query_and_columns(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     q: &GetQuery,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
@@ -371,7 +376,7 @@ fn check_query_and_columns(
                 // Anchor branch defines the recursive CTE's column schema when `cte.columns` is omitted.
                 let mut anchor = cte.query.clone();
                 anchor.set_ops.clear();
-                let anchor_cols = check_query_and_columns(engine, db, &anchor, scopes, ctes)?;
+                let anchor_cols = check_query_and_columns(engine, session, &anchor, scopes, ctes)?;
                 let schema_cols: HashSet<String> = if cte.columns.is_empty() {
                     anchor_cols
                 } else {
@@ -379,15 +384,22 @@ fn check_query_and_columns(
                 };
                 ctes.insert(cte.name.clone(), ScopeTable::Columns(schema_cols));
                 for branch in &cte.query.set_ops {
-                    if !check_query(engine, db, &branch.query, scopes, ctes) {
+                    if !check_query(engine, session, &branch.query, scopes, ctes) {
                         return None;
                     }
                 }
-                if !check_set_tail(engine, db, &cte.query, scopes, ctes, ctes.get(&cte.name)) {
+                if !check_set_tail(
+                    engine,
+                    session,
+                    &cte.query,
+                    scopes,
+                    ctes,
+                    ctes.get(&cte.name),
+                ) {
                     return None;
                 }
             } else {
-                let cols = check_query_and_columns(engine, db, &cte.query, scopes, ctes)?;
+                let cols = check_query_and_columns(engine, session, &cte.query, scopes, ctes)?;
                 let schema_cols = if cte.columns.is_empty() {
                     cols
                 } else {
@@ -399,25 +411,25 @@ fn check_query_and_columns(
     }
     let active_ctes = local_ctes.as_ref().unwrap_or(cte_scopes);
 
-    let tables = build_local_tables(engine, db, q, scopes, active_ctes)?;
+    let tables = build_local_tables(engine, session, q, scopes, active_ctes)?;
     let out_cols = infer_select_columns(&q.select, &tables)?;
     scopes.push(LocalScope {
         tables,
         allow_distance: q.near.is_some(),
     });
-    let body_ok = check_query_clauses(engine, db, q, scopes, active_ctes);
+    let body_ok = check_query_clauses(engine, session, q, scopes, active_ctes);
     scopes.pop();
     if !body_ok {
         return None;
     }
 
     for branch in &q.set_ops {
-        if !check_query(engine, db, &branch.query, scopes, active_ctes) {
+        if !check_query(engine, session, &branch.query, scopes, active_ctes) {
             return None;
         }
     }
     let out_scope_tbl = ScopeTable::Columns(out_cols.clone());
-    if !check_set_tail(engine, db, q, scopes, active_ctes, Some(&out_scope_tbl)) {
+    if !check_set_tail(engine, session, q, scopes, active_ctes, Some(&out_scope_tbl)) {
         return None;
     }
 
@@ -426,19 +438,19 @@ fn check_query_and_columns(
 
 fn check_set_tail(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     q: &GetQuery,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
     out_tbl: Option<&ScopeTable>,
 ) -> bool {
     if let Some(le) = &q.set_limit_expr
-        && !check_expr(engine, db, le, scopes, cte_scopes)
+        && !check_expr(engine, session, le, scopes, cte_scopes)
     {
         return false;
     }
     if let Some(oe) = &q.set_offset_expr
-        && !check_expr(engine, db, oe, scopes, cte_scopes)
+        && !check_expr(engine, session, oe, scopes, cte_scopes)
     {
         return false;
     }
@@ -454,7 +466,7 @@ fn check_set_tail(
         let ok = q
             .set_order_by
             .iter()
-            .all(|o| check_expr(engine, db, &o.expr, scopes, cte_scopes));
+            .all(|o| check_expr(engine, session, &o.expr, scopes, cte_scopes));
         scopes.pop();
         if !ok {
             return false;
@@ -465,7 +477,7 @@ fn check_set_tail(
 
 fn check_query_clauses(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     q: &GetQuery,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
@@ -473,46 +485,46 @@ fn check_query_clauses(
     if !q
         .joins
         .iter()
-        .all(|j| check_expr(engine, db, &j.on, scopes, cte_scopes))
+        .all(|j| check_expr(engine, session, &j.on, scopes, cte_scopes))
     {
         return false;
     }
     if let Some(filter) = &q.filter
-        && !check_expr(engine, db, filter, scopes, cte_scopes)
+        && !check_expr(engine, session, filter, scopes, cte_scopes)
     {
         return false;
     }
     if let Some(near) = &q.near
-        && !check_expr(engine, db, &near.query_vec, scopes, cte_scopes)
+        && !check_expr(engine, session, &near.query_vec, scopes, cte_scopes)
     {
         return false;
     }
     if !q
         .group_by
         .iter()
-        .all(|c| check_expr(engine, db, c, scopes, cte_scopes))
+        .all(|c| check_expr(engine, session, c, scopes, cte_scopes))
     {
         return false;
     }
     if let Some(having) = &q.having
-        && !check_expr(engine, db, having, scopes, cte_scopes)
+        && !check_expr(engine, session, having, scopes, cte_scopes)
     {
         return false;
     }
     if !q
         .order_by
         .iter()
-        .all(|o| check_expr(engine, db, &o.expr, scopes, cte_scopes))
+        .all(|o| check_expr(engine, session, &o.expr, scopes, cte_scopes))
     {
         return false;
     }
     if let Some(le) = &q.limit_expr
-        && !check_expr(engine, db, le, scopes, cte_scopes)
+        && !check_expr(engine, session, le, scopes, cte_scopes)
     {
         return false;
     }
     if let Some(oe) = &q.offset_expr
-        && !check_expr(engine, db, oe, scopes, cte_scopes)
+        && !check_expr(engine, session, oe, scopes, cte_scopes)
     {
         return false;
     }
@@ -528,7 +540,7 @@ fn check_query_clauses(
                 }
             }
             SelectItem::Expr { expr, .. } => {
-                if !check_expr(engine, db, expr, scopes, cte_scopes) {
+                if !check_expr(engine, session, expr, scopes, cte_scopes) {
                     return false;
                 }
             }
@@ -557,12 +569,13 @@ fn check_col(col: &ColRef, scopes: &[LocalScope]) -> bool {
 /// reference (even inside nested expressions) must explicitly belong to a preceding table in `scopes`.
 fn check_expr_strict_unqualified(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     expr: &Expr,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
 ) -> bool {
-    all_unqualified_cols_in_scope(expr, scopes) && check_expr(engine, db, expr, scopes, cte_scopes)
+    all_unqualified_cols_in_scope(expr, scopes)
+        && check_expr(engine, session, expr, scopes, cte_scopes)
 }
 
 fn all_unqualified_cols_in_scope(expr: &Expr, scopes: &[LocalScope]) -> bool {
@@ -610,7 +623,7 @@ fn all_unqualified_cols_in_scope(expr: &Expr, scopes: &[LocalScope]) -> bool {
 
 fn check_expr(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     expr: &Expr,
     scopes: &mut Vec<LocalScope>,
     cte_scopes: &HashMap<String, ScopeTable>,
@@ -618,24 +631,24 @@ fn check_expr(
     match expr {
         Expr::Col(col) => check_col(col, scopes),
         Expr::Binary { left, right, .. } => {
-            check_expr(engine, db, left, scopes, cte_scopes)
-                && check_expr(engine, db, right, scopes, cte_scopes)
+            check_expr(engine, session, left, scopes, cte_scopes)
+                && check_expr(engine, session, right, scopes, cte_scopes)
         }
         Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
-            check_expr(engine, db, inner, scopes, cte_scopes)
+            check_expr(engine, session, inner, scopes, cte_scopes)
         }
         Expr::InList { expr, list, .. } => {
-            check_expr(engine, db, expr, scopes, cte_scopes)
+            check_expr(engine, session, expr, scopes, cte_scopes)
                 && list
                     .iter()
-                    .all(|item| check_expr(engine, db, item, scopes, cte_scopes))
+                    .all(|item| check_expr(engine, session, item, scopes, cte_scopes))
         }
         Expr::GroupConcat(group) => group
             .expressions()
-            .all(|arg| check_expr(engine, db, arg, scopes, cte_scopes)),
+            .all(|arg| check_expr(engine, session, arg, scopes, cte_scopes)),
         Expr::FilteredAgg { agg, filter } => {
-            check_expr(engine, db, agg, scopes, cte_scopes)
-                && check_expr(engine, db, filter, scopes, cte_scopes)
+            check_expr(engine, session, agg, scopes, cte_scopes)
+                && check_expr(engine, session, filter, scopes, cte_scopes)
         }
         Expr::FuncCall { name, args, .. } => {
             if name.eq_ignore_ascii_case("uuid")
@@ -648,25 +661,25 @@ fn check_expr(
                 return false;
             }
             args.iter()
-                .all(|arg| check_expr(engine, db, arg, scopes, cte_scopes))
+                .all(|arg| check_expr(engine, session, arg, scopes, cte_scopes))
         }
         Expr::Case {
             branches,
             else_expr,
         } => {
             branches.iter().all(|(c, v)| {
-                check_expr(engine, db, c, scopes, cte_scopes)
-                    && check_expr(engine, db, v, scopes, cte_scopes)
+                check_expr(engine, session, c, scopes, cte_scopes)
+                    && check_expr(engine, session, v, scopes, cte_scopes)
             }) && else_expr
                 .as_deref()
-                .is_none_or(|e| check_expr(engine, db, e, scopes, cte_scopes))
+                .is_none_or(|e| check_expr(engine, session, e, scopes, cte_scopes))
         }
         Expr::InSubquery { expr, subquery, .. } => {
-            check_expr(engine, db, expr, scopes, cte_scopes)
-                && check_query(engine, db, subquery, scopes, cte_scopes)
+            check_expr(engine, session, expr, scopes, cte_scopes)
+                && check_query(engine, session, subquery, scopes, cte_scopes)
         }
         Expr::ExistsSubquery { subquery, .. } | Expr::ScalarSubquery(subquery) => {
-            check_query(engine, db, subquery, scopes, cte_scopes)
+            check_query(engine, session, subquery, scopes, cte_scopes)
         }
         Expr::Exists { .. } => false,
         _ => true,
@@ -792,7 +805,7 @@ fn is_inner_plain_col(
 #[allow(clippy::too_many_lines)]
 fn analyze_single_corr_eq(
     engine: &Engine,
-    db: &str,
+    session: &Session,
     sub: &GetQuery,
     ctes: &CteEnv,
 ) -> Option<CorrelatedEqPlan> {
@@ -819,7 +832,11 @@ fn analyze_single_corr_eq(
     let phys_tbl = if ctes.contains_key(&sub.table) {
         None
     } else {
-        Some(engine.get_table(db, &sub.table).ok()?)
+        Some(
+            engine
+                .session_table(session, &session.database, &sub.table)
+                .ok()?,
+        )
     };
     let cte_cols: Option<HashSet<String>> = ctes
         .get(&sub.table)
@@ -948,7 +965,7 @@ pub(super) fn try_eval_decorrelated_exists(
     }
 
     if !cache.decorr_exists.contains_key(&key) {
-        let Some(plan) = analyze_single_corr_eq(engine, &session.database, sub, ctes) else {
+        let Some(plan) = analyze_single_corr_eq(engine, session, sub, ctes) else {
             cache
                 .decorr_exists
                 .insert(key, DecorrelatedExistsState::Ineligible);
@@ -976,7 +993,7 @@ pub(super) fn try_eval_decorrelated_exists(
         rewritten.limit = None;
         rewritten.distinct = false;
 
-        if !is_uncorrelated(engine, &session.database, &rewritten, ctes) {
+        if !is_uncorrelated(engine, session, &rewritten, ctes) {
             cache
                 .decorr_exists
                 .insert(key, DecorrelatedExistsState::Ineligible);
@@ -1083,7 +1100,7 @@ pub(super) fn try_eval_decorrelated_scalar_agg(
     }
 
     if !cache.decorr_scalars.contains_key(&key) {
-        let Some(plan) = analyze_single_corr_eq(engine, &session.database, sub, ctes) else {
+        let Some(plan) = analyze_single_corr_eq(engine, session, sub, ctes) else {
             cache
                 .decorr_scalars
                 .insert(key, DecorrelatedScalarState::Ineligible);
@@ -1136,7 +1153,7 @@ pub(super) fn try_eval_decorrelated_scalar_agg(
         rewritten.order_by.clear();
         rewritten.distinct = false;
 
-        if !is_uncorrelated(engine, &session.database, &rewritten, ctes) {
+        if !is_uncorrelated(engine, session, &rewritten, ctes) {
             cache
                 .decorr_scalars
                 .insert(key, DecorrelatedScalarState::Ineligible);

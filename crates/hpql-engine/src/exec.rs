@@ -45,8 +45,8 @@ use hpql_crypto::{
     hash_password, mysql_native_hash, verify_mysql_native_scramble, verify_password,
 };
 use hpql_lang::ast::{
-    AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery, JoinKind,
-    NestedSelect, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, ConflictPolicy, CursorSpec, DeleteQuery, Expr,
+    GetQuery, JoinKind, NestedSelect, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use hpql_storage::{
     BatchOp, FlatKvTable, FlatVectorIndex, ReadView, RowScan, StorageEngine, VectorIndex,
@@ -122,12 +122,17 @@ pub struct Session {
     /// When `true`, `AUTO_INCREMENT` sequences follow `SQLite`'s transactional `sqlite_sequence`
     /// semantics (rolling back on `ROLLBACK` and `ROLLBACK TO SAVEPOINT`).
     pub sqlite_mode: bool,
+    /// When `true` (default), triggers may fire themselves recursively up to `MAX_TRIGGER_DEPTH`.
+    /// Controlled in `SQLite` compatibility mode via `PRAGMA recursive_triggers`.
+    pub recursive_triggers: bool,
     tx: Option<ActiveTx>,
     snapshot: Option<hpql_storage::Transaction>,
     pinned: Option<vector::Pinned>,
     stats: Mutex<Option<vector::Stats>>,
     identity: Option<Identity>,
     trigger_depth: usize,
+    active_triggers: Vec<String>,
+    internal_sp_seq: u64,
 }
 
 impl Default for Session {
@@ -140,12 +145,15 @@ impl Default for Session {
             total_changes: 0,
             last_insert_rowid: None,
             sqlite_mode: false,
+            recursive_triggers: true,
             tx: None,
             snapshot: None,
             pinned: None,
             stats: Mutex::default(),
             identity: None,
             trigger_depth: 0,
+            active_triggers: Vec::new(),
+            internal_sp_seq: 0,
         }
     }
 }
@@ -166,6 +174,13 @@ impl Session {
     pub const fn set_dialect_policy(&mut self, policy: hpql_lang::DialectPolicy) {
         self.sqlite_mode = policy.is_sqlite();
         self.strict_indexes = policy.strict_indexes_default;
+    }
+
+    /// Allocates a unique internal savepoint name for nested atomic statement execution.
+    pub fn next_internal_savepoint_name(&mut self, prefix: &str) -> String {
+        let name = format!("{prefix}{}", self.internal_sp_seq);
+        self.internal_sp_seq = self.internal_sp_seq.wrapping_add(1);
+        name
     }
 
     /// Network sessions always carry an identity. Only trusted embedded users
@@ -870,6 +885,8 @@ impl StreamingBulkBatch {
             &tb.pk_indices,
             &mut vals,
             &mut tb.max_auto_pk,
+            None,
+            false,
         )?;
         self.pk_buf.clear();
         Engine::encode_pk_from_positional_into(&tb.tbl, &tb.pk_indices, &vals, &mut self.pk_buf);
@@ -1063,6 +1080,24 @@ impl StreamingBulkBatch {
         let mut need_seq = 0usize;
         for vals in rows.iter_mut() {
             Engine::normalize_positional_row(tbl, vals)?;
+            // Validate non-auto columns up front so malformed batches never burn sequence IDs.
+            for (ci, col) in tbl.columns.iter().enumerate() {
+                if ci == auto_col_idx {
+                    continue;
+                }
+                let v = &vals[ci];
+                if (col.nullable && matches!(v, Value::Null))
+                    || (fast_read::value_matches_col_type(v, &col.col_type)
+                        && !matches!(
+                            col.col_type,
+                            ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                        ))
+                {
+                    continue;
+                }
+                let raw = std::mem::replace(&mut vals[ci], Value::Null);
+                vals[ci] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
+            }
             if matches!(vals.get(auto_col_idx), Some(Value::Null)) {
                 need_seq += 1;
             }
@@ -1877,6 +1912,21 @@ impl Engine {
         Ok(())
     }
 
+    fn capture_engine_savepoint(tx: &ActiveTx, name: &str) -> crate::transaction::EngineSavepoint {
+        crate::transaction::EngineSavepoint {
+            name: name.to_owned(),
+            vectors: tx.vectors.clone(),
+            untracked: tx.untracked.clone(),
+            ordinals: tx.ordinals.clone(),
+            sequence_advances: tx.sequence_advances.clone(),
+            tx_sequences: tx.tx_sequences.clone(),
+            pending_catalog: tx.pending_catalog.clone(),
+            pending_created_tables: tx.pending_created_tables.clone(),
+            pending_vector_defs: tx.pending_vector_defs.clone(),
+            live_events_len: tx.live_events.len(),
+        }
+    }
+
     /// Establishes a named savepoint on the active transaction of `session`.
     pub fn savepoint_tx_session(&self, session: &mut Session, name: &str) -> Result<(), HpqlError> {
         let current_gen = self.schema_generation.load(Ordering::Acquire);
@@ -1894,19 +1944,25 @@ impl Engine {
             return Err(HpqlError::TransactionConflict);
         }
         tx.data.savepoint(name)?;
-        tx.savepoints.push(crate::transaction::EngineSavepoint {
-            name: name.to_owned(),
-            vectors: tx.vectors.clone(),
-            untracked: tx.untracked.clone(),
-            ordinals: tx.ordinals.clone(),
-            sequence_advances: tx.sequence_advances.clone(),
-            tx_sequences: tx.tx_sequences.clone(),
-            pending_catalog: tx.pending_catalog.clone(),
-            pending_created_tables: tx.pending_created_tables.clone(),
-            pending_vector_defs: tx.pending_vector_defs.clone(),
-            live_events_len: tx.live_events.len(),
-        });
+        let sp = Self::capture_engine_savepoint(tx, name);
+        tx.savepoints.push(sp);
         tx.first_statement = false;
+        Ok(())
+    }
+
+    /// Establishes an ephemeral internal savepoint for per-statement or per-row atomicity
+    /// without clearing `tx.first_statement` or charging permanent memory retention.
+    pub fn savepoint_internal_tx_session(
+        &self,
+        session: &mut Session,
+        name: &str,
+    ) -> Result<(), HpqlError> {
+        let tx = session.tx.as_mut().ok_or(HpqlError::TransactionState(
+            "SAVEPOINT requires an active transaction",
+        ))?;
+        tx.data.savepoint_internal(name)?;
+        let sp = Self::capture_engine_savepoint(tx, name);
+        tx.savepoints.push(sp);
         Ok(())
     }
 
@@ -2220,6 +2276,7 @@ impl Engine {
                     message: "RAISE() may only be used within a trigger-program".to_owned(),
                 })
             }
+            Err(e) => Err(crate::eval::strip_raise_prefix(e)),
             other => other,
         }
     }
@@ -2272,6 +2329,7 @@ impl Engine {
         self.execute_inner(session, stmt, params)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_in_tx(
         &self,
         session: &mut Session,
@@ -2298,21 +2356,100 @@ impl Engine {
             }
         }
         let first_lock = session.writer()?.first_statement && locking;
+        let stmt_sp = if write {
+            let name = format!("__hpql_stmt_sp_{}", session.internal_sp_seq);
+            session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+            self.savepoint_internal_tx_session(session, &name)?;
+            Some(name)
+        } else {
+            None
+        };
+        let saved_dml = (
+            session.last_changes,
+            session.total_changes,
+            session.last_insert_rowid,
+        );
         let mut result = self.execute_inner(session, stmt, params);
         // A locking read may have waited for a prior writer. Pin its post-wait
         // snapshot only if we have not returned any reads yet.
         if first_lock && matches!(result, Err(HpqlError::TransactionConflict)) {
             let db = session.database.clone();
-            let tx = session.writer()?;
-            tx.locks = Locks::new(Arc::clone(&self.locks));
-            (tx.data, tx.pinned) = self.begin_watched_tx(&db)?;
+            let (was_tracking, generation) = {
+                let tx = session.writer()?;
+                (tx.data.tracks_reads(), tx.generation)
+            };
+            let (mut fresh_data, fresh_pinned) = self.begin_watched_tx(&db)?;
+            if !was_tracking {
+                fresh_data.disable_read_tracking();
+            }
+            let mut fresh_tx = ActiveTx::new(
+                fresh_data,
+                Locks::new(Arc::clone(&self.locks)),
+                generation,
+                fresh_pinned,
+                self.live_hub.clone(),
+            );
+            if let Some(ref sp_name) = stmt_sp {
+                fresh_tx.data.savepoint_internal(sp_name)?;
+                let sp = Self::capture_engine_savepoint(&fresh_tx, sp_name);
+                fresh_tx.savepoints.push(sp);
+            }
+            session.tx = Some(fresh_tx);
+            session.last_changes = saved_dml.0;
+            session.total_changes = saved_dml.1;
+            session.last_insert_rowid = saved_dml.2;
+            crate::eval::update_session_dml_state(
+                session.last_changes,
+                session.last_insert_rowid.unwrap_or(0),
+                session.total_changes,
+                session.sqlite_mode,
+            );
             result = self.execute_inner(session, stmt, params);
         }
+        if let Err(ref err) = result {
+            if crate::eval::is_raise_rollback(err) {
+                // `RAISE(ROLLBACK, ...)` / `OR ROLLBACK` aborts the entire enclosing transaction.
+                let _ = session.tx.take();
+                session.last_changes = saved_dml.0;
+                session.total_changes = saved_dml.1;
+                session.last_insert_rowid = saved_dml.2;
+                crate::eval::update_session_dml_state(
+                    session.last_changes,
+                    session.last_insert_rowid.unwrap_or(0),
+                    session.total_changes,
+                    session.sqlite_mode,
+                );
+                return result;
+            }
+            if let Some(ref sp_name) = stmt_sp {
+                if !crate::eval::is_raise_fail(err) {
+                    let _ = self.rollback_to_savepoint_tx_session(session, sp_name);
+                    session.last_changes = saved_dml.0;
+                    session.total_changes = saved_dml.1;
+                    session.last_insert_rowid = saved_dml.2;
+                    crate::eval::update_session_dml_state(
+                        session.last_changes,
+                        session.last_insert_rowid.unwrap_or(0),
+                        session.total_changes,
+                        session.sqlite_mode,
+                    );
+                }
+                let _ = self.release_savepoint_tx_session(session, sp_name);
+            }
+        } else if let Some(ref sp_name) = stmt_sp {
+            let _ = self.release_savepoint_tx_session(session, sp_name);
+        }
+        let sqlite_mode = session.sqlite_mode;
         let tx = session.writer()?;
         if !is_session_meta_stmt(stmt) {
             tx.first_statement = false;
         }
-        tx.failed = result.is_err() && (write || locking);
+        tx.failed = match &result {
+            Ok(_) => false,
+            Err(HpqlError::TransactionConflict) => true,
+            Err(_) if sqlite_mode => false,
+            Err(_) => write || locking,
+        };
         result
     }
 
@@ -2430,10 +2567,26 @@ impl Engine {
                 Err(HpqlError::TransactionConflict) => continue,
                 Err(e) => return Err(e),
             };
+            let saved_dml = (
+                session.last_changes,
+                session.total_changes,
+                session.last_insert_rowid,
+            );
             session.tx = Some(tx);
             let result = self.execute_inner(session, stmt, params);
             let tx = session.tx.take().expect("implicit transaction");
             let result = result.and_then(|out| self.commit(tx).map(|()| out));
+            if result.is_err() {
+                session.last_changes = saved_dml.0;
+                session.total_changes = saved_dml.1;
+                session.last_insert_rowid = saved_dml.2;
+                crate::eval::update_session_dml_state(
+                    session.last_changes,
+                    session.last_insert_rowid.unwrap_or(0),
+                    session.total_changes,
+                    session.sqlite_mode,
+                );
+            }
             if !matches!(result, Err(HpqlError::TransactionConflict)) {
                 return result;
             }
@@ -2510,6 +2663,7 @@ impl Engine {
                 .ddl_mu
                 .lock()
                 .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+            let mut seq_ranges = self.sequences.lock()?;
             let mut cat = self
                 .catalog
                 .write()
@@ -2517,8 +2671,14 @@ impl Engine {
             if tx.generation != self.schema_generation.load(Ordering::Acquire) {
                 return Err(HpqlError::TransactionConflict);
             }
-            // Preserve live sequence watermarks for pre-existing tables not created/recreated in tx.
-            for (db_name, live_db) in &cat.databases {
+            // Trim unused 64-ID reservation headroom from live sequence ceilings before
+            // persisting `next_cat`, since in-memory sequence ranges are invalidated below.
+            let mut trimmed_live = cat.clone();
+            seq_ranges.trim(&mut trimmed_live);
+            // Preserve live sequence watermarks for pre-existing tables not created/recreated
+            // or renamed into in this transaction (overwriting any stale ceiling cloned when
+            // `pending_catalog` was initialized).
+            for (db_name, live_db) in &trimmed_live.databases {
                 if let Some(next_db) = next_cat.databases.get_mut(db_name) {
                     for (tbl_name, &seq) in &live_db.sequences {
                         if next_db.tables.contains_key(tbl_name)
@@ -2526,15 +2686,12 @@ impl Engine {
                                 .pending_created_tables
                                 .contains(&(db_name.clone(), tbl_name.clone()))
                         {
-                            let entry = next_db.sequences.entry(tbl_name.clone()).or_insert(0);
-                            if seq > *entry {
-                                *entry = seq;
-                            }
+                            next_db.sequences.insert(tbl_name.clone(), seq);
                         }
                     }
                 }
             }
-            // Fold deferred explicit-PK sequence advances directly into the staged catalog.
+            // Fold deferred explicit-PK and SQLite-mode sequence advances into the staged catalog.
             for ((db, table), id) in &tx.sequence_advances {
                 if let Some(db_meta) = next_cat.databases.get_mut(db)
                     && db_meta.tables.contains_key(table)
@@ -2589,8 +2746,9 @@ impl Engine {
             drop(seq_guard);
             drop(cat);
             for db in &dbs {
-                self.sequences.invalidate(db, None);
+                seq_ranges.invalidate(db, None);
             }
+            drop(seq_ranges);
             self.publish_live_events(tx.live_events);
             return Ok(());
         }
@@ -2812,12 +2970,11 @@ impl Engine {
     }
 
     fn record_session_dml(session: &mut Session, res: &QueryResult) {
-        if session.trigger_depth == 0
-            && let QueryResult::Rows {
-                affected,
-                last_insert_id,
-                ..
-            } = res
+        if let QueryResult::Rows {
+            affected,
+            last_insert_id,
+            ..
+        } = res
         {
             session.last_changes = *affected;
             session.total_changes = session.total_changes.saturating_add(*affected);
@@ -4543,7 +4700,19 @@ impl Engine {
         let db_name = session.database.clone();
 
         if session.in_transaction() {
-            let mut next = self.session_catalog_snapshot(session)?;
+            let old_key = (db_name.clone(), old_name.to_owned());
+            let new_key = (db_name.clone(), new_name.to_owned());
+            let old_was_pending_created = session
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.pending_created_tables.contains(&old_key));
+            let (mut next, live_issued) = {
+                let seq_ranges = self.sequences.lock()?;
+                let mut next = self.session_catalog_snapshot(session)?;
+                seq_ranges.trim(&mut next);
+                let issued = seq_ranges.issued_for(&db_name, old_name);
+                (next, issued)
+            };
             let db_meta = next.databases.get_mut(&db_name).ok_or_else(|| {
                 HpqlError::Storage(format!("database `{db_name}` does not exist"))
             })?;
@@ -4562,8 +4731,9 @@ impl Engine {
                 new_name.clone_into(&mut tr.table);
             }
             db_meta.tables.insert(new_name.to_owned(), renamed_tbl);
-            if let Some(seq) = db_meta.sequences.remove(old_name) {
-                db_meta.sequences.insert(new_name.to_owned(), seq);
+            let mut seq = db_meta.sequences.remove(old_name).unwrap_or(0);
+            if !old_was_pending_created && let Some(issued) = live_issued {
+                seq = issued;
             }
             for other in db_meta.tables.values_mut() {
                 for col in &mut other.columns {
@@ -4581,12 +4751,17 @@ impl Engine {
                     &tx.data, &tx.data, &db_name, &old_tbl, new_name, &mut ops,
                 )?;
                 tx.data.stage(ops)?;
-                if let Some(adv) = tx
-                    .sequence_advances
-                    .remove(&(db_name.clone(), old_name.to_owned()))
+                if let Some(tx_seq) = tx.tx_sequences.remove(&old_key) {
+                    seq = seq.max(tx_seq);
+                }
+                if let Some(adv) = tx.sequence_advances.remove(&old_key) {
+                    seq = seq.max(adv);
+                    tx.sequence_advances.insert(new_key.clone(), adv);
+                }
+                if seq > 0
+                    && let Some(db_meta) = next.databases.get_mut(&db_name)
                 {
-                    tx.sequence_advances
-                        .insert((db_name.clone(), new_name.to_owned()), adv);
+                    db_meta.sequences.insert(new_name.to_owned(), seq);
                 }
                 let old_vec_entries: Vec<_> = tx
                     .vectors
@@ -4605,27 +4780,25 @@ impl Engine {
                         .read()
                         .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
                     for vidx in &old_tbl.vector_indexes {
-                        let old_key = (db_name.clone(), old_name.to_owned(), vidx.column.clone());
-                        let new_key = (db_name.clone(), new_name.to_owned(), vidx.column.clone());
+                        let old_vk = (db_name.clone(), old_name.to_owned(), vidx.column.clone());
+                        let new_vk = (db_name.clone(), new_name.to_owned(), vidx.column.clone());
                         let existing = tx
                             .pending_vector_defs
-                            .remove(&old_key)
+                            .remove(&old_vk)
                             .flatten()
-                            .or_else(|| live_vecs.get(&old_key).cloned());
-                        tx.pending_vector_defs.insert(old_key, None);
+                            .or_else(|| live_vecs.get(&old_vk).cloned());
+                        tx.pending_vector_defs.insert(old_vk, None);
                         if let Some(idx) = existing {
-                            tx.pending_vector_defs.insert(new_key, Some(idx));
+                            tx.pending_vector_defs.insert(new_vk, Some(idx));
                         }
                     }
                 }
                 tx.pending_catalog = Some(next);
-                if tx
-                    .pending_created_tables
-                    .remove(&(db_name.clone(), old_name.to_owned()))
-                {
-                    tx.pending_created_tables
-                        .insert((db_name.clone(), new_name.to_owned()));
-                }
+                tx.pending_created_tables.remove(&old_key);
+                // Track the renamed table in `pending_created_tables` so subsequent inserts into
+                // `new_name` within this transaction allocate from `pending_catalog.sequences`
+                // and commit preserves the renamed sequence watermark without reverting or gapping.
+                tx.pending_created_tables.insert(new_key);
             }
             return Ok(QueryResult::Message(format!(
                 "RENAMED TABLE `{old_name}` TO `{new_name}`"
@@ -4641,11 +4814,13 @@ impl Engine {
             let mut ops = Vec::new();
             Self::stage_rename_in_tx(&tx, tx.snapshot(), &db_name, &old_tbl, new_name, &mut ops)?;
             tx.stage(ops)?;
+            let mut seq_ranges = self.sequences.lock()?;
             let mut cat = self
                 .catalog
                 .write()
                 .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
             let mut next = cat.clone();
+            seq_ranges.trim(&mut next);
             let db_meta = next.databases.get_mut(&db_name).ok_or_else(|| {
                 HpqlError::Storage(format!("database `{db_name}` does not exist"))
             })?;
@@ -4703,8 +4878,8 @@ impl Engine {
                     }
                     drop(seq_guard);
                     drop(cat);
-                    self.sequences.invalidate(&db_name, Some(old_name));
-                    self.sequences.invalidate(&db_name, Some(new_name));
+                    seq_ranges.invalidate(&db_name, Some(old_name));
+                    seq_ranges.invalidate(&db_name, Some(new_name));
                     return Ok(QueryResult::Message(format!(
                         "RENAMED TABLE `{old_name}` TO `{new_name}`"
                     )));
@@ -7353,7 +7528,15 @@ impl Engine {
 
         for mut vals in rows {
             Self::normalize_positional_row(tbl, &mut vals)?;
-            self.coerce_positional_row(db, tbl, pk_indices, &mut vals, &mut max_auto_pk)?;
+            self.coerce_positional_row(
+                db,
+                tbl,
+                pk_indices,
+                &mut vals,
+                &mut max_auto_pk,
+                None,
+                false,
+            )?;
             pk_buf.clear();
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_buf);
             row_json.clear();
@@ -7540,7 +7723,15 @@ impl Engine {
                             vals.len()
                         )));
                     }
-                    self.coerce_positional_row(db, tbl, &pk_indices, &mut vals, &mut max_auto_pk)?;
+                    self.coerce_positional_row(
+                        db,
+                        tbl,
+                        &pk_indices,
+                        &mut vals,
+                        &mut max_auto_pk,
+                        None,
+                        false,
+                    )?;
                     pk_buf.clear();
                     Self::encode_pk_from_positional_into(tbl, &pk_indices, &vals, &mut pk_buf);
                     if existing.get(&data_table, &pk_buf)?.is_some() {
@@ -7793,7 +7984,7 @@ impl Engine {
         let generation = self.quiescent_generation()?;
         let tbl = self.get_table(db, table_name)?;
         let mut tx = self.start_tx(db, generation)?;
-        let count = self.insert_positional_into_tx(db, &tbl, rows, &mut tx)?;
+        let (count, _) = self.insert_positional_into_tx(db, &tbl, rows, &mut tx, false)?;
         self.commit(tx)?;
         Ok(count)
     }
@@ -7814,10 +8005,90 @@ impl Engine {
         if session.tx.is_none() {
             return self.bulk_insert_positional(&session.database, table_name, rows);
         }
+        if session.writer()?.failed {
+            return Err(HpqlError::TransactionState(
+                "transaction failed, rollback required",
+            ));
+        }
         let db = session.database.clone();
-        let tbl = self.get_table(&db, table_name)?;
-        let tx = session.writer()?;
-        self.insert_positional_into_tx(&db, &tbl, rows, tx)
+        let sqlite_mode = session.sqlite_mode;
+        let tbl = self.session_table(session, &db, table_name)?;
+        let sp_name = format!("__hpql_bulk_ins_sp_{}", session.internal_sp_seq);
+        session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+        self.savepoint_internal_tx_session(session, &sp_name)?;
+        let res = if tbl.triggers.is_empty() {
+            let tx = session.writer()?;
+            self.insert_positional_into_tx(&db, &tbl, rows, tx, sqlite_mode)
+                .map(|(count, _)| count)
+        } else {
+            let incoming_fks = self.incoming_fks_map_for_session(session, &db)?;
+            let caller = self.session_user_snapshot(session)?;
+            let empty_params = Params::new();
+            let empty_ctes = CteEnv::new();
+            let synth_put = PutQuery {
+                with_recursive: false,
+                ctes: Vec::new(),
+                conflict_policy: None,
+                table: tbl.name.clone(),
+                rows: Vec::new(),
+                source: None,
+                on_conflict: None,
+                returning: Vec::new(),
+            };
+            let mut inserted = 0usize;
+            let mut loop_res = Ok(());
+            for mut vals in rows {
+                if let Err(e) = Self::normalize_positional_row(&tbl, &mut vals) {
+                    loop_res = Err(e);
+                    break;
+                }
+                let mut map = RowMap::new();
+                for (col, val) in tbl.columns.iter().zip(vals) {
+                    if col.is_generated() {
+                        continue;
+                    }
+                    if matches!(val, Value::Null)
+                        && (col.auto_increment || col.col_type == ColumnType::Uuid7)
+                    {
+                        continue;
+                    }
+                    map.insert(col.name.clone(), val);
+                }
+                match self.put_row(
+                    session,
+                    &tbl,
+                    &synth_put,
+                    map,
+                    &empty_params,
+                    &empty_ctes,
+                    caller.as_ref(),
+                    &incoming_fks,
+                    false,
+                ) {
+                    Ok(Some(_)) => inserted += 1,
+                    Ok(None) => {}
+                    Err(e) => {
+                        loop_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            loop_res.map(|()| inserted)
+        };
+        match res {
+            Ok(count) => {
+                let _ = self.release_savepoint_tx_session(session, &sp_name);
+                Ok(count)
+            }
+            Err(e) => {
+                let _ = self.rollback_to_savepoint_tx_session(session, &sp_name);
+                let _ = self.release_savepoint_tx_session(session, &sp_name);
+                if let Ok(tx) = session.writer() {
+                    tx.failed = !sqlite_mode || matches!(e, HpqlError::TransactionConflict);
+                }
+                Err(crate::eval::strip_raise_prefix(e))
+            }
+        }
     }
 
     fn insert_positional_into_tx(
@@ -7826,17 +8097,27 @@ impl Engine {
         tbl: &TableDef,
         rows: Vec<Vec<Value>>,
         tx: &mut ActiveTx,
-    ) -> Result<usize, HpqlError> {
+        sqlite_mode: bool,
+    ) -> Result<(usize, Option<i64>), HpqlError> {
         let pk_indices = Self::pk_col_indices(tbl)?;
         let has_fk = tbl.columns.iter().any(|c| c.foreign_key.is_some());
         let tracked = self.any_change_tracked.load(Ordering::Acquire)
             && changes::is_tracked(&tx.data, db, &tbl.name)?;
-        if has_fk || tbl.ttl_column.is_some() || !tbl.vector_indexes.is_empty() || tracked {
-            return self.insert_positional_full_tx(db, tbl, &pk_indices, has_fk, rows, tx);
+        if has_fk
+            || tbl.ttl_column.is_some()
+            || !tbl.vector_indexes.is_empty()
+            || tracked
+            || tbl.has_generated_columns()
+            || tbl.has_check_constraints()
+        {
+            return self
+                .insert_positional_full_tx(db, tbl, &pk_indices, has_fk, rows, tx, sqlite_mode)
+                .map(|c| (c, None));
         }
-        self.insert_positional_fast_tx(db, tbl, &pk_indices, rows, tx)
+        self.insert_positional_fast_tx(db, tbl, &pk_indices, rows, tx, sqlite_mode)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_positional_full_tx(
         &self,
         db: &str,
@@ -7845,6 +8126,7 @@ impl Engine {
         has_fk: bool,
         rows: Vec<Vec<Value>>,
         tx: &mut ActiveTx,
+        sqlite_mode: bool,
     ) -> Result<usize, HpqlError> {
         let expected_cols = tbl.columns.len();
         let count = rows.len();
@@ -7878,24 +8160,40 @@ impl Engine {
                     hidden_rowid_in = Some((col, hr_in));
                     continue;
                 }
+                if col.is_generated() {
+                    continue;
+                }
                 let coerced = coerce_value(val, &col.col_type, col.nullable, &col.name)?;
                 row.insert(col.name.clone(), coerced);
             }
             for (pk_col, pk_input) in pk_inputs {
                 if let Some(n) =
-                    self.populate_pk(db, tbl, pk_col, pk_input, &mut row, Some(tx), false)?
+                    self.populate_pk(db, tbl, pk_col, pk_input, &mut row, Some(tx), sqlite_mode)?
                 {
                     max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
                 }
             }
             if let Some((hcol, h_in)) = hidden_rowid_in
-                && let Some(n) = self.populate_pk(db, tbl, hcol, h_in, &mut row, Some(tx), false)?
+                && let Some(n) =
+                    self.populate_pk(db, tbl, hcol, h_in, &mut row, Some(tx), sqlite_mode)?
             {
                 max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
             }
+            if tbl.has_generated_columns() {
+                materialize_generated_columns(tbl, &mut row)?;
+            }
+            if tbl.has_check_constraints() {
+                verify_check_constraints(tbl, &row)?;
+            }
             let pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
             if has_fk {
-                self.verify_foreign_keys(&tx.data, db, tbl, &row)?;
+                self.verify_foreign_keys_in_cat(
+                    &tx.data,
+                    tx.pending_catalog.as_ref(),
+                    db,
+                    tbl,
+                    &row,
+                )?;
             }
             if Self::find_conflict_pk(&tx.data, db, tbl, &row, &pk_bytes, None)?.is_some() {
                 return Err(HpqlError::Storage(format!(
@@ -7911,6 +8209,12 @@ impl Engine {
             Self::write_row_with_indexes(db, tbl, &pk_bytes, &row, expired_old.as_ref(), tx)?;
         }
         if let Some(max_id) = max_auto_pk {
+            if sqlite_mode {
+                tx.tx_sequences
+                    .entry((db.to_owned(), tbl.name.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(max_id))
+                    .or_insert(max_id);
+            }
             tx.sequence_advances
                 .entry((db.to_owned(), tbl.name.clone()))
                 .and_modify(|cur| *cur = (*cur).max(max_id))
@@ -7941,6 +8245,7 @@ impl Engine {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn coerce_positional_row(
         &self,
         db: &str,
@@ -7948,21 +8253,29 @@ impl Engine {
         pk_indices: &[usize],
         vals: &mut [Value],
         max_auto_pk: &mut Option<i64>,
+        mut tx: Option<&mut ActiveTx>,
+        sqlite_mode: bool,
     ) -> Result<(), HpqlError> {
+        // Coerce all non-PK columns first so malformed rows never consume sequence IDs.
+        for (i, col) in tbl.columns.iter().enumerate() {
+            if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
+                continue;
+            }
+            let v = &vals[i];
+            if (col.nullable && matches!(v, Value::Null))
+                || (fast_read::value_matches_col_type(v, &col.col_type)
+                    && !matches!(
+                        col.col_type,
+                        ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                    ))
+            {
+                continue;
+            }
+            let raw = std::mem::replace(&mut vals[i], Value::Null);
+            vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
+        }
         for (i, col) in tbl.columns.iter().enumerate() {
             if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {
-                let v = &vals[i];
-                if (col.nullable && matches!(v, Value::Null))
-                    || (fast_read::value_matches_col_type(v, &col.col_type)
-                        && !matches!(
-                            col.col_type,
-                            ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
-                        ))
-                {
-                    continue;
-                }
-                let raw = std::mem::replace(&mut vals[i], Value::Null);
-                vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
                 continue;
             }
             let raw = std::mem::replace(&mut vals[i], Value::Null);
@@ -7972,7 +8285,13 @@ impl Engine {
                 if col.col_type == ColumnType::Uuid7 {
                     Value::Uuid(Uuid::now_v7())
                 } else {
-                    Value::I64(self.next_sequence_val(db, tbl, None, None, false)?)
+                    Value::I64(self.next_sequence_val(
+                        db,
+                        tbl,
+                        None,
+                        tx.as_deref_mut(),
+                        sqlite_mode,
+                    )?)
                 }
             } else {
                 let coerced = if fast_read::value_matches_col_type(&raw, &col.col_type)
@@ -8002,7 +8321,7 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    #[allow(clippy::too_many_lines, clippy::type_complexity, clippy::too_many_arguments)]
     fn insert_positional_fast_tx(
         &self,
         db: &str,
@@ -8010,12 +8329,22 @@ impl Engine {
         pk_indices: &[usize],
         rows: Vec<Vec<Value>>,
         tx: &mut ActiveTx,
-    ) -> Result<usize, HpqlError> {
+        sqlite_mode: bool,
+    ) -> Result<(usize, Option<i64>), HpqlError> {
         let expected_cols = tbl.columns.len();
         let count = rows.len();
         let data_table = Self::data_table_name(db, &tbl.name);
         let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
         let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
+        let id_col_idx = if tbl.is_composite_pk() {
+            tbl.hidden_rowid_col_index()
+        } else {
+            tbl.columns
+                .iter()
+                .position(|c| c.primary_key)
+                .or_else(|| tbl.hidden_rowid_col_index())
+        };
+        let mut reported_id: Option<i64> = None;
 
         let mut seen_pks: std::collections::HashSet<Vec<u8>> =
             std::collections::HashSet::with_capacity(count);
@@ -8046,7 +8375,25 @@ impl Engine {
         for mut vals in rows {
             Self::normalize_positional_row(tbl, &mut vals)?;
             charge(0, expected_cols)?;
-            self.coerce_positional_row(db, tbl, pk_indices, &mut vals, &mut max_auto_pk)?;
+            self.coerce_positional_row(
+                db,
+                tbl,
+                pk_indices,
+                &mut vals,
+                &mut max_auto_pk,
+                Some(tx),
+                sqlite_mode,
+            )?;
+            if let Some(idx) = id_col_idx {
+                let row_id = match vals.get(idx) {
+                    Some(Value::I64(n)) => Some(*n),
+                    Some(Value::I32(n)) => Some(i64::from(*n)),
+                    _ => None,
+                };
+                if sqlite_mode || reported_id.is_none() {
+                    reported_id = row_id.or(reported_id);
+                }
+            }
 
             let mut pk_bytes = Vec::with_capacity(pk_indices.len() * 16);
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_bytes);
@@ -8112,12 +8459,18 @@ impl Engine {
             tx.data.stage_table(fidx.table, ops)?;
         }
         if let Some(max_id) = max_auto_pk {
+            if sqlite_mode {
+                tx.tx_sequences
+                    .entry((db.to_owned(), tbl.name.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(max_id))
+                    .or_insert(max_id);
+            }
             tx.sequence_advances
                 .entry((db.to_owned(), tbl.name.clone()))
                 .and_modify(|cur| *cur = (*cur).max(max_id))
                 .or_insert(max_id);
         }
-        Ok(count)
+        Ok((count, reported_id))
     }
 
     fn compile_fast_index_key(
@@ -8553,6 +8906,78 @@ impl Engine {
 
     // --- PUT (Insert / Upsert) ---
 
+    fn is_constraint_error(err: &HpqlError) -> bool {
+        match err {
+            HpqlError::Storage(msg) => {
+                if msg == crate::eval::RAISE_IGNORE_SENTINEL
+                    || msg.starts_with(crate::eval::RAISE_ROLLBACK_PREFIX)
+                    || msg.starts_with(crate::eval::RAISE_FAIL_PREFIX)
+                {
+                    return false;
+                }
+                msg.contains("conflict")
+                    || msg.contains("constraint")
+                    || msg.contains("foreign key")
+                    || msg.contains("cannot be null")
+                    || msg.contains("NOT NULL")
+                    || msg.contains("upsert cannot")
+                    || msg.contains("changing a primary key")
+            }
+            HpqlError::TypeMismatch { actual, .. } => actual.eq_ignore_ascii_case("null"),
+            _ => false,
+        }
+    }
+
+    fn apply_conflict_policy_err(policy: Option<ConflictPolicy>, err: HpqlError) -> HpqlError {
+        if !Self::is_constraint_error(&err) {
+            return err;
+        }
+        match policy {
+            Some(ConflictPolicy::Rollback) => crate::eval::wrap_raise_rollback(err),
+            Some(ConflictPolicy::Fail) => crate::eval::wrap_raise_fail(err),
+            _ => err,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_single_returning_row(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        alias: Option<&str>,
+        row: &RowMap,
+        returning: &[SelectItem],
+        params: &Params,
+        allow_scan: bool,
+        ctes: &CteEnv,
+    ) -> Result<(Vec<String>, Row), HpqlError> {
+        let mut one = vec![row.clone()];
+        if tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
+            attach_rowid_alias(tbl, &mut one[0]);
+        }
+        if alias.is_some()
+            || returning.iter().any(
+                |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+            )
+        {
+            qualify_base_rows(&mut one, &tbl.name, alias, None)?;
+        }
+        let (cols, mut rows) = self.project_rows(
+            session,
+            tbl,
+            alias,
+            &[],
+            &one,
+            returning,
+            false,
+            params,
+            allow_scan,
+            ctes,
+        )?;
+        let projected = rows.pop().unwrap_or(Row { values: Vec::new() });
+        Ok((cols, projected))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn exec_put(
         &self,
@@ -8578,6 +9003,8 @@ impl Engine {
         };
 
         let mut returned = Vec::new();
+        let mut immediate_cols: Option<Vec<String>> = None;
+        let mut immediate_rows: Vec<Row> = Vec::new();
         let mut affected = 0;
         let mut last_insert_id = None;
         // Materialize the source before writing, including for self-inserts.
@@ -8614,7 +9041,11 @@ impl Engine {
             && q.rows.is_empty()
             && q.returning.is_empty()
             && q.on_conflict.is_none()
+            && q.conflict_policy.is_none()
             && tbl.triggers.is_empty()
+            && !tbl.has_generated_columns()
+            && !tbl.has_check_constraints()
+            && !session.has_pending_catalog()
             && !hpql_core::budget::is_active()
             && rows.len() >= 64
             && (!tbl.fulltext_indexes.is_empty() || rows.len() >= 256)
@@ -8631,88 +9062,70 @@ impl Engine {
                 .map(|name| tbl.resolve_column_index(name))
                 .collect::<Option<Vec<usize>>>()
         {
-            let has_explicit_auto = tbl
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.auto_increment)
-                .all(|(i, _)| target_indices.contains(&i));
-            let can_tx_fast = session.tx.is_some() && (has_explicit_auto || !session.sqlite_mode);
-            if session.tx.is_none() || can_tx_fast {
-                let mut defaults_only_const = true;
-                let mut default_slots: Vec<Option<Value>> = Vec::with_capacity(tbl.columns.len());
-                for (ci, col) in tbl.columns.iter().enumerate() {
-                    if target_indices.contains(&ci) {
-                        default_slots.push(None);
-                    } else if let Some(def) = &col.default_value {
-                        if matches!(
-                            def,
-                            hpql_core::ColumnDefault::CurrentTimestamp
-                                | hpql_core::ColumnDefault::CurrentDate
-                                | hpql_core::ColumnDefault::CurrentTime
-                                | hpql_core::ColumnDefault::Expr(_)
-                        ) {
-                            defaults_only_const = false;
-                            break;
-                        }
-                        default_slots.push(Some(eval_column_default(col, def)?));
-                    } else {
-                        default_slots.push(Some(Value::Null));
+            let mut defaults_only_const = true;
+            let mut default_slots: Vec<Option<Value>> = Vec::with_capacity(tbl.columns.len());
+            for (ci, col) in tbl.columns.iter().enumerate() {
+                if target_indices.contains(&ci) {
+                    default_slots.push(None);
+                } else if let Some(def) = &col.default_value {
+                    if matches!(
+                        def,
+                        hpql_core::ColumnDefault::CurrentTimestamp
+                            | hpql_core::ColumnDefault::CurrentDate
+                            | hpql_core::ColumnDefault::CurrentTime
+                            | hpql_core::ColumnDefault::Expr(_)
+                    ) {
+                        defaults_only_const = false;
+                        break;
                     }
+                    default_slots.push(Some(eval_column_default(col, def)?));
+                } else {
+                    default_slots.push(Some(Value::Null));
                 }
-                if defaults_only_const {
-                    let (_, sel_rows) = selected.expect("checked Some");
-                    let row_count = sel_rows.len();
-                    let col_count = tbl.columns.len();
-                    let mut positional = Vec::with_capacity(row_count);
-                    let mut first_id: Option<i64> = None;
-                    let id_col_idx = if tbl.is_composite_pk() {
-                        tbl.hidden_rowid_col_index()
-                    } else {
-                        tbl.columns
-                            .iter()
-                            .position(|c| c.primary_key)
-                            .or_else(|| tbl.hidden_rowid_col_index())
-                    };
-                    for row in sel_rows {
-                        let mut vals: Vec<Value> = default_slots
-                            .iter()
-                            .map(|d| d.clone().unwrap_or(Value::Null))
-                            .collect();
-                        debug_assert_eq!(vals.len(), col_count);
-                        for (&ci, v) in target_indices.iter().zip(row.values) {
-                            vals[ci] = v;
-                        }
-                        if first_id.is_none()
-                            && let Some(idx) = id_col_idx
-                        {
-                            first_id = match vals.get(idx) {
-                                Some(Value::I64(n)) => Some(*n),
-                                Some(Value::I32(n)) => Some(i64::from(*n)),
-                                _ => None,
-                            };
-                        }
-                        positional.push(vals);
+            }
+            if defaults_only_const {
+                let (_, sel_rows) = selected.expect("checked Some");
+                let row_count = sel_rows.len();
+                let col_count = tbl.columns.len();
+                let mut positional = Vec::with_capacity(row_count);
+                for row in sel_rows {
+                    let mut vals: Vec<Value> = default_slots
+                        .iter()
+                        .map(|d| d.clone().unwrap_or(Value::Null))
+                        .collect();
+                    debug_assert_eq!(vals.len(), col_count);
+                    for (&ci, v) in target_indices.iter().zip(row.values) {
+                        vals[ci] = v;
                     }
-                    let count = if session.tx.is_none() {
-                        self.bulk_load_sorted(
-                            &session.database,
-                            vec![(tbl.name.clone(), positional)],
-                        )?
-                    } else {
-                        let db = session.database.clone();
-                        let pk_indices = Self::pk_col_indices(&tbl)?;
-                        let tx = session.writer()?;
-                        self.insert_positional_fast_tx(&db, &tbl, &pk_indices, positional, tx)?
-                    };
-                    return Ok(QueryResult::Rows {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        next_cursor: None,
-                        affected: u64::try_from(count).unwrap_or(u64::MAX),
-                        last_insert_id: first_id,
-                    });
+                    positional.push(vals);
                 }
+                let (count, reported_id) = if session.tx.is_none() {
+                    let c = self.bulk_load_sorted(
+                        &session.database,
+                        vec![(tbl.name.clone(), positional)],
+                    )?;
+                    (c, None)
+                } else {
+                    let db = session.database.clone();
+                    let sqlite_mode = session.sqlite_mode;
+                    let pk_indices = Self::pk_col_indices(&tbl)?;
+                    let tx = session.writer()?;
+                    self.insert_positional_fast_tx(
+                        &db,
+                        &tbl,
+                        &pk_indices,
+                        positional,
+                        tx,
+                        sqlite_mode,
+                    )?
+                };
+                return Ok(QueryResult::Rows {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    affected: u64::try_from(count).unwrap_or(u64::MAX),
+                    last_insert_id: reported_id,
+                });
             }
         }
 
@@ -8737,6 +9150,19 @@ impl Engine {
             }
             literals.push(incoming);
         }
+        let caller = self.session_user_snapshot(session)?;
+        let need_incoming_fks = q.on_conflict.is_some()
+            || q.conflict_policy == Some(ConflictPolicy::Replace);
+        let incoming_fks = if need_incoming_fks {
+            self.incoming_fks_map_for_session(session, &session.database)?
+        } else {
+            HashMap::new()
+        };
+        let returning_immediate = !q.returning.is_empty()
+            && (!tbl.triggers.is_empty()
+                || q.returning.iter().any(
+                    |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+                ));
         let projected = selected.into_iter().flat_map(|(targets, rows)| {
             rows.into_iter().map(move |row| {
                 charge(targets.len() * 96, targets.len())?;
@@ -8744,8 +9170,18 @@ impl Engine {
             })
         });
         for incoming in literals.into_iter().map(Ok).chain(projected) {
-            if let Some(mut row) = self.put_row(session, &tbl, q, incoming?, params, &ctes)? {
-                if affected == 0 {
+            if let Some((mut row, was_inserted, maybe_proj)) = self.put_row(
+                session,
+                &tbl,
+                q,
+                incoming?,
+                params,
+                &ctes,
+                caller.as_ref(),
+                &incoming_fks,
+                returning_immediate,
+            )? {
+                if was_inserted && (session.sqlite_mode || last_insert_id.is_none()) {
                     let pk_id = if tbl.is_composite_pk() {
                         None
                     } else {
@@ -8755,23 +9191,33 @@ impl Engine {
                             _ => None,
                         }
                     };
-                    last_insert_id = pk_id.or_else(|| {
+                    let row_id = pk_id.or_else(|| {
                         tbl.hidden_rowid_col().and_then(|h| match row.get(&h.name) {
                             Some(Value::I64(n)) => Some(*n),
                             Some(Value::I32(n)) => Some(i64::from(*n)),
                             _ => None,
                         })
                     });
+                    if row_id.is_some() {
+                        last_insert_id = row_id;
+                    }
                 }
                 affected += 1;
-                if !q.returning.is_empty() {
+                if let Some((cols, prow)) = maybe_proj {
+                    if immediate_cols.is_none() {
+                        immediate_cols = Some(cols);
+                    }
+                    immediate_rows.push(prow);
+                } else if !q.returning.is_empty() {
                     attach_rowid_alias(&tbl, &mut row);
                     charge(row_bytes(&row), 1)?;
                     returned.push(row);
                 }
             }
         }
-        let (columns, rows) = if returned.is_empty() {
+        let (columns, rows) = if returning_immediate {
+            (immediate_cols.unwrap_or_default(), immediate_rows)
+        } else if returned.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             if q.returning.iter().any(
@@ -8801,15 +9247,15 @@ impl Engine {
         })
     }
 
-    fn build_put_row(
-        &self,
-        db: &str,
+    /// Prepares a `PUT` row without allocating any `AUTO_INCREMENT` / hidden `rowid` sequence
+    /// and without evaluating `CHECK` constraints yet (so `BEFORE INSERT`, `ON CONFLICT`,
+    /// `RAISE(IGNORE)`, and `FK`/`CHECK` errors never burn sequence IDs).
+    #[allow(clippy::too_many_lines)]
+    fn prepare_put_row(
         tbl: &TableDef,
         q: &PutQuery,
         mut incoming: RowMap,
-        mut tx: Option<&mut ActiveTx>,
-        sqlite_mode: bool,
-    ) -> Result<(RowMap, Option<i64>), HpqlError> {
+    ) -> Result<(RowMap, Vec<usize>, Option<i64>), HpqlError> {
         let pk_cols = Self::pk_cols(tbl)?;
         if let Some(oc) = &q.on_conflict {
             for col in &oc.columns {
@@ -8821,16 +9267,14 @@ impl Engine {
                 }
             }
         }
-        // Validate and coerce non-PK columns first so malformed rows never consume
-        // or advance AUTO_INCREMENT sequences.
         let mut row = RowMap::new();
-        let mut hidden_rowid_col: Option<&ColumnDef> = None;
-        for col in &tbl.columns {
+        let mut hidden_rowid_col: Option<(usize, &ColumnDef)> = None;
+        for (idx, col) in tbl.columns.iter().enumerate() {
             if col.primary_key {
                 continue;
             }
             if Self::is_hidden_rowid_col(col) {
-                hidden_rowid_col = Some(col);
+                hidden_rowid_col = Some((idx, col));
                 continue;
             }
             if col.is_generated() {
@@ -8847,9 +9291,14 @@ impl Engine {
         }
         let mut pk_inputs = Vec::with_capacity(pk_cols.len());
         for &pk_col in &pk_cols {
-            pk_inputs.push((pk_col, incoming.remove(&pk_col.name)));
+            let col_idx = tbl
+                .columns
+                .iter()
+                .position(|c| c.name == pk_col.name)
+                .ok_or_else(|| HpqlError::Storage("missing pk column".into()))?;
+            pk_inputs.push((col_idx, pk_col, incoming.remove(&pk_col.name)));
         }
-        let hidden_rowid_in = hidden_rowid_col.and_then(|hcol| {
+        let hidden_rowid_in = hidden_rowid_col.and_then(|(_, hcol)| {
             incoming.remove(&hcol.name).or_else(|| {
                 let alias = incoming
                     .keys()
@@ -8869,39 +9318,96 @@ impl Engine {
             )));
         }
 
+        let mut pending_auto_cols = Vec::new();
         let mut explicit_auto_id = None;
-        for (pk_col, pk_input) in pk_inputs {
-            if let Some(id) = self.populate_pk(
-                db,
-                tbl,
-                pk_col,
-                pk_input,
-                &mut row,
-                tx.as_deref_mut(),
-                sqlite_mode,
-            )? {
-                explicit_auto_id = Some(id);
+        for (col_idx, pk_col, pk_input) in pk_inputs {
+            match pk_input {
+                None => {
+                    if pk_col.col_type == ColumnType::Uuid7 {
+                        row.insert(pk_col.name.clone(), Value::Uuid(Uuid::now_v7()));
+                    } else if pk_col.auto_increment {
+                        pending_auto_cols.push(col_idx);
+                    } else {
+                        let coerced = input_value(pk_col, None)?;
+                        row.insert(pk_col.name.clone(), coerced);
+                    }
+                }
+                Some(value) => {
+                    let coerced = input_value(pk_col, Some(value))?;
+                    if pk_col.auto_increment {
+                        let id = match &coerced {
+                            Value::I64(n) => *n,
+                            Value::I32(n) => i64::from(*n),
+                            _ => {
+                                return Err(HpqlError::Storage(
+                                    "AUTO_INCREMENT requires an integer".into(),
+                                ));
+                            }
+                        };
+                        explicit_auto_id = Some(id);
+                    }
+                    row.insert(pk_col.name.clone(), coerced);
+                }
             }
         }
-        if let Some(hcol) = hidden_rowid_col {
-            let h_in = match hidden_rowid_in {
-                Some(Value::Null) | None => None,
-                Some(v) => Some(v),
-            };
-            if let Some(id) = self.populate_pk(db, tbl, hcol, h_in, &mut row, tx, sqlite_mode)? {
-                explicit_auto_id = Some(id);
+        if let Some((col_idx, hcol)) = hidden_rowid_col {
+            match hidden_rowid_in {
+                Some(Value::Null) | None => {
+                    pending_auto_cols.push(col_idx);
+                }
+                Some(value) => {
+                    let coerced = input_value(hcol, Some(value))?;
+                    let id = match &coerced {
+                        Value::I64(n) => *n,
+                        Value::I32(n) => i64::from(*n),
+                        _ => {
+                            return Err(HpqlError::Storage(
+                                "AUTO_INCREMENT requires an integer".into(),
+                            ));
+                        }
+                    };
+                    explicit_auto_id = Some(id);
+                    row.insert(hcol.name.clone(), coerced);
+                }
             }
         }
-        if tbl.has_generated_columns() {
+        if pending_auto_cols.is_empty() && tbl.has_generated_columns() {
             materialize_generated_columns(tbl, &mut row)?;
         }
-        if tbl.has_check_constraints() {
-            verify_check_constraints(tbl, &row)?;
-        }
-        Ok((row, explicit_auto_id))
+        Ok((row, pending_auto_cols, explicit_auto_id))
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Evaluates `CHECK` constraints whose referenced columns are already present in `row`.
+    fn verify_ready_check_constraints(tbl: &TableDef, row: &RowMap) -> Result<(), HpqlError> {
+        if tbl.check_constraints.is_empty() {
+            return Ok(());
+        }
+        let empty_params = Params::new();
+        for chk in &tbl.check_constraints {
+            let expr = cached_partial_where_expr(&chk.expr_sql)?;
+            let mut cols = Vec::new();
+            if validate_deterministic_row_expr(tbl, &expr, "CHECK", &mut cols).is_ok()
+                && cols
+                    .iter()
+                    .all(|&ci| row.contains_key(&tbl.columns[ci].name))
+            {
+                let val = eval_expr(&expr, Some(row), &empty_params)?;
+                if !matches!(val, Value::Null) && !is_truthy(&val) {
+                    let label = chk
+                        .name
+                        .as_deref()
+                        .map_or_else(|| chk.expr_sql.clone(), ToOwned::to_owned);
+                    return Err(HpqlError::Storage(format!(
+                        "CHECK constraint failed on `{}`: {label}",
+                        tbl.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn put_row(
         &self,
         session: &mut Session,
@@ -8910,25 +9416,115 @@ impl Engine {
         incoming: RowMap,
         params: &Params,
         ctes: &CteEnv,
-    ) -> Result<Option<RowMap>, HpqlError> {
+        caller: Option<&UserRecord>,
+        incoming_fks: &HashMap<String, Vec<IncomingFk>>,
+        returning_immediate: bool,
+    ) -> Result<Option<(RowMap, bool, Option<(Vec<String>, Row)>)>, HpqlError> {
+        if q.conflict_policy == Some(ConflictPolicy::Ignore) {
+            let sp_name = format!("__hpql_put_ign_{}", session.internal_sp_seq);
+            session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+            self.savepoint_internal_tx_session(session, &sp_name)?;
+            match self.put_row_inner(
+                session,
+                tbl,
+                q,
+                incoming,
+                params,
+                ctes,
+                caller,
+                incoming_fks,
+                returning_immediate,
+            ) {
+                Ok(val) => {
+                    let _ = self.release_savepoint_tx_session(session, &sp_name);
+                    return Ok(val);
+                }
+                Err(e) if Self::is_constraint_error(&e) => {
+                    let _ = self.rollback_to_savepoint_tx_session(session, &sp_name);
+                    let _ = self.release_savepoint_tx_session(session, &sp_name);
+                    return Ok(None);
+                }
+                Err(e) => {
+                    let _ = self.release_savepoint_tx_session(session, &sp_name);
+                    return Err(e);
+                }
+            }
+        }
+        self.put_row_inner(
+            session,
+            tbl,
+            q,
+            incoming,
+            params,
+            ctes,
+            caller,
+            incoming_fks,
+            returning_immediate,
+        )
+        .map_err(|e| Self::apply_conflict_policy_err(q.conflict_policy, e))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::type_complexity
+    )]
+    fn put_row_inner(
+        &self,
+        session: &mut Session,
+        tbl: &TableDef,
+        q: &PutQuery,
+        incoming: RowMap,
+        params: &Params,
+        ctes: &CteEnv,
+        caller: Option<&UserRecord>,
+        incoming_fks: &HashMap<String, Vec<IncomingFk>>,
+        returning_immediate: bool,
+    ) -> Result<Option<(RowMap, bool, Option<(Vec<String>, Row)>)>, HpqlError> {
         let db = session.database.clone();
         let sqlite_mode = session.sqlite_mode;
-        let (row, explicit_auto_id) =
-            self.build_put_row(&db, tbl, q, incoming, session.tx.as_mut(), sqlite_mode)?;
-        let pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
-        // A single-row upsert can be the first locking operation of a
-        // transaction (e.g. allocating an issue number). Wait before reading
-        // the counter. Never replace a snapshot containing reads or writes.
-        if q.rows.len() == 1 && q.on_conflict.is_some() {
+        let (mut row, pending_auto_cols, explicit_auto_id) =
+            Self::prepare_put_row(tbl, q, incoming)?;
+        let pk_all_present = tbl
+            .pk_column_names()
+            .into_iter()
+            .all(|name| row.contains_key(name));
+        let explicit_pk_bytes = if pk_all_present {
+            Self::encode_pk_from_row(tbl, &row)?
+        } else {
+            Vec::new()
+        };
+
+        // A single-row upsert with an explicit PK and no prior CTE/VALUES subquery reads can be
+        // the first locking operation of a transaction (e.g. allocating an issue number). Wait
+        // before reading the counter; never replace a snapshot containing reads or writes.
+        if q.rows.len() == 1
+            && q.on_conflict.is_some()
+            && q.ctes.is_empty()
+            && !q.rows[0].iter().any(|(_, e)| expr_has_subquery(e))
+            && pk_all_present
+            && pending_auto_cols.is_empty()
+        {
             let tx = session.writer()?;
             if tx.first_statement {
-                tx.lock(&db, &tbl.name, &pk_bytes)?;
+                tx.lock(&db, &tbl.name, &explicit_pk_bytes)?;
                 let table = Self::data_table_name(&db, &tbl.name);
                 if !tx
                     .data
-                    .is_current(self.storage.as_ref(), &table, &pk_bytes)?
+                    .is_current(self.storage.as_ref(), &table, &explicit_pk_bytes)?
                 {
-                    (tx.data, tx.pinned) = self.begin_watched_tx(&db)?;
+                    let was_tracking = tx.data.tracks_reads();
+                    let sp_names: Vec<String> =
+                        tx.savepoints.iter().map(|s| s.name.clone()).collect();
+                    let (mut fresh_data, fresh_pinned) = self.begin_watched_tx(&db)?;
+                    if !was_tracking {
+                        fresh_data.disable_read_tracking();
+                    }
+                    for name in &sp_names {
+                        fresh_data.savepoint_internal(name)?;
+                    }
+                    tx.data = fresh_data;
+                    tx.pinned = fresh_pinned;
                 }
             }
         }
@@ -8941,11 +9537,260 @@ impl Engine {
                 &trigger::FiredEvent::Insert,
                 None,
                 Some(&row),
+                None,
             )? == trigger::TriggerOutcome::Ignore
         {
             return Ok(None);
         }
 
+        let is_replace = q.conflict_policy == Some(ConflictPolicy::Replace)
+            || matches!(
+                q.on_conflict,
+                Some(hpql_lang::ast::OnConflict {
+                    action: ConflictAction::Replace,
+                    ..
+                })
+            );
+
+        if is_replace {
+            let conflicts = Self::find_all_conflicts(
+                session.view(self),
+                &db,
+                tbl,
+                &row,
+                pk_all_present.then_some(explicit_pk_bytes.as_slice()),
+                None,
+            )?;
+            for conflict in conflicts {
+                if let Some(oc) = &q.on_conflict
+                    && !self.conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)?
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "unique or primary key conflict on table `{}`",
+                        tbl.name
+                    )));
+                }
+                let Some(live_c) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, &conflict.pk_bytes)?
+                else {
+                    continue;
+                };
+                if session.recursive_triggers
+                    && !tbl.triggers.is_empty()
+                    && self.fire_triggers(
+                        session,
+                        tbl,
+                        hpql_core::TriggerTiming::Before,
+                        &trigger::FiredEvent::Delete,
+                        Some(&live_c),
+                        None,
+                        Some(&conflict.pk_bytes),
+                    )? == trigger::TriggerOutcome::Ignore
+                {
+                    continue;
+                }
+                let Some(live_after) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, &conflict.pk_bytes)?
+                else {
+                    continue;
+                };
+                self.delete_row_with_fk(
+                    &db,
+                    tbl,
+                    &live_after,
+                    session.writer()?,
+                    caller,
+                    incoming_fks,
+                    0,
+                )?;
+                if session.recursive_triggers && !tbl.triggers.is_empty() {
+                    let _ = self.fire_triggers(
+                        session,
+                        tbl,
+                        hpql_core::TriggerTiming::After,
+                        &trigger::FiredEvent::Delete,
+                        Some(&live_after),
+                        None,
+                        Some(&conflict.pk_bytes),
+                    )?;
+                }
+            }
+        } else if let Some(conflict) = Self::find_conflict_pk(
+            session.view(self),
+            &db,
+            tbl,
+            &row,
+            &explicit_pk_bytes,
+            None,
+        )? {
+            let Some(oc) = &q.on_conflict else {
+                if q.conflict_policy == Some(ConflictPolicy::Ignore) {
+                    return Ok(None);
+                }
+                return Err(HpqlError::Storage(format!(
+                    "unique or primary key conflict on table `{}`",
+                    tbl.name
+                )));
+            };
+            if !self.conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)? {
+                if q.conflict_policy == Some(ConflictPolicy::Ignore) {
+                    return Ok(None);
+                }
+                return Err(HpqlError::Storage(format!(
+                    "unique or primary key conflict on table `{}`",
+                    tbl.name
+                )));
+            }
+            match &oc.action {
+                ConflictAction::Nothing => return Ok(None),
+                ConflictAction::Replace => unreachable!("handled above"),
+                ConflictAction::Update(updates) => {
+                    if let Some(filter) = &oc.filter {
+                        let mut eval_row = conflict.row.clone();
+                        attach_rowid_alias(tbl, &mut eval_row);
+                        qualify_base_rows(
+                            std::slice::from_mut(&mut eval_row),
+                            &tbl.name,
+                            None,
+                            None,
+                        )?;
+                        let (bound_filter, local_params) = if expr_has_values_call(filter) {
+                            let mut lp = params.clone();
+                            let mut next_id = 0usize;
+                            let b = bind_conflict_values(filter, &row, &mut lp, &mut next_id)?;
+                            (b, Some(lp))
+                        } else {
+                            (filter.clone(), None)
+                        };
+                        let eval_params = local_params.as_ref().unwrap_or(params);
+                        let matched = if expr_has_subquery(&bound_filter) {
+                            self.eval_filter_with_ctes(
+                                session,
+                                tbl,
+                                &bound_filter,
+                                &eval_row,
+                                eval_params,
+                                !session.strict_indexes,
+                                None,
+                                ctes,
+                            )?
+                        } else {
+                            is_truthy(&eval_expr(&bound_filter, Some(&eval_row), eval_params)?)
+                        };
+                        if !matched {
+                            return Ok(None);
+                        }
+                    }
+                    let mut merged = self.apply_conflict_updates(
+                        session,
+                        tbl,
+                        (&conflict.row, &row),
+                        updates,
+                        params,
+                        ctes,
+                    )?;
+                    let updated_cols: Vec<String> =
+                        updates.iter().map(|(c, _)| c.clone()).collect();
+                    if !tbl.triggers.is_empty()
+                        && self.fire_triggers(
+                            session,
+                            tbl,
+                            hpql_core::TriggerTiming::Before,
+                            &trigger::FiredEvent::Update {
+                                updated_cols: &updated_cols,
+                            },
+                            Some(&conflict.row),
+                            Some(&merged),
+                            Some(&conflict.pk_bytes),
+                        )? == trigger::TriggerOutcome::Ignore
+                    {
+                        return Ok(None);
+                    }
+                    // Re-fetch live conflicting row after BEFORE UPDATE triggers so trigger
+                    // deletions are never resurrected and trigger edits never corrupt indexes.
+                    let Some(live_old) = Self::fetch_row_by_pk_bytes(
+                        session.view(self),
+                        &db,
+                        tbl,
+                        &conflict.pk_bytes,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if live_old != conflict.row {
+                        let mut rebased = live_old.clone();
+                        for col in &updated_cols {
+                            if let Some(v) = merged.get(col) {
+                                rebased.insert(col.clone(), v.clone());
+                            }
+                        }
+                        if tbl.has_generated_columns() {
+                            materialize_generated_columns(tbl, &mut rebased)?;
+                        }
+                        merged = rebased;
+                    }
+                    if tbl.has_check_constraints() {
+                        verify_check_constraints(tbl, &merged)?;
+                    }
+                    self.verify_foreign_keys_in_cat(
+                        session.view(self),
+                        session.pending_catalog(),
+                        &db,
+                        tbl,
+                        &merged,
+                    )?;
+                    Self::write_row_with_indexes(
+                        &db,
+                        tbl,
+                        &conflict.pk_bytes,
+                        &merged,
+                        Some(&live_old),
+                        session.writer()?,
+                    )?;
+                    self.propagate_fk_updates(
+                        &db,
+                        tbl,
+                        &live_old,
+                        &merged,
+                        session.writer()?,
+                        caller,
+                        incoming_fks,
+                        0,
+                    )?;
+                    let proj = if returning_immediate {
+                        Some(self.project_single_returning_row(
+                            session,
+                            tbl,
+                            None,
+                            &merged,
+                            &q.returning,
+                            params,
+                            !session.strict_indexes,
+                            ctes,
+                        )?)
+                    } else {
+                        None
+                    };
+                    if !tbl.triggers.is_empty() {
+                        let _ = self.fire_triggers(
+                            session,
+                            tbl,
+                            hpql_core::TriggerTiming::After,
+                            &trigger::FiredEvent::Update {
+                                updated_cols: &updated_cols,
+                            },
+                            Some(&live_old),
+                            Some(&merged),
+                            Some(&conflict.pk_bytes),
+                        )?;
+                    }
+                    return Ok(Some((merged, false, proj)));
+                }
+            }
+        }
+
+        // Fresh INSERT path: validate already-populated FK & CHECK constraints BEFORE allocating
+        // AUTO_INCREMENT / hidden rowid sequences so failed rows never burn IDs.
         self.verify_foreign_keys_in_cat(
             session.view(self),
             session.pending_catalog(),
@@ -8953,119 +9798,74 @@ impl Engine {
             tbl,
             &row,
         )?;
+        if tbl.has_check_constraints() {
+            Self::verify_ready_check_constraints(tbl, &row)?;
+        }
 
-        // Check PK / unique conflicts.
-        let existing = Self::find_conflict_pk(
-            session.view(self),
-            &session.database,
-            tbl,
-            &row,
-            &pk_bytes,
-            None,
-        )?;
-        let (final_row, old_row, final_pk_bytes, conflict_update_cols) =
-            if let Some(conflict) = existing {
-                let Some(oc) = &q.on_conflict else {
-                    return Err(HpqlError::Storage(format!(
-                        "unique or primary key conflict on table `{}`",
-                        tbl.name
-                    )));
-                };
-                if !conflict.matches_target(&oc.columns) {
-                    return Err(HpqlError::Storage(format!(
-                        "unique or primary key conflict on table `{}`",
-                        tbl.name
-                    )));
-                }
-                match &oc.action {
-                    ConflictAction::Nothing => return Ok(None),
-                    ConflictAction::Update(updates) => {
-                        if let Some(filter) = &oc.filter {
-                            let mut eval_row = conflict.row.clone();
-                            attach_rowid_alias(tbl, &mut eval_row);
-                            qualify_base_rows(
-                                std::slice::from_mut(&mut eval_row),
-                                &tbl.name,
-                                None,
-                                None,
-                            )?;
-                            let (bound_filter, local_params) = if expr_has_values_call(filter) {
-                                let mut lp = params.clone();
-                                let mut next_id = 0usize;
-                                let b = bind_conflict_values(filter, &row, &mut lp, &mut next_id)?;
-                                (b, Some(lp))
-                            } else {
-                                (filter.clone(), None)
-                            };
-                            let eval_params = local_params.as_ref().unwrap_or(params);
-                            let matched = if expr_has_subquery(&bound_filter) {
-                                self.eval_filter_with_ctes(
-                                    session,
-                                    tbl,
-                                    &bound_filter,
-                                    &eval_row,
-                                    eval_params,
-                                    !session.strict_indexes,
-                                    None,
-                                    ctes,
-                                )?
-                            } else {
-                                is_truthy(&eval_expr(&bound_filter, Some(&eval_row), eval_params)?)
-                            };
-                            if !matched {
-                                return Ok(None);
-                            }
-                        }
-                        let merged = self.apply_conflict_updates(
-                            session.view(self),
-                            session.pending_catalog(),
-                            &session.database,
-                            tbl,
-                            (&conflict.row, &row),
-                            updates,
-                            params,
-                        )?;
-                        let updated_cols: Vec<String> =
-                            updates.iter().map(|(c, _)| c.clone()).collect();
-                        if !tbl.triggers.is_empty()
-                            && self.fire_triggers(
-                                session,
-                                tbl,
-                                hpql_core::TriggerTiming::Before,
-                                &trigger::FiredEvent::Update {
-                                    updated_cols: &updated_cols,
-                                },
-                                Some(&conflict.row),
-                                Some(&merged),
-                            )? == trigger::TriggerOutcome::Ignore
-                        {
-                            return Ok(None);
-                        }
-                        (
-                            merged,
-                            Some(conflict.row),
-                            conflict.pk_bytes,
-                            Some(updated_cols),
-                        )
-                    }
-                }
+        // Allocate pending AUTO_INCREMENT / hidden rowid columns now that we know the row inserts.
+        let had_pending_auto = !pending_auto_cols.is_empty();
+        for col_idx in pending_auto_cols {
+            let col = &tbl.columns[col_idx];
+            let next_id =
+                self.next_sequence_val(&db, tbl, None, session.tx.as_mut(), sqlite_mode)?;
+            let coerced = input_value(col, Some(Value::I64(next_id)))?;
+            row.insert(col.name.clone(), coerced);
+        }
+        if had_pending_auto {
+            if tbl.has_generated_columns() {
+                materialize_generated_columns(tbl, &mut row)?;
+            }
+            if tbl.has_check_constraints() {
+                verify_check_constraints(tbl, &row)?;
+            }
+            self.verify_foreign_keys_in_cat(
+                session.view(self),
+                session.pending_catalog(),
+                &db,
+                tbl,
+                &row,
+            )?;
+        } else if tbl.has_check_constraints() {
+            verify_check_constraints(tbl, &row)?;
+        }
+
+        let final_pk_bytes = Self::encode_pk_from_row(tbl, &row)?;
+        if had_pending_auto
+            && let Some(conflict) =
+                Self::find_conflict_pk(session.view(self), &db, tbl, &row, &final_pk_bytes, None)?
+        {
+            if is_replace {
+                self.delete_row_with_fk(
+                    &db,
+                    tbl,
+                    &conflict.row,
+                    session.writer()?,
+                    caller,
+                    incoming_fks,
+                    0,
+                )?;
             } else {
-                // If an expired TTL row physically exists at `pk_bytes`, pass it as `old_row`
-                // so `write_row_with_indexes` atomically purges its stale secondary indexes.
-                let expired_old = if tbl.ttl_column.is_some() {
-                    Self::fetch_raw_row_by_pk_bytes(session.view(self), &db, tbl, &pk_bytes)?
-                } else {
-                    None
-                };
-                (row, expired_old, pk_bytes, None)
-            };
+                return Err(HpqlError::Storage(format!(
+                    "unique or primary key conflict on table `{}`",
+                    tbl.name
+                )));
+            }
+        }
+
+        // If an expired TTL row physically exists at `final_pk_bytes`, pass it as `old_row`
+        // so `write_row_with_indexes` atomically purges its stale secondary indexes.
+        let expired_old = if tbl.ttl_column.is_some() {
+            Self::fetch_raw_row_by_pk_bytes(session.view(self), &db, tbl, &final_pk_bytes)?
+        } else {
+            None
+        };
 
         Self::write_row_with_indexes(
             &db,
             tbl,
             &final_pk_bytes,
-            &final_row,
-            old_row.as_ref(),
+            &row,
+            expired_old.as_ref(),
             session.writer()?,
         )?;
         if let Some(id) = explicit_auto_id {
@@ -9079,52 +9879,91 @@ impl Engine {
             }
             let entry = tx
                 .sequence_advances
-                .entry((db, tbl.name.clone()))
+                .entry((db.clone(), tbl.name.clone()))
                 .or_insert(id);
             *entry = (*entry).max(id);
         }
 
-        if let Some(updated_cols) = conflict_update_cols {
-            let _ = self.fire_triggers(
+        let proj = if returning_immediate {
+            Some(self.project_single_returning_row(
                 session,
                 tbl,
-                hpql_core::TriggerTiming::After,
-                &trigger::FiredEvent::Update {
-                    updated_cols: &updated_cols,
-                },
-                old_row.as_ref(),
-                Some(&final_row),
-            )?;
+                None,
+                &row,
+                &q.returning,
+                params,
+                !session.strict_indexes,
+                ctes,
+            )?)
         } else {
+            None
+        };
+        if !tbl.triggers.is_empty() {
             let _ = self.fire_triggers(
                 session,
                 tbl,
                 hpql_core::TriggerTiming::After,
                 &trigger::FiredEvent::Insert,
                 None,
-                Some(&final_row),
+                Some(&row),
+                Some(&final_pk_bytes),
             )?;
         }
 
-        Ok(Some(final_row))
+        Ok(Some((row, true, proj)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conflict_matches_on_conflict(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        conflict: &ConflictMatch,
+        oc: &hpql_lang::ast::OnConflict,
+        params: &Params,
+        ctes: &CteEnv,
+    ) -> Result<bool, HpqlError> {
+        if !conflict.matches_target(&oc.columns) {
+            return Ok(false);
+        }
+        let Some(tw) = &oc.target_where else {
+            return Ok(true);
+        };
+        let mut eval_row = conflict.row.clone();
+        attach_rowid_alias(tbl, &mut eval_row);
+        qualify_base_rows(std::slice::from_mut(&mut eval_row), &tbl.name, None, None)?;
+        if expr_has_subquery(tw) {
+            self.eval_filter_with_ctes(
+                session,
+                tbl,
+                tw,
+                &eval_row,
+                params,
+                !session.strict_indexes,
+                None,
+                ctes,
+            )
+        } else {
+            Ok(is_truthy(&eval_expr(tw, Some(&eval_row), params)?))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_conflict_updates(
         &self,
-        view: &dyn ReadView,
-        cat_override: Option<&Catalog>,
-        db: &str,
+        session: &Session,
         tbl: &TableDef,
         (old, incoming): (&RowMap, &RowMap),
         updates: &[(String, Expr)],
         params: &Params,
+        ctes: &CteEnv,
     ) -> Result<RowMap, HpqlError> {
         let mut eval_old = old.clone();
         if tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some() {
             attach_rowid_alias(tbl, &mut eval_old);
         }
         qualify_base_rows(std::slice::from_mut(&mut eval_old), &tbl.name, None, None)?;
+        let allow_scan = !session.strict_indexes;
         let mut merged = old.clone();
         for (col_name, expr) in updates {
             // Standard SQL / SQLite evaluate all DO UPDATE SET RHS expressions against the
@@ -9139,17 +9978,37 @@ impl Engine {
                 && let [Expr::Col(col)] = args.as_slice()
                 && col.qualifier.is_none()
             {
-                incoming
-                    .get(&col.name)
-                    .ok_or_else(|| {
-                        HpqlError::Storage(format!("unknown incoming column `{}`", col.name))
-                    })?
-                    .clone()
+                match incoming.get(&col.name) {
+                    Some(v) => v.clone(),
+                    None if tbl.columns.iter().any(|c| c.name == col.name) => Value::Null,
+                    None => {
+                        return Err(HpqlError::Storage(format!(
+                            "unknown incoming column `{}`",
+                            col.name
+                        )));
+                    }
+                }
             } else if expr_has_values_call(expr) {
                 let mut local_params = params.clone();
                 let mut next_id = 0usize;
                 let bound = bind_conflict_values(expr, incoming, &mut local_params, &mut next_id)?;
-                eval_expr(&bound, Some(&eval_old), &local_params)?
+                if expr_has_subquery(&bound) {
+                    self.eval_expr_with_subquery_and_ctes(
+                        session,
+                        &bound,
+                        &eval_old,
+                        &local_params,
+                        allow_scan,
+                        None,
+                        ctes,
+                    )?
+                } else {
+                    eval_expr(&bound, Some(&eval_old), &local_params)?
+                }
+            } else if expr_has_subquery(expr) {
+                self.eval_expr_with_subquery_and_ctes(
+                    session, expr, &eval_old, params, allow_scan, None, ctes,
+                )?
             } else {
                 eval_expr(expr, Some(&eval_old), params)?
             };
@@ -9175,10 +10034,6 @@ impl Engine {
         if tbl.has_generated_columns() {
             materialize_generated_columns(tbl, &mut merged)?;
         }
-        if tbl.has_check_constraints() {
-            verify_check_constraints(tbl, &merged)?;
-        }
-        self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &merged)?;
         Ok(merged)
     }
 
@@ -9250,6 +10105,13 @@ impl Engine {
                 && let Some(val) = row.get(&col.name)
                 && !matches!(val, Value::Null)
             {
+                if fk.target_table == tbl.name
+                    && row
+                        .get(&fk.target_column)
+                        .is_some_and(|self_val| values_equal(self_val, val))
+                {
+                    continue;
+                }
                 let parent_tbl = self.get_table_in_cat(cat_override, db, &fk.target_table)?;
                 let parent_pk = Self::pk_col(&parent_tbl)?;
                 let exists = if !parent_tbl.is_composite_pk() && parent_pk.name == fk.target_column
@@ -9275,6 +10137,66 @@ impl Engine {
         Ok(())
     }
 
+    fn find_all_conflicts(
+        view: &dyn ReadView,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        pk_bytes: Option<&[u8]>,
+        exclude_pk: Option<&[u8]>,
+    ) -> Result<Vec<ConflictMatch>, HpqlError> {
+        let mut out = Vec::new();
+        let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
+        if let Some(pk) = pk_bytes
+            && exclude_pk != Some(pk)
+            && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, pk)?
+        {
+            seen_pks.insert(pk.to_vec());
+            out.push(ConflictMatch {
+                pk_bytes: pk.to_vec(),
+                row: existing,
+                columns: tbl
+                    .pk_column_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        }
+        for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+            if !Self::index_matches_row_map(&idx, row)? {
+                continue;
+            }
+            let new_key_vals = Self::eval_index_key_values(&idx, row)?;
+            if new_key_vals.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            let prefix = Self::encode_index_key(&idx, row, &[])?;
+            let name = Self::idx_table_name(db, &tbl.name, &idx.name);
+            for (_, existing_raw_val) in view.scan_prefix(&name, &prefix)? {
+                let existing_pk = hpql_storage::index_value_pk(&existing_raw_val);
+                if exclude_pk == Some(existing_pk) || seen_pks.contains(existing_pk) {
+                    continue;
+                }
+                if let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, existing_pk)? {
+                    let existing_key_vals = Self::eval_index_key_values(&idx, &existing)?;
+                    if new_key_vals
+                        .iter()
+                        .zip(&existing_key_vals)
+                        .all(|(a, b)| values_equal(a, b))
+                    {
+                        seen_pks.insert(existing_pk.to_vec());
+                        out.push(ConflictMatch {
+                            pk_bytes: existing_pk.to_vec(),
+                            row: existing,
+                            columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn find_conflict_pk(
         view: &dyn ReadView,
         db: &str,
@@ -9296,6 +10218,7 @@ impl Engine {
         changed_cols: Option<&HashSet<&str>>,
     ) -> Result<Option<ConflictMatch>, HpqlError> {
         if old.is_none()
+            && !pk_bytes.is_empty()
             && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, pk_bytes)?
         {
             return Ok(Some(ConflictMatch {
@@ -9446,7 +10369,6 @@ impl Engine {
         false
     }
 
-    #[allow(clippy::too_many_lines)]
     fn write_row_with_indexes(
         db: &str,
         tbl: &TableDef,
@@ -9454,6 +10376,19 @@ impl Engine {
         new_row: &RowMap,
         old_row: Option<&RowMap>,
         tx: &mut ActiveTx,
+    ) -> Result<(), HpqlError> {
+        Self::write_row_with_indexes_opts(db, tbl, pk_bytes, new_row, old_row, tx, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn write_row_with_indexes_opts(
+        db: &str,
+        tbl: &TableDef,
+        pk_bytes: &[u8],
+        new_row: &RowMap,
+        old_row: Option<&RowMap>,
+        tx: &mut ActiveTx,
+        check_unique: bool,
     ) -> Result<(), HpqlError> {
         let changed_cols: Option<HashSet<&str>> = old_row.map(|old| {
             tbl.columns
@@ -9468,16 +10403,17 @@ impl Engine {
                     "changing a primary key is unsupported".into(),
                 ));
             }
-            if Self::find_conflict_pk_with_changed(
-                &tx.data,
-                db,
-                tbl,
-                new_row,
-                pk_bytes,
-                old_row,
-                changed_cols.as_ref(),
-            )?
-            .is_some()
+            if check_unique
+                && Self::find_conflict_pk_with_changed(
+                    &tx.data,
+                    db,
+                    tbl,
+                    new_row,
+                    pk_bytes,
+                    old_row,
+                    changed_cols.as_ref(),
+                )?
+                .is_some()
             {
                 return Err(HpqlError::Storage(format!(
                     "unique key conflict on table `{}`",
@@ -12681,8 +13617,7 @@ impl Engine {
         filter: Option<&Expr>,
         params: &Params,
     ) -> Result<Option<bool>, HpqlError> {
-        let (_, child_rows) =
-            self.resolve_fk_children(session.view(self), &session.database, tbl, row, relation)?;
+        let (_, child_rows) = self.resolve_fk_children(session, tbl, row, relation)?;
         for child in &child_rows {
             let ok = match filter {
                 Some(f) => is_truthy(&eval_expr(f, Some(child), params)?),
@@ -12733,7 +13668,7 @@ impl Engine {
             .is_some_and(|c| c.correlated.contains(&key));
         let cacheable = !known_correlated
             && cache.is_some()
-            && subquery::is_uncorrelated(self, &session.database, plan, ctes);
+            && subquery::is_uncorrelated(self, session, plan, ctes);
         if !cacheable
             && !known_correlated
             && let Some(c) = cache.as_deref_mut()
@@ -12831,7 +13766,7 @@ impl Engine {
             .is_some_and(|c| c.correlated.contains(&key));
         let cacheable = !known_correlated
             && cache.is_some()
-            && subquery::is_uncorrelated(self, &session.database, subquery, ctes);
+            && subquery::is_uncorrelated(self, session, subquery, ctes);
         if !cacheable
             && !known_correlated
             && let Some(c) = cache.as_deref_mut()
@@ -13103,7 +14038,7 @@ impl Engine {
                     .is_some_and(|c| c.correlated.contains(&key));
                 let cacheable = !known_correlated
                     && cache.is_some()
-                    && subquery::is_uncorrelated(self, &session.database, sub, ctes);
+                    && subquery::is_uncorrelated(self, session, sub, ctes);
                 if !cacheable
                     && !known_correlated
                     && let Some(c) = cache.as_deref_mut()
@@ -13147,13 +14082,27 @@ impl Engine {
 
     fn resolve_fk_children(
         &self,
-        view: &dyn ReadView,
-        db: &str,
+        session: &Session,
         parent_tbl: &TableDef,
         parent_row: &RowMap,
         relation: &str,
     ) -> Result<(Arc<TableDef>, Vec<RowMap>), HpqlError> {
-        let (target, column, value) = {
+        let db = &session.database;
+        let (target, column, value) = if let Some(pcat) = session.pending_catalog() {
+            let link = pcat
+                .relation(db, &parent_tbl.name, relation)
+                .ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "unknown relation `{relation}` on `{}`",
+                        parent_tbl.name
+                    ))
+                })?;
+            (
+                link.target.to_owned(),
+                link.target_column.to_owned(),
+                parent_row.get(link.source_column),
+            )
+        } else {
             let cat = self
                 .catalog
                 .read()
@@ -13172,10 +14121,10 @@ impl Engine {
                 parent_row.get(link.source_column),
             )
         };
-        let table = self.get_table(db, &target)?;
+        let table = self.session_table(session, db, &target)?;
         let rows = match value {
             None | Some(Value::Null) => Vec::new(),
-            Some(v) => join::children(view, db, &table, &column, v)?
+            Some(v) => join::children(session.view(self), db, &table, &column, v)?
                 .into_iter()
                 .filter(|r| r.get(&column).is_some_and(|other| values_equal(other, v)))
                 .collect(),
@@ -13338,7 +14287,21 @@ impl Engine {
         params: &Params,
     ) -> Result<PrefetchedNested, HpqlError> {
         let db = &session.database;
-        let (target, target_col, source_col) = {
+        let (target, target_col, source_col) = if let Some(pcat) = session.pending_catalog() {
+            let link = pcat
+                .relation(db, &parent_tbl.name, &nested.relation)
+                .ok_or_else(|| {
+                    HpqlError::Storage(format!(
+                        "unknown relation `{}` on `{}`",
+                        nested.relation, parent_tbl.name
+                    ))
+                })?;
+            (
+                link.target.to_owned(),
+                link.target_column.to_owned(),
+                link.source_column.to_owned(),
+            )
+        } else {
             let cat = self
                 .catalog
                 .read()
@@ -13357,7 +14320,7 @@ impl Engine {
                 link.source_column.to_owned(),
             )
         };
-        let child_tbl = self.get_table(db, &target)?;
+        let child_tbl = self.session_table(session, db, &target)?;
         let parent_vals: Vec<&Value> = parent_rows
             .iter()
             .filter_map(|r| r.get(&source_col))
@@ -13399,13 +14362,8 @@ impl Engine {
         nested: &NestedSelect,
         params: &Params,
     ) -> Result<Vec<Row>, HpqlError> {
-        let (child_tbl, children) = self.resolve_fk_children(
-            session.view(self),
-            &session.database,
-            parent_tbl,
-            parent_row,
-            &nested.relation,
-        )?;
+        let (child_tbl, children) =
+            self.resolve_fk_children(session, parent_tbl, parent_row, &nested.relation)?;
         self.finish_nested(session, &child_tbl, children, nested, params, false)
     }
 
@@ -13452,6 +14410,45 @@ impl Engine {
 
     // --- UPDATE ---
 
+    fn verify_unique_indexes_for_row(
+        view: &dyn ReadView,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        pk_bytes: &[u8],
+    ) -> Result<(), HpqlError> {
+        for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
+            if !Self::index_matches_row_map(&idx, row)? {
+                continue;
+            }
+            let new_key_vals = Self::eval_index_key_values(&idx, row)?;
+            if new_key_vals.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            let prefix = Self::encode_index_key(&idx, row, &[])?;
+            let name = Self::idx_table_name(db, &tbl.name, &idx.name);
+            for (_, existing_raw_val) in view.scan_prefix(&name, &prefix)? {
+                let existing_pk = hpql_storage::index_value_pk(&existing_raw_val);
+                if existing_pk != pk_bytes
+                    && let Some(existing) = Self::fetch_row_by_pk_bytes(view, db, tbl, existing_pk)?
+                {
+                    let existing_key_vals = Self::eval_index_key_values(&idx, &existing)?;
+                    if new_key_vals
+                        .iter()
+                        .zip(&existing_key_vals)
+                        .all(|(a, b)| values_equal(a, b))
+                    {
+                        return Err(HpqlError::Storage(format!(
+                            "unique key conflict on table `{}`",
+                            tbl.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn exec_update(
         &self,
@@ -13459,7 +14456,7 @@ impl Engine {
         q: &UpdateQuery,
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
-        type PlannedUpdate = (RowMap, Option<(RowMap, Option<i64>)>);
+        type PlannedUpdate = (RowMap, Option<(Vec<(String, Value)>, Option<i64>)>);
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let _ = Self::pk_cols(&tbl)?;
         let ctes = if q.ctes.is_empty() {
@@ -13517,6 +14514,7 @@ impl Engine {
         }
         if q.ctes.is_empty()
             && q.alias.is_none()
+            && q.conflict_policy.is_none()
             && !session.has_pending_catalog()
             && let Some(fast) = self.try_exec_fast_update(session, &tbl, q, &plan, params)?
         {
@@ -13525,6 +14523,8 @@ impl Engine {
         let candidates = self.fetch_candidates(session, &tbl, &plan, None, true, params)?;
 
         let mut updated_rows = Vec::new();
+        let mut immediate_cols: Option<Vec<String>> = None;
+        let mut immediate_rows: Vec<Row> = Vec::new();
         let mut last_insert_id = None;
         let mut affected = 0;
         let caller = self.session_user_snapshot(session)?;
@@ -13604,88 +14604,269 @@ impl Engine {
             kept
         };
 
-        // Pre-compute SET assignments when any assignment contains a subquery so self-referencing
-        // SET subqueries also observe the pre-mutation snapshot.
+        // Pre-compute SET assignment values when any assignment contains a subquery so
+        // self-referencing SET subqueries observe the pre-mutation snapshot (Halloween-safe),
+        // while deferring CHECK constraints and allowing rebasing onto live trigger/FK edits.
         let updates_iter: Vec<PlannedUpdate> = if assign_has_subq {
             let mut planned = Vec::with_capacity(matched_rows.len());
             for old in matched_rows {
-                let (new_row, assigned_id) =
-                    self.apply_update_assignments(session, &tbl, &old, q, params, &ctes)?;
-                planned.push((old, Some((new_row, assigned_id))));
+                let (_, assigned_pairs, assigned_id) =
+                    self.compute_update_assignments(session, &tbl, &old, q, params, &ctes)?;
+                planned.push((old, Some((assigned_pairs, assigned_id))));
             }
             planned
         } else {
             matched_rows.into_iter().map(|old| (old, None)).collect()
         };
 
-        for (old, precomputed) in updates_iter {
-            let pk_bytes = Self::encode_pk_from_row(&tbl, &old)?;
-            let (new_row, assigned_id) = match precomputed {
-                Some(pair) => pair,
-                None => self.apply_update_assignments(session, &tbl, &old, q, params, &ctes)?,
-            };
-            let updated_cols: Vec<String> = if tbl.triggers.is_empty() {
-                Vec::new()
+        let db = session.database.clone();
+        let has_unique = Self::all_indexes(&tbl).iter().any(|i| i.unique);
+        let defer_unique = updates_iter.len() > 1
+            && has_unique
+            && matches!(
+                q.conflict_policy,
+                None | Some(ConflictPolicy::Abort | ConflictPolicy::Rollback)
+            );
+        let mut deferred_unique_pks: Vec<Vec<u8>> = Vec::new();
+        let updated_cols: Vec<String> = q.assignments.iter().map(|(c, _)| c.clone()).collect();
+        let returning_immediate = !q.returning.is_empty()
+            && (!tbl.triggers.is_empty()
+                || q.returning.iter().any(
+                    |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+                ));
+
+        for (orig_old, precomputed) in updates_iter {
+            let pk_bytes = Self::encode_pk_from_row(&tbl, &orig_old)?;
+            let row_sp = if q.conflict_policy == Some(ConflictPolicy::Ignore) {
+                let name = format!("__hpql_upd_ign_{}", session.internal_sp_seq);
+                session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+                self.savepoint_internal_tx_session(session, &name)?;
+                Some(name)
             } else {
-                q.assignments.iter().map(|(c, _)| c.clone()).collect()
+                None
             };
-            if !tbl.triggers.is_empty()
-                && self.fire_triggers(
-                    session,
+            let step_res: Result<bool, HpqlError> = (|| {
+                // Re-fetch live row in case an earlier row's trigger or self-referencing FK
+                // cascade already deleted or modified it.
+                let Some(current_old) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                else {
+                    return Ok(false);
+                };
+                let (mut new_row, assigned_id) = if let Some((pairs, aid)) = precomputed {
+                    let mut nr = current_old.clone();
+                    for (col, val) in pairs {
+                        nr.insert(col, val);
+                    }
+                    if tbl.has_generated_columns() {
+                        materialize_generated_columns(&tbl, &mut nr)?;
+                    }
+                    (nr, aid)
+                } else {
+                    let (nr, _, aid) = self.compute_update_assignments(
+                        session,
+                        &tbl,
+                        &current_old,
+                        q,
+                        params,
+                        &ctes,
+                    )?;
+                    (nr, aid)
+                };
+                if !tbl.triggers.is_empty()
+                    && self.fire_triggers(
+                        session,
+                        &tbl,
+                        hpql_core::TriggerTiming::Before,
+                        &trigger::FiredEvent::Update {
+                            updated_cols: &updated_cols,
+                        },
+                        Some(&current_old),
+                        Some(&new_row),
+                        Some(&pk_bytes),
+                    )? == trigger::TriggerOutcome::Ignore
+                {
+                    return Ok(false);
+                }
+                // Re-fetch live row AFTER BEFORE UPDATE triggers: never resurrect deleted rows
+                // and never diff indexes against stale pre-trigger column values.
+                let Some(live_old) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                else {
+                    return Ok(false);
+                };
+                if live_old != current_old {
+                    let mut rebased = live_old.clone();
+                    for col in &updated_cols {
+                        if let Some(v) = new_row.get(col) {
+                            rebased.insert(col.clone(), v.clone());
+                        }
+                    }
+                    if tbl.has_generated_columns() {
+                        materialize_generated_columns(&tbl, &mut rebased)?;
+                    }
+                    new_row = rebased;
+                }
+                if tbl.has_check_constraints() {
+                    verify_check_constraints(&tbl, &new_row)?;
+                }
+                self.verify_foreign_keys_in_cat(
+                    session.view(self),
+                    session.pending_catalog(),
+                    &db,
                     &tbl,
-                    hpql_core::TriggerTiming::Before,
-                    &trigger::FiredEvent::Update {
-                        updated_cols: &updated_cols,
-                    },
-                    Some(&old),
-                    Some(&new_row),
-                )? == trigger::TriggerOutcome::Ignore
-            {
-                continue;
-            }
-            last_insert_id = assigned_id.or(last_insert_id);
-            self.verify_foreign_keys_in_cat(
-                session.view(self),
-                session.pending_catalog(),
-                &session.database,
-                &tbl,
-                &new_row,
-            )?;
-            let db = session.database.clone();
-            Self::write_row_with_indexes(
-                &db,
-                &tbl,
-                &pk_bytes,
-                &new_row,
-                Some(&old),
-                session.writer()?,
-            )?;
-            Self::propagate_fk_updates(
-                &db,
-                &tbl,
-                &old,
-                &new_row,
-                session.writer()?,
-                caller.as_ref(),
-                &incoming_fks,
-                0,
-            )?;
-            if !tbl.triggers.is_empty() {
-                let _ = self.fire_triggers(
-                    session,
-                    &tbl,
-                    hpql_core::TriggerTiming::After,
-                    &trigger::FiredEvent::Update {
-                        updated_cols: &updated_cols,
-                    },
-                    Some(&old),
-                    Some(&new_row),
+                    &new_row,
                 )?;
+                if q.conflict_policy == Some(ConflictPolicy::Replace) {
+                    let conflicts = Self::find_all_conflicts(
+                        session.view(self),
+                        &db,
+                        &tbl,
+                        &new_row,
+                        None,
+                        Some(&pk_bytes),
+                    )?;
+                    for conflict in conflicts {
+                        let Some(live_c) = Self::fetch_row_by_pk_bytes(
+                            session.view(self),
+                            &db,
+                            &tbl,
+                            &conflict.pk_bytes,
+                        )?
+                        else {
+                            continue;
+                        };
+                        if session.recursive_triggers
+                            && !tbl.triggers.is_empty()
+                            && self.fire_triggers(
+                                session,
+                                &tbl,
+                                hpql_core::TriggerTiming::Before,
+                                &trigger::FiredEvent::Delete,
+                                Some(&live_c),
+                                None,
+                                Some(&conflict.pk_bytes),
+                            )? == trigger::TriggerOutcome::Ignore
+                        {
+                            continue;
+                        }
+                        let Some(live_after) = Self::fetch_row_by_pk_bytes(
+                            session.view(self),
+                            &db,
+                            &tbl,
+                            &conflict.pk_bytes,
+                        )?
+                        else {
+                            continue;
+                        };
+                        self.delete_row_with_fk(
+                            &db,
+                            &tbl,
+                            &live_after,
+                            session.writer()?,
+                            caller.as_ref(),
+                            &incoming_fks,
+                            0,
+                        )?;
+                        if session.recursive_triggers && !tbl.triggers.is_empty() {
+                            let _ = self.fire_triggers(
+                                session,
+                                &tbl,
+                                hpql_core::TriggerTiming::After,
+                                &trigger::FiredEvent::Delete,
+                                Some(&live_after),
+                                None,
+                                Some(&conflict.pk_bytes),
+                            )?;
+                        }
+                    }
+                }
+                Self::write_row_with_indexes_opts(
+                    &db,
+                    &tbl,
+                    &pk_bytes,
+                    &new_row,
+                    Some(&live_old),
+                    session.writer()?,
+                    !defer_unique,
+                )?;
+                if defer_unique {
+                    deferred_unique_pks.push(pk_bytes.clone());
+                }
+                self.propagate_fk_updates(
+                    &db,
+                    &tbl,
+                    &live_old,
+                    &new_row,
+                    session.writer()?,
+                    caller.as_ref(),
+                    &incoming_fks,
+                    0,
+                )?;
+                last_insert_id = assigned_id.or(last_insert_id);
+                if returning_immediate {
+                    let (cols, prow) = self.project_single_returning_row(
+                        session,
+                        &tbl,
+                        q.alias.as_deref(),
+                        &new_row,
+                        &q.returning,
+                        params,
+                        q.allow_scan || !session.strict_indexes,
+                        &ctes,
+                    )?;
+                    if immediate_cols.is_none() {
+                        immediate_cols = Some(cols);
+                    }
+                    immediate_rows.push(prow);
+                } else if !q.returning.is_empty() {
+                    charge(row_bytes(&new_row), 1)?;
+                    updated_rows.push(new_row.clone());
+                }
+                if !tbl.triggers.is_empty() {
+                    let _ = self.fire_triggers(
+                        session,
+                        &tbl,
+                        hpql_core::TriggerTiming::After,
+                        &trigger::FiredEvent::Update {
+                            updated_cols: &updated_cols,
+                        },
+                        Some(&live_old),
+                        Some(&new_row),
+                        Some(&pk_bytes),
+                    )?;
+                }
+                affected += 1;
+                Ok(true)
+            })();
+            match step_res {
+                Ok(_) => {
+                    if let Some(sp) = row_sp {
+                        let _ = self.release_savepoint_tx_session(session, &sp);
+                    }
+                }
+                Err(e) if row_sp.is_some() && Self::is_constraint_error(&e) => {
+                    if let Some(sp) = row_sp {
+                        let _ = self.rollback_to_savepoint_tx_session(session, &sp);
+                        let _ = self.release_savepoint_tx_session(session, &sp);
+                    }
+                }
+                Err(e) => {
+                    if let Some(sp) = row_sp {
+                        let _ = self.release_savepoint_tx_session(session, &sp);
+                    }
+                    return Err(Self::apply_conflict_policy_err(q.conflict_policy, e));
+                }
             }
-            affected += 1;
-            if !q.returning.is_empty() {
-                charge(row_bytes(&new_row), 1)?;
-                updated_rows.push(new_row);
+        }
+
+        if defer_unique {
+            let view = session.view(self);
+            for pk in &deferred_unique_pks {
+                if let Some(live) = Self::fetch_row_by_pk_bytes(view, &db, &tbl, pk)? {
+                    Self::verify_unique_indexes_for_row(view, &db, &tbl, &live, pk)
+                        .map_err(|e| Self::apply_conflict_policy_err(q.conflict_policy, e))?;
+                }
             }
         }
 
@@ -13693,6 +14874,14 @@ impl Engine {
             Ok(QueryResult::Rows {
                 columns: Vec::new(),
                 rows: Vec::new(),
+                next_cursor: None,
+                affected,
+                last_insert_id,
+            })
+        } else if returning_immediate {
+            Ok(QueryResult::Rows {
+                columns: immediate_cols.unwrap_or_default(),
+                rows: immediate_rows,
                 next_cursor: None,
                 affected,
                 last_insert_id,
@@ -13732,7 +14921,8 @@ impl Engine {
         }
     }
 
-    fn apply_update_assignments(
+    #[allow(clippy::type_complexity)]
+    fn compute_update_assignments(
         &self,
         session: &Session,
         tbl: &TableDef,
@@ -13740,7 +14930,7 @@ impl Engine {
         q: &UpdateQuery,
         params: &Params,
         ctes: &CteEnv,
-    ) -> Result<(RowMap, Option<i64>), HpqlError> {
+    ) -> Result<(RowMap, Vec<(String, Value)>, Option<i64>), HpqlError> {
         let need_int_pk_rowid =
             tbl.hidden_rowid_col().is_none() && tbl.rowid_column_name().is_some();
         let any_subq = q.assignments.iter().any(|(_, e)| expr_has_subquery(e));
@@ -13763,6 +14953,7 @@ impl Engine {
         let eval_old = eval_old_owned.as_ref().unwrap_or(old);
 
         let mut new_row = old.clone();
+        let mut assigned_pairs = Vec::with_capacity(q.assignments.len());
         let mut last_insert_id = None;
         for (col_name, expr) in &q.assignments {
             let col_def = tbl
@@ -13818,15 +15009,13 @@ impl Engine {
                 eval_expr(expr, Some(eval_old), params)?
             };
             let coerced = coerce_value(val, &col_def.col_type, col_def.nullable, &col_def.name)?;
+            assigned_pairs.push((col_name.clone(), coerced.clone()));
             new_row.insert(col_name.clone(), coerced);
         }
         if tbl.has_generated_columns() {
             materialize_generated_columns(tbl, &mut new_row)?;
         }
-        if tbl.has_check_constraints() {
-            verify_check_constraints(tbl, &new_row)?;
-        }
-        Ok((new_row, last_insert_id))
+        Ok((new_row, assigned_pairs, last_insert_id))
     }
 
     fn index_affected_by_cols(idx: &ResolvedPositionalIndex, set_cols: &[usize]) -> bool {
@@ -13874,6 +15063,7 @@ impl Engine {
         params: &Params,
     ) -> Result<Option<QueryResult>, HpqlError> {
         if !crate::opt::fast_read_enabled()
+            || q.conflict_policy.is_some()
             || !q.returning.is_empty()
             || !q.ctes.is_empty()
             || tbl.ttl_column.is_some()
@@ -13965,6 +15155,8 @@ impl Engine {
         let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
         let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
             affected_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> =
+            affected_indexes.iter().map(|_| Vec::new()).collect();
         let mut fts_scratch = fts::FtsDocScratch::default();
         let mut pks_to_lock: Vec<Vec<u8>> = Vec::new();
         let mut val_buf: Vec<u8> = Vec::with_capacity(256);
@@ -14025,14 +15217,13 @@ impl Engine {
                         let key_changed = !old_matched || old_key_buf != new_key_buf;
                         if idx.unique && !new_has_null && key_changed {
                             let new_prefix = &new_key_buf[..new_prefix_len];
-                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec())
-                                || view.prefix_exists(&idx.table, new_prefix)?
-                            {
+                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec()) {
                                 return Err(HpqlError::Storage(format!(
                                     "unique constraint violation on `{}`",
                                     idx.table
                                 )));
                             }
+                            touched_unique_prefixes[i_pos].push(new_prefix.to_vec());
                         }
                     }
 
@@ -14116,9 +15307,21 @@ impl Engine {
             let tx = session.writer()?;
             tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
             tx.data.stage_table(data_table, data_ops)?;
-            for (idx, ops) in affected_indexes.into_iter().zip(idx_ops) {
+            for ((idx, ops), prefixes) in affected_indexes
+                .into_iter()
+                .zip(idx_ops)
+                .zip(touched_unique_prefixes)
+            {
+                let idx_table = idx.table;
                 if !ops.is_empty() {
-                    tx.data.stage_table(idx.table, ops)?;
+                    tx.data.stage_table(idx_table.clone(), ops)?;
+                }
+                for prefix in prefixes {
+                    if tx.data.count_prefix(&idx_table, &prefix)? > 1 {
+                        return Err(HpqlError::Storage(format!(
+                            "unique constraint violation on `{idx_table}`"
+                        )));
+                    }
                 }
             }
             for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
@@ -14153,8 +15356,54 @@ impl Engine {
         if set_cols.is_empty() || updates.is_empty() {
             return Ok(0);
         }
+        if let Some(tx) = session.tx.as_ref()
+            && tx.failed
+        {
+            return Err(HpqlError::TransactionState(
+                "failed transaction rolled back",
+            ));
+        }
+        let sp = if session.in_transaction() {
+            let name = format!("__hpql_bulk_upd_{}", session.internal_sp_seq);
+            session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+            self.savepoint_internal_tx_session(session, &name)?;
+            Some(name)
+        } else {
+            None
+        };
+        let res = self.bulk_update_by_pk_inner(session, table, set_cols, updates);
+        match res {
+            Ok(n) => {
+                if let Some(sp_name) = sp {
+                    self.release_savepoint_tx_session(session, &sp_name)?;
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                if let Some(sp_name) = sp {
+                    let _ = self.rollback_to_savepoint_tx_session(session, &sp_name);
+                    let _ = self.release_savepoint_tx_session(session, &sp_name);
+                    if let Some(tx) = session.tx.as_mut()
+                        && (!session.sqlite_mode || matches!(e, HpqlError::TransactionConflict))
+                    {
+                        tx.failed = true;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn bulk_update_by_pk_inner(
+        &self,
+        session: &mut Session,
+        table: &str,
+        set_cols: &[&str],
+        updates: Vec<(Value, Vec<Value>)>,
+    ) -> Result<usize, HpqlError> {
         let db = session.database.clone();
-        let tbl = self.get_table(&db, table)?;
+        let tbl = self.session_table(session, &db, table)?;
         let pk_idx = tbl
             .columns
             .iter()
@@ -14176,6 +15425,12 @@ impl Engine {
                     "bulk_update_by_pk cannot modify the primary key column".into(),
                 ));
             }
+            if tbl.columns[col_idx].is_generated() {
+                return Err(HpqlError::Storage(format!(
+                    "cannot update generated column `{}.{col_name}`",
+                    tbl.name
+                )));
+            }
             if set_col_indices.contains(&col_idx) {
                 return Err(HpqlError::Storage(format!(
                     "duplicate column `{col_name}` in bulk_update_by_pk"
@@ -14184,19 +15439,33 @@ impl Engine {
             set_col_indices.push(col_idx);
         }
 
+        let incoming_fks = if self.any_foreign_keys.load(Ordering::Acquire)
+            || session.has_pending_catalog()
+        {
+            self.incoming_fks_map_for_session(session, &db)?
+        } else {
+            HashMap::new()
+        };
+
         let needs_fallback = tbl.ttl_column.is_some()
+            || tbl.is_composite_pk()
             || !tbl.vector_indexes.is_empty()
-            || (self.any_foreign_keys.load(Ordering::Acquire)
-                && (tbl.columns.iter().any(|c| c.foreign_key.is_some())
-                    || self.has_incoming_fk(&db, &tbl.name)?))
+            || !tbl.triggers.is_empty()
+            || tbl.has_generated_columns()
+            || tbl.has_check_constraints()
+            || session.has_pending_catalog()
+            || tbl.columns.iter().any(|c| c.foreign_key.is_some())
+            || incoming_fks.contains_key(&tbl.name)
             || self.live_hub.has_subscribers_for(&db, &tbl.name)
             || (self.any_change_tracked.load(Ordering::Acquire)
                 && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?);
 
         if needs_fallback {
             let caller = self.session_user_snapshot(session)?;
-            let incoming_fks = self.incoming_fks_map(&db)?;
-            let data_table = Self::data_table_name(&db, &tbl.name);
+            let updated_cols: Vec<String> = set_cols.iter().map(|s| (*s).to_owned()).collect();
+            let has_unique = Self::all_indexes(&tbl).iter().any(|i| i.unique);
+            let defer_unique = updates.len() > 1 && has_unique;
+            let mut deferred_unique_pks: Vec<Vec<u8>> = Vec::new();
             let mut affected_count = 0usize;
             for (pk_val, vals) in updates {
                 if vals.len() != set_col_indices.len() {
@@ -14208,15 +15477,55 @@ impl Engine {
                 }
                 let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
                 let pk_bytes = encode_key_value(&coerced_pk);
-                let Some(raw) = session.view(self).get(&data_table, &pk_bytes)? else {
+                let Some(current_old) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                else {
                     continue;
                 };
-                let old_row = decode_row_for_table(&tbl, &raw)?;
-                let mut new_row = old_row.clone();
+                let mut coerced_pairs: Vec<(String, Value)> =
+                    Vec::with_capacity(set_col_indices.len());
+                let mut new_row = current_old.clone();
                 for (&col_idx, v) in set_col_indices.iter().zip(vals) {
                     let cdef = &tbl.columns[col_idx];
                     let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
-                    new_row.insert(cdef.name.clone(), coerced);
+                    new_row.insert(cdef.name.clone(), coerced.clone());
+                    coerced_pairs.push((cdef.name.clone(), coerced));
+                }
+                if tbl.has_generated_columns() {
+                    materialize_generated_columns(&tbl, &mut new_row)?;
+                }
+                if !tbl.triggers.is_empty()
+                    && self.fire_triggers(
+                        session,
+                        &tbl,
+                        hpql_core::TriggerTiming::Before,
+                        &trigger::FiredEvent::Update {
+                            updated_cols: &updated_cols,
+                        },
+                        Some(&current_old),
+                        Some(&new_row),
+                        Some(&pk_bytes),
+                    )? == trigger::TriggerOutcome::Ignore
+                {
+                    continue;
+                }
+                let Some(live_old) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                else {
+                    continue;
+                };
+                if live_old != current_old {
+                    let mut rebased = live_old.clone();
+                    for (col, val) in &coerced_pairs {
+                        rebased.insert(col.clone(), val.clone());
+                    }
+                    if tbl.has_generated_columns() {
+                        materialize_generated_columns(&tbl, &mut rebased)?;
+                    }
+                    new_row = rebased;
+                }
+                if tbl.has_check_constraints() {
+                    verify_check_constraints(&tbl, &new_row)?;
                 }
                 self.verify_foreign_keys_in_cat(
                     session.view(self),
@@ -14225,25 +15534,50 @@ impl Engine {
                     &tbl,
                     &new_row,
                 )?;
-                Self::write_row_with_indexes(
+                Self::write_row_with_indexes_opts(
                     &db,
                     &tbl,
                     &pk_bytes,
                     &new_row,
-                    Some(&old_row),
+                    Some(&live_old),
                     session.writer()?,
+                    !defer_unique,
                 )?;
-                Self::propagate_fk_updates(
+                if defer_unique {
+                    deferred_unique_pks.push(pk_bytes.clone());
+                }
+                self.propagate_fk_updates(
                     &db,
                     &tbl,
-                    &old_row,
+                    &live_old,
                     &new_row,
                     session.writer()?,
                     caller.as_ref(),
                     &incoming_fks,
                     0,
                 )?;
+                if !tbl.triggers.is_empty() {
+                    let _ = self.fire_triggers(
+                        session,
+                        &tbl,
+                        hpql_core::TriggerTiming::After,
+                        &trigger::FiredEvent::Update {
+                            updated_cols: &updated_cols,
+                        },
+                        Some(&live_old),
+                        Some(&new_row),
+                        Some(&pk_bytes),
+                    )?;
+                }
                 affected_count += 1;
+            }
+            if defer_unique {
+                let view = session.view(self);
+                for pk in &deferred_unique_pks {
+                    if let Some(live) = Self::fetch_row_by_pk_bytes(view, &db, &tbl, pk)? {
+                        Self::verify_unique_indexes_for_row(view, &db, &tbl, &live, pk)?;
+                    }
+                }
             }
             return Ok(affected_count);
         }
@@ -14325,6 +15659,8 @@ impl Engine {
         let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
         let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
             affected_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> =
+            affected_indexes.iter().map(|_| Vec::new()).collect();
         let mut fts_scratch = fts::FtsDocScratch::default();
         let mut pks_to_lock: Vec<Vec<u8>> = Vec::with_capacity(updates.len());
         let mut val_buf: Vec<u8> = Vec::with_capacity(256);
@@ -14333,7 +15669,6 @@ impl Engine {
         let mut cov_val_buf: Vec<u8> = Vec::with_capacity(128);
         let mut old_vals_buf: Vec<Value> = vec![Value::Null; ncols];
         let mut new_vals_buf: Vec<Value> = vec![Value::Null; ncols];
-        let mut coerced_set_vals: Vec<Value> = Vec::with_capacity(set_col_indices.len());
         let mut affected_count = 0usize;
 
         let mut encoded_updates: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(updates.len());
@@ -14347,28 +15682,37 @@ impl Engine {
             }
             let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
             let pk_bytes = encode_key_value(&coerced_pk);
-            encoded_updates.push((pk_bytes, vals));
+            let mut coerced_vals = Vec::with_capacity(set_col_indices.len());
+            for (&col_idx, v) in set_col_indices.iter().zip(vals) {
+                let cdef = &tbl.columns[col_idx];
+                coerced_vals.push(coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?);
+            }
+            encoded_updates.push((pk_bytes, coerced_vals));
         }
-        // Stably sort by encoded PK bytes so clustered updates hit each decompressed block once.
+        // Stably sort by encoded PK bytes so clustered updates hit each decompressed block once,
+        // then collapse duplicate PKs keeping the last update (last-write-wins) so secondary/FTS
+        // index diffs never emit orphaned keys from an overwritten intermediate update.
         encoded_updates.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut deduped_updates: Vec<(Vec<u8>, Vec<Value>, usize)> =
+            Vec::with_capacity(encoded_updates.len());
+        for (pk_bytes, vals) in encoded_updates {
+            if let Some(last) = deduped_updates.last_mut()
+                && last.0 == pk_bytes
+            {
+                last.1 = vals;
+                last.2 += 1;
+            } else {
+                deduped_updates.push((pk_bytes, vals, 1));
+            }
+        }
 
         {
             let view = session.view(self);
             let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
-            for (pk_bytes, vals) in encoded_updates {
+            for (pk_bytes, coerced_set_vals, dup_count) in deduped_updates {
                 let mut found_row = false;
                 let mut any_changed = false;
                 let mut patched_encoded = false;
-                coerced_set_vals.clear();
-                for (&col_idx, v) in set_col_indices.iter().zip(vals) {
-                    let cdef = &tbl.columns[col_idx];
-                    coerced_set_vals.push(coerce_value(
-                        v,
-                        &cdef.col_type,
-                        cdef.nullable,
-                        &cdef.name,
-                    )?);
-                }
 
                 let _ = data_cursor.get_with(&pk_bytes, &mut |raw| {
                     found_row = true;
@@ -14418,7 +15762,7 @@ impl Engine {
                 if !found_row {
                     continue;
                 }
-                affected_count += 1;
+                affected_count += dup_count;
                 if !any_changed {
                     continue;
                 }
@@ -14426,8 +15770,6 @@ impl Engine {
 
                 for (i_pos, idx) in affected_indexes.iter().enumerate() {
                     if index_include_only[i_pos] {
-                        // Key columns and WHERE predicate columns were untouched: at most one
-                        // in-place covering payload overwrite, zero delete tombstones, zero unique check!
                         let matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
                             fast_read::eval_delete_preds_slice(wp, &new_vals_buf)
                         })?;
@@ -14474,14 +15816,13 @@ impl Engine {
                         let key_changed = !old_matched || old_key_buf != new_key_buf;
                         if idx.unique && !new_has_null && key_changed {
                             let new_prefix = &new_key_buf[..new_prefix_len];
-                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec())
-                                || view.prefix_exists(&idx.table, new_prefix)?
-                            {
+                            if !batch_unique_seen[i_pos].insert(new_prefix.to_vec()) {
                                 return Err(HpqlError::Storage(format!(
                                     "unique constraint violation on `{}`",
                                     idx.table
                                 )));
                             }
+                            touched_unique_prefixes[i_pos].push(new_prefix.to_vec());
                         }
                     }
 
@@ -14538,9 +15879,21 @@ impl Engine {
             let tx = session.writer()?;
             tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
             tx.data.stage_table_flat(data_table, data_ops)?;
-            for (idx, ops) in affected_indexes.into_iter().zip(idx_ops) {
+            for ((idx, ops), prefixes) in affected_indexes
+                .into_iter()
+                .zip(idx_ops)
+                .zip(touched_unique_prefixes)
+            {
+                let idx_table = idx.table;
                 if !ops.is_empty() {
-                    tx.data.stage_table_flat(idx.table, ops)?;
+                    tx.data.stage_table_flat(idx_table.clone(), ops)?;
+                }
+                for prefix in prefixes {
+                    if tx.data.count_prefix(&idx_table, &prefix)? > 1 {
+                        return Err(HpqlError::Storage(format!(
+                            "unique constraint violation on `{idx_table}`"
+                        )));
+                    }
                 }
             }
             for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
@@ -14553,8 +15906,9 @@ impl Engine {
         Ok(affected_count)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn propagate_fk_updates(
+        &self,
         db: &str,
         tbl: &TableDef,
         old_row: &RowMap,
@@ -14587,12 +15941,15 @@ impl Engine {
             }
             let child_tbl = fk.child_table.as_ref();
             let col = &fk.child_col;
+            let Some(old_parent_val) = old_row.get(&fk.target_col) else {
+                continue;
+            };
             let matching_children = Self::matching_fk_children(
                 &tx.data,
                 db,
                 child_tbl,
                 &col.name,
-                old_row.get(&fk.target_col),
+                Some(old_parent_val),
             )?;
             if matching_children.is_empty() {
                 continue;
@@ -14620,21 +15977,44 @@ impl Engine {
                     let coerced =
                         coerce_value(replacement, &col.col_type, col.nullable, &col.name)?;
                     for child in &matching_children {
-                        let mut updated = child.clone();
-                        updated.insert(col.name.clone(), coerced.clone());
                         let child_pk_bytes = Self::encode_pk_from_row(child_tbl, child)?;
+                        let Some(live_child) =
+                            Self::fetch_row_by_pk_bytes(&tx.data, db, child_tbl, &child_pk_bytes)?
+                        else {
+                            continue;
+                        };
+                        if !live_child.get(&col.name).is_some_and(|v| {
+                            !matches!(v, Value::Null) && values_equal(v, old_parent_val)
+                        }) {
+                            continue;
+                        }
+                        let mut updated = live_child.clone();
+                        updated.insert(col.name.clone(), coerced.clone());
+                        if child_tbl.has_generated_columns() {
+                            materialize_generated_columns(child_tbl, &mut updated)?;
+                        }
+                        if child_tbl.has_check_constraints() {
+                            verify_check_constraints(child_tbl, &updated)?;
+                        }
+                        self.verify_foreign_keys_in_cat(
+                            &tx.data,
+                            tx.pending_catalog.as_ref(),
+                            db,
+                            child_tbl,
+                            &updated,
+                        )?;
                         Self::write_row_with_indexes(
                             db,
                             child_tbl,
                             &child_pk_bytes,
                             &updated,
-                            Some(child),
+                            Some(&live_child),
                             tx,
                         )?;
-                        Self::propagate_fk_updates(
+                        self.propagate_fk_updates(
                             db,
                             child_tbl,
-                            child,
+                            &live_child,
                             &updated,
                             tx,
                             caller,
@@ -14800,48 +16180,94 @@ impl Engine {
             kept
         };
 
-        for row in matched_rows {
+        let returning_immediate = !q.returning.is_empty()
+            && (!tbl.triggers.is_empty()
+                || q.returning.iter().any(
+                    |item| matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr)),
+                ));
+        let mut immediate_cols: Option<Vec<String>> = None;
+        let mut immediate_rows: Vec<Row> = Vec::new();
+
+        for orig_row in matched_rows {
+            let pk_bytes = Self::encode_pk_from_row(&tbl, &orig_row)?;
+            let Some(live_before) =
+                Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+            else {
+                continue;
+            };
             if !tbl.triggers.is_empty()
                 && self.fire_triggers(
                     session,
                     &tbl,
                     hpql_core::TriggerTiming::Before,
                     &trigger::FiredEvent::Delete,
-                    Some(&row),
+                    Some(&live_before),
                     None,
+                    Some(&pk_bytes),
                 )? == trigger::TriggerOutcome::Ignore
             {
                 continue;
             }
-            Self::delete_row_with_fk(
+            // Re-fetch live row AFTER BEFORE DELETE triggers so we neither double-delete
+            // nor leave stale secondary/FTS index keys behind if the trigger mutated the row.
+            let Some(live_after) =
+                Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+            else {
+                continue;
+            };
+            self.delete_row_with_fk(
                 &db,
                 &tbl,
-                &row,
+                &live_after,
                 session.writer()?,
                 caller.as_ref(),
                 &incoming_fks,
                 0,
             )?;
+            if returning_immediate {
+                let (cols, prow) = self.project_single_returning_row(
+                    session,
+                    &tbl,
+                    q.alias.as_deref(),
+                    &live_after,
+                    &q.returning,
+                    params,
+                    q.allow_scan || !session.strict_indexes,
+                    &ctes,
+                )?;
+                if immediate_cols.is_none() {
+                    immediate_cols = Some(cols);
+                }
+                immediate_rows.push(prow);
+            } else if !q.returning.is_empty() {
+                deleted.push(live_after.clone());
+            }
             if !tbl.triggers.is_empty() {
                 let _ = self.fire_triggers(
                     session,
                     &tbl,
                     hpql_core::TriggerTiming::After,
                     &trigger::FiredEvent::Delete,
-                    Some(&row),
+                    Some(&live_after),
                     None,
+                    Some(&pk_bytes),
                 )?;
             }
             affected += 1;
-            if !q.returning.is_empty() {
-                deleted.push(row);
-            }
         }
 
         if q.returning.is_empty() {
             Ok(QueryResult::Rows {
                 columns: Vec::new(),
                 rows: Vec::new(),
+                next_cursor: None,
+                affected,
+                last_insert_id: None,
+            })
+        } else if returning_immediate {
+            Ok(QueryResult::Rows {
+                columns: immediate_cols.unwrap_or_default(),
+                rows: immediate_rows,
                 next_cursor: None,
                 affected,
                 last_insert_id: None,
@@ -15217,6 +16643,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn delete_row_with_fk(
+        &self,
         db: &str,
         tbl: &TableDef,
         row: &RowMap,
@@ -15277,12 +16704,15 @@ impl Engine {
         for fk in fks {
             let child_tbl = fk.child_table.as_ref();
             let col = &fk.child_col;
+            let Some(parent_val) = row.get(&fk.target_col) else {
+                continue;
+            };
             let matching_children = Self::matching_fk_children(
                 &tx.data,
                 db,
                 child_tbl,
                 &col.name,
-                row.get(&fk.target_col),
+                Some(parent_val),
             )?;
             if matching_children.is_empty() {
                 continue;
@@ -15303,10 +16733,21 @@ impl Engine {
                 }
                 FkAction::Cascade => {
                     for child in &matching_children {
-                        Self::delete_row_with_fk(
+                        let child_pk_bytes = Self::encode_pk_from_row(child_tbl, child)?;
+                        let Some(live_child) =
+                            Self::fetch_row_by_pk_bytes(&tx.data, db, child_tbl, &child_pk_bytes)?
+                        else {
+                            continue;
+                        };
+                        if !live_child.get(&col.name).is_some_and(|v| {
+                            !matches!(v, Value::Null) && values_equal(v, parent_val)
+                        }) {
+                            continue;
+                        }
+                        self.delete_row_with_fk(
                             db,
                             child_tbl,
-                            child,
+                            &live_child,
                             tx,
                             caller,
                             incoming_fks,
@@ -15316,16 +16757,51 @@ impl Engine {
                 }
                 FkAction::SetNull => {
                     for child in &matching_children {
-                        let mut updated = child.clone();
-                        updated.insert(col.name.clone(), Value::Null);
                         let child_pk_bytes = Self::encode_pk_from_row(child_tbl, child)?;
+                        let Some(live_child) =
+                            Self::fetch_row_by_pk_bytes(&tx.data, db, child_tbl, &child_pk_bytes)?
+                        else {
+                            continue;
+                        };
+                        if !live_child.get(&col.name).is_some_and(|v| {
+                            !matches!(v, Value::Null) && values_equal(v, parent_val)
+                        }) {
+                            continue;
+                        }
+                        let coerced =
+                            coerce_value(Value::Null, &col.col_type, col.nullable, &col.name)?;
+                        let mut updated = live_child.clone();
+                        updated.insert(col.name.clone(), coerced);
+                        if child_tbl.has_generated_columns() {
+                            materialize_generated_columns(child_tbl, &mut updated)?;
+                        }
+                        if child_tbl.has_check_constraints() {
+                            verify_check_constraints(child_tbl, &updated)?;
+                        }
+                        self.verify_foreign_keys_in_cat(
+                            &tx.data,
+                            tx.pending_catalog.as_ref(),
+                            db,
+                            child_tbl,
+                            &updated,
+                        )?;
                         Self::write_row_with_indexes(
                             db,
                             child_tbl,
                             &child_pk_bytes,
                             &updated,
-                            Some(child),
+                            Some(&live_child),
                             tx,
+                        )?;
+                        self.propagate_fk_updates(
+                            db,
+                            child_tbl,
+                            &live_child,
+                            &updated,
+                            tx,
+                            caller,
+                            incoming_fks,
+                            depth + 1,
                         )?;
                     }
                 }
@@ -17428,6 +18904,43 @@ pub(crate) fn cached_partial_where_expr(where_sql: &str) -> Result<Arc<Expr>, Hp
     Ok(parsed)
 }
 
+fn get_has_values_call(q: &GetQuery) -> bool {
+    q.ctes.iter().any(|c| get_has_values_call(&c.query))
+        || q.derived
+            .as_ref()
+            .is_some_and(|d| get_has_values_call(&d.query))
+        || q.table_func
+            .as_ref()
+            .is_some_and(|tf| tf.args.iter().any(expr_has_values_call))
+        || q.joins.iter().any(|j| {
+            expr_has_values_call(&j.on)
+                || j.subquery.as_deref().is_some_and(get_has_values_call)
+                || j.table_func
+                    .as_ref()
+                    .is_some_and(|tf| tf.args.iter().any(expr_has_values_call))
+        })
+        || q.filter.as_ref().is_some_and(expr_has_values_call)
+        || q.group_by.iter().any(expr_has_values_call)
+        || q.having.as_ref().is_some_and(expr_has_values_call)
+        || q.order_by.iter().any(|o| expr_has_values_call(&o.expr))
+        || q.limit_expr.as_ref().is_some_and(expr_has_values_call)
+        || q.offset_expr.as_ref().is_some_and(expr_has_values_call)
+        || q.select.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => expr_has_values_call(expr),
+            SelectItem::Nested(n) => {
+                n.filter.as_ref().is_some_and(expr_has_values_call)
+                    || n.order_by.iter().any(|o| expr_has_values_call(&o.expr))
+            }
+            _ => false,
+        })
+        || q.set_ops.iter().any(|b| get_has_values_call(&b.query))
+        || q.set_order_by.iter().any(|o| expr_has_values_call(&o.expr))
+        || q.set_limit_expr.as_ref().is_some_and(expr_has_values_call)
+        || q.set_offset_expr
+            .as_ref()
+            .is_some_and(expr_has_values_call)
+}
+
 fn expr_has_values_call(expr: &Expr) -> bool {
     match expr {
         Expr::FuncCall {
@@ -17458,10 +18971,93 @@ fn expr_has_values_call(expr: &Expr) -> bool {
                 .any(|(c, v)| expr_has_values_call(c) || expr_has_values_call(v))
                 || else_expr.as_deref().is_some_and(expr_has_values_call)
         }
+        Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            get_has_values_call(sub)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_values_call(expr) || get_has_values_call(subquery)
+        }
+        Expr::Window { func, over } => {
+            expr_has_values_call(func)
+                || over.partition_by.iter().any(expr_has_values_call)
+                || over.order_by.iter().any(|o| expr_has_values_call(&o.expr))
+        }
+        Expr::GroupConcat(g) => g.expressions().any(expr_has_values_call),
+        Expr::FilteredAgg { agg, filter } => {
+            expr_has_values_call(agg) || expr_has_values_call(filter)
+        }
         _ => false,
     }
 }
 
+fn bind_conflict_values_get(
+    q: &GetQuery,
+    incoming: &RowMap,
+    params: &mut Params,
+    next_id: &mut usize,
+) -> Result<GetQuery, HpqlError> {
+    let mut out = q.clone();
+    for cte in &mut out.ctes {
+        cte.query = bind_conflict_values_get(&cte.query, incoming, params, next_id)?;
+    }
+    if let Some(d) = &mut out.derived {
+        d.query = bind_conflict_values_get(&d.query, incoming, params, next_id)?;
+    }
+    if let Some(tf) = &mut out.table_func {
+        for arg in &mut tf.args {
+            *arg = bind_conflict_values(arg, incoming, params, next_id)?;
+        }
+    }
+    for j in &mut out.joins {
+        if let Some(sub) = &mut j.subquery {
+            **sub = bind_conflict_values_get(sub, incoming, params, next_id)?;
+        }
+        if let Some(tf) = &mut j.table_func {
+            for arg in &mut tf.args {
+                *arg = bind_conflict_values(arg, incoming, params, next_id)?;
+            }
+        }
+        j.on = bind_conflict_values(&j.on, incoming, params, next_id)?;
+    }
+    if let Some(f) = &mut out.filter {
+        *f = bind_conflict_values(f, incoming, params, next_id)?;
+    }
+    for g in &mut out.group_by {
+        *g = bind_conflict_values(g, incoming, params, next_id)?;
+    }
+    if let Some(h) = &mut out.having {
+        *h = bind_conflict_values(h, incoming, params, next_id)?;
+    }
+    for o in &mut out.order_by {
+        o.expr = bind_conflict_values(&o.expr, incoming, params, next_id)?;
+    }
+    if let Some(le) = &mut out.limit_expr {
+        *le = bind_conflict_values(le, incoming, params, next_id)?;
+    }
+    if let Some(oe) = &mut out.offset_expr {
+        *oe = bind_conflict_values(oe, incoming, params, next_id)?;
+    }
+    for item in &mut out.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            *expr = bind_conflict_values(expr, incoming, params, next_id)?;
+        }
+    }
+    for b in &mut out.set_ops {
+        b.query = bind_conflict_values_get(&b.query, incoming, params, next_id)?;
+    }
+    for o in &mut out.set_order_by {
+        o.expr = bind_conflict_values(&o.expr, incoming, params, next_id)?;
+    }
+    if let Some(le) = &mut out.set_limit_expr {
+        *le = bind_conflict_values(le, incoming, params, next_id)?;
+    }
+    if let Some(oe) = &mut out.set_offset_expr {
+        *oe = bind_conflict_values(oe, incoming, params, next_id)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
 fn bind_conflict_values(
     expr: &Expr,
     incoming: &RowMap,
@@ -17549,6 +19145,66 @@ fn bind_conflict_values(
                 else_expr: bound_else,
             })
         }
+        Expr::ScalarSubquery(sub) => Ok(Expr::ScalarSubquery(Box::new(bind_conflict_values_get(
+            sub, incoming, params, next_id,
+        )?))),
+        Expr::ExistsSubquery { subquery, negated } => Ok(Expr::ExistsSubquery {
+            subquery: Box::new(bind_conflict_values_get(
+                subquery, incoming, params, next_id,
+            )?),
+            negated: *negated,
+        }),
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => Ok(Expr::InSubquery {
+            expr: Box::new(bind_conflict_values(expr, incoming, params, next_id)?),
+            subquery: Box::new(bind_conflict_values_get(
+                subquery, incoming, params, next_id,
+            )?),
+            negated: *negated,
+        }),
+        Expr::Window { func, over } => Ok(Expr::Window {
+            func: Box::new(bind_conflict_values(func, incoming, params, next_id)?),
+            over: hpql_lang::ast::WindowSpec {
+                partition_by: over
+                    .partition_by
+                    .iter()
+                    .map(|e| bind_conflict_values(e, incoming, params, next_id))
+                    .collect::<Result<Vec<_>, _>>()?,
+                order_by: over
+                    .order_by
+                    .iter()
+                    .map(|o| {
+                        Ok(OrderItem {
+                            expr: bind_conflict_values(&o.expr, incoming, params, next_id)?,
+                            order: o.order,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, HpqlError>>()?,
+                frame: over.frame,
+            },
+        }),
+        Expr::GroupConcat(g) => Ok(Expr::GroupConcat(Box::new(hpql_lang::ast::GroupConcat {
+            distinct: g.distinct,
+            value: bind_conflict_values(&g.value, incoming, params, next_id)?,
+            order_by: g
+                .order_by
+                .iter()
+                .map(|o| {
+                    Ok(OrderItem {
+                        expr: bind_conflict_values(&o.expr, incoming, params, next_id)?,
+                        order: o.order,
+                    })
+                })
+                .collect::<Result<Vec<_>, HpqlError>>()?,
+            separator: bind_conflict_values(&g.separator, incoming, params, next_id)?,
+        }))),
+        Expr::FilteredAgg { agg, filter } => Ok(Expr::FilteredAgg {
+            agg: Box::new(bind_conflict_values(agg, incoming, params, next_id)?),
+            filter: Box::new(bind_conflict_values(filter, incoming, params, next_id)?),
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -20119,7 +21775,7 @@ impl Engine {
                 })
             }
             Expr::ScalarSubquery(subquery)
-                if subquery::is_uncorrelated(self, &session.database, subquery, ctes) =>
+                if subquery::is_uncorrelated(self, session, subquery, ctes) =>
             {
                 if let Some((_, cached)) =
                     scalar_cache.iter().find(|(q, _)| *q == subquery.as_ref())
@@ -20186,7 +21842,7 @@ impl Engine {
                 if !at_top_bool
                     || *negated
                     || !Self::lhs_is_indexable_for_table(&new_lhs, tbl, alias)
-                    || !subquery::is_uncorrelated(self, &session.database, subquery, ctes)
+                    || !subquery::is_uncorrelated(self, session, subquery, ctes)
                 {
                     return Ok(Expr::InSubquery {
                         expr: Box::new(new_lhs),

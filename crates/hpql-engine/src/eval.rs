@@ -21,6 +21,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Internal error message sentinel raised by `RAISE(IGNORE)` inside a trigger body and
 /// intercepted by [`crate::exec::Engine::fire_triggers`].
 pub(crate) const RAISE_IGNORE_SENTINEL: &str = "\0__hpql_trigger_raise_ignore__\0";
+/// Internal error message prefix raised by `RAISE(ROLLBACK, msg)` or `OR ROLLBACK` so
+/// transaction dispatch rolls back the entire enclosing transaction before stripping the prefix.
+pub(crate) const RAISE_ROLLBACK_PREFIX: &str = "\0__hpql_trigger_raise_rollback__\0";
+/// Internal error message prefix raised by `RAISE(FAIL, msg)` or `OR FAIL` so the statement
+/// savepoint keeps prior row mutations within the statement before stripping the prefix.
+pub(crate) const RAISE_FAIL_PREFIX: &str = "\0__hpql_trigger_raise_fail__\0";
+
+pub(crate) fn is_raise_rollback(err: &HpqlError) -> bool {
+    matches!(err, HpqlError::Storage(msg) if msg.starts_with(RAISE_ROLLBACK_PREFIX))
+}
+
+pub(crate) fn is_raise_fail(err: &HpqlError) -> bool {
+    matches!(err, HpqlError::Storage(msg) if msg.starts_with(RAISE_FAIL_PREFIX))
+}
+
+pub(crate) fn wrap_raise_rollback(err: HpqlError) -> HpqlError {
+    match err {
+        HpqlError::Storage(msg) if msg.starts_with(RAISE_ROLLBACK_PREFIX) => {
+            HpqlError::Storage(msg)
+        }
+        HpqlError::Storage(msg) => HpqlError::Storage(format!("{RAISE_ROLLBACK_PREFIX}{msg}")),
+        other => HpqlError::Storage(format!("{RAISE_ROLLBACK_PREFIX}{other}")),
+    }
+}
+
+pub(crate) fn wrap_raise_fail(err: HpqlError) -> HpqlError {
+    match err {
+        HpqlError::Storage(msg) if msg.starts_with(RAISE_FAIL_PREFIX) => HpqlError::Storage(msg),
+        HpqlError::Storage(msg) => HpqlError::Storage(format!("{RAISE_FAIL_PREFIX}{msg}")),
+        other => HpqlError::Storage(format!("{RAISE_FAIL_PREFIX}{other}")),
+    }
+}
+
+pub(crate) fn strip_raise_prefix(err: HpqlError) -> HpqlError {
+    match err {
+        HpqlError::Storage(msg) => {
+            if let Some(rest) = msg.strip_prefix(RAISE_ROLLBACK_PREFIX) {
+                HpqlError::Storage(rest.to_owned())
+            } else if let Some(rest) = msg.strip_prefix(RAISE_FAIL_PREFIX) {
+                HpqlError::Storage(rest.to_owned())
+            } else {
+                HpqlError::Storage(msg)
+            }
+        }
+        other => other,
+    }
+}
 
 thread_local! {
     static SESSION_DML_STATE: Cell<(u64, i64, u64, bool)> = const { Cell::new((0, 0, 0, false)) };
@@ -1372,7 +1419,14 @@ fn eval_raise<R: RowLookup + Copy>(
                 Value::Null => String::new(),
                 other => format!("{other:?}"),
             };
-            Err(HpqlError::Storage(format!("constraint failed: {msg}")))
+            let prefix = match action.as_str() {
+                "ROLLBACK" => RAISE_ROLLBACK_PREFIX,
+                "FAIL" => RAISE_FAIL_PREFIX,
+                _ => "",
+            };
+            Err(HpqlError::Storage(format!(
+                "{prefix}constraint failed: {msg}"
+            )))
         }
         _ => Err(HpqlError::Syntax {
             offset: 0,

@@ -301,18 +301,45 @@ impl Database {
     }
 
     /// Executes a multi-statement `SQLite` SQL script (DDL migrations, triggers, seed data) in order.
+    ///
+    /// Statements share a single session so `BEGIN` / `SAVEPOINT` / `ROLLBACK TO` / `COMMIT`
+    /// and `PRAGMA` settings work transactionally across the script. If any statement fails,
+    /// any open transaction is rolled back automatically.
     pub fn execute_sql_batch(&self, script: &str) -> Result<usize, HpqlError> {
         let stmts = split_sqlite_statements(script)?;
         let empty = Params::new();
+        let engine = self.engine()?;
+        let mut sess = self.new_sqlite_session();
         let mut executed = 0usize;
         for raw in stmts {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let _ = self.execute_sql(trimmed, &empty)?;
+            let cat = engine.session_catalog_snapshot(&sess)?;
+            let db_name = sess.database.clone();
+            let plan = translate_sqlite_with_schema(trimmed, |tbl| {
+                cat.databases
+                    .get(&db_name)
+                    .and_then(|d| d.tables.get(tbl))
+                    .map(|t| {
+                        t.columns
+                            .iter()
+                            .filter(|c| !c.hidden && !c.is_generated())
+                            .map(|c| c.name.clone())
+                            .collect()
+                    })
+            })?;
+            let _ = self.exec_sqlite_plan(&plan, &empty, Some(&mut sess))?;
             executed += 1;
         }
+        if sess.in_transaction() {
+            let _ = engine.rollback_tx_session(&mut sess);
+            return Err(HpqlError::TransactionState(
+                "execute_sql_batch ended with an uncommitted transaction",
+            ));
+        }
+        self.sync_sqlite_session(&sess);
         Ok(executed)
     }
 
@@ -439,27 +466,66 @@ impl Database {
                     let prev_sqlite = sess.sqlite_mode;
                     sess.strict_indexes = false;
                     sess.sqlite_mode = true;
+                    let started_tx = if sess.in_transaction() {
+                        let sp = sess.next_internal_savepoint_name("__hpql_many_");
+                        engine.savepoint_internal_tx_session(sess, &sp)?;
+                        Some(sp)
+                    } else {
+                        engine.begin_tx_session(sess)?;
+                        None
+                    };
+                    let mut run_res: Result<(), HpqlError> = Ok(());
                     for s in stmts {
-                        let res = match engine.execute_str(sess, s, params) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                sess.strict_indexes = prev;
-                                sess.sqlite_mode = prev_sqlite;
-                                return Err(e);
+                        match engine.execute_str(sess, s, params) {
+                            Ok(r) => {
+                                last = normalize_sqlite_outcome(map_query_result(r));
                             }
-                        };
-                        self.sync_sqlite_session(sess);
-                        last = normalize_sqlite_outcome(map_query_result(res));
+                            Err(e) => {
+                                run_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    match (run_res, started_tx) {
+                        (Ok(()), Some(sp)) => {
+                            engine.release_savepoint_tx_session(sess, &sp)?;
+                        }
+                        (Ok(()), None) => {
+                            engine.commit_tx_session(sess)?;
+                        }
+                        (Err(e), Some(sp)) => {
+                            let _ = engine.rollback_to_savepoint_tx_session(sess, &sp);
+                            let _ = engine.release_savepoint_tx_session(sess, &sp);
+                            sess.strict_indexes = prev;
+                            sess.sqlite_mode = prev_sqlite;
+                            return Err(e);
+                        }
+                        (Err(e), None) => {
+                            let _ = engine.rollback_tx_session(sess);
+                            sess.strict_indexes = prev;
+                            sess.sqlite_mode = prev_sqlite;
+                            return Err(e);
+                        }
                     }
                     sess.strict_indexes = prev;
                     sess.sqlite_mode = prev_sqlite;
+                    self.sync_sqlite_session(sess);
                 } else {
                     let mut sess = self.new_sqlite_session();
+                    engine.begin_tx_session(&mut sess)?;
                     for s in stmts {
-                        let res = engine.execute_str(&mut sess, s, params)?;
-                        self.sync_sqlite_session(&sess);
-                        last = normalize_sqlite_outcome(map_query_result(res));
+                        match engine.execute_str(&mut sess, s, params) {
+                            Ok(r) => {
+                                last = normalize_sqlite_outcome(map_query_result(r));
+                            }
+                            Err(e) => {
+                                let _ = engine.rollback_tx_session(&mut sess);
+                                return Err(e);
+                            }
+                        }
                     }
+                    engine.commit_tx_session(&mut sess)?;
+                    self.sync_sqlite_session(&sess);
                 }
                 Ok(last)
             }
@@ -533,47 +599,53 @@ impl Database {
                     Some(sess) => Some(self.engine()?.session_catalog_snapshot(sess)?),
                     None => None,
                 };
-                self.exec_sqlite_pragma(name, arg.as_deref(), *is_set, cat.as_ref())
+                self.exec_sqlite_pragma(name, arg.as_deref(), *is_set, cat.as_ref(), tx_session)
             }
             SqlitePlan::Vacuum => {
                 let _ = self.compact()?;
                 Ok(ExecOutcome::Message("VACUUM OK".to_owned()))
             }
             SqlitePlan::Begin => {
-                if let Some(sess) = tx_session {
-                    self.engine()?.begin_tx_session(sess)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "BEGIN requires execute_sql_batch or an explicit transaction handle",
+                ))?;
+                self.engine()?.begin_tx_session(sess)?;
                 Ok(ExecOutcome::Message("TX BEGIN".to_owned()))
             }
             SqlitePlan::Commit => {
-                if let Some(sess) = tx_session {
-                    self.engine()?.commit_tx_session(sess)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "COMMIT requires an active transaction",
+                ))?;
+                self.engine()?.commit_tx_session(sess)?;
                 Ok(ExecOutcome::Message("TX COMMIT".to_owned()))
             }
             SqlitePlan::Rollback => {
-                if let Some(sess) = tx_session {
-                    self.engine()?.rollback_tx_session(sess)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "ROLLBACK requires an active transaction",
+                ))?;
+                self.engine()?.rollback_tx_session(sess)?;
                 Ok(ExecOutcome::Message("TX ROLLBACK".to_owned()))
             }
             SqlitePlan::Savepoint(name) => {
-                if let Some(sess) = tx_session {
-                    self.engine()?.savepoint_tx_session(sess, name)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "SAVEPOINT requires an active transaction",
+                ))?;
+                self.engine()?.savepoint_tx_session(sess, name)?;
                 Ok(ExecOutcome::Message(format!("SAVEPOINT {name}")))
             }
             SqlitePlan::ReleaseSavepoint(name) => {
-                if let Some(sess) = tx_session {
-                    self.engine()?.release_savepoint_tx_session(sess, name)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "RELEASE SAVEPOINT requires an active transaction",
+                ))?;
+                self.engine()?.release_savepoint_tx_session(sess, name)?;
                 Ok(ExecOutcome::Message(format!("RELEASE SAVEPOINT {name}")))
             }
             SqlitePlan::RollbackToSavepoint(name) => {
-                if let Some(sess) = tx_session {
-                    self.engine()?
-                        .rollback_to_savepoint_tx_session(sess, name)?;
-                }
+                let sess = tx_session.ok_or(HpqlError::TransactionState(
+                    "ROLLBACK TO SAVEPOINT requires an active transaction",
+                ))?;
+                self.engine()?
+                    .rollback_to_savepoint_tx_session(sess, name)?;
                 Ok(ExecOutcome::Message(format!(
                     "ROLLBACK TO SAVEPOINT {name}"
                 )))
@@ -718,6 +790,7 @@ impl Database {
                     extra_filter_sql.as_deref(),
                     resolved_limit,
                     params,
+                    tx_session.as_deref(),
                 )
             }
             _ => Err(HpqlError::Storage("unsupported SQLite plan".into())),
@@ -731,6 +804,7 @@ impl Database {
         arg: Option<&str>,
         is_set: bool,
         cat_override: Option<&hpql_engine::Catalog>,
+        mut tx_session: Option<&mut Session>,
     ) -> Result<ExecOutcome, HpqlError> {
         match name {
             "table_info" | "table_xinfo" => {
@@ -898,6 +972,28 @@ impl Database {
                 ))
             }
             "foreign_keys" => Ok(single_row_outcome("foreign_keys", Value::I64(1))),
+            "recursive_triggers" => {
+                if is_set && let Some(v) = arg {
+                    let enabled = match v.to_ascii_uppercase().as_str() {
+                        "ON" | "TRUE" | "YES" | "1" => true,
+                        "OFF" | "FALSE" | "NO" | "0" => false,
+                        _ => v.parse::<i64>().is_ok_and(|n| n != 0),
+                    };
+                    self.sqlite_recursive_triggers
+                        .store(enabled, Ordering::Relaxed);
+                    if let Some(sess) = tx_session.as_deref_mut() {
+                        sess.recursive_triggers = enabled;
+                    }
+                }
+                let enabled = tx_session.as_deref().map_or_else(
+                    || self.sqlite_recursive_triggers.load(Ordering::Relaxed),
+                    |s| s.recursive_triggers,
+                );
+                Ok(single_row_outcome(
+                    "recursive_triggers",
+                    Value::I64(i64::from(enabled)),
+                ))
+            }
             "cache_size" => {
                 let kib = i64::try_from((self.cache_bytes / 1024).max(1)).unwrap_or(8192);
                 Ok(single_row_outcome("cache_size", Value::I64(-kib)))
@@ -1000,8 +1096,13 @@ impl Database {
                 Some(expr) => Some(eval_fts_query_expr(expr, params)?),
                 None => None,
             };
-            let outcome =
-                self.exec_sqlite_pragma(&spec.pragma, arg_val.as_deref(), false, Some(cat))?;
+            let outcome = self.exec_sqlite_pragma(
+                &spec.pragma,
+                arg_val.as_deref(),
+                false,
+                Some(cat),
+                None,
+            )?;
             let pragma_rows = outcome.into_rows()?;
             let ddl = match spec.pragma.as_str() {
                 "table_info" | "table_xinfo" => format!(
@@ -1072,6 +1173,7 @@ impl Database {
             .map(normalize_sqlite_outcome)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn exec_fts5_match_query(
         &self,
         table: &str,
@@ -1080,6 +1182,7 @@ impl Database {
         extra_filter_sql: Option<&str>,
         limit: usize,
         params: &Params,
+        tx_session: Option<&Session>,
     ) -> Result<ExecOutcome, HpqlError> {
         enum Proj {
             Rowid,
@@ -1088,7 +1191,11 @@ impl Database {
         }
 
         let query_str = eval_fts_query_expr(query_expr, params)?;
-        let cat = self.engine()?.catalog_snapshot()?;
+        let engine = self.engine()?;
+        let cat = match tx_session {
+            Some(sess) => engine.session_catalog_snapshot(sess)?,
+            None => engine.catalog_snapshot()?,
+        };
         let tbl = cat
             .databases
             .get(&self.default_db)
@@ -1098,15 +1205,35 @@ impl Database {
             HpqlError::Storage(format!("table `{table}` has no FULLTEXT INDEX for MATCH"))
         })?;
 
-        let (hits, full_rows) = self.fts_search_rows(
-            table,
-            &fidx.name,
-            &query_str,
-            FtsSearchOptions::new(limit),
-            extra_filter_sql,
-            params,
-            &[],
-        )?;
+        let (hits, full_rows) = if let Some(sess) = tx_session {
+            let (cols, pairs) = engine.fts_search_rows_in_session_filtered(
+                sess,
+                table,
+                &fidx.name,
+                &query_str,
+                FtsSearchOptions::new(limit),
+                extra_filter_sql,
+                params,
+                &[],
+            )?;
+            let mut hits = Vec::with_capacity(pairs.len());
+            let mut rows = Vec::with_capacity(pairs.len());
+            for (h, r) in pairs {
+                hits.push(h);
+                rows.push(r);
+            }
+            (hits, Rows::new(cols, rows, None, 0, None))
+        } else {
+            self.fts_search_rows(
+                table,
+                &fidx.name,
+                &query_str,
+                FtsSearchOptions::new(limit),
+                extra_filter_sql,
+                params,
+                &[],
+            )?
+        };
 
         if select_cols.is_empty() {
             return Ok(ExecOutcome::Rows(full_rows));
@@ -1181,7 +1308,6 @@ impl Database {
 
 impl EmbeddedTx<'_> {
     /// Executes a single `SQLite` SQL statement inside this transaction.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
         let cat = self.engine.session_catalog_snapshot(&self.session)?;
         let db_name = self.session.database.clone();
@@ -1197,138 +1323,16 @@ impl EmbeddedTx<'_> {
                         .collect()
                 })
         })?;
-        match plan {
-            SqlitePlan::NoOp => Ok(empty_rows_outcome()),
-            SqlitePlan::Hpql(hpql) => {
-                let prev = self.session.strict_indexes;
-                let prev_sqlite = self.session.sqlite_mode;
-                self.session.strict_indexes = false;
-                self.session.sqlite_mode = true;
-                let res = self.engine.execute_str(&mut self.session, &hpql, params);
-                self.session.strict_indexes = prev;
-                self.session.sqlite_mode = prev_sqlite;
-                Ok(normalize_sqlite_outcome(map_query_result(res?)))
-            }
-            SqlitePlan::SessionScalar { kind, alias } => {
-                let val = match kind {
-                    SessionScalarKind::Changes => {
-                        Value::I64(i64::try_from(self.session.last_changes).unwrap_or(i64::MAX))
-                    }
-                    SessionScalarKind::TotalChanges => {
-                        Value::I64(i64::try_from(self.session.total_changes).unwrap_or(i64::MAX))
-                    }
-                    SessionScalarKind::LastInsertRowid => {
-                        Value::I64(self.session.last_insert_rowid.unwrap_or(0))
-                    }
-                };
-                Ok(single_row_outcome(&alias, val))
-            }
-            SqlitePlan::CreateIndex {
-                table,
-                index_name,
-                if_not_exists,
-                hpql,
-            } => {
-                if if_not_exists
-                    && let Some(tbl) = cat
-                        .databases
-                        .get(&db_name)
-                        .and_then(|d| d.tables.get(&table))
-                    && tbl.indexes.iter().any(|i| i.name == index_name)
-                {
-                    return Ok(ExecOutcome::Message(format!(
-                        "INDEX `{index_name}` already exists"
-                    )));
-                }
-                let prev = self.session.strict_indexes;
-                self.session.strict_indexes = false;
-                let res = self.engine.execute_str(&mut self.session, &hpql, params);
-                self.session.strict_indexes = prev;
-                Ok(map_query_result(res?))
-            }
-            SqlitePlan::DropIndex { name, if_exists } => {
-                let owner = cat.databases.get(&db_name).and_then(|db| {
-                    db.tables
-                        .values()
-                        .find(|t| t.indexes.iter().any(|i| i.name == name))
-                        .map(|t| t.name.clone())
-                });
-                let Some(tbl_name) = owner else {
-                    if if_exists {
-                        return Ok(ExecOutcome::Message(format!(
-                            "INDEX `{name}` did not exist"
-                        )));
-                    }
-                    return Err(HpqlError::Storage(format!("index `{name}` does not exist")));
-                };
-                let ddl = format!("ALTER TABLE `{tbl_name}` DROP INDEX `{name}`;");
-                let prev = self.session.strict_indexes;
-                self.session.strict_indexes = false;
-                let res = self.engine.execute_str(&mut self.session, &ddl, params);
-                self.session.strict_indexes = prev;
-                Ok(map_query_result(res?))
-            }
-            SqlitePlan::CreateFts5 {
-                table,
-                if_not_exists,
-                columns,
-                tokenizer,
-                ..
-            } => {
-                let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
-                let tok = match tokenizer {
-                    FulltextTokenizer::Trigram => " TOKENIZER trigram",
-                    FulltextTokenizer::UnicodeCjk => " TOKENIZER unicode_cjk",
-                    _ => "",
-                };
-                let mut defs = vec!["rowid i64 PRIMARY KEY AUTO_INCREMENT".to_owned()];
-                let mut fts_cols = Vec::with_capacity(columns.len());
-                for c in columns {
-                    defs.push(format!("`{c}` str?"));
-                    fts_cols.push(format!("`{c}`"));
-                }
-                defs.push(format!(
-                    "FULLTEXT INDEX idx_fts5 ({}){tok}",
-                    fts_cols.join(", ")
-                ));
-                let ddl = format!("CREATE TABLE {ine}`{table}` {{ {} }};", defs.join(", "));
-                let prev = self.session.strict_indexes;
-                self.session.strict_indexes = false;
-                let res = self
-                    .engine
-                    .execute_str(&mut self.session, &ddl, &Params::new());
-                self.session.strict_indexes = prev;
-                Ok(map_query_result(res?))
-            }
-            SqlitePlan::Fts5Command { table, command } => {
-                match command {
-                    Fts5Command::DeleteAll => {
-                        self.engine.fts_delete_all(&mut self.session, &table)?;
-                    }
-                    Fts5Command::Rebuild => {
-                        self.engine.fts_rebuild(&mut self.session, &table)?;
-                    }
-                }
-                Ok(empty_rows_outcome())
-            }
-            SqlitePlan::Savepoint(name) => {
-                self.savepoint(&name)?;
-                Ok(ExecOutcome::Message(format!("SAVEPOINT {name}")))
-            }
-            SqlitePlan::ReleaseSavepoint(name) => {
-                self.release_savepoint(&name)?;
-                Ok(ExecOutcome::Message(format!("RELEASE SAVEPOINT {name}")))
-            }
-            SqlitePlan::RollbackToSavepoint(name) => {
-                self.rollback_to_savepoint(&name)?;
-                Ok(ExecOutcome::Message(format!(
-                    "ROLLBACK TO SAVEPOINT {name}"
-                )))
-            }
-            _ => Err(HpqlError::Storage(
-                "statement type not supported inside borrowed EmbeddedTx::execute_sql".into(),
-            )),
+        if matches!(
+            plan,
+            SqlitePlan::Begin | SqlitePlan::Commit | SqlitePlan::Rollback
+        ) {
+            return Err(HpqlError::TransactionState(
+                "BEGIN/COMMIT/ROLLBACK is managed by the enclosing EmbeddedTx closure",
+            ));
         }
+        self.db
+            .exec_sqlite_plan(&plan, params, Some(&mut self.session))
     }
 
     /// Executes a `SQLite` SQL query inside this transaction and returns its [`Rows`].

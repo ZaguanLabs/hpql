@@ -23,7 +23,7 @@ use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 
 use hpql_core::{HpqlError, Value};
 use hpql_crypto::MasterKey;
@@ -768,6 +768,7 @@ pub struct Database {
     last_insert_rowid: AtomicI64,
     sqlite_busy_timeout_ms: AtomicU64,
     sqlite_auto_vacuum: AtomicU64,
+    sqlite_recursive_triggers: AtomicBool,
 }
 
 impl std::fmt::Debug for Database {
@@ -926,6 +927,7 @@ impl Database {
             last_insert_rowid: AtomicI64::new(0),
             sqlite_busy_timeout_ms: AtomicU64::new(5000),
             sqlite_auto_vacuum: AtomicU64::new(0),
+            sqlite_recursive_triggers: AtomicBool::new(true),
         })
     }
 
@@ -946,6 +948,9 @@ impl Database {
         let mut session = Session::default();
         session.database.clone_from(&self.default_db);
         session.strict_indexes = self.strict_indexes;
+        session.recursive_triggers = self
+            .sqlite_recursive_triggers
+            .load(std::sync::atomic::Ordering::Relaxed);
         session.last_changes = self.last_changes.load(std::sync::atomic::Ordering::Relaxed);
         session.total_changes = self
             .total_changes
@@ -1622,6 +1627,7 @@ impl Database {
         let mut session = self.new_session();
         engine.begin_tx_session(&mut session)?;
         let mut tx = EmbeddedTx {
+            db: self,
             engine,
             session,
             finished: false,
@@ -1658,6 +1664,7 @@ impl Database {
         let mut session = self.new_session();
         engine.begin_write_tx_session(&mut session)?;
         let mut tx = EmbeddedTx {
+            db: self,
             engine,
             session,
             finished: false,
@@ -1943,6 +1950,7 @@ impl OwnedEmbeddedTx {
 ///
 /// Automatically rolls back on drop if not explicitly committed.
 pub struct EmbeddedTx<'a> {
+    db: &'a Database,
     engine: &'a Engine,
     session: Session,
     finished: bool,

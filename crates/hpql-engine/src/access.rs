@@ -3,7 +3,7 @@
 
 use hpql_core::{ColumnDef, FkAction, HpqlError};
 use hpql_lang::ast::{
-    AlterAction, ConflictAction, Expr, GetQuery, OrderItem, SelectItem, Statement,
+    AlterAction, ConflictAction, ConflictPolicy, Expr, GetQuery, OrderItem, SelectItem, Statement,
 };
 
 use crate::{Catalog, Engine, GrantRecord, Privilege, UserRecord};
@@ -287,20 +287,32 @@ impl Access<'_> {
         for (_, expr) in q.rows.iter().flatten() {
             self.expr_with_ctes(&q.table, expr, &mut ctes)?;
         }
-        if let Some(conflict) = &q.on_conflict
-            && let ConflictAction::Update(assignments) = &conflict.action
-        {
-            if assignments.iter().any(|(_, e)| expr_reads_columns(e))
-                || conflict.filter.as_ref().is_some_and(expr_reads_columns)
-            {
-                self.require(&q.table, Privilege::Read)?;
+        if let Some(conflict) = &q.on_conflict {
+            if let Some(tw) = &conflict.target_where {
+                if expr_reads_columns(tw) {
+                    self.require(&q.table, Privilege::Read)?;
+                }
+                self.expr_with_ctes(&q.table, tw, &mut ctes)?;
             }
-            for (_, expr) in assignments {
-                self.expr_with_ctes(&q.table, expr, &mut ctes)?;
+            if let ConflictAction::Update(assignments) = &conflict.action {
+                if assignments.iter().any(|(_, e)| expr_reads_columns(e))
+                    || conflict.filter.as_ref().is_some_and(expr_reads_columns)
+                {
+                    self.require(&q.table, Privilege::Read)?;
+                }
+                for (_, expr) in assignments {
+                    self.expr_with_ctes(&q.table, expr, &mut ctes)?;
+                }
+                if let Some(filter) = &conflict.filter {
+                    self.expr_with_ctes(&q.table, filter, &mut ctes)?;
+                }
+                self.update_cascade_targets(&q.table, assignments)?;
+            } else if matches!(conflict.action, ConflictAction::Replace) {
+                self.cascade_targets(&q.table)?;
             }
-            if let Some(filter) = &conflict.filter {
-                self.expr_with_ctes(&q.table, filter, &mut ctes)?;
-            }
+        }
+        if q.conflict_policy == Some(ConflictPolicy::Replace) {
+            self.cascade_targets(&q.table)?;
         }
         self.projection_with_ctes(&q.table, &q.returning, &mut ctes)
     }
@@ -317,7 +329,11 @@ impl Access<'_> {
             self.expr_with_ctes(&q.table, expr, &mut ctes)?;
         }
         self.projection_with_ctes(&q.table, &q.returning, &mut ctes)?;
-        self.update_cascade_targets(&q.table, &q.assignments)
+        self.update_cascade_targets(&q.table, &q.assignments)?;
+        if q.conflict_policy == Some(ConflictPolicy::Replace) {
+            self.cascade_targets(&q.table)?;
+        }
+        Ok(())
     }
 
     fn update_cascade_targets(

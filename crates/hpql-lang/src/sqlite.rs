@@ -2009,25 +2009,28 @@ fn translate_insert(
     sql: &str,
     table_columns: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Result<SqlitePlan, HpqlError> {
-    let mut or_replace = false;
-    let mut or_ignore = false;
+    let mut or_policy: Option<&'static str> = None;
     let mut rest = if let Some(after) = strip_kw_prefix(sql, "REPLACE") {
-        or_replace = true;
+        or_policy = Some("REPLACE");
         after.trim_start()
     } else if let Some(after) = strip_kw_prefix(sql, "INSERT") {
         let mut r = after.trim_start();
         if let Some(after_or) = strip_kw_prefix(r, "OR") {
             let r2 = after_or.trim_start();
             if let Some(a) = strip_kw_prefix(r2, "REPLACE") {
-                or_replace = true;
+                or_policy = Some("REPLACE");
                 r = a.trim_start();
             } else if let Some(a) = strip_kw_prefix(r2, "IGNORE") {
-                or_ignore = true;
+                or_policy = Some("IGNORE");
                 r = a.trim_start();
-            } else if let Some(a) = strip_kw_prefix(r2, "ABORT")
-                .or_else(|| strip_kw_prefix(r2, "ROLLBACK"))
-                .or_else(|| strip_kw_prefix(r2, "FAIL"))
-            {
+            } else if let Some(a) = strip_kw_prefix(r2, "ABORT") {
+                or_policy = Some("ABORT");
+                r = a.trim_start();
+            } else if let Some(a) = strip_kw_prefix(r2, "ROLLBACK") {
+                or_policy = Some("ROLLBACK");
+                r = a.trim_start();
+            } else if let Some(a) = strip_kw_prefix(r2, "FAIL") {
+                or_policy = Some("FAIL");
                 r = a.trim_start();
             }
         }
@@ -2118,8 +2121,8 @@ fn translate_insert(
     let conflict_clause = conflict_pos.map(|p| before_ret[p..].trim());
     let source_part = conflict_pos.map_or(before_ret, |p| before_ret[..p].trim());
 
-    let mut out = format!("PUT {} ", quote_hpql_ident(&table_name));
-    let mut resolved_cols_for_replace: Vec<String> = Vec::new();
+    let policy_prefix = or_policy.map_or_else(String::new, |p| format!("OR {p} "));
+    let mut out = format!("PUT {policy_prefix}{} ", quote_hpql_ident(&table_name));
 
     if let Some(after_vals) = strip_kw_prefix(source_part, "VALUES") {
         let vals_str = after_vals.trim();
@@ -2141,7 +2144,6 @@ fn translate_insert(
             }
             schema_cols
         };
-        resolved_cols_for_replace.clone_from(&cols);
         let mut hpql_rows = Vec::with_capacity(row_tuples.len());
         for tup in row_tuples {
             if tup.len() != cols.len() {
@@ -2195,7 +2197,6 @@ fn translate_insert(
             }
             schema_cols
         };
-        resolved_cols_for_replace.clone_from(&cols);
         let col_list = cols
             .iter()
             .map(|c| quote_hpql_ident(c))
@@ -2215,17 +2216,6 @@ fn translate_insert(
     if let Some(cc) = conflict_clause {
         let translated_oc = translate_on_conflict(cc)?;
         let _ = write!(out, " {translated_oc}");
-    } else if or_ignore {
-        out.push_str(" ON CONFLICT NOTHING");
-    } else if or_replace && !resolved_cols_for_replace.is_empty() {
-        let sets: Vec<String> = resolved_cols_for_replace
-            .iter()
-            .map(|c| {
-                let q = quote_hpql_ident(c);
-                format!("{q}: VALUES({q})")
-            })
-            .collect();
-        let _ = write!(out, " ON CONFLICT UPDATE {{ {} }}", sets.join(", "));
     }
 
     if let Some(ret) = returning_clause {
@@ -2257,12 +2247,21 @@ fn translate_on_conflict(clause: &str) -> Result<String, HpqlError> {
         String::new()
     };
 
-    // Optional `WHERE ...` on conflict target ignored before `DO`
+    // Preserve optional `WHERE <target_where>` predicate on partial unique index targets
+    let mut target_where = String::new();
     if let Some(do_pos) = find_top_level_kw(rest, "DO") {
+        let before_do = rest[..do_pos].trim();
+        if let Some(after_where) = strip_kw_prefix(before_do, "WHERE") {
+            let tw_raw = after_where.trim();
+            if !tw_raw.is_empty() {
+                let tw = rewrite_subqueries_in_expr(tw_raw)?;
+                let _ = write!(target_where, " WHERE {tw}");
+            }
+        }
         rest = rest[do_pos + 2..].trim_start();
     }
     if strip_kw_prefix(rest, "NOTHING").is_some() {
-        return Ok(format!("ON CONFLICT{target} NOTHING"));
+        return Ok(format!("ON CONFLICT{target}{target_where} NOTHING"));
     }
     if let Some(after_upd) = strip_kw_prefix(rest, "UPDATE") {
         let after_set =
@@ -2287,7 +2286,10 @@ fn translate_on_conflict(clause: &str) -> Result<String, HpqlError> {
             let rhs = rewrite_subqueries_in_expr(&rhs)?;
             fields.push(format!("{col}: {rhs}"));
         }
-        let mut hpql = format!("ON CONFLICT{target} UPDATE {{ {} }}", fields.join(", "));
+        let mut hpql = format!(
+            "ON CONFLICT{target}{target_where} UPDATE {{ {} }}",
+            fields.join(", ")
+        );
         if let Some(w_raw) = where_clause
             && !w_raw.is_empty()
         {
@@ -2379,11 +2381,29 @@ fn translate_update(sql: &str) -> Result<SqlitePlan, HpqlError> {
             message: "expected UPDATE".to_owned(),
         })?
         .trim_start();
-    // Optional `OR IGNORE | ABORT | ...`
+    // Optional `OR IGNORE | REPLACE | ABORT | ROLLBACK | FAIL`
+    let mut or_policy: Option<&'static str> = None;
     if let Some(after_or) = strip_kw_prefix(rest, "OR") {
         let r2 = after_or.trim_start();
-        let kw = first_keyword(r2);
-        rest = r2[kw.len()..].trim_start();
+        if let Some(a) = strip_kw_prefix(r2, "IGNORE") {
+            or_policy = Some("IGNORE");
+            rest = a.trim_start();
+        } else if let Some(a) = strip_kw_prefix(r2, "REPLACE") {
+            or_policy = Some("REPLACE");
+            rest = a.trim_start();
+        } else if let Some(a) = strip_kw_prefix(r2, "ABORT") {
+            or_policy = Some("ABORT");
+            rest = a.trim_start();
+        } else if let Some(a) = strip_kw_prefix(r2, "ROLLBACK") {
+            or_policy = Some("ROLLBACK");
+            rest = a.trim_start();
+        } else if let Some(a) = strip_kw_prefix(r2, "FAIL") {
+            or_policy = Some("FAIL");
+            rest = a.trim_start();
+        } else {
+            let kw = first_keyword(r2);
+            rest = r2[kw.len()..].trim_start();
+        }
     }
     let set_pos = find_top_level_kw(rest, "SET").ok_or_else(|| HpqlError::Syntax {
         offset: 0,
@@ -2405,7 +2425,9 @@ fn translate_update(sql: &str) -> Result<SqlitePlan, HpqlError> {
     let set_hpql = rewrite_subqueries_in_expr(set_clause)?;
     let where_hpql = rewrite_subqueries_in_expr(where_clause)?;
     let alias_sql = alias.map_or_else(String::new, |a| format!(" AS {a}"));
-    let mut out = format!("UPDATE {table}{alias_sql} SCAN WHERE {where_hpql} SET {set_hpql}");
+    let policy_prefix = or_policy.map_or_else(String::new, |p| format!("OR {p} "));
+    let mut out =
+        format!("UPDATE {policy_prefix}{table}{alias_sql} SCAN WHERE {where_hpql} SET {set_hpql}");
     if let Some(ret) = returning_clause {
         let ret_hpql = rewrite_subqueries_in_expr(ret)?;
         let _ = write!(out, " RETURN {ret_hpql}");

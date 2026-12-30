@@ -40,12 +40,12 @@ struct Range {
 }
 
 #[derive(Default)]
-struct Ranges(HashMap<(String, String), Range>);
+pub(super) struct Ranges(HashMap<(String, String), Range>);
 
 impl Ranges {
     // A logical backup and a clean close only need IDs actually issued,
     // including reservations consumed by rolled-back transactions.
-    fn trim(&self, catalog: &mut Catalog) -> bool {
+    pub(super) fn trim(&self, catalog: &mut Catalog) -> bool {
         let mut changed = false;
         for ((db, table), range) in &self.0 {
             if range.issued < range.ceiling
@@ -61,22 +61,36 @@ impl Ranges {
         }
         changed
     }
+
+    pub(super) fn issued_for(&self, db: &str, table: &str) -> Option<i64> {
+        self.0
+            .get(&(db.to_owned(), table.to_owned()))
+            .map(|r| r.issued)
+    }
+
+    pub(super) fn invalidate(&mut self, db: &str, table: Option<&str>) {
+        self.0
+            .retain(|(database, name), _| database != db || table.is_some_and(|t| t != name));
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Sequences(Mutex<Ranges>);
 
 impl Sequences {
+    pub(super) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Ranges>, HpqlError> {
+        self.0
+            .lock()
+            .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))
+    }
+
     pub(super) fn snapshot(
         &self,
         storage: &dyn StorageEngine,
     ) -> Result<(Transaction, Catalog), HpqlError> {
         // Pin before releasing the allocator. Every row visible in this
         // snapshot has already taken its ID from one of these ranges.
-        let ranges = self
-            .0
-            .lock()
-            .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
+        let ranges = self.lock()?;
         let tx = storage.begin_transaction()?;
         let mut catalog = Catalog::load(tx.snapshot())?;
         ranges.trim(&mut catalog);
@@ -87,9 +101,7 @@ impl Sequences {
     // recreated database must never inherit an old in-memory range.
     pub(super) fn invalidate(&self, db: &str, table: Option<&str>) {
         if let Ok(mut cache) = self.0.lock() {
-            cache
-                .0
-                .retain(|(database, name), _| database != db || table.is_some_and(|t| t != name));
+            cache.invalidate(db, table);
         }
     }
 }

@@ -328,17 +328,30 @@ pub struct GetQuery {
     pub set_offset_expr: Option<Expr>,
 }
 
+/// Row-level conflict resolution policy (`PUT OR ...` / `UPDATE OR ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    Abort,
+    Rollback,
+    Fail,
+    Ignore,
+    Replace,
+}
+
 /// Conflict resolution strategy for `PUT ... ON CONFLICT`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConflictAction {
     Nothing,
     Update(Vec<(String, Expr)>),
+    Replace,
 }
 
 /// An omitted target means any primary or unique key conflict.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflict {
     pub columns: Vec<String>,
+    /// Optional partial unique index target predicate (`ON CONFLICT (cols) WHERE <pred>`).
+    pub target_where: Option<Expr>,
     pub action: ConflictAction,
     /// Optional `WHERE` guard evaluated against the conflicting existing row (with `VALUES(col)`
     /// referencing the incoming row) before applying `ConflictAction::Update`.
@@ -350,6 +363,7 @@ pub struct OnConflict {
 pub struct PutQuery {
     pub with_recursive: bool,
     pub ctes: Vec<CteDef>,
+    pub conflict_policy: Option<ConflictPolicy>,
     pub table: String,
     pub rows: Vec<Vec<(String, Expr)>>,
     /// An alternative to literal rows. The query runs in the write transaction.
@@ -363,6 +377,7 @@ pub struct PutQuery {
 pub struct UpdateQuery {
     pub with_recursive: bool,
     pub ctes: Vec<CteDef>,
+    pub conflict_policy: Option<ConflictPolicy>,
     pub table: String,
     pub alias: Option<String>,
     pub allow_scan: bool,

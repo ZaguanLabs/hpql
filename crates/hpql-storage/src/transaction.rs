@@ -424,8 +424,10 @@ struct UndoEntry {
 
 #[derive(Default)]
 struct SavepointLog {
-    stack: Vec<(String, usize)>,
+    /// `(name, undo_len, is_internal)`
+    stack: Vec<(String, usize, bool)>,
     undo: Vec<UndoEntry>,
+    user_depth: usize,
 }
 
 pub struct Transaction {
@@ -479,7 +481,24 @@ impl Transaction {
             .savepoints
             .get_or_insert_with(|| Box::new(SavepointLog::default()));
         let undo_len = log.undo.len();
-        log.stack.push((name.to_owned(), undo_len));
+        log.stack.push((name.to_owned(), undo_len, false));
+        log.user_depth += 1;
+        Ok(())
+    }
+
+    /// Establishes an ephemeral internal savepoint (for per-statement or per-row atomicity)
+    /// without permanently charging the transaction's retained memory budget.
+    pub fn savepoint_internal(&mut self, name: &str) -> Result<(), HpqlError> {
+        if name.is_empty() {
+            return Err(HpqlError::TransactionState(
+                "savepoint name cannot be empty",
+            ));
+        }
+        let log = self
+            .savepoints
+            .get_or_insert_with(|| Box::new(SavepointLog::default()));
+        let undo_len = log.undo.len();
+        log.stack.push((name.to_owned(), undo_len, true));
         Ok(())
     }
 
@@ -494,7 +513,7 @@ impl Transaction {
         let Some(pos) = log
             .stack
             .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+            .rposition(|(n, _, _)| n.eq_ignore_ascii_case(name))
         else {
             return Err(HpqlError::TransactionState("unknown savepoint"));
         };
@@ -528,7 +547,11 @@ impl Transaction {
                 }
             }
         }
-        log.stack.truncate(pos + 1);
+        for (_, _, is_internal) in log.stack.drain(pos + 1..) {
+            if !is_internal {
+                log.user_depth = log.user_depth.saturating_sub(1);
+            }
+        }
         Ok(())
     }
 
@@ -542,11 +565,15 @@ impl Transaction {
         let Some(pos) = log
             .stack
             .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+            .rposition(|(n, _, _)| n.eq_ignore_ascii_case(name))
         else {
             return Err(HpqlError::TransactionState("unknown savepoint"));
         };
-        log.stack.truncate(pos);
+        for (_, _, is_internal) in log.stack.drain(pos..) {
+            if !is_internal {
+                log.user_depth = log.user_depth.saturating_sub(1);
+            }
+        }
         if log.stack.is_empty() {
             self.savepoints = None;
         }
@@ -740,7 +767,10 @@ impl Transaction {
 
     #[allow(clippy::too_many_lines)]
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
-        let track_undo = self.savepoints.is_some();
+        let charge_undo = self
+            .savepoints
+            .as_ref()
+            .is_some_and(|log| log.user_depth > 0);
         // Fast single-pass path when no memory budget is active and the storage backend
         // validates `tx.changes` directly on conflict (e.g., `PackedStorage`).
         if !self.track_write_reads && !hpql_core::budget::is_active() {
@@ -798,7 +828,7 @@ impl Transaction {
                 }
                 BatchOp::Delete { table, key } => (table.as_str(), key.as_slice(), 0),
             };
-            if track_undo {
+            if charge_undo {
                 let prev_bytes =
                     pending_reserved
                         .get(&(table, key))

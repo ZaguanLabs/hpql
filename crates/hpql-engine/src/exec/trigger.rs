@@ -32,10 +32,11 @@ fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<V
         return Ok(row.get(&real.name).cloned().unwrap_or(Value::Null));
     }
     if is_rowid_alias(col_name) {
-        if let Some(h) = tbl.hidden_rowid_col()
-            && let Some(v) = row.get(&h.name)
-        {
-            return Ok(v.clone());
+        if let Some(h) = tbl.hidden_rowid_col() {
+            return match row.get(&h.name) {
+                Some(v) if !matches!(v, Value::Null) => Ok(v.clone()),
+                _ => Ok(Value::I64(-1)),
+            };
         }
         if !tbl.is_composite_pk()
             && let Ok(pk_col) = Engine::pk_col(tbl)
@@ -50,8 +51,12 @@ fn resolve_trigger_col(tbl: &TableDef, row: &RowMap, col_name: &str) -> Result<V
             match row.get(&pk_col.name) {
                 Some(Value::I64(n)) => return Ok(Value::I64(*n)),
                 Some(Value::I32(n)) => return Ok(Value::I64(i64::from(*n))),
+                None | Some(Value::Null) => return Ok(Value::I64(-1)),
                 _ => {}
             }
+        }
+        if tbl.pk_column_names().iter().any(|p| !row.contains_key(*p)) {
+            return Ok(Value::I64(-1));
         }
         // Deterministic positive 63-bit synthetic rowid derived from the row's primary key bytes
         // so `OLD.rowid` and `NEW.rowid` match stably across INSERT, UPDATE, and DELETE.
@@ -168,6 +173,9 @@ fn validate_trigger_refs_stmt(
                 validate_trigger_refs_get(src, tbl, trigger_name, allow_old, allow_new)?;
             }
             if let Some(oc) = &q.on_conflict {
+                if let Some(tw) = &oc.target_where {
+                    validate_trigger_refs_expr(tw, tbl, trigger_name, allow_old, allow_new)?;
+                }
                 if let ConflictAction::Update(ups) = &oc.action {
                     for (_, e) in ups {
                         validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
@@ -670,8 +678,14 @@ impl<'a> TriggerBinder<'a> {
                 };
                 let on_conflict = match &q.on_conflict {
                     Some(oc) => {
+                        let target_where = oc
+                            .target_where
+                            .as_ref()
+                            .map(|tw| self.rewrite_expr(tw))
+                            .transpose()?;
                         let action = match &oc.action {
                             ConflictAction::Nothing => ConflictAction::Nothing,
+                            ConflictAction::Replace => ConflictAction::Replace,
                             ConflictAction::Update(ups) => {
                                 let mut new_ups = Vec::with_capacity(ups.len());
                                 for (c, e) in ups {
@@ -687,6 +701,7 @@ impl<'a> TriggerBinder<'a> {
                             .transpose()?;
                         Some(OnConflict {
                             columns: oc.columns.clone(),
+                            target_where,
                             action,
                             filter,
                         })
@@ -696,6 +711,7 @@ impl<'a> TriggerBinder<'a> {
                 Ok(Statement::Put(PutQuery {
                     with_recursive: q.with_recursive,
                     ctes,
+                    conflict_policy: q.conflict_policy,
                     table: q.table.clone(),
                     rows,
                     source,
@@ -715,6 +731,7 @@ impl<'a> TriggerBinder<'a> {
                 Ok(Statement::Update(UpdateQuery {
                     with_recursive: q.with_recursive,
                     ctes,
+                    conflict_policy: q.conflict_policy,
                     table: q.table.clone(),
                     alias: q.alias.clone(),
                     allow_scan: q.allow_scan,
@@ -746,9 +763,10 @@ impl<'a> TriggerBinder<'a> {
 
 impl Engine {
     /// Fires all matching `BEFORE` or `AFTER` triggers registered on `tbl` inside the current
-    /// active transaction, binding `OLD` and `NEW` references, handling `RAISE(...)`, and
-    /// enforcing [`MAX_TRIGGER_DEPTH`].
-    #[allow(clippy::too_many_arguments)]
+    /// active transaction, binding `OLD` and `NEW` references, refreshing live row state between
+    /// chained `BEFORE` triggers when `pk_bytes` is provided, rolling back partial inner DML on
+    /// `RAISE(IGNORE)`, handling `PRAGMA recursive_triggers`, and enforcing [`MAX_TRIGGER_DEPTH`].
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn fire_triggers(
         &self,
         session: &mut Session,
@@ -757,6 +775,7 @@ impl Engine {
         event: &FiredEvent<'_>,
         old: Option<&RowMap>,
         new: Option<&RowMap>,
+        pk_bytes: Option<&[u8]>,
     ) -> Result<TriggerOutcome, HpqlError> {
         if tbl.triggers.is_empty() {
             return Ok(TriggerOutcome::Proceed);
@@ -766,6 +785,8 @@ impl Engine {
             .iter()
             .filter(|tr| {
                 tr.timing == timing
+                    && (session.recursive_triggers
+                        || !session.active_triggers.iter().any(|n| n == &tr.name))
                     && match (&tr.event, event) {
                         (TriggerEvent::Insert, FiredEvent::Insert)
                         | (TriggerEvent::Delete, FiredEvent::Delete)
@@ -777,7 +798,9 @@ impl Engine {
                                 columns: Some(cols),
                             },
                             FiredEvent::Update { updated_cols },
-                        ) => cols.iter().any(|c| updated_cols.iter().any(|u| u == c)),
+                        ) => cols
+                            .iter()
+                            .any(|c| updated_cols.iter().any(|u| u.eq_ignore_ascii_case(c))),
                         _ => false,
                     }
             })
@@ -792,12 +815,50 @@ impl Engine {
             )));
         }
 
+        let saved_last_changes = session.last_changes;
+        let saved_last_rowid = session.last_insert_rowid;
+        let db = session.database.clone();
         session.trigger_depth += 1;
         let run_result = (|| -> Result<TriggerOutcome, HpqlError> {
-            for tr in matching {
+            let mut cur_old: Option<std::borrow::Cow<'_, RowMap>> =
+                old.map(std::borrow::Cow::Borrowed);
+            let mut cur_new: Option<std::borrow::Cow<'_, RowMap>> =
+                new.map(std::borrow::Cow::Borrowed);
+            for (tr_idx, tr) in matching.iter().enumerate() {
+                // If an earlier BEFORE trigger mutated or deleted this target row in storage,
+                // refresh OLD/NEW so subsequent BEFORE triggers never observe stale snapshots.
+                if tr_idx > 0
+                    && timing == TriggerTiming::Before
+                    && cur_old.is_some()
+                    && let Some(pk) = pk_bytes
+                {
+                    let Some(live) =
+                        Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, pk)?
+                    else {
+                        return Ok(TriggerOutcome::Ignore);
+                    };
+                    if cur_old.as_deref() != Some(&live) {
+                        if let FiredEvent::Update { updated_cols } = event
+                            && let Some(orig_new) = new
+                        {
+                            let mut merged = live.clone();
+                            for col in *updated_cols {
+                                if let Some(v) = orig_new.get(col) {
+                                    merged.insert(col.clone(), v.clone());
+                                }
+                            }
+                            if tbl.has_generated_columns() {
+                                super::materialize_generated_columns(tbl, &mut merged)?;
+                            }
+                            cur_new = Some(std::borrow::Cow::Owned(merged));
+                        }
+                        cur_old = Some(std::borrow::Cow::Owned(live));
+                    }
+                }
                 if let Some(when_sql) = &tr.when_expr {
                     let parsed_when = cached_partial_where_expr(when_sql)?;
-                    let mut when_binder = TriggerBinder::new(tbl, old, new);
+                    let mut when_binder =
+                        TriggerBinder::new(tbl, cur_old.as_deref(), cur_new.as_deref());
                     let bound_when = when_binder.rewrite_expr(&parsed_when)?;
                     let cond_res = if expr_has_subquery(&bound_when) {
                         let empty_row = RowMap::new();
@@ -826,24 +887,74 @@ impl Engine {
                         Err(e) => return Err(e),
                     }
                 }
-                for body_sql in &tr.body_statements {
-                    let parsed_stmt = cached_trigger_stmt(body_sql)?;
-                    let mut binder = TriggerBinder::new(tbl, old, new);
-                    let bound_stmt = binder.rewrite_stmt(&parsed_stmt)?;
-                    match self.execute_inner(session, &bound_stmt, &binder.params) {
-                        Ok(_) => {}
-                        Err(HpqlError::Storage(ref msg))
-                            if msg == crate::eval::RAISE_IGNORE_SENTINEL =>
-                        {
-                            return Ok(TriggerOutcome::Ignore);
+                session.active_triggers.push(tr.name.clone());
+                let body_res = (|| -> Result<TriggerOutcome, HpqlError> {
+                    for body_sql in &tr.body_statements {
+                        let parsed_stmt = cached_trigger_stmt(body_sql)?;
+                        let mut binder =
+                            TriggerBinder::new(tbl, cur_old.as_deref(), cur_new.as_deref());
+                        let bound_stmt = binder.rewrite_stmt(&parsed_stmt)?;
+                        let is_dml = matches!(
+                            bound_stmt,
+                            Statement::Put(_) | Statement::Update(_) | Statement::Delete(_)
+                        );
+                        let inner_sp = if is_dml && session.in_transaction() {
+                            let sp_name = format!(
+                                "__hpql_trg_dml_{}_{}",
+                                session.trigger_depth,
+                                session.internal_sp_seq
+                            );
+                            session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+                            self.savepoint_internal_tx_session(session, &sp_name)?;
+                            Some(sp_name)
+                        } else {
+                            None
+                        };
+                        match self.execute_inner(session, &bound_stmt, &binder.params) {
+                            Ok(_) => {
+                                if let Some(sp) = inner_sp {
+                                    self.release_savepoint_tx_session(session, &sp)?;
+                                }
+                            }
+                            Err(HpqlError::Storage(ref msg))
+                                if msg == crate::eval::RAISE_IGNORE_SENTINEL =>
+                            {
+                                if let Some(sp) = inner_sp {
+                                    let _ = self.rollback_to_savepoint_tx_session(session, &sp);
+                                    let _ = self.release_savepoint_tx_session(session, &sp);
+                                }
+                                return Ok(TriggerOutcome::Ignore);
+                            }
+                            Err(e) => {
+                                if let Some(sp) = inner_sp {
+                                    if !crate::eval::is_raise_fail(&e) {
+                                        let _ = self.rollback_to_savepoint_tx_session(session, &sp);
+                                    }
+                                    let _ = self.release_savepoint_tx_session(session, &sp);
+                                }
+                                return Err(e);
+                            }
                         }
-                        Err(e) => return Err(e),
                     }
+                    Ok(TriggerOutcome::Proceed)
+                })();
+                session.active_triggers.pop();
+                match body_res? {
+                    TriggerOutcome::Proceed => {}
+                    TriggerOutcome::Ignore => return Ok(TriggerOutcome::Ignore),
                 }
             }
             Ok(TriggerOutcome::Proceed)
         })();
         session.trigger_depth -= 1;
+        session.last_changes = saved_last_changes;
+        session.last_insert_rowid = saved_last_rowid;
+        crate::eval::update_session_dml_state(
+            session.last_changes,
+            session.last_insert_rowid.unwrap_or(0),
+            session.total_changes,
+            session.sqlite_mode,
+        );
         run_result
     }
 }

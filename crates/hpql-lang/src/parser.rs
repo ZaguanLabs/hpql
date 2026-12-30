@@ -9,9 +9,9 @@ use hpql_core::{
 };
 
 use crate::ast::{
-    AlterAction, BinOp, ColRef, ConflictAction, CursorSpec, DeleteQuery, Expr, GetQuery, Grouping,
-    JoinClause, JoinKind, NearClause, NestedSelect, OnConflict, OrderItem, PutQuery, SelectItem,
-    Statement, UpdateQuery,
+    AlterAction, BinOp, ColRef, ConflictAction, ConflictPolicy, CursorSpec, DeleteQuery, Expr,
+    GetQuery, Grouping, JoinClause, JoinKind, NearClause, NestedSelect, OnConflict, OrderItem,
+    PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use crate::{Token, TokenKind};
 
@@ -1999,7 +1999,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_opt_conflict_policy(&mut self) -> Option<ConflictPolicy> {
+        if !self.is_kw("OR") {
+            return None;
+        }
+        let policy = match self.peek_n(1).map(|t| &t.kind) {
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("IGNORE") => ConflictPolicy::Ignore,
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("REPLACE") => {
+                ConflictPolicy::Replace
+            }
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("ABORT") => ConflictPolicy::Abort,
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("ROLLBACK") => {
+                ConflictPolicy::Rollback
+            }
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("FAIL") => ConflictPolicy::Fail,
+            _ => return None,
+        };
+        let _ = self.eat_kw("OR");
+        self.pos += 1;
+        Some(policy)
+    }
+
     fn parse_put(&mut self) -> Result<PutQuery, HpqlError> {
+        let conflict_policy = self.parse_opt_conflict_policy();
         if self.is_kw("INTO")
             && matches!(
                 self.peek_n(1).map(|t| &t.kind),
@@ -2043,8 +2065,15 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind(&TokenKind::RParen)?;
             }
+            let target_where = if !columns.is_empty() && self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
             let action = if self.eat_kw("NOTHING") {
                 ConflictAction::Nothing
+            } else if self.eat_kw("REPLACE") {
+                ConflictAction::Replace
             } else {
                 self.expect_kw("UPDATE")?;
                 ConflictAction::Update(self.parse_field_block()?)
@@ -2056,6 +2085,7 @@ impl<'a> Parser<'a> {
             };
             Some(OnConflict {
                 columns,
+                target_where,
                 action,
                 filter,
             })
@@ -2076,6 +2106,7 @@ impl<'a> Parser<'a> {
         Ok(PutQuery {
             with_recursive: false,
             ctes: Vec::new(),
+            conflict_policy,
             table,
             rows,
             source,
@@ -2115,6 +2146,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_update(&mut self) -> Result<UpdateQuery, HpqlError> {
+        let conflict_policy = self.parse_opt_conflict_policy();
         let table = self.expect_ident()?;
         let alias = if self.eat_kw("AS") || self.is_dml_alias_candidate() {
             Some(self.expect_ident()?)
@@ -2152,6 +2184,7 @@ impl<'a> Parser<'a> {
         Ok(UpdateQuery {
             with_recursive: false,
             ctes: Vec::new(),
+            conflict_policy,
             table,
             alias,
             allow_scan,

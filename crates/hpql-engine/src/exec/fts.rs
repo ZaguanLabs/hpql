@@ -1999,6 +1999,35 @@ impl Engine {
         )
     }
 
+    /// Executes BM25F full-text search against `session`'s active snapshot/transaction view
+    /// (seeing uncommitted writes, deletes, savepoint rollbacks, and pending DDL), with
+    /// optional `filter_sql` and column projection.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn fts_search_rows_in_session_filtered(
+        &self,
+        session: &super::Session,
+        table: &str,
+        index_name: &str,
+        query: &str,
+        options: FtsSearchOptions,
+        filter_sql: Option<&str>,
+        params: &Params,
+        select_cols: &[&str],
+    ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        let tbl = self.session_table(session, &session.database, table)?;
+        Self::fts_search_rows_in_view(
+            session.view(self),
+            &session.database,
+            &tbl,
+            index_name,
+            query,
+            options,
+            filter_sql,
+            params,
+            select_cols,
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
