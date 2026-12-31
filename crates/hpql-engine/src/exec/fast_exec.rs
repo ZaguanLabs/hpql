@@ -1327,7 +1327,9 @@ impl Engine {
         // Compile ORDER BY into output column indices (rejecting COLLATE NOCASE or unprojected exprs).
         let mut order_spec: Vec<(usize, SortOrder)> = Vec::with_capacity(q.order_by.len());
         for item in &q.order_by {
-            if matches!(item.expr, Expr::Collate { nocase: true, .. }) {
+            if matches!(item.expr, Expr::Collate { nocase: true, .. })
+                || item.has_non_default_nulls()
+            {
                 return Ok(None);
             }
             let out_idx = if let Expr::Int(ord) = &item.expr
@@ -2102,7 +2104,9 @@ impl Engine {
         // Compile ORDER BY into output column positions.
         let mut order_spec: Vec<(usize, SortOrder)> = Vec::with_capacity(q.order_by.len());
         for item in &q.order_by {
-            if matches!(item.expr, Expr::Collate { nocase: true, .. }) {
+            if matches!(item.expr, Expr::Collate { nocase: true, .. })
+                || item.has_non_default_nulls()
+            {
                 return Ok(None);
             }
             let out_idx = if let Expr::Int(ord) = &item.expr

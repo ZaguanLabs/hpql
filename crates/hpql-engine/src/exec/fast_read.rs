@@ -2381,6 +2381,9 @@ pub(super) fn compile_filter(
 fn compile_order(tbl: &TableDef, q: &GetQuery) -> Option<Vec<(usize, SortOrder)>> {
     let mut order = Vec::with_capacity(q.order_by.len());
     for item in &q.order_by {
+        if item.has_non_default_nulls() {
+            return None;
+        }
         let Expr::Col(col) = &item.expr else {
             return None;
         };
@@ -2399,8 +2402,7 @@ fn index_satisfies_order(
     let idx = Engine::all_indexes(tbl)
         .into_iter()
         .find(|i| i.name == index_name)?;
-    let suffix = idx.columns.get(prefix_len..)?;
-    scan::traversal(tbl, suffix, q)
+    scan::traversal_index(tbl, &idx, prefix_len, q)
 }
 
 #[inline]

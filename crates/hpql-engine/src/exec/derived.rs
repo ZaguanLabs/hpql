@@ -53,6 +53,7 @@ fn materialize(
     input: Vec<Row>,
     q: &GetQuery,
     params: &Params,
+    reject_duplicate_cols: bool,
 ) -> Result<Vec<RowMap>, HpqlError> {
     let mut rows = Vec::new();
     for row in input {
@@ -62,10 +63,19 @@ fn materialize(
             charge(c.len() + heap_bytes(&v), 1)?;
             if let Some(alias) = &q.alias {
                 charge(96 + alias.len() + c.len() + heap_bytes(&v), 1)?;
-                map.insert(format!("{alias}.{c}"), v.clone());
+                let qk = format!("{alias}.{c}");
+                if reject_duplicate_cols {
+                    map.insert(qk, v.clone());
+                } else {
+                    map.entry(qk).or_insert_with(|| v.clone());
+                }
             }
-            if map.insert(c.clone(), v).is_some() {
-                return Err(invalid("duplicate derived column"));
+            if reject_duplicate_cols {
+                if map.insert(c.clone(), v).is_some() {
+                    return Err(invalid("duplicate derived column"));
+                }
+            } else {
+                map.entry(c.clone()).or_insert(v);
             }
         }
         if let Some(filter) = &q.filter
@@ -95,6 +105,45 @@ pub(super) fn execute(
     let QueryResult::Rows { columns, rows, .. } = input else {
         return Err(invalid("expected derived rows"));
     };
+    if session.sqlite_mode {
+        super::validate_sqlite_derived_columns(&columns, q, None)?;
+    }
+    let mut effective_q = std::borrow::Cow::Borrowed(q);
+    if let Some(inner_q) = &q.derived {
+        let nocase_cols = engine.infer_query_nocase_cols(session, &inner_q.query, ctes);
+        if nocase_cols.iter().any(|&b| b) {
+            let mut specs = super::NocaseColSpecs::default();
+            let qual = q.alias.as_deref().unwrap_or(&q.table).to_owned();
+            for (c, &is_nc) in columns.iter().zip(&nocase_cols) {
+                if is_nc {
+                    specs.qualified.push((qual.clone(), c.clone()));
+                    specs.unqualified.push(c.clone());
+                }
+            }
+            if !specs.is_empty() {
+                let mut tagged = q.clone();
+                if let Some(f) = &tagged.filter {
+                    tagged.filter = Some(super::tag_nocase_expr(f, &specs));
+                }
+                for o in &mut tagged.order_by {
+                    o.expr = super::tag_nocase_expr(&o.expr, &specs);
+                }
+                for g in &mut tagged.group_by {
+                    *g = super::tag_nocase_expr(g, &specs);
+                }
+                if let Some(h) = &tagged.having {
+                    tagged.having = Some(super::tag_nocase_expr(h, &specs));
+                }
+                for item in &mut tagged.select {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        *expr = super::tag_nocase_expr(expr, &specs);
+                    }
+                }
+                effective_q = std::borrow::Cow::Owned(tagged);
+            }
+        }
+    }
+    let q = effective_q.as_ref();
     if names.is_empty()
         && q.group_by.is_empty()
         && q.having.is_none()
@@ -113,10 +162,10 @@ pub(super) fn execute(
             &rows,
             q,
             params,
-            true,
+            !session.sqlite_mode,
         );
     }
-    let mut rows = materialize(&columns, rows, q, params)?;
+    let mut rows = materialize(&columns, rows, q, params, !session.sqlite_mode)?;
     if !q.group_by.is_empty() || has_aggregates(&q.select) {
         if !names.is_empty() {
             return Err(invalid("cannot increment counters in an aggregate"));

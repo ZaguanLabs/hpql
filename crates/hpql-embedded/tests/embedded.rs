@@ -8020,19 +8020,17 @@ fn issues_29_30_31_32_writeonly_not_recursive_json_agg_correlated_derived_and_ro
                 .collect();
             assert_eq!(hits, vec!["m_a", "m_z"]);
 
-            // WITHOUT ROWID table has no hidden rowid
+            // WITHOUT ROWID table has no hidden rowid and rejects `SELECT rowid` like SQLite
             db.execute_sql_batch(
                 "
                 CREATE TABLE no_rid (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
                 INSERT INTO no_rid VALUES ('x', 1);
                 ",
             )?;
-            assert_eq!(
-                db.query_sql("SELECT rowid FROM no_rid", &params! {})?
-                    .first()
-                    .unwrap()
-                    .get::<Option<i64>>("rowid")?,
-                None
+            assert!(
+                db.query_sql("SELECT rowid FROM no_rid", &params! {})
+                    .is_err(),
+                "WITHOUT ROWID table must reject `SELECT rowid` with no such column"
             );
         }
 

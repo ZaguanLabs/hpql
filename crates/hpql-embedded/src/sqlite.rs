@@ -628,6 +628,7 @@ impl Database {
                     "ROLLBACK requires an active transaction",
                 ))?;
                 self.engine()?.rollback_tx_session(sess)?;
+                self.sync_sqlite_session(sess);
                 Ok(ExecOutcome::Message("TX ROLLBACK".to_owned()))
             }
             SqlitePlan::Savepoint(name) => {

@@ -117,6 +117,7 @@ pub enum FkAction {
     Restrict,
     Cascade,
     SetNull,
+    NoAction,
 }
 
 /// Foreign key reference attached to a column.

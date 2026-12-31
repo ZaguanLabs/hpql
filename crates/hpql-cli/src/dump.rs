@@ -692,6 +692,7 @@ const fn format_fk_action(action: FkAction) -> &'static str {
     match action {
         FkAction::Cascade => "CASCADE",
         FkAction::SetNull => "SET NULL",
+        FkAction::NoAction => "NO ACTION",
         _ => "RESTRICT",
     }
 }

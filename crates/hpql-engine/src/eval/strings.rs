@@ -832,6 +832,9 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
     if name == "printf" {
         return eval_printf(values);
     }
+    if name == "hex" && super::is_sqlite_mode() && matches!(values, [Value::Null]) {
+        return Ok(Value::Str(String::new()));
+    }
     if values.contains(&Value::Null) {
         return Ok(Value::Null);
     }

@@ -31,13 +31,43 @@ pub(super) fn traversal(
     suffix: &[(String, SortOrder)],
     q: &GetQuery,
 ) -> Option<SortOrder> {
+    traversal_with_unique(table, suffix, false, q)
+}
+
+fn traversal_with_unique(
+    table: &TableDef,
+    suffix: &[(String, SortOrder)],
+    suffix_strictly_unique: bool,
+    q: &GetQuery,
+) -> Option<SortOrder> {
     if q.order_by.is_empty() {
         return Some(SortOrder::Asc);
     }
     let pk_cols = Engine::pk_cols(table).ok()?;
+    let mut eff_order: Vec<&hpql_lang::ast::OrderItem> = Vec::with_capacity(q.order_by.len());
+    let mut seen_cols: Vec<&str> = Vec::with_capacity(q.order_by.len());
+    for item in &q.order_by {
+        if let Expr::Col(col) = &item.expr
+            && qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref())
+            && let Some(resolved) = table.resolve_column_name(&col.name)
+        {
+            if seen_cols.contains(&resolved) {
+                continue;
+            }
+            seen_cols.push(resolved);
+        }
+        eff_order.push(item);
+    }
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
         let mut matched = true;
-        for (i, item) in q.order_by.iter().enumerate() {
+        for (i, item) in eff_order.iter().enumerate() {
+            if (suffix_strictly_unique && i == suffix.len())
+                || i == suffix.len() + pk_cols.len()
+            {
+                // All rows are already strictly unique on the matched prefix; remaining
+                // ORDER BY terms can never break a tie.
+                break;
+            }
             let Expr::Col(col) = &item.expr else {
                 matched = false;
                 break;
@@ -107,18 +137,50 @@ pub(super) fn traversal_index(
     prefix_len: usize,
     q: &GetQuery,
 ) -> Option<SortOrder> {
+    let idx_strictly_unique = idx.unique
+        && idx.where_sql.is_none()
+        && idx.columns.iter().all(|(col_name, _)| {
+            table
+                .columns
+                .iter()
+                .find(|c| &c.name == col_name)
+                .is_some_and(|c| !c.nullable)
+        });
     if !idx.has_expr_keys() {
-        return traversal(table, idx.columns.get(prefix_len..)?, q);
+        return traversal_with_unique(
+            table,
+            idx.columns.get(prefix_len..)?,
+            idx_strictly_unique,
+            q,
+        );
     }
     if q.order_by.is_empty() {
         return Some(SortOrder::Asc);
     }
     let pk_cols = Engine::pk_cols(table).ok()?;
+    let mut eff_order: Vec<&hpql_lang::ast::OrderItem> = Vec::with_capacity(q.order_by.len());
+    let mut seen_exprs: Vec<Expr> = Vec::with_capacity(q.order_by.len());
+    for item in &q.order_by {
+        if let Some(canon) =
+            super::canonicalize_table_expr(&item.expr, &table.name, q.alias.as_deref())
+        {
+            if seen_exprs.contains(&canon) {
+                continue;
+            }
+            seen_exprs.push(canon);
+        }
+        eff_order.push(item);
+    }
     let suffix_len = idx.columns.len().saturating_sub(prefix_len);
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
         let mut matched = true;
-        for (i, item) in q.order_by.iter().enumerate() {
+        for (i, item) in eff_order.iter().enumerate() {
             let slot = prefix_len + i;
+            if (idx_strictly_unique && slot == idx.columns.len())
+                || i == suffix_len + pk_cols.len()
+            {
+                break;
+            }
             if slot < idx.columns.len() {
                 let (ref col_name, idx_order) = idx.columns[slot];
                 let effective = if reverse {
@@ -217,6 +279,10 @@ pub(super) fn can_stream_base(q: &GetQuery) -> bool {
         && q.after.is_none()
         && q.group_by.is_empty()
         && q.having.is_none()
+        && !q
+            .order_by
+            .iter()
+            .any(hpql_lang::ast::OrderItem::has_non_default_nulls)
         && !has_aggregates(&q.select)
         && !super::has_window_functions(&q.select)
         && q.joins.iter().all(|j| {
@@ -286,31 +352,31 @@ pub(super) struct LeftPkJoinStreamSpec {
 const MINMAX_VAL_PARAM: &str = "__hpql_minmax_val";
 
 pub(super) struct MinMaxTarget {
-    pub(super) out_col: String,
+    pub(super) outputs: Vec<(String, Option<Expr>)>,
     pub(super) col_idx: usize,
     pub(super) col_name: String,
     pub(super) is_max: bool,
-    pub(super) wrapper: Option<Expr>,
 }
 
 pub(super) struct MinMaxSpec {
-    pub(super) column: String,
+    pub(super) outputs: Vec<(String, Option<Expr>)>,
     pub(super) col_idx: usize,
     pub(super) index_name: Option<String>,
     pub(super) is_max: bool,
     pub(super) reverse: bool,
-    pub(super) wrapper: Option<Expr>,
 }
 
-/// Walks a single `SELECT` expression and extracts a unique `MIN(col)` or `MAX(col)` aggregate
-/// wrapped in zero or more pure scalar expressions (e.g. `MAX(v) + 1`, `COALESCE(MAX(v), 0)`),
-/// returning `(col_ref, is_max, substituted_expr)` where the aggregate node is replaced with
-/// `Expr::Param(MINMAX_VAL_PARAM)`. Returns `None` if there are 0 or >1 aggregates, any bare
-/// column reference outside the aggregate, or any subquery/window/filtered aggregate.
+/// Walks a `SELECT` expression and extracts references to a single shared `MIN(col)` or
+/// `MAX(col)` aggregate wrapped in zero or more pure scalar expressions (e.g. `MAX(v) + 1`,
+/// `COALESCE(MAX(v), 0)`), replacing each matching aggregate node with
+/// `Expr::Param(MINMAX_VAL_PARAM)`. Returns `None` if there is any conflicting aggregate,
+/// bare column reference outside the aggregate, or subquery/window/filtered aggregate.
 #[allow(clippy::too_many_lines)]
-fn extract_wrapped_minmax<'a>(
-    expr: &'a Expr,
-    found: &mut Option<(&'a hpql_lang::ast::ColRef, bool)>,
+fn extract_wrapped_minmax(
+    expr: &Expr,
+    table: &TableDef,
+    table_alias: Option<&str>,
+    found: &mut Option<(usize, bool, String)>,
 ) -> Option<Expr> {
     match expr {
         Expr::Null
@@ -320,35 +386,40 @@ fn extract_wrapped_minmax<'a>(
         | Expr::Str(_)
         | Expr::VecLit(_)
         | Expr::Param(_) => Some(expr.clone()),
-        Expr::Not(inner) => Some(Expr::Not(Box::new(extract_wrapped_minmax(inner, found)?))),
+        Expr::Not(inner) => Some(Expr::Not(Box::new(extract_wrapped_minmax(
+            inner,
+            table,
+            table_alias,
+            found,
+        )?))),
         Expr::Collate {
             expr: inner,
             nocase,
         } => Some(Expr::Collate {
-            expr: Box::new(extract_wrapped_minmax(inner, found)?),
+            expr: Box::new(extract_wrapped_minmax(inner, table, table_alias, found)?),
             nocase: *nocase,
         }),
         Expr::IsNull {
             expr: inner,
             negated,
         } => Some(Expr::IsNull {
-            expr: Box::new(extract_wrapped_minmax(inner, found)?),
+            expr: Box::new(extract_wrapped_minmax(inner, table, table_alias, found)?),
             negated: *negated,
         }),
         Expr::Binary { left, op, right } => Some(Expr::Binary {
-            left: Box::new(extract_wrapped_minmax(left, found)?),
+            left: Box::new(extract_wrapped_minmax(left, table, table_alias, found)?),
             op: *op,
-            right: Box::new(extract_wrapped_minmax(right, found)?),
+            right: Box::new(extract_wrapped_minmax(right, table, table_alias, found)?),
         }),
         Expr::InList {
             expr: inner,
             list,
             negated,
         } => {
-            let new_inner = extract_wrapped_minmax(inner, found)?;
+            let new_inner = extract_wrapped_minmax(inner, table, table_alias, found)?;
             let mut new_list = Vec::with_capacity(list.len());
             for item in list {
-                new_list.push(extract_wrapped_minmax(item, found)?);
+                new_list.push(extract_wrapped_minmax(item, table, table_alias, found)?);
             }
             Some(Expr::InList {
                 expr: Box::new(new_inner),
@@ -363,12 +434,17 @@ fn extract_wrapped_minmax<'a>(
             let mut new_branches = Vec::with_capacity(branches.len());
             for (c, v) in branches {
                 new_branches.push((
-                    extract_wrapped_minmax(c, found)?,
-                    extract_wrapped_minmax(v, found)?,
+                    extract_wrapped_minmax(c, table, table_alias, found)?,
+                    extract_wrapped_minmax(v, table, table_alias, found)?,
                 ));
             }
             let new_else = match else_expr {
-                Some(e) => Some(Box::new(extract_wrapped_minmax(e, found)?)),
+                Some(e) => Some(Box::new(extract_wrapped_minmax(
+                    e,
+                    table,
+                    table_alias,
+                    found,
+                )?)),
                 None => None,
             };
             Some(Expr::Case {
@@ -389,13 +465,24 @@ fn extract_wrapped_minmax<'a>(
                 return None;
             }
             if matches!(upper.as_str(), "MIN" | "MAX") && args.len() <= 1 {
-                if *distinct || found.is_some() {
+                if *distinct {
                     return None;
                 }
                 let [Expr::Col(col)] = args.as_slice() else {
                     return None;
                 };
-                *found = Some((col, upper == "MAX"));
+                if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, table_alias) {
+                    return None;
+                }
+                let col_idx = table.resolve_column_index(&col.name)?;
+                let is_max = upper == "MAX";
+                if let Some((prev_idx, prev_max, _)) = found.as_ref() {
+                    if *prev_idx != col_idx || *prev_max != is_max {
+                        return None;
+                    }
+                } else {
+                    *found = Some((col_idx, is_max, col.name.clone()));
+                }
                 return Some(Expr::Param(MINMAX_VAL_PARAM.to_owned()));
             }
             if *distinct {
@@ -403,7 +490,7 @@ fn extract_wrapped_minmax<'a>(
             }
             let mut new_args = Vec::with_capacity(args.len());
             for arg in args {
-                new_args.push(extract_wrapped_minmax(arg, found)?);
+                new_args.push(extract_wrapped_minmax(arg, table, table_alias, found)?);
             }
             Some(Expr::FuncCall {
                 name: name.clone(),
@@ -415,15 +502,13 @@ fn extract_wrapped_minmax<'a>(
     }
 }
 
-/// Extracts `MinMaxTarget` when `q` is a single-item `SELECT MIN(col)` / `SELECT MAX(col)`
-/// (optionally wrapped in pure scalar expressions like `MAX(col) + 1` or `COALESCE(MAX(col), 0)`)
-/// without `GROUP BY`, `HAVING`, `JOIN`, `ORDER BY`, `NEAR`, `AFTER`, `FOR UPDATE`, `TTL`,
-/// or subquery predicates, on an ordered column.
+/// Extracts `MinMaxTarget` when every item in `q.select` depends solely on a single shared
+/// `MIN(col)` or `MAX(col)` aggregate (optionally wrapped in pure scalar expressions like
+/// `COALESCE(MAX(col), -1), MAX(col) + 1`) without `GROUP BY`, `HAVING`, `JOIN`, `ORDER BY`,
+/// `NEAR`, `AFTER`, `FOR UPDATE`, `TTL`, or subquery predicates, on an ordered column.
 pub(super) fn single_minmax_target(q: &GetQuery, table: &TableDef) -> Option<MinMaxTarget> {
-    let [SelectItem::Expr { expr, alias }] = q.select.as_slice() else {
-        return None;
-    };
-    if q.filter.as_ref().is_some_and(expr_has_subquery)
+    if q.select.is_empty()
+        || q.filter.as_ref().is_some_and(expr_has_subquery)
         || table.ttl_column.is_some()
         || q.near.is_some()
         || q.for_update
@@ -436,32 +521,41 @@ pub(super) fn single_minmax_target(q: &GetQuery, table: &TableDef) -> Option<Min
         return None;
     }
     let mut found = None;
-    let substituted = extract_wrapped_minmax(expr, &mut found)?;
-    let (col, is_max) = found?;
-    if !qualifier_matches_table(col.qualifier.as_deref(), &table.name, q.alias.as_deref()) {
-        return None;
+    let mut raw_outputs = Vec::with_capacity(q.select.len());
+    for (i, item) in q.select.iter().enumerate() {
+        let SelectItem::Expr { expr, alias } = item else {
+            return None;
+        };
+        let substituted = extract_wrapped_minmax(expr, table, q.alias.as_deref(), &mut found)?;
+        let is_bare = matches!(substituted, Expr::Param(ref p) if p == MINMAX_VAL_PARAM);
+        raw_outputs.push((i, expr, alias.as_deref(), is_bare, substituted));
     }
-    let col_idx = table.resolve_column_index(&col.name)?;
+    let (col_idx, is_max, raw_col_name) = found?;
     let col_def = &table.columns[col_idx];
     if !super::is_ordered_column_type(&col_def.col_type) {
         return None;
     }
-    let is_bare = matches!(substituted, Expr::Param(ref p) if p == MINMAX_VAL_PARAM);
-    let out_col = alias.clone().unwrap_or_else(|| {
-        if is_bare {
-            format!("{}({})", if is_max { "max" } else { "min" }, col.name)
-        } else if let Expr::FuncCall { name, .. } = expr {
-            name.to_ascii_lowercase()
-        } else {
-            "col_0".to_owned()
-        }
-    });
+    let mut outputs = Vec::with_capacity(raw_outputs.len());
+    for (i, expr, alias, is_bare, substituted) in raw_outputs {
+        let out_col = alias.map_or_else(
+            || {
+                if is_bare {
+                    format!("{}({})", if is_max { "max" } else { "min" }, raw_col_name)
+                } else if let Expr::FuncCall { name, .. } = expr {
+                    name.to_ascii_lowercase()
+                } else {
+                    format!("col_{i}")
+                }
+            },
+            str::to_owned,
+        );
+        outputs.push((out_col, (!is_bare).then_some(substituted)));
+    }
     Some(MinMaxTarget {
-        out_col,
+        outputs,
         col_idx,
         col_name: col_def.name.clone(),
         is_max,
-        wrapper: (!is_bare).then_some(substituted),
     })
 }
 
@@ -482,12 +576,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         super::ResolvedIndexHint::NotIndexed | super::ResolvedIndexHint::PrimaryKey => {
             if is_leading_pk {
                 return Some(MinMaxSpec {
-                    column: target.out_col,
+                    outputs: target.outputs,
                     col_idx: target.col_idx,
                     index_name: None,
                     is_max: target.is_max,
                     reverse: target.is_max,
-                    wrapper: target.wrapper,
                 });
             }
             return None;
@@ -503,12 +596,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
                 {
                     let reverse = target.is_max ^ (*idx_ord == SortOrder::Desc);
                     return Some(MinMaxSpec {
-                        column: target.out_col,
+                        outputs: target.outputs,
                         col_idx: target.col_idx,
                         index_name: Some(idx.name),
                         is_max: target.is_max,
                         reverse,
-                        wrapper: target.wrapper,
                     });
                 }
             }
@@ -519,12 +611,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
 
     if is_leading_pk {
         return Some(MinMaxSpec {
-            column: target.out_col,
+            outputs: target.outputs,
             col_idx: target.col_idx,
             index_name: None,
             is_max: target.is_max,
             reverse: target.is_max,
-            wrapper: target.wrapper,
         });
     }
     for idx in Engine::all_indexes(table) {
@@ -537,12 +628,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
         {
             let reverse = target.is_max ^ (*idx_ord == SortOrder::Desc);
             return Some(MinMaxSpec {
-                column: target.out_col,
+                outputs: target.outputs,
                 col_idx: target.col_idx,
                 index_name: Some(idx.name),
                 is_max: target.is_max,
                 reverse,
-                wrapper: target.wrapper,
             });
         }
     }
@@ -550,12 +640,11 @@ pub(super) fn minmax_spec(q: &GetQuery, table: &TableDef) -> Option<MinMaxSpec> 
 }
 
 pub(super) struct FilteredMinMaxSpec {
-    pub column: String,
+    pub outputs: Vec<(String, Option<Expr>)>,
     pub col_name: String,
     pub col_idx: usize,
     pub is_max: bool,
     pub reverse: bool,
-    pub wrapper: Option<Expr>,
 }
 
 /// Detects a filtered `SELECT MIN(col)` or `SELECT MAX(col)` (including scalar wrappers) whose
@@ -627,12 +716,11 @@ pub(super) fn filtered_minmax_spec(
     };
 
     Some(FilteredMinMaxSpec {
-        column: target.out_col,
+        outputs: target.outputs,
         col_name: target.col_name,
         col_idx: target.col_idx,
         is_max: target.is_max,
         reverse,
-        wrapper: target.wrapper,
     })
 }
 
@@ -734,22 +822,29 @@ impl Engine {
                 },
             )?;
         }
+        let columns: Vec<String> = spec.outputs.iter().map(|(c, _)| c.clone()).collect();
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
             vec![]
         } else {
-            let final_val = if let Some(wrapper) = &spec.wrapper {
-                let mut eval_params = params.clone();
-                eval_params.insert(MINMAX_VAL_PARAM.to_owned(), result);
-                super::eval_expr(wrapper, None, &eval_params)?
-            } else {
-                result
-            };
-            vec![Row {
-                values: vec![final_val],
-            }]
+            let mut eval_params_opt: Option<Params> = None;
+            let mut values = Vec::with_capacity(spec.outputs.len());
+            for (_, wrapper) in &spec.outputs {
+                let val = if let Some(w) = wrapper {
+                    let ep = eval_params_opt.get_or_insert_with(|| {
+                        let mut p = params.clone();
+                        p.insert(MINMAX_VAL_PARAM.to_owned(), result.clone());
+                        p
+                    });
+                    super::eval_expr(w, None, ep)?
+                } else {
+                    result.clone()
+                };
+                values.push(val);
+            }
+            vec![Row { values }]
         };
         Ok(QueryResult::Rows {
-            columns: vec![spec.column.clone()],
+            columns,
             rows,
             next_cursor: None,
             affected: 0,
@@ -881,22 +976,29 @@ impl Engine {
                 _ => {}
             }
         }
+        let columns: Vec<String> = spec.outputs.iter().map(|(c, _)| c.clone()).collect();
         let rows = if q.limit == Some(0) || q.offset.unwrap_or_default() > 0 {
             vec![]
         } else {
-            let final_val = if let Some(wrapper) = &spec.wrapper {
-                let mut eval_params = params.clone();
-                eval_params.insert(MINMAX_VAL_PARAM.to_owned(), result);
-                super::eval_expr(wrapper, None, &eval_params)?
-            } else {
-                result
-            };
-            vec![Row {
-                values: vec![final_val],
-            }]
+            let mut eval_params_opt: Option<Params> = None;
+            let mut values = Vec::with_capacity(spec.outputs.len());
+            for (_, wrapper) in &spec.outputs {
+                let val = if let Some(w) = wrapper {
+                    let ep = eval_params_opt.get_or_insert_with(|| {
+                        let mut p = params.clone();
+                        p.insert(MINMAX_VAL_PARAM.to_owned(), result.clone());
+                        p
+                    });
+                    super::eval_expr(w, None, ep)?
+                } else {
+                    result.clone()
+                };
+                values.push(val);
+            }
+            vec![Row { values }]
         };
         Ok(QueryResult::Rows {
-            columns: vec![spec.column.clone()],
+            columns,
             rows,
             next_cursor: None,
             affected: 0,

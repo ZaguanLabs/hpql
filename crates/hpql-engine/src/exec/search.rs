@@ -147,11 +147,13 @@ pub(super) fn source(
         &[],
         &[],
         &[],
+        &[],
+        &[],
         None,
         None,
         None,
     )?
-    .unwrap_or(AccessPlan::FullScan))
+    .map_or(AccessPlan::FullScan, |(plan, _)| plan))
 }
 
 struct Doc {

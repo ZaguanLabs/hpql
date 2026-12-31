@@ -430,7 +430,7 @@ fn try_fast_single_col_buckets<'a>(
         }
         Some(SingleColDomain::Str) => {
             let mut arena = StringArena::new();
-            let mut keys: Vec<(CompactStr, u64)> = Vec::new();
+            let mut keys: Vec<(CompactStr, u64, usize)> = Vec::new();
             let mut table = SaltedHashTable::with_capacity(rows.len().min(256));
             let mut null_group = EMPTY_SLOT;
             let mut groups: Vec<Vec<&RowMap>> = Vec::new();
@@ -452,16 +452,17 @@ fn try_fast_single_col_buckets<'a>(
                 let gidx = if let Some(s) = str_opt {
                     let bytes = s.as_bytes();
                     let h = hash_bytes_salted(bytes);
-                    if let Some(existing) = table.find(h, |ei| keys[ei].0.eq_bytes(bytes, &arena)) {
-                        existing
+                    if let Some(ki) = table.find(h, |ei| keys[ei].0.eq_bytes(bytes, &arena)) {
+                        keys[ki].2
                     } else {
                         let cs = arena.intern(bytes);
-                        let idx = groups.len();
-                        keys.push((cs, h));
-                        table.insert_unique(h, idx, |ei| keys[ei].1);
+                        let gidx = groups.len();
+                        let ki = keys.len();
+                        keys.push((cs, h, gidx));
+                        table.insert_unique(h, ki, |ei| keys[ei].1);
                         charge(112 + bytes.len(), 1)?;
                         groups.push(Vec::new());
-                        idx
+                        gidx
                     }
                 } else if null_group == EMPTY_SLOT {
                     let new_idx = groups.len();

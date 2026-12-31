@@ -520,17 +520,18 @@ impl Engine {
                 return Ok(line);
             }
             let rhs_filter = super::extract_rhs_single_table_filter(join, q.filter.as_ref(), None);
+            let has_equijoin = Self::join_equality(q, base, join).is_some();
             if rhs_filter.is_some() || join.index_hint.is_some() {
                 let mut rhs_q = super::synthetic_rhs_get_query(join, rhs_filter.clone());
                 rhs_q.allow_scan = true;
-                if let Ok(plan) = Self::plan_access(
+                let allow_not_null_range = !has_equijoin || join.index_hint.is_some();
+                if let Ok(plan) = Self::plan_rhs_join_access(
                     &table,
                     None,
                     rhs_filter.as_ref(),
                     Some(&rhs_q),
-                    true,
-                    false,
                     params,
+                    allow_not_null_range,
                 ) && !matches!(plan, super::AccessPlan::FullScan)
                 {
                     let desc = match plan {

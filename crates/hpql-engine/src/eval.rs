@@ -887,9 +887,7 @@ where
                 | BinOp::Gt
                 | BinOp::GtEq
         )
-        && !(is_sqlite_mode()
-            && ((left_is_col && is_numeric_value(&l) && matches!(r, Value::Str(_)))
-                || (right_is_col && is_numeric_value(&r) && matches!(l, Value::Str(_)))))
+        && matches!((&l, &r), (Value::Str(_), Value::Str(_)))
     {
         return eval_binary_values_nocase(&l, op, &r);
     }
@@ -1572,6 +1570,27 @@ fn eval_func<R: RowLookup + Copy>(
             let values = SmallArgs::eval(args, row, params)?;
             strings::evaluate(op, values.as_slice())
         }
+        "typeof" => {
+            if args.len() != 1 {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "typeof() expects 1 argument".to_owned(),
+                });
+            }
+            let val = eval_expr_with_lookup(&args[0], row, params)?;
+            let kind = match val {
+                Value::Null => "null",
+                Value::Bool(_)
+                | Value::I32(_)
+                | Value::I64(_)
+                | Value::Timestamp(_)
+                | Value::Date(_) => "integer",
+                Value::F64(_) | Value::Decimal { .. } => "real",
+                Value::Bytes(_) => "blob",
+                _ => "text",
+            };
+            Ok(Value::Str(kind.to_owned()))
+        }
         "coalesce" | "ifnull" => {
             first_non_null(args, |arg| eval_expr_with_lookup(arg, row, params))
         }
@@ -1700,6 +1719,7 @@ const KNOWN_SCALAR_FUNCTIONS: &[&str] = &[
     "datetime",
     "floor",
     "hex",
+    "typeof",
     "hour",
     "if",
     "ifnull",
@@ -1956,7 +1976,11 @@ fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, 
         let mut match_pos = 0usize;
         while ti < tb.len() {
             charge(0, 1)?;
-            if pi < pb.len()
+            if pi < pb.len() && pb[pi] == b'%' {
+                wildcard_pat = Some(pi);
+                pi += 1;
+                match_pos = ti;
+            } else if pi < pb.len()
                 && (pb[pi] == b'_'
                     || if ci {
                         pb[pi].eq_ignore_ascii_case(&tb[ti])
@@ -1966,10 +1990,6 @@ fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, 
             {
                 ti += 1;
                 pi += 1;
-            } else if pi < pb.len() && pb[pi] == b'%' {
-                wildcard_pat = Some(pi);
-                pi += 1;
-                match_pos = ti;
             } else if let Some(wp) = wildcard_pat {
                 pi = wp + 1;
                 match_pos += 1;
@@ -2004,13 +2024,13 @@ fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, 
 
     while text_idx < t.len() {
         charge(0, 1)?;
-        if pat_idx < p.len() && (p[pat_idx] == '_' || p[pat_idx] == t[text_idx]) {
-            text_idx += 1;
-            pat_idx += 1;
-        } else if pat_idx < p.len() && p[pat_idx] == '%' {
+        if pat_idx < p.len() && p[pat_idx] == '%' {
             wildcard_pat = Some(pat_idx);
             pat_idx += 1;
             match_pos = text_idx;
+        } else if pat_idx < p.len() && (p[pat_idx] == '_' || p[pat_idx] == t[text_idx]) {
+            text_idx += 1;
+            pat_idx += 1;
         } else if let Some(wp) = wildcard_pat {
             pat_idx = wp + 1;
             match_pos += 1;

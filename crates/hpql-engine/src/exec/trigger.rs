@@ -535,6 +535,7 @@ impl<'a> TriggerBinder<'a> {
                 Ok(OrderItem {
                     expr: self.rewrite_expr(&o.expr)?,
                     order: o.order,
+                    nulls: o.nulls,
                 })
             })
             .collect()

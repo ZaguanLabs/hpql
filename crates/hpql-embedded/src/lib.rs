@@ -2022,6 +2022,7 @@ impl Drop for OwnedEmbeddedTx {
             && let Ok(engine) = self.db.engine()
         {
             let _ = engine.rollback_tx_session(&mut self.session);
+            self.db.sync_sqlite_session(&self.session);
             self.finished = true;
         }
     }
@@ -2150,6 +2151,7 @@ impl OwnedEmbeddedTx {
         if self.session.in_transaction() {
             self.db.engine()?.rollback_tx_session(&mut self.session)?;
         }
+        self.db.sync_sqlite_session(&self.session);
         Ok(())
     }
 }

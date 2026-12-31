@@ -821,6 +821,14 @@ fn rewrite_json_arrows(s: &str) -> Result<String, HpqlError> {
             if b == b'('
                 && let Some(close) = lookup_paren_match(&paren_matches, i)
             {
+                if cur[i + 1..close].contains("->") {
+                    // Step inside parenthesized expressions / function calls so nested `->`/`->>`
+                    // arrows are rewritten innermost-first!
+                    last_atom = None;
+                    prev_was_ident = false;
+                    i += 1;
+                    continue;
+                }
                 let end = close + 1;
                 if prev_was_ident
                     && let Some((ls, le)) = last_atom
@@ -3726,6 +3734,8 @@ fn translate_fk_references(s: &str) -> Option<String> {
         out.push_str(" ON DELETE SET NULL");
     } else if tail.contains("ON DELETE RESTRICT") {
         out.push_str(" ON DELETE RESTRICT");
+    } else {
+        out.push_str(" ON DELETE NO ACTION");
     }
     if tail.contains("ON UPDATE CASCADE") {
         out.push_str(" ON UPDATE CASCADE");
@@ -3733,6 +3743,8 @@ fn translate_fk_references(s: &str) -> Option<String> {
         out.push_str(" ON UPDATE SET NULL");
     } else if tail.contains("ON UPDATE RESTRICT") {
         out.push_str(" ON UPDATE RESTRICT");
+    } else {
+        out.push_str(" ON UPDATE NO ACTION");
     }
     Some(out)
 }

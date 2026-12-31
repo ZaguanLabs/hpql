@@ -47,7 +47,8 @@ use hpql_crypto::{
 };
 use hpql_lang::ast::{
     AlterAction, BinOp, ColRef, ConflictAction, ConflictPolicy, CursorSpec, DeleteQuery, Expr,
-    GetQuery, JoinKind, NestedSelect, OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
+    GetQuery, JoinKind, NestedSelect, NullsOrder, OrderItem, PutQuery, SelectItem, Statement,
+    UpdateQuery,
 };
 use hpql_storage::{
     BatchOp, FlatKvTable, FlatVectorIndex, ReadView, RowScan, StorageEngine, VectorIndex,
@@ -1299,6 +1300,7 @@ struct AlterPlan {
     backfill: BTreeMap<String, Option<ColumnDef>>,
     non_null_no_default: Option<String>,
     dropped_cols: BTreeSet<String>,
+    renamed_cols: Vec<(String, String)>,
 }
 
 impl<'a> CommitSeqGuard<'a> {
@@ -3250,6 +3252,7 @@ impl Engine {
         Ok(compose::MaterializedCte {
             columns: cols,
             visible_cols,
+            nocase_cols: Vec::new(),
             rows,
         })
     }
@@ -3830,7 +3833,15 @@ impl Engine {
                             )
                         });
                     if has_pk_autoindex {
-                        auto_slots.push(ResolvedIndexHint::PrimaryKey);
+                        if !table.is_composite_pk()
+                            && Self::pk_col(table).is_ok_and(|pk| pk.collate_nocase)
+                        {
+                            let pk = Self::pk_col(table)?;
+                            auto_slots
+                                .push(ResolvedIndexHint::NamedIndex(format!("__uq_{}", pk.name)));
+                        } else {
+                            auto_slots.push(ResolvedIndexHint::PrimaryKey);
+                        }
                     }
                     let is_composite_pk = table.is_composite_pk();
                     for col in &table.columns {
@@ -3857,7 +3868,9 @@ impl Engine {
         let mut out = table.indexes.clone();
         let is_composite_pk = table.is_composite_pk();
         for col in &table.columns {
-            if col.unique && (!col.primary_key || is_composite_pk) {
+            if (col.unique && (!col.primary_key || is_composite_pk))
+                || (col.primary_key && !is_composite_pk && col.collate_nocase)
+            {
                 let name = format!("__uq_{}", col.name);
                 if !out.iter().any(|i| i.name == name) {
                     let key_exprs = if col.collate_nocase {
@@ -5272,6 +5285,7 @@ impl Engine {
                 &tbl,
                 &plan.changed_indexes,
                 &plan.backfill,
+                &plan.renamed_cols,
                 plan.non_null_no_default.as_deref(),
                 rebuild_vectors,
             )?;
@@ -5282,6 +5296,7 @@ impl Engine {
                 &tbl,
                 &plan.changed_indexes,
                 &plan.backfill,
+                &plan.renamed_cols,
                 plan.non_null_no_default.as_deref(),
                 rebuild_vectors,
             )?;
@@ -5394,6 +5409,7 @@ impl Engine {
                     old_col,
                     tbl.columns.iter().map(|c| c.name.as_str()),
                 );
+                let is_comp = tbl.is_composite_pk();
                 let col = tbl
                     .columns
                     .iter_mut()
@@ -5403,7 +5419,14 @@ impl Engine {
                             "column `{old_col}` does not exist on `{table_name}`{col_hint}"
                         ))
                     })?;
+                let had_auto_unique = (col.unique && (!col.primary_key || is_comp))
+                    || (col.primary_key && !is_comp && col.collate_nocase);
                 col.name.clone_from(new_col);
+                if had_auto_unique {
+                    plan.changed_indexes.insert(format!("__uq_{old_col}"));
+                    plan.changed_indexes.insert(format!("__uq_{new_col}"));
+                }
+                plan.renamed_cols.push((old_col.clone(), new_col.clone()));
                 for pk in &mut tbl.primary_key_columns {
                     if pk == old_col {
                         pk.clone_from(new_col);
@@ -5415,10 +5438,25 @@ impl Engine {
                             c.clone_from(new_col);
                         }
                     }
+                    for ke in idx.key_exprs.iter_mut().flatten() {
+                        *ke = rewrite_sql_column_ident(ke, old_col, new_col);
+                    }
+                    if let Some(where_sql) = &mut idx.where_sql {
+                        *where_sql = rewrite_sql_column_ident(where_sql, old_col, new_col);
+                    }
                     for inc in &mut idx.include {
                         if inc == old_col {
                             inc.clone_from(new_col);
                         }
+                    }
+                }
+                for ck in &mut tbl.check_constraints {
+                    ck.expr_sql = rewrite_sql_column_ident(&ck.expr_sql, old_col, new_col);
+                }
+                for c in &mut tbl.columns {
+                    if let Some(gen_col) = &mut c.generated {
+                        gen_col.expr_sql =
+                            rewrite_sql_column_ident(&gen_col.expr_sql, old_col, new_col);
                     }
                 }
                 for vidx in &mut tbl.vector_indexes {
@@ -5491,6 +5529,7 @@ impl Engine {
         tbl: &TableDef,
         new_indexes: &[IndexDef],
         backfill: &BTreeMap<String, Option<ColumnDef>>,
+        renamed_cols: &[(String, String)],
         additions: &[(String, Arc<FlatVectorIndex>)],
         ops: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
@@ -5499,6 +5538,11 @@ impl Engine {
         let has_fk_backfill = backfill.values().flatten().any(|c| c.foreign_key.is_some());
         view.visit(&data, &mut |key, raw| {
             let mut row = decode_row_for_table(old, raw)?;
+            for (old_c, new_c) in renamed_cols {
+                if let Some(val) = row.remove(old_c) {
+                    row.insert(new_c.clone(), val);
+                }
+            }
             if !backfill.is_empty() {
                 for (field, col) in backfill {
                     if let Some(col) = col {
@@ -5574,6 +5618,7 @@ impl Engine {
         tbl: &TableDef,
         changed_indexes: &BTreeSet<String>,
         backfill: &BTreeMap<String, Option<ColumnDef>>,
+        renamed_cols: &[(String, String)],
         non_null_no_default: Option<&str>,
         rebuild_vectors: bool,
     ) -> Result<(), HpqlError> {
@@ -5626,16 +5671,32 @@ impl Engine {
                     tbl,
                     &new_indexes,
                     backfill,
+                    renamed_cols,
                     &additions,
                     &mut ops,
                 )?;
             }
             tx.data.stage(ops)?;
-            next.databases
+            let db_meta = next
+                .databases
                 .get_mut(&db)
-                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
-                .tables
-                .insert(name.clone(), tbl.clone());
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            db_meta.tables.insert(name.clone(), tbl.clone());
+            if !renamed_cols.is_empty() {
+                for other in db_meta.tables.values_mut() {
+                    for col in &mut other.columns {
+                        if let Some(fk) = &mut col.foreign_key
+                            && fk.target_table == name
+                        {
+                            for (old_c, new_c) in renamed_cols {
+                                if fk.target_column == *old_c {
+                                    new_c.clone_into(&mut fk.target_column);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             tx.pending_catalog = Some(next);
             if rebuild_vectors {
                 for (column, index) in additions {
@@ -5647,7 +5708,7 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn publish_alter(
         &self,
         db: &str,
@@ -5655,6 +5716,7 @@ impl Engine {
         tbl: &TableDef,
         changed_indexes: &BTreeSet<String>,
         backfill: &BTreeMap<String, Option<ColumnDef>>,
+        renamed_cols: &[(String, String)],
         non_null_no_default: Option<&str>,
         rebuild_vectors: bool,
     ) -> Result<(), HpqlError> {
@@ -5704,6 +5766,7 @@ impl Engine {
                     tbl,
                     &new_indexes,
                     backfill,
+                    renamed_cols,
                     &additions,
                     &mut ops,
                 )?;
@@ -5714,11 +5777,26 @@ impl Engine {
                 .write()
                 .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
             let mut next = cat.clone();
-            next.databases
+            let db_meta = next
+                .databases
                 .get_mut(db)
-                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?
-                .tables
-                .insert(name.clone(), tbl.clone());
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            db_meta.tables.insert(name.clone(), tbl.clone());
+            if !renamed_cols.is_empty() {
+                for other in db_meta.tables.values_mut() {
+                    for col in &mut other.columns {
+                        if let Some(fk) = &mut col.foreign_key
+                            && fk.target_table == name
+                        {
+                            for (old_c, new_c) in renamed_cols {
+                                if fk.target_column == *old_c {
+                                    new_c.clone_into(&mut fk.target_column);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             next.sync_required_features();
             let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
             next.stage_in_tx(&mut tx, Some(next_gen))?;
@@ -6101,6 +6179,7 @@ impl Engine {
                 params,
                 partial_params,
                 true,
+                true,
             )?;
             let packed = filter.is_none()
                 && table.ttl_column.is_none()
@@ -6134,13 +6213,39 @@ impl Engine {
             params,
             partial_params,
             true,
+            true,
         )
     }
 
+    fn plan_rhs_join_access(
+        table: &TableDef,
+        outer: Option<&RowMap>,
+        filter: Option<&Expr>,
+        get: Option<&GetQuery>,
+        params: &Params,
+        allow_not_null_range: bool,
+    ) -> Result<AccessPlan, HpqlError> {
+        Self::relational_access_inner(
+            table,
+            outer,
+            filter,
+            get,
+            None,
+            true,
+            false,
+            params,
+            Some(params),
+            true,
+            allow_not_null_range,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn plan_composite_pk_access(
         table: &TableDef,
         pk_cols: &[&ColumnDef],
         eq_preds: &[(String, Value)],
+        in_preds: &[(String, Vec<Value>)],
         range_preds: &[(String, BinOp, Value)],
         page: Option<&GetQuery>,
     ) -> Option<(usize, AccessPlan)> {
@@ -6198,6 +6303,52 @@ impl Engine {
                     ordered,
                 },
             ))
+        } else if let Some((_, vals)) = in_preds
+            .iter()
+            .filter(|(c, _)| c == &next_col.name)
+            .min_by_key(|(_, v)| v.len())
+            && vals.len() <= 256
+        {
+            let mut seen = std::collections::HashSet::new();
+            let mut branches = Vec::with_capacity(vals.len());
+            let is_full_pk = prefix_len + 1 == pk_cols.len();
+            for v in vals {
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                let candidate = crate::eval::apply_sqlite_numeric_affinity(v, &next_col.col_type)
+                    .unwrap_or_else(|| v.clone());
+                let Ok(coerced) = coerce_value(candidate, &next_col.col_type, false, &next_col.name)
+                else {
+                    continue;
+                };
+                let mut key = base_prefix.clone();
+                encode_index_component(&coerced, SortOrder::Asc, &mut key);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                if is_full_pk {
+                    branches.push(AccessPlan::CompositePkLookup { key_bytes: key });
+                } else {
+                    branches.push(AccessPlan::PkPrefixScan {
+                        prefix_bytes: key,
+                        prefix_len: prefix_len + 1,
+                        ordered: None,
+                    });
+                }
+            }
+            if branches.is_empty() {
+                Some((
+                    prefix_len + 1,
+                    AccessPlan::PkMultiLookup {
+                        key_vals: Vec::new(),
+                    },
+                ))
+            } else if branches.len() == 1 {
+                Some((prefix_len + 1, branches.pop().expect("single branch")))
+            } else {
+                Some((prefix_len + 1, AccessPlan::MultiIndexOr { branches }))
+            }
         } else if prefix_len > 0 {
             Some((
                 prefix_len,
@@ -6234,10 +6385,15 @@ impl Engine {
             params,
             Some(params),
             true,
+            true,
         )
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools
+    )]
     fn relational_access_inner(
         table: &TableDef,
         outer: Option<&RowMap>,
@@ -6249,6 +6405,7 @@ impl Engine {
         params: &Params,
         partial_params: Option<&Params>,
         allow_multi_or: bool,
+        allow_not_null_range: bool,
     ) -> Result<AccessPlan, HpqlError> {
         let alias = table_alias.or_else(|| get.and_then(|query| query.alias.as_deref()));
         let resolved_hint =
@@ -6302,6 +6459,10 @@ impl Engine {
         let mut range_preds = filter.map_or_else(Vec::new, |f| {
             collect_range_predicates(f, Some(table), &table.name, alias, joins, outer, params)
         });
+        let (mut is_null_cols, mut is_not_null_cols) = filter.map_or_else(
+            || (Vec::new(), Vec::new()),
+            |f| collect_null_predicates(f, &table.name, alias),
+        );
         if let Some(f) = filter {
             let derived = crate::opt::derive_sargables(table, alias, f, joins, outer, params);
             for (c, v) in derived.eqs {
@@ -6331,13 +6492,20 @@ impl Engine {
             for (c, _, _) in &mut range_preds {
                 normalize_col(c);
             }
+            for c in &mut is_null_cols {
+                normalize_col(c);
+            }
+            for c in &mut is_not_null_cols {
+                normalize_col(c);
+            }
         }
         if eq_preds.iter().any(|(_, v)| matches!(v, Value::Null)) {
             return Ok(AccessPlan::PkMultiLookup {
                 key_vals: Vec::new(),
             });
         }
-        let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys);
+        let has_expr_idx = table.indexes.iter().any(IndexDef::has_expr_keys)
+            || table.columns.iter().any(|c| c.collate_nocase);
         let eq_expr_preds = if has_expr_idx {
             filter.map_or_else(Vec::new, |f| {
                 collect_eq_expr_predicates(f, &table.name, alias, joins, outer, params)
@@ -6367,9 +6535,14 @@ impl Engine {
 
         if !force_named_index {
             if is_composite_pk {
-                if let Some((matched, plan)) =
-                    Self::plan_composite_pk_access(table, &pk_cols, &eq_preds, &range_preds, page)
-                {
+                if let Some((matched, plan)) = Self::plan_composite_pk_access(
+                    table,
+                    &pk_cols,
+                    &eq_preds,
+                    &in_preds,
+                    &range_preds,
+                    page,
+                ) {
                     if matches!(plan, AccessPlan::CompositePkLookup { .. }) {
                         return Ok(plan);
                     }
@@ -6445,6 +6618,12 @@ impl Engine {
                 &eq_preds,
                 &in_preds,
                 &range_preds,
+                &is_null_cols,
+                if allow_not_null_range {
+                    &is_not_null_cols
+                } else {
+                    &[]
+                },
                 &eq_expr_preds,
                 &in_expr_preds,
                 &range_expr_preds,
@@ -6466,12 +6645,16 @@ impl Engine {
             })
         };
         if let Some((pk_matched, pk_plan)) = composite_pk_plan {
-            if let Some(best) = idx_best {
-                let idx_matched = match &best {
-                    AccessPlan::IndexScan { prefix_vals, .. } => prefix_vals.len(),
-                    AccessPlan::IndexRangeScan { prefix_len, .. } => prefix_len + 1,
-                    AccessPlan::IndexMultiScan { .. } => 1,
-                    _ => 0,
+            if let Some((best, is_not_null_only)) = idx_best {
+                let idx_matched = if is_not_null_only {
+                    0
+                } else {
+                    match &best {
+                        AccessPlan::IndexScan { prefix_vals, .. } => prefix_vals.len(),
+                        AccessPlan::IndexRangeScan { prefix_len, .. } => prefix_len + 1,
+                        AccessPlan::IndexMultiScan { .. } => 1,
+                        _ => 0,
+                    }
                 };
                 if idx_matched > pk_matched {
                     return Ok(best);
@@ -6479,16 +6662,34 @@ impl Engine {
             }
             return Ok(pk_plan);
         }
-        if let Some(best) = idx_best {
+        if let Some((best, is_not_null_only)) = idx_best {
             if force_named_index {
                 return Ok(best);
             }
-            // Prefer PK range over a 0-equality partial/minmax scan when PK has explicit range bounds.
-            let is_zero_eq_scan = matches!(
+            // Prefer clustered PK range over a 0-equality partial/minmax/IS-NOT-NULL scan or a
+            // redundant unordered secondary range scan on the PK column itself.
+            let is_zero_eq_scan = is_not_null_only
+                || matches!(
+                    &best,
+                    AccessPlan::IndexScan { prefix_vals, .. } if prefix_vals.is_empty()
+                );
+            let is_redundant_pk_range = matches!(
                 &best,
-                AccessPlan::IndexScan { prefix_vals, .. } if prefix_vals.is_empty()
+                AccessPlan::IndexRangeScan {
+                    index_name,
+                    prefix_len: 0,
+                    ordered: None,
+                    ..
+                } if Self::all_indexes(table)
+                    .iter()
+                    .find(|i| &i.name == index_name)
+                    .is_some_and(|i| {
+                        i.where_sql.is_none()
+                            && i.include.is_empty()
+                            && i.columns.first().is_some_and(|(c, _)| c == &pk_col.name)
+                    })
             );
-            if is_zero_eq_scan && let Some(pkr) = pk_range {
+            if (is_zero_eq_scan || is_redundant_pk_range) && let Some(pkr) = pk_range {
                 return Ok(pkr);
             }
             return Ok(best);
@@ -6634,6 +6835,7 @@ impl Engine {
                 params,
                 partial_params,
                 false,
+                true,
             ) {
                 Ok(plan) => {
                     let is_narrowing = match &plan {
@@ -7070,7 +7272,7 @@ impl Engine {
             explain_q = std::borrow::Cow::Owned(rewritten);
         }
         if !q.joins.is_empty() {
-            let mut pruned = q.clone();
+            let mut pruned = explain_q.as_ref().clone();
             if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
                 explain_q = std::borrow::Cow::Owned(pruned);
             }
@@ -8676,20 +8878,44 @@ impl Engine {
             Self::write_row_with_indexes(db, tbl, &pk_bytes, &row, expired_old.as_ref(), tx)?;
         }
         if let Some(max_id) = max_auto_pk {
-            if sqlite_mode {
-                let floor = self.committed_sequence_floor(db, &tbl.name)?;
-                let entry = tx
-                    .tx_sequences
-                    .entry((db.to_owned(), tbl.name.clone()))
-                    .or_insert(floor);
-                *entry = (*entry).max(max_id);
-            }
-            tx.sequence_advances
-                .entry((db.to_owned(), tbl.name.clone()))
-                .and_modify(|cur| *cur = (*cur).max(max_id))
-                .or_insert(max_id);
+            self.advance_tx_sequence_floor(tx, db, &tbl.name, max_id, sqlite_mode)?;
         }
         Ok(count)
+    }
+
+    fn advance_tx_sequence_floor(
+        &self,
+        tx: &mut ActiveTx,
+        db: &str,
+        tbl_name: &str,
+        id: i64,
+        sqlite_mode: bool,
+    ) -> Result<(), HpqlError> {
+        if !tx.pending_created_tables.is_empty()
+            && tx
+                .pending_created_tables
+                .iter()
+                .any(|(d, t)| d == db && t == tbl_name)
+            && let Some(pcat) = tx.pending_catalog.as_mut()
+            && let Some(database) = pcat.databases.get_mut(db)
+        {
+            let entry = database.sequences.entry(tbl_name.to_owned()).or_insert(0);
+            *entry = (*entry).max(id);
+            return Ok(());
+        }
+        if sqlite_mode {
+            let floor = self.committed_sequence_floor(db, tbl_name)?;
+            let entry = tx
+                .tx_sequences
+                .entry((db.to_owned(), tbl_name.to_owned()))
+                .or_insert(floor);
+            *entry = (*entry).max(id);
+        }
+        tx.sequence_advances
+            .entry((db.to_owned(), tbl_name.to_owned()))
+            .and_modify(|cur| *cur = (*cur).max(id))
+            .or_insert(id);
+        Ok(())
     }
 
     fn is_hidden_rowid_col(col: &ColumnDef) -> bool {
@@ -9066,18 +9292,7 @@ impl Engine {
             }
         }
         if let Some(max_id) = max_auto_pk {
-            if sqlite_mode {
-                let floor = self.committed_sequence_floor(db, &tbl.name)?;
-                let entry = tx
-                    .tx_sequences
-                    .entry((db.to_owned(), tbl.name.clone()))
-                    .or_insert(floor);
-                *entry = (*entry).max(max_id);
-            }
-            tx.sequence_advances
-                .entry((db.to_owned(), tbl.name.clone()))
-                .and_modify(|cur| *cur = (*cur).max(max_id))
-                .or_insert(max_id);
+            self.advance_tx_sequence_floor(tx, db, &tbl.name, max_id, sqlite_mode)?;
         }
         Ok((count, reported_id))
     }
@@ -9383,8 +9598,9 @@ impl Engine {
         let now = now_micros();
         let mut rows = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
-            let map = decode_row_for_table(table, &raw)?;
+            let mut map = decode_row_for_table(table, &raw)?;
             if !Self::is_expired(table, &map, now) {
+                attach_rowid_alias(table, &mut map);
                 rows.push(map);
             }
         }
@@ -9553,7 +9769,6 @@ impl Engine {
                 }
                 msg.contains("conflict")
                     || msg.contains("constraint")
-                    || msg.contains("foreign key")
                     || msg.contains("cannot be null")
                     || msg.contains("NOT NULL")
                     || msg.contains("upsert cannot")
@@ -10255,7 +10470,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                self.delete_row_with_fk(
+                let fk_changes = self.delete_row_with_fk(
                     &db,
                     tbl,
                     &live_after,
@@ -10264,6 +10479,7 @@ impl Engine {
                     incoming_fks,
                     0,
                 )?;
+                session.total_changes = session.total_changes.saturating_add(fk_changes);
                 if session.recursive_triggers && !tbl.triggers.is_empty() {
                     let _ = self.fire_triggers(
                         session,
@@ -10403,7 +10619,7 @@ impl Engine {
                         Some(&live_old),
                         session.writer()?,
                     )?;
-                    self.propagate_fk_updates(
+                    let fk_changes = self.propagate_fk_updates(
                         &db,
                         tbl,
                         &live_old,
@@ -10413,6 +10629,7 @@ impl Engine {
                         incoming_fks,
                         0,
                     )?;
+                    session.total_changes = session.total_changes.saturating_add(fk_changes);
                     let proj = if returning_immediate {
                         Some(self.project_single_returning_row(
                             session,
@@ -10491,7 +10708,7 @@ impl Engine {
                 Self::find_conflict_pk(session.view(self), &db, tbl, &row, &final_pk_bytes, None)?
         {
             if is_replace {
-                self.delete_row_with_fk(
+                let fk_changes = self.delete_row_with_fk(
                     &db,
                     tbl,
                     &conflict.row,
@@ -10500,6 +10717,7 @@ impl Engine {
                     incoming_fks,
                     0,
                 )?;
+                session.total_changes = session.total_changes.saturating_add(fk_changes);
             } else {
                 return Err(HpqlError::Storage(format!(
                     "unique or primary key conflict on table `{}`",
@@ -10525,21 +10743,8 @@ impl Engine {
             session.writer()?,
         )?;
         if let Some(id) = explicit_auto_id {
-            if sqlite_mode {
-                let floor = self.committed_sequence_floor(&db, &tbl.name)?;
-                let tx = session.writer()?;
-                let entry = tx
-                    .tx_sequences
-                    .entry((db.clone(), tbl.name.clone()))
-                    .or_insert(floor);
-                *entry = (*entry).max(id);
-            }
             let tx = session.writer()?;
-            let entry = tx
-                .sequence_advances
-                .entry((db.clone(), tbl.name.clone()))
-                .or_insert(id);
-            *entry = (*entry).max(id);
+            self.advance_tx_sequence_floor(tx, &db, &tbl.name, id, sqlite_mode)?;
         }
 
         let proj = if returning_immediate {
@@ -10758,6 +10963,19 @@ impl Engine {
         tbl: &TableDef,
         row: &RowMap,
     ) -> Result<(), HpqlError> {
+        self.verify_foreign_keys_in_cat_filtered(view, cat_override, db, tbl, row, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_foreign_keys_in_cat_filtered(
+        &self,
+        view: &dyn ReadView,
+        cat_override: Option<&Catalog>,
+        db: &str,
+        tbl: &TableDef,
+        row: &RowMap,
+        old_and_updated: Option<(&RowMap, &[String])>,
+    ) -> Result<(), HpqlError> {
         if !crate::eval::foreign_keys_enabled() {
             return Ok(());
         }
@@ -10766,6 +10984,12 @@ impl Engine {
                 && let Some(val) = row.get(&col.name)
                 && !matches!(val, Value::Null)
             {
+                if let Some((old_row, updated_cols)) = old_and_updated
+                    && !updated_cols.iter().any(|u| u == &col.name)
+                    && old_row.get(&col.name) == Some(val)
+                {
+                    continue;
+                }
                 if fk.target_table == tbl.name
                     && row
                         .get(&fk.target_column)
@@ -11433,6 +11657,9 @@ impl Engine {
             );
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
+        if session.sqlite_mode {
+            self.validate_sqlite_get_columns(session, &tbl, q, outer_row, ctes)?;
+        }
         let mut effective_q = std::borrow::Cow::Borrowed(q);
         if let Some(rewritten) = self.apply_column_collations_to_get(session, &tbl, &effective_q) {
             effective_q = std::borrow::Cow::Owned(rewritten);
@@ -12621,14 +12848,15 @@ impl Engine {
                 let effective_params = rhs_params.as_ref().unwrap_or(params);
                 let mut rhs_q = synthetic_rhs_get_query(join, rhs_filter.clone());
                 rhs_q.allow_scan = true;
-                let rhs_plan = Self::plan_access(
+                let allow_not_null_range =
+                    equality.is_none() || !matches!(resolved_hint, ResolvedIndexHint::None);
+                let rhs_plan = Self::plan_rhs_join_access(
                     &right_tbl,
                     outer_row,
                     rhs_filter.as_ref(),
                     Some(&rhs_q),
-                    true,
-                    false,
                     effective_params,
+                    allow_not_null_range,
                 )?;
                 if !matches!(rhs_plan, AccessPlan::FullScan) {
                     let mut rows = self.fetch_candidates(
@@ -15240,6 +15468,15 @@ impl Engine {
         type PlannedUpdate = (RowMap, Option<(Vec<(String, Value)>, Option<i64>)>);
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let _ = Self::pk_cols(&tbl)?;
+        if session.sqlite_mode {
+            validate_sqlite_dml_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &q.assignments,
+                &q.returning,
+            )?;
+        }
         let ctes = if q.ctes.is_empty() {
             CteEnv::new()
         } else {
@@ -15501,12 +15738,13 @@ impl Engine {
                 if tbl.has_check_constraints() {
                     verify_check_constraints(&tbl, &new_row)?;
                 }
-                self.verify_foreign_keys_in_cat(
+                self.verify_foreign_keys_in_cat_filtered(
                     session.view(self),
                     session.pending_catalog(),
                     &db,
                     &tbl,
                     &new_row,
+                    Some((&live_old, &updated_cols)),
                 )?;
                 if q.conflict_policy == Some(ConflictPolicy::Replace) {
                     let conflicts = Self::find_all_conflicts(
@@ -15550,7 +15788,7 @@ impl Engine {
                         else {
                             continue;
                         };
-                        self.delete_row_with_fk(
+                        let fk_changes = self.delete_row_with_fk(
                             &db,
                             &tbl,
                             &live_after,
@@ -15559,6 +15797,7 @@ impl Engine {
                             &incoming_fks,
                             0,
                         )?;
+                        session.total_changes = session.total_changes.saturating_add(fk_changes);
                         if session.recursive_triggers && !tbl.triggers.is_empty() {
                             let _ = self.fire_triggers(
                                 session,
@@ -15584,7 +15823,7 @@ impl Engine {
                 if defer_unique {
                     deferred_unique_pks.push(pk_bytes.clone());
                 }
-                self.propagate_fk_updates(
+                let fk_changes = self.propagate_fk_updates(
                     &db,
                     &tbl,
                     &live_old,
@@ -15594,6 +15833,7 @@ impl Engine {
                     &incoming_fks,
                     0,
                 )?;
+                session.total_changes = session.total_changes.saturating_add(fk_changes);
                 last_insert_id = assigned_id.or(last_insert_id);
                 if returning_immediate {
                     let (cols, prow) = self.project_single_returning_row(
@@ -16387,12 +16627,13 @@ impl Engine {
                 if tbl.has_check_constraints() {
                     verify_check_constraints(&tbl, &new_row)?;
                 }
-                self.verify_foreign_keys_in_cat(
+                self.verify_foreign_keys_in_cat_filtered(
                     session.view(self),
                     session.pending_catalog(),
                     &db,
                     &tbl,
                     &new_row,
+                    Some((&live_old, &updated_cols)),
                 )?;
                 Self::write_row_with_indexes_opts(
                     &db,
@@ -16406,7 +16647,7 @@ impl Engine {
                 if defer_unique {
                     deferred_unique_pks.push(pk_bytes.clone());
                 }
-                self.propagate_fk_updates(
+                let fk_changes = self.propagate_fk_updates(
                     &db,
                     &tbl,
                     &live_old,
@@ -16416,6 +16657,7 @@ impl Engine {
                     &incoming_fks,
                     0,
                 )?;
+                session.total_changes = session.total_changes.saturating_add(fk_changes);
                 if !tbl.triggers.is_empty() {
                     let _ = self.fire_triggers(
                         session,
@@ -16777,14 +17019,14 @@ impl Engine {
         caller: Option<&UserRecord>,
         incoming_fks: &HashMap<String, Vec<IncomingFk>>,
         depth: usize,
-    ) -> Result<(), HpqlError> {
+    ) -> Result<u64, HpqlError> {
         if depth >= 32 {
             return Err(HpqlError::ResourceLimit(
                 "foreign key update cascade depth exceeded".into(),
             ));
         }
         let Some(fks) = incoming_fks.get(&tbl.name) else {
-            return Ok(());
+            return Ok(0);
         };
         let changed_cols: BTreeSet<&str> = tbl
             .columns
@@ -16793,8 +17035,9 @@ impl Engine {
             .map(|c| c.name.as_str())
             .collect();
         if changed_cols.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut fk_changes = 0u64;
         for fk in fks {
             if !changed_cols.contains(fk.target_col.as_str()) {
                 continue;
@@ -16815,7 +17058,7 @@ impl Engine {
                 continue;
             }
             match fk.on_update {
-                FkAction::Restrict => {
+                FkAction::Restrict | FkAction::NoAction => {
                     let visible = caller.is_none_or(|u| u.sees_table(db, &child_tbl.name));
                     if visible {
                         return Err(HpqlError::Storage(format!(
@@ -16871,7 +17114,8 @@ impl Engine {
                             Some(&live_child),
                             tx,
                         )?;
-                        self.propagate_fk_updates(
+                        fk_changes = fk_changes.saturating_add(1);
+                        fk_changes = fk_changes.saturating_add(self.propagate_fk_updates(
                             db,
                             child_tbl,
                             &live_child,
@@ -16880,13 +17124,13 @@ impl Engine {
                             caller,
                             incoming_fks,
                             depth + 1,
-                        )?;
+                        )?);
                     }
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(fk_changes)
     }
 
     // --- DELETE (with FK RESTRICT / CASCADE / SET NULL) ---
@@ -16899,6 +17143,9 @@ impl Engine {
         params: &Params,
     ) -> Result<QueryResult, HpqlError> {
         let tbl = self.session_table(session, &session.database, &q.table)?;
+        if session.sqlite_mode {
+            validate_sqlite_dml_columns(&tbl, q.alias.as_deref(), &q.filter, &[], &q.returning)?;
+        }
         let ctes = if q.ctes.is_empty() {
             CteEnv::new()
         } else {
@@ -17085,7 +17332,7 @@ impl Engine {
                 };
                 live_after
             };
-            self.delete_row_with_fk(
+            let fk_changes = self.delete_row_with_fk(
                 &db,
                 &tbl,
                 &live_after,
@@ -17094,6 +17341,7 @@ impl Engine {
                 &incoming_fks,
                 0,
             )?;
+            session.total_changes = session.total_changes.saturating_add(fk_changes);
             if returning_immediate {
                 let (cols, prow) = self.project_single_returning_row(
                     session,
@@ -17608,7 +17856,7 @@ impl Engine {
         caller: Option<&UserRecord>,
         incoming_fks: &HashMap<String, Vec<IncomingFk>>,
         depth: usize,
-    ) -> Result<(), HpqlError> {
+    ) -> Result<u64, HpqlError> {
         if depth >= 32 {
             return Err(HpqlError::ResourceLimit(
                 "foreign key cascade depth exceeded".into(),
@@ -17655,8 +17903,9 @@ impl Engine {
             );
         }
 
+        let mut fk_changes = u64::from(depth > 0);
         let Some(fks) = incoming_fks.get(&tbl.name) else {
-            return Ok(());
+            return Ok(fk_changes);
         };
         for fk in fks {
             let child_tbl = fk.child_table.as_ref();
@@ -17670,7 +17919,7 @@ impl Engine {
                 continue;
             }
             match fk.on_delete {
-                FkAction::Restrict => {
+                FkAction::Restrict | FkAction::NoAction => {
                     let visible = caller.is_none_or(|u| u.sees_table(db, &child_tbl.name));
                     if visible {
                         return Err(HpqlError::Storage(format!(
@@ -17696,7 +17945,7 @@ impl Engine {
                         }) {
                             continue;
                         }
-                        self.delete_row_with_fk(
+                        fk_changes = fk_changes.saturating_add(self.delete_row_with_fk(
                             db,
                             child_tbl,
                             &live_child,
@@ -17704,7 +17953,7 @@ impl Engine {
                             caller,
                             incoming_fks,
                             depth + 1,
-                        )?;
+                        )?);
                     }
                 }
                 FkAction::SetNull => {
@@ -17745,7 +17994,8 @@ impl Engine {
                             Some(&live_child),
                             tx,
                         )?;
-                        self.propagate_fk_updates(
+                        fk_changes = fk_changes.saturating_add(1);
+                        fk_changes = fk_changes.saturating_add(self.propagate_fk_updates(
                             db,
                             child_tbl,
                             &live_child,
@@ -17754,14 +18004,14 @@ impl Engine {
                             caller,
                             incoming_fks,
                             depth + 1,
-                        )?;
+                        )?);
                     }
                 }
                 _ => {}
             }
         }
 
-        Ok(())
+        Ok(fk_changes)
     }
 
     fn matching_fk_children(
@@ -18230,6 +18480,24 @@ fn sort_rows(
 fn compare_keys(a: &[Value], b: &[Value], order: &[OrderItem]) -> std::cmp::Ordering {
     let sqlite_mode = crate::eval::is_sqlite_mode();
     for ((left, right), item) in a.iter().zip(b).zip(order) {
+        if let Some(nulls) = item.nulls {
+            match (matches!(left, Value::Null), matches!(right, Value::Null)) {
+                (true, true) => continue,
+                (true, false) => {
+                    return match nulls {
+                        NullsOrder::First => std::cmp::Ordering::Less,
+                        NullsOrder::Last => std::cmp::Ordering::Greater,
+                    };
+                }
+                (false, true) => {
+                    return match nulls {
+                        NullsOrder::First => std::cmp::Ordering::Greater,
+                        NullsOrder::Last => std::cmp::Ordering::Less,
+                    };
+                }
+                (false, false) => {}
+            }
+        }
         let ord = if matches!(item.expr, Expr::Collate { nocase: true, .. })
             && let (Value::Str(ls), Value::Str(rs)) = (left, right)
         {
@@ -18331,6 +18599,7 @@ fn page_range(
                 OrderItem {
                     expr: Expr::Col(c),
                     order,
+                    ..
                 },
             ] = q.order_by.as_slice()
                 && c.name == pk_name
@@ -18807,12 +19076,14 @@ fn collect_eq_predicates_with_joins(
             right,
         } => {
             if let Expr::Col(col) = left.as_ref()
+                && !matches!(right.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, right, &val)
             {
                 out.push((col.name.clone(), val));
             } else if let Expr::Col(col) = right.as_ref()
+                && !matches!(left.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, left, &val)
@@ -19901,7 +20172,8 @@ fn collect_in_predicates(
                 let mut vals = Vec::with_capacity(list.len());
                 let mut all_ok = true;
                 for item in list {
-                    if let Some(v) = probe_value(item, table_name, alias, joins, outer, params)
+                    if !matches!(item, Expr::Collate { nocase: true, .. })
+                        && let Some(v) = probe_value(item, table_name, alias, joins, outer, params)
                         && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, item, &v)
                     {
                         vals.push(v);
@@ -19936,13 +20208,13 @@ fn collect_single_table_nocase_specs(tbl: &TableDef, alias: Option<&str>) -> Noc
 }
 
 #[derive(Default)]
-struct NocaseColSpecs {
-    qualified: Vec<(String, String)>,
-    unqualified: Vec<String>,
+pub(super) struct NocaseColSpecs {
+    pub(super) qualified: Vec<(String, String)>,
+    pub(super) unqualified: Vec<String>,
 }
 
 impl NocaseColSpecs {
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.qualified.is_empty() && self.unqualified.is_empty()
     }
 
@@ -19959,7 +20231,8 @@ impl NocaseColSpecs {
     }
 }
 
-fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
+#[allow(clippy::too_many_lines)]
+pub(super) fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
     match expr {
         Expr::Col(c) if specs.matches(c) => Expr::Collate {
             expr: Box::new(expr.clone()),
@@ -19973,11 +20246,40 @@ fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
             expr: Box::new(tag_nocase_expr(inner, specs)),
             negated: *negated,
         },
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(tag_nocase_expr(left, specs)),
-            op: *op,
-            right: Box::new(tag_nocase_expr(right, specs)),
-        },
+        Expr::Binary { left, op, right } => {
+            let is_cmp = matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::Is
+                    | BinOp::IsNot
+                    | BinOp::Lt
+                    | BinOp::LtEq
+                    | BinOp::Gt
+                    | BinOp::GtEq
+            );
+            let l_tagged = if is_cmp
+                && matches!(left.as_ref(), Expr::Col(_))
+                && matches!(right.as_ref(), Expr::Collate { .. })
+            {
+                left.as_ref().clone()
+            } else {
+                tag_nocase_expr(left, specs)
+            };
+            let r_tagged = if is_cmp
+                && matches!(right.as_ref(), Expr::Col(_))
+                && matches!(left.as_ref(), Expr::Collate { .. })
+            {
+                right.as_ref().clone()
+            } else {
+                tag_nocase_expr(right, specs)
+            };
+            Expr::Binary {
+                left: Box::new(l_tagged),
+                op: *op,
+                right: Box::new(r_tagged),
+            }
+        }
         Expr::InList {
             expr: inner,
             list,
@@ -20031,6 +20333,7 @@ fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
                     .map(|o| OrderItem {
                         expr: tag_nocase_expr(&o.expr, specs),
                         order: o.order,
+                        nulls: o.nulls,
                     })
                     .collect(),
                 frame: over.frame,
@@ -20045,6 +20348,7 @@ fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
                 .map(|o| OrderItem {
                     expr: tag_nocase_expr(&o.expr, specs),
                     order: o.order,
+                    nulls: o.nulls,
                 })
                 .collect(),
             separator: tag_nocase_expr(&g.separator, specs),
@@ -20473,6 +20777,7 @@ fn bind_conflict_values(
                         Ok(OrderItem {
                             expr: bind_conflict_values(&o.expr, incoming, params, next_id)?,
                             order: o.order,
+                            nulls: o.nulls,
                         })
                     })
                     .collect::<Result<Vec<_>, HpqlError>>()?,
@@ -20489,6 +20794,7 @@ fn bind_conflict_values(
                     Ok(OrderItem {
                         expr: bind_conflict_values(&o.expr, incoming, params, next_id)?,
                         order: o.order,
+                        nulls: o.nulls,
                     })
                 })
                 .collect::<Result<Vec<_>, HpqlError>>()?,
@@ -21607,6 +21913,88 @@ pub(super) fn next_key_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(end)
 }
 
+fn rewrite_sql_column_ident(sql: &str, old_col: &str, new_col: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'`' | b'"' => {
+                let quote = b;
+                let start = i;
+                i += 1;
+                let content_start = i;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        let content_end = i;
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        closed = true;
+                        let inner = &sql[content_start..content_end];
+                        if inner == old_col {
+                            out.push(quote as char);
+                            out.push_str(new_col);
+                            out.push(quote as char);
+                        } else {
+                            out.push_str(&sql[start..i]);
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    out.push_str(&sql[start..]);
+                }
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &sql[start..i];
+                let mut k = i;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let followed_by_lparen = k < bytes.len() && bytes[k] == b'(';
+                if ident == old_col && !followed_by_lparen {
+                    out.push_str(new_col);
+                } else {
+                    out.push_str(ident);
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 fn collect_range_predicates(
     expr: &Expr,
     table: Option<&TableDef>,
@@ -21634,6 +22022,7 @@ fn collect_range_predicates(
             if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) =>
         {
             if let Expr::Col(col) = left.as_ref()
+                && !matches!(right.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
@@ -21641,6 +22030,7 @@ fn collect_range_predicates(
             {
                 out.push((col.name.clone(), *op, val));
             } else if let Expr::Col(col) = right.as_ref()
+                && !matches!(left.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
                 && !matches!(val, Value::Null)
@@ -21662,6 +22052,8 @@ fn collect_range_predicates(
             args,
         } if name.eq_ignore_ascii_case("between") && args.len() == 3 => {
             if let Expr::Col(col) = &args[0]
+                && !matches!(&args[1], Expr::Collate { nocase: true, .. })
+                && !matches!(&args[2], Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
             {
                 if let Some(lo) = probe_value(&args[1], table_name, alias, joins, outer, params)
@@ -21905,6 +22297,81 @@ fn compute_pk_range_bounds(
     compute_col_range_bounds(&[], pk_col, SortOrder::Asc, true, &pk_bounds)
 }
 
+fn collect_null_predicates(
+    expr: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    fn extract_col(expr: &Expr) -> Option<&ColRef> {
+        match expr {
+            Expr::Col(c) => Some(c),
+            Expr::Collate { expr: inner, .. } => extract_col(inner),
+            _ => None,
+        }
+    }
+    fn walk(
+        expr: &Expr,
+        table_name: &str,
+        alias: Option<&str>,
+        is_null: &mut Vec<String>,
+        is_not_null: &mut Vec<String>,
+    ) {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => {
+                walk(left, table_name, alias, is_null, is_not_null);
+                walk(right, table_name, alias, is_null, is_not_null);
+            }
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } => {
+                if let Some(col) = extract_col(inner)
+                    && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+                {
+                    let target = if *negated { is_not_null } else { is_null };
+                    if !target.iter().any(|c| c == &col.name) {
+                        target.push(col.name.clone());
+                    }
+                }
+            }
+            Expr::Not(inner) => match inner.as_ref() {
+                Expr::Not(double) => walk(double, table_name, alias, is_null, is_not_null),
+                Expr::IsNull {
+                    expr: target_expr,
+                    negated,
+                } => {
+                    if let Some(col) = extract_col(target_expr)
+                        && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+                    {
+                        let target = if *negated { is_null } else { is_not_null };
+                        if !target.iter().any(|c| c == &col.name) {
+                            target.push(col.name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let mut is_null = Vec::new();
+    let mut is_not_null = Vec::new();
+    walk(expr, table_name, alias, &mut is_null, &mut is_not_null);
+    (is_null, is_not_null)
+}
+
+fn expr_is_column_or_collate(expr: &Expr, col: &str) -> bool {
+    match expr {
+        Expr::Col(c) => c.qualifier.is_none() && c.name == col,
+        Expr::Collate { expr: inner, .. } => expr_is_column_or_collate(inner, col),
+        _ => false,
+    }
+}
+
 fn collect_eq_expr_predicates(
     expr: &Expr,
     table_name: &str,
@@ -21942,6 +22409,30 @@ fn collect_eq_expr_predicates(
                 && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
             {
                 out.push((canon, val));
+            } else if matches!(left.as_ref(), Expr::Col(_))
+                && matches!(right.as_ref(), Expr::Collate { nocase: true, .. })
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
+                && let Some(canon_col) = canonicalize_table_expr(left, table_name, alias)
+            {
+                out.push((
+                    Expr::Collate {
+                        expr: Box::new(canon_col),
+                        nocase: true,
+                    },
+                    val,
+                ));
+            } else if matches!(right.as_ref(), Expr::Col(_))
+                && matches!(left.as_ref(), Expr::Collate { nocase: true, .. })
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
+                && let Some(canon_col) = canonicalize_table_expr(right, table_name, alias)
+            {
+                out.push((
+                    Expr::Collate {
+                        expr: Box::new(canon_col),
+                        nocase: true,
+                    },
+                    val,
+                ));
             }
         }
         _ => {}
@@ -22034,6 +22525,34 @@ fn collect_range_expr_predicates(
                 && let Some(canon) = canonicalize_table_expr(right, table_name, alias)
             {
                 out.push((canon, flip_cmp_op(*op), val));
+            } else if matches!(left.as_ref(), Expr::Col(_))
+                && matches!(right.as_ref(), Expr::Collate { nocase: true, .. })
+                && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
+                && !matches!(val, Value::Null)
+                && let Some(canon_col) = canonicalize_table_expr(left, table_name, alias)
+            {
+                out.push((
+                    Expr::Collate {
+                        expr: Box::new(canon_col),
+                        nocase: true,
+                    },
+                    *op,
+                    val,
+                ));
+            } else if matches!(right.as_ref(), Expr::Col(_))
+                && matches!(left.as_ref(), Expr::Collate { nocase: true, .. })
+                && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
+                && !matches!(val, Value::Null)
+                && let Some(canon_col) = canonicalize_table_expr(right, table_name, alias)
+            {
+                out.push((
+                    Expr::Collate {
+                        expr: Box::new(canon_col),
+                        nocase: true,
+                    },
+                    flip_cmp_op(*op),
+                    val,
+                ));
             }
         }
         Expr::FuncCall {
@@ -22430,16 +22949,19 @@ fn select_best_index_plan(
     eq_preds: &[(String, Value)],
     in_preds: &[(String, Vec<Value>)],
     range_preds: &[(String, BinOp, Value)],
+    is_null_cols: &[String],
+    is_not_null_cols: &[String],
     eq_expr_preds: &[(Expr, Value)],
     in_expr_preds: &[(Expr, Vec<Value>)],
     range_expr_preds: &[(Expr, BinOp, Value)],
     page: Option<&GetQuery>,
     forced_name: Option<&str>,
     minmax_col: Option<&str>,
-) -> Result<Option<AccessPlan>, HpqlError> {
+) -> Result<Option<(AccessPlan, bool)>, HpqlError> {
     enum MatchedEq<'a> {
         Col(&'a String, &'a Value),
         Expr(Value),
+        IsNull,
     }
     enum InSlot<'a> {
         Col(&'a String, Vec<Value>),
@@ -22456,6 +22978,9 @@ fn select_best_index_plan(
         RangeExpr {
             col_order: SortOrder,
             bounds: Vec<(BinOp, Value)>,
+        },
+        RangeNotNull {
+            col_order: SortOrder,
         },
     }
     struct Candidate<'a> {
@@ -22507,6 +23032,14 @@ fn select_best_index_plan(
                     } else {
                         in_slots.push(InSlot::Expr(vec![coerced]));
                     }
+                } else if expr_is_column_or_collate(&idx_canon, col)
+                    && is_null_cols.iter().any(|c| c == col)
+                {
+                    if in_slots.is_empty() {
+                        eq.push(MatchedEq::IsNull);
+                    } else {
+                        in_slots.push(InSlot::Expr(vec![Value::Null]));
+                    }
                 } else if let Some((_, vals)) = in_expr_preds
                     .iter()
                     .filter(|(e, _)| *e == idx_canon)
@@ -22533,6 +23066,27 @@ fn select_best_index_plan(
                             col_order: *ord,
                             bounds: expr_bounds,
                         };
+                    } else if expr_is_column_or_collate(&idx_canon, col)
+                        && is_not_null_cols.iter().any(|c| c == col)
+                        && idx.where_sql.as_deref().is_none_or(|w| {
+                            !cached_partial_where_expr(w).is_ok_and(|iw| {
+                                partial_index_implies_expr(
+                                    &iw,
+                                    &Expr::IsNull {
+                                        expr: Box::new(Expr::Col(ColRef {
+                                            qualifier: None,
+                                            name: col.clone(),
+                                        })),
+                                        negated: true,
+                                    },
+                                    &table.name,
+                                    None,
+                                    params,
+                                )
+                            })
+                        })
+                    {
+                        trailing = Trailing::RangeNotNull { col_order: *ord };
                     }
                     break;
                 } else {
@@ -22543,6 +23097,12 @@ fn select_best_index_plan(
                     eq.push(MatchedEq::Col(c, v));
                 } else {
                     in_slots.push(InSlot::Col(c, vec![v.clone()]));
+                }
+            } else if is_null_cols.iter().any(|c| c == col) {
+                if in_slots.is_empty() {
+                    eq.push(MatchedEq::IsNull);
+                } else {
+                    in_slots.push(InSlot::Expr(vec![Value::Null]));
                 }
             } else if let Some((c, vals)) = in_preds
                 .iter()
@@ -22570,6 +23130,26 @@ fn select_best_index_plan(
                         col_order: *ord,
                         bounds: col_bounds,
                     };
+                } else if is_not_null_cols.iter().any(|c| c == col)
+                    && idx.where_sql.as_deref().is_none_or(|w| {
+                        !cached_partial_where_expr(w).is_ok_and(|iw| {
+                            partial_index_implies_expr(
+                                &iw,
+                                &Expr::IsNull {
+                                    expr: Box::new(Expr::Col(ColRef {
+                                        qualifier: None,
+                                        name: col.clone(),
+                                    })),
+                                    negated: true,
+                                },
+                                &table.name,
+                                None,
+                                params,
+                            )
+                        })
+                    })
+                {
+                    trailing = Trailing::RangeNotNull { col_order: *ord };
                 }
                 break;
             } else {
@@ -22584,8 +23164,11 @@ fn select_best_index_plan(
         let has_trailing_in = in_matched_cols > 0;
         let has_trailing_range = matches!(
             trailing,
-            Trailing::RangeCol { .. } | Trailing::RangeExpr { .. }
+            Trailing::RangeCol { .. }
+                | Trailing::RangeExpr { .. }
+                | Trailing::RangeNotNull { .. }
         );
+        let is_trailing_not_null = matches!(trailing, Trailing::RangeNotNull { .. });
         let count = eq.len() + in_matched_cols + usize::from(has_trailing_range);
         let order_suffix_start = if has_trailing_range { eq.len() } else { count };
         let ordered = page
@@ -22601,7 +23184,6 @@ fn select_best_index_plan(
         });
         let pure_order_match = count == 0
             && !is_partial
-            && filter.is_none()
             && ordered.is_some()
             && page.is_some_and(|q| !q.order_by.is_empty());
         if forced_name.is_none()
@@ -22616,10 +23198,12 @@ fn select_best_index_plan(
             if minmax_ordered {
                 45
             } else if pure_order_match {
-                40
+                if filter.is_none() { 40 } else { 30 }
             } else {
                 50
             }
+        } else if is_trailing_not_null {
+            i32::try_from(eq.len()).unwrap_or(0) * 100 + 35
         } else if has_trailing_range {
             i32::try_from(eq.len()).unwrap_or(0) * 100 + 60
         } else {
@@ -22631,7 +23215,10 @@ fn select_best_index_plan(
         if !idx.include.is_empty() {
             score += 15;
         }
-        if ordered.is_some() && page.is_some_and(|q| !q.order_by.is_empty()) {
+        if ordered.is_some()
+            && page.is_some_and(|q| !q.order_by.is_empty())
+            && (count > 0 || filter.is_none())
+        {
             score += 80;
         }
         if count > 0 && minmax_ordered {
@@ -22682,10 +23269,13 @@ fn select_best_index_plan(
                     ) {
                         crate::eval::EqProbe::Match(coerced) => prefix_vals.push(coerced),
                         crate::eval::EqProbe::Impossible => {
-                            return Ok(Some(AccessPlan::IndexMultiScan {
-                                index_name: choice.idx.name.clone(),
-                                prefixes: Vec::new(),
-                            }));
+                            return Ok(Some((
+                                AccessPlan::IndexMultiScan {
+                                    index_name: choice.idx.name.clone(),
+                                    prefixes: Vec::new(),
+                                },
+                                false,
+                            )));
                         }
                         crate::eval::EqProbe::Passthrough(v) => prefix_vals.push(v),
                     }
@@ -22697,15 +23287,55 @@ fn select_best_index_plan(
                 charge(size_of::<Value>() + heap_bytes(&val), 1)?;
                 prefix_vals.push(val);
             }
+            MatchedEq::IsNull => {
+                charge(size_of::<Value>(), 1)?;
+                prefix_vals.push(Value::Null);
+            }
         }
     }
     let choice_name = choice.idx.name.clone();
     match choice.trailing {
-        Trailing::None => Ok(Some(AccessPlan::IndexScan {
-            index_name: choice_name,
-            ordered: choice.ordered,
-            prefix_vals,
-        })),
+        Trailing::None => Ok(Some((
+            AccessPlan::IndexScan {
+                index_name: choice_name,
+                ordered: choice.ordered,
+                prefix_vals,
+            },
+            false,
+        ))),
+        Trailing::RangeNotNull { col_order } => {
+            let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
+            let (start_key, end_key) = match col_order {
+                SortOrder::Asc => {
+                    let mut start = Vec::with_capacity(base.len() + 1);
+                    start.extend_from_slice(&base);
+                    start.push(0x01);
+                    let end = if base.is_empty() {
+                        None
+                    } else {
+                        next_key_prefix(&base)
+                    };
+                    (start, end)
+                }
+                SortOrder::Desc => {
+                    let mut end = Vec::with_capacity(base.len() + 1);
+                    end.extend_from_slice(&base);
+                    end.push(0xFF);
+                    (base, Some(end))
+                }
+            };
+            let is_not_null_only = prefix_vals.is_empty();
+            Ok(Some((
+                AccessPlan::IndexRangeScan {
+                    index_name: choice_name,
+                    prefix_len: prefix_vals.len(),
+                    start_key,
+                    end_key,
+                    ordered: choice.ordered,
+                },
+                is_not_null_only,
+            )))
+        }
         Trailing::RangeCol {
             col_name,
             col_order,
@@ -22723,11 +23353,14 @@ fn select_best_index_plan(
                 return if prefix_vals.is_empty() && forced_name.is_none() {
                     Ok(None)
                 } else {
-                    Ok(Some(AccessPlan::IndexScan {
-                        index_name: choice_name,
-                        ordered: choice.ordered,
-                        prefix_vals,
-                    }))
+                    Ok(Some((
+                        AccessPlan::IndexScan {
+                            index_name: choice_name,
+                            ordered: choice.ordered,
+                            prefix_vals,
+                        },
+                        false,
+                    )))
                 };
             };
             tighten_keyset_range_bounds(
@@ -22741,13 +23374,16 @@ fn select_best_index_plan(
                 &mut start_key,
                 &mut end_key,
             );
-            Ok(Some(AccessPlan::IndexRangeScan {
-                index_name: choice_name,
-                prefix_len: prefix_vals.len(),
-                start_key,
-                end_key,
-                ordered: choice.ordered,
-            }))
+            Ok(Some((
+                AccessPlan::IndexRangeScan {
+                    index_name: choice_name,
+                    prefix_len: prefix_vals.len(),
+                    start_key,
+                    end_key,
+                    ordered: choice.ordered,
+                },
+                false,
+            )))
         }
         Trailing::RangeExpr { col_order, bounds } => {
             let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
@@ -22757,11 +23393,14 @@ fn select_best_index_plan(
                 return if prefix_vals.is_empty() && forced_name.is_none() {
                     Ok(None)
                 } else {
-                    Ok(Some(AccessPlan::IndexScan {
-                        index_name: choice_name,
-                        ordered: choice.ordered,
-                        prefix_vals,
-                    }))
+                    Ok(Some((
+                        AccessPlan::IndexScan {
+                            index_name: choice_name,
+                            ordered: choice.ordered,
+                            prefix_vals,
+                        },
+                        false,
+                    )))
                 };
             };
             tighten_keyset_range_bounds(
@@ -22775,13 +23414,16 @@ fn select_best_index_plan(
                 &mut start_key,
                 &mut end_key,
             );
-            Ok(Some(AccessPlan::IndexRangeScan {
-                index_name: choice_name,
-                prefix_len: prefix_vals.len(),
-                start_key,
-                end_key,
-                ordered: choice.ordered,
-            }))
+            Ok(Some((
+                AccessPlan::IndexRangeScan {
+                    index_name: choice_name,
+                    prefix_len: prefix_vals.len(),
+                    start_key,
+                    end_key,
+                    ordered: choice.ordered,
+                },
+                false,
+            )))
         }
         Trailing::InComposite(slots) => {
             let base = Engine::encode_index_prefix_vals(&prefix_vals, &choice.orders);
@@ -22855,10 +23497,13 @@ fn select_best_index_plan(
                     break;
                 }
             }
-            Ok(Some(AccessPlan::IndexMultiScan {
-                index_name: choice_name,
-                prefixes,
-            }))
+            Ok(Some((
+                AccessPlan::IndexMultiScan {
+                    index_name: choice_name,
+                    prefixes,
+                },
+                false,
+            )))
         }
     }
 }
@@ -24907,6 +25552,302 @@ fn extract_equijoin_cols_for_left(
             None
         }
         _ => None,
+    }
+}
+
+struct SqliteColScope {
+    /// `(primary_qualifier_lower, cols_lower)` for each known table/CTE in scope.
+    tables: Vec<(String, HashSet<String>)>,
+    /// Qualifiers belonging to dynamic subqueries / table-functions (not yet materialized).
+    dynamic_quals: HashSet<String>,
+    /// Lowercased keys available from an enclosing correlated `outer_row`.
+    outer_cols: HashSet<String>,
+    /// Lowercased `SELECT ... AS alias` names available in `WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`.
+    select_aliases: HashSet<String>,
+}
+
+impl SqliteColScope {
+    fn validate_col(&self, col: &ColRef, allow_select_aliases: bool) -> Result<(), HpqlError> {
+        let name_lo = col.name.to_ascii_lowercase();
+        if let Some(q) = &col.qualifier {
+            let q_lo = q.to_ascii_lowercase();
+            if self.dynamic_quals.contains(&q_lo) {
+                return Ok(());
+            }
+            let qual_key = format!("{q_lo}.{name_lo}");
+            if self.outer_cols.contains(&qual_key) {
+                return Ok(());
+            }
+            for (tqual, cols) in &self.tables {
+                if tqual == &q_lo && cols.contains(&name_lo) {
+                    return Ok(());
+                }
+            }
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!("no such column: {q}.{}", col.name),
+            });
+        }
+        if self.tables.iter().any(|(_, cols)| cols.contains(&name_lo)) {
+            return Ok(());
+        }
+        if !self.dynamic_quals.is_empty() {
+            return Ok(());
+        }
+        if self.outer_cols.contains(&name_lo) {
+            return Ok(());
+        }
+        if allow_select_aliases && self.select_aliases.contains(&name_lo) {
+            return Ok(());
+        }
+        Err(HpqlError::Syntax {
+            offset: 0,
+            message: format!("no such column: {}", col.name),
+        })
+    }
+
+    fn validate_expr(&self, expr: &Expr, allow_select_aliases: bool) -> Result<(), HpqlError> {
+        match expr {
+            Expr::Col(col) => self.validate_col(col, allow_select_aliases),
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. }
+            | Expr::InSubquery { expr: inner, .. } => {
+                self.validate_expr(inner, allow_select_aliases)
+            }
+            Expr::Binary { left, right, .. } => {
+                self.validate_expr(left, allow_select_aliases)?;
+                self.validate_expr(right, allow_select_aliases)
+            }
+            Expr::InList {
+                expr: inner, list, ..
+            } => {
+                self.validate_expr(inner, allow_select_aliases)?;
+                for item in list {
+                    self.validate_expr(item, allow_select_aliases)?;
+                }
+                Ok(())
+            }
+            Expr::FuncCall { name, args, .. } => {
+                let skip_first = name.eq_ignore_ascii_case("raise")
+                    && matches!(
+                        args.first(),
+                        Some(Expr::Col(c))
+                            if c.qualifier.is_none()
+                                && (c.name.eq_ignore_ascii_case("ignore")
+                                    || c.name.eq_ignore_ascii_case("rollback")
+                                    || c.name.eq_ignore_ascii_case("abort")
+                                    || c.name.eq_ignore_ascii_case("fail"))
+                    );
+                for arg in args.iter().skip(usize::from(skip_first)) {
+                    self.validate_expr(arg, allow_select_aliases)?;
+                }
+                Ok(())
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    self.validate_expr(cond, allow_select_aliases)?;
+                    self.validate_expr(val, allow_select_aliases)?;
+                }
+                if let Some(el) = else_expr {
+                    self.validate_expr(el, allow_select_aliases)?;
+                }
+                Ok(())
+            }
+            Expr::Window { func, over } => {
+                self.validate_expr(func, allow_select_aliases)?;
+                for p in &over.partition_by {
+                    self.validate_expr(p, allow_select_aliases)?;
+                }
+                for o in &over.order_by {
+                    self.validate_expr(&o.expr, allow_select_aliases)?;
+                }
+                Ok(())
+            }
+            Expr::GroupConcat(gc) => {
+                self.validate_expr(&gc.value, allow_select_aliases)?;
+                for o in &gc.order_by {
+                    self.validate_expr(&o.expr, allow_select_aliases)?;
+                }
+                self.validate_expr(&gc.separator, allow_select_aliases)
+            }
+            Expr::FilteredAgg { agg, filter } => {
+                self.validate_expr(agg, allow_select_aliases)?;
+                self.validate_expr(filter, allow_select_aliases)
+            }
+            Expr::ScalarSubquery(_)
+            | Expr::ExistsSubquery { .. }
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::VecLit(_)
+            | Expr::Null
+            | Expr::Param(_)
+            | _ => Ok(()),
+        }
+    }
+}
+
+fn table_sqlite_col_set(tbl: &TableDef) -> HashSet<String> {
+    let mut cols: HashSet<String> = HashSet::with_capacity(tbl.columns.len() + 4);
+    for c in &tbl.columns {
+        cols.insert(c.name.to_ascii_lowercase());
+    }
+    if tbl.rowid_column_name().is_some() {
+        cols.insert("rowid".to_owned());
+        cols.insert("_rowid_".to_owned());
+        cols.insert("oid".to_owned());
+    }
+    if !tbl.fulltext_indexes.is_empty() {
+        cols.insert(tbl.name.to_ascii_lowercase());
+        cols.insert("rank".to_owned());
+    }
+    cols
+}
+
+fn collect_select_aliases(select: &[SelectItem]) -> HashSet<String> {
+    let mut aliases = HashSet::new();
+    for item in select {
+        if let SelectItem::Expr { alias: Some(a), .. } = item {
+            aliases.insert(a.to_ascii_lowercase());
+        }
+    }
+    aliases
+}
+
+pub(super) fn validate_sqlite_derived_columns(
+    columns: &[String],
+    q: &GetQuery,
+    outer_row: Option<&RowMap>,
+) -> Result<(), HpqlError> {
+    let qual = q.alias.as_deref().unwrap_or(&q.table).to_ascii_lowercase();
+    let cols: HashSet<String> = columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let outer_cols = outer_row
+        .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    let scope = SqliteColScope {
+        tables: vec![(qual, cols)],
+        dynamic_quals: HashSet::new(),
+        outer_cols,
+        select_aliases: collect_select_aliases(&q.select),
+    };
+    validate_get_query_clauses(&scope, q)
+}
+
+fn validate_get_query_clauses(scope: &SqliteColScope, q: &GetQuery) -> Result<(), HpqlError> {
+    let mut select_scope = SqliteColScope {
+        tables: scope.tables.clone(),
+        dynamic_quals: scope.dynamic_quals.clone(),
+        outer_cols: scope.outer_cols.clone(),
+        select_aliases: HashSet::new(),
+    };
+    for item in &q.select {
+        if let SelectItem::Expr { expr, alias } = item {
+            select_scope.validate_expr(expr, !select_scope.select_aliases.is_empty())?;
+            if let Some(a) = alias {
+                select_scope.select_aliases.insert(a.to_ascii_lowercase());
+            }
+        }
+    }
+    for j in &q.joins {
+        scope.validate_expr(&j.on, false)?;
+    }
+    if let Some(filter) = &q.filter {
+        scope.validate_expr(filter, true)?;
+    }
+    for g in &q.group_by {
+        scope.validate_expr(g, true)?;
+    }
+    if let Some(having) = &q.having {
+        scope.validate_expr(having, true)?;
+    }
+    for o in &q.order_by {
+        scope.validate_expr(&o.expr, true)?;
+    }
+    Ok(())
+}
+
+fn validate_sqlite_dml_columns(
+    tbl: &TableDef,
+    alias: Option<&str>,
+    filter: &Expr,
+    assignments: &[(String, Expr)],
+    returning: &[SelectItem],
+) -> Result<(), HpqlError> {
+    let cols = table_sqlite_col_set(tbl);
+    let mut tables = Vec::with_capacity(2);
+    if let Some(a) = alias {
+        tables.push((a.to_ascii_lowercase(), cols.clone()));
+    } else {
+        tables.push((tbl.name.to_ascii_lowercase(), cols));
+    }
+    let scope = SqliteColScope {
+        tables,
+        dynamic_quals: HashSet::new(),
+        outer_cols: HashSet::new(),
+        select_aliases: HashSet::new(),
+    };
+    scope.validate_expr(filter, false)?;
+    for (_, val_expr) in assignments {
+        scope.validate_expr(val_expr, false)?;
+    }
+    for item in returning {
+        if let SelectItem::Expr { expr, .. } = item {
+            scope.validate_expr(expr, false)?;
+        }
+    }
+    Ok(())
+}
+
+impl Engine {
+    fn validate_sqlite_get_columns(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        ctes: &CteEnv,
+    ) -> Result<(), HpqlError> {
+        let mut tables = Vec::with_capacity(1 + q.joins.len());
+        let mut dynamic_quals = HashSet::new();
+
+        let base_qual = q.alias.as_deref().unwrap_or(&tbl.name).to_ascii_lowercase();
+        tables.push((base_qual, table_sqlite_col_set(tbl)));
+
+        for j in &q.joins {
+            let j_qual = j.alias.as_deref().unwrap_or(&j.table).to_ascii_lowercase();
+            if j.subquery.is_some() || j.table_func.is_some() {
+                dynamic_quals.insert(j_qual);
+            } else if let Some(cte) = ctes.get(&j.table) {
+                let cset: HashSet<String> = cte
+                    .columns
+                    .iter()
+                    .take(cte.visible_cols)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                tables.push((j_qual, cset));
+            } else if let Ok(jtbl) = self.session_table(session, &session.database, &j.table) {
+                tables.push((j_qual, table_sqlite_col_set(&jtbl)));
+            } else {
+                dynamic_quals.insert(j_qual);
+            }
+        }
+
+        let outer_cols = outer_row
+            .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+
+        let scope = SqliteColScope {
+            tables,
+            dynamic_quals,
+            outer_cols,
+            select_aliases: collect_select_aliases(&q.select),
+        };
+        validate_get_query_clauses(&scope, q)
     }
 }
 

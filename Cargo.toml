@@ -12,6 +12,7 @@ members = [
     "crates/hpql-server",
     "crates/hpql-cli",
     "crates/hpql-mysql-bridge",
+    "crates/hpql-sqldiff",
 ]
 
 [workspace.package]

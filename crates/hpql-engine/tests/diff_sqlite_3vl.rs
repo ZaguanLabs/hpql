@@ -1402,3 +1402,327 @@ fn diff_40_sqlite_scalar_functions_and_datetime() {
         &[],
     );
 }
+
+#[test]
+fn diff_41_sqldiff_like_hex_rowid_typeof_empty_in_arrows_nulls_and_derived() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, score REAL, tag TEXT COLLATE NOCASE, doc TEXT, raw BLOB)",
+        "INSERT INTO t VALUES \
+         (1, 10, 1.5, 'a%b', '{\"k\":1,\"tag\":\"red\"}', X'00FF'), \
+         (2, NULL, -2.5, 'Alpha', '{\"k\":2,\"tag\":\"blue\"}', NULL), \
+         (3, 30, NULL, 'résumé%x', '{\"k\":3,\"tag\":\"green\"}', X'')",
+    ];
+    // LIKE wildcard `%` precedence before literal `%` match (ASCII & Unicode)
+    assert_diff_eq(&setup, "SELECT id FROM t WHERE tag LIKE 'a%' ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE tag LIKE 'résumé%' ORDER BY id",
+        &[],
+    );
+    // hex(NULL) -> "" in SQLite mode, plus typeof() across storage classes
+    assert_diff_eq(
+        &setup,
+        "SELECT id, hex(raw), typeof(v), typeof(score), typeof(tag), typeof(raw) FROM t ORDER BY id",
+        &[],
+    );
+    // SELECT rowid on INTEGER PRIMARY KEY with LIMIT window scan
+    assert_diff_eq(
+        &setup,
+        "SELECT rowid, id, v FROM t ORDER BY id ASC LIMIT 2",
+        &[],
+    );
+    // Empty IN () / NOT IN ()
+    assert_diff_eq(&setup, "SELECT id FROM t WHERE id IN () ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM t WHERE id NOT IN () ORDER BY id",
+        &[],
+    );
+    // Nested/parenthesized -> and ->> JSON arrows inside function arguments
+    assert_diff_eq(
+        &setup,
+        "SELECT id, json_extract(json_object('a', doc ->> '$.tag'), '$.a'), (doc -> '$.k') FROM t ORDER BY id",
+        &[],
+    );
+    // NULLS FIRST / NULLS LAST explicit ordering
+    assert_diff_eq(
+        &setup,
+        "SELECT id, v FROM t ORDER BY v ASC NULLS LAST, id ASC",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST, id ASC",
+        &[],
+    );
+    // Duplicate unaliased aggregate columns in derived table
+    assert_diff_eq(
+        &setup,
+        "SELECT * FROM (SELECT COUNT(*), COUNT(v) FROM t) AS s",
+        &[],
+    );
+}
+
+#[test]
+fn diff_42_sqldiff_collate_nocase_precedence_affinity_pk_and_ctes() {
+    let setup = [
+        "CREATE TABLE bin_t (id INTEGER PRIMARY KEY, tag TEXT NOT NULL)",
+        "CREATE INDEX idx_bin_tag ON bin_t (tag)",
+        "INSERT INTO bin_t VALUES (1, 'ALPHA'), (2, 'alpha'), (3, 'Beta')",
+        "CREATE TABLE nc_t (k TEXT PRIMARY KEY COLLATE NOCASE, v INTEGER, tag TEXT COLLATE NOCASE) WITHOUT ROWID",
+        "CREATE INDEX idx_nc_tag ON nc_t (tag)",
+        "INSERT INTO nc_t VALUES ('k_1', 10, '1'), ('K_2', 20, 'ALPHA'), ('k_3', 30, 'Beta')",
+    ];
+    // RHS COLLATE NOCASE must not falsely probe a BINARY index case-sensitively
+    assert_diff_eq(
+        &setup,
+        "SELECT id, tag FROM bin_t WHERE tag = 'alpha' COLLATE NOCASE ORDER BY id",
+        &[],
+    );
+    // Explicit RHS COLLATE BINARY overrides column COLLATE NOCASE
+    assert_diff_eq(
+        &setup,
+        "SELECT k, tag FROM nc_t WHERE tag = 'Alpha' COLLATE BINARY ORDER BY k",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT k, tag FROM nc_t WHERE tag = 'Beta' COLLATE BINARY ORDER BY k",
+        &[],
+    );
+    // TEXT COLLATE NOCASE column vs integer literal applies SQLite TEXT affinity
+    assert_diff_eq(
+        &setup,
+        "SELECT k, v, tag FROM nc_t WHERE +v = '999' OR tag = 1 ORDER BY k",
+        &[],
+    );
+    // TEXT PRIMARY KEY COLLATE NOCASE lookup + ORDER BY LIMIT + CTE & derived collation propagation
+    assert_diff_eq(
+        &setup,
+        "SELECT k, v FROM nc_t WHERE k = 'K_1' COLLATE NOCASE",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT k, v FROM nc_t ORDER BY k ASC LIMIT 2",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "WITH c AS MATERIALIZED (SELECT k, tag FROM nc_t WHERE v IS NOT NULL) SELECT * FROM c ORDER BY k ASC",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT * FROM (SELECT k, tag FROM nc_t) AS s ORDER BY k ASC",
+        &[],
+    );
+
+    // Case-insensitive uniqueness on TEXT PRIMARY KEY COLLATE NOCASE
+    let (engine, mut session) = new_hpql_sqlite_engine(&setup);
+    let dup_stmt =
+        translate_for_engine(&engine, &session.database, "INSERT INTO nc_t VALUES ('K_1', 99, 'x')")
+            .expect("translate dup insert");
+    assert!(
+        engine.execute(&mut session, &dup_stmt, &Params::new()).is_err(),
+        "TEXT PRIMARY KEY COLLATE NOCASE must reject case-differing duplicate key"
+    );
+}
+
+#[test]
+fn diff_43_sqldiff_group_by_null_str_minmax_and_index_plans() {
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, tag TEXT)",
+        "CREATE INDEX idx_t_a ON t (a DESC)",
+        "CREATE INDEX idx_t_id ON t (id)",
+        "INSERT INTO t VALUES (1, NULL, NULL), (2, 10, '42'), (3, NULL, 'Alpha'), (4, 20, '42'), (5, 30, 'Beta'), (6, NULL, NULL), (7, 40, 'Gamma'), (8, 50, 'Delta'), (9, 60, '42')",
+        "CREATE TABLE comp (k1 INTEGER, k2 INTEGER, doc TEXT, PRIMARY KEY (k1, k2)) WITHOUT ROWID",
+        "INSERT INTO comp VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'), (3, 31, 'd')",
+        "CREATE TABLE uq_t (id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE)",
+        "INSERT INTO uq_t VALUES (1, 'z'), (2, 'a'), (3, 'm')",
+    ];
+    // Regression for group.rs SaltedHashTable off-by-one when NULL group precedes string groups
+    assert_diff_eq(
+        &setup,
+        "SELECT tag, COUNT(*) AS cnt, SUM(id) AS tot FROM t INDEXED BY idx_t_id GROUP BY tag HAVING COUNT(*) >= 1 ORDER BY tag ASC",
+        &[],
+    );
+    // Multi-expression TABLE_MIN_MAX & IS NULL / IS NOT NULL index seeks & composite PK IN
+    assert_diff_eq(
+        &setup,
+        "SELECT COALESCE(MAX(id), -1) AS m1, MAX(id) + 1 AS m2 FROM t",
+        &[],
+    );
+    assert_diff_eq(&setup, "SELECT id FROM t WHERE a IS NULL ORDER BY id", &[]);
+    assert_diff_eq(
+        &setup,
+        "SELECT id, a FROM t WHERE a IS NOT NULL ORDER BY a DESC, id ASC",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT k1, k2, doc FROM comp WHERE k1 IN (1, 3) ORDER BY k1, k2",
+        &[],
+    );
+    assert_diff_eq(
+        &setup,
+        "SELECT id FROM uq_t ORDER BY tag DESC, id ASC LIMIT 2 OFFSET 1",
+        &[],
+    );
+
+    // Verify optimizer plans actually use indexed/streaming paths (no FULL_SCAN cliffs)
+    let (engine, mut session) = new_hpql_sqlite_engine(&setup);
+    let explain = |eng: &Engine, sess: &mut Session, sql: &str| -> String {
+        let stmt = translate_for_engine(eng, &sess.database, &format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("translate explain");
+        match eng.execute(sess, &stmt, &Params::new()).expect("explain") {
+            QueryResult::Explain(s) => s,
+            other => panic!("expected Explain, got {other:?}"),
+        }
+    };
+    assert!(
+        explain(&engine, &mut session, "SELECT COALESCE(MAX(id), -1) AS m1, MAX(id) + 1 AS m2 FROM t")
+            .contains("TABLE_MIN_MAX"),
+        "multi-wrapper MAX must use TABLE_MIN_MAX"
+    );
+    assert!(
+        explain(&engine, &mut session, "SELECT id FROM t WHERE a IS NULL")
+            .contains("INDEX_SCAN USING idx_t_a"),
+        "IS NULL must use INDEX_SCAN"
+    );
+    assert!(
+        explain(&engine, &mut session, "SELECT id FROM t WHERE a IS NOT NULL")
+            .contains("INDEX_RANGE_SCAN USING idx_t_a"),
+        "IS NOT NULL must use INDEX_RANGE_SCAN"
+    );
+    assert!(
+        explain(&engine, &mut session, "SELECT doc FROM comp WHERE k1 IN (1, 3)")
+            .contains("PK_PREFIX_SCAN"),
+        "composite PK IN must use PK_PREFIX_SCAN"
+    );
+    let uq_plan = explain(
+        &engine,
+        &mut session,
+        "SELECT id FROM uq_t ORDER BY tag DESC, id ASC LIMIT 2",
+    );
+    assert!(
+        uq_plan.contains("STREAM PAGE") && !uq_plan.contains("SORT"),
+        "NOT NULL UNIQUE prefix must stream without sort, got: {uq_plan}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn diff_44_sqldiff_alter_rename_fk_ignore_unknown_cols_and_uncommitted_seq() {
+    let setup = [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        "INSERT INTO p VALUES (1)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER REFERENCES p(id) ON DELETE RESTRICT, tag TEXT UNIQUE, g INTEGER GENERATED ALWAYS AS (a * 2) STORED, CHECK (a IS NULL OR a >= 0))",
+        "CREATE INDEX idx_c_partial ON c (v) WHERE a > 0",
+        "INSERT INTO c (id, a, v, tag) VALUES (1, 5, 1, 'u1')",
+        "ALTER TABLE c RENAME COLUMN a TO a_new",
+        "ALTER TABLE c RENAME COLUMN tag TO tag_new",
+        "CREATE TABLE wr (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
+    ];
+    assert_diff_eq(
+        &setup,
+        "SELECT id, a_new, g, tag_new FROM c WHERE a_new > 0 ORDER BY id",
+        &[],
+    );
+    let (engine, mut session) = new_hpql_sqlite_engine(&setup);
+    // Unknown columns, WITHOUT ROWID rowid, and CTE rowid must error just like SQLite
+    for bad_sql in [
+        "SELECT nonexistent FROM c",
+        "SELECT rowid FROM wr",
+        "WITH cte AS (SELECT id, a_new FROM c) SELECT * FROM cte ORDER BY rowid ASC",
+    ] {
+        assert!(
+            matches!(run_sqlite(&setup, bad_sql, &[]), DiffOutcome::Err(ref e) if e.contains("no such column")),
+            "expected SQLite no such column error on `{bad_sql}`"
+        );
+        let stmt = translate_for_engine(&engine, &session.database, bad_sql)
+            .expect("translate bad col query");
+        let err = engine
+            .execute(&mut session, &stmt, &Params::new())
+            .expect_err("HPQL must reject unknown/rowid column in SQLite mode");
+        assert!(
+            err.to_string().contains("no such column"),
+            "expected `no such column` on `{bad_sql}`, got: {err}"
+        );
+    }
+    session.foreign_keys = true;
+    // INSERT OR IGNORE must NOT suppress FOREIGN KEY violations
+    let fk_ign = translate_for_engine(
+        &engine,
+        &session.database,
+        "INSERT OR IGNORE INTO c (id, a_new, v, tag_new) VALUES (2, 1, 999, 'u2')",
+    )
+    .expect("translate fk ignore");
+    assert!(
+        engine.execute(&mut session, &fk_ign, &Params::new()).is_err(),
+        "INSERT OR IGNORE must still fail on FOREIGN KEY violation"
+    );
+
+    // Unmodified FK column on UPDATE succeeds even when an invalid FK row existed from fk=OFF
+    session.foreign_keys = false;
+    let ins_bad_fk = translate_for_engine(
+        &engine,
+        &session.database,
+        "INSERT INTO c (id, a_new, v, tag_new) VALUES (3, 2, 999, 'u3')",
+    )
+    .expect("translate bad fk");
+    engine
+        .execute(&mut session, &ins_bad_fk, &Params::new())
+        .expect("insert with fk=OFF succeeds");
+    session.foreign_keys = true;
+    let upd_non_fk = translate_for_engine(
+        &engine,
+        &session.database,
+        "UPDATE c SET a_new = 9 WHERE id = 3",
+    )
+    .expect("translate non-fk update");
+    engine
+        .execute(&mut session, &upd_non_fk, &Params::new())
+        .expect("UPDATE not touching FK column must succeed");
+    let upd_fk = translate_for_engine(
+        &engine,
+        &session.database,
+        "UPDATE c SET v = 999 WHERE id = 3",
+    )
+    .expect("translate fk update");
+    assert!(
+        engine.execute(&mut session, &upd_fk, &Params::new()).is_err(),
+        "UPDATE touching invalid FK column must fail"
+    );
+
+    // Uncommitted CREATE TABLE with AUTOINCREMENT + explicit ID insert must advance sequence floor
+    engine.begin_tx_session(&mut session).expect("begin tx");
+    let ddl = translate_for_engine(
+        &engine,
+        &session.database,
+        "CREATE TABLE tx_log (aid INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT)",
+    )
+    .expect("translate ddl");
+    engine
+        .execute(&mut session, &ddl, &Params::new())
+        .expect("create in tx");
+    let ins1 = translate_for_engine(
+        &engine,
+        &session.database,
+        "INSERT INTO tx_log (aid, note) VALUES (1, 'explicit')",
+    )
+    .expect("translate explicit insert");
+    engine
+        .execute(&mut session, &ins1, &Params::new())
+        .expect("explicit id=1 insert");
+    let ins2 = translate_for_engine(
+        &engine,
+        &session.database,
+        "INSERT INTO tx_log (note) VALUES ('auto')",
+    )
+    .expect("translate auto insert");
+    engine
+        .execute(&mut session, &ins2, &Params::new())
+        .expect("auto insert must advance past explicit id=1 without PK conflict");
+    engine.commit_tx_session(&mut session).expect("commit tx");
+}

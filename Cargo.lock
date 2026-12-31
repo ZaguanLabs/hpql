@@ -544,6 +544,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpql-sqldiff"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hpql-core",
+ "hpql-crypto",
+ "hpql-embedded",
+ "hpql-lang",
+ "hpql-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hpql-storage"
 version = "0.8.4"
 dependencies = [

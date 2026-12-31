@@ -29,6 +29,7 @@ const MAX_RECURSIVE_CTE_DEPTH: usize = 100_000;
 pub(super) struct MaterializedCte {
     pub(super) columns: Vec<String>,
     pub(super) visible_cols: usize,
+    pub(super) nocase_cols: Vec<bool>,
     pub(super) rows: Vec<Row>,
 }
 
@@ -38,6 +39,21 @@ impl MaterializedCte {
         Self {
             columns,
             visible_cols,
+            nocase_cols: Vec::new(),
+            rows,
+        }
+    }
+
+    pub(super) fn with_nocase(
+        columns: Vec<String>,
+        rows: Vec<Row>,
+        nocase_cols: Vec<bool>,
+    ) -> Self {
+        let visible_cols = columns.len();
+        Self {
+            columns,
+            visible_cols,
+            nocase_cols,
             rows,
         }
     }
@@ -1552,12 +1568,13 @@ impl Engine {
                     return Err(HpqlError::Storage("CTE query did not return rows".into()));
                 };
                 let columns = rename_cte_columns(cte, columns)?;
+                let nocase_cols = self.infer_query_nocase_cols(session, &cte.query, &local);
                 for row in &rows {
                     charge_row_values(row)?;
                 }
                 local.insert(
                     cte.name.clone(),
-                    Arc::new(MaterializedCte::new(columns, rows)),
+                    Arc::new(MaterializedCte::with_nocase(columns, rows, nocase_cols)),
                 );
                 continue;
             }
@@ -1608,6 +1625,7 @@ impl Engine {
                 ));
             };
             let columns = rename_cte_columns(cte, anchor_cols)?;
+            let anchor_nocase = self.infer_query_nocase_cols(session, &anchor_q, &local);
             let dedup = rec_branches.iter().any(|b| b.op == SetOpKind::Union);
             let mut seen: HashSet<PartitionKey> = HashSet::new();
             let mut all_rows: Vec<Row> = Vec::new();
@@ -1721,7 +1739,11 @@ impl Engine {
 
             local.insert(
                 cte.name.clone(),
-                Arc::new(MaterializedCte::new(columns, all_rows)),
+                Arc::new(MaterializedCte::with_nocase(
+                    columns,
+                    all_rows,
+                    anchor_nocase,
+                )),
             );
         }
         Ok(local)
@@ -1874,6 +1896,150 @@ impl Engine {
         })
     }
 
+    /// Infers per-output-column `COLLATE NOCASE` flags for a materialized CTE or derived query
+    /// so outer `ORDER BY` / `WHERE` / `GROUP BY` clauses preserve base-column collations.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn infer_query_nocase_cols(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        ctes: &CteEnv,
+    ) -> Vec<bool> {
+        let mut base_cols: Vec<(String, bool)> = Vec::new();
+        let mut qualified_nocase: HashMap<(String, String), bool> = HashMap::new();
+        let mut unqualified_nocase: HashMap<String, bool> = HashMap::new();
+        let base_qual = q.alias.as_deref().unwrap_or(&q.table).to_ascii_lowercase();
+        let base_tbl_lower = q.table.to_ascii_lowercase();
+
+        if let Some(derived) = &q.derived {
+            let inner_flags = self.infer_query_nocase_cols(session, &derived.query, ctes);
+            let mut inner_names = Vec::new();
+            for item in &derived.query.select {
+                match item {
+                    SelectItem::Expr { alias: Some(a), .. } => inner_names.push(a.clone()),
+                    SelectItem::Expr {
+                        expr: Expr::Col(c), ..
+                    } => inner_names.push(c.name.clone()),
+                    SelectItem::Expr {
+                        expr: Expr::Collate { expr, .. },
+                        ..
+                    } => {
+                        if let Expr::Col(c) = expr.as_ref() {
+                            inner_names.push(c.name.clone());
+                        } else {
+                            inner_names.push(String::new());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if inner_names.len() == inner_flags.len() {
+                for (name, flag) in inner_names.into_iter().zip(inner_flags) {
+                    let lower = name.to_ascii_lowercase();
+                    qualified_nocase.insert((base_qual.clone(), lower.clone()), flag);
+                    unqualified_nocase.insert(lower, flag);
+                    base_cols.push((name, flag));
+                }
+            }
+        } else if let Some(cte) = ctes.get(&q.table) {
+            let vis = cte.visible_cols.min(cte.columns.len());
+            for i in 0..vis {
+                let flag = cte.nocase_cols.get(i).copied().unwrap_or(false);
+                let name = &cte.columns[i];
+                let lower = name.to_ascii_lowercase();
+                qualified_nocase.insert((base_qual.clone(), lower.clone()), flag);
+                qualified_nocase.insert((base_tbl_lower.clone(), lower.clone()), flag);
+                unqualified_nocase.insert(lower, flag);
+                base_cols.push((name.clone(), flag));
+            }
+        } else if let Ok(tbl) = self.session_table(session, &session.database, &q.table) {
+            for c in tbl.columns.iter().filter(|c| !c.hidden) {
+                let lower = c.name.to_ascii_lowercase();
+                qualified_nocase.insert((base_qual.clone(), lower.clone()), c.collate_nocase);
+                qualified_nocase.insert((base_tbl_lower.clone(), lower.clone()), c.collate_nocase);
+                unqualified_nocase.insert(lower, c.collate_nocase);
+                base_cols.push((c.name.clone(), c.collate_nocase));
+            }
+        }
+
+        let mut join_cols_by_qual: Vec<(String, String, Vec<bool>)> = Vec::new();
+        for j in &q.joins {
+            let j_qual = j.alias.as_deref().unwrap_or(&j.table).to_ascii_lowercase();
+            let j_tbl_lower = j.table.to_ascii_lowercase();
+            let mut flags = Vec::new();
+            if let Some(cte) = ctes.get(&j.table) {
+                let vis = cte.visible_cols.min(cte.columns.len());
+                for i in 0..vis {
+                    let flag = cte.nocase_cols.get(i).copied().unwrap_or(false);
+                    let lower = cte.columns[i].to_ascii_lowercase();
+                    qualified_nocase.insert((j_qual.clone(), lower.clone()), flag);
+                    if j.alias.is_none() {
+                        qualified_nocase.insert((j_tbl_lower.clone(), lower.clone()), flag);
+                    }
+                    unqualified_nocase.entry(lower).or_insert(flag);
+                    flags.push(flag);
+                }
+            } else if let Ok(jtbl) = self.session_table(session, &session.database, &j.table) {
+                for c in jtbl.columns.iter().filter(|c| !c.hidden) {
+                    let lower = c.name.to_ascii_lowercase();
+                    qualified_nocase.insert((j_qual.clone(), lower.clone()), c.collate_nocase);
+                    if j.alias.is_none() {
+                        qualified_nocase
+                            .insert((j_tbl_lower.clone(), lower.clone()), c.collate_nocase);
+                    }
+                    unqualified_nocase.entry(lower).or_insert(c.collate_nocase);
+                    flags.push(c.collate_nocase);
+                }
+            }
+            join_cols_by_qual.push((j_qual, j_tbl_lower, flags));
+        }
+
+        let mut out = Vec::new();
+        for item in &q.select {
+            match item {
+                SelectItem::Star => {
+                    for (_, flag) in &base_cols {
+                        out.push(*flag);
+                    }
+                    for (_, _, jflags) in &join_cols_by_qual {
+                        out.extend_from_slice(jflags);
+                    }
+                }
+                SelectItem::TableStar(qual) => {
+                    let ql = qual.to_ascii_lowercase();
+                    if ql == base_qual || (q.alias.is_none() && ql == base_tbl_lower) {
+                        for (_, flag) in &base_cols {
+                            out.push(*flag);
+                        }
+                    } else if let Some((_, _, jflags)) = join_cols_by_qual
+                        .iter()
+                        .find(|(jq, jt, _)| *jq == ql || *jt == ql)
+                    {
+                        out.extend_from_slice(jflags);
+                    }
+                }
+                SelectItem::Expr { expr, .. } => match expr {
+                    Expr::Collate { nocase, .. } => out.push(*nocase),
+                    Expr::Col(c) => {
+                        let cl = c.name.to_ascii_lowercase();
+                        let flag = if let Some(qual) = &c.qualifier {
+                            qualified_nocase
+                                .get(&(qual.to_ascii_lowercase(), cl))
+                                .copied()
+                                .unwrap_or(false)
+                        } else {
+                            unqualified_nocase.get(&cl).copied().unwrap_or(false)
+                        };
+                        out.push(flag);
+                    }
+                    _ => out.push(false),
+                },
+                SelectItem::Nested(_) => out.push(false),
+            }
+        }
+        out
+    }
+
     /// Executes a `GET` query whose base relation is a materialized CTE (supporting JOINs,
     /// WHERE, GROUP BY/HAVING, window functions, ORDER BY, DISTINCT, OFFSET, LIMIT).
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1895,11 +2061,51 @@ impl Engine {
                     .to_owned(),
             });
         }
+        if session.sqlite_mode && q.joins.is_empty() {
+            super::validate_sqlite_derived_columns(&cte.columns, q, outer_row)?;
+        }
 
         let mut effective_q = std::borrow::Cow::Borrowed(q);
+        if cte.nocase_cols.iter().any(|&b| b) {
+            let mut specs = super::NocaseColSpecs::default();
+            let qual = q.alias.as_deref().unwrap_or(&q.table).to_owned();
+            for (c, &is_nc) in cte.columns.iter().zip(&cte.nocase_cols) {
+                if is_nc {
+                    specs.qualified.push((qual.clone(), c.clone()));
+                    if q.alias.is_some() {
+                        specs.qualified.push((q.table.clone(), c.clone()));
+                    }
+                    specs.unqualified.push(c.clone());
+                }
+            }
+            if !specs.is_empty() {
+                let mut tagged = effective_q.into_owned();
+                if let Some(f) = &tagged.filter {
+                    tagged.filter = Some(super::tag_nocase_expr(f, &specs));
+                }
+                for j in &mut tagged.joins {
+                    j.on = super::tag_nocase_expr(&j.on, &specs);
+                }
+                for o in &mut tagged.order_by {
+                    o.expr = super::tag_nocase_expr(&o.expr, &specs);
+                }
+                for g in &mut tagged.group_by {
+                    *g = super::tag_nocase_expr(g, &specs);
+                }
+                if let Some(h) = &tagged.having {
+                    tagged.having = Some(super::tag_nocase_expr(h, &specs));
+                }
+                for item in &mut tagged.select {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        *expr = super::tag_nocase_expr(expr, &specs);
+                    }
+                }
+                effective_q = std::borrow::Cow::Owned(tagged);
+            }
+        }
         let mut where_aliases: Vec<super::WhereSelectAlias> = Vec::new();
-        if let Some(filter) = &q.filter
-            && super::filter_may_reference_select_alias(&q.select, filter)
+        if let Some(filter) = &effective_q.filter
+            && super::filter_may_reference_select_alias(&effective_q.select, filter)
         {
             let mut known_cols: std::collections::HashSet<String> =
                 cte.columns.iter().cloned().collect();
@@ -1910,11 +2116,14 @@ impl Engine {
                     }
                 }
             }
-            if let Some(alias_plan) =
-                super::plan_where_select_aliases(&q.select, filter, &known_cols, q.joins.is_empty())
-            {
+            if let Some(alias_plan) = super::plan_where_select_aliases(
+                &effective_q.select,
+                filter,
+                &known_cols,
+                effective_q.joins.is_empty(),
+            ) {
                 if let Some(rewritten_filter) = alias_plan.rewritten_filter {
-                    let mut rewritten = q.clone();
+                    let mut rewritten = effective_q.into_owned();
                     rewritten.filter = Some(rewritten_filter);
                     effective_q = std::borrow::Cow::Owned(rewritten);
                 }
@@ -2481,6 +2690,16 @@ impl Engine {
         let active_ctes: HashSet<&str> = ctes.keys().map(String::as_str).collect();
         let (mut prepared_inner, mut col_map) =
             self.prepare_query_for_inline(session, &inner, &[], &active_ctes)?;
+
+        // In SQLite mode, refuse to flatten if the outer query references any column (such as
+        // `rowid` or an unknown column) not exposed by the derived table's output columns;
+        // letting `derived::execute` handle it ensures SQLite `no such column` semantics!
+        if session.sqlite_mode && q.joins.is_empty() && outer_row.is_none() {
+            let exposed: Vec<String> = col_map.iter().map(|(name, _)| name.clone()).collect();
+            if super::validate_sqlite_derived_columns(&exposed, q, None).is_err() {
+                return None;
+            }
+        }
 
         let mut consumer = q.clone();
         consumer.derived = None;
@@ -3251,11 +3470,15 @@ pub(super) fn exec_positional_rows(
 ) -> Result<QueryResult, HpqlError> {
     let mut col_index: HashMap<&str, usize> = HashMap::with_capacity(columns.len());
     for (i, c) in columns.iter().enumerate() {
-        if col_index.insert(c.as_str(), i).is_some() && reject_duplicate_cols {
-            return Err(HpqlError::Syntax {
-                offset: 0,
-                message: "duplicate derived column".to_owned(),
-            });
+        if reject_duplicate_cols {
+            if col_index.insert(c.as_str(), i).is_some() {
+                return Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: "duplicate derived column".to_owned(),
+                });
+            }
+        } else {
+            col_index.entry(c.as_str()).or_insert(i);
         }
     }
 
@@ -3281,6 +3504,10 @@ pub(super) fn exec_positional_rows(
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| match expr {
                     Expr::Col(c) => c.name.clone(),
+                    Expr::Collate { expr: inner, .. } => match inner.as_ref() {
+                        Expr::Col(c) => c.name.clone(),
+                        _ => format!("col_{i}"),
+                    },
                     _ => format!("col_{i}"),
                 });
                 charge(size_of::<String>() + name.len(), 1)?;
@@ -4120,7 +4347,7 @@ impl Engine {
                     )
                 }
                 "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "substr" | "substring"
-                | "replace" | "concat" | "printf" | "cast_text" | "hex" => true,
+                | "replace" | "concat" | "printf" | "cast_text" | "hex" | "typeof" => true,
                 _ => false,
             },
             Expr::Case {
@@ -4596,6 +4823,12 @@ fn try_inline_cte_into_base(
         || consumer.index_hint.is_some()
     {
         return false;
+    }
+    if crate::eval::is_sqlite_mode() && consumer.joins.is_empty() {
+        let cte_cols: Vec<String> = col_map.iter().map(|(c, _)| c.clone()).collect();
+        if super::validate_sqlite_derived_columns(&cte_cols, consumer, outer_row).is_err() {
+            return false;
+        }
     }
     // Preserve inner ORDER BY before outer window functions or aggregates/GROUP BY:
     // lifting `cte_query.order_by` onto `consumer.order_by` would move the sort AFTER
@@ -5352,6 +5585,7 @@ fn substitute_cte_expr(
                         in_subquery,
                     ),
                     order: o.order,
+                    nulls: o.nulls,
                 })
                 .collect(),
             separator: substitute_cte_expr(
@@ -5418,6 +5652,7 @@ fn substitute_cte_expr(
                             in_subquery,
                         ),
                         order: o.order,
+                        nulls: o.nulls,
                     })
                     .collect(),
                 frame: over.frame,

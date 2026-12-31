@@ -10,7 +10,8 @@ use hpql_core::{
 
 use crate::ast::{
     AlterAction, BinOp, ColRef, ConflictAction, ConflictPolicy, CursorSpec, DeleteQuery, Expr,
-    GetQuery, Grouping, JoinClause, JoinKind, NearClause, NestedSelect, OnConflict, OrderItem,
+    GetQuery, Grouping, JoinClause, JoinKind, NearClause, NestedSelect, NullsOrder, OnConflict,
+    OrderItem,
     PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use crate::{Token, TokenKind};
@@ -1212,8 +1213,11 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("SET") {
                 self.expect_kw("NULL")?;
                 FkAction::SetNull
+            } else if self.eat_kw("NO") {
+                self.expect_kw("ACTION")?;
+                FkAction::NoAction
             } else {
-                return Err(self.err("expected RESTRICT, CASCADE, or SET NULL"));
+                return Err(self.err("expected RESTRICT, CASCADE, SET NULL, or NO ACTION"));
             };
             if is_delete {
                 on_delete = action;
@@ -2011,7 +2015,18 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_kw("ASC");
                 SortOrder::Asc
             };
-            items.push(OrderItem { expr, order });
+            let nulls = if self.eat_kw("NULLS") {
+                if self.eat_kw("FIRST") {
+                    Some(NullsOrder::First)
+                } else if self.eat_kw("LAST") {
+                    Some(NullsOrder::Last)
+                } else {
+                    return Err(self.err("expected FIRST or LAST after NULLS"));
+                }
+            } else {
+                None
+            };
+            items.push(OrderItem { expr, order, nulls });
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
             }
@@ -2690,10 +2705,19 @@ impl<'a> Parser<'a> {
                 negated: negated_pred,
             });
         }
-        let mut list = vec![self.parse_expr()?];
-        while self.eat_kind(&TokenKind::Comma) {
-            hpql_core::budget::check_interrupt()?;
+        let mut list = Vec::new();
+        if !matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::RParen,
+                ..
+            })
+        ) {
             list.push(self.parse_expr()?);
+            while self.eat_kind(&TokenKind::Comma) {
+                hpql_core::budget::check_interrupt()?;
+                list.push(self.parse_expr()?);
+            }
         }
         self.expect_kind(&TokenKind::RParen)?;
         Ok(Expr::InList {

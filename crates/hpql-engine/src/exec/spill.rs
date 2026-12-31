@@ -105,7 +105,7 @@ pub(super) fn should_external_sort(rows: &[RowMap]) -> bool {
 /// domains where `compare_keys` must be consulted directly.
 #[inline]
 fn leading_prefix_u64(val: &Value, item: &OrderItem) -> Option<u64> {
-    if matches!(item.expr, Expr::Collate { nocase: true, .. }) {
+    if matches!(item.expr, Expr::Collate { nocase: true, .. }) || item.has_non_default_nulls() {
         return None;
     }
     let raw = match val {
@@ -504,6 +504,7 @@ mod tests {
                     name: "k".into(),
                 }),
                 order: SortOrder::Desc,
+                nulls: None,
             },
             OrderItem {
                 expr: Expr::Col(ColRef {
@@ -511,6 +512,7 @@ mod tests {
                     name: "tag".into(),
                 }),
                 order: SortOrder::Asc,
+                nulls: None,
             },
         ];
         let params = Params::new();

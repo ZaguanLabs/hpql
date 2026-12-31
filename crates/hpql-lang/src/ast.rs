@@ -193,11 +193,31 @@ pub struct NearClause {
     pub limit: usize,
 }
 
+/// Explicit `NULLS FIRST` / `NULLS LAST` ordering modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
 /// Ordering term in `ORDER BY` (supports columns and arbitrary expressions like `CASE WHEN`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem {
     pub expr: Expr,
     pub order: SortOrder,
+    pub nulls: Option<NullsOrder>,
+}
+
+impl OrderItem {
+    /// Returns `true` when explicit `NULLS FIRST`/`NULLS LAST` differs from the default
+    /// NULL-smallest ordering (`ASC NULLS FIRST`, `DESC NULLS LAST`).
+    #[must_use]
+    pub const fn has_non_default_nulls(&self) -> bool {
+        matches!(
+            (self.order, self.nulls),
+            (SortOrder::Asc, Some(NullsOrder::Last)) | (SortOrder::Desc, Some(NullsOrder::First))
+        )
+    }
 }
 
 /// Nested FK relational projection: `orders(WHERE ... ORDER BY ... LIMIT k) { ... }`.
