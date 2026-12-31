@@ -14,6 +14,18 @@ use hpql_core::HpqlError;
 use hpql_core::budget::QueryLimits;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+/// Admission priority class preventing row-lock waiters from starving lock holders'
+/// transaction completion (`COMMIT`/`ROLLBACK`) or local health checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmitClass {
+    /// Normal autocommit query or bulk request.
+    Normal,
+    /// Non-terminal statement inside an already-open transaction.
+    InTransaction,
+    /// Transaction completion (`COMMIT`/`ROLLBACK`) or local Unix-socket health probe.
+    TxEndOrHealth,
+}
+
 #[derive(Debug)]
 pub struct ServerLimits {
     pub(crate) connections: Connections,
@@ -24,8 +36,14 @@ pub struct ServerLimits {
     pub(crate) slow_threshold: Duration,
     started: Instant,
     max_requests: usize,
+    max_tx_finish: usize,
+    max_tx_work: usize,
     requests: Semaphore,
+    /// Dedicated permits strictly reserved for `COMMIT`/`ROLLBACK`/Unix `Health` so
+    /// row-lock waiters can never starve lock holders out of finishing transactions.
     transaction: Semaphore,
+    /// Secondary permits for in-transaction statements when `requests` is saturated.
+    tx_work: Semaphore,
     pub(crate) idle: Duration,
     pub(crate) transaction_idle: Duration,
     max_transaction: Duration,
@@ -84,6 +102,9 @@ impl ServerLimits {
             Arc::new(Semaphore::new(total.saturating_sub(unix_reserve).max(1)))
         });
         let max_per_ip = (total / 4).max(16);
+        let max_requests = usize::from(requests);
+        let max_tx_finish = (max_requests / 4).clamp(1, 4);
+        let max_tx_work = (max_requests / 4).min(4);
         Self {
             connections: Connections::new(connections),
             network_connections,
@@ -91,10 +112,13 @@ impl ServerLimits {
             max_per_ip,
             counters: Counters::default(),
             started: Instant::now(),
-            max_requests: requests.into(),
+            max_requests,
+            max_tx_finish,
+            max_tx_work,
             slow_threshold: Duration::from_millis(250),
-            requests: Semaphore::new(requests.into()),
-            transaction: Semaphore::new(1),
+            requests: Semaphore::new(max_requests),
+            transaction: Semaphore::new(max_tx_finish),
+            tx_work: Semaphore::new(max_tx_work),
             idle,
             transaction_idle: idle.min(Duration::from_secs(300)),
             max_transaction: Duration::from_secs(900),
@@ -229,9 +253,10 @@ impl ServerLimits {
             available_disk_bytes: disk.and_then(DiskReserve::available),
             disk_rejected_writes: disk.map_or(0, DiskReserve::rejected),
             max_concurrent_queries: self.max_requests,
-            busy_slots: self.max_requests + 1
+            busy_slots: self.max_requests + self.max_tx_finish + self.max_tx_work
                 - self.requests.available_permits()
-                - self.transaction.available_permits(),
+                - self.transaction.available_permits()
+                - self.tx_work.available_permits(),
             admission_timeouts: c.admission_timeouts.load(Relaxed),
             statements: c.statements.load(Relaxed),
             statement_errors: c.statement_errors.load(Relaxed),
@@ -256,18 +281,67 @@ impl ServerLimits {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit(&self, small_transaction: bool) -> Option<SemaphorePermit<'_>> {
+        let class = if small_transaction {
+            AdmitClass::TxEndOrHealth
+        } else {
+            AdmitClass::Normal
+        };
+        self.admit_class(class).await
+    }
+
+    pub(crate) async fn admit_class(&self, class: AdmitClass) -> Option<SemaphorePermit<'_>> {
         if let Ok(permit) = self.requests.try_acquire() {
             return Some(permit);
         }
-        // Leave a path for a lock owner when all workers are waiting for it.
-        if small_transaction && let Ok(permit) = self.transaction.try_acquire() {
-            return Some(permit);
+        match class {
+            AdmitClass::Normal => {
+                tokio::time::timeout(Duration::from_secs(5), self.requests.acquire())
+                    .await
+                    .ok()?
+                    .ok()
+            }
+            AdmitClass::InTransaction => {
+                if self.max_tx_work > 0 {
+                    if let Ok(permit) = self.tx_work.try_acquire() {
+                        return Some(permit);
+                    }
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::select! {
+                            biased;
+                            p = self.tx_work.acquire() => p,
+                            p = self.requests.acquire() => p,
+                        }
+                    })
+                    .await
+                    .ok()?
+                    .ok()
+                } else {
+                    tokio::time::timeout(Duration::from_secs(5), self.requests.acquire())
+                        .await
+                        .ok()?
+                        .ok()
+                }
+            }
+            AdmitClass::TxEndOrHealth => {
+                if let Ok(permit) = self.transaction.try_acquire() {
+                    return Some(permit);
+                }
+                // Race BOTH the reserved transaction-completion pool and the general pool so
+                // `COMMIT`/`ROLLBACK` never stalls behind row-lock waiters on `self.requests`.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        biased;
+                        p = self.transaction.acquire() => p,
+                        p = self.requests.acquire() => p,
+                    }
+                })
+                .await
+                .ok()?
+                .ok()
+            }
         }
-        tokio::time::timeout(Duration::from_secs(5), self.requests.acquire())
-            .await
-            .ok()?
-            .ok()
     }
 }
 
@@ -350,5 +424,40 @@ mod tests {
         assert!(check_json(commas.as_bytes()).is_err());
         let quoted = format!(r#"{{"statement":"\"{commas}"}}"#);
         check_json(quoted.as_bytes()).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tx_commit_lane_cannot_be_starved_by_requests_or_in_tx_waiters() {
+        let policy = ServerLimits::new(
+            32,
+            16,
+            Duration::from_secs(30),
+            QueryLimits::new(100, 100, 10),
+        );
+        // Saturate all 16 general `requests` permits (e.g. autocommit row-lock waiters).
+        let mut general = Vec::new();
+        for _ in 0..16 {
+            general.push(policy.admit_class(AdmitClass::Normal).await.unwrap());
+        }
+        // Also saturate all 4 secondary `InTransaction` permits (e.g. blocked `in_tx` waiters).
+        let mut in_tx = Vec::new();
+        for _ in 0..4 {
+            in_tx.push(policy.admit_class(AdmitClass::InTransaction).await.unwrap());
+        }
+        // Lock holders sending `COMMIT`/`ROLLBACK` MUST still acquire `TxEndOrHealth` permits immediately.
+        let mut commits = Vec::new();
+        for _ in 0..4 {
+            commits.push(policy.admit_class(AdmitClass::TxEndOrHealth).await.unwrap());
+        }
+        // A 5th concurrent `TxEndOrHealth` wakes immediately once one `TxEndOrHealth` drops,
+        // even while all 16 `requests` and 4 `tx_work` permits remain held!
+        let released = commits.pop().unwrap();
+        let (next_commit, ()) = tokio::join!(policy.admit_class(AdmitClass::TxEndOrHealth), async {
+            tokio::task::yield_now().await;
+            drop(released);
+        });
+        assert!(next_commit.is_some());
+        drop((next_commit, commits, in_tx, general));
+        assert_eq!(policy.metrics().busy_slots, 0);
     }
 }

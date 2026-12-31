@@ -160,7 +160,7 @@ struct RowKey {
 
 struct RowSlot {
     key: RowKey,
-    value: Box<[u8]>,
+    value: Arc<[u8]>,
     referenced: AtomicBool,
 }
 
@@ -252,7 +252,8 @@ impl RowCache {
         }
     }
 
-    /// Zero-allocation read-lock probe invoking `visitor` directly on the cached value bytes.
+    /// Zero-copy read-lock probe releasing the shard read lock BEFORE invoking `visitor`,
+    /// preventing re-entrant self-deadlocks on nested lookups or writes.
     pub(crate) fn get_with<R>(
         &self,
         top_seg_id: u64,
@@ -265,19 +266,22 @@ impl RowCache {
         }
         let (table_h1, table_h2) = hash_table_128(table);
         let shard_idx = hash_row_shard(table_h1, key);
-        let shard = self.shards[shard_idx].read().ok()?;
-        let probe = BorrowedRowKey {
-            top_seg_id,
-            table_h1,
-            table_h2,
-            key,
+        let value = {
+            let shard = self.shards[shard_idx].read().ok()?;
+            let probe = BorrowedRowKey {
+                top_seg_id,
+                table_h1,
+                table_h2,
+                key,
+            };
+            let slot_idx = shard.get_slot_borrowed(&probe)?;
+            let slot = shard.slots.get(slot_idx)?.as_ref()?;
+            if !slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(true, Ordering::Relaxed);
+            }
+            Arc::clone(&slot.value)
         };
-        let slot_idx = shard.get_slot_borrowed(&probe)?;
-        let slot = shard.slots.get(slot_idx)?.as_ref()?;
-        if !slot.referenced.load(Ordering::Relaxed) {
-            slot.referenced.store(true, Ordering::Relaxed);
-        }
-        Some(visitor(&slot.value))
+        Some(visitor(&value))
     }
 
     pub(crate) fn insert(&self, top_seg_id: u64, table: &str, key: &[u8], value: &[u8]) {
@@ -303,9 +307,34 @@ impl RowCache {
             && let Some(slot) = shard.slots[slot_idx].as_mut()
         {
             let old_cost = slot.key.key.len() + slot.value.len() + Self::ROW_OVERHEAD;
-            slot.value = Box::<[u8]>::from(value);
+            slot.value = Arc::<[u8]>::from(value);
             slot.referenced.store(true, Ordering::Relaxed);
             shard.bytes = shard.bytes.saturating_sub(old_cost).saturating_add(cost);
+            // Evict other entries via Clock if an in-place update grew past `shard.limit`.
+            let nslots = shard.slots.len();
+            if shard.bytes > shard.limit && nslots > 1 {
+                let max_scans = nslots.saturating_mul(2);
+                let mut scanned = 0usize;
+                while shard.bytes > shard.limit && scanned < max_scans {
+                    scanned += 1;
+                    let idx = shard.clock % nslots;
+                    shard.clock = idx + 1;
+                    if idx == slot_idx {
+                        continue;
+                    }
+                    let should_evict = match shard.slots[idx].as_ref() {
+                        Some(s) => !s.referenced.swap(false, Ordering::Relaxed),
+                        None => false,
+                    };
+                    if should_evict && let Some(evicted) = shard.slots[idx].take() {
+                        let ev_cost =
+                            evicted.key.key.len() + evicted.value.len() + Self::ROW_OVERHEAD;
+                        shard.index.remove(&evicted.key);
+                        shard.bytes = shard.bytes.saturating_sub(ev_cost);
+                        shard.free.push(idx);
+                    }
+                }
+            }
         } else {
             // Evict with second-chance Clock BEFORE inserting so we never exceed shard.limit.
             let nslots = shard.slots.len();
@@ -338,7 +367,7 @@ impl RowCache {
             let slot_idx = if let Some(free_idx) = shard.free.pop() {
                 shard.slots[free_idx] = Some(RowSlot {
                     key: rk.clone(),
-                    value: Box::<[u8]>::from(value),
+                    value: Arc::<[u8]>::from(value),
                     referenced: AtomicBool::new(true),
                 });
                 free_idx
@@ -346,7 +375,7 @@ impl RowCache {
                 let idx = shard.slots.len();
                 shard.slots.push(Some(RowSlot {
                     key: rk.clone(),
-                    value: Box::<[u8]>::from(value),
+                    value: Arc::<[u8]>::from(value),
                     referenced: AtomicBool::new(true),
                 }));
                 idx
@@ -431,5 +460,36 @@ mod tests {
             }
         }
         assert_eq!(hits, 2000, "all 2000 hot rows should fit and hit 100%");
+    }
+
+    #[test]
+    fn row_cache_reentrant_get_with_and_in_place_growth_eviction() {
+        let cache = RowCache::new(16 * 1024); // 4 KiB per shard
+        let small = vec![0x11u8; 32];
+        for i in 0..80u64 {
+            cache.insert(1, "t", &i.to_be_bytes(), &small);
+        }
+        // Re-entrant `insert` on the exact same shard inside `get_with` must never deadlock.
+        let mut called = false;
+        let _ = cache.get_with(1, "t", &79u64.to_be_bytes(), |v| {
+            assert_eq!(v.len(), 32);
+            cache.insert(1, "t", &79u64.to_be_bytes(), &vec![0x22u8; 2048]);
+            called = true;
+        });
+        assert!(called);
+        // Growing existing entries in place must still respect each shard's byte limit.
+        let big = vec![0x33u8; 1024];
+        for i in 0..80u64 {
+            cache.insert(1, "t", &i.to_be_bytes(), &big);
+        }
+        for shard in &cache.shards {
+            let g = shard.read().unwrap();
+            assert!(
+                g.bytes <= g.limit,
+                "shard bytes {} exceeded limit {}",
+                g.bytes,
+                g.limit
+            );
+        }
     }
 }

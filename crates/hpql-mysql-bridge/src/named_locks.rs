@@ -7,8 +7,21 @@ use std::time::Duration;
 use hpql_core::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-type Registry = Mutex<HashMap<String, Weak<AsyncMutex<()>>>>;
-static LOCKS: LazyLock<Registry> = LazyLock::new(Mutex::default);
+struct RegistryState {
+    map: HashMap<String, Weak<AsyncMutex<()>>>,
+    next_sweep: usize,
+}
+
+impl Default for RegistryState {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            next_sweep: 256,
+        }
+    }
+}
+
+static LOCKS: LazyLock<Mutex<RegistryState>> = LazyLock::new(Mutex::default);
 const MAX_HELD: usize = 64;
 
 #[derive(Default)]
@@ -94,14 +107,15 @@ impl NamedLocks {
             let Ok(mut registry) = LOCKS.lock() else {
                 return Value::Null;
             };
-            if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+            if let Some(existing) = registry.map.get(&key).and_then(Weak::upgrade) {
                 existing
             } else {
-                if registry.len() >= 256 {
-                    registry.retain(|_, lock| lock.strong_count() != 0);
+                if registry.map.len() >= registry.next_sweep {
+                    registry.map.retain(|_, lock| lock.strong_count() != 0);
+                    registry.next_sweep = registry.map.len().saturating_mul(2).max(256);
                 }
                 let lock = Arc::new(AsyncMutex::new(()));
-                registry.insert(key.clone(), Arc::downgrade(&lock));
+                registry.map.insert(key.clone(), Arc::downgrade(&lock));
                 lock
             }
         };
@@ -128,7 +142,7 @@ impl NamedLocks {
         if LOCKS
             .lock()
             .ok()
-            .and_then(|locks| locks.get(key).and_then(Weak::upgrade))
+            .and_then(|locks| locks.map.get(key).and_then(Weak::upgrade))
             .is_some()
         {
             Value::I64(0)

@@ -460,35 +460,63 @@ async fn verify_login(
     req: AuthRequest,
     challenge: Option<[u8; 20]>,
 ) -> Result<Session, HpqlError> {
-    let user = match (challenge, &req.mysql_native) {
+    let eng = Arc::clone(engine);
+    let host = client_host.to_owned();
+    let database = req.database.clone();
+    match (challenge, req.mysql_native.as_ref()) {
         (Some(salt), Some(proof)) if proof.salt == salt && req.password.is_empty() => {
-            engine.authenticate_mysql_native(&req.username, client_host, &salt, &proof.scramble)?
+            let username = req.username.clone();
+            let scramble = proof.scramble.clone();
+            tokio::task::spawn_blocking(move || {
+                let user = eng.authenticate_mysql_native(&username, &host, &salt, &scramble)?;
+                eng.authenticated_session(user, true, database)
+            })
+            .await
+            .map_err(|e| HpqlError::Storage(e.to_string()))?
         }
         (None, None) if !req.password.is_empty() => {
-            if let Some(user) =
-                AuthCache::global().try_fast_auth(engine, &req.username, &req.password, client_host)
-            {
-                user
-            } else {
-                AuthRateLimiter::global().check(client_host)?;
-                let (reply, result) = oneshot::channel();
-                auth_worker()
-                    .try_send(AuthJob {
-                        engine: Arc::clone(engine),
-                        username: req.username.clone(),
-                        password: Zeroizing::new(req.password.clone()),
-                        client_host: client_host.to_owned(),
-                        reply,
-                    })
-                    .map_err(|_| {
-                        HpqlError::ResourceLimit("authentication queue busy; retry shortly".into())
-                    })?;
-                result.await.map_err(|_| HpqlError::AuthFailed)??
+            let username = req.username.clone();
+            let password = Zeroizing::new(req.password.clone());
+            // Offload fast-auth catalog lookup + session creation onto `spawn_blocking` so
+            // `Engine::catalog.read()` never blocks Tokio async worker threads during DDL/fsync.
+            let eng_fast = Arc::clone(&eng);
+            let host_fast = host.clone();
+            let user_fast = username.clone();
+            let pass_fast = password.clone();
+            let db_fast = database.clone();
+            let fast = tokio::task::spawn_blocking(move || -> Result<Option<Session>, HpqlError> {
+                if let Some(user) =
+                    AuthCache::global().try_fast_auth(&eng_fast, &user_fast, &pass_fast, &host_fast)
+                {
+                    return Ok(Some(eng_fast.authenticated_session(user, false, db_fast)?));
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| HpqlError::Storage(e.to_string()))??;
+            if let Some(session) = fast {
+                return Ok(session);
             }
+            AuthRateLimiter::global().check(&host)?;
+            let (reply, result) = oneshot::channel();
+            auth_worker()
+                .try_send(AuthJob {
+                    engine: Arc::clone(&eng),
+                    username,
+                    password,
+                    client_host: host,
+                    reply,
+                })
+                .map_err(|_| {
+                    HpqlError::ResourceLimit("authentication queue busy; retry shortly".into())
+                })?;
+            let user = result.await.map_err(|_| HpqlError::AuthFailed)??;
+            tokio::task::spawn_blocking(move || eng.authenticated_session(user, false, database))
+                .await
+                .map_err(|e| HpqlError::Storage(e.to_string()))?
         }
-        _ => return Err(HpqlError::AuthFailed),
-    };
-    engine.authenticated_session(user, challenge.is_some(), req.database.clone())
+        _ => Err(HpqlError::AuthFailed),
+    }
 }
 
 async fn login<S: AsyncRead + AsyncWrite + Unpin>(
@@ -699,7 +727,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(e);
         }
     }
-    // Dropping the session rolls back private writes and releases its locks.
+    // Dropping the session rolls back private writes and releases its locks immediately.
     Ok(())
 }
 
@@ -718,6 +746,22 @@ enum ExecuteOutcome {
     Stop,
     Busy,
     Response(Result<Frame, HpqlError>),
+}
+
+fn is_tx_end_query_frame(frame: &Frame) -> bool {
+    // Fast bounded check for SQL `COMMIT` / `ROLLBACK` sent via `Opcode::Query` inside a tx
+    // so text-protocol transaction completion uses the dedicated `TxEndOrHealth` lane.
+    if frame.payload.len() > 256 {
+        return false;
+    }
+    let Ok(req) = frame.decode_json::<QueryRequest>() else {
+        return false;
+    };
+    let trimmed = req.statement.trim().trim_end_matches(';').trim();
+    trimmed.eq_ignore_ascii_case("COMMIT")
+        || trimmed.eq_ignore_ascii_case("ROLLBACK")
+        || trimmed.eq_ignore_ascii_case("END")
+        || trimmed.eq_ignore_ascii_case("END TRANSACTION")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,8 +788,16 @@ where
             payload: frame.payload,
         }));
     }
-    let priority = (in_tx && frame.payload.len() <= 1024)
-        || (client_host == "unix" && frame.opcode == Opcode::Health);
+    let class = if matches!(frame.opcode, Opcode::TxCommit | Opcode::TxRollback)
+        || (client_host == "unix" && frame.opcode == Opcode::Health)
+        || (in_tx && frame.opcode == Opcode::Query && is_tx_end_query_frame(&frame))
+    {
+        limits::AdmitClass::TxEndOrHealth
+    } else if in_tx {
+        limits::AdmitClass::InTransaction
+    } else {
+        limits::AdmitClass::Normal
+    };
     let slot = tokio::select! {
         biased;
         () = stop.as_mut() => return ExecuteOutcome::Stop,
@@ -753,7 +805,7 @@ where
             record_timeout(limits, true);
             return ExecuteOutcome::Stop;
         }
-        permit = limits.admit(priority) => permit,
+        permit = limits.admit_class(class) => permit,
     };
     let Some(_slot) = slot else {
         let n = limits
@@ -857,9 +909,14 @@ async fn handle_health_frame(
         return Err(HpqlError::AuthFailed);
     }
     let eng = Arc::clone(engine);
-    let (returned, health_res) = tokio::task::spawn_blocking(move || {
+    let (returned, health_res, degraded_databases) = tokio::task::spawn_blocking(move || {
         let res = eng.check_health(&owned, metrics);
-        (owned, res)
+        let degraded = eng
+            .degraded_databases()
+            .into_iter()
+            .map(|(db, _)| db)
+            .collect();
+        (owned, res, degraded)
     })
     .await
     .map_err(|e| HpqlError::Storage(e.to_string()))?;
@@ -871,11 +928,7 @@ async fn handle_health_frame(
         &hpql_wire::HealthStatus {
             ready,
             version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            degraded_databases: engine
-                .degraded_databases()
-                .into_iter()
-                .map(|(db, _)| db)
-                .collect(),
+            degraded_databases,
             metrics: metrics.then(|| policy.metrics()),
         },
     )

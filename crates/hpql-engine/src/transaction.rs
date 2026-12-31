@@ -66,6 +66,12 @@ pub(crate) struct ProjectedVector {
 pub(crate) type VectorChanges =
     BTreeMap<(String, String, String, Vec<u8>), Option<ProjectedVector>>;
 
+/// Hard cap on per-transaction staged live events before collapsing additional changes
+/// into per-table [`crate::exec::live::LiveMessage::ResnapshotRequired`] overflow counts.
+pub(crate) const MAX_PENDING_LIVE_EVENTS: usize = 4_096;
+/// Hard cap on estimated staged live-event heap bytes per transaction (4 MiB).
+const MAX_PENDING_LIVE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug)]
 pub(crate) struct EngineSavepoint {
     pub name: String,
@@ -78,6 +84,8 @@ pub(crate) struct EngineSavepoint {
     pub pending_created_tables: std::collections::BTreeSet<(String, String)>,
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
     pub live_events_len: usize,
+    pub live_events_bytes: usize,
+    pub live_overflow: BTreeMap<(String, String), u64>,
 }
 
 #[derive(Debug)]
@@ -103,6 +111,8 @@ pub(crate) struct ActiveTx {
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
     pub live_hub: crate::exec::live::LiveHub,
     pub live_events: Vec<crate::exec::live::PendingLiveEvent>,
+    pub live_events_bytes: usize,
+    pub live_overflow: BTreeMap<(String, String), u64>,
     pub savepoints: Vec<EngineSavepoint>,
     pub budget: Option<hpql_core::budget::Budget>,
     pub failed: bool,
@@ -132,6 +142,8 @@ impl ActiveTx {
             pending_vector_defs: BTreeMap::new(),
             live_hub,
             live_events: Vec::new(),
+            live_events_bytes: 0,
+            live_overflow: BTreeMap::new(),
             savepoints: Vec::new(),
             budget: None,
             failed: false,
@@ -140,7 +152,8 @@ impl ActiveTx {
     }
 
     /// Stages a live change-stream diff event when at least one subscriber watches `(db, tbl)`.
-    /// Pays only a single relaxed atomic check (~0.5 ns) when no subscribers are active.
+    /// Pays only a single acquire atomic check (~0.5 ns) when no subscribers are active, and
+    /// bounds in-transaction memory by collapsing overflow changes into per-table resnapshot counts.
     pub(crate) fn record_live_change(
         &mut self,
         db: &str,
@@ -157,6 +170,21 @@ impl ActiveTx {
             (Some(_), None) => crate::exec::live::LiveOp::Delete,
             (None, None) => return,
         };
+        let already_overflowed = self
+            .live_overflow
+            .keys()
+            .any(|(d, t)| d == db && t == &tbl.name);
+        if already_overflowed
+            || self.live_events.len() >= MAX_PENDING_LIVE_EVENTS
+            || self.live_events_bytes >= MAX_PENDING_LIVE_BYTES
+        {
+            let entry = self
+                .live_overflow
+                .entry((db.to_owned(), tbl.name.clone()))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            return;
+        }
         let diff = crate::exec::live::compute_row_diff(old_row, new_row);
         if op == crate::exec::live::LiveOp::Update && diff.is_empty() {
             return;
@@ -184,6 +212,18 @@ impl ActiveTx {
                 .collect();
             hpql_core::Value::Str(parts.join("|"))
         };
+        let est_bytes = estimate_live_event_bytes(db, &tbl.name, &pk, &diff);
+        if self.live_events_bytes.saturating_add(est_bytes) > MAX_PENDING_LIVE_BYTES
+            && !self.live_events.is_empty()
+        {
+            let entry = self
+                .live_overflow
+                .entry((db.to_owned(), tbl.name.clone()))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            return;
+        }
+        self.live_events_bytes = self.live_events_bytes.saturating_add(est_bytes);
         self.live_events.push(crate::exec::live::PendingLiveEvent {
             database: db.to_owned(),
             table: tbl.name.clone(),
@@ -205,4 +245,35 @@ impl ActiveTx {
     ) -> Result<(), HpqlError> {
         self.locks.lock_batch(db, table, pks)
     }
+}
+
+fn estimate_value_bytes(val: &hpql_core::Value) -> usize {
+    match val {
+        hpql_core::Value::Str(s) | hpql_core::Value::Json(s) => 24 + s.len(),
+        hpql_core::Value::Bytes(b) => 24 + b.len(),
+        hpql_core::Value::VecF32(v) => 24 + v.len().saturating_mul(4),
+        _ => 24,
+    }
+}
+
+fn estimate_live_event_bytes(
+    db: &str,
+    table: &str,
+    pk: &hpql_core::Value,
+    diff: &[crate::exec::live::FieldDiff],
+) -> usize {
+    let mut total = 96usize
+        .saturating_add(db.len())
+        .saturating_add(table.len())
+        .saturating_add(estimate_value_bytes(pk));
+    for f in diff {
+        total = total.saturating_add(48).saturating_add(f.column.len());
+        if let Some(old) = &f.old {
+            total = total.saturating_add(estimate_value_bytes(old));
+        }
+        if let Some(new) = &f.new {
+            total = total.saturating_add(estimate_value_bytes(new));
+        }
+    }
+    total
 }

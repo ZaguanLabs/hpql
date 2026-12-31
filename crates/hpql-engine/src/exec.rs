@@ -2001,6 +2001,8 @@ impl Engine {
             pending_created_tables: tx.pending_created_tables.clone(),
             pending_vector_defs: tx.pending_vector_defs.clone(),
             live_events_len: tx.live_events.len(),
+            live_events_bytes: tx.live_events_bytes,
+            live_overflow: tx.live_overflow.clone(),
         }
     }
 
@@ -2112,6 +2114,8 @@ impl Engine {
             .clone_from(&sp.pending_created_tables);
         tx.pending_vector_defs.clone_from(&sp.pending_vector_defs);
         tx.live_events.truncate(sp.live_events_len);
+        tx.live_events_bytes = sp.live_events_bytes;
+        tx.live_overflow.clone_from(&sp.live_overflow);
         tx.savepoints.truncate(pos + 1);
         tx.failed = false;
         Ok(())
@@ -2162,18 +2166,29 @@ impl Engine {
 
     #[inline]
     fn record_observer_event(&self, event: hpql_core::observe::ObserverEvent) {
-        if self.observer_active.load(Ordering::Relaxed)
-            && let Ok(guard) = self.observer.read()
-        {
-            guard.record(event);
+        if !self.observer_active.load(Ordering::Acquire) {
+            return;
+        }
+        // Clone the observer Arc and release the read guard BEFORE invoking the callback
+        // so pluggable observers cannot self-deadlock on `set_observer()` or starve writers.
+        let obs = self.observer.read().ok().map(|guard| Arc::clone(&guard));
+        if let Some(obs) = obs {
+            obs.record(event);
         }
     }
 
-    fn publish_live_events(&self, events: Vec<live::PendingLiveEvent>) {
-        if events.is_empty() {
+    fn publish_live_events(
+        &self,
+        events: Vec<live::PendingLiveEvent>,
+        overflow: BTreeMap<(String, String), u64>,
+    ) {
+        if events.is_empty() && overflow.is_empty() {
             return;
         }
-        let dropped = self.live_hub.publish_committed(events);
+        let mut dropped = self.live_hub.publish_committed(events);
+        for ((db, table), skipped) in overflow {
+            dropped = dropped.saturating_add(self.live_hub.signal_resnapshot(&db, &table, skipped));
+        }
         if dropped > 0 {
             self.record_observer_event(hpql_core::observe::ObserverEvent::LiveDropped {
                 count: dropped,
@@ -2725,134 +2740,169 @@ impl Engine {
 
     #[allow(clippy::too_many_lines)]
     fn commit(&self, mut tx: ActiveTx) -> Result<(), HpqlError> {
+        struct ScopeWriteGuard<'a>(&'a Mutex<search::Scopes>);
+        impl Drop for ScopeWriteGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut scopes) = self.0.lock() {
+                    scopes.end_write();
+                }
+            }
+        }
         charge(0, 0)?;
         if tx.failed {
             return Err(HpqlError::TransactionState(
                 "failed transaction rolled back",
             ));
         }
+        let observe = self.observer_active.load(Ordering::Acquire);
         // Fold SQLite-mode transaction-local sequences into deferred commit advances.
         for (key, id) in std::mem::take(&mut tx.tx_sequences) {
             let entry = tx.sequence_advances.entry(key).or_insert(id);
             *entry = (*entry).max(id);
         }
         if let Some(mut next_cat) = tx.pending_catalog.take() {
-            let _ddl = self
-                .ddl_mu
-                .lock()
-                .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
-            let mut seq_ranges = self.sequences.lock()?;
-            let mut cat = self
-                .catalog
-                .write()
-                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
-            if tx.generation != self.schema_generation.load(Ordering::Acquire) {
-                return Err(HpqlError::TransactionConflict);
-            }
-            // Trim unused 64-ID reservation headroom from live sequence ceilings before
-            // persisting `next_cat`, since in-memory sequence ranges are invalidated below.
-            let mut trimmed_live = cat.clone();
-            seq_ranges.trim(&mut trimmed_live);
-            // Preserve live sequence watermarks for pre-existing tables not created/recreated
-            // or renamed into in this transaction (overwriting any stale ceiling cloned when
-            // `pending_catalog` was initialized).
-            for (db_name, live_db) in &trimmed_live.databases {
-                if let Some(next_db) = next_cat.databases.get_mut(db_name) {
-                    for (tbl_name, &seq) in &live_db.sequences {
-                        if next_db.tables.contains_key(tbl_name)
-                            && !tx
-                                .pending_created_tables
-                                .contains(&(db_name.clone(), tbl_name.clone()))
-                        {
-                            next_db.sequences.insert(tbl_name.clone(), seq);
+            let live_events = std::mem::take(&mut tx.live_events);
+            let live_overflow = std::mem::take(&mut tx.live_overflow);
+            let mut commit_started = None;
+            let commit_res: Result<(), HpqlError> = (|| {
+                let _ddl = self
+                    .ddl_mu
+                    .lock()
+                    .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
+                let mut seq_ranges = self.sequences.lock()?;
+                let mut cat = self
+                    .catalog
+                    .write()
+                    .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+                if tx.generation != self.schema_generation.load(Ordering::Acquire) {
+                    return Err(HpqlError::TransactionConflict);
+                }
+                // Trim unused 64-ID reservation headroom from live sequence ceilings before
+                // persisting `next_cat`, since in-memory sequence ranges are invalidated below.
+                let mut trimmed_live = cat.clone();
+                seq_ranges.trim(&mut trimmed_live);
+                // Preserve live sequence watermarks for pre-existing tables not created/recreated
+                // or renamed into in this transaction (overwriting any stale ceiling cloned when
+                // `pending_catalog` was initialized).
+                for (db_name, live_db) in &trimmed_live.databases {
+                    if let Some(next_db) = next_cat.databases.get_mut(db_name) {
+                        for (tbl_name, &seq) in &live_db.sequences {
+                            if next_db.tables.contains_key(tbl_name)
+                                && !tx
+                                    .pending_created_tables
+                                    .contains(&(db_name.clone(), tbl_name.clone()))
+                            {
+                                next_db.sequences.insert(tbl_name.clone(), seq);
+                            }
                         }
                     }
                 }
-            }
-            // Fold deferred explicit-PK and SQLite-mode sequence advances into the staged catalog.
-            for ((db, table), id) in &tx.sequence_advances {
-                if let Some(db_meta) = next_cat.databases.get_mut(db)
-                    && db_meta.tables.contains_key(table)
-                {
-                    let entry = db_meta.sequences.entry(table.clone()).or_insert(0);
-                    if *id > *entry {
-                        *entry = *id;
+                // Fold deferred explicit-PK and SQLite-mode sequence advances into the staged catalog.
+                for ((db, table), id) in &tx.sequence_advances {
+                    if let Some(db_meta) = next_cat.databases.get_mut(db)
+                        && db_meta.tables.contains_key(table)
+                    {
+                        let entry = db_meta.sequences.entry(table.clone()).or_insert(0);
+                        if *id > *entry {
+                            *entry = *id;
+                        }
                     }
                 }
-            }
-            let next_gen = tx.generation + 1;
-            next_cat.sync_required_features();
-            next_cat.stage_in_tx(&mut tx.data, Some(next_gen))?;
-            let req_features = next_cat.required_storage_features();
-            drop(tx.pinned);
-            if req_features != hpql_storage::HeaderFeatures::ZERO {
-                self.storage.ensure_header_features(req_features)?;
-            }
-            let writing = tx.data.has_writes();
-            if writing {
-                self.scopes
-                    .lock()
-                    .map_err(vector::poisoned)?
-                    .start_write(&tx.data);
-            }
-            let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
-            let publish_res = self.publish(tx.data, tx.vectors);
-            if writing {
-                self.scopes.lock().map_err(vector::poisoned)?.end_write();
-            }
-            publish_res?;
-            if !tx.pending_vector_defs.is_empty() {
-                let mut vecs = self
-                    .vectors
-                    .write()
-                    .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
-                for (key, maybe_idx) in tx.pending_vector_defs {
-                    if let Some(idx) = maybe_idx {
-                        vecs.insert(key, idx);
-                    } else {
-                        vecs.remove(&key);
+                let next_gen = tx.generation + 1;
+                next_cat.sync_required_features();
+                next_cat.stage_in_tx(&mut tx.data, Some(next_gen))?;
+                let req_features = next_cat.required_storage_features();
+                drop(tx.pinned);
+                if req_features != hpql_storage::HeaderFeatures::ZERO {
+                    self.storage.ensure_header_features(req_features)?;
+                }
+                let scope_write = if tx.data.has_writes() {
+                    self.scopes
+                        .lock()
+                        .map_err(vector::poisoned)?
+                        .start_write(&tx.data);
+                    Some(ScopeWriteGuard(&self.scopes))
+                } else {
+                    None
+                };
+                let seq_guard = CommitSeqGuard::enter(&self.schema_commit_seq);
+                commit_started = observe.then(std::time::Instant::now);
+                let publish_res = self.publish(tx.data, tx.vectors);
+                drop(scope_write);
+                publish_res?;
+                if !tx.pending_vector_defs.is_empty() {
+                    let mut vecs = self
+                        .vectors
+                        .write()
+                        .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                    for (key, maybe_idx) in tx.pending_vector_defs {
+                        if let Some(idx) = maybe_idx {
+                            vecs.insert(key, idx);
+                        } else {
+                            vecs.remove(&key);
+                        }
                     }
                 }
+                let has_fks = next_cat.databases.values().any(|db| {
+                    db.tables
+                        .values()
+                        .any(|t| t.columns.iter().any(|c| c.foreign_key.is_some()))
+                });
+                self.any_foreign_keys.store(has_fks, Ordering::Release);
+                let dbs: Vec<String> = next_cat.databases.keys().cloned().collect();
+                *cat = next_cat;
+                self.schema_generation.store(next_gen, Ordering::Release);
+                for db in &dbs {
+                    self.invalidate_table_cache(db, None);
+                }
+                drop(seq_guard);
+                drop(cat);
+                for db in &dbs {
+                    seq_ranges.invalidate(db, None);
+                }
+                drop(seq_ranges);
+                Ok(())
+            })();
+            // All Engine locks (`ddl_mu`, `sequences`, `catalog`, `publication`, `vectors`) are
+            // released BEFORE invoking observer callbacks or LiveHub fan-out.
+            if let Some(t0) = commit_started {
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
+                    elapsed_us,
+                    ok: commit_res.is_ok(),
+                });
             }
-            let has_fks = next_cat.databases.values().any(|db| {
-                db.tables
-                    .values()
-                    .any(|t| t.columns.iter().any(|c| c.foreign_key.is_some()))
-            });
-            self.any_foreign_keys.store(has_fks, Ordering::Release);
-            let dbs: Vec<String> = next_cat.databases.keys().cloned().collect();
-            *cat = next_cat;
-            self.schema_generation.store(next_gen, Ordering::Release);
-            for db in &dbs {
-                self.invalidate_table_cache(db, None);
-            }
-            drop(seq_guard);
-            drop(cat);
-            for db in &dbs {
-                seq_ranges.invalidate(db, None);
-            }
-            drop(seq_ranges);
-            self.publish_live_events(tx.live_events);
+            commit_res?;
+            self.publish_live_events(live_events, live_overflow);
             return Ok(());
         }
         if tx.generation != self.schema_generation.load(Ordering::Acquire) {
             return Err(HpqlError::TransactionConflict);
         }
         let live_events = tx.live_events;
+        let live_overflow = tx.live_overflow;
         drop(tx.pinned);
-        let writing = tx.data.has_writes();
-        if writing {
+        let scope_write = if tx.data.has_writes() {
             self.scopes
                 .lock()
                 .map_err(vector::poisoned)?
                 .start_write(&tx.data);
-        }
+            Some(ScopeWriteGuard(&self.scopes))
+        } else {
+            None
+        };
+        let started = observe.then(std::time::Instant::now);
         let result = self.commit_and_advance_sequences(tx.data, &tx.sequence_advances, tx.vectors);
-        if writing {
-            self.scopes.lock().map_err(vector::poisoned)?.end_write();
+        drop(scope_write);
+        if let Some(t0) = started {
+            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
+                elapsed_us,
+                ok: result.is_ok(),
+            });
         }
         if result.is_ok() {
-            self.publish_live_events(live_events);
+            self.publish_live_events(live_events, live_overflow);
         }
         result
     }
@@ -2878,18 +2928,8 @@ impl Engine {
         data: hpql_storage::Transaction,
         changes: crate::transaction::VectorChanges,
     ) -> Result<(), HpqlError> {
-        let observe = self.observer_active.load(Ordering::Relaxed);
-        let started = observe.then(std::time::Instant::now);
         if changes.is_empty() {
-            let res = self.storage.commit(data);
-            if let Some(t0) = started {
-                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
-                    elapsed_us,
-                    ok: res.is_ok(),
-                });
-            }
-            res?;
+            self.storage.commit(data)?;
             self.bump_write_generation();
             return Ok(());
         }
@@ -2897,15 +2937,7 @@ impl Engine {
         // checkpoint fails. Snapshot capture holds the matching read lock.
         let _publication = self.publication.write().map_err(vector::poisoned)?;
         let targets = self.vectors.read().map_err(vector::poisoned)?;
-        let res = self.storage.commit(data);
-        if let Some(t0) = started {
-            let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.record_observer_event(hpql_core::observe::ObserverEvent::CommitCompleted {
-                elapsed_us,
-                ok: res.is_ok(),
-            });
-        }
-        res?;
+        self.storage.commit(data)?;
         self.bump_write_generation();
         for ((db, table, col, pk), vector) in changes {
             if let Some(index) = targets.get(&(db, table, col)) {
@@ -7049,6 +7081,8 @@ impl Engine {
         let mut sequence_advances: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut fallback: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
         let mut active_indices: Vec<usize> = Vec::new();
+        let mut live_resnapshots: BTreeMap<(String, String), u64> = BTreeMap::new();
+        let track_live = self.live_hub.active_subscriptions() > 0;
 
         {
             let _ddl = self
@@ -7484,6 +7518,12 @@ impl Engine {
                 }
 
                 active_indices.push(tb_idx);
+                if track_live && self.live_hub.has_subscribers_for(db, &tb.tbl.name) {
+                    let entry = live_resnapshots
+                        .entry((db.to_owned(), tb.tbl.name.clone()))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(u64::try_from(row_count).unwrap_or(u64::MAX));
+                }
                 if let Some(max_id) = max_auto_pk {
                     sequence_advances
                         .entry((db.to_owned(), tb.tbl.name.clone()))
@@ -7510,9 +7550,16 @@ impl Engine {
                         }
                     }
                 }
-                let _pub = self.publication.write().map_err(vector::poisoned)?;
-                self.storage.bulk_put_flat_sorted_ref(&refs)?;
-                self.bump_write_generation();
+                {
+                    let _pub = self.publication.write().map_err(vector::poisoned)?;
+                    self.storage.bulk_put_flat_sorted_ref(&refs)?;
+                    self.bump_write_generation();
+                    if let Ok(mut scopes) = self.scopes.lock() {
+                        scopes.invalidate_all();
+                    }
+                }
+                // Release `publication.write()` before acquiring `sequences` so lock order stays
+                // strictly `ddl_mu -> sequences -> catalog -> publication` (preventing AB-BA deadlock).
                 if batch.defer_sequence_advances {
                     for (k, id) in sequence_advances {
                         batch
@@ -7523,9 +7570,6 @@ impl Engine {
                     }
                 } else {
                     self.advance_sequences_after_bulk(&sequence_advances)?;
-                }
-                if let Ok(mut scopes) = self.scopes.lock() {
-                    scopes.invalidate_all();
                 }
                 // Clear active arenas while retaining backing capacity for tables still being
                 // streamed, and immediately drop arenas for finished or idle tables so
@@ -7550,6 +7594,9 @@ impl Engine {
                 });
             }
         }
+        if !live_resnapshots.is_empty() {
+            self.publish_live_events(Vec::new(), live_resnapshots);
+        }
 
         for (table_name, rows) in fallback {
             total_rows =
@@ -7571,7 +7618,6 @@ impl Engine {
             .ddl_mu
             .lock()
             .map_err(|_| HpqlError::Storage("ddl lock poisoned".into()))?;
-        let _pub = self.publication.write().map_err(vector::poisoned)?;
         self.advance_sequences_after_bulk(advances)
     }
 
@@ -7590,6 +7636,8 @@ impl Engine {
         let mut sorted_tables: SortedTablePairs = Vec::new();
         let mut sequence_advances: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut fallback: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+        let mut live_resnapshots: BTreeMap<(String, String), u64> = BTreeMap::new();
+        let track_live = self.live_hub.active_subscriptions() > 0;
 
         {
             let _ddl = self
@@ -7623,6 +7671,12 @@ impl Engine {
                     tracker.as_deref_mut(),
                 )?;
                 sorted_tables.append(&mut table_pairs);
+                if track_live && self.live_hub.has_subscribers_for(db, &tbl.name) {
+                    let entry = live_resnapshots
+                        .entry((db.to_owned(), tbl.name.clone()))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(u64::try_from(row_count).unwrap_or(u64::MAX));
+                }
                 if let Some(max_id) = max_auto_pk {
                     sequence_advances
                         .entry((db.to_owned(), tbl.name.clone()))
@@ -7634,14 +7688,20 @@ impl Engine {
             drop(view);
 
             if !sorted_tables.is_empty() {
-                let _pub = self.publication.write().map_err(vector::poisoned)?;
-                self.storage.bulk_put_flat_sorted(sorted_tables)?;
-                self.bump_write_generation();
-                self.advance_sequences_after_bulk(&sequence_advances)?;
-                if let Ok(mut scopes) = self.scopes.lock() {
-                    scopes.invalidate_all();
+                {
+                    let _pub = self.publication.write().map_err(vector::poisoned)?;
+                    self.storage.bulk_put_flat_sorted(sorted_tables)?;
+                    self.bump_write_generation();
+                    if let Ok(mut scopes) = self.scopes.lock() {
+                        scopes.invalidate_all();
+                    }
                 }
+                // Release `publication.write()` before acquiring `sequences` -> `catalog.write()`.
+                self.advance_sequences_after_bulk(&sequence_advances)?;
             }
+        }
+        if !live_resnapshots.is_empty() {
+            self.publish_live_events(Vec::new(), live_resnapshots);
         }
 
         for (table_name, rows) in fallback {

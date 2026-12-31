@@ -1738,11 +1738,16 @@ impl NativeDatabase {
 
     #[napi]
     pub fn close(&self) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| state_err("STORAGE", "database handle lock poisoned"))?;
-        let _ = guard.take();
+        // Release `self.inner` BEFORE dropping `Arc<Database>` so clean-close WAL flush
+        // and sync_all never run while holding the handle mutex.
+        let prev = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| state_err("STORAGE", "database handle lock poisoned"))?;
+            guard.take()
+        };
+        drop(prev);
         Ok(())
     }
 

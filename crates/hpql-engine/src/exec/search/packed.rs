@@ -179,7 +179,7 @@ impl Scopes {
     }
 
     pub(in crate::exec) fn end_write(&mut self) {
-        self.writers -= 1;
+        self.writers = self.writers.saturating_sub(1);
     }
 
     pub(in crate::exec) fn invalidate_all(&mut self) {

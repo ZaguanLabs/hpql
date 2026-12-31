@@ -520,6 +520,7 @@ struct StorageView {
     store: Arc<BackingStore>,
     segments: SegmentList,
     read_seq: u64,
+    flush_gen: u64,
     file_epoch: u64,
     active_views: Option<Arc<AtomicUsize>>,
 }
@@ -527,7 +528,7 @@ struct StorageView {
 impl Drop for StorageView {
     fn drop(&mut self) {
         if let Some(counter) = &self.active_views {
-            counter.fetch_sub(1, Ordering::Release);
+            counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -543,17 +544,18 @@ enum DataSegPlan<'a> {
 
 struct DataLookupCtx<'a> {
     view: &'a StorageView,
+    data_table: &'a str,
     plan: DataSegPlan<'a>,
-    mem_data_tbl: Option<&'a VersionedTable>,
+    has_mem_data: bool,
     last_block: Option<(usize, usize, Arc<BlockData>)>,
 }
 
 impl<'a> DataLookupCtx<'a> {
     fn new(
         view: &'a StorageView,
-        data_table: &str,
+        data_table: &'a str,
         is_index: bool,
-        mem_data_tbl: Option<&'a VersionedTable>,
+        has_mem_data: bool,
     ) -> Self {
         let plan = if is_index {
             let mut present: Vec<&'a TableSegment> = Vec::new();
@@ -591,8 +593,9 @@ impl<'a> DataLookupCtx<'a> {
         };
         Self {
             view,
+            data_table,
             plan,
-            mem_data_tbl,
+            has_mem_data,
             last_block: None,
         }
     }
@@ -1302,11 +1305,19 @@ pub(crate) type OptionalEntries = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 pub(crate) type TableEntriesInput = Vec<(String, TableEntries)>;
 type SegmentList = Arc<Vec<Arc<Segment>>>;
 
+/// Owned lookup outcome allowing `PackedInner::state` read locks to be released before
+/// invoking caller `visitor` closures (zero row byte copy via `Arc<[u8]>`).
+enum OwnedBlockHit {
+    Value(Arc<[u8]>),
+    Tombstone,
+    Missing,
+}
+
 /// Compact MVCC version list avoiding a separate heap `Vec` allocation in the 99.9% single-version case.
 #[derive(Debug, Clone)]
 enum MemVersions {
-    Single(u64, Option<Box<[u8]>>),
-    Multi(Vec<(u64, Option<Box<[u8]>>)>),
+    Single(u64, Option<Arc<[u8]>>),
+    Multi(Vec<(u64, Option<Arc<[u8]>>)>),
 }
 
 impl MemVersions {
@@ -1337,6 +1348,32 @@ impl MemVersions {
     }
 
     #[inline]
+    fn get_at_owned(&self, read_seq: u64) -> OwnedBlockHit {
+        match self {
+            Self::Single(seq, val) => {
+                if *seq <= read_seq {
+                    match val {
+                        Some(v) => OwnedBlockHit::Value(Arc::clone(v)),
+                        None => OwnedBlockHit::Tombstone,
+                    }
+                } else {
+                    OwnedBlockHit::Missing
+                }
+            }
+            Self::Multi(versions) => {
+                let idx = versions.partition_point(|(seq, _)| *seq <= read_seq);
+                if idx == 0 {
+                    return OwnedBlockHit::Missing;
+                }
+                match &versions[idx - 1].1 {
+                    Some(v) => OwnedBlockHit::Value(Arc::clone(v)),
+                    None => OwnedBlockHit::Tombstone,
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn latest(&self) -> Option<&[u8]> {
         match self {
             Self::Single(_, val) => val.as_deref(),
@@ -1344,7 +1381,7 @@ impl MemVersions {
         }
     }
 
-    fn push(&mut self, seq: u64, val: Option<Box<[u8]>>) {
+    fn push(&mut self, seq: u64, val: Option<Arc<[u8]>>) {
         match self {
             Self::Single(s, v) => {
                 if *s == seq {
@@ -1366,13 +1403,13 @@ impl MemVersions {
         }
     }
 
-    fn overwrite_single(&mut self, seq: u64, val: Option<Box<[u8]>>) {
+    fn overwrite_single(&mut self, seq: u64, val: Option<Arc<[u8]>>) {
         *self = Self::Single(seq, val);
     }
 
     /// Overwrites all historical versions with a single latest version and returns the
     /// previously accounted value/version bytes (excluding the single key's base `key.len() + 32`).
-    fn overwrite_single_returning_old_bytes(&mut self, seq: u64, val: Option<Box<[u8]>>) -> usize {
+    fn overwrite_single_returning_old_bytes(&mut self, seq: u64, val: Option<Arc<[u8]>>) -> usize {
         let old_bytes = match self {
             Self::Single(_, old) => old.as_ref().map_or(0, |b| b.len()),
             Self::Multi(versions) => {
@@ -1392,6 +1429,13 @@ type VersionedTable = BTreeMap<Box<[u8]>, MemVersions>;
 type MemTables = HashMap<String, VersionedTable>;
 type WalOp = (String, Vec<u8>, Option<Vec<u8>>);
 
+/// Flushed memtable retained exclusively for older MVCC snapshots (`view.flush_gen < flush_gen`)
+/// until `active_views` drains to zero.
+struct FrozenMem {
+    flush_gen: u64,
+    mem: MemTables,
+}
+
 struct MutableState {
     store: Arc<BackingStore>,
     db_id: [u8; 16],
@@ -1400,6 +1444,10 @@ struct MutableState {
     segments: SegmentList,
     mem: MemTables,
     mem_bytes: usize,
+    /// Monotonic counter incremented every time `mem` is flushed/cleared into segments so
+    /// older snapshots can still resolve pre-flush MVCC entries via `frozen_mems`.
+    flush_gen: u64,
+    frozen_mems: Vec<FrozenMem>,
     active_slot: u8,
     generation: u64,
     next_seg_id: u32,
@@ -1412,14 +1460,127 @@ struct MutableState {
 }
 
 impl MutableState {
-    fn mem_get(&self, table: &str, key: &[u8], read_seq: u64) -> BlockHit<'_> {
-        let Some(tbl) = self.mem.get(table) else {
-            return BlockHit::Missing;
+    fn mem_get(&self, table: &str, key: &[u8], read_seq: u64, flush_gen: u64) -> BlockHit<'_> {
+        if let Some(tbl) = self.mem.get(table)
+            && let Some(versions) = tbl.get(key)
+        {
+            let hit = versions.get_at(read_seq);
+            if !matches!(hit, BlockHit::Missing) {
+                return hit;
+            }
+        }
+        for fm in self.frozen_mems.iter().rev() {
+            if fm.flush_gen <= flush_gen {
+                break;
+            }
+            if let Some(tbl) = fm.mem.get(table)
+                && let Some(versions) = tbl.get(key)
+            {
+                let hit = versions.get_at(read_seq);
+                if !matches!(hit, BlockHit::Missing) {
+                    return hit;
+                }
+            }
+        }
+        BlockHit::Missing
+    }
+
+    fn mem_get_owned(
+        &self,
+        table: &str,
+        key: &[u8],
+        read_seq: u64,
+        flush_gen: u64,
+    ) -> OwnedBlockHit {
+        if let Some(tbl) = self.mem.get(table)
+            && let Some(versions) = tbl.get(key)
+        {
+            let hit = versions.get_at_owned(read_seq);
+            if !matches!(hit, OwnedBlockHit::Missing) {
+                return hit;
+            }
+        }
+        for fm in self.frozen_mems.iter().rev() {
+            if fm.flush_gen <= flush_gen {
+                break;
+            }
+            if let Some(tbl) = fm.mem.get(table)
+                && let Some(versions) = tbl.get(key)
+            {
+                let hit = versions.get_at_owned(read_seq);
+                if !matches!(hit, OwnedBlockHit::Missing) {
+                    return hit;
+                }
+            }
+        }
+        OwnedBlockHit::Missing
+    }
+
+    fn table_has_mem_for_view(&self, table: &str, flush_gen: u64) -> bool {
+        if self.mem.get(table).is_some_and(|t| !t.is_empty()) {
+            return true;
+        }
+        for fm in self.frozen_mems.iter().rev() {
+            if fm.flush_gen <= flush_gen {
+                break;
+            }
+            if fm.mem.get(table).is_some_and(|t| !t.is_empty()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn table_has_mem_prefix_for_view(&self, table: &str, prefix: &[u8], flush_gen: u64) -> bool {
+        let map_overlaps = |tbl: &VersionedTable| -> bool {
+            if prefix.is_empty() {
+                !tbl.is_empty()
+            } else {
+                tbl.range::<[u8], _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(prefix))
+            }
         };
-        let Some(versions) = tbl.get(key) else {
-            return BlockHit::Missing;
-        };
-        versions.get_at(read_seq)
+        if self.mem.get(table).is_some_and(map_overlaps) {
+            return true;
+        }
+        for fm in self.frozen_mems.iter().rev() {
+            if fm.flush_gen <= flush_gen {
+                break;
+            }
+            if fm.mem.get(table).is_some_and(map_overlaps) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clears active `mem` after flushing/compacting into segments. When concurrent MVCC views
+    /// exist (`active_views > 0`), retains the flushed memtable in `frozen_mems` tagged with the
+    /// new `flush_gen` so pre-flush snapshots never lose visibility of committed memtable rows.
+    /// Returns `(mem_and_frozen_empty, has_frozen_mems)`.
+    fn clear_mem_preserving_active(&mut self, active_views: usize) -> (bool, bool) {
+        self.flush_gen = self.flush_gen.wrapping_add(1);
+        let next_gen = self.flush_gen;
+        self.mem_bytes = 0;
+        if active_views > 0 {
+            if !self.mem.is_empty() {
+                let old_mem = std::mem::take(&mut self.mem);
+                self.frozen_mems.push(FrozenMem {
+                    flush_gen: next_gen,
+                    mem: old_mem,
+                });
+            }
+            let has_frozen = !self.frozen_mems.is_empty();
+            (!has_frozen, has_frozen)
+        } else {
+            self.mem.clear();
+            self.frozen_mems.clear();
+            (true, false)
+        }
     }
 
     fn apply_mem_op(
@@ -1433,22 +1594,22 @@ impl MutableState {
         let val_len = value.as_ref().map_or(0, Vec::len);
         let tbl = self.mem.entry(table.to_owned()).or_default();
         if let Some(versions) = tbl.get_mut(key.as_slice()) {
-            let vbox = value.map(Vec::into_boxed_slice);
+            let varc = value.map(Arc::<[u8]>::from);
             if can_overwrite {
-                let old_bytes = versions.overwrite_single_returning_old_bytes(seq, vbox);
+                let old_bytes = versions.overwrite_single_returning_old_bytes(seq, varc);
                 self.mem_bytes = self
                     .mem_bytes
                     .saturating_sub(old_bytes)
                     .saturating_add(val_len);
             } else {
-                versions.push(seq, vbox);
+                versions.push(seq, varc);
                 self.mem_bytes = self.mem_bytes.saturating_add(val_len + 32);
             }
         } else {
             let added = key.len() + val_len + 32;
             tbl.insert(
                 key.into_boxed_slice(),
-                MemVersions::Single(seq, value.map(Vec::into_boxed_slice)),
+                MemVersions::Single(seq, value.map(Arc::<[u8]>::from)),
             );
             self.mem_bytes = self.mem_bytes.saturating_add(added);
         }
@@ -1459,11 +1620,11 @@ impl MutableState {
     fn apply_mem_op_replay(&mut self, table: &str, key: &[u8], value: Option<&[u8]>, seq: u64) {
         let added = key.len() + value.map_or(0, <[u8]>::len) + 32;
         let tbl = self.mem.entry(table.to_owned()).or_default();
-        let vbox = value.map(Box::<[u8]>::from);
+        let varc = value.map(Arc::<[u8]>::from);
         if let Some(versions) = tbl.get_mut(key) {
-            versions.overwrite_single(seq, vbox);
+            versions.overwrite_single(seq, varc);
         } else {
-            tbl.insert(key.into(), MemVersions::Single(seq, vbox));
+            tbl.insert(key.into(), MemVersions::Single(seq, varc));
             self.mem_bytes = self.mem_bytes.saturating_add(added);
         }
     }
@@ -1486,6 +1647,8 @@ struct PackedInner {
     commit_seq: Arc<AtomicU64>,
     active_views: Arc<AtomicUsize>,
     mem_empty: AtomicBool,
+    has_frozen_mems: AtomicBool,
+    flush_retry_needed: AtomicBool,
     durability: AtomicU8,
     defer_manifest: AtomicBool,
     mem_flush_bytes: AtomicUsize,
@@ -1506,6 +1669,22 @@ impl std::fmt::Debug for PackedInner {
 }
 
 impl PackedInner {
+    fn try_reap_frozen_mems(&self) {
+        if !self.has_frozen_mems.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.state.try_write()
+            && self.active_views.load(Ordering::Acquire) == 0
+            && !guard.frozen_mems.is_empty()
+        {
+            guard.frozen_mems.clear();
+            self.has_frozen_mems.store(false, Ordering::Release);
+            if guard.mem.is_empty() {
+                self.mem_empty.store(true, Ordering::Release);
+            }
+        }
+    }
+
     fn current_store(&self) -> Result<Arc<BackingStore>, HpqlError> {
         let guard = self
             .state
@@ -1607,18 +1786,23 @@ impl PackedInner {
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
         if !self.mem_empty.load(Ordering::Acquire) {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, view.read_seq) {
-                BlockHit::Value(v) => {
+            // Release `state.read()` BEFORE invoking `visitor` so re-entrant writes or reads
+            // inside caller callbacks cannot self-deadlock or starve writers.
+            let hit = {
+                let guard = self
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                guard.mem_get_owned(table, key, view.read_seq, view.flush_gen)
+            };
+            match hit {
+                OwnedBlockHit::Value(v) => {
                     charge(v.len(), 1)?;
-                    visitor(v)?;
+                    visitor(&v)?;
                     return Ok(true);
                 }
-                BlockHit::Tombstone => return Ok(false),
-                BlockHit::Missing => {}
+                OwnedBlockHit::Tombstone => return Ok(false),
+                OwnedBlockHit::Missing => {}
             }
         }
         let top_seg_id = view.segments.last().map_or(0, |s| s.id);
@@ -1675,7 +1859,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, view.read_seq) {
+            match guard.mem_get(table, key, view.read_seq, view.flush_gen) {
                 BlockHit::Value(v) => {
                     charge(v.len(), 1)?;
                     return Ok(Some(v.to_vec()));
@@ -1700,7 +1884,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(table, key, view.read_seq) {
+            match guard.mem_get(table, key, view.read_seq, view.flush_gen) {
                 BlockHit::Value(v) => return Ok(expected == Some(v)),
                 BlockHit::Tombstone => return Ok(expected.is_none()),
                 BlockHit::Missing => {}
@@ -1735,6 +1919,7 @@ impl PackedInner {
     fn single_clean_table_for_prefix<'a>(
         &self,
         segments: &'a [Arc<Segment>],
+        flush_gen: u64,
         table: &str,
         prefix: &[u8],
     ) -> Result<Option<&'a TableSegment>, HpqlError> {
@@ -1743,20 +1928,8 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            if let Some(tbl) = guard.mem.get(table) {
-                let has_overlap = if prefix.is_empty() {
-                    !tbl.is_empty()
-                } else {
-                    tbl.range::<[u8], _>((
-                        std::ops::Bound::Included(prefix),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                    .is_some_and(|(k, _)| k.starts_with(prefix))
-                };
-                if has_overlap {
-                    return Ok(None);
-                }
+            if guard.table_has_mem_prefix_for_view(table, prefix, flush_gen) {
+                return Ok(None);
             }
         }
         let mut found: Option<&'a TableSegment> = None;
@@ -1807,14 +1980,16 @@ impl PackedInner {
     fn single_clean_table<'a>(
         &self,
         segments: &'a [Arc<Segment>],
+        flush_gen: u64,
         table: &str,
     ) -> Result<Option<&'a TableSegment>, HpqlError> {
-        self.single_clean_table_for_prefix(segments, table, &[])
+        self.single_clean_table_for_prefix(segments, flush_gen, table, &[])
     }
 
     fn single_clean_table_with_segment<'a>(
         &self,
         segments: &'a [Arc<Segment>],
+        flush_gen: u64,
         table: &str,
     ) -> Result<Option<(&'a Segment, &'a TableSegment)>, HpqlError> {
         if !self.mem_empty.load(Ordering::Acquire) {
@@ -1822,9 +1997,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            if let Some(tbl) = guard.mem.get(table)
-                && !tbl.is_empty()
-            {
+            if guard.table_has_mem_for_view(table, flush_gen) {
                 return Ok(None);
             }
         }
@@ -1875,26 +2048,38 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            if let Some(tbl) = guard.mem.get(table) {
-                let iter = tbl.range::<[u8], _>((
-                    std::ops::Bound::Included(prefix),
-                    std::ops::Bound::Unbounded,
-                ));
-                for (k, versions) in iter {
-                    if !k.starts_with(prefix) {
-                        break;
-                    }
-                    match versions.get_at(view.read_seq) {
-                        BlockHit::Missing => {}
-                        BlockHit::Value(val) => {
-                            charge(32 + k.len() + val.len(), 1)?;
-                            merged.insert(k.to_vec(), val.to_vec());
+            let apply_tbl =
+                |tbl: &VersionedTable, merged: &mut BTreeMap<Vec<u8>, Vec<u8>>| -> Result<(), HpqlError> {
+                    let iter = tbl.range::<[u8], _>((
+                        std::ops::Bound::Included(prefix),
+                        std::ops::Bound::Unbounded,
+                    ));
+                    for (k, versions) in iter {
+                        if !k.starts_with(prefix) {
+                            break;
                         }
-                        BlockHit::Tombstone => {
-                            merged.remove(k.as_ref());
+                        match versions.get_at(view.read_seq) {
+                            BlockHit::Missing => {}
+                            BlockHit::Value(val) => {
+                                charge(32 + k.len() + val.len(), 1)?;
+                                merged.insert(k.to_vec(), val.to_vec());
+                            }
+                            BlockHit::Tombstone => {
+                                merged.remove(k.as_ref());
+                            }
                         }
                     }
+                    Ok(())
+                };
+            for fm in &guard.frozen_mems {
+                if fm.flush_gen > view.flush_gen
+                    && let Some(tbl) = fm.mem.get(table)
+                {
+                    apply_tbl(tbl, &mut merged)?;
                 }
+            }
+            if let Some(tbl) = guard.mem.get(table) {
+                apply_tbl(tbl, &mut merged)?;
             }
         }
         Ok(merged)
@@ -1906,7 +2091,9 @@ impl PackedInner {
         table: &str,
         prefix: &[u8],
     ) -> Result<KvPairs, HpqlError> {
-        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
+        if let Some(tbl) =
+            self.single_clean_table_for_prefix(&view.segments, view.flush_gen, table, prefix)?
+        {
             let mut out = Vec::new();
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
@@ -1937,7 +2124,9 @@ impl PackedInner {
         prefix: &[u8],
         visitor: &mut crate::Visitor<'_>,
     ) -> Result<(), HpqlError> {
-        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
+        if let Some(tbl) =
+            self.single_clean_table_for_prefix(&view.segments, view.flush_gen, table, prefix)?
+        {
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
                 let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
@@ -1959,39 +2148,70 @@ impl PackedInner {
         Ok(())
     }
 
-    /// Exclusive upper bound for keys starting with `prefix` (`None` if empty or all `0xFF`).
-    fn prefix_end_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
-        let last = prefix.iter().rposition(|&b| b != u8::MAX)?;
-        let mut end = prefix[..=last].to_vec();
-        end[last] += 1;
-        Some(end)
-    }
-
-    /// Collects only the memtable entries for `(table, prefix)` visible at `read_seq`, in sorted key order.
+    /// Collects only the memtable entries for `(table, prefix)` visible at `(read_seq, flush_gen)`,
+    /// in sorted key order.
     fn collect_mem_prefix_from_state(
         state: &MutableState,
         read_seq: u64,
+        flush_gen: u64,
         table: &str,
         prefix: &[u8],
     ) -> MemPrefixEntries {
-        let Some(tbl) = state.mem.get(table) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (k, versions) in tbl.range::<[u8], _>((
-            std::ops::Bound::Included(prefix),
-            std::ops::Bound::Unbounded,
-        )) {
-            if !k.starts_with(prefix) {
-                break;
+        let has_frozen = state
+            .frozen_mems
+            .last()
+            .is_some_and(|fm| fm.flush_gen > flush_gen);
+        if !has_frozen {
+            let Some(tbl) = state.mem.get(table) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (k, versions) in tbl.range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                match versions.get_at(read_seq) {
+                    BlockHit::Missing => {}
+                    BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
+                    BlockHit::Tombstone => out.push((k.to_vec(), None)),
+                }
             }
-            match versions.get_at(read_seq) {
-                BlockHit::Missing => {}
-                BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
-                BlockHit::Tombstone => out.push((k.to_vec(), None)),
+            return out;
+        }
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut apply_tbl = |tbl: &VersionedTable| {
+            for (k, versions) in tbl.range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                match versions.get_at(read_seq) {
+                    BlockHit::Missing => {}
+                    BlockHit::Value(val) => {
+                        merged.insert(k.to_vec(), Some(val.to_vec()));
+                    }
+                    BlockHit::Tombstone => {
+                        merged.insert(k.to_vec(), None);
+                    }
+                }
+            }
+        };
+        for fm in &state.frozen_mems {
+            if fm.flush_gen > flush_gen
+                && let Some(tbl) = fm.mem.get(table)
+            {
+                apply_tbl(tbl);
             }
         }
-        out
+        if let Some(tbl) = state.mem.get(table) {
+            apply_tbl(tbl);
+        }
+        merged.into_iter().collect()
     }
 
     /// Point lookup inside hoisted `TableSegment`s using a 1-slot local block cache and
@@ -2004,17 +2224,27 @@ impl PackedInner {
         key: &[u8],
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
-        if let Some(mem_tbl) = ctx.mem_data_tbl
-            && let Some(versions) = mem_tbl.get(key)
-        {
-            match versions.get_at(ctx.view.read_seq) {
-                BlockHit::Missing => {}
-                BlockHit::Value(v) => {
+        if ctx.has_mem_data {
+            let hit = {
+                let guard = self
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                guard.mem_get_owned(
+                    ctx.data_table,
+                    key,
+                    ctx.view.read_seq,
+                    ctx.view.flush_gen,
+                )
+            };
+            match hit {
+                OwnedBlockHit::Missing => {}
+                OwnedBlockHit::Value(v) => {
                     charge(v.len(), 1)?;
-                    visitor(v)?;
+                    visitor(&v)?;
                     return Ok(true);
                 }
-                BlockHit::Tombstone => return Ok(false),
+                OwnedBlockHit::Tombstone => return Ok(false),
             }
         }
         match &ctx.plan {
@@ -2172,7 +2402,7 @@ impl PackedInner {
     ) -> Result<PruneStats, HpqlError> {
         if scan.index.is_none()
             && let Some((seg, tbl)) =
-                self.single_clean_table_with_segment(&view.segments, scan.data)?
+                self.single_clean_table_with_segment(&view.segments, view.flush_gen, scan.data)?
             && let Some(zonemaps) = seg.get_or_load_table_zonemaps(
                 |off, len| read_unsealed_record(&view.store, self.cipher.as_ref(), off, len),
                 scan.data,
@@ -2240,7 +2470,7 @@ impl PackedInner {
     ) -> Result<PruneStats, HpqlError> {
         if scan.index.is_none()
             && let Some((seg, tbl)) =
-                self.single_clean_table_with_segment(&view.segments, scan.data)?
+                self.single_clean_table_with_segment(&view.segments, view.flush_gen, scan.data)?
             && let Some(zonemaps) = seg.get_or_load_table_zonemaps(
                 |off, len| read_unsealed_record(&view.store, self.cipher.as_ref(), off, len),
                 scan.data,
@@ -2298,55 +2528,26 @@ impl PackedInner {
             Self::base_and_small_overlay(&view.segments, source_tbl)
         {
             {
-                let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
-                    None
+                // Snapshot memtable entries and release `state.read()` BEFORE scanning segments
+                // or invoking `visitor`, preventing re-entrant callback deadlocks and writer starvation.
+                let (mem_only, has_mem_data) = if self.mem_empty.load(Ordering::Acquire) {
+                    (Vec::new(), false)
                 } else {
-                    Some(
-                        self.state
-                            .read()
-                            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
-                    )
+                    let guard = self
+                        .state
+                        .read()
+                        .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                    let mem_only = Self::collect_mem_prefix_from_state(
+                        &guard,
+                        view.read_seq,
+                        view.flush_gen,
+                        source_tbl,
+                        prefix,
+                    );
+                    let has_mem_data =
+                        is_index && guard.table_has_mem_for_view(scan.data, view.flush_gen);
+                    (mem_only, has_mem_data)
                 };
-                let mem_data_tbl = if is_index {
-                    mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-                } else {
-                    None
-                };
-                // Pure-memtable fast path: stream directly from the BTreeMap range without
-                // cloning all matching keys/values into a Vec before visiting row #1.
-                if seg_tbl.is_none() && overlay_segs.is_empty() {
-                    if let Some(tbl) = mem_guard.as_ref().and_then(|g| g.mem.get(source_tbl)) {
-                        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
-                        let end_key = Self::prefix_end_bytes(prefix);
-                        let bounds = (
-                            std::ops::Bound::Included(prefix),
-                            end_key
-                                .as_deref()
-                                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-                        );
-                        if scan.reverse {
-                            for (k, versions) in tbl.range::<[u8], _>(bounds).rev() {
-                                if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
-                                    && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
-                                {
-                                    return Ok(());
-                                }
-                            }
-                        } else {
-                            for (k, versions) in tbl.range::<[u8], _>(bounds) {
-                                if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
-                                    && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
-                                {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-                    Self::collect_mem_prefix_from_state(g, view.read_seq, source_tbl, prefix)
-                });
                 let mem_entries = if overlay_segs.is_empty() {
                     mem_only
                 } else {
@@ -2359,7 +2560,7 @@ impl PackedInner {
                         prefix,
                     )?
                 };
-                let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+                let mut ctx = DataLookupCtx::new(view, scan.data, is_index, has_mem_data);
                 if let Some(tbl) = seg_tbl {
                     let (start, end) = tbl.block_range_for_prefix(prefix);
                     if scan.reverse {
@@ -2531,24 +2732,24 @@ impl PackedInner {
         }
 
         // General streaming k-way merge across arbitrary segments + memtable (O(K) memory).
-        let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
-            None
+        let (mem_entries, has_mem_data) = if self.mem_empty.load(Ordering::Acquire) {
+            (Vec::new(), false)
         } else {
-            Some(
-                self.state
-                    .read()
-                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
-            )
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let mem_entries = Self::collect_mem_prefix_from_state(
+                &guard,
+                view.read_seq,
+                view.flush_gen,
+                source_tbl,
+                prefix,
+            );
+            let has_mem_data = is_index && guard.table_has_mem_for_view(scan.data, view.flush_gen);
+            (mem_entries, has_mem_data)
         };
-        let mem_entries = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-            Self::collect_mem_prefix_from_state(g, view.read_seq, source_tbl, prefix)
-        });
-        let mem_data_tbl = if is_index {
-            mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-        } else {
-            None
-        };
-        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, has_mem_data);
         self.kway_stream_entries(
             view,
             source_tbl,
@@ -2564,30 +2765,70 @@ impl PackedInner {
     fn collect_mem_range_from_state(
         state: &MutableState,
         read_seq: u64,
+        flush_gen: u64,
         table: &str,
         start_key: &[u8],
         end_key: Option<&[u8]>,
     ) -> MemPrefixEntries {
-        let Some(tbl) = state.mem.get(table) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (k, versions) in tbl.range::<[u8], _>((
-            std::ops::Bound::Included(start_key),
-            std::ops::Bound::Unbounded,
-        )) {
-            if let Some(end) = end_key
-                && k.as_ref() >= end
-            {
-                break;
+        let has_frozen = state
+            .frozen_mems
+            .last()
+            .is_some_and(|fm| fm.flush_gen > flush_gen);
+        if !has_frozen {
+            let Some(tbl) = state.mem.get(table) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (k, versions) in tbl.range::<[u8], _>((
+                std::ops::Bound::Included(start_key),
+                std::ops::Bound::Unbounded,
+            )) {
+                if let Some(end) = end_key
+                    && k.as_ref() >= end
+                {
+                    break;
+                }
+                match versions.get_at(read_seq) {
+                    BlockHit::Missing => {}
+                    BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
+                    BlockHit::Tombstone => out.push((k.to_vec(), None)),
+                }
             }
-            match versions.get_at(read_seq) {
-                BlockHit::Missing => {}
-                BlockHit::Value(val) => out.push((k.to_vec(), Some(val.to_vec()))),
-                BlockHit::Tombstone => out.push((k.to_vec(), None)),
+            return out;
+        }
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut apply_tbl = |tbl: &VersionedTable| {
+            for (k, versions) in tbl.range::<[u8], _>((
+                std::ops::Bound::Included(start_key),
+                std::ops::Bound::Unbounded,
+            )) {
+                if let Some(end) = end_key
+                    && k.as_ref() >= end
+                {
+                    break;
+                }
+                match versions.get_at(read_seq) {
+                    BlockHit::Missing => {}
+                    BlockHit::Value(val) => {
+                        merged.insert(k.to_vec(), Some(val.to_vec()));
+                    }
+                    BlockHit::Tombstone => {
+                        merged.insert(k.to_vec(), None);
+                    }
+                }
+            }
+        };
+        for fm in &state.frozen_mems {
+            if fm.flush_gen > flush_gen
+                && let Some(tbl) = fm.mem.get(table)
+            {
+                apply_tbl(tbl);
             }
         }
-        out
+        if let Some(tbl) = state.mem.get(table) {
+            apply_tbl(tbl);
+        }
+        merged.into_iter().collect()
     }
 
     fn collect_overlay_range_entries(
@@ -2644,59 +2885,25 @@ impl PackedInner {
         if let Some((seg_tbl, overlay_segs)) =
             Self::base_and_small_overlay(&view.segments, source_tbl)
         {
-            let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
-                None
+            let (mem_only, has_mem_data) = if self.mem_empty.load(Ordering::Acquire) {
+                (Vec::new(), false)
             } else {
-                Some(
-                    self.state
-                        .read()
-                        .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
-                )
-            };
-            let mem_data_tbl = if is_index {
-                mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-            } else {
-                None
-            };
-            // Pure-memtable fast path: stream directly from the BTreeMap range without
-            // cloning all matching keys/values into a Vec before visiting row #1.
-            if seg_tbl.is_none() && overlay_segs.is_empty() {
-                if let Some(tbl) = mem_guard.as_ref().and_then(|g| g.mem.get(source_tbl)) {
-                    let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
-                    let bounds = (
-                        std::ops::Bound::Included(scan.start_key),
-                        scan.end_key
-                            .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-                    );
-                    if scan.reverse {
-                        for (k, versions) in tbl.range::<[u8], _>(bounds).rev() {
-                            if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
-                                && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
-                            {
-                                return Ok(());
-                            }
-                        }
-                    } else {
-                        for (k, versions) in tbl.range::<[u8], _>(bounds) {
-                            if let BlockHit::Value(mv) = versions.get_at(view.read_seq)
-                                && !self.emit_walk_row(&mut ctx, is_index, k, mv, visitor)?
-                            {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-                Self::collect_mem_range_from_state(
-                    g,
+                let guard = self
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                let mem_only = Self::collect_mem_range_from_state(
+                    &guard,
                     view.read_seq,
+                    view.flush_gen,
                     source_tbl,
                     scan.start_key,
                     scan.end_key,
-                )
-            });
+                );
+                let has_mem_data =
+                    is_index && guard.table_has_mem_for_view(scan.data, view.flush_gen);
+                (mem_only, has_mem_data)
+            };
             let mem_entries = if overlay_segs.is_empty() {
                 mem_only
             } else {
@@ -2709,7 +2916,7 @@ impl PackedInner {
                     scan.end_key,
                 )?
             };
-            let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+            let mut ctx = DataLookupCtx::new(view, scan.data, is_index, has_mem_data);
             if let Some(tbl) = seg_tbl {
                 let (start, end) = tbl.block_range_for_bounds(scan.start_key, scan.end_key);
                 if scan.reverse {
@@ -2881,30 +3088,25 @@ impl PackedInner {
             return Ok(());
         }
 
-        let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
-            None
+        let (mem_entries, has_mem_data) = if self.mem_empty.load(Ordering::Acquire) {
+            (Vec::new(), false)
         } else {
-            Some(
-                self.state
-                    .read()
-                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
-            )
-        };
-        let mem_entries = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-            Self::collect_mem_range_from_state(
-                g,
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+            let mem_entries = Self::collect_mem_range_from_state(
+                &guard,
                 view.read_seq,
+                view.flush_gen,
                 source_tbl,
                 scan.start_key,
                 scan.end_key,
-            )
-        });
-        let mem_data_tbl = if is_index {
-            mem_guard.as_ref().and_then(|g| g.mem.get(scan.data))
-        } else {
-            None
+            );
+            let has_mem_data = is_index && guard.table_has_mem_for_view(scan.data, view.flush_gen);
+            (mem_entries, has_mem_data)
         };
-        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, mem_data_tbl);
+        let mut ctx = DataLookupCtx::new(view, scan.data, is_index, has_mem_data);
         self.kway_stream_entries(
             view,
             source_tbl,
@@ -3295,7 +3497,13 @@ impl PackedInner {
                     )
                 };
                 let mem_only = mem_guard.as_ref().map_or_else(Vec::new, |g| {
-                    Self::collect_mem_prefix_from_state(g, view.read_seq, table, prefix)
+                    Self::collect_mem_prefix_from_state(
+                        g,
+                        view.read_seq,
+                        view.flush_gen,
+                        table,
+                        prefix,
+                    )
                 });
                 drop(mem_guard);
                 let mem_entries = if overlay_segs.is_empty() {
@@ -3450,7 +3658,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            Self::collect_mem_prefix_from_state(&guard, view.read_seq, table, prefix)
+            Self::collect_mem_prefix_from_state(&guard, view.read_seq, view.flush_gen, table, prefix)
         };
         self.kway_stream_entries(
             view,
@@ -3474,66 +3682,59 @@ impl PackedInner {
         table: &str,
         prefix: &[u8],
     ) -> Result<bool, HpqlError> {
-        // Fast zero-allocation check against memtable + single segment!
+        // Fast check against memtable (+ frozen MVCC mems) + single segment, releasing
+        // `state.read()` BEFORE loading blocks from disk!
         if let Some(seg_tbl) = Self::single_clean_or_empty_for_prefix(&view.segments, table, prefix)
         {
-            {
-                let mem_guard = if self.mem_empty.load(Ordering::Acquire) {
-                    None
-                } else {
-                    Some(
-                        self.state
-                            .read()
-                            .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?,
-                    )
-                };
-                let mem_tbl = mem_guard.as_ref().and_then(|g| g.mem.get(table));
-                let mut deleted_in_mem: Option<Vec<&[u8]>> = None;
-                if let Some(mt) = mem_tbl {
-                    for (k, versions) in mt.range::<[u8], _>((
-                        std::ops::Bound::Included(prefix),
-                        std::ops::Bound::Unbounded,
-                    )) {
-                        if !k.starts_with(prefix) {
-                            break;
-                        }
-                        match versions.get_at(view.read_seq) {
-                            BlockHit::Missing => {}
-                            BlockHit::Value(_) => return Ok(true),
-                            BlockHit::Tombstone => {
-                                deleted_in_mem.get_or_insert_with(Vec::new).push(k.as_ref());
+            let deleted_in_mem: Option<Vec<Vec<u8>>> = if self.mem_empty.load(Ordering::Acquire) {
+                None
+            } else {
+                let guard = self
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                let mem_entries = Self::collect_mem_prefix_from_state(
+                    &guard,
+                    view.read_seq,
+                    view.flush_gen,
+                    table,
+                    prefix,
+                );
+                let mut dels = Vec::new();
+                for (k, v) in mem_entries {
+                    if v.is_some() {
+                        return Ok(true);
+                    }
+                    dels.push(k);
+                }
+                (!dels.is_empty()).then_some(dels)
+            };
+            if let Some(tbl) = seg_tbl {
+                let (start, end) = tbl.block_range_for_prefix(prefix);
+                for bi in start..end {
+                    let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
+                    let mut found = false;
+                    let cont = block.visit_prefix(prefix, &mut |k, v| {
+                        if v.is_some() {
+                            let hidden = deleted_in_mem.as_ref().is_some_and(|dels| {
+                                dels.binary_search_by(|d| d.as_slice().cmp(k)).is_ok()
+                            });
+                            if !hidden {
+                                found = true;
+                                return Ok(false);
                             }
                         }
+                        Ok(true)
+                    })?;
+                    if found {
+                        return Ok(true);
+                    }
+                    if !cont {
+                        break;
                     }
                 }
-                if let Some(tbl) = seg_tbl {
-                    let (start, end) = tbl.block_range_for_prefix(prefix);
-                    for bi in start..end {
-                        let block =
-                            self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
-                        let mut found = false;
-                        let cont = block.visit_prefix(prefix, &mut |k, v| {
-                            if v.is_some() {
-                                let hidden = deleted_in_mem
-                                    .as_ref()
-                                    .is_some_and(|dels| dels.binary_search(&k).is_ok());
-                                if !hidden {
-                                    found = true;
-                                    return Ok(false);
-                                }
-                            }
-                            Ok(true)
-                        })?;
-                        if found {
-                            return Ok(true);
-                        }
-                        if !cont {
-                            break;
-                        }
-                    }
-                }
-                return Ok(false);
             }
+            return Ok(false);
         }
         // Fast multi-segment check when memtable is empty and all segments for `table` are
         // tombstone-free: probe only range-overlapping segments one-by-one without opening a
@@ -3599,7 +3800,9 @@ impl PackedInner {
         if prefix.is_empty() {
             return self.row_count_at(view, table);
         }
-        if let Some(tbl) = self.single_clean_table_for_prefix(&view.segments, table, prefix)? {
+        if let Some(tbl) =
+            self.single_clean_table_for_prefix(&view.segments, view.flush_gen, table, prefix)?
+        {
             let mut count = 0_u64;
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
@@ -3623,7 +3826,7 @@ impl PackedInner {
 
     fn row_count_at(&self, view: &StorageView, table: &str) -> Result<u64, HpqlError> {
         charge(0, 1)?;
-        if let Some(tbl) = self.single_clean_table(&view.segments, table)?
+        if let Some(tbl) = self.single_clean_table(&view.segments, view.flush_gen, table)?
             && !tbl.has_tombstones
         {
             return Ok(tbl.live_count);
@@ -3636,7 +3839,7 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            guard.mem.get(table).is_none_or(BTreeMap::is_empty)
+            !guard.table_has_mem_for_view(table, view.flush_gen)
         };
         if mem_empty_for_table {
             let mut segs: Vec<&TableSegment> = view
@@ -4180,9 +4383,10 @@ impl PackedInner {
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             guard.segments = Arc::new(next_segments);
             if clear_mem {
-                guard.mem.clear();
-                guard.mem_bytes = 0;
-                self.mem_empty.store(true, Ordering::Release);
+                let (all_empty, has_frozen) =
+                    guard.clear_mem_preserving_active(self.active_views.load(Ordering::Acquire));
+                self.has_frozen_mems.store(has_frozen, Ordering::Release);
+                self.mem_empty.store(all_empty, Ordering::Release);
             }
             guard.next_seg_id = next_seg_id;
             guard.data_end = manifest_offset;
@@ -4240,9 +4444,10 @@ impl PackedInner {
         guard.features = next_features;
         guard.segments = Arc::new(next_segments);
         if clear_mem {
-            guard.mem.clear();
-            guard.mem_bytes = 0;
-            self.mem_empty.store(true, Ordering::Release);
+            let (all_empty, has_frozen) =
+                guard.clear_mem_preserving_active(self.active_views.load(Ordering::Acquire));
+            self.has_frozen_mems.store(has_frozen, Ordering::Release);
+            self.mem_empty.store(all_empty, Ordering::Release);
         }
         guard.active_slot = final_slot;
         guard.generation = final_gen;
@@ -4312,6 +4517,7 @@ impl PackedInner {
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             if guard.mem.is_empty() {
+                self.flush_retry_needed.store(false, Ordering::Release);
                 return Ok(());
             }
             let mut tables = Vec::with_capacity(guard.mem.len());
@@ -4324,7 +4530,9 @@ impl PackedInner {
             }
             (tables, self.commit_seq.load(Ordering::Acquire))
         };
-        self.write_segment_locked(tables_input, true, cur_seq)
+        self.write_segment_locked(tables_input, true, cur_seq)?;
+        self.flush_retry_needed.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Appends table-grouped incremental ops to WAL (`HPW2`) and `MemTable` without cloning
@@ -4347,6 +4555,11 @@ impl PackedInner {
             return Err(HpqlError::Storage(
                 "storage writer halted after previous I/O failure; reopen required".into(),
             ));
+        }
+        // Apply hard backpressure if a prior opportunistic memtable flush failed: retry
+        // flushing BEFORE appending more WAL/MemTable bytes so memory & WAL stay bounded.
+        if self.flush_retry_needed.load(Ordering::Acquire) {
+            self.flush_mem_locked()?;
         }
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
 
@@ -4451,28 +4664,32 @@ impl PackedInner {
             let state = &mut *guard;
             // Safe to overwrite superseded MVCC history in place when zero snapshots/views exist.
             let can_overwrite = self.active_views.load(Ordering::Acquire) == 0;
+            if can_overwrite && !state.frozen_mems.is_empty() {
+                state.frozen_mems.clear();
+                self.has_frozen_mems.store(false, Ordering::Release);
+            }
             for (table, ops) in grouped {
                 let tbl_map = state.mem.entry(table).or_default();
                 for (key, val) in ops {
                     let val_len = val.as_ref().map_or(0, Vec::len);
                     if let Some(versions) = tbl_map.get_mut(key.as_slice()) {
-                        let vbox = val.map(Vec::into_boxed_slice);
+                        let varc = val.map(Arc::<[u8]>::from);
                         if can_overwrite {
                             let old_bytes =
-                                versions.overwrite_single_returning_old_bytes(next_seq, vbox);
+                                versions.overwrite_single_returning_old_bytes(next_seq, varc);
                             state.mem_bytes = state
                                 .mem_bytes
                                 .saturating_sub(old_bytes)
                                 .saturating_add(val_len);
                         } else {
-                            versions.push(next_seq, vbox);
+                            versions.push(next_seq, varc);
                             state.mem_bytes = state.mem_bytes.saturating_add(val_len + 32);
                         }
                     } else {
                         let added = key.len() + val_len + 32;
                         tbl_map.insert(
                             key.into_boxed_slice(),
-                            MemVersions::Single(next_seq, val.map(Vec::into_boxed_slice)),
+                            MemVersions::Single(next_seq, val.map(Arc::<[u8]>::from)),
                         );
                         state.mem_bytes = state.mem_bytes.saturating_add(added);
                     }
@@ -4487,9 +4704,10 @@ impl PackedInner {
         };
 
         if should_flush && let Err(err) = self.flush_mem_locked() {
+            self.flush_retry_needed.store(true, Ordering::Release);
             tracing::warn!(
                 error = %err,
-                "opportunistic memtable flush failed after durable WAL commit"
+                "opportunistic memtable flush failed after durable WAL commit; next write will require flush"
             );
         }
         Ok(())
@@ -4502,6 +4720,9 @@ impl PackedInner {
             return Ok(());
         }
         self.ensure_writer_healthy()?;
+        if self.flush_retry_needed.load(Ordering::Acquire) {
+            self.flush_mem_locked()?;
+        }
         let next_seq = self.commit_seq.load(Ordering::Acquire) + 1;
         let (store, wal_offset) = {
             let guard = self
@@ -4545,6 +4766,10 @@ impl PackedInner {
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             let can_overwrite = self.active_views.load(Ordering::Acquire) == 0;
+            if can_overwrite && !guard.frozen_mems.is_empty() {
+                guard.frozen_mems.clear();
+                self.has_frozen_mems.store(false, Ordering::Release);
+            }
             for (table, key, val) in ops {
                 guard.apply_mem_op(&table, key, val, next_seq, can_overwrite);
             }
@@ -4557,9 +4782,10 @@ impl PackedInner {
         };
 
         if should_flush && let Err(err) = self.flush_mem_locked() {
+            self.flush_retry_needed.store(true, Ordering::Release);
             tracing::warn!(
                 error = %err,
-                "opportunistic memtable flush failed after durable WAL commit"
+                "opportunistic memtable flush failed after durable WAL commit; next write will require flush"
             );
         }
         Ok(())
@@ -4587,6 +4813,7 @@ impl PackedInner {
                 store: Arc::clone(&guard.store),
                 segments: Arc::clone(&guard.segments),
                 read_seq: cur_seq,
+                flush_gen: guard.flush_gen,
                 file_epoch: guard.file_epoch,
                 active_views: None,
             }
@@ -4694,6 +4921,16 @@ impl<'a> PackedPointCursor<'a> {
     }
 }
 
+impl Drop for PackedPointCursor<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.view.active_views.take()
+            && counter.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.inner.try_reap_frozen_mems();
+        }
+    }
+}
+
 impl PointLookupCursor for PackedPointCursor<'_> {
     #[allow(clippy::too_many_lines)]
     fn get_with(
@@ -4702,19 +4939,22 @@ impl PointLookupCursor for PackedPointCursor<'_> {
         visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
     ) -> Result<bool, HpqlError> {
         if !self.inner.mem_empty.load(Ordering::Acquire) {
-            let guard = self
-                .inner
-                .state
-                .read()
-                .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            match guard.mem_get(self.table, key, self.view.read_seq) {
-                BlockHit::Value(v) => {
+            let hit = {
+                let guard = self
+                    .inner
+                    .state
+                    .read()
+                    .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
+                guard.mem_get_owned(self.table, key, self.view.read_seq, self.view.flush_gen)
+            };
+            match hit {
+                OwnedBlockHit::Value(v) => {
                     charge(v.len(), 1)?;
-                    visitor(v)?;
+                    visitor(&v)?;
                     return Ok(true);
                 }
-                BlockHit::Tombstone => return Ok(false),
-                BlockHit::Missing => {}
+                OwnedBlockHit::Tombstone => return Ok(false),
+                OwnedBlockHit::Missing => {}
             }
         }
 
@@ -4872,6 +5112,16 @@ struct PackedSnapshot {
     view: StorageView,
 }
 
+impl Drop for PackedSnapshot {
+    fn drop(&mut self) {
+        if let Some(counter) = self.view.active_views.take()
+            && counter.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.inner.try_reap_frozen_mems();
+        }
+    }
+}
+
 impl ReadView for PackedSnapshot {
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         self.inner.get_at(&self.view, table, key)
@@ -4897,6 +5147,7 @@ impl ReadView for PackedSnapshot {
                 store: Arc::clone(&self.view.store),
                 segments: Arc::clone(&self.view.segments),
                 read_seq: self.view.read_seq,
+                flush_gen: self.view.flush_gen,
                 file_epoch: self.view.file_epoch,
                 active_views: Some(Arc::clone(&self.inner.active_views)),
             },
@@ -5638,6 +5889,8 @@ impl PackedStorage {
                 segments: Arc::new(segments),
                 mem: HashMap::new(),
                 mem_bytes: 0,
+                flush_gen: 0,
+                frozen_mems: Vec::new(),
                 active_slot,
                 generation: sb.generation,
                 next_seg_id: sb.next_seg_id,
@@ -5657,7 +5910,6 @@ impl PackedStorage {
                 &mut commit_seq,
                 true,
             )?;
-            let mem_empty = next_state.mem.is_empty();
             {
                 let mut guard = self
                     .inner
@@ -5665,7 +5917,22 @@ impl PackedStorage {
                     .write()
                     .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
                 next_state.file_epoch = guard.file_epoch.wrapping_add(1);
+                next_state.flush_gen = guard.flush_gen.wrapping_add(1);
+                if self.inner.active_views.load(Ordering::Acquire) > 0 {
+                    next_state.frozen_mems = std::mem::take(&mut guard.frozen_mems);
+                    if !guard.mem.is_empty() {
+                        next_state.frozen_mems.push(FrozenMem {
+                            flush_gen: next_state.flush_gen,
+                            mem: std::mem::take(&mut guard.mem),
+                        });
+                    }
+                }
+                let has_frozen = !next_state.frozen_mems.is_empty();
+                let mem_empty = next_state.mem.is_empty() && !has_frozen;
                 *guard = next_state;
+                self.inner
+                    .has_frozen_mems
+                    .store(has_frozen, Ordering::Release);
                 self.inner.mem_empty.store(mem_empty, Ordering::Release);
                 self.inner.commit_seq.store(commit_seq, Ordering::Release);
             }
@@ -5769,7 +6036,7 @@ impl PackedStorage {
             {
                 return Ok(false);
             }
-            let mem_empty = guard.mem.is_empty();
+            let mem_empty = guard.mem.is_empty() && guard.frozen_mems.is_empty();
             self.inner.mem_empty.store(mem_empty, Ordering::Release);
             self.inner.commit_seq.store(commit_seq, Ordering::Release);
             return Ok(true);
@@ -5830,6 +6097,8 @@ impl PackedStorage {
             segments: Arc::new(segments),
             mem: HashMap::new(),
             mem_bytes: 0,
+            flush_gen: 0,
+            frozen_mems: Vec::new(),
             active_slot,
             generation: sb.generation,
             next_seg_id: sb.next_seg_id,
@@ -5849,7 +6118,6 @@ impl PackedStorage {
             &mut commit_seq,
             true,
         )?;
-        let mem_empty = next_state.mem.is_empty();
         {
             let mut guard = self
                 .inner
@@ -5857,7 +6125,22 @@ impl PackedStorage {
                 .write()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
             next_state.file_epoch = guard.file_epoch;
+            next_state.flush_gen = guard.flush_gen.wrapping_add(1);
+            if self.inner.active_views.load(Ordering::Acquire) > 0 {
+                next_state.frozen_mems = std::mem::take(&mut guard.frozen_mems);
+                if !guard.mem.is_empty() {
+                    next_state.frozen_mems.push(FrozenMem {
+                        flush_gen: next_state.flush_gen,
+                        mem: std::mem::take(&mut guard.mem),
+                    });
+                }
+            }
+            let has_frozen = !next_state.frozen_mems.is_empty();
+            let mem_empty = next_state.mem.is_empty() && !has_frozen;
             *guard = next_state;
+            self.inner
+                .has_frozen_mems
+                .store(has_frozen, Ordering::Release);
             self.inner.mem_empty.store(mem_empty, Ordering::Release);
             self.inner.commit_seq.store(commit_seq, Ordering::Release);
         }
@@ -7066,7 +7349,8 @@ impl PackedStorage {
                     .state
                     .read()
                     .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-                PackedInner::collect_mem_prefix_from_state(&guard, cur_seq, &name, &[])
+                // Compaction reads all `old_segs`, so only unflushed `guard.mem` overlays them.
+                PackedInner::collect_mem_prefix_from_state(&guard, cur_seq, u64::MAX, &name, &[])
             };
             let want_bloom = table_uses_bloom(&name);
             let need_build_zonemaps = zm_enabled
@@ -7830,8 +8114,8 @@ impl PackedStorage {
             guard.features = final_features;
             guard.file_epoch = guard.file_epoch.wrapping_add(1);
             guard.segments = Arc::new(next_segments);
-            guard.mem.clear();
-            guard.mem_bytes = 0;
+            let (all_empty, has_frozen) = guard
+                .clear_mem_preserving_active(self.inner.active_views.load(Ordering::Acquire));
             guard.active_slot = next_slot;
             guard.generation = next_gen;
             guard.next_seg_id = next_seg_id;
@@ -7840,7 +8124,13 @@ impl PackedStorage {
             guard.data_end = new_data_end;
             guard.wal_end = new_data_end;
             guard.allocated_len = new_len;
-            self.inner.mem_empty.store(true, Ordering::Release);
+            self.inner
+                .has_frozen_mems
+                .store(has_frozen, Ordering::Release);
+            self.inner.mem_empty.store(all_empty, Ordering::Release);
+            self.inner
+                .flush_retry_needed
+                .store(false, Ordering::Release);
             self.inner
                 .commit_seq
                 .store(next_commit_seq, Ordering::Release);
@@ -7985,6 +8275,8 @@ impl PackedStorage {
                 segments: Arc::new(Vec::new()),
                 mem: HashMap::new(),
                 mem_bytes: 0,
+                flush_gen: 0,
+                frozen_mems: Vec::new(),
                 active_slot: 0,
                 generation: 1,
                 next_seg_id: 1,
@@ -7998,6 +8290,8 @@ impl PackedStorage {
             commit_seq: Arc::new(AtomicU64::new(0)),
             active_views: Arc::new(AtomicUsize::new(0)),
             mem_empty: AtomicBool::new(true),
+            has_frozen_mems: AtomicBool::new(false),
+            flush_retry_needed: AtomicBool::new(false),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
             mem_flush_bytes: AtomicUsize::new(DEFAULT_MEM_FLUSH_BYTES),
@@ -8499,6 +8793,8 @@ impl PackedStorage {
             segments: Arc::new(segments),
             mem: HashMap::new(),
             mem_bytes: 0,
+            flush_gen: 0,
+            frozen_mems: Vec::new(),
             active_slot,
             generation: sb.generation,
             next_seg_id: sb.next_seg_id,
@@ -8537,6 +8833,8 @@ impl PackedStorage {
             commit_seq: Arc::new(AtomicU64::new(commit_seq)),
             active_views: Arc::new(AtomicUsize::new(0)),
             mem_empty: AtomicBool::new(mem_empty),
+            has_frozen_mems: AtomicBool::new(false),
+            flush_retry_needed: AtomicBool::new(false),
             durability: AtomicU8::new(durability.to_u8()),
             defer_manifest: AtomicBool::new(false),
             mem_flush_bytes: AtomicUsize::new(DEFAULT_MEM_FLUSH_BYTES),
@@ -8558,6 +8856,7 @@ impl PackedStorage {
             store: Arc::clone(&guard.store),
             segments: Arc::clone(&guard.segments),
             read_seq,
+            flush_gen: guard.flush_gen,
             file_epoch: guard.file_epoch,
             active_views: Some(Arc::clone(&self.inner.active_views)),
         })
@@ -12614,6 +12913,128 @@ mod tests {
         assert_ne!(
             reopened.header_features().compat & HeaderFeatures::COMPAT_SHUFFLE_LZ4,
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn get_with_and_walk_rows_allow_reentrant_reads_and_writes_without_deadlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = PackedStorage::in_memory_with_cache(1 << 20)?;
+        // 1. Pure-memtable rows (`state.read()` path).
+        for i in 0..8_u32 {
+            store.put("db:default:tbl:t", &i.to_be_bytes(), b"mem_val")?;
+        }
+        let mut visited = 0usize;
+        let hit = store.get_with("db:default:tbl:t", &0_u32.to_be_bytes(), &mut |raw| {
+            assert_eq!(raw, b"mem_val");
+            // Re-entrant write (`state.write()`) inside `get_with` callback must NOT deadlock.
+            store.put("db:default:tbl:t", &99_u32.to_be_bytes(), b"nested_put")?;
+            visited += 1;
+            Ok(())
+        })?;
+        assert!(hit && visited == 1);
+
+        // Re-entrant write inside `walk_rows` pure-memtable callback must NOT deadlock.
+        let mut walked = 0usize;
+        store.walk_rows(
+            crate::RowScan {
+                data: "db:default:tbl:t",
+                index: None,
+                reverse: false,
+            },
+            &mut |_k, _v| {
+                if walked == 0 {
+                    store.put("db:default:tbl:t", &100_u32.to_be_bytes(), b"walk_put")?;
+                }
+                walked += 1;
+                Ok(true)
+            },
+        )?;
+        assert!(walked >= 8);
+
+        // 2. Flushed segment + warm RowCache (`RowCache::get_with` path).
+        store.flush()?;
+        // Warm RowCache for key 0.
+        let _ = store.get_with("db:default:tbl:t", &0_u32.to_be_bytes(), &mut |_| Ok(()))?;
+        // Inside RowCache hit callback for key 0, probe 32 sibling keys (guaranteed to miss
+        // and call `RowCache::insert` on all 4 shards, including key 0's own shard!).
+        let mut inner_hits = 0usize;
+        let cached_hit =
+            store.get_with("db:default:tbl:t", &0_u32.to_be_bytes(), &mut |raw| {
+                assert_eq!(raw, b"mem_val");
+                for j in 1..8_u32 {
+                    if store.get_with("db:default:tbl:t", &j.to_be_bytes(), &mut |_| Ok(()))? {
+                        inner_hits += 1;
+                    }
+                }
+                store.put("db:default:tbl:t", &101_u32.to_be_bytes(), b"after_cache")?;
+                Ok(())
+            })?;
+        assert!(cached_hit);
+        assert_eq!(inner_hits, 7);
+        assert_eq!(
+            store.get("db:default:tbl:t", &101_u32.to_be_bytes())?,
+            Some(b"after_cache".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mvcc_snapshot_survives_concurrent_flush_and_compact_in_place()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mvcc_flush.hpqldb");
+        let store = PackedStorage::open_unencrypted(&path, 1 << 20, Durability::Normal, true)?;
+
+        // Seed rows in MemTable (not yet flushed to any segment!).
+        store.put("db:default:tbl:t", b"k1", b"v1_orig")?;
+        store.put("db:default:tbl:t", b"k2", b"v2_orig")?;
+
+        // Open an MVCC snapshot BEFORE flush/compaction.
+        let snap = store.begin_transaction()?;
+        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
+
+        // Mutate and flush to segment while `snap` is still active!
+        store.put("db:default:tbl:t", b"k1", b"v1_updated")?;
+        store.delete("db:default:tbl:t", b"k2")?;
+        store.put("db:default:tbl:t", b"k3", b"v3_new")?;
+        store.flush()?;
+
+        // Snapshot MUST still see pre-flush MVCC values via every ReadView method!
+        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
+        assert_eq!(snap.get("db:default:tbl:t", b"k2")?, Some(b"v2_orig".to_vec()));
+        assert_eq!(snap.get("db:default:tbl:t", b"k3")?, None);
+        assert_eq!(snap.row_count("db:default:tbl:t")?, 2);
+        let scanned = snap.scan_prefix("db:default:tbl:t", b"k")?;
+        assert_eq!(
+            scanned,
+            vec![
+                (b"k1".to_vec(), b"v1_orig".to_vec()),
+                (b"k2".to_vec(), b"v2_orig".to_vec()),
+            ]
+        );
+
+        // Now also run full online `compact_in_place` while `snap` is STILL open!
+        store.put("db:default:tbl:t", b"k1", b"v1_compacted")?;
+        let _ = store.compact_in_place()?;
+        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
+        assert_eq!(snap.get("db:default:tbl:t", b"k2")?, Some(b"v2_orig".to_vec()));
+        assert_eq!(snap.get("db:default:tbl:t", b"k3")?, None);
+
+        // Fresh reader sees latest committed values cleanly.
+        assert_eq!(
+            store.get("db:default:tbl:t", b"k1")?,
+            Some(b"v1_compacted".to_vec())
+        );
+        assert_eq!(store.get("db:default:tbl:t", b"k2")?, None);
+        assert_eq!(store.get("db:default:tbl:t", b"k3")?, Some(b"v3_new".to_vec()));
+
+        // Dropping the last active snapshot immediately reaps frozen memtables.
+        drop(snap);
+        assert!(
+            store.inner.state.read().unwrap().frozen_mems.is_empty(),
+            "frozen_mems should be reclaimed once active_views drops to 0"
         );
         Ok(())
     }

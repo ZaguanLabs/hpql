@@ -123,6 +123,8 @@ pub struct LiveSubscriptionInfo {
     pub lagged_dropped: u64,
 }
 
+const MAX_SUBSCRIBER_CAPACITY: usize = 65_536;
+
 #[derive(Debug)]
 struct SubscriberSlot {
     id: u64,
@@ -131,6 +133,8 @@ struct SubscriberSlot {
     lagged: Arc<AtomicU64>,
 }
 
+type TableSubscribers = HashMap<String, Vec<SubscriberSlot>>;
+
 #[derive(Debug, Default)]
 struct LiveHubInner {
     active_count: AtomicUsize,
@@ -138,20 +142,24 @@ struct LiveHubInner {
     next_sub_id: AtomicU64,
     total_published: AtomicU64,
     total_dropped: AtomicU64,
-    subs: RwLock<HashMap<(String, String), Vec<SubscriberSlot>>>,
+    subs: RwLock<HashMap<String, TableSubscribers>>,
 }
 
 impl LiveHubInner {
     fn unsubscribe(&self, database: &str, table: &str, id: u64) {
         if let Ok(mut map) = self.subs.write() {
-            let key = (database.to_owned(), table.to_owned());
             let mut removed = false;
-            if let Some(list) = map.get_mut(&key) {
-                let before = list.len();
-                list.retain(|s| s.id != id);
-                removed = list.len() < before;
-                if list.is_empty() {
-                    map.remove(&key);
+            if let Some(tables) = map.get_mut(database) {
+                if let Some(list) = tables.get_mut(table) {
+                    let before = list.len();
+                    list.retain(|s| s.id != id);
+                    removed = list.len() < before;
+                    if list.is_empty() {
+                        tables.remove(table);
+                    }
+                }
+                if tables.is_empty() {
+                    map.remove(database);
                 }
             }
             if removed {
@@ -177,31 +185,33 @@ impl LiveHub {
     #[inline]
     #[must_use]
     pub fn active_subscriptions(&self) -> usize {
-        self.inner.active_count.load(Ordering::Relaxed)
+        self.inner.active_count.load(Ordering::Acquire)
     }
 
     /// Fast check returning `true` only if at least one active subscriber watches `(db, table)`.
     #[inline]
     #[must_use]
     pub fn has_subscribers_for(&self, db: &str, table: &str) -> bool {
-        if self.inner.active_count.load(Ordering::Relaxed) == 0 {
+        if self.inner.active_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         self.inner
             .subs
             .read()
-            .is_ok_and(|map| map.contains_key(&(db.to_owned(), table.to_owned())))
+            .is_ok_and(|map| map.get(db).is_some_and(|tables| tables.contains_key(table)))
     }
 
     /// Registers a bounded non-blocking live subscription for committed row changes on `(db, table)`.
     #[must_use]
     pub fn subscribe(&self, db: &str, table: &str, capacity: usize) -> LiveSubscription {
-        let cap = capacity.max(1);
+        let cap = capacity.clamp(1, MAX_SUBSCRIBER_CAPACITY);
         let (tx, rx) = mpsc::sync_channel(cap);
         let id = self.inner.next_sub_id.fetch_add(1, Ordering::Relaxed) + 1;
         let lagged = Arc::new(AtomicU64::new(0));
         if let Ok(mut map) = self.inner.subs.write() {
-            map.entry((db.to_owned(), table.to_owned()))
+            map.entry(db.to_owned())
+                .or_default()
+                .entry(table.to_owned())
                 .or_default()
                 .push(SubscriberSlot {
                     id,
@@ -225,7 +235,7 @@ impl LiveHub {
     /// Publishes committed events off-write via non-blocking `try_send`.
     /// Returns the total number of subscriber deliveries dropped due to full queues.
     pub(crate) fn publish_committed(&self, events: Vec<PendingLiveEvent>) -> u64 {
-        if events.is_empty() || self.inner.active_count.load(Ordering::Relaxed) == 0 {
+        if events.is_empty() || self.inner.active_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let Ok(map) = self.inner.subs.read() else {
@@ -233,7 +243,10 @@ impl LiveHub {
         };
         let mut dropped_total = 0u64;
         for pending in events {
-            let Some(slots) = map.get(&(pending.database.clone(), pending.table.clone())) else {
+            let Some(slots) = map
+                .get(&pending.database)
+                .and_then(|tables| tables.get(&pending.table))
+            else {
                 continue;
             };
             let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -247,6 +260,15 @@ impl LiveHub {
             };
             self.inner.total_published.fetch_add(1, Ordering::Relaxed);
             for slot in slots {
+                // Once lagged, skip cloning and channel writes until the consumer drains and
+                // resets `lagged`; this eliminates wasted clones and prevents consumer drain
+                // livelocks under sustained bursty writes.
+                if slot.lagged.load(Ordering::Acquire) > 0 {
+                    slot.lagged.fetch_add(1, Ordering::AcqRel);
+                    self.inner.total_dropped.fetch_add(1, Ordering::Relaxed);
+                    dropped_total += 1;
+                    continue;
+                }
                 match slot.tx.try_send(LiveMessage::Event(event.clone())) {
                     Ok(()) | Err(TrySendError::Disconnected(_)) => {}
                     Err(TrySendError::Full(_)) => {
@@ -260,6 +282,30 @@ impl LiveHub {
         dropped_total
     }
 
+    /// Marks all active subscribers watching `(db, table)` as needing a fresh resnapshot
+    /// after `skipped` committed row changes bypassed per-row staging (e.g. transaction
+    /// staging cap or sorted bulk loads).
+    pub(crate) fn signal_resnapshot(&self, db: &str, table: &str, skipped: u64) -> u64 {
+        if skipped == 0 || self.inner.active_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let Ok(map) = self.inner.subs.read() else {
+            return 0;
+        };
+        let Some(slots) = map.get(db).and_then(|tables| tables.get(table)) else {
+            return 0;
+        };
+        let mut dropped_total = 0u64;
+        for slot in slots {
+            slot.lagged.fetch_add(skipped, Ordering::AcqRel);
+            self.inner
+                .total_dropped
+                .fetch_add(skipped, Ordering::Relaxed);
+            dropped_total = dropped_total.saturating_add(skipped);
+        }
+        dropped_total
+    }
+
     /// Returns active subscription metadata for `_hpql_live_subscriptions` diagnostics.
     #[must_use]
     pub fn subscriptions_info(&self) -> Vec<LiveSubscriptionInfo> {
@@ -267,15 +313,17 @@ impl LiveHub {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for ((db, table), slots) in &*map {
-            for slot in slots {
-                out.push(LiveSubscriptionInfo {
-                    subscription_id: slot.id,
-                    database: db.clone(),
-                    table: table.clone(),
-                    capacity: slot.capacity,
-                    lagged_dropped: slot.lagged.load(Ordering::Relaxed),
-                });
+        for (db, tables) in &*map {
+            for (table, slots) in tables {
+                for slot in slots {
+                    out.push(LiveSubscriptionInfo {
+                        subscription_id: slot.id,
+                        database: db.clone(),
+                        table: table.clone(),
+                        capacity: slot.capacity,
+                        lagged_dropped: slot.lagged.load(Ordering::Relaxed),
+                    });
+                }
             }
         }
         out.sort_unstable_by_key(|info| info.subscription_id);
@@ -328,14 +376,27 @@ impl LiveSubscription {
         self.capacity
     }
 
+    fn drain_if_lagged(&self) -> Option<LiveMessage> {
+        if self.lagged.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        // Drain at most `self.capacity` stale buffered items while `lagged > 0` suppresses
+        // producer refills, guaranteeing bounded O(capacity) completion even under continuous bursts.
+        for _ in 0..self.capacity {
+            if self.rx.try_recv().is_err() {
+                break;
+            }
+        }
+        let dropped = self.lagged.swap(0, Ordering::AcqRel);
+        (dropped > 0).then_some(LiveMessage::ResnapshotRequired { dropped })
+    }
+
     /// Non-blocking poll for the next [`LiveMessage`]. If events were dropped while the
     /// channel was full, drains stale buffered items and yields [`LiveMessage::ResnapshotRequired`].
     #[must_use]
     pub fn try_recv(&self) -> Option<LiveMessage> {
-        let dropped = self.lagged.swap(0, Ordering::AcqRel);
-        if dropped > 0 {
-            while self.rx.try_recv().is_ok() {}
-            return Some(LiveMessage::ResnapshotRequired { dropped });
+        if let Some(msg) = self.drain_if_lagged() {
+            return Some(msg);
         }
         self.rx.try_recv().ok()
     }
@@ -343,10 +404,8 @@ impl LiveSubscription {
     /// Waits up to `timeout` for the next [`LiveMessage`].
     #[must_use]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<LiveMessage> {
-        let dropped = self.lagged.swap(0, Ordering::AcqRel);
-        if dropped > 0 {
-            while self.rx.try_recv().is_ok() {}
-            return Some(LiveMessage::ResnapshotRequired { dropped });
+        if let Some(msg) = self.drain_if_lagged() {
+            return Some(msg);
         }
         self.rx.recv_timeout(timeout).ok()
     }
@@ -471,6 +530,222 @@ mod tests {
         drop(tiny_sub);
         drop(sub);
         assert_eq!(engine.live_hub().active_subscriptions(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_hub_try_recv_and_recv_timeout_never_livelock_under_continuous_bursts() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let hub = LiveHub::new();
+        let sub = hub.subscribe("default", "burst", 2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_p = Arc::clone(&stop);
+        let hub_p = hub.clone();
+
+        let producer = std::thread::spawn(move || {
+            let mut n = 0i64;
+            while !stop_p.load(Ordering::Relaxed) {
+                n += 1;
+                let _ = hub_p.publish_committed(vec![PendingLiveEvent {
+                    database: "default".to_owned(),
+                    table: "burst".to_owned(),
+                    op: LiveOp::Insert,
+                    pk: Value::I64(n),
+                    diff: vec![FieldDiff {
+                        column: "id".to_owned(),
+                        old: None,
+                        new: Some(Value::I64(n)),
+                    }],
+                }]);
+            }
+        });
+
+        // Wait until the tiny queue overflows at least once.
+        let wait_start = Instant::now();
+        while hub.total_dropped() == 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "producer failed to saturate tiny subscription"
+            );
+            std::thread::yield_now();
+        }
+
+        // Under continuous producer bursts, both `try_recv` and `recv_timeout` MUST return
+        // `ResnapshotRequired` in bounded O(capacity) time instead of spin-draining forever.
+        let t0 = Instant::now();
+        let mut saw_resnapshot = false;
+        for _ in 0..8 {
+            if matches!(sub.try_recv(), Some(LiveMessage::ResnapshotRequired { .. })) {
+                saw_resnapshot = true;
+                break;
+            }
+            if matches!(
+                sub.recv_timeout(Duration::from_millis(20)),
+                Some(LiveMessage::ResnapshotRequired { .. })
+            ) {
+                saw_resnapshot = true;
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        producer.join().expect("producer thread panicked");
+        assert!(saw_resnapshot, "expected ResnapshotRequired under burst");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "try_recv/recv_timeout stalled for {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_hub_bounds_tx_staging_and_signals_resnapshot_on_overflow_and_bulk_load()
+    -> Result<(), HpqlError> {
+        let storage = Arc::new(PackedStorage::in_memory()?);
+        let engine = Engine::open(storage)?;
+        let mut s = Session::default();
+        let p = Params::new();
+        engine.execute_str(
+            &mut s,
+            "TABLE items { id i64 PRIMARY KEY, body str };",
+            &p,
+        )?;
+        let sub = engine.subscribe_live("default", "items", 16);
+
+        // 1. Huge single transaction exceeding MAX_PENDING_LIVE_EVENTS stays memory-bounded
+        //    and collapses overflow into ResnapshotRequired on commit.
+        engine.execute_str(&mut s, "BEGIN;", &p)?;
+        let total = crate::transaction::MAX_PENDING_LIVE_EVENTS + 64;
+        for id in 0..total {
+            engine.execute_str(
+                &mut s,
+                &format!("PUT items {{ id: {id}, body: 'x' }};"),
+                &p,
+            )?;
+        }
+        let staged_len = s.tx.as_ref().expect("active tx").live_events.len();
+        assert!(
+            staged_len <= crate::transaction::MAX_PENDING_LIVE_EVENTS,
+            "live_events exceeded hard cap: {staged_len}"
+        );
+        engine.execute_str(&mut s, "COMMIT;", &p)?;
+        assert!(matches!(
+            sub.try_recv(),
+            Some(LiveMessage::ResnapshotRequired { dropped }) if dropped >= 64
+        ));
+
+        // 2. Sorted bulk load also notifies live subscribers via ResnapshotRequired.
+        let bulk_rows: Vec<Vec<Value>> = (100_000..100_020_i64)
+            .map(|id| vec![Value::I64(id), Value::Str("bulk".into())])
+            .collect();
+        engine.bulk_load_sorted("default", vec![("items".to_owned(), bulk_rows)])?;
+        assert!(matches!(
+            sub.try_recv(),
+            Some(LiveMessage::ResnapshotRequired { dropped }) if dropped >= 20
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_observer_can_reenter_engine_and_swap_observer_without_deadlock()
+    -> Result<(), HpqlError> {
+        use std::sync::Weak;
+        use hpql_core::observe::{ExecutionObserver, NoopObserver, ObserverEvent};
+
+        #[derive(Debug)]
+        struct ReentrantObserver {
+            engine: Weak<Engine>,
+            commits_seen: AtomicU64,
+        }
+
+        impl ExecutionObserver for ReentrantObserver {
+            fn record(&self, event: ObserverEvent) {
+                if matches!(event, ObserverEvent::CommitCompleted { .. }) {
+                    self.commits_seen.fetch_add(1, Ordering::Relaxed);
+                    if let Some(eng) = self.engine.upgrade() {
+                        // Previously deadlocked on `catalog.write()` (transactional DDL) and
+                        // `observer.read()` -> `observer.write()` (`set_observer`).
+                        let _ = eng.catalog_snapshot();
+                        eng.set_observer(Arc::new(NoopObserver));
+                    }
+                }
+            }
+        }
+
+        let storage = Arc::new(PackedStorage::in_memory()?);
+        let engine = Arc::new(Engine::open(storage)?);
+        let obs = Arc::new(ReentrantObserver {
+            engine: Arc::downgrade(&engine),
+            commits_seen: AtomicU64::new(0),
+        });
+        engine.set_observer(Arc::clone(&obs) as Arc<dyn ExecutionObserver>);
+
+        let mut s = Session::default();
+        let p = Params::new();
+        // Vector-indexed table + transactional DDL exercises both `publish()` and
+        // transactional DDL `commit()` observer boundaries.
+        engine.execute_str(&mut s, "BEGIN;", &p)?;
+        engine.execute_str(
+            &mut s,
+            "TABLE docs { id i64 PRIMARY KEY, vec vec<f32, 2>, VECTOR INDEX idx_v (vec) USING HNSW METRIC cosine };",
+            &p,
+        )?;
+        engine.execute_str(&mut s, "PUT docs { id: 1, vec: [1.0, 0.0] };", &p)?;
+        engine.execute_str(&mut s, "COMMIT;", &p)?;
+        assert!(obs.commits_seen.load(Ordering::Relaxed) >= 1);
+        assert!(engine.observer().is_noop());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_vector_sequence_writes_and_bulk_load_never_deadlock() -> Result<(), HpqlError> {
+        let storage = Arc::new(PackedStorage::in_memory()?);
+        let engine = Arc::new(Engine::open(storage)?);
+        let mut s = Session::default();
+        let p = Params::new();
+        engine.execute_str(
+            &mut s,
+            "TABLE vdocs { id i64 PRIMARY KEY AUTO_INCREMENT, vec vec<f32, 2>, VECTOR INDEX iv (vec) USING HNSW METRIC cosine };",
+            &p,
+        )?;
+        engine.execute_str(
+            &mut s,
+            "TABLE bdocs { id i64 PRIMARY KEY AUTO_INCREMENT, label str };",
+            &p,
+        )?;
+
+        let e1 = Arc::clone(&engine);
+        let e2 = Arc::clone(&engine);
+        let t1 = std::thread::spawn(move || -> Result<(), HpqlError> {
+            let mut s = Session::default();
+            let p = Params::new();
+            for i in 1..=150_i64 {
+                // Explicit PK > current sequence ceiling exercises `commit_and_advance_sequences`
+                // with non-empty `vector_ops` (`sequences` -> `publication.write()`).
+                let id = i * 100;
+                e1.execute_str(
+                    &mut s,
+                    &format!("PUT vdocs {{ id: {id}, vec: [1.0, 0.5] }};"),
+                    &p,
+                )?;
+            }
+            Ok(())
+        });
+        let t2 = std::thread::spawn(move || -> Result<(), HpqlError> {
+            for batch in 1..=80_i64 {
+                let base = batch * 1000;
+                let rows = vec![
+                    vec![Value::I64(base), Value::Str("a".into())],
+                    vec![Value::I64(base + 1), Value::Str("b".into())],
+                ];
+                e2.bulk_load_sorted("default", vec![("bdocs".to_owned(), rows)])?;
+            }
+            Ok(())
+        });
+
+        t1.join().expect("vector writer thread panicked")?;
+        t2.join().expect("bulk loader thread panicked")?;
         Ok(())
     }
 }
