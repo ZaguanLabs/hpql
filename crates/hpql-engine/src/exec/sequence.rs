@@ -433,7 +433,24 @@ impl Engine {
                 }
             }
             if changed {
-                next.save(self.storage.as_ref())?;
+                if let Err(err) = next.save(self.storage.as_ref()) {
+                    // Row data is already durable; record in-memory issued IDs to avoid immediate
+                    // PK collisions and report `CommitOutcomeUnknown` so callers do not retry.
+                    for (db, table, id) in pending_catalog {
+                        let entry = ranges.entry_or_insert(
+                            db,
+                            table,
+                            Range {
+                                issued: id,
+                                ceiling: id,
+                            },
+                        );
+                        entry.issued = entry.issued.max(id);
+                    }
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "transaction committed, but sequence ceiling persistence failed: {err}"
+                    )));
+                }
                 *catalog = next;
             }
         }
@@ -524,7 +541,24 @@ impl Engine {
                 }
             }
             if changed {
-                next.save(self.storage.as_ref())?;
+                if let Err(err) = next.save(self.storage.as_ref()) {
+                    // Row data is already durable; record in-memory issued IDs to avoid immediate
+                    // PK collisions and report `CommitOutcomeUnknown` so callers do not retry.
+                    for (db, table, id) in pending_catalog {
+                        let entry = ranges.entry_or_insert(
+                            db,
+                            table,
+                            Range {
+                                issued: id,
+                                ceiling: id,
+                            },
+                        );
+                        entry.issued = entry.issued.max(id);
+                    }
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "transaction committed, but sequence ceiling persistence failed: {err}"
+                    )));
+                }
                 *catalog = next;
             }
         }

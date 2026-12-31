@@ -320,26 +320,29 @@ impl Catalog {
     }
 
     /// Stages the catalog (and optional schema generation update) into an OCC transaction.
+    ///
+    /// Callers hold `Engine::catalog` write lock and construct `self` from the live catalog
+    /// (preserving any concurrent `AUTO_INCREMENT` sequence leases), so `CATALOG_KEY` is staged
+    /// unwatched while `SCHEMA_GEN_KEY` remains watched to serialize DDL/admin schema changes.
     pub(crate) fn stage_in_tx(
         &self,
         tx: &mut hpql_storage::Transaction,
         generation: Option<u64>,
     ) -> Result<(), HpqlError> {
         let value = self.serialize_synced()?;
-        let mut ops = Vec::with_capacity(2);
-        ops.push(BatchOp::Put {
+        tx.stage_unwatched(vec![BatchOp::Put {
             table: META_TABLE.into(),
             key: CATALOG_KEY.into(),
             value,
-        });
+        }])?;
         if let Some(generation) = generation {
-            ops.push(BatchOp::Put {
+            tx.stage(vec![BatchOp::Put {
                 table: META_TABLE.into(),
                 key: SCHEMA_GEN_KEY.into(),
                 value: generation.to_le_bytes().to_vec(),
-            });
+            }])?;
         }
-        tx.stage(ops)
+        Ok(())
     }
 
     /// Returns a canonical user key (`user@host`).

@@ -785,15 +785,32 @@ impl Transaction {
         self.stage(batch)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Stages mutation operations into this transaction while recording OCC read dependencies
+    /// on modified keys when `track_write_reads` and `track_reads` are enabled.
     pub fn stage(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        self.stage_inner(ops, true)
+    }
+
+    /// Stages mutation operations without inserting those keys into this transaction's OCC
+    /// read set. Callers must hold an external mutual-exclusion lock (such as `Engine::catalog`
+    /// write lock) and validate their own generation/version key separately.
+    pub fn stage_unwatched(&mut self, ops: Vec<BatchOp>) -> Result<(), HpqlError> {
+        self.stage_inner(ops, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn stage_inner(
+        &mut self,
+        ops: Vec<BatchOp>,
+        record_write_reads: bool,
+    ) -> Result<(), HpqlError> {
         let charge_undo = self
             .savepoints
             .as_ref()
             .is_some_and(|log| log.user_depth > 0);
-        // Fast single-pass path when no memory budget is active and the storage backend
-        // validates `tx.changes` directly on conflict (e.g., `PackedStorage`).
-        if !self.track_write_reads && !hpql_core::budget::is_active() {
+        // Fast single-pass path when no memory budget is active and no write-read dependencies
+        // need to be recorded.
+        if (!self.track_write_reads || !record_write_reads) && !hpql_core::budget::is_active() {
             for op in ops {
                 let (table, key, value) = match op {
                     BatchOp::Put { table, key, value } => (table, key, Some(value)),
@@ -881,7 +898,8 @@ impl Transaction {
                     .saturating_add(key.len())
                     .saturating_add(bytes);
                 pending_reserved.insert((table, key), bytes);
-                if self.track_reads
+                if record_write_reads
+                    && self.track_reads
                     && !reads.contains_key(table, key)
                     && new_reads.insert((table, key))
                 {
@@ -916,7 +934,7 @@ impl Transaction {
                 slot.value = value;
                 continue;
             }
-            if self.track_reads {
+            if record_write_reads && self.track_reads {
                 reads.insert_key_unbudgeted(table.clone(), key.clone());
             }
             if let Some(log) = self.savepoints.as_mut() {

@@ -283,3 +283,142 @@ def test_packed_search_health_bulk_and_pools() -> None:
         await server.wait_closed()
 
     asyncio.run(scenario())
+
+
+def test_python_pools_clean_up_and_evict_on_commit_503() -> None:
+    """A 503 on COMMIT must ROLLBACK (or poison & evict if ROLLBACK fails) before pool reuse."""
+
+    async def scenario() -> None:
+        conn_counter = 0
+        fail_rollback = False
+        per_conn_stmts: dict[int, list[str]] = {}
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal conn_counter
+            conn_counter += 1
+            cid = conn_counter
+            per_conn_stmts[cid] = []
+            try:
+                assert await reader.readexactly(8) == HANDSHAKE_PREAMBLE
+                hdr = await reader.readexactly(10)
+                plen, _, _, _ = decode_header(hdr)
+                await reader.readexactly(plen)
+                writer.write(
+                    encode_json_frame(
+                        0,
+                        OP_AUTH_OK,
+                        {"server_version": "test", "session_id": cid, "database": "default"},
+                    )
+                )
+                await writer.drain()
+                while True:
+                    hdr = await reader.readexactly(10)
+                    plen, stream_id, opcode, _ = decode_header(hdr)
+                    payload = await reader.readexactly(plen) if plen else b""
+                    if opcode != OP_QUERY:
+                        break
+                    stmt = json.loads(payload.decode("utf-8"))["statement"]
+                    per_conn_stmts[cid].append(stmt)
+                    if stmt == "COMMIT;":
+                        writer.write(
+                            encode_json_frame(
+                                stream_id,
+                                0xFF,
+                                {"code": 503, "message": "server busy: request queue timed out"},
+                            )
+                        )
+                    elif stmt == "ROLLBACK;" and fail_rollback:
+                        writer.write(
+                            encode_json_frame(
+                                stream_id,
+                                0xFF,
+                                {"code": 503, "message": "server busy: request queue timed out"},
+                            )
+                        )
+                    else:
+                        writer.write(
+                            encode_json_frame(stream_id, OP_RESULT_SET, {"Message": stmt})
+                        )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        # 1. Async pool: COMMIT 503 triggers automatic ROLLBACK; next caller reuses clean conn.
+        async with AsyncHpqlPool(
+            max_connections=1,
+            host="127.0.0.1",
+            port=port,
+            insecure=True,
+            username="u",
+            password="p",
+        ) as apool:
+            with pytest.raises(HpqlError) as exc_info:
+                async with apool.transaction() as tx:
+                    await tx.query("PUT t {id: 1};")
+            assert exc_info.value.code == 503
+            res = await apool.query("GET t;")
+            assert res == {"kind": "message", "text": "GET t;"}
+            assert per_conn_stmts[1] == ["BEGIN;", "PUT t {id: 1};", "COMMIT;", "ROLLBACK;", "GET t;"]
+
+        # 2. Async pool: if ROLLBACK also fails, connection is poisoned/evicted so next caller gets fresh conn.
+        fail_rollback = True
+        before_conns = conn_counter
+        async with AsyncHpqlPool(
+            max_connections=1,
+            host="127.0.0.1",
+            port=port,
+            insecure=True,
+            username="u",
+            password="p",
+        ) as apool:
+            with pytest.raises(HpqlError) as exc_info:
+                async with apool.transaction() as tx:
+                    await tx.query("PUT t {id: 2};")
+            assert exc_info.value.code == 503
+            await apool.query("GET t;")
+            assert conn_counter == before_conns + 2
+
+        # 3. Sync pool: same cleanup and eviction guarantees.
+        fail_rollback = False
+        sync_start = conn_counter
+
+        def run_sync() -> None:
+            nonlocal fail_rollback
+            with HpqlPool(
+                max_connections=1,
+                host="127.0.0.1",
+                port=port,
+                insecure=True,
+                username="u",
+                password="p",
+            ) as spool:
+                with pytest.raises(HpqlError) as exc_info:
+                    with spool.transaction() as tx:
+                        tx.query("PUT t {id: 3};")
+                assert exc_info.value.code == 503
+                spool.query("GET t;")
+                assert per_conn_stmts[sync_start + 1] == [
+                    "BEGIN;",
+                    "PUT t {id: 3};",
+                    "COMMIT;",
+                    "ROLLBACK;",
+                    "GET t;",
+                ]
+
+                fail_rollback = True
+                with pytest.raises(HpqlError):
+                    with spool.transaction() as tx:
+                        tx.query("PUT t {id: 4};")
+                spool.query("GET t;")
+                assert conn_counter == sync_start + 2
+
+        await asyncio.to_thread(run_sync)
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())

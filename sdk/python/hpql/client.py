@@ -78,6 +78,7 @@ class HpqlClient:
         insecure: bool = False,
         ca_cert_path: str | None = None,
         timeout: float = 5.0,
+        io_timeout: float = 30.0,
     ) -> HpqlClient:
         if socket_path:
             sock: socket.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -119,6 +120,7 @@ class HpqlClient:
                 raise HpqlError(500, f"Unexpected auth opcode: {opcode}")
 
             ok = json.loads(payload.decode("utf-8"))
+            sock.settimeout(io_timeout)
         except BaseException:
             sock.close()
             raise
@@ -306,13 +308,15 @@ class HpqlClient:
         self.query("BEGIN;")
         try:
             yield self
+            self.query("COMMIT;")
         except BaseException:
-            try:
-                self.query("ROLLBACK;")
-            except BaseException:
-                self._poison_locked()
+            if not self.is_broken:
+                try:
+                    self.query("ROLLBACK;")
+                except BaseException:
+                    with self._lock:
+                        self._poison_locked()
             raise
-        self.query("COMMIT;")
 
     @contextmanager
     def savepoint(self, name: str) -> Iterator[HpqlClient]:
@@ -321,13 +325,15 @@ class HpqlClient:
         self.query(f"SAVEPOINT {ident};")
         try:
             yield self
+            self.query(f"RELEASE SAVEPOINT {ident};")
         except BaseException:
-            try:
-                self.query(f"ROLLBACK TO SAVEPOINT {ident};")
-            except BaseException:
-                self._poison_locked()
+            if not self.is_broken:
+                try:
+                    self.query(f"ROLLBACK TO SAVEPOINT {ident};")
+                except BaseException:
+                    with self._lock:
+                        self._poison_locked()
             raise
-        self.query(f"RELEASE SAVEPOINT {ident};")
 
     def query_rows(
         self, statement: str, params: dict[str, Any] | None = None

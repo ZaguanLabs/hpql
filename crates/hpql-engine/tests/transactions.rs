@@ -687,3 +687,112 @@ fn ddl_validation_blocks_corruption_and_dangling_metadata() {
     // Snapshot validation remains clean after all rejected DDL attempts.
     db.snapshot().unwrap();
 }
+
+#[test]
+fn multi_db_transactional_ddl_survives_concurrent_sequence_lease_without_partial_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = MasterKey::generate();
+    let storage =
+        Arc::new(hpql_storage::MultiDbStorage::open_encrypted(dir.path(), &key, 16 << 20).unwrap());
+    let db = Engine::open(storage).unwrap();
+
+    let mut admin = Session::default();
+    run(&db, &mut admin, "CREATE DATABASE app;");
+    run(&db, &mut admin, "USE app;");
+    run(
+        &db,
+        &mut admin,
+        "TABLE seq_t { id i64 PRIMARY KEY AUTO_INCREMENT, v i64 };",
+    );
+    run(
+        &db,
+        &mut admin,
+        "TABLE orders { id i64 PRIMARY KEY, amount i64 };",
+    );
+
+    // Start a transaction that mixes DML + transactional DDL.
+    let mut tx_s = Session::default();
+    run(&db, &mut tx_s, "USE app;");
+    run(&db, &mut tx_s, "BEGIN;");
+    run(&db, &mut tx_s, "PUT orders { id: 1, amount: 500 };");
+    run(
+        &db,
+        &mut tx_s,
+        "TABLE audit_log { id i64 PRIMARY KEY, note str };",
+    );
+
+    // Concurrently cross the 64-ID AUTO_INCREMENT lease boundary on another session,
+    // which writes `CATALOG_KEY` to `system.hpqldb` without bumping `schema_generation`.
+    let mut seq_s = Session::default();
+    run(&db, &mut seq_s, "USE app;");
+    for i in 0..70 {
+        run(&db, &mut seq_s, &format!("PUT seq_t {{ v: {i} }};"));
+    }
+
+    // The mixed DML + DDL commit MUST succeed cleanly (no false `CATALOG_KEY` OCC conflict
+    // that would leak `orders` while failing `system.hpqldb`).
+    run(&db, &mut tx_s, "COMMIT;");
+
+    assert_eq!(
+        values(&db, &mut seq_s, "GET orders WHERE id = 1 SELECT amount;"),
+        [Value::I64(500)]
+    );
+    run(&db, &mut seq_s, "PUT audit_log { id: 1, note: 'created' };");
+    assert_eq!(
+        values(&db, &mut seq_s, "GET audit_log WHERE id = 1 SELECT note;"),
+        [Value::Str("created".into())]
+    );
+}
+
+#[test]
+fn deadlock_conflict_inside_tx_releases_held_row_locks_immediately() {
+    let db = Arc::new(engine());
+    let mut setup = Session::default();
+    run(&db, &mut setup, CREATE);
+    run(
+        &db,
+        &mut setup,
+        "PUT items { id: 1, n: 10 }, { id: 2, n: 20 };",
+    );
+
+    let mut s1 = Session::default();
+    let mut s2 = Session::default();
+    run(&db, &mut s1, "BEGIN;");
+    run(&db, &mut s2, "BEGIN;");
+    run(&db, &mut s1, "UPDATE items WHERE id = 1 SET n = 11;");
+    run(&db, &mut s2, "UPDATE items WHERE id = 2 SET n = 22;");
+
+    // Thread 1 blocks waiting for row 2 (owned by s2).
+    let db_t1 = Arc::clone(&db);
+    let t1 = std::thread::spawn(move || {
+        let mut s = s1;
+        run(&db_t1, &mut s, "UPDATE items WHERE id = 2 SET n = 21;");
+        run(&db_t1, &mut s, "COMMIT;");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(40));
+
+    // s2 tries to lock row 1 (owned by s1) -> deadlock `TransactionConflict`!
+    // s2 MUST release its held lock on row 2 immediately (even BEFORE s2 calls ROLLBACK),
+    // unblocking Thread 1 right away rather than stalling until s2 rolls back.
+    let err = db
+        .execute_str(
+            &mut s2,
+            "UPDATE items WHERE id = 1 SET n = 12;",
+            &Params::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, hpql_core::HpqlError::TransactionConflict));
+
+    // Thread 1 finishes promptly WITHOUT s2 having sent ROLLBACK yet!
+    let started = std::time::Instant::now();
+    t1.join().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "deadlocked tx failed to release held row locks before ROLLBACK"
+    );
+    run(&db, &mut s2, "ROLLBACK;");
+    assert_eq!(
+        values(&db, &mut setup, "GET items WHERE id = 2 SELECT n;"),
+        [Value::I64(21)]
+    );
+}

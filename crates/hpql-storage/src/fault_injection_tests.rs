@@ -882,6 +882,15 @@ fn fault_fsync_eio_halts_writer_and_preserves_committed_data() {
                 !store.writer_healthy(),
                 "[{label}] writer must halt after indeterminate sync failure"
             );
+            // Live reads on a commit-unknown handle MUST fail closed so clients cannot
+            // read stale pre-commit state ("false absent") and duplicate writes before reopen.
+            assert!(
+                matches!(
+                    store.get(TBL_DATA, b"k2"),
+                    Err(HpqlError::CommitOutcomeUnknown(_))
+                ),
+                "[{label}] live read after CommitOutcomeUnknown must fail closed"
+            );
             fs.clear_rules();
             assert!(
                 store.put(TBL_DATA, b"k3", b"must_reject").is_err(),

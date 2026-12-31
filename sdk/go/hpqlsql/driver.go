@@ -93,7 +93,9 @@ type Conn struct {
 	inTx   bool
 }
 
-func (c *Conn) mapErr(err error) error {
+// mapPreSendErr maps errors for idempotent, side-effect-free operations (BeginTx, Ping)
+// where `database/sql` may safely retry on a fresh connection.
+func (c *Conn) mapPreSendErr(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -102,6 +104,21 @@ func (c *Conn) mapErr(err error) error {
 		return err
 	}
 	if c.client.IsBroken() {
+		return driver.ErrBadConn
+	}
+	return err
+}
+
+// mapQueryErr maps errors for arbitrary statements (ExecContext, QueryContext, Tx.Commit/Rollback).
+// It ONLY returns `driver.ErrBadConn` when the connection was already closed/poisoned BEFORE
+// any request bytes were written (`hpql.ErrConnBroken`); once bytes may have been sent, returning
+// the underlying error prevents `database/sql` from silently retrying and duplicating writes while
+// `ResetSession`/`IsValid` still evicts the poisoned connection from the pool.
+func (c *Conn) mapQueryErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, hpql.ErrConnBroken) {
 		return driver.ErrBadConn
 	}
 	return err
@@ -141,14 +158,14 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, errors.New("hpqlsql: custom transaction isolation levels are not supported")
 	}
 	if _, err := c.client.Query(ctx, "BEGIN;", nil); err != nil {
-		return nil, c.mapErr(err)
+		return nil, c.mapPreSendErr(err)
 	}
 	c.inTx = true
 	return &Tx{conn: c}, nil
 }
 
 func (c *Conn) Ping(ctx context.Context) error {
-	return c.mapErr(c.client.Ping(ctx))
+	return c.mapPreSendErr(c.client.Ping(ctx))
 }
 
 func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -156,7 +173,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	params := namedArgsToParams(args)
 	res, err := c.client.Query(ctx, stmt, params)
 	if err != nil {
-		return nil, c.mapErr(err)
+		return nil, c.mapQueryErr(err)
 	}
 	return &execResult{affected: res.Affected, lastInsertID: res.LastInsertID}, nil
 }
@@ -166,7 +183,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	params := namedArgsToParams(args)
 	res, err := c.client.Query(ctx, stmt, params)
 	if err != nil {
-		return nil, c.mapErr(err)
+		return nil, c.mapQueryErr(err)
 	}
 	return &Rows{columns: res.Columns, rows: res.Rows}, nil
 }
@@ -218,13 +235,15 @@ func (t *Tx) Commit() error {
 	if err == nil {
 		t.conn.inTx = false
 	}
-	return t.conn.mapErr(err)
+	return t.conn.mapQueryErr(err)
 }
 
 func (t *Tx) Rollback() error {
 	_, err := t.conn.client.Query(context.Background(), "ROLLBACK;", nil)
-	t.conn.inTx = false
-	return t.conn.mapErr(err)
+	if err == nil {
+		t.conn.inTx = false
+	}
+	return t.conn.mapQueryErr(err)
 }
 
 type execResult struct {

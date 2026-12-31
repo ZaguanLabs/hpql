@@ -133,11 +133,14 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let max_concurrent = usize::from(args.max_concurrent_queries);
+    let tx_finish_slots = (max_concurrent / 4).clamp(1, 4);
     let cfg = Arc::new(BridgeConfig {
         connections: hpql_wire::listener::Connections::new(args.max_connections),
         slow_threshold: std::time::Duration::from_millis(args.slow_query_ms.into()),
         slow_logs: hpql_wire::listener::LogLimiter::default(),
-        requests: tokio::sync::Semaphore::new(args.max_concurrent_queries.into()),
+        requests: tokio::sync::Semaphore::new(max_concurrent),
+        tx_finish: tokio::sync::Semaphore::new(tx_finish_slots),
         idle: std::time::Duration::from_secs(args.idle_timeout_secs.into()),
         hpql_endpoint: Endpoint::UnixSocket(args.hpql_socket.clone()),
         default_database: args.hpql_database.clone(),

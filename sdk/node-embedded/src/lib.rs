@@ -24,6 +24,7 @@ fn classify_error_code(err: &HpqlError) -> &'static str {
     match err {
         HpqlError::Corrupt(_) => "CORRUPT",
         HpqlError::TransactionConflict => "CONFLICT",
+        HpqlError::CommitOutcomeUnknown(_) => "COMMIT_OUTCOME_UNKNOWN",
         HpqlError::Syntax { .. } | HpqlError::InvalidIdentifier(_) => "SYNTAX",
         HpqlError::UnindexedQuery { .. } => "UNINDEXED",
         HpqlError::TypeMismatch { .. } => "TYPE_MISMATCH",

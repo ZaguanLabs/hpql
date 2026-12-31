@@ -1739,6 +1739,7 @@ struct PackedInner {
     auto_compact_segments: AtomicUsize,
     zone_maps_enabled: AtomicBool,
     writer_failed: AtomicBool,
+    commit_unknown: AtomicBool,
 }
 
 impl std::fmt::Debug for PackedInner {
@@ -4435,6 +4436,7 @@ impl PackedInner {
             )?;
             if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb_sealed) {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} superblock write failed: {e}"
                 )));
@@ -4443,6 +4445,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} superblock sync failed after write: {e}"
                 )));
@@ -4477,6 +4480,7 @@ impl PackedInner {
             }
             if let Err(e) = store.write_all_at(feat_offset, &feat_block) {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} header feature write failed: {e}"
                 )));
@@ -4485,6 +4489,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} header feature sync failed after write: {e}"
                 )));
@@ -4505,6 +4510,7 @@ impl PackedInner {
             )?;
             if let Err(e) = store.write_all_at(slot_offset(prev_slot), &sb2_sealed) {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} secondary superblock reseal write failed: {e}"
                 )));
@@ -4513,6 +4519,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} secondary superblock reseal sync failed: {e}"
                 )));
@@ -4542,6 +4549,7 @@ impl PackedInner {
             )?;
             if let Err(e) = store.write_all_at(slot_offset(next_slot), &sb1_sealed) {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} superblock write failed: {e}"
                 )));
@@ -4550,6 +4558,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "{context} superblock sync failed after write: {e}"
                 )));
@@ -5036,6 +5045,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "WAL sync failed after write: {e}"
                 )));
@@ -5172,6 +5182,7 @@ impl PackedInner {
                 && let Err(e) = store.sync_data()
             {
                 self.writer_failed.store(true, Ordering::Release);
+                self.commit_unknown.store(true, Ordering::Release);
                 return Err(HpqlError::CommitOutcomeUnknown(format!(
                     "WAL sync failed after write: {e}"
                 )));
@@ -8682,6 +8693,7 @@ impl PackedStorage {
             auto_compact_segments: AtomicUsize::new(0),
             zone_maps_enabled: AtomicBool::new(true),
             writer_failed: AtomicBool::new(false),
+            commit_unknown: AtomicBool::new(false),
         })
     }
 
@@ -9254,10 +9266,16 @@ impl PackedStorage {
             auto_compact_segments: AtomicUsize::new(0),
             zone_maps_enabled: AtomicBool::new(true),
             writer_failed: AtomicBool::new(false),
+            commit_unknown: AtomicBool::new(false),
         })
     }
 
     fn current_view(&self) -> Result<StorageView, HpqlError> {
+        if self.inner.commit_unknown.load(Ordering::Acquire) {
+            return Err(HpqlError::CommitOutcomeUnknown(
+                "database state uncertain after failed commit; reopen required".into(),
+            ));
+        }
         let guard = self
             .inner
             .state

@@ -29,6 +29,8 @@ static NEXT_CONN_ID: AtomicU32 = AtomicU32::new(1);
 const MAX_STMT_LONG_DATA_BYTES: usize = 8 << 20;
 const MAX_CONN_LONG_DATA_BYTES: usize = 16 << 20;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const BACKEND_IO_TIMEOUT: Duration = Duration::from_secs(115);
 
 /// Bridge runtime configuration shared across all incoming `MySQL` connections.
 #[derive(Debug)]
@@ -37,6 +39,9 @@ pub(crate) struct BridgeConfig {
     pub slow_threshold: Duration,
     pub slow_logs: hpql_wire::listener::LogLimiter,
     pub requests: tokio::sync::Semaphore,
+    /// Reserved admission lane for `COMMIT`/`ROLLBACK` so row-lock waiters filling
+    /// `requests` can never starve a lock holder from ending its transaction.
+    pub tx_finish: tokio::sync::Semaphore,
     pub idle: Duration,
     pub hpql_endpoint: Endpoint,
     pub default_database: Option<String>,
@@ -173,6 +178,83 @@ pub(crate) async fn handle_mysql_connection<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+fn is_tx_end_command(session: &BridgeSession, cmd: u8, body: &[u8]) -> bool {
+    match cmd {
+        COM_QUERY => {
+            if body.len() > 64 {
+                return false;
+            }
+            let Ok(sql) = std::str::from_utf8(body) else {
+                return false;
+            };
+            let trimmed = sql.trim().trim_end_matches(';').trim();
+            trimmed.eq_ignore_ascii_case("COMMIT")
+                || trimmed.eq_ignore_ascii_case("COMMIT WORK")
+                || trimmed.eq_ignore_ascii_case("ROLLBACK")
+                || trimmed.eq_ignore_ascii_case("ROLLBACK WORK")
+        }
+        COM_STMT_EXECUTE if body.len() >= 4 => {
+            let stmt_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            session.stmts.get(&stmt_id).is_some_and(|stmt| {
+                matches!(
+                    stmt.plan.as_ref(),
+                    SqlPlan::Hpql(s)
+                        if s.eq_ignore_ascii_case("COMMIT;") || s.eq_ignore_ascii_case("ROLLBACK;")
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+async fn acquire_command_slot(
+    cfg: &BridgeConfig,
+    tx_end: bool,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    if let Ok(permit) = cfg.requests.try_acquire() {
+        return Some(permit);
+    }
+    if tx_end {
+        if let Ok(permit) = cfg.tx_finish.try_acquire() {
+            return Some(permit);
+        }
+        return tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                p = cfg.tx_finish.acquire() => p,
+                p = cfg.requests.acquire() => p,
+            }
+        })
+        .await
+        .ok()?
+        .ok();
+    }
+    tokio::time::timeout(Duration::from_secs(5), cfg.requests.acquire())
+        .await
+        .ok()?
+        .ok()
+}
+
+fn reply_for_hpql_error(session: &BridgeSession, err: HpqlError) -> CommandReply {
+    if session.hpql.is_poisoned() {
+        if matches!(err, HpqlError::CommitOutcomeUnknown(_)) {
+            return CommandReply::Err {
+                code: 1180,
+                state: "HY000",
+                message: err.to_string(),
+                close: true,
+            };
+        }
+        return CommandReply::Err {
+            code: 2013,
+            state: "HY000",
+            message: "Lost connection to HPQL backend during query".to_owned(),
+            close: true,
+        };
+    }
+    CommandReply::HpqlErr(err)
+}
+
 async fn handle_command_packet<W: AsyncWrite + Unpin>(
     stream: &mut W,
     session: &mut BridgeSession,
@@ -198,8 +280,8 @@ async fn handle_command_packet<W: AsyncWrite + Unpin>(
         _ => {}
     }
 
-    let Ok(Ok(slot)) = tokio::time::timeout(Duration::from_secs(5), cfg.requests.acquire()).await
-    else {
+    let tx_end = is_tx_end_command(session, cmd, body);
+    let Some(slot) = acquire_command_slot(cfg, tx_end).await else {
         if cfg.slow_logs.allow() {
             warn!("bridge command queue timed out, check concurrency and backend latency");
         }
@@ -221,7 +303,7 @@ async fn handle_command_packet<W: AsyncWrite + Unpin>(
         .then(Instant::now);
     let command = execute_command(session, cmd, body, Some(slot));
     // A timed-out backend exchange must never be reused for a different command.
-    let Ok(reply) = tokio::time::timeout(Duration::from_secs(120), command).await else {
+    let Ok(reply) = tokio::time::timeout(COMMAND_TIMEOUT, command).await else {
         if cfg.slow_logs.allow() {
             warn!(cmd, "bridge command timed out, closing backend connection");
         }
@@ -301,7 +383,7 @@ async fn handshake_and_connect<S: AsyncRead + AsyncWrite + Unpin>(
         .finish(&hs.username, &hs.auth_response, target_db.clone())
         .await
     {
-        Ok(client) => client,
+        Ok(client) => client.with_io_timeout(BACKEND_IO_TIMEOUT),
         Err(e) => {
             let (code, state, message) = match e {
                 HpqlError::AuthFailed => (1045, "28000", "Access denied"),
@@ -486,7 +568,7 @@ async fn execute_init_db_cmd(session: &mut BridgeSession, body: &[u8]) -> Comman
         }
         Err(e) => {
             debug!(conn_id = session.conn_id, "COM_INIT_DB failed");
-            CommandReply::HpqlErr(e)
+            reply_for_hpql_error(session, e)
         }
     }
 }
@@ -518,7 +600,7 @@ async fn execute_query_cmd(
         }
         Err(BridgeError::Hpql(e)) => {
             debug!(conn_id = session.conn_id, "COM_QUERY failed");
-            CommandReply::HpqlErr(e)
+            reply_for_hpql_error(session, e)
         }
         Err(BridgeError::MySql {
             code,
@@ -710,7 +792,7 @@ async fn execute_stmt(
         }
         Err(BridgeError::Hpql(e)) => {
             debug!(conn_id = session.conn_id, "COM_STMT_EXECUTE failed");
-            CommandReply::HpqlErr(e)
+            reply_for_hpql_error(session, e)
         }
         Err(BridgeError::MySql {
             code,
@@ -836,12 +918,30 @@ async fn execute_plan(
     }
 }
 
+fn is_admission_busy(err: &HpqlError) -> bool {
+    matches!(err, HpqlError::ResourceLimit(msg) if msg.contains("server busy"))
+}
+
 async fn execute_hpql_statement(
     session: &mut BridgeSession,
     stmt: &str,
     bound: Vec<Value>,
     text_protocol: bool,
 ) -> Result<ExecOutcome, HpqlError> {
+    let is_begin = stmt.eq_ignore_ascii_case("BEGIN;");
+    let is_commit = stmt.eq_ignore_ascii_case("COMMIT;");
+    let is_rollback = stmt.eq_ignore_ascii_case("ROLLBACK;");
+
+    // In MySQL/MariaDB, ROLLBACK outside an active transaction is a benign OK no-op.
+    // This ensures standard clients that defensively send ROLLBACK after a failed COMMIT
+    // or auto-rolled-back 1213 deadlock do not fail with a spurious error.
+    if is_rollback && !session.in_transaction {
+        return Ok(ExecOutcome::Ok {
+            affected: 0,
+            last_insert_id: 0,
+        });
+    }
+
     let mut params = HashMap::with_capacity(bound.len());
     for (i, val) in bound.into_iter().enumerate() {
         params.insert(format!("p{}", i + 1), val);
@@ -850,10 +950,40 @@ async fn execute_hpql_statement(
     if text_protocol && !params.is_empty() {
         crate::text::apply_column_types(&mut session.hpql, stmt, &mut params).await?;
     }
-    let resp = session.hpql.query(stmt, params).await?;
-    if stmt.eq_ignore_ascii_case("BEGIN;") {
+    let resp = match session.hpql.query(stmt, params).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if is_commit || is_rollback {
+                if is_commit && session.hpql.is_poisoned() {
+                    session.in_transaction = false;
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "backend connection interrupted during COMMIT: {err}"
+                    )));
+                }
+                // `hpqld` pops `session.tx` before attempting commit/rollback; only an
+                // admission-queue 503 leaves the transaction open on the server.
+                if !is_admission_busy(&err) {
+                    session.in_transaction = false;
+                }
+            } else if session.in_transaction
+                && matches!(err, HpqlError::TransactionConflict)
+                && !session.hpql.is_poisoned()
+            {
+                // Match InnoDB `1213` (`ER_LOCK_DEADLOCK`) semantics: roll back the
+                // failed transaction immediately so a retry starting with `BEGIN` succeeds.
+                match session.hpql.query("ROLLBACK;", HashMap::new()).await {
+                    Ok(_) | Err(HpqlError::TransactionState(_)) => {
+                        session.in_transaction = false;
+                    }
+                    Err(_) => {}
+                }
+            }
+            return Err(err);
+        }
+    };
+    if is_begin {
         session.in_transaction = true;
-    } else if stmt.eq_ignore_ascii_case("COMMIT;") || stmt.eq_ignore_ascii_case("ROLLBACK;") {
+    } else if is_commit || is_rollback {
         session.in_transaction = false;
     }
     if let QueryResponse::Rows {
@@ -1146,12 +1276,14 @@ async fn build_info_columns(
         if validate_ident(&tbl).is_none() {
             continue;
         }
-        let Ok(QueryResponse::Rows { rows: src_rows, .. }) = session
+        let src_rows = match session
             .hpql
             .query(&format!("SHOW COLUMNS FROM `{tbl}`;"), HashMap::new())
             .await
-        else {
-            continue;
+        {
+            Ok(QueryResponse::Rows { rows, .. }) => rows,
+            Err(e) if session.hpql.is_poisoned() => return Err(e),
+            Ok(_) | Err(_) => continue,
         };
         for (ord, r) in src_rows.iter().enumerate() {
             if let Some(row) = build_info_column_row(&mut remaining, &cols, &tbl, ord, r)? {
@@ -1284,12 +1416,14 @@ async fn build_info_statistics(
         if validate_ident(&tbl).is_none() {
             continue;
         }
-        let Ok(QueryResponse::Rows { rows: src_rows, .. }) = session
+        let src_rows = match session
             .hpql
             .query(&format!("SHOW INDEXES ON `{tbl}`;"), HashMap::new())
             .await
-        else {
-            continue;
+        {
+            Ok(QueryResponse::Rows { rows, .. }) => rows,
+            Err(e) if session.hpql.is_poisoned() => return Err(e),
+            Ok(_) | Err(_) => continue,
         };
         for r in src_rows {
             let raw_idx_name = cell_str(&r, 0);
@@ -1439,6 +1573,7 @@ fn hpql_err_code_and_state(err: &HpqlError) -> (u16, &'static str) {
         HpqlError::TransactionConflict => (1213, "40001"),
         HpqlError::CommitOutcomeUnknown(_) => (1180, "HY000"),
         HpqlError::ResourceLimit(_) => (1226, "42000"),
+        HpqlError::Storage(s) if s.contains("lock wait timeout") => (1205, "HY000"),
         HpqlError::Storage(s) if s.contains("conflict") => (1062, "23000"),
         HpqlError::Storage(s) if s.contains("does not exist") => (1146, "42S02"),
         HpqlError::Storage(s) if s.contains("table") && s.contains("already exists") => {
@@ -1676,6 +1811,16 @@ mod tests {
             (1213, "40001")
         );
         assert_eq!(
+            hpql_err_code_and_state(&HpqlError::CommitOutcomeUnknown("sync eio".into())),
+            (1180, "HY000")
+        );
+        assert_eq!(
+            hpql_err_code_and_state(&HpqlError::Storage(
+                "lock wait timeout exceeded on `db.t`".into()
+            )),
+            (1205, "HY000")
+        );
+        assert_eq!(
             hpql_err_code_and_state(&HpqlError::Storage(
                 "storage error: unique or primary key conflict on table `t`".into()
             )),
@@ -1722,5 +1867,204 @@ mod tests {
         assert!(!can_prepare(&statements, 8, 1));
         statements.remove(&3);
         assert!(can_prepare(&statements, 8, 1));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn bridge_clears_tx_on_commit_504_auto_rollbacks_1213_and_closes_poisoned_backend()
+    -> anyhow::Result<()> {
+        use hpql_wire::{
+            AuthOk, ErrorResponse, Frame, Opcode, QueryRequest, QueryResponse, read_frame,
+            read_handshake, write_frame,
+        };
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = backend.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            read_handshake(&mut stream).await.unwrap();
+            let _ = read_frame(&mut stream).await.unwrap().unwrap();
+            let accepted = Frame::from_json(
+                0,
+                Opcode::AuthOk,
+                &AuthOk {
+                    server_version: "test".into(),
+                    session_id: 1,
+                    database: "default".into(),
+                },
+            )
+            .unwrap();
+            write_frame(&mut stream, &accepted).await.unwrap();
+
+            let send_ok = |stream_id: u32| {
+                Frame::from_json(
+                    stream_id,
+                    Opcode::ResultSet,
+                    &QueryResponse::Message("OK".into()),
+                )
+                .unwrap()
+            };
+            let send_err = |stream_id: u32, code: u16, message: &str| {
+                Frame::from_json(
+                    stream_id,
+                    Opcode::Error,
+                    &ErrorResponse {
+                        code,
+                        limit_kind: None,
+                        message: message.into(),
+                    },
+                )
+                .unwrap()
+            };
+
+            // 1. BEGIN -> OK
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            let q: QueryRequest = f.decode_json().unwrap();
+            assert_eq!(q.statement, "BEGIN;");
+            write_frame(&mut stream, &send_ok(f.stream_id))
+                .await
+                .unwrap();
+
+            // 2. COMMIT -> 504 CommitOutcomeUnknown
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            let q: QueryRequest = f.decode_json().unwrap();
+            assert_eq!(q.statement, "COMMIT;");
+            write_frame(
+                &mut stream,
+                &send_err(f.stream_id, 504, "commit outcome unknown: sync failed"),
+            )
+            .await
+            .unwrap();
+
+            // 3. BEGIN -> OK
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            let q: QueryRequest = f.decode_json().unwrap();
+            assert_eq!(q.statement, "BEGIN;");
+            write_frame(&mut stream, &send_ok(f.stream_id))
+                .await
+                .unwrap();
+
+            // 4. UPDATE -> 409 conflict; bridge MUST auto-send ROLLBACK;
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &send_err(
+                    f.stream_id,
+                    409,
+                    "transaction conflict, retry the transaction",
+                ),
+            )
+            .await
+            .unwrap();
+
+            let rb = read_frame(&mut stream).await.unwrap().unwrap();
+            let rb_q: QueryRequest = rb.decode_json().unwrap();
+            assert_eq!(rb_q.statement, "ROLLBACK;");
+            write_frame(&mut stream, &send_ok(rb.stream_id))
+                .await
+                .unwrap();
+
+            // 5. BEGIN -> OK, then COMMIT -> backend drops socket mid-commit!
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            let q: QueryRequest = f.decode_json().unwrap();
+            assert_eq!(q.statement, "BEGIN;");
+            write_frame(&mut stream, &send_ok(f.stream_id))
+                .await
+                .unwrap();
+
+            let f = read_frame(&mut stream).await.unwrap().unwrap();
+            let q: QueryRequest = f.decode_json().unwrap();
+            assert_eq!(q.statement, "COMMIT;");
+            drop(stream);
+        });
+
+        let hpql = Client::connect(&hpql_client::ClientConfig {
+            endpoint: Endpoint::InsecureTcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            username: "test".into(),
+            password: "test".into(),
+            database: None,
+        })
+        .await?;
+        let mut session = BridgeSession {
+            conn_id: 1,
+            hpql,
+            database: "default".into(),
+            last_insert_id: 0,
+            in_transaction: false,
+            next_stmt_id: 1,
+            stmts: HashMap::new(),
+            locks: crate::named_locks::NamedLocks::default(),
+        };
+        let (mut stream, mut client) = tokio::io::duplex(4096);
+
+        // 1 & 2: BEGIN then COMMIT returning 504 -> MySQL 1180 and in_transaction cleared.
+        assert!(dispatch_command(&mut stream, &mut session, COM_QUERY, b"BEGIN", 1).await?);
+        let _ = read_reply_packet(&mut client).await?;
+        assert!(session.in_transaction);
+        assert!(dispatch_command(&mut stream, &mut session, COM_QUERY, b"COMMIT", 1).await?);
+        let reply = read_reply_packet(&mut client).await?;
+        assert_eq!(reply[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1180);
+        assert!(!session.in_transaction);
+
+        // 3 & 4: Mid-tx 409 conflict -> MySQL 1213, bridge auto-rolled back, defensive ROLLBACK is OK no-op.
+        assert!(dispatch_command(&mut stream, &mut session, COM_QUERY, b"BEGIN", 1).await?);
+        let _ = read_reply_packet(&mut client).await?;
+        assert!(
+            dispatch_command(
+                &mut stream,
+                &mut session,
+                COM_QUERY,
+                b"UPDATE items SET n = 1 WHERE id = 1",
+                1
+            )
+            .await?
+        );
+        let reply = read_reply_packet(&mut client).await?;
+        assert_eq!(reply[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1213);
+        assert!(!session.in_transaction);
+        // Defensive ROLLBACK outside active tx succeeds as MySQL no-op OK without hitting backend.
+        assert!(dispatch_command(&mut stream, &mut session, COM_QUERY, b"ROLLBACK", 1).await?);
+        let reply = read_reply_packet(&mut client).await?;
+        assert_eq!(reply[0], 0x00);
+
+        // 5: Backend drops connection mid-COMMIT -> MySQL 1180 AND bridge closes client (`keep == false`).
+        assert!(dispatch_command(&mut stream, &mut session, COM_QUERY, b"BEGIN", 1).await?);
+        let _ = read_reply_packet(&mut client).await?;
+        let keep = dispatch_command(&mut stream, &mut session, COM_QUERY, b"COMMIT", 1).await?;
+        assert!(!keep, "poisoned backend must close the MySQL connection");
+        let reply = read_reply_packet(&mut client).await?;
+        assert_eq!(reply[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1180);
+
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_tx_finish_lane_prevents_commit_starvation() {
+        let cfg = BridgeConfig {
+            connections: hpql_wire::listener::Connections::new(8),
+            slow_threshold: Duration::ZERO,
+            slow_logs: hpql_wire::listener::LogLimiter::default(),
+            requests: tokio::sync::Semaphore::new(2),
+            tx_finish: tokio::sync::Semaphore::new(1),
+            idle: Duration::from_secs(30),
+            hpql_endpoint: Endpoint::InsecureTcp {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            default_database: None,
+        };
+        // Saturate all normal request slots (e.g., row-lock waiters).
+        let p1 = acquire_command_slot(&cfg, false).await.unwrap();
+        let p2 = acquire_command_slot(&cfg, false).await.unwrap();
+        // Normal command cannot acquire immediately while `COMMIT`/`ROLLBACK` succeeds via `tx_finish`.
+        let commit_slot = acquire_command_slot(&cfg, true).await;
+        assert!(commit_slot.is_some());
+        drop((commit_slot, p1, p2));
     }
 }

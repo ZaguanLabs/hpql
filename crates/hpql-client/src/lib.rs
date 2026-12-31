@@ -141,6 +141,36 @@ impl MysqlHandshake {
     }
 }
 
+fn classify_tx_state_message(msg: &str) -> &'static str {
+    if msg.contains("no active transaction to rollback") {
+        "no active transaction to rollback"
+    } else if msg.contains("no active transaction to commit") {
+        "no active transaction to commit"
+    } else if msg.contains("transaction already active") {
+        "transaction already active"
+    } else if msg.contains("failed transaction rolled back") {
+        "failed transaction rolled back"
+    } else if msg.contains("transaction failed, rollback required") {
+        "transaction failed, rollback required"
+    } else if msg.contains("invalid transaction ID") {
+        "invalid transaction ID"
+    } else if msg.contains("read-only transaction") {
+        "read-only transaction"
+    } else if msg.contains("unknown savepoint") {
+        "unknown savepoint"
+    } else if msg.contains("bulk insert requires autocommit") {
+        "bulk insert requires autocommit"
+    } else if msg.contains("DDL and administration require autocommit") {
+        "DDL and administration require autocommit"
+    } else if msg.contains("cannot switch databases inside an active transaction") {
+        "cannot switch databases inside an active transaction"
+    } else if msg.contains("use transaction frames to end this transaction") {
+        "use transaction frames to end this transaction"
+    } else {
+        "transaction state error"
+    }
+}
+
 fn decode_server_error(err: ErrorResponse) -> HpqlError {
     match err.code {
         400 if err.message.starts_with("syntax error") => HpqlError::Syntax {
@@ -150,6 +180,7 @@ fn decode_server_error(err: ErrorResponse) -> HpqlError {
         401 => HpqlError::AuthFailed,
         403 => HpqlError::PermissionDenied(err.message),
         409 if err.message.contains("conflict") => HpqlError::TransactionConflict,
+        409 => HpqlError::TransactionState(classify_tx_state_message(&err.message)),
         410 => HpqlError::Resnapshot,
         413 | 429 | 503 => HpqlError::ResourceLimit(err.message),
         422 => HpqlError::UnindexedQuery {
@@ -610,3 +641,36 @@ trait PipeOk: Sized {
     }
 }
 impl PipeOk for RustlsClientConfig {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_server_error_distinguishes_tx_state_conflict_and_commit_unknown() {
+        assert!(matches!(
+            decode_server_error(ErrorResponse {
+                code: 409,
+                limit_kind: None,
+                message: "transaction conflict, retry the transaction".into(),
+            }),
+            HpqlError::TransactionConflict
+        ));
+        assert!(matches!(
+            decode_server_error(ErrorResponse {
+                code: 409,
+                limit_kind: None,
+                message: "transaction state error: no active transaction to rollback".into(),
+            }),
+            HpqlError::TransactionState("no active transaction to rollback")
+        ));
+        assert!(matches!(
+            decode_server_error(ErrorResponse {
+                code: 504,
+                limit_kind: None,
+                message: "commit outcome unknown: WAL sync failed".into(),
+            }),
+            HpqlError::CommitOutcomeUnknown(_)
+        ));
+    }
+}

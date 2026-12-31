@@ -899,6 +899,12 @@ impl StorageEngine for MultiDbStorage {
         for (name, slot) in &*guard {
             match slot {
                 DbSlot::Faulted(reason) => out.push((name.clone(), reason.clone())),
+                DbSlot::Open(store) if store.commit_outcome_unknown() => {
+                    out.push((
+                        name.clone(),
+                        "database state uncertain after failed commit; reopen required".to_owned(),
+                    ));
+                }
                 DbSlot::Open(store) if !store.writer_healthy() => {
                     out.push((name.clone(), "database writer halted".to_owned()));
                 }
@@ -1014,11 +1020,12 @@ impl StorageEngine for MultiDbStorage {
         if sys_changes.is_empty() && db_changes.is_empty() {
             return Ok(());
         }
-        // Validate read-only system dependencies (e.g. schema_generation) before mutating any DB file.
-        if sys_changes.is_empty() && !sys_reads.is_empty() {
+        // Pre-validate system read dependencies BEFORE mutating any user database file so
+        // system-side conflicts fail cleanly without leaving partial user-DB commits behind.
+        if !sys_reads.is_empty() {
             validate_reads_against_live(&self.inner.system, sys_tx.snapshot(), &sys_reads)?;
         }
-        // Validate read-only user-DB dependencies (e.g. empty-table ALTER TABLE watch) before system commit.
+        // Validate read-only user-DB dependencies (e.g. empty-table ALTER TABLE watch) before commit.
         for (db, rset) in &db_reads {
             if !db_changes.contains_key(db)
                 && let Some(db_tx) = db_snaps.get(db)
@@ -1027,9 +1034,18 @@ impl StorageEngine for MultiDbStorage {
                 validate_reads_against_live(&store, db_tx.snapshot(), rset)?;
             }
         }
-        // Commit each modified user database via its dedicated RedbStorage OCC writer thread.
+        // For multi-file commits, fail fast BEFORE mutating any file if system or any target
+        // user database is halted or blocked by disk reserve checks.
+        let multi_file = db_changes.len() + usize::from(!sys_changes.is_empty()) > 1;
+        if multi_file && !sys_changes.is_empty() {
+            self.inner.system.check_writable()?;
+        }
+        let mut prepared_dbs = Vec::with_capacity(db_changes.len());
         for (db, changes) in db_changes {
             let store = self.inner.get_or_open_db(&db, true)?;
+            if multi_file {
+                store.check_writable()?;
+            }
             let mut db_tx = match db_snaps.remove(&db) {
                 Some(pinned) => Arc::try_unwrap(pinned)
                     .map_err(|_| HpqlError::Storage("db snapshot still borrowed".into()))?,
@@ -1043,7 +1059,22 @@ impl StorageEngine for MultiDbStorage {
                     .replace_entries(rset);
             }
             db_tx.changes = changes;
-            store.commit(db_tx)?;
+            prepared_dbs.push((store, db_tx));
+        }
+        // Commit each modified user database via its dedicated RedbStorage OCC writer thread.
+        // Once any file has committed, a failure in any remaining file MUST surface as
+        // `CommitOutcomeUnknown` (never a retryable `TransactionConflict`).
+        let mut committed_any = false;
+        for (store, db_tx) in prepared_dbs {
+            if let Err(err) = store.commit(db_tx) {
+                if committed_any {
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "multi-database commit failed after earlier database committed: {err}"
+                    )));
+                }
+                return Err(err);
+            }
+            committed_any = true;
         }
         // Commit system metadata (catalog, users, grants, schema_generation) last for crash safety.
         if !sys_changes.is_empty() {
@@ -1053,7 +1084,14 @@ impl StorageEngine for MultiDbStorage {
                 .map_err(|_| HpqlError::Storage("system read set poisoned".into()))?
                 .replace_entries(sys_reads);
             sys_tx.changes = sys_changes;
-            self.inner.system.commit(sys_tx)?;
+            if let Err(err) = self.inner.system.commit(sys_tx) {
+                if committed_any {
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "system metadata commit failed after user database committed: {err}"
+                    )));
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1083,12 +1121,28 @@ impl StorageEngine for MultiDbStorage {
                 Some(db) => db_ops.entry(db.to_owned()).or_default().push(op.clone()),
             }
         }
+        let mut committed_any = false;
         for (db, batch) in db_ops {
             let store = self.inner.get_or_open_db(&db, true)?;
-            store.apply_batch(&batch)?;
+            if let Err(err) = store.apply_batch(&batch) {
+                if committed_any {
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "multi-database batch failed after earlier database committed: {err}"
+                    )));
+                }
+                return Err(err);
+            }
+            committed_any = true;
         }
-        if !sys_ops.is_empty() {
-            self.inner.system.apply_batch(&sys_ops)?;
+        if !sys_ops.is_empty()
+            && let Err(err) = self.inner.system.apply_batch(&sys_ops)
+        {
+            if committed_any {
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "system batch failed after user database committed: {err}"
+                )));
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -1114,12 +1168,28 @@ impl StorageEngine for MultiDbStorage {
                     .push((table, flat)),
             }
         }
+        let mut committed_any = false;
         for (db, batch) in db_tables {
             let store = self.inner.get_or_open_db(&db, true)?;
-            store.bulk_put_flat_sorted(batch)?;
+            if let Err(err) = store.bulk_put_flat_sorted(batch) {
+                if committed_any {
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "multi-database bulk write failed after earlier database committed: {err}"
+                    )));
+                }
+                return Err(err);
+            }
+            committed_any = true;
         }
-        if !sys_tables.is_empty() {
-            self.inner.system.bulk_put_flat_sorted(sys_tables)?;
+        if !sys_tables.is_empty()
+            && let Err(err) = self.inner.system.bulk_put_flat_sorted(sys_tables)
+        {
+            if committed_any {
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "system bulk write failed after user database committed: {err}"
+                )));
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -1202,6 +1272,47 @@ mod tests {
         assert!(
             err.to_string().contains("migrate-layout"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn system_conflict_aborts_before_mutating_user_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let key = MasterKey::generate();
+        let store = MultiDbStorage::open_encrypted(dir.path(), &key, 16 << 20)?;
+        store.create_database("app")?;
+        store.put("__hpql_meta", b"schema_generation", &1u64.to_le_bytes())?;
+        store.put("db:app:tbl:orders", b"k1", b"original")?;
+
+        let mut tx = store.begin_db_transaction("app")?;
+        tx.watch_key("__hpql_meta", b"schema_generation")?;
+        tx.stage(vec![
+            BatchOp::Put {
+                table: "db:app:tbl:orders".into(),
+                key: b"k2".to_vec(),
+                value: b"should_not_leak".to_vec(),
+            },
+            BatchOp::Put {
+                table: "__hpql_meta".into(),
+                key: b"schema_generation".to_vec(),
+                value: 2u64.to_le_bytes().to_vec(),
+            },
+        ])?;
+
+        // Advance `schema_generation` concurrently before `tx` commits.
+        store.put("__hpql_meta", b"schema_generation", &99u64.to_le_bytes())?;
+
+        assert!(matches!(
+            store.commit(tx),
+            Err(HpqlError::TransactionConflict)
+        ));
+        // User database MUST NOT contain uncommitted/partial writes from the rejected tx!
+        assert_eq!(store.get("db:app:tbl:orders", b"k2")?, None);
+        assert_eq!(
+            store.get("db:app:tbl:orders", b"k1")?,
+            Some(b"original".to_vec())
         );
         Ok(())
     }

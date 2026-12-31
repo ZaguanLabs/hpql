@@ -79,6 +79,10 @@ type HealthStatus struct {
 	Metrics           *ServerMetrics `json:"metrics,omitempty"`
 }
 
+// ErrConnBroken is returned before writing any request bytes when the underlying
+// connection is already closed or poisoned from a prior interrupted exchange.
+var ErrConnBroken = errors.New("hpql connection is closed or poisoned")
+
 // Client is a thread-safe `HPQL/1` binary protocol client for `hpqld`.
 type Client struct {
 	mu            sync.Mutex
@@ -255,7 +259,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.poisoned {
-		return errors.New("hpql connection is closed or poisoned")
+		return ErrConnBroken
 	}
 
 	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
@@ -294,7 +298,7 @@ func (c *Client) Health(ctx context.Context, metrics bool) (*HealthStatus, error
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.poisoned {
-		return nil, errors.New("hpql connection is closed or poisoned")
+		return nil, ErrConnBroken
 	}
 	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
 	if err != nil {
@@ -349,7 +353,7 @@ func (c *Client) BulkInsert(ctx context.Context, table string, rows []map[string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.poisoned {
-		return 0, errors.New("hpql connection is closed or poisoned")
+		return 0, ErrConnBroken
 	}
 	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
 	if err != nil {
@@ -424,7 +428,7 @@ func (c *Client) Query(ctx context.Context, statement string, params map[string]
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.poisoned {
-		return nil, errors.New("hpql connection is closed or poisoned")
+		return nil, ErrConnBroken
 	}
 
 	cleanup, err := applyContextDeadline(ctx, c.conn, c.ioTimeout)
@@ -642,11 +646,31 @@ func (c *Client) Transaction(ctx context.Context, fn func(context.Context, *Clie
 		return err
 	}
 	if err := fn(ctx, c); err != nil {
-		_, _ = c.Query(context.Background(), "ROLLBACK;", nil)
+		c.rollbackOrPoison()
 		return err
 	}
-	_, err := c.Query(ctx, "COMMIT;", nil)
-	return err
+	if _, err := c.Query(ctx, "COMMIT;", nil); err != nil {
+		// On 503 (admission timeout), `hpqld` keeps the transaction open. Always attempt
+		// ROLLBACK and poison/close the connection if cleanup fails so callers never read
+		// uncommitted state on the same client.
+		var herr *Error
+		if errors.As(err, &herr) && herr.Code == 503 {
+			c.rollbackOrPoison()
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Client) rollbackOrPoison() {
+	if c.IsBroken() {
+		return
+	}
+	if _, rbErr := c.Query(context.Background(), "ROLLBACK;", nil); rbErr != nil {
+		c.mu.Lock()
+		c.poisonLocked()
+		c.mu.Unlock()
+	}
 }
 
 // Savepoint runs fn inside a named savepoint within an active transaction,

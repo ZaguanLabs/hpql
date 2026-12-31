@@ -1799,7 +1799,12 @@ impl Engine {
                 }
             }
         }
+        let session_db_healthy = !self
+            .degraded_databases()
+            .iter()
+            .any(|(db, _)| db == &session.database);
         Ok(self.storage.writer_healthy()
+            && session_db_healthy
             && self
                 .storage
                 .row_count(crate::catalog::META_TABLE)
@@ -2599,7 +2604,12 @@ impl Engine {
         }
         tx.failed = match &result {
             Ok(_) => false,
-            Err(HpqlError::TransactionConflict) => true,
+            Err(HpqlError::TransactionConflict) => {
+                // Release held row locks immediately on deadlock or stale-row conflict so
+                // contending sessions do not wait until the client issues ROLLBACK.
+                tx.locks = Locks::new(Arc::clone(&self.locks));
+                true
+            }
             Err(_) if sqlite_mode => false,
             Err(_) => write || locking,
         };
@@ -3002,10 +3012,15 @@ impl Engine {
         self.bump_write_generation();
         for ((db, table, col, pk), vector) in changes {
             if let Some(index) = targets.get(&(db, table, col)) {
-                if let Some(v) = vector {
-                    index.upsert_projected(&pk, &v.coordinates, v.projection)?;
+                let res = if let Some(v) = vector {
+                    index.upsert_projected(&pk, &v.coordinates, v.projection)
                 } else {
-                    index.remove(&pk)?;
+                    index.remove(&pk)
+                };
+                if let Err(err) = res {
+                    return Err(HpqlError::CommitOutcomeUnknown(format!(
+                        "row transaction committed, but vector index update failed: {err}"
+                    )));
                 }
             }
         }

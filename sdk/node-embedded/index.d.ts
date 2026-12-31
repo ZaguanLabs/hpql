@@ -70,6 +70,7 @@ export function importSqliteNativeAsync(
 export type HpqlErrorCode =
   | 'CORRUPT'
   | 'CONFLICT'
+  | 'COMMIT_OUTCOME_UNKNOWN'
   | 'CONSTRAINT'
   | 'STORAGE'
   | 'SYNTAX'

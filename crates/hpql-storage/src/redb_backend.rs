@@ -93,6 +93,7 @@ pub struct RedbStorage {
     writer_tx: Option<mpsc::Sender<CommitRequest>>,
     writer_handle: Option<thread::JoinHandle<()>>,
     writer_failed: Arc<AtomicBool>,
+    commit_unknown: Arc<AtomicBool>,
     disk: Option<Arc<DiskReserve>>,
 }
 
@@ -146,6 +147,8 @@ impl RedbStorage {
         let writer_durability = Arc::clone(&durability_flag);
         let writer_failed = Arc::new(AtomicBool::new(false));
         let failed = Arc::clone(&writer_failed);
+        let commit_unknown = Arc::new(AtomicBool::new(false));
+        let unknown = Arc::clone(&commit_unknown);
 
         let writer_handle = thread::Builder::new()
             .name("hpql-group-commit".to_owned())
@@ -156,6 +159,7 @@ impl RedbStorage {
                     &writer_revision,
                     &writer_durability,
                     &failed,
+                    &unknown,
                     guard.as_deref(),
                 );
             })
@@ -169,6 +173,7 @@ impl RedbStorage {
             writer_tx: Some(writer_tx),
             writer_handle: Some(writer_handle),
             writer_failed,
+            commit_unknown,
             disk,
         })
     }
@@ -498,12 +503,22 @@ impl RedbStorage {
     }
 }
 
+#[derive(Debug)]
+enum GroupTxError {
+    /// Failed before `write_tx.commit()` began: no durable commit was published.
+    PreCommit(String),
+    /// Failed during `write_tx.commit()`: changes may already be persisted on disk
+    /// and reappear after restart/reopen.
+    CommitUnknown(String),
+}
+
 fn group_commit_loop(
     db: &Database,
     rx: &mpsc::Receiver<CommitRequest>,
     revision: &Arc<AtomicU64>,
     durability: &Arc<AtomicU8>,
     failed: &AtomicBool,
+    commit_unknown: &AtomicBool,
     disk: Option<&DiskReserve>,
 ) {
     let mut group: Vec<CommitRequest> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
@@ -539,7 +554,10 @@ fn group_commit_loop(
         let active_durability = Durability::from_u8(durability.load(Ordering::Acquire));
         let res = apply_group_tx(db, &mut group, revision, active_durability);
         // A failed publish may have an uncertain durable outcome. Conflicts
-        // and per-request limits are individual outcomes and never set this flag.
+        // and per-request limits are individual outcomes and never set these flags.
+        if matches!(res, Err(GroupTxError::CommitUnknown(_))) {
+            commit_unknown.store(true, Ordering::Release);
+        }
         if res.is_err() && !failed.swap(true, Ordering::AcqRel) {
             tracing::error!(
                 "storage commit failed, readiness disabled until reopen. Check space and storage I/O before restarting"
@@ -549,17 +567,20 @@ fn group_commit_loop(
         // publishing and before accepting another group, even on an I/O error.
         revision.fetch_add(1, Ordering::Release);
         for req in group.drain(..) {
-            let outcome = match &res {
-                Ok(()) => {
-                    if let Some(msg) = req.limit_exceeded {
-                        Err(HpqlError::ResourceLimit(msg.into()))
-                    } else if req.conflict {
-                        Err(HpqlError::TransactionConflict)
-                    } else {
-                        Ok(())
+            // Requests that were already rejected during OCC validation never entered
+            // `write_tx.commit()`, so preserve their definite outcome even if the group failed.
+            let outcome = if let Some(msg) = req.limit_exceeded {
+                Err(HpqlError::ResourceLimit(msg.into()))
+            } else if req.conflict {
+                Err(HpqlError::TransactionConflict)
+            } else {
+                match &res {
+                    Ok(()) => Ok(()),
+                    Err(GroupTxError::PreCommit(msg)) => Err(HpqlError::Storage(msg.clone())),
+                    Err(GroupTxError::CommitUnknown(msg)) => {
+                        Err(HpqlError::CommitOutcomeUnknown(msg.clone()))
                     }
                 }
-                Err(msg) => Err(HpqlError::Storage(msg.clone())),
             };
             let _ = req.reply.send(outcome);
         }
@@ -722,21 +743,28 @@ fn apply_group_tx(
     group: &mut [CommitRequest],
     revision: &Arc<AtomicU64>,
     durability: Durability,
-) -> Result<(), String> {
-    let mut write_tx = db.begin_write().map_err(|e| e.to_string())?;
+) -> Result<(), GroupTxError> {
+    let mut write_tx = db
+        .begin_write()
+        .map_err(|e| GroupTxError::PreCommit(e.to_string()))?;
     write_tx.set_durability(durability.to_redb());
-    let mut tables = GroupTables::new(&write_tx)?;
+    let mut tables = GroupTables::new(&write_tx).map_err(GroupTxError::PreCommit)?;
     for (position, req) in group.iter_mut().enumerate() {
         match std::mem::replace(&mut req.batch, Batch::Direct(Vec::new())) {
             Batch::Direct(ops) => {
                 for op in ops {
                     match op {
                         BatchOp::Put { table, key, value } => {
-                            apply_changes(tables.table(&table)?, [(key, Some(value))])?;
+                            let t = tables.table(&table).map_err(GroupTxError::PreCommit)?;
+                            apply_changes(t, [(key, Some(value))])
+                                .map_err(GroupTxError::PreCommit)?;
                         }
                         BatchOp::Delete { table, key } => {
-                            if let Some(t) = tables.open_existing(&table)? {
-                                apply_changes(t, [(key, None)])?;
+                            if let Some(t) = tables
+                                .open_existing(&table)
+                                .map_err(GroupTxError::PreCommit)?
+                            {
+                                apply_changes(t, [(key, None)]).map_err(GroupTxError::PreCommit)?;
                             }
                         }
                     }
@@ -747,10 +775,10 @@ fn apply_group_tx(
                     if pairs.is_empty() {
                         continue;
                     }
-                    let t = tables.table(&table)?;
+                    let t = tables.table(&table).map_err(GroupTxError::PreCommit)?;
                     for (key, value) in pairs {
                         t.insert(key.as_slice(), value.as_slice())
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| GroupTxError::PreCommit(e.to_string()))?;
                     }
                 }
             }
@@ -759,10 +787,11 @@ fn apply_group_tx(
                     if flat.is_empty() {
                         continue;
                     }
-                    let t = tables.table(&table)?;
+                    let t = tables.table(&table).map_err(GroupTxError::PreCommit)?;
                     for i in 0..flat.len() {
                         let (key, value) = flat.pair(i);
-                        t.insert(key, value).map_err(|e| e.to_string())?;
+                        t.insert(key, value)
+                            .map_err(|e| GroupTxError::PreCommit(e.to_string()))?;
                     }
                 }
             }
@@ -775,7 +804,7 @@ fn apply_group_tx(
                         Arc::ptr_eq(source, revision) && *pinned == revision.load(Ordering::Acquire)
                     });
                 if !current {
-                    match validate(&mut tables, &mut tx)? {
+                    match validate(&mut tables, &mut tx).map_err(GroupTxError::PreCommit)? {
                         ValidationOutcome::Valid => {}
                         ValidationOutcome::Conflict => {
                             req.conflict = true;
@@ -790,9 +819,13 @@ fn apply_group_tx(
                 for (table, staged) in tx.changes {
                     let has_puts = staged.has_puts();
                     if has_puts {
-                        apply_staged_changes(tables.table(&table)?, &staged)?;
-                    } else if let Some(t) = tables.open_existing(&table)? {
-                        apply_staged_changes(t, &staged)?;
+                        let t = tables.table(&table).map_err(GroupTxError::PreCommit)?;
+                        apply_staged_changes(t, &staged).map_err(GroupTxError::PreCommit)?;
+                    } else if let Some(t) = tables
+                        .open_existing(&table)
+                        .map_err(GroupTxError::PreCommit)?
+                    {
+                        apply_staged_changes(t, &staged).map_err(GroupTxError::PreCommit)?;
                     }
                 }
             }
@@ -803,9 +836,13 @@ fn apply_group_tx(
         .iter()
         .all(|request| request.conflict || request.limit_exceeded.is_some())
     {
-        return write_tx.abort().map_err(|e| e.to_string());
+        return write_tx
+            .abort()
+            .map_err(|e| GroupTxError::PreCommit(e.to_string()));
     }
-    write_tx.commit().map_err(|e| e.to_string())
+    write_tx
+        .commit()
+        .map_err(|e| GroupTxError::CommitUnknown(e.to_string()))
 }
 
 fn apply_staged_changes(
@@ -1539,7 +1576,37 @@ impl StorageEngine for RedbStorage {
 }
 
 impl RedbStorage {
+    /// Returns `true` after a failed `write_tx.commit()` whose on-disk state may diverge
+    /// from the live in-memory header until reopen/recovery.
+    pub(crate) fn commit_outcome_unknown(&self) -> bool {
+        self.commit_unknown.load(Ordering::Acquire)
+    }
+
+    /// Pre-flights writer health and disk reserve before a multi-file commit mutates any file.
+    pub(crate) fn check_writable(&self) -> Result<(), HpqlError> {
+        if self
+            .writer_handle
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+            || self.writer_failed.load(Ordering::Acquire)
+        {
+            return Err(HpqlError::Storage(
+                "storage writer halted after previous I/O failure; reopen required".into(),
+            ));
+        }
+        if let Some(disk) = &self.disk {
+            disk.check_group(1)
+                .map_err(|reason| HpqlError::ResourceLimit(reason.into()))?;
+        }
+        Ok(())
+    }
+
     fn read(&self) -> Result<redb::ReadTransaction, HpqlError> {
+        if self.commit_unknown.load(Ordering::Acquire) {
+            return Err(HpqlError::CommitOutcomeUnknown(
+                "database state uncertain after failed commit; reopen required".into(),
+            ));
+        }
         self.db
             .begin_read()
             .map_err(|e| HpqlError::Storage(e.to_string()))
@@ -1657,8 +1724,64 @@ mod tests {
         .unwrap();
         let err = db.commit(tx).unwrap_err();
         assert!(!db.writer_healthy());
+        assert!(
+            matches!(err, HpqlError::CommitOutcomeUnknown(_)),
+            "expected CommitOutcomeUnknown on sync failure, got {err:?}"
+        );
         assert!(err.to_string().contains("injected sync failure"), "{err}");
+        // Live reads MUST fail closed once commit outcome is unknown so callers
+        // cannot read stale pre-commit state and duplicate writes before reopen.
+        assert!(matches!(
+            db.get("items", b"key"),
+            Err(HpqlError::CommitOutcomeUnknown(_))
+        ));
         assert!(db.put("items", b"key", b"retry").is_err());
+    }
+
+    #[test]
+    fn group_sync_failure_preserves_definite_conflict_for_rejected_peer() {
+        let (db, state) = probed();
+        db.put("items", b"shared", b"v0").unwrap();
+        let mut conflicting = db.begin_transaction().unwrap();
+        assert_eq!(conflicting.get("items", b"shared").unwrap().unwrap(), b"v0");
+        conflicting
+            .stage(vec![BatchOp::Put {
+                table: "items".into(),
+                key: b"conflict_key".to_vec(),
+                value: b"never".to_vec(),
+            }])
+            .unwrap();
+        // Advance `shared` so `conflicting` is guaranteed to fail OCC validation.
+        db.put("items", b"shared", b"v1").unwrap();
+
+        let mut valid = db.begin_transaction().unwrap();
+        valid
+            .stage(vec![BatchOp::Put {
+                table: "items".into(),
+                key: b"valid_key".to_vec(),
+                value: b"maybe".to_vec(),
+            }])
+            .unwrap();
+
+        state.store(u64::MAX, Ordering::Release);
+        let mut group = [
+            CommitRequest {
+                batch: Batch::Checked(conflicting),
+                conflict: false,
+                limit_exceeded: None,
+                reply: mpsc::sync_channel(1).0,
+            },
+            CommitRequest {
+                batch: Batch::Checked(valid),
+                conflict: false,
+                limit_exceeded: None,
+                reply: mpsc::sync_channel(1).0,
+            },
+        ];
+        let res = apply_group_tx(&db.db, &mut group, &db.revision, Durability::Full);
+        assert!(matches!(res, Err(GroupTxError::CommitUnknown(_))));
+        assert!(group[0].conflict);
+        assert!(!group[1].conflict);
     }
 
     #[test]

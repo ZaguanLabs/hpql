@@ -325,13 +325,15 @@ class AsyncHpqlClient:
         await self.query("BEGIN;")
         try:
             yield self
+            await self.query("COMMIT;")
         except BaseException:
-            try:
-                await self.query("ROLLBACK;")
-            except BaseException:
-                self._poison_locked()
+            if not self.is_broken:
+                try:
+                    await self.query("ROLLBACK;")
+                except BaseException:
+                    async with self._lock:
+                        self._poison_locked()
             raise
-        await self.query("COMMIT;")
 
     @asynccontextmanager
     async def savepoint(self, name: str) -> AsyncIterator[AsyncHpqlClient]:
@@ -340,13 +342,15 @@ class AsyncHpqlClient:
         await self.query(f"SAVEPOINT {ident};")
         try:
             yield self
+            await self.query(f"RELEASE SAVEPOINT {ident};")
         except BaseException:
-            try:
-                await self.query(f"ROLLBACK TO SAVEPOINT {ident};")
-            except BaseException:
-                self._poison_locked()
+            if not self.is_broken:
+                try:
+                    await self.query(f"ROLLBACK TO SAVEPOINT {ident};")
+                except BaseException:
+                    async with self._lock:
+                        self._poison_locked()
             raise
-        await self.query(f"RELEASE SAVEPOINT {ident};")
 
     async def query_rows(
         self, statement: str, params: dict[str, Any] | None = None
