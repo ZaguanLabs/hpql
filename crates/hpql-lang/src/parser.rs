@@ -1849,29 +1849,30 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        !matches!(
-            s.to_ascii_uppercase().as_str(),
-            "SCAN"
-                | "INDEXED"
-                | "INNER"
-                | "LEFT"
-                | "CROSS"
-                | "JOIN"
-                | "WHERE"
-                | "NEAR"
-                | "GROUP"
-                | "HAVING"
-                | "ORDER"
-                | "AFTER"
-                | "LIMIT"
-                | "OFFSET"
-                | "FOR"
-                | "SELECT"
-                | "UNION"
-                | "EXCEPT"
-                | "INTERSECT"
-                | "USING"
-        )
+        ![
+            "SCAN",
+            "INDEXED",
+            "INNER",
+            "LEFT",
+            "CROSS",
+            "JOIN",
+            "WHERE",
+            "NEAR",
+            "GROUP",
+            "HAVING",
+            "ORDER",
+            "AFTER",
+            "LIMIT",
+            "OFFSET",
+            "FOR",
+            "SELECT",
+            "UNION",
+            "EXCEPT",
+            "INTERSECT",
+            "USING",
+        ]
+        .iter()
+        .any(|k| s.eq_ignore_ascii_case(k))
     }
 
     fn parse_order_by(&mut self) -> Result<Vec<OrderItem>, HpqlError> {
@@ -2160,10 +2161,9 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => s,
             _ => return false,
         };
-        !matches!(
-            s.to_ascii_uppercase().as_str(),
-            "SCAN" | "WHERE" | "SET" | "RETURN" | "RETURNING"
-        )
+        !["SCAN", "WHERE", "SET", "RETURN", "RETURNING"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k))
     }
 
     fn parse_update(&mut self) -> Result<UpdateQuery, HpqlError> {

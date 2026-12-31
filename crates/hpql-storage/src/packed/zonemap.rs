@@ -980,7 +980,7 @@ impl BlockReorderer {
     #[must_use]
     pub fn order_blocks(zonemaps: &[BlockZoneMap], sort_col: usize, desc: bool) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..zonemaps.len()).collect();
-        indices.sort_by(|&a, &b| {
+        indices.sort_unstable_by(|&a, &b| {
             cmp_block_priority(&zonemaps[a].cols, &zonemaps[b].cols, sort_col, desc)
         });
         indices
@@ -990,7 +990,7 @@ impl BlockReorderer {
     #[must_use]
     pub fn order_flat(zonemaps: &FlatTableZoneMaps, sort_col: usize, desc: bool) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..zonemaps.len()).collect();
-        indices.sort_by(|&a, &b| {
+        indices.sort_unstable_by(|&a, &b| {
             cmp_block_priority(
                 zonemaps.block_cols(a),
                 zonemaps.block_cols(b),

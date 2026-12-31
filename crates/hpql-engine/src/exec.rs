@@ -6,6 +6,7 @@ mod changes;
 mod compact;
 mod compose;
 mod derived;
+mod fast_exec;
 pub mod fast_read;
 mod fts;
 mod group;
@@ -282,8 +283,15 @@ enum AccessPlan {
     FullScan,
 }
 
+struct CachedTableWriteMeta {
+    data_table: String,
+    resolved_indexes: Vec<ResolvedPositionalIndex>,
+    resolved_fts: Vec<fts::ResolvedFulltextIndex>,
+}
+
 type VectorIndexMap = HashMap<(String, String, String), Arc<FlatVectorIndex>>;
 type TableCacheMap = HashMap<String, HashMap<String, (u64, Arc<TableDef>)>>;
+type WriteMetaCacheMap = HashMap<String, HashMap<String, (u64, Arc<CachedTableWriteMeta>)>>;
 
 struct CommitSeqGuard<'a>(&'a AtomicU64);
 
@@ -442,6 +450,19 @@ impl BulkUniqueTracker {
             filters: HashMap::new(),
         }
     }
+
+    /// Releases per-table Bloom filters and monotonic bounds once all rows for `table`
+    /// have been flushed to storage.
+    pub fn release_table(&mut self, db: &str, table: &str) {
+        let data_key = Engine::data_table_name(db, table);
+        let idx_prefix = format!("db:{db}:idx:{table}:");
+        self.empty_at_start.remove(&data_key);
+        self.monotonic_max.remove(&data_key);
+        self.filters.remove(&data_key);
+        self.monotonic_max
+            .retain(|k, _| !k.starts_with(&idx_prefix));
+        self.filters.retain(|k, _| !k.starts_with(&idx_prefix));
+    }
 }
 
 #[inline]
@@ -476,6 +497,7 @@ enum ResolvedIndexKey {
     },
 }
 
+#[derive(Clone)]
 struct ResolvedPositionalIndex {
     table: String,
     keys: Vec<(ResolvedIndexKey, SortOrder)>,
@@ -699,10 +721,10 @@ struct StreamingTableBuffer {
     table_name: String,
     tbl: Arc<TableDef>,
     schema_gen: u64,
-    pk_indices: Vec<usize>,
+    pk_indices: Arc<[usize]>,
     data_table: String,
-    resolved_indexes: Vec<ResolvedPositionalIndex>,
-    resolved_fts: Vec<fts::ResolvedFulltextIndex>,
+    resolved_indexes: Arc<[ResolvedPositionalIndex]>,
+    resolved_fts: Arc<[fts::ResolvedFulltextIndex]>,
     data_pairs: FlatKvTable,
     idx_pairs: Vec<FlatKvTable>,
     fts_pairs: Vec<FlatKvTable>,
@@ -808,14 +830,19 @@ impl StreamingBulkBatch {
     /// Marks `table` as complete so its flat arenas are dropped as soon as its remaining
     /// buffered rows are flushed (or immediately if already empty), preventing multi-table
     /// migrations from retaining `O(tables * chunk_bytes)` dead `Vec` capacity.
-    pub fn mark_table_finished(&mut self, table: &str) {
+    ///
+    /// Returns `true` if the table was already empty and immediately removed (safe to release
+    /// its uniqueness tracker state right away).
+    pub fn mark_table_finished(&mut self, table: &str) -> bool {
         if let Some(pos) = self.tables.iter().position(|t| t.table_name == table) {
             if self.tables[pos].row_count == 0 {
                 self.tables.swap_remove(pos);
-            } else {
-                self.tables[pos].finished = true;
+                return true;
             }
+            self.tables[pos].finished = true;
+            return false;
         }
+        true
     }
 
     #[must_use]
@@ -884,10 +911,10 @@ impl StreamingBulkBatch {
             table_name: table.to_owned(),
             tbl,
             schema_gen,
-            pk_indices,
+            pk_indices: pk_indices.into(),
             data_table,
-            resolved_indexes,
-            resolved_fts,
+            resolved_indexes: resolved_indexes.into(),
+            resolved_fts: resolved_fts.into(),
             data_pairs: FlatKvTable::new(),
             idx_pairs,
             fts_pairs,
@@ -1032,10 +1059,7 @@ impl StreamingBulkBatch {
         };
         let count = rows.len();
         let workers = if count >= 256 {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(8)
-                .min((count / 64).max(1))
+            hpql_storage::work_pool::max_parallelism().min((count / 64).max(1))
         } else {
             1
         };
@@ -1058,70 +1082,97 @@ impl StreamingBulkBatch {
         chunks.reverse();
 
         let tb = &mut self.tables[pos];
-        let tbl_ref = &tb.tbl;
-        let pk_ref = &tb.pk_indices;
-        let idx_ref = &tb.resolved_indexes;
-        let fts_ref = &tb.resolved_fts;
-        let part_results = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                handles.push(scope.spawn(move || {
-                    engine.encode_sorted_chunk(
-                        db,
-                        tbl_ref,
-                        pk_ref,
-                        idx_ref,
-                        fts_ref,
-                        chunk,
-                        prevalidated_non_auto,
-                    )
-                }));
-            }
-            let mut parts = Vec::with_capacity(handles.len());
-            for h in handles {
-                parts.push(h.join().expect("bulk encode worker panic")?);
-            }
-            Ok::<_, HpqlError>(parts)
+        let tbl_arc = Arc::clone(&tb.tbl);
+        let pk_arc = Arc::clone(&tb.pk_indices);
+        let idx_arc = Arc::clone(&tb.resolved_indexes);
+        let fts_arc = Arc::clone(&tb.resolved_fts);
+        let part_results = hpql_storage::work_pool::map_parallel(chunks, move |chunk| {
+            Engine::encode_sorted_chunk_static(
+                &tbl_arc,
+                &pk_arc,
+                &idx_arc,
+                &fts_arc,
+                chunk,
+                prevalidated_non_auto,
+            )
         });
-        let parts = match part_results {
-            Ok(p) => p,
-            Err(e) => {
-                self.first_err = Some(e);
-                return;
+        let mut parts = Vec::with_capacity(part_results.len());
+        for res in part_results {
+            match res {
+                Ok(p) => parts.push(p),
+                Err(e) => {
+                    self.first_err = Some(e);
+                    return;
+                }
             }
-        };
-        for part in parts {
-            if let Err(e) = Self::merge_encoded_part(tb, part) {
-                self.first_err = Some(e);
-                return;
-            }
+        }
+        if let Err(e) = Self::merge_encoded_parts(tb, parts) {
+            self.first_err = Some(e);
+            return;
         }
         tb.row_count += count;
         self.buffered_rows += count;
     }
 
-    fn merge_encoded_part(
+    #[allow(clippy::type_complexity)]
+    fn merge_encoded_parts(
         tb: &mut StreamingTableBuffer,
-        (dp, ip, fp, uq, mpk): (
+        parts: Vec<(
             FlatKvTable,
             Vec<FlatKvTable>,
             Vec<FlatKvTable>,
             Vec<FlatKvTable>,
             Option<i64>,
-        ),
+        )>,
     ) -> Result<(), HpqlError> {
-        tb.data_pairs.append_from(&dp)?;
-        for (dst, src) in tb.idx_pairs.iter_mut().zip(&ip) {
-            dst.append_from(src)?;
+        let mut iter = parts.into_iter().peekable();
+        if tb.data_pairs.is_empty()
+            && let Some((dp, ip, fp, uq, mpk)) = iter.next()
+        {
+            tb.data_pairs = dp;
+            tb.idx_pairs = ip;
+            tb.fts_pairs = fp;
+            tb.unique_prefixes = uq;
+            if let Some(id) = mpk {
+                tb.max_auto_pk = Some(tb.max_auto_pk.map_or(id, |cur| cur.max(id)));
+            }
         }
-        for (dst, src) in tb.fts_pairs.iter_mut().zip(&fp) {
-            dst.append_from(src)?;
+        let rest: Vec<_> = iter.collect();
+        if rest.is_empty() {
+            return Ok(());
         }
-        for (dst, src) in tb.unique_prefixes.iter_mut().zip(&uq) {
-            dst.append_from(src)?;
+        let extra_data_n: usize = rest.iter().map(|p| p.0.len()).sum();
+        let extra_data_b: usize = rest.iter().map(|p| p.0.raw_bytes_len()).sum();
+        tb.data_pairs.reserve(extra_data_n, extra_data_b);
+        for i in 0..tb.idx_pairs.len() {
+            let n: usize = rest.iter().map(|p| p.1[i].len()).sum();
+            let b: usize = rest.iter().map(|p| p.1[i].raw_bytes_len()).sum();
+            tb.idx_pairs[i].reserve(n, b);
         }
-        if let Some(id) = mpk {
-            tb.max_auto_pk = Some(tb.max_auto_pk.map_or(id, |cur| cur.max(id)));
+        for i in 0..tb.fts_pairs.len() {
+            let n: usize = rest.iter().map(|p| p.2[i].len()).sum();
+            let b: usize = rest.iter().map(|p| p.2[i].raw_bytes_len()).sum();
+            tb.fts_pairs[i].reserve(n, b);
+        }
+        for i in 0..tb.unique_prefixes.len() {
+            let n: usize = rest.iter().map(|p| p.3[i].len()).sum();
+            let b: usize = rest.iter().map(|p| p.3[i].raw_bytes_len()).sum();
+            tb.unique_prefixes[i].reserve(n, b);
+        }
+        for (dp, ip, fp, uq, mpk) in rest {
+            tb.data_pairs.append_from(&dp)?;
+            for (dst, src) in tb.idx_pairs.iter_mut().zip(&ip) {
+                dst.append_from(src)?;
+            }
+            for (dst, src) in tb.fts_pairs.iter_mut().zip(&fp) {
+                dst.append_from(src)?;
+            }
+            for (dst, src) in tb.unique_prefixes.iter_mut().zip(&uq) {
+                dst.append_from(src)?;
+            }
+            if let Some(id) = mpk {
+                tb.max_auto_pk = Some(tb.max_auto_pk.map_or(id, |cur| cur.max(id)));
+            }
         }
         Ok(())
     }
@@ -1262,6 +1313,7 @@ pub struct Engine {
     storage: Arc<dyn StorageEngine>,
     catalog: RwLock<Catalog>,
     table_cache: RwLock<TableCacheMap>,
+    write_meta_cache: RwLock<WriteMetaCacheMap>,
     vectors: RwLock<VectorIndexMap>,
     publication: RwLock<()>,
     background_search: Mutex<()>,
@@ -1272,7 +1324,7 @@ pub struct Engine {
     schema_commit_seq: AtomicU64,
     data_write_generation: AtomicU64,
     any_foreign_keys: AtomicBool,
-    any_change_tracked: AtomicBool,
+    any_change_tracked: Arc<AtomicBool>,
     sequences: sequence::Sequences,
     observer: RwLock<Arc<dyn hpql_core::observe::ExecutionObserver>>,
     observer_active: AtomicBool,
@@ -1335,6 +1387,7 @@ impl Engine {
             storage,
             catalog: RwLock::new(catalog),
             table_cache: RwLock::new(HashMap::new()),
+            write_meta_cache: RwLock::new(HashMap::new()),
             vectors: RwLock::new(HashMap::new()),
             publication: RwLock::default(),
             background_search: Mutex::default(),
@@ -1345,7 +1398,7 @@ impl Engine {
             schema_commit_seq: AtomicU64::new(0),
             data_write_generation: AtomicU64::new(1),
             any_foreign_keys: AtomicBool::new(any_fk),
-            any_change_tracked: AtomicBool::new(any_tracked),
+            any_change_tracked: Arc::new(AtomicBool::new(any_tracked)),
             sequences: sequence::Sequences::default(),
             observer: RwLock::new(Arc::new(hpql_core::observe::NoopObserver)),
             observer_active: AtomicBool::new(false),
@@ -2481,6 +2534,7 @@ impl Engine {
                 generation,
                 fresh_pinned,
                 self.live_hub.clone(),
+                Arc::clone(&self.any_change_tracked),
             );
             if let Some(ref sp_name) = stmt_sp {
                 fresh_tx.data.savepoint_internal(sp_name)?;
@@ -2735,6 +2789,7 @@ impl Engine {
             expected_gen,
             pinned,
             self.live_hub.clone(),
+            Arc::clone(&self.any_change_tracked),
         ))
     }
 
@@ -3926,8 +3981,88 @@ impl Engine {
         Ok(def)
     }
 
+    /// Lazily resolves non-hidden, non-generated column names for `table` without cloning
+    /// the entire [`Catalog`] (uses `session.pending_catalog()` when active, else `table_cache`).
+    #[must_use]
+    pub fn session_table_columns(
+        &self,
+        session: Option<&Session>,
+        db: &str,
+        table: &str,
+    ) -> Option<Vec<String>> {
+        if let Some(pcat) = session.and_then(Session::pending_catalog) {
+            let tbl = pcat.databases.get(db)?.tables.get(table)?;
+            return Some(
+                tbl.columns
+                    .iter()
+                    .filter(|c| !c.hidden && !c.is_generated())
+                    .map(|c| c.name.clone())
+                    .collect(),
+            );
+        }
+        let tbl = self.get_table(db, table).ok()?;
+        Some(
+            tbl.columns
+                .iter()
+                .filter(|c| !c.hidden && !c.is_generated())
+                .map(|c| c.name.clone())
+                .collect(),
+        )
+    }
+
+    fn get_table_write_meta(
+        &self,
+        db: &str,
+        tbl: &TableDef,
+        has_pending_catalog: bool,
+    ) -> Result<Arc<CachedTableWriteMeta>, HpqlError> {
+        if !has_pending_catalog {
+            let seq_before = self.quiescent_seq()?;
+            if let Ok(cache) = self.write_meta_cache.read()
+                && let Some((cached_seq, meta)) =
+                    cache.get(db).and_then(|tables| tables.get(&tbl.name))
+                && *cached_seq == seq_before
+            {
+                return Ok(Arc::clone(meta));
+            }
+            let meta = Arc::new(CachedTableWriteMeta {
+                data_table: Self::data_table_name(db, &tbl.name),
+                resolved_indexes: Self::resolve_positional_indexes(db, tbl)?,
+                resolved_fts: fts::resolve_fulltext_indexes(db, tbl)?,
+            });
+            if seq_before & 1 == 0
+                && self.schema_commit_seq.load(Ordering::Acquire) == seq_before
+                && let Ok(mut cache) = self.write_meta_cache.write()
+                && self.schema_commit_seq.load(Ordering::Acquire) == seq_before
+            {
+                cache
+                    .entry(db.into())
+                    .or_default()
+                    .insert(tbl.name.clone(), (seq_before, Arc::clone(&meta)));
+            }
+            return Ok(meta);
+        }
+        Ok(Arc::new(CachedTableWriteMeta {
+            data_table: Self::data_table_name(db, &tbl.name),
+            resolved_indexes: Self::resolve_positional_indexes(db, tbl)?,
+            resolved_fts: fts::resolve_fulltext_indexes(db, tbl)?,
+        }))
+    }
+
     fn invalidate_table_cache(&self, db: &str, table: Option<&str>) {
         if let Ok(mut cache) = self.table_cache.write() {
+            match table {
+                Some(t) => {
+                    if let Some(tables) = cache.get_mut(db) {
+                        tables.remove(t);
+                    }
+                }
+                None => {
+                    cache.remove(db);
+                }
+            }
+        }
+        if let Ok(mut cache) = self.write_meta_cache.write() {
             match table {
                 Some(t) => {
                     if let Some(tables) = cache.get_mut(db) {
@@ -3943,6 +4078,9 @@ impl Engine {
 
     fn invalidate_all_table_cache(&self) {
         if let Ok(mut cache) = self.table_cache.write() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.write_meta_cache.write() {
             cache.clear();
         }
     }
@@ -3977,11 +4115,27 @@ impl Engine {
     }
 
     fn rebuild_vector_indexes(&self) -> Result<(), HpqlError> {
-        let cat = self
-            .catalog
-            .read()
-            .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?
-            .clone();
+        let cat = {
+            let guard = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let has_any = guard.databases.values().any(|db_meta| {
+                db_meta
+                    .tables
+                    .values()
+                    .any(|tbl_def| !tbl_def.vector_indexes.is_empty())
+            });
+            if !has_any {
+                drop(guard);
+                self.vectors
+                    .write()
+                    .map_err(|_| HpqlError::Storage("vector map lock poisoned".to_owned()))?
+                    .clear();
+                return Ok(());
+            }
+            guard.clone()
+        };
 
         let mut rebuilt = VectorIndexMap::new();
         let now = now_micros();
@@ -7112,75 +7266,76 @@ impl Engine {
                 }
             }
             {
-                let mut unsorted: Vec<&mut FlatKvTable> = Vec::new();
+                #[derive(Clone, Copy)]
+                enum ArenaSlot {
+                    Data(usize),
+                    Idx(usize, usize),
+                    Unique(usize, usize),
+                    Fts(usize, usize),
+                }
+                let mut unsorted: Vec<(ArenaSlot, FlatKvTable)> = Vec::new();
                 let mut total_unsorted_entries = 0usize;
-                for tb in &mut batch.tables {
+                for (tb_idx, tb) in batch.tables.iter_mut().enumerate() {
                     if tb.row_count == 0 || tb.use_fallback {
                         continue;
                     }
                     if !tb.data_pairs.is_strictly_sorted() {
                         total_unsorted_entries += tb.data_pairs.len();
-                        unsorted.push(&mut tb.data_pairs);
+                        unsorted.push((ArenaSlot::Data(tb_idx), std::mem::take(&mut tb.data_pairs)));
                     }
-                    for ((idx, pairs), uq) in tb
+                    for (idx_pos, ((idx, pairs), uq)) in tb
                         .resolved_indexes
                         .iter()
                         .zip(tb.idx_pairs.iter_mut())
                         .zip(tb.unique_prefixes.iter_mut())
+                        .enumerate()
                     {
                         if !pairs.is_sorted() {
                             total_unsorted_entries += pairs.len();
-                            unsorted.push(pairs);
+                            unsorted.push((
+                                ArenaSlot::Idx(tb_idx, idx_pos),
+                                std::mem::take(pairs),
+                            ));
                         }
                         if idx.unique && !idx.all_cols_non_null && !uq.is_strictly_sorted() {
                             total_unsorted_entries += uq.len();
-                            unsorted.push(uq);
+                            unsorted.push((
+                                ArenaSlot::Unique(tb_idx, idx_pos),
+                                std::mem::take(uq),
+                            ));
                         }
                     }
-                    for pairs in &mut tb.fts_pairs {
+                    for (f_pos, pairs) in tb.fts_pairs.iter_mut().enumerate() {
                         if !pairs.is_sorted() {
                             total_unsorted_entries += pairs.len();
-                            unsorted.push(pairs);
+                            unsorted.push((ArenaSlot::Fts(tb_idx, f_pos), std::mem::take(pairs)));
                         }
                     }
                 }
-                let sort_workers = if unsorted.len() >= 2 && total_unsorted_entries >= 4_096 {
-                    std::thread::available_parallelism()
-                        .map_or(1, std::num::NonZeroUsize::get)
-                        .min(8)
-                        .min(unsorted.len())
-                } else {
-                    1
-                };
-                if sort_workers > 1 {
-                    // Ascending by len so `.pop()` dispatches the largest arenas first (LPT).
-                    unsorted.sort_by_key(|a| a.len());
-                    let queue = Mutex::new(unsorted);
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(sort_workers);
-                        for _ in 0..sort_workers {
-                            handles.push(scope.spawn(|| {
-                                loop {
-                                    let next = {
-                                        let Ok(mut guard) = queue.lock() else {
-                                            break;
-                                        };
-                                        guard.pop()
-                                    };
-                                    let Some(arena) = next else {
-                                        break;
-                                    };
-                                    arena.sort_by_key();
-                                }
-                            }));
-                        }
-                        for h in handles {
-                            let _ = h.join();
-                        }
-                    });
-                } else {
-                    for arena in unsorted {
+                let sorted_arenas = if unsorted.len() >= 2
+                    && total_unsorted_entries >= 4_096
+                    && hpql_storage::work_pool::max_parallelism() > 1
+                {
+                    // Descending by len so the persistent pool sorts largest arenas first (LPT).
+                    unsorted.sort_by_key(|(_, a)| std::cmp::Reverse(a.len()));
+                    hpql_storage::work_pool::map_parallel(unsorted, |(slot, mut arena)| {
                         arena.sort_by_key();
+                        (slot, arena)
+                    })
+                } else {
+                    for (_, arena) in &mut unsorted {
+                        arena.sort_by_key();
+                    }
+                    unsorted
+                };
+                for (slot, arena) in sorted_arenas {
+                    match slot {
+                        ArenaSlot::Data(tb_idx) => batch.tables[tb_idx].data_pairs = arena,
+                        ArenaSlot::Idx(tb_idx, i) => batch.tables[tb_idx].idx_pairs[i] = arena,
+                        ArenaSlot::Unique(tb_idx, i) => {
+                            batch.tables[tb_idx].unique_prefixes[i] = arena;
+                        }
+                        ArenaSlot::Fts(tb_idx, i) => batch.tables[tb_idx].fts_pairs[i] = arena,
                     }
                 }
             }
@@ -7267,10 +7422,11 @@ impl Engine {
                         });
                     if !strictly_above_existing {
                         for i in 0..tb.data_pairs.len() {
-                            if existing
-                                .get(&tb.data_table, tb.data_pairs.key(i))?
-                                .is_some()
-                            {
+                            if existing.get_with(
+                                &tb.data_table,
+                                tb.data_pairs.key(i),
+                                &mut |_| Ok(()),
+                            )? {
                                 return Err(HpqlError::Storage(format!(
                                     "unique or primary key conflict on table `{}`",
                                     tb.tbl.name
@@ -7379,7 +7535,9 @@ impl Engine {
                                     } else {
                                         filter.test_and_set(pk)
                                     };
-                                    if needs_check && existing.get(&tb.data_table, pk)?.is_some() {
+                                    if needs_check
+                                        && existing.get_with(&tb.data_table, pk, &mut |_| Ok(()))?
+                                    {
                                         return Err(HpqlError::Storage(format!(
                                             "unique or primary key conflict on table `{}`",
                                             tb.tbl.name
@@ -7535,24 +7693,32 @@ impl Engine {
             drop(view);
 
             if !active_indices.is_empty() {
-                let mut refs: Vec<(&str, &FlatKvTable)> = Vec::new();
+                // Move sorted arenas into `bulk_put_flat_sorted` so `build_segment_streaming`
+                // uses the bounded persistent worker pool AND drops each table's arena right
+                // after streaming its blocks to disk.
+                let mut owned_tables: Vec<(String, FlatKvTable)> = Vec::new();
                 for &tb_idx in &active_indices {
-                    let tb = &batch.tables[tb_idx];
-                    refs.push((tb.data_table.as_str(), &tb.data_pairs));
-                    for (idx, pairs) in tb.resolved_indexes.iter().zip(&tb.idx_pairs) {
-                        if !pairs.is_empty() {
-                            refs.push((idx.table.as_str(), pairs));
+                    let tb = &mut batch.tables[tb_idx];
+                    let dp = std::mem::take(&mut tb.data_pairs);
+                    if !dp.is_empty() {
+                        owned_tables.push((tb.data_table.clone(), dp));
+                    }
+                    for (idx, pairs) in tb.resolved_indexes.iter().zip(tb.idx_pairs.iter_mut()) {
+                        let p = std::mem::take(pairs);
+                        if !p.is_empty() {
+                            owned_tables.push((idx.table.clone(), p));
                         }
                     }
-                    for (fidx, pairs) in tb.resolved_fts.iter().zip(&tb.fts_pairs) {
-                        if !pairs.is_empty() {
-                            refs.push((fidx.table.as_str(), pairs));
+                    for (fidx, pairs) in tb.resolved_fts.iter().zip(tb.fts_pairs.iter_mut()) {
+                        let p = std::mem::take(pairs);
+                        if !p.is_empty() {
+                            owned_tables.push((fidx.table.clone(), p));
                         }
                     }
                 }
                 {
                     let _pub = self.publication.write().map_err(vector::poisoned)?;
-                    self.storage.bulk_put_flat_sorted_ref(&refs)?;
+                    self.storage.bulk_put_flat_sorted(owned_tables)?;
                     self.bump_write_generation();
                     if let Ok(mut scopes) = self.scopes.lock() {
                         scopes.invalidate_all();
@@ -7571,24 +7737,18 @@ impl Engine {
                 } else {
                     self.advance_sequences_after_bulk(&sequence_advances)?;
                 }
-                // Clear active arenas while retaining backing capacity for tables still being
-                // streamed, and immediately drop arenas for finished or idle tables so
+                // Drop buffers & release Bloom tracker state for finished or idle tables so
                 // multi-table imports never retain O(tables * chunk_bytes) dead capacity.
                 let mut was_active = vec![false; batch.tables.len()];
                 for &tb_idx in &active_indices {
                     was_active[tb_idx] = true;
-                    let tb = &mut batch.tables[tb_idx];
-                    tb.data_pairs.clear();
-                    for p in &mut tb.idx_pairs {
-                        p.clear();
-                    }
-                    for p in &mut tb.fts_pairs {
-                        p.clear();
-                    }
                 }
                 let mut idx = 0usize;
                 batch.tables.retain(|tb| {
                     let keep = was_active[idx] && !tb.finished;
+                    if !keep && tb.finished {
+                        tracker.release_table(db, &tb.table_name);
+                    }
                     idx += 1;
                     keep
                 });
@@ -7711,10 +7871,8 @@ impl Engine {
         Ok(total_rows)
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity, clippy::too_many_arguments)]
-    fn encode_sorted_chunk(
-        &self,
-        db: &str,
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn encode_sorted_chunk_static(
         tbl: &TableDef,
         pk_indices: &[usize],
         resolved_indexes: &[ResolvedPositionalIndex],
@@ -7774,14 +7932,11 @@ impl Engine {
             if !prevalidated_non_auto {
                 Self::normalize_positional_row(tbl, &mut vals)?;
             }
-            self.coerce_positional_row_with_skip(
-                db,
+            Self::coerce_positional_row_no_seq(
                 tbl,
                 pk_indices,
                 &mut vals,
                 &mut max_auto_pk,
-                None,
-                false,
                 prevalidated_non_auto,
             )?;
             pk_buf.clear();
@@ -7862,9 +8017,7 @@ impl Engine {
             }
             has
         };
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(8);
+        let workers = hpql_storage::work_pool::max_parallelism();
 
         let (mut data_pairs, idx_pairs, fts_pairs, unique_prefixes, max_auto_pk) =
             if !table_has_existing && count >= 1_024 && workers > 1 {
@@ -7879,30 +8032,25 @@ impl Engine {
                 chunks.reverse();
                 drop(rows);
 
-                let idx_ref = &resolved_indexes;
-                let fts_ref = &resolved_fts;
-                let pk_ref = &pk_indices;
-                let part_results = std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(chunks.len());
-                    for chunk in chunks {
-                        handles.push(scope.spawn(move || {
-                            self.encode_sorted_chunk(
-                                db,
-                                tbl,
-                                pk_ref,
-                                idx_ref,
-                                fts_ref,
-                                chunk,
-                                prevalidated,
-                            )
-                        }));
-                    }
-                    let mut parts = Vec::with_capacity(handles.len());
-                    for h in handles {
-                        parts.push(h.join().expect("encode worker panic")?);
-                    }
-                    Ok::<_, HpqlError>(parts)
-                })?;
+                let tbl_arc = Arc::new(tbl.clone());
+                let pk_arc: Arc<[usize]> = pk_indices.clone().into();
+                let idx_arc: Arc<[ResolvedPositionalIndex]> = resolved_indexes.clone().into();
+                let fts_arc: Arc<[fts::ResolvedFulltextIndex]> = resolved_fts.clone().into();
+                let part_results_raw =
+                    hpql_storage::work_pool::map_parallel(chunks, move |chunk| {
+                        Self::encode_sorted_chunk_static(
+                            &tbl_arc,
+                            &pk_arc,
+                            &idx_arc,
+                            &fts_arc,
+                            chunk,
+                            prevalidated,
+                        )
+                    });
+                let mut part_results = Vec::with_capacity(part_results_raw.len());
+                for r in part_results_raw {
+                    part_results.push(r?);
+                }
 
                 let mut iter = part_results.into_iter();
                 let (
@@ -7912,7 +8060,32 @@ impl Engine {
                     mut unique_prefixes,
                     mut max_auto_pk,
                 ) = iter.next().expect("non-empty chunks");
-                for (dp, ip, fp, uq, mpk) in iter {
+                let rest: Vec<_> = iter.collect();
+                if !rest.is_empty() {
+                    data_pairs.reserve(
+                        rest.iter().map(|p| p.0.len()).sum(),
+                        rest.iter().map(|p| p.0.raw_bytes_len()).sum(),
+                    );
+                    for (i, dst) in idx_pairs.iter_mut().enumerate() {
+                        dst.reserve(
+                            rest.iter().map(|p| p.1[i].len()).sum(),
+                            rest.iter().map(|p| p.1[i].raw_bytes_len()).sum(),
+                        );
+                    }
+                    for (i, dst) in fts_pairs.iter_mut().enumerate() {
+                        dst.reserve(
+                            rest.iter().map(|p| p.2[i].len()).sum(),
+                            rest.iter().map(|p| p.2[i].raw_bytes_len()).sum(),
+                        );
+                    }
+                    for (i, dst) in unique_prefixes.iter_mut().enumerate() {
+                        dst.reserve(
+                            rest.iter().map(|p| p.3[i].len()).sum(),
+                            rest.iter().map(|p| p.3[i].raw_bytes_len()).sum(),
+                        );
+                    }
+                }
+                for (dp, ip, fp, uq, mpk) in rest {
                     data_pairs.append_from(&dp)?;
                     for (dst, src) in idx_pairs.iter_mut().zip(&ip) {
                         dst.append_from(src)?;
@@ -7937,8 +8110,7 @@ impl Engine {
             } else if !table_has_existing {
                 let prevalidated =
                     StreamingBulkBatch::preassign_auto_sequences(self, db, tbl, &mut rows)?;
-                self.encode_sorted_chunk(
-                    db,
+                Self::encode_sorted_chunk_static(
                     tbl,
                     &pk_indices,
                     &resolved_indexes,
@@ -7992,7 +8164,7 @@ impl Engine {
                     )?;
                     pk_buf.clear();
                     Self::encode_pk_from_positional_into(tbl, &pk_indices, &vals, &mut pk_buf);
-                    if existing.get(&data_table, &pk_buf)?.is_some() {
+                    if existing.get_with(&data_table, &pk_buf, &mut |_| Ok(()))? {
                         return Err(HpqlError::Storage(format!(
                             "unique or primary key conflict on table `{}`",
                             tbl.name
@@ -8092,45 +8264,48 @@ impl Engine {
             Ok((idx.table, pairs))
         };
 
-        // Sort data, secondary indexes, and fulltext posting tables in parallel across CPU cores!
+        // Sort data, secondary indexes, and fulltext posting tables in parallel on the
+        // bounded persistent worker pool!
         let mut out = Vec::with_capacity(1 + resolved_indexes.len() + resolved_fts.len());
-        if count >= 4_096 {
-            std::thread::scope(|scope| -> Result<(), HpqlError> {
-                let data_handle =
-                    scope.spawn(move || -> Result<(String, FlatKvTable), HpqlError> {
-                        if !data_pairs.is_strictly_sorted() {
-                            data_pairs.sort_by_key();
-                            if data_pairs.has_duplicate_keys() {
-                                return Err(HpqlError::Storage(
-                                    "unique or primary key conflict on bulk load".into(),
-                                ));
-                            }
+        if count >= 4_096 && hpql_storage::work_pool::max_parallelism() > 1 {
+            enum SortJob {
+                Data(String, FlatKvTable),
+                Index(ResolvedPositionalIndex, FlatKvTable, FlatKvTable),
+                Fts(String, FlatKvTable),
+            }
+            let mut jobs = Vec::with_capacity(1 + resolved_indexes.len() + resolved_fts.len());
+            jobs.push(SortJob::Data(data_table, data_pairs));
+            for ((idx, pairs), uq) in resolved_indexes
+                .into_iter()
+                .zip(idx_pairs)
+                .zip(unique_prefixes)
+            {
+                jobs.push(SortJob::Index(idx, pairs, uq));
+            }
+            for (fidx, pairs) in resolved_fts.into_iter().zip(fts_pairs) {
+                jobs.push(SortJob::Fts(fidx.table, pairs));
+            }
+            let results = hpql_storage::work_pool::map_parallel(jobs, move |job| match job {
+                SortJob::Data(dt, mut dp) => {
+                    if !dp.is_strictly_sorted() {
+                        dp.sort_by_key();
+                        if dp.has_duplicate_keys() {
+                            return Err(HpqlError::Storage(
+                                "unique or primary key conflict on bulk load".into(),
+                            ));
                         }
-                        Ok((data_table, data_pairs))
-                    });
-                let mut idx_handles =
-                    Vec::with_capacity(resolved_indexes.len() + resolved_fts.len());
-                for ((idx, pairs), uq) in resolved_indexes
-                    .into_iter()
-                    .zip(idx_pairs)
-                    .zip(unique_prefixes)
-                {
-                    idx_handles.push(scope.spawn(move || sort_unique_index(idx, pairs, uq)));
+                    }
+                    Ok((dt, dp))
                 }
-                for (fidx, mut pairs) in resolved_fts.into_iter().zip(fts_pairs) {
-                    idx_handles.push(scope.spawn(
-                        move || -> Result<(String, FlatKvTable), HpqlError> {
-                            pairs.sort_by_key();
-                            Ok((fidx.table, pairs))
-                        },
-                    ));
+                SortJob::Index(idx, pairs, uq) => sort_unique_index(idx, pairs, uq),
+                SortJob::Fts(ft, mut pairs) => {
+                    pairs.sort_by_key();
+                    Ok((ft, pairs))
                 }
-                out.push(data_handle.join().expect("sort worker panic")?);
-                for h in idx_handles {
-                    out.push(h.join().expect("sort worker panic")?);
-                }
-                Ok(())
-            })?;
+            });
+            for r in results {
+                out.push(r?);
+            }
         } else {
             if !data_pairs.is_strictly_sorted() {
                 data_pairs.sort_by_key();
@@ -8169,7 +8344,9 @@ impl Engine {
                 if filter.had_prior_chunks {
                     for i in 0..dp.len() {
                         let pk = dp.key(i);
-                        if filter.test_and_set(pk) && existing.get(dt_name, pk)?.is_some() {
+                        if filter.test_and_set(pk)
+                            && existing.get_with(dt_name, pk, &mut |_| Ok(()))?
+                        {
                             return Err(HpqlError::Storage(format!(
                                 "unique or primary key conflict on table `{}`",
                                 tbl.name
@@ -8528,6 +8705,69 @@ impl Engine {
         )
     }
 
+    /// Variant of [`Self::coerce_positional_row_with_skip`] for worker threads after
+    /// `preassign_auto_sequences` has already allocated all `AUTO_INCREMENT` IDs.
+    fn coerce_positional_row_no_seq(
+        tbl: &TableDef,
+        pk_indices: &[usize],
+        vals: &mut [Value],
+        max_auto_pk: &mut Option<i64>,
+        skip_non_auto_coercion: bool,
+    ) -> Result<(), HpqlError> {
+        if !skip_non_auto_coercion {
+            for (i, col) in tbl.columns.iter().enumerate() {
+                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
+                    continue;
+                }
+                let v = &vals[i];
+                if (col.nullable && matches!(v, Value::Null))
+                    || (fast_read::value_matches_col_type(v, &col.col_type)
+                        && !matches!(
+                            col.col_type,
+                            ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                        ))
+                {
+                    continue;
+                }
+                let raw = std::mem::replace(&mut vals[i], Value::Null);
+                vals[i] = coerce_value(raw, &col.col_type, col.nullable, &col.name)?;
+            }
+        }
+        for (i, col) in tbl.columns.iter().enumerate() {
+            if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {
+                continue;
+            }
+            let raw = std::mem::replace(&mut vals[i], Value::Null);
+            vals[i] = if matches!(raw, Value::Null) && col.col_type == ColumnType::Uuid7 {
+                Value::Uuid(Uuid::now_v7())
+            } else {
+                let coerced = if fast_read::value_matches_col_type(&raw, &col.col_type)
+                    && !matches!(
+                        col.col_type,
+                        ColumnType::Str { max_len: Some(_) } | ColumnType::Decimal { .. }
+                    ) {
+                    raw
+                } else {
+                    coerce_value(raw, &col.col_type, col.nullable, &col.name)?
+                };
+                if col.auto_increment {
+                    let n = match &coerced {
+                        Value::I64(n) => *n,
+                        Value::I32(n) => i64::from(*n),
+                        _ => {
+                            return Err(HpqlError::Storage(
+                                "AUTO_INCREMENT requires an integer".into(),
+                            ));
+                        }
+                    };
+                    *max_auto_pk = Some(max_auto_pk.map_or(n, |cur| cur.max(n)));
+                }
+                coerced
+            };
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn coerce_positional_row_with_skip(
         &self,
@@ -8619,9 +8859,10 @@ impl Engine {
     ) -> Result<(usize, Option<i64>), HpqlError> {
         let expected_cols = tbl.columns.len();
         let count = rows.len();
-        let data_table = Self::data_table_name(db, &tbl.name);
-        let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
-        let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
+        let meta = self.get_table_write_meta(db, tbl, tx.pending_catalog.is_some())?;
+        let data_table = &meta.data_table;
+        let resolved_indexes = &meta.resolved_indexes;
+        let resolved_fts = &meta.resolved_fts;
         let id_col_idx = if tbl.without_rowid {
             None
         } else if let Some(h) = tbl.hidden_rowid_col_index() {
@@ -8633,32 +8874,54 @@ impl Engine {
         };
         let mut reported_id: Option<i64> = None;
 
-        let mut seen_pks: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::with_capacity(count);
-        let mut seen_unique: Vec<std::collections::HashSet<Vec<u8>>> = resolved_indexes
+        // Compact arena-backed hash sets for in-batch PK / UNIQUE dedup (zero per-row Vec<u8>!).
+        let mut pk_arena = compact::StringArena::new();
+        let mut pk_entries: Vec<(compact::CompactStr, u64)> = Vec::with_capacity(count);
+        let mut pk_table = compact::SaltedHashTable::with_capacity(count);
+        let mut seen_unique: Vec<(
+            compact::StringArena,
+            Vec<(compact::CompactStr, u64)>,
+            compact::SaltedHashTable,
+        )> = resolved_indexes
             .iter()
             .map(|idx| {
                 if idx.unique {
-                    std::collections::HashSet::with_capacity(count)
+                    (
+                        compact::StringArena::new(),
+                        Vec::with_capacity(count),
+                        compact::SaltedHashTable::with_capacity(count),
+                    )
                 } else {
-                    std::collections::HashSet::new()
+                    (
+                        compact::StringArena::new(),
+                        Vec::new(),
+                        compact::SaltedHashTable::with_capacity(0),
+                    )
                 }
             })
             .collect();
-        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(count);
-        let mut idx_ops: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> = resolved_indexes
+
+        let mut data_flat =
+            hpql_storage::FlatChangeBatch::with_capacity(count, count.saturating_mul(128));
+        let mut idx_flats: Vec<hpql_storage::FlatChangeBatch> = resolved_indexes
             .iter()
-            .map(|_| Vec::with_capacity(count))
+            .map(|_| hpql_storage::FlatChangeBatch::with_capacity(count, count.saturating_mul(40)))
             .collect();
-        let mut fts_ops: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> = resolved_fts
+        let mut fts_flats: Vec<hpql_storage::FlatChangeBatch> = resolved_fts
             .iter()
-            .map(|_| Vec::with_capacity(count.saturating_mul(6)))
+            .map(|_| {
+                hpql_storage::FlatChangeBatch::with_capacity(
+                    count.saturating_mul(6),
+                    count.saturating_mul(120),
+                )
+            })
             .collect();
         let mut max_auto_pk: Option<i64> = None;
         let mut fts_scratch = fts::FtsDocScratch::default();
+        let mut pk_bytes = Vec::with_capacity(pk_indices.len() * 16);
+        let mut prefix = Vec::with_capacity(64);
         let mut val_buf = Vec::with_capacity(256);
 
-        let mut pks_to_lock: Vec<Vec<u8>> = Vec::with_capacity(count);
         for mut vals in rows {
             Self::normalize_positional_row(tbl, &mut vals)?;
             charge(0, expected_cols)?;
@@ -8682,16 +8945,26 @@ impl Engine {
                 }
             }
 
-            let mut pk_bytes = Vec::with_capacity(pk_indices.len() * 16);
+            pk_bytes.clear();
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_bytes);
-            if !seen_pks.insert(pk_bytes.clone()) || tx.data.get(&data_table, &pk_bytes)?.is_some()
+            let pk_hash = compact::hash_bytes_salted(&pk_bytes);
+            let dup_pk = pk_table
+                .find(pk_hash, |i| pk_entries[i].0.eq_bytes(&pk_bytes, &pk_arena))
+                .is_some();
+            if dup_pk
+                || tx
+                    .data
+                    .get_with(data_table, &pk_bytes, &mut |_| Ok(()))?
             {
                 return Err(HpqlError::Storage(format!(
                     "unique or primary key conflict on table `{}`",
                     tbl.name
                 )));
             }
-            pks_to_lock.push(pk_bytes.clone());
+            let pk_cs = pk_arena.intern(&pk_bytes);
+            let pk_ei = pk_entries.len();
+            pk_entries.push((pk_cs, pk_hash));
+            pk_table.insert_unique(pk_hash, pk_ei, |i| pk_entries[i].1);
 
             for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
                 if let Some(preds) = &idx.where_preds
@@ -8699,21 +8972,28 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut prefix = Vec::with_capacity(32 + pk_bytes.len());
+                prefix.clear();
                 let has_null = idx.encode_prefix_from_slice(&vals, &mut prefix)?;
-                if idx.unique
-                    && !has_null
-                    && (!seen_unique[idx_pos].insert(prefix.clone())
-                        || tx.data.unique_prefix_exists(&idx.table, &prefix)?)
-                {
-                    return Err(HpqlError::Storage(format!(
-                        "unique or primary key conflict on table `{}`",
-                        tbl.name
-                    )));
+                if idx.unique && !has_null {
+                    let (u_arena, u_entries, u_table) = &mut seen_unique[idx_pos];
+                    let uh = compact::hash_bytes_salted(&prefix);
+                    let dup_u = u_table
+                        .find(uh, |i| u_entries[i].0.eq_bytes(&prefix, u_arena))
+                        .is_some();
+                    if dup_u || tx.data.unique_prefix_exists(&idx.table, &prefix)? {
+                        return Err(HpqlError::Storage(format!(
+                            "unique or primary key conflict on table `{}`",
+                            tbl.name
+                        )));
+                    }
+                    let ucs = u_arena.intern(&prefix);
+                    let uei = u_entries.len();
+                    u_entries.push((ucs, uh));
+                    u_table.insert_unique(uh, uei, |i| u_entries[i].1);
                 }
                 prefix.extend_from_slice(&pk_bytes);
-                let val = if idx.include_cols.is_empty() {
-                    pk_bytes.clone()
+                if idx.include_cols.is_empty() {
+                    idx_flats[idx_pos].push_put(&prefix, &pk_bytes)?;
                 } else {
                     row_codec::encode_covering_index_value_into(
                         &pk_bytes,
@@ -8721,29 +9001,37 @@ impl Engine {
                         &idx.include_cols,
                         &mut val_buf,
                     )?;
-                    val_buf.clone()
-                };
-                idx_ops[idx_pos].push((prefix, Some(val)));
+                    idx_flats[idx_pos].push_put(&prefix, &val_buf)?;
+                }
             }
 
             if !resolved_fts.is_empty() && pk_indices.len() == 1 {
                 let pk_val = &vals[pk_indices[0]];
                 for (f_pos, fidx) in resolved_fts.iter().enumerate() {
-                    fts_scratch.extract_into_ops(fidx, &vals, pk_val, &mut fts_ops[f_pos]);
+                    fts_scratch.extract_into_flat_changes(
+                        fidx,
+                        &vals,
+                        pk_val,
+                        &mut fts_flats[f_pos],
+                    )?;
                 }
             }
 
             row_codec::encode_indexed_values_into(&vals, &mut val_buf)?;
-            data_ops.push((pk_bytes, Some(val_buf.clone())));
+            data_flat.push_put(&pk_bytes, &val_buf)?;
         }
 
-        tx.lock_batch(db, &tbl.name, &pks_to_lock)?;
-        tx.data.stage_table(data_table, data_ops)?;
-        for (idx, ops) in resolved_indexes.into_iter().zip(idx_ops) {
-            tx.data.stage_table(idx.table, ops)?;
+        tx.lock_flat(db, &tbl.name, &data_flat)?;
+        tx.data.stage_table_flat(data_table.clone(), data_flat)?;
+        for (idx, flat) in resolved_indexes.iter().zip(idx_flats) {
+            if !flat.is_empty() {
+                tx.data.stage_table_flat(idx.table.clone(), flat)?;
+            }
         }
-        for (fidx, ops) in resolved_fts.into_iter().zip(fts_ops) {
-            tx.data.stage_table(fidx.table, ops)?;
+        for (fidx, flat) in resolved_fts.iter().zip(fts_flats) {
+            if !flat.is_empty() {
+                tx.data.stage_table_flat(fidx.table.clone(), flat)?;
+            }
         }
         if let Some(max_id) = max_auto_pk {
             if sqlite_mode {
@@ -9109,10 +9397,12 @@ impl Engine {
         table: &TableDef,
         pk_bytes: &[u8],
     ) -> Result<Option<RowMap>, HpqlError> {
-        let Some(raw) = view.get(&Self::data_table_name(db, &table.name), pk_bytes)? else {
-            return Ok(None);
-        };
-        decode_row_for_table(table, &raw).map(Some)
+        let mut decoded = None;
+        let _ = view.get_with(&Self::data_table_name(db, &table.name), pk_bytes, &mut |raw| {
+            decoded = Some(decode_row_for_table(table, raw)?);
+            Ok(())
+        })?;
+        Ok(decoded)
     }
 
     fn fetch_row_by_pk_bytes(
@@ -9135,6 +9425,26 @@ impl Engine {
             return false;
         };
         matches!(row.get(ttl_col), Some(Value::Timestamp(ts)) if *ts < now)
+    }
+
+    #[inline]
+    fn ttl_col_idx(table: &TableDef) -> Option<usize> {
+        table
+            .ttl_column
+            .as_deref()
+            .and_then(|c| table.resolve_column_index(c))
+    }
+
+    #[inline]
+    fn is_expired_indexed(
+        iv: &row_codec::IndexedRowView<'_>,
+        ttl_col_idx: Option<usize>,
+        now: i64,
+    ) -> bool {
+        let Some(idx) = ttl_col_idx else {
+            return false;
+        };
+        matches!(iv.col_ref(idx), Ok(row_codec::ValueRef::Timestamp(ts)) if ts < now)
     }
 
     fn index_column_orders(tbl: &TableDef, index_name: &str) -> Vec<SortOrder> {
@@ -10435,8 +10745,27 @@ impl Engine {
                 let parent_pk = Self::pk_col(&parent_tbl)?;
                 let exists = if !parent_tbl.is_composite_pk() && parent_pk.name == fk.target_column
                 {
-                    Self::fetch_row_by_pk_bytes(view, db, &parent_tbl, &encode_key_value(val))?
-                        .is_some()
+                    let pk_bytes = encode_key_value(val);
+                    let ttl_idx = Self::ttl_col_idx(&parent_tbl);
+                    let data_tbl = Self::data_table_name(db, &parent_tbl.name);
+                    if ttl_idx.is_none() {
+                        view.get_with(&data_tbl, &pk_bytes, &mut |_| Ok(()))?
+                    } else {
+                        let now = now_micros();
+                        let mut live = false;
+                        let _ = view.get_with(&data_tbl, &pk_bytes, &mut |raw| {
+                            if !parent_tbl.has_virtual_generated_columns()
+                                && let Some(iv) = row_codec::IndexedRowView::parse(raw)
+                            {
+                                live = !Self::is_expired_indexed(&iv, ttl_idx, now);
+                            } else {
+                                let row = decode_row_for_table(&parent_tbl, raw)?;
+                                live = !Self::is_expired(&parent_tbl, &row, now);
+                            }
+                            Ok(())
+                        })?;
+                        live
+                    }
                 } else {
                     Self::scan_table_rows(view, db, &parent_tbl)?
                         .iter()
@@ -11079,8 +11408,8 @@ impl Engine {
         if let Some(rewritten) = resolve_order_ordinals(&tbl, &effective_q)? {
             effective_q = std::borrow::Cow::Owned(rewritten);
         }
-        if !q.joins.is_empty() {
-            let mut pruned = q.clone();
+        if q.joins.iter().any(|j| j.kind == JoinKind::Left) {
+            let mut pruned = effective_q.as_ref().clone();
             if self.eliminate_dead_left_joins(session, &mut pruned, ctes) {
                 effective_q = std::borrow::Cow::Owned(pruned);
             }
@@ -11298,6 +11627,14 @@ impl Engine {
         if !has_where_aliases && let Some(fspec) = scan::filtered_minmax_spec(q, &tbl, &plan) {
             return self.table_filtered_minmax(session, &tbl, q, &plan, outer_row, params, &fspec);
         }
+        if outer_row.is_none()
+            && ctes.is_empty()
+            && !has_where_aliases
+            && (!q.group_by.is_empty() || has_aggregates(&q.select))
+            && let Some(result) = self.try_exec_fast_group_by(session, &tbl, q, &plan, params)?
+        {
+            return Ok(result);
+        }
         if !has_where_aliases
             && let Some(lspec) = self.left_pk_join_stream_spec(session, &tbl, q, &plan, ctes)?
         {
@@ -11328,6 +11665,17 @@ impl Engine {
                 effective_scan,
                 ctes,
             );
+        }
+        if outer_row.is_none()
+            && ctes.is_empty()
+            && !has_where_aliases
+            && q.joins.len() == 1
+            && q.group_by.is_empty()
+            && !has_aggregates(&q.select)
+            && let Some(result) =
+                self.try_exec_fast_join(session, &tbl, q, &plan, effective_scan, need_cursor, params)?
+        {
+            return Ok(result);
         }
         let page = (!has_where_aliases)
             .then(|| scan::page_order(q, &tbl, &plan))
@@ -13671,13 +14019,30 @@ impl Engine {
 
         let mut out = Vec::with_capacity(left_rows.len());
         let mut sub_cache = subquery::SubqueryCache::default();
+        let right_qual_null_keys: Vec<String> = right_cols
+            .iter()
+            .map(|col_name| format!("{right_prefix}.{col_name}"))
+            .collect();
+        let mut qual_key_buf = String::with_capacity(right_prefix.len() + 32);
+        let merge_right_row = |lrow: &RowMap, rrow: &RowMap, buf: &mut String| -> RowMap {
+            let mut combined = lrow.clone();
+            for (col, val) in rrow {
+                buf.clear();
+                buf.push_str(right_prefix);
+                buf.push('.');
+                buf.push_str(col);
+                combined.insert(buf.clone(), val.clone());
+                combined.entry(col.clone()).or_insert_with(|| val.clone());
+            }
+            combined
+        };
         for lrow in left_rows {
-            let lv = resolve_col(left_col, Some(lrow));
+            let lv = crate::eval::resolve_col_ref(left_col, Some(lrow));
             let mut matched = false;
             if !matches!(lv, Value::Null) {
                 match &mut build_index {
                     BuildIndex::PerfectInt { kind, index } => {
-                        let probe_k = match (*kind, &lv) {
+                        let probe_k = match (*kind, lv) {
                             (BuildKeyKind::Int, Value::I32(n))
                             | (BuildKeyKind::Date, Value::Date(n)) => Some(i64::from(*n)),
                             (BuildKeyKind::Int, Value::I64(n))
@@ -13688,11 +14053,7 @@ impl Engine {
                             for ridx in index.matches(k) {
                                 let rrow = &right_rows[ridx];
                                 charge_join(lrow, rrow, right_prefix)?;
-                                let mut combined = lrow.clone();
-                                for (col, val) in rrow {
-                                    combined.insert(format!("{right_prefix}.{col}"), val.clone());
-                                    combined.entry(col.clone()).or_insert_with(|| val.clone());
-                                }
+                                let combined = merge_right_row(lrow, rrow, &mut qual_key_buf);
                                 if self.eval_join_on(
                                     session,
                                     &join.on,
@@ -13715,7 +14076,7 @@ impl Engine {
                         buckets,
                         runtime_filter,
                     } => {
-                        if let Value::Str(s) = &lv {
+                        if let Value::Str(s) = lv {
                             let bytes = s.as_bytes();
                             let pass_rf =
                                 runtime_filter.as_mut().is_none_or(|rf| rf.check_str(bytes));
@@ -13726,16 +14087,8 @@ impl Engine {
                                 {
                                     for rrow in &buckets[bidx] {
                                         charge_join(lrow, rrow, right_prefix)?;
-                                        let mut combined = lrow.clone();
-                                        for (col, val) in *rrow {
-                                            combined.insert(
-                                                format!("{right_prefix}.{col}"),
-                                                val.clone(),
-                                            );
-                                            combined
-                                                .entry(col.clone())
-                                                .or_insert_with(|| val.clone());
-                                        }
+                                        let combined =
+                                            merge_right_row(lrow, rrow, &mut qual_key_buf);
                                         if self.eval_join_on(
                                             session,
                                             &join.on,
@@ -13760,7 +14113,7 @@ impl Engine {
                     } => {
                         let pass_rf =
                             if let (Some(kind), Some(rf)) = (*int_kind, runtime_filter.as_mut()) {
-                                let probe_k = match (kind, &lv) {
+                                let probe_k = match (kind, lv) {
                                     (BuildKeyKind::Int, Value::I32(n))
                                     | (BuildKeyKind::Date, Value::Date(n)) => Some(i64::from(*n)),
                                     (BuildKeyKind::Int, Value::I64(n))
@@ -13772,15 +14125,11 @@ impl Engine {
                                 true
                             };
                         if pass_rf
-                            && let Some(bucket) = hash_map.get(&JoinHashKey(join::hash_key(&lv)))
+                            && let Some(bucket) = hash_map.get(&JoinHashKey(join::hash_key(lv)))
                         {
                             for rrow in bucket {
                                 charge_join(lrow, rrow, right_prefix)?;
-                                let mut combined = lrow.clone();
-                                for (k, v) in *rrow {
-                                    combined.insert(format!("{right_prefix}.{k}"), v.clone());
-                                    combined.entry(k.clone()).or_insert_with(|| v.clone());
-                                }
+                                let combined = merge_right_row(lrow, rrow, &mut qual_key_buf);
                                 if self.eval_join_on(
                                     session,
                                     &join.on,
@@ -13804,8 +14153,8 @@ impl Engine {
                     1,
                 )?;
                 let mut combined = lrow.clone();
-                for col_name in right_cols {
-                    combined.insert(format!("{right_prefix}.{col_name}"), Value::Null);
+                for qk in &right_qual_null_keys {
+                    combined.insert(qk.clone(), Value::Null);
                 }
                 out.push(combined);
             }
@@ -15070,8 +15419,10 @@ impl Engine {
                     )?;
                     (nr, aid)
                 };
-                if !tbl.triggers.is_empty()
-                    && self.fire_triggers(
+                let live_old = if tbl.triggers.is_empty() {
+                    current_old
+                } else {
+                    if self.fire_triggers(
                         session,
                         &tbl,
                         hpql_core::TriggerTiming::Before,
@@ -15082,28 +15433,30 @@ impl Engine {
                         Some(&new_row),
                         Some(&pk_bytes),
                     )? == trigger::TriggerOutcome::Ignore
-                {
-                    return Ok(false);
-                }
-                // Re-fetch live row AFTER BEFORE UPDATE triggers: never resurrect deleted rows
-                // and never diff indexes against stale pre-trigger column values.
-                let Some(live_old) =
-                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
-                else {
-                    return Ok(false);
-                };
-                if live_old != current_old {
-                    let mut rebased = live_old.clone();
-                    for col in &updated_cols {
-                        if let Some(v) = new_row.get(col) {
-                            rebased.insert(col.clone(), v.clone());
+                    {
+                        return Ok(false);
+                    }
+                    // Re-fetch live row AFTER BEFORE UPDATE triggers: never resurrect deleted rows
+                    // and never diff indexes against stale pre-trigger column values.
+                    let Some(live_old) =
+                        Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                    else {
+                        return Ok(false);
+                    };
+                    if live_old != current_old {
+                        let mut rebased = live_old.clone();
+                        for col in &updated_cols {
+                            if let Some(v) = new_row.get(col) {
+                                rebased.insert(col.clone(), v.clone());
+                            }
                         }
+                        if tbl.has_generated_columns() {
+                            materialize_generated_columns(&tbl, &mut rebased)?;
+                        }
+                        new_row = rebased;
                     }
-                    if tbl.has_generated_columns() {
-                        materialize_generated_columns(&tbl, &mut rebased)?;
-                    }
-                    new_row = rebased;
-                }
+                    live_old
+                };
                 if tbl.has_check_constraints() {
                     verify_check_constraints(&tbl, &new_row)?;
                 }
@@ -15534,28 +15887,62 @@ impl Engine {
             return Ok(None);
         }
 
-        // Resolve ONLY indexes and FTS indexes overlapping `SET` columns!
-        let affected_indexes: Vec<ResolvedPositionalIndex> =
-            Self::resolve_positional_indexes(&db, tbl)?
-                .into_iter()
-                .filter(|idx| Self::index_affected_by_cols(idx, &set_col_indices))
-                .collect();
-        let affected_fts: Vec<fts::ResolvedFulltextIndex> =
-            fts::resolve_fulltext_indexes(&db, tbl)?
-                .into_iter()
-                .filter(|fidx| fidx.cols.iter().any(|(c, _)| set_col_indices.contains(c)))
-                .collect();
+        // Resolve cached table write metadata and slice ONLY indexes/FTS overlapping `SET` columns!
+        let meta = self.get_table_write_meta(&db, tbl, session.has_pending_catalog())?;
+        let affected_idx_positions: Vec<usize> = meta
+            .resolved_indexes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, idx)| Self::index_affected_by_cols(idx, &set_col_indices).then_some(i))
+            .collect();
+        let affected_fts_positions: Vec<usize> = meta
+            .resolved_fts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, fidx)| {
+                fidx.cols
+                    .iter()
+                    .any(|(c, _)| set_col_indices.contains(c))
+                    .then_some(i)
+            })
+            .collect();
+        let no_index_or_fts =
+            affected_idx_positions.is_empty() && affected_fts_positions.is_empty();
+        // Pre-deduplicated final values per column in `set_col_indices` order for `patch_indexed_row_into`.
+        let set_final_vals: Vec<Value> = if no_index_or_fts {
+            set_col_indices
+                .iter()
+                .map(|&ci| {
+                    set_pairs
+                        .iter()
+                        .rev()
+                        .find(|(c, _)| *c == ci)
+                        .map_or(Value::Null, |(_, v)| v.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let data_table = Self::data_table_name(&db, &tbl.name);
-        let mut data_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut idx_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_indexes.len()];
-        let mut fts_ops = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); affected_fts.len()];
-        let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> =
-            affected_indexes.iter().map(|_| HashSet::new()).collect();
-        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> =
-            affected_indexes.iter().map(|_| Vec::new()).collect();
+        let data_table = &meta.data_table;
+        let mut data_flat = hpql_storage::FlatChangeBatch::with_capacity(1, 256);
+        let mut idx_flats: Vec<hpql_storage::FlatChangeBatch> = affected_idx_positions
+            .iter()
+            .map(|_| hpql_storage::FlatChangeBatch::with_capacity(2, 96))
+            .collect();
+        let mut fts_flats: Vec<hpql_storage::FlatChangeBatch> = affected_fts_positions
+            .iter()
+            .map(|_| hpql_storage::FlatChangeBatch::with_capacity(8, 192))
+            .collect();
+        let mut batch_unique_seen: Vec<HashSet<Vec<u8>>> = affected_idx_positions
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> = affected_idx_positions
+            .iter()
+            .map(|_| Vec::new())
+            .collect();
         let mut fts_scratch = fts::FtsDocScratch::default();
-        let mut pks_to_lock: Vec<Vec<u8>> = Vec::new();
         let mut val_buf: Vec<u8> = Vec::with_capacity(256);
         let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
         let mut new_key_buf: Vec<u8> = Vec::with_capacity(64);
@@ -15565,11 +15952,36 @@ impl Engine {
         {
             let view = session.view(self);
             let mut process_row = |pk_bytes: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
-                if let Some(iv) = row_codec::IndexedRowView::parse(raw)
-                    && !fast_read::eval_delete_preds_indexed(&preds, &iv)?
-                {
-                    return Ok(true);
+                if let Some(iv) = row_codec::IndexedRowView::parse(raw) {
+                    if !fast_read::eval_delete_preds_indexed(&preds, &iv)? {
+                        return Ok(true);
+                    }
+                    // Ultra-fast zero-decode patch path when no indexed or FTS column is modified:
+                    // checks ONLY modified columns and raw-copies every untouched string/blob column!
+                    if no_index_or_fts {
+                        let mut any_changed = false;
+                        for (&col_idx, new_v) in set_col_indices.iter().zip(&set_final_vals) {
+                            if iv.decode_col(col_idx)? != *new_v {
+                                any_changed = true;
+                                break;
+                            }
+                        }
+                        affected += 1;
+                        if !any_changed {
+                            return Ok(true);
+                        }
+                        row_codec::patch_indexed_row_into(
+                            &iv,
+                            tbl.columns.len(),
+                            &set_col_indices,
+                            &set_final_vals,
+                            &mut val_buf,
+                        )?;
+                        data_flat.push_put(pk_bytes, &val_buf)?;
+                        return Ok(true);
+                    }
                 }
+
                 let old_vals = decode_positional_for_table(tbl, raw)?;
                 if row_codec::IndexedRowView::parse(raw).is_none()
                     && !fast_read::eval_delete_preds_slice(&preds, &old_vals)?
@@ -15577,12 +15989,11 @@ impl Engine {
                     return Ok(true);
                 }
 
-                let mut new_vals = old_vals.clone();
                 let mut any_changed = false;
                 for (col_idx, new_v) in &set_pairs {
-                    if new_vals[*col_idx] != *new_v {
-                        new_vals[*col_idx] = new_v.clone();
+                    if old_vals[*col_idx] != *new_v {
                         any_changed = true;
+                        break;
                     }
                 }
                 affected += 1;
@@ -15590,7 +16001,13 @@ impl Engine {
                     return Ok(true);
                 }
 
-                for (i_pos, idx) in affected_indexes.iter().enumerate() {
+                let mut new_vals = old_vals.clone();
+                for (col_idx, new_v) in &set_pairs {
+                    new_vals[*col_idx] = new_v.clone();
+                }
+
+                for (i_pos, &meta_idx) in affected_idx_positions.iter().enumerate() {
+                    let idx = &meta.resolved_indexes[meta_idx];
                     let old_matched = idx.where_preds.as_deref().map_or(Ok(true), |wp| {
                         fast_read::eval_delete_preds_slice(wp, &old_vals)
                     })?;
@@ -15625,11 +16042,11 @@ impl Engine {
                     }
 
                     if old_matched && (!new_matched || old_key_buf != new_key_buf) {
-                        idx_ops[i_pos].push((old_key_buf.clone(), None));
+                        idx_flats[i_pos].push_delete(&old_key_buf)?;
                     }
                     if new_matched {
-                        let iv = if idx.include_cols.is_empty() {
-                            pk_bytes.to_vec()
+                        if idx.include_cols.is_empty() {
+                            idx_flats[i_pos].push_put(&new_key_buf, pk_bytes)?;
                         } else {
                             row_codec::encode_covering_index_value_into(
                                 pk_bytes,
@@ -15637,44 +16054,47 @@ impl Engine {
                                 &idx.include_cols,
                                 &mut cov_val_buf,
                             )?;
-                            cov_val_buf.clone()
-                        };
-                        idx_ops[i_pos].push((new_key_buf.clone(), Some(iv)));
+                            idx_flats[i_pos].push_put(&new_key_buf, &cov_val_buf)?;
+                        }
                     }
                 }
 
-                if !affected_fts.is_empty()
+                if !affected_fts_positions.is_empty()
                     && let Some(pk_val) = old_vals.get(pk_idx)
                 {
                     let mut old_texts: Vec<&str> = Vec::with_capacity(4);
-                    for (f_pos, fidx) in affected_fts.iter().enumerate() {
+                    for (f_pos, &meta_fidx) in affected_fts_positions.iter().enumerate() {
+                        let fidx = &meta.resolved_fts[meta_fidx];
                         old_texts.clear();
                         for &(c, _) in &fidx.cols {
                             if let Some(Value::Str(s)) = old_vals.get(c) {
                                 old_texts.push(s.as_str());
                             }
                         }
-                        fts_scratch.extract_delete_ops_texts(
+                        fts_scratch.extract_delete_into_flat_changes(
                             fidx,
                             &old_texts,
                             pk_val,
-                            &mut fts_ops[f_pos],
-                        );
-                        fts_scratch.extract_into_ops(fidx, &new_vals, pk_val, &mut fts_ops[f_pos]);
+                            &mut fts_flats[f_pos],
+                        )?;
+                        fts_scratch.extract_into_flat_changes(
+                            fidx,
+                            &new_vals,
+                            pk_val,
+                            &mut fts_flats[f_pos],
+                        )?;
                     }
                 }
 
                 row_codec::encode_indexed_values_into(&new_vals, &mut val_buf)?;
-                let pk_owned = pk_bytes.to_vec();
-                data_ops.push((pk_owned.clone(), Some(val_buf.clone())));
-                pks_to_lock.push(pk_owned);
+                data_flat.push_put(pk_bytes, &val_buf)?;
                 Ok(true)
             };
 
             match plan {
                 AccessPlan::PkLookup { key_val } => {
                     let pk_bytes = encode_key_value(key_val);
-                    let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                    let _ = view.get_with(data_table, &pk_bytes, &mut |raw| {
                         let _ = process_row(&pk_bytes, raw)?;
                         Ok(())
                     })?;
@@ -15689,7 +16109,7 @@ impl Engine {
                     let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
                     view.walk_rows(
                         RowScan {
-                            data: &data_table,
+                            data: data_table,
                             index: Some((&idx_tbl, &prefix)),
                             reverse: false,
                         },
@@ -15700,30 +16120,31 @@ impl Engine {
             }
         }
 
-        if !data_ops.is_empty() {
+        if !data_flat.is_empty() {
             let tx = session.writer()?;
-            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
-            tx.data.stage_table(data_table, data_ops)?;
-            for ((idx, ops), prefixes) in affected_indexes
+            tx.lock_flat(&db, &tbl.name, &data_flat)?;
+            tx.data.stage_table_flat(data_table.clone(), data_flat)?;
+            for ((meta_idx, flat), prefixes) in affected_idx_positions
                 .into_iter()
-                .zip(idx_ops)
+                .zip(idx_flats)
                 .zip(touched_unique_prefixes)
             {
-                let idx_table = idx.table;
-                if !ops.is_empty() {
-                    tx.data.stage_table(idx_table.clone(), ops)?;
+                let idx_table = &meta.resolved_indexes[meta_idx].table;
+                if !flat.is_empty() {
+                    tx.data.stage_table_flat(idx_table.clone(), flat)?;
                 }
                 for prefix in prefixes {
-                    if tx.data.count_prefix(&idx_table, &prefix)? > 1 {
+                    if tx.data.count_prefix(idx_table, &prefix)? > 1 {
                         return Err(HpqlError::Storage(format!(
                             "unique constraint violation on `{idx_table}`"
                         )));
                     }
                 }
             }
-            for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
-                if !ops.is_empty() {
-                    tx.data.stage_table(fidx.table, ops)?;
+            for (meta_fidx, flat) in affected_fts_positions.into_iter().zip(fts_flats) {
+                if !flat.is_empty() {
+                    tx.data
+                        .stage_table_flat(meta.resolved_fts[meta_fidx].table.clone(), flat)?;
                 }
             }
         }
@@ -15891,8 +16312,10 @@ impl Engine {
                 if tbl.has_generated_columns() {
                     materialize_generated_columns(&tbl, &mut new_row)?;
                 }
-                if !tbl.triggers.is_empty()
-                    && self.fire_triggers(
+                let live_old = if tbl.triggers.is_empty() {
+                    current_old
+                } else {
+                    if self.fire_triggers(
                         session,
                         &tbl,
                         hpql_core::TriggerTiming::Before,
@@ -15903,24 +16326,26 @@ impl Engine {
                         Some(&new_row),
                         Some(&pk_bytes),
                     )? == trigger::TriggerOutcome::Ignore
-                {
-                    continue;
-                }
-                let Some(live_old) =
-                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
-                else {
-                    continue;
+                    {
+                        continue;
+                    }
+                    let Some(live_old) =
+                        Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                    else {
+                        continue;
+                    };
+                    if live_old != current_old {
+                        let mut rebased = live_old.clone();
+                        for (col, val) in &coerced_pairs {
+                            rebased.insert(col.clone(), val.clone());
+                        }
+                        if tbl.has_generated_columns() {
+                            materialize_generated_columns(&tbl, &mut rebased)?;
+                        }
+                        new_row = rebased;
+                    }
+                    live_old
                 };
-                if live_old != current_old {
-                    let mut rebased = live_old.clone();
-                    for (col, val) in &coerced_pairs {
-                        rebased.insert(col.clone(), val.clone());
-                    }
-                    if tbl.has_generated_columns() {
-                        materialize_generated_columns(&tbl, &mut rebased)?;
-                    }
-                    new_row = rebased;
-                }
                 if tbl.has_check_constraints() {
                     verify_check_constraints(&tbl, &new_row)?;
                 }
@@ -16598,8 +17023,10 @@ impl Engine {
             else {
                 continue;
             };
-            if !tbl.triggers.is_empty()
-                && self.fire_triggers(
+            let live_after = if tbl.triggers.is_empty() {
+                live_before
+            } else {
+                if self.fire_triggers(
                     session,
                     &tbl,
                     hpql_core::TriggerTiming::Before,
@@ -16608,15 +17035,17 @@ impl Engine {
                     None,
                     Some(&pk_bytes),
                 )? == trigger::TriggerOutcome::Ignore
-            {
-                continue;
-            }
-            // Re-fetch live row AFTER BEFORE DELETE triggers so we neither double-delete
-            // nor leave stale secondary/FTS index keys behind if the trigger mutated the row.
-            let Some(live_after) =
-                Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
-            else {
-                continue;
+                {
+                    continue;
+                }
+                // Re-fetch live row AFTER BEFORE DELETE triggers so we neither double-delete
+                // nor leave stale secondary/FTS index keys behind if the trigger mutated the row.
+                let Some(live_after) =
+                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                else {
+                    continue;
+                };
+                live_after
             };
             self.delete_row_with_fk(
                 &db,
@@ -16759,8 +17188,9 @@ impl Engine {
             return Ok(None);
         }
 
-        let resolved_indexes = Self::resolve_positional_indexes(&db, tbl)?;
-        let resolved_fts = fts::resolve_fulltext_indexes(&db, tbl)?;
+        let meta = self.get_table_write_meta(&db, tbl, session.has_pending_catalog())?;
+        let resolved_indexes = &meta.resolved_indexes;
+        let resolved_fts = &meta.resolved_fts;
         let pk_idx = tbl
             .columns
             .iter()
@@ -16768,11 +17198,11 @@ impl Engine {
             .ok_or_else(|| {
                 HpqlError::Storage(format!("table `{}` has no primary key", tbl.name))
             })?;
-        let data_table = Self::data_table_name(&db, &tbl.name);
+        let data_table = &meta.data_table;
 
         // Collect all columns needed to compute index keys (plus partial-index & FTS cols).
         let mut needed_cols: Vec<usize> = Vec::with_capacity(8);
-        for idx in &resolved_indexes {
+        for idx in resolved_indexes {
             idx.collect_key_cols(&mut needed_cols);
             if let Some(wpreds) = &idx.where_preds {
                 for wp in wpreds {
@@ -16784,7 +17214,7 @@ impl Engine {
             if !needed_cols.contains(&pk_idx) {
                 needed_cols.push(pk_idx);
             }
-            for fidx in &resolved_fts {
+            for fidx in resolved_fts {
                 for &(c, _) in &fidx.cols {
                     if !needed_cols.contains(&c) {
                         needed_cols.push(c);
@@ -16792,12 +17222,17 @@ impl Engine {
                 }
             }
         }
-        let mut data_deletes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut idx_deletes =
-            vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); resolved_indexes.len()];
-        let mut fts_deletes = vec![Vec::<(Vec<u8>, Option<Vec<u8>>)>::new(); resolved_fts.len()];
+        let mut data_deletes = hpql_storage::FlatChangeBatch::with_capacity(1, 32);
+        let mut idx_deletes: Vec<hpql_storage::FlatChangeBatch> = resolved_indexes
+            .iter()
+            .map(|_| hpql_storage::FlatChangeBatch::with_capacity(1, 64))
+            .collect();
+        let mut fts_deletes: Vec<hpql_storage::FlatChangeBatch> = resolved_fts
+            .iter()
+            .map(|_| hpql_storage::FlatChangeBatch::with_capacity(8, 128))
+            .collect();
         let mut fts_scratch = fts::FtsDocScratch::default();
-        let mut pks_to_lock: Vec<Vec<u8>> = Vec::new();
+        let mut key_buf = Vec::with_capacity(64);
         let mut affected = 0u64;
 
         let mut process_row = |pk_bytes: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
@@ -16822,10 +17257,11 @@ impl Engine {
                     {
                         continue;
                     }
-                    let mut key = Vec::with_capacity(32 + pk_bytes.len());
-                    let _ = idx.encode_prefix_from_lookup(&|c| lookup_col(c).clone(), &mut key)?;
-                    key.extend_from_slice(pk_bytes);
-                    idx_deletes[i_pos].push((key, None));
+                    key_buf.clear();
+                    let _ =
+                        idx.encode_prefix_from_lookup(&|c| lookup_col(c).clone(), &mut key_buf)?;
+                    key_buf.extend_from_slice(pk_bytes);
+                    idx_deletes[i_pos].push_delete(&key_buf)?;
                 }
                 if !resolved_fts.is_empty() {
                     let pk_val = lookup_col(pk_idx).clone();
@@ -16837,12 +17273,12 @@ impl Engine {
                                 texts.push(s.as_str());
                             }
                         }
-                        fts_scratch.extract_delete_ops_texts(
+                        fts_scratch.extract_delete_into_flat_changes(
                             fidx,
                             &texts,
                             &pk_val,
                             &mut fts_deletes[f_pos],
-                        );
+                        )?;
                     }
                 }
             } else {
@@ -16856,10 +17292,10 @@ impl Engine {
                     {
                         continue;
                     }
-                    let mut key = Vec::with_capacity(32 + pk_bytes.len());
-                    let _ = idx.encode_prefix_from_slice(&vals, &mut key)?;
-                    key.extend_from_slice(pk_bytes);
-                    idx_deletes[i_pos].push((key, None));
+                    key_buf.clear();
+                    let _ = idx.encode_prefix_from_slice(&vals, &mut key_buf)?;
+                    key_buf.extend_from_slice(pk_bytes);
+                    idx_deletes[i_pos].push_delete(&key_buf)?;
                 }
                 if !resolved_fts.is_empty()
                     && let Some(pk_val) = vals.get(pk_idx)
@@ -16872,18 +17308,16 @@ impl Engine {
                                 texts.push(s.as_str());
                             }
                         }
-                        fts_scratch.extract_delete_ops_texts(
+                        fts_scratch.extract_delete_into_flat_changes(
                             fidx,
                             &texts,
                             pk_val,
                             &mut fts_deletes[f_pos],
-                        );
+                        )?;
                     }
                 }
             }
-            let pk_owned = pk_bytes.to_vec();
-            data_deletes.push((pk_owned.clone(), None));
-            pks_to_lock.push(pk_owned);
+            data_deletes.push_delete(pk_bytes)?;
             affected += 1;
             Ok(true)
         };
@@ -16893,7 +17327,7 @@ impl Engine {
             match plan {
                 AccessPlan::PkLookup { key_val } => {
                     let pk_bytes = encode_key_value(key_val);
-                    let _ = view.get_with(&data_table, &pk_bytes, &mut |raw| {
+                    let _ = view.get_with(data_table, &pk_bytes, &mut |raw| {
                         let _ = process_row(&pk_bytes, raw)?;
                         Ok(())
                     })?;
@@ -16908,7 +17342,7 @@ impl Engine {
                     let prefix = Self::encode_index_prefix_vals(prefix_vals, &idx_orders);
                     view.walk_rows(
                         RowScan {
-                            data: &data_table,
+                            data: data_table,
                             index: Some((&idx_tbl, &prefix)),
                             reverse: false,
                         },
@@ -16921,16 +17355,16 @@ impl Engine {
 
         if !data_deletes.is_empty() {
             let tx = session.writer()?;
-            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
-            tx.data.stage_table(data_table, data_deletes)?;
-            for (idx, deletes) in resolved_indexes.into_iter().zip(idx_deletes) {
+            tx.lock_flat(&db, &tbl.name, &data_deletes)?;
+            tx.data.stage_table_flat(data_table.clone(), data_deletes)?;
+            for (idx, deletes) in resolved_indexes.iter().zip(idx_deletes) {
                 if !deletes.is_empty() {
-                    tx.data.stage_table(idx.table, deletes)?;
+                    tx.data.stage_table_flat(idx.table.clone(), deletes)?;
                 }
             }
-            for (fidx, deletes) in resolved_fts.into_iter().zip(fts_deletes) {
+            for (fidx, deletes) in resolved_fts.iter().zip(fts_deletes) {
                 if !deletes.is_empty() {
-                    tx.data.stage_table(fidx.table, deletes)?;
+                    tx.data.stage_table_flat(fidx.table.clone(), deletes)?;
                 }
             }
         }
@@ -19058,7 +19492,7 @@ fn eval_sum_avg_aggregate(
             .map_err(|_| HpqlError::Storage("integer SUM overflow".into()));
     }
     let dec_f64 = match decimal {
-        Some((m, s)) => format!("{m}e-{s}").parse::<f64>().unwrap_or(0.0),
+        Some((m, s)) => group::decimal_to_f64_lossy(m, s),
         None => 0.0,
     };
     #[allow(clippy::cast_precision_loss)]
@@ -19376,11 +19810,20 @@ fn expr_has_subquery(expr: &Expr) -> bool {
 }
 
 fn decode_live_rows(tbl: &TableDef, raw_rows: &[Vec<u8>]) -> Result<Vec<RowMap>, HpqlError> {
-    let now = now_micros();
+    let ttl_idx = Engine::ttl_col_idx(tbl);
+    let now = if ttl_idx.is_some() { now_micros() } else { 0 };
+    let no_vgen = !tbl.has_virtual_generated_columns();
     let mut rows = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
+        if no_vgen
+            && ttl_idx.is_some()
+            && let Some(iv) = row_codec::IndexedRowView::parse(raw)
+            && Engine::is_expired_indexed(&iv, ttl_idx, now)
+        {
+            continue;
+        }
         let map = decode_row_for_table(tbl, raw)?;
-        if !Engine::is_expired(tbl, &map, now) {
+        if ttl_idx.is_none() || !Engine::is_expired(tbl, &map, now) {
             rows.push(map);
         }
     }

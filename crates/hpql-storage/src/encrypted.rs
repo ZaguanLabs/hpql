@@ -262,15 +262,17 @@ fn decode_superblock(
     features: HeaderFeatures,
     sealed: &[u8; V2_SB_SEALED_LEN],
 ) -> Option<(u64, u64, [u8; LOGICAL_BLOCK_LEN])> {
-    let plain = if features.auth_header() {
+    let mut plain = [0u8; V2_SB_PLAIN_LEN];
+    if features.auth_header() {
         let aad = superblock_aad_auth(db_id, slot, features);
-        sb_cipher.decrypt_authenticated(&aad, sealed).ok()?
+        sb_cipher
+            .decrypt_authenticated_into_slice(&aad, sealed, &mut plain)
+            .ok()?;
     } else {
         let aad = superblock_aad(db_id, slot);
-        sb_cipher.decrypt_authenticated(&aad, sealed).ok()?
-    };
-    if plain.len() != V2_SB_PLAIN_LEN {
-        return None;
+        sb_cipher
+            .decrypt_authenticated_into_slice(&aad, sealed, &mut plain)
+            .ok()?;
     }
     let generation = u64::from_le_bytes(plain[0..8].try_into().ok()?);
     if generation == 0 {
@@ -290,22 +292,24 @@ fn encode_superblock(
     generation: u64,
     logical_len: u64,
     block_0: &[u8; LOGICAL_BLOCK_LEN],
-) -> io::Result<Vec<u8>> {
-    let mut plain = vec![0u8; V2_SB_PLAIN_LEN];
+) -> io::Result<[u8; V2_SB_SEALED_LEN]> {
+    let mut plain = [0u8; V2_SB_PLAIN_LEN];
     plain[0..8].copy_from_slice(&generation.to_le_bytes());
     plain[8..16].copy_from_slice(&logical_len.to_le_bytes());
     plain[16..].copy_from_slice(block_0);
+    let mut sealed = [0u8; V2_SB_SEALED_LEN];
     if features.auth_header() {
         let aad = superblock_aad_auth(db_id, slot, features);
         sb_cipher
-            .encrypt_authenticated(&aad, &plain)
-            .map_err(|e| io::Error::other(e.to_string()))
+            .encrypt_authenticated_into_slice(&aad, &plain, &mut sealed)
+            .map_err(|e| io::Error::other(e.to_string()))?;
     } else {
         let aad = superblock_aad(db_id, slot);
         sb_cipher
-            .encrypt_authenticated(&aad, &plain)
-            .map_err(|e| io::Error::other(e.to_string()))
+            .encrypt_authenticated_into_slice(&aad, &plain, &mut sealed)
+            .map_err(|e| io::Error::other(e.to_string()))?;
     }
+    Ok(sealed)
 }
 
 fn lock(file: &File) -> io::Result<()> {
@@ -811,18 +815,10 @@ impl EncryptedFileBackend {
             return Ok([0u8; LOGICAL_BLOCK_LEN]);
         }
 
-        let plain = self
-            .cipher
-            .decrypt_page(block_id, &sealed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let mut block = [0u8; LOGICAL_BLOCK_LEN];
-        if plain.len() != LOGICAL_BLOCK_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decrypted block length mismatch",
-            ));
-        }
-        block.copy_from_slice(&plain);
+        self.cipher
+            .decrypt_page_into_slice(block_id, &sealed, &mut block)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(block)
     }
 
@@ -831,9 +827,9 @@ impl EncryptedFileBackend {
         block_id: u64,
         plain: &[u8; LOGICAL_BLOCK_LEN],
     ) -> io::Result<()> {
-        let sealed = self
-            .cipher
-            .encrypt_page(block_id, plain)
+        let mut sealed = [0u8; PHYSICAL_BLOCK_USIZE];
+        self.cipher
+            .encrypt_page_into_slice(block_id, plain, &mut sealed)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let phys_offset = self.data_offset(block_id);
         let _stripe = self.block_locks[stripe_index(block_id)]
@@ -986,6 +982,18 @@ impl EncryptedFileBackend {
         Ok(())
     }
 
+    fn stage_logical_len_v2(&self, new_logical_len: u64) -> io::Result<()> {
+        let FormatState::V2 { meta, .. } = &self.format else {
+            return Ok(());
+        };
+        let mut meta = meta
+            .lock()
+            .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
+        self.logical_len.store(new_logical_len, Ordering::Release);
+        meta.sb_dirty = true;
+        Ok(())
+    }
+
     fn write_v2(&self, offset: u64, data: &[u8], end: u64) -> io::Result<()> {
         physical_length_v2(end)?;
         let first_block = offset / (LOGICAL_BLOCK_LEN as u64);
@@ -993,11 +1001,18 @@ impl EncryptedFileBackend {
             self.fill_sparse_v2(first_block)?;
         }
 
-        let mut b0 = match &self.format {
-            FormatState::V2 { block_0, .. } => *block_0
-                .read()
-                .map_err(|_| io::Error::other("superblock cache lock poisoned"))?,
-            FormatState::V1 => unreachable!(),
+        // Only lock & copy cached `block_0` when the write actually touches logical block 0.
+        let mut b0_opt: Option<[u8; LOGICAL_BLOCK_LEN]> = if first_block == 0 {
+            match &self.format {
+                FormatState::V2 { block_0, .. } => Some(
+                    *block_0
+                        .read()
+                        .map_err(|_| io::Error::other("superblock cache lock poisoned"))?,
+                ),
+                FormatState::V1 => unreachable!(),
+            }
+        } else {
+            None
         };
         let mut b0_dirty = false;
         let mut data_pos = 0;
@@ -1009,9 +1024,11 @@ impl EncryptedFileBackend {
             let to_write = (data.len() - data_pos).min(LOGICAL_BLOCK_LEN - in_block);
 
             if block_id == 0 {
-                b0[in_block..in_block + to_write]
-                    .copy_from_slice(&data[data_pos..data_pos + to_write]);
-                b0_dirty = true;
+                if let Some(ref mut b0) = b0_opt {
+                    b0[in_block..in_block + to_write]
+                        .copy_from_slice(&data[data_pos..data_pos + to_write]);
+                    b0_dirty = true;
+                }
             } else {
                 let phys_len = self.phys_len.load(Ordering::Acquire);
                 let phys_offset = self.data_offset(block_id);
@@ -1036,12 +1053,12 @@ impl EncryptedFileBackend {
 
         let old_len = self.logical_len.load(Ordering::Acquire);
         let new_len = old_len.max(end);
-        if b0_dirty || new_len > old_len {
-            // Keep updated `block_0` / `logical_len` staged in memory until `sync_data()` flushes
-            // all data blocks durably first. This prevents `redb`'s ascending-offset write buffer
-            // (which writes page 0 before data pages 1..N) from publishing a superblock pointing
-            // to uncommitted or torn encrypted data blocks!
-            self.stage_superblock_v2(new_len, &b0)?;
+        if b0_dirty {
+            if let Some(ref b0) = b0_opt {
+                self.stage_superblock_v2(new_len, b0)?;
+            }
+        } else if new_len > old_len {
+            self.stage_logical_len_v2(new_len)?;
         }
         Ok(())
     }

@@ -19,8 +19,10 @@ use std::cmp::Ordering;
 /// Maximum string length stored completely inline inside a 16-byte [`CompactStr`].
 pub(crate) const INLINE_MAX_LEN: usize = 12;
 
-/// Default arena chunk size (64 KiB) for out-of-line strings in [`StringArena`].
-const ARENA_CHUNK_BYTES: usize = 64 * 1024;
+/// Initial arena chunk size (4 KiB); chunks grow geometrically up to [`ARENA_MAX_CHUNK_BYTES`].
+const ARENA_INIT_CHUNK_BYTES: usize = 4 * 1024;
+/// Maximum standard arena chunk size (1 MiB).
+const ARENA_MAX_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Maximum dense span (`max_key - min_key + 1`) eligible for [`PerfectHashIndex`].
 pub(crate) const PERFECT_HASH_MAX_SPAN: usize = 262_144;
@@ -194,6 +196,15 @@ impl CompactStr {
             out.extend_from_slice(self.as_bytes(arena));
         }
     }
+
+    /// Materializes a UTF-8 `String` from this handle (validated when interned from `&str`).
+    #[inline]
+    pub(crate) fn to_utf8_string(self, arena: &StringArena) -> String {
+        let len = self.len as usize;
+        let mut buf = Vec::with_capacity(len);
+        self.copy_into(arena, &mut buf);
+        String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
 }
 
 /// Append-only chunked byte arena backing out-of-line [`CompactStr`] payloads (`> 12` bytes).
@@ -201,7 +212,10 @@ impl CompactStr {
 #[derive(Debug, Default)]
 pub(crate) struct StringArena {
     chunks: Vec<Vec<u8>>,
+    active_chunk: Option<usize>,
+    next_chunk_cap: usize,
     total_bytes: usize,
+    committed_bytes: usize,
 }
 
 impl StringArena {
@@ -209,16 +223,27 @@ impl StringArena {
     pub(crate) const fn new() -> Self {
         Self {
             chunks: Vec::new(),
+            active_chunk: None,
+            next_chunk_cap: ARENA_INIT_CHUNK_BYTES,
             total_bytes: 0,
+            committed_bytes: 0,
         }
     }
 
-    /// Total heap bytes stored across out-of-line chunks.
+    /// Total payload bytes stored across out-of-line chunks.
     #[allow(dead_code)]
     #[inline]
     #[must_use]
     pub(crate) const fn allocated_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    /// Total heap capacity committed across all arena chunks.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn committed_bytes(&self) -> usize {
+        self.committed_bytes
     }
 
     /// Interns `bytes` into a 16-byte [`CompactStr`]. Strings `<= 12` bytes
@@ -228,15 +253,39 @@ impl StringArena {
         if let Some(inline) = CompactStr::try_inline(bytes) {
             return inline;
         }
-        let need_new = self
-            .chunks
-            .last()
-            .is_none_or(|c| c.len() + bytes.len() > c.capacity());
-        if need_new {
-            let cap = ARENA_CHUNK_BYTES.max(bytes.len());
-            self.chunks.push(Vec::with_capacity(cap));
-        }
-        let chunk_id = self.chunks.len() - 1;
+        let chunk_id = if let Some(aid) = self.active_chunk
+            && self.chunks[aid].len() + bytes.len() <= self.chunks[aid].capacity()
+        {
+            aid
+        } else {
+            let cap_target = self.next_chunk_cap.max(ARENA_INIT_CHUNK_BYTES);
+            if bytes.len() > cap_target {
+                // Dedicated exact-sized side chunk for oversized string without stranding `active_chunk`.
+                let cid = self.chunks.len();
+                let mut side = Vec::with_capacity(bytes.len());
+                side.extend_from_slice(bytes);
+                self.committed_bytes = self.committed_bytes.saturating_add(side.capacity());
+                self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+                self.chunks.push(side);
+                let mut prefix = [0u8; 4];
+                prefix.copy_from_slice(&bytes[..4]);
+                let mut tail = [0u8; 8];
+                let cid_u32 = u32::try_from(cid).expect("StringArena chunk count exceeds u32::MAX");
+                tail[0..4].copy_from_slice(&cid_u32.to_le_bytes());
+                return CompactStr {
+                    len: u32::try_from(bytes.len()).expect("CompactStr length exceeds u32::MAX"),
+                    prefix,
+                    tail,
+                };
+            }
+            let cid = self.chunks.len();
+            let chunk = Vec::with_capacity(cap_target);
+            self.committed_bytes = self.committed_bytes.saturating_add(chunk.capacity());
+            self.chunks.push(chunk);
+            self.active_chunk = Some(cid);
+            self.next_chunk_cap = cap_target.saturating_mul(2).min(ARENA_MAX_CHUNK_BYTES);
+            cid
+        };
         let chunk = &mut self.chunks[chunk_id];
         let offset = chunk.len();
         chunk.extend_from_slice(bytes);

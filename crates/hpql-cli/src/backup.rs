@@ -30,7 +30,7 @@ use diff::restore_from_cursor;
 use format::{
     BACKUP_AAD_ID, BATCH_BYTES, BATCH_ROWS, DIFF_MAGIC, INDEX_MAGIC, LEGACY_MAGIC, MAGIC,
     MasterFooter, StateHasher, V2_MAGIC, V3_MAGIC, V4_MAGIC, V5_DOMAIN, decode,
-    encode_canonical_row, row_digest, v5_aad,
+    encode_canonical_row_into, row_digest, v5_aad,
 };
 use stream::{ArchiveCursor, DiffReader, IndexWriter, MasterReader, StreamWriter};
 
@@ -188,6 +188,7 @@ fn write_stream<W: Write, I: Write>(
     let mut hasher = StateHasher::new(&catalog_json);
     let mut counts = (0usize, 0usize);
     let mut batch = Vec::with_capacity(BATCH_BYTES.min(64 * 1024));
+    let mut canonical = Vec::with_capacity(256);
 
     for (db, meta) in &snapshot.catalog().databases {
         for (table_name, table_def) in &meta.tables {
@@ -201,7 +202,7 @@ fn write_stream<W: Write, I: Write>(
 
             let visit_res = snapshot.visit_rows_with_keys(db, table_name, |pk, row| {
                 let step = (|| -> Result<()> {
-                    let canonical = encode_canonical_row(table_def, &row)?;
+                    encode_canonical_row_into(table_def, &row, &mut canonical)?;
                     let digest = row_digest(&canonical);
                     hasher.feed_row(pk, &digest)?;
                     if let Some(idx) = &mut index_writer {

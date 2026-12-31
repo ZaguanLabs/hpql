@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hpql_core::HpqlError;
 
-type LockKey = (String, String, Vec<u8>);
+type LockKey = (Arc<str>, Arc<str>, Box<[u8]>);
 
 #[derive(Debug, Default)]
 struct State {
@@ -113,11 +113,15 @@ impl RowLockManager {
         let mut contended_start: Option<usize> = None;
         {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
-            let db_owned = db.to_owned();
-            let tbl_owned = table.to_owned();
+            let db_arc: Arc<str> = Arc::from(db);
+            let tbl_arc: Arc<str> = Arc::from(table);
             let base_cost = 192 + db.len() + table.len();
             for (i, pk) in pks.iter().enumerate() {
-                let key = (db_owned.clone(), tbl_owned.clone(), pk.clone());
+                let key = (
+                    Arc::clone(&db_arc),
+                    Arc::clone(&tbl_arc),
+                    pk.as_slice().into(),
+                );
                 match state.owners.get(&key).copied() {
                     Some(owner) if owner == session_id => {}
                     Some(_) => {
@@ -139,6 +143,49 @@ impl RowLockManager {
         Ok(())
     }
 
+    /// Acquires exclusive locks for every key in a [`hpql_storage::FlatChangeBatch`] without
+    /// building an intermediate `Vec<Vec<u8>>` or cloning `(db, table)` strings per row.
+    pub fn lock_rows_flat(
+        &self,
+        session_id: u64,
+        db: &str,
+        table: &str,
+        batch: &hpql_storage::FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut contended_start: Option<usize> = None;
+        {
+            let mut state = self.state.lock().map_err(|_| poisoned())?;
+            let db_arc: Arc<str> = Arc::from(db);
+            let tbl_arc: Arc<str> = Arc::from(table);
+            let base_cost = 192 + db.len() + table.len();
+            for i in 0..batch.len() {
+                let (pk, _) = batch.pair(i);
+                let key = (Arc::clone(&db_arc), Arc::clone(&tbl_arc), pk.into());
+                match state.owners.get(&key).copied() {
+                    Some(owner) if owner == session_id => {}
+                    Some(_) => {
+                        contended_start = Some(i);
+                        break;
+                    }
+                    None => {
+                        hpql_core::budget::retain(base_cost + pk.len())?;
+                        state.assign(Arc::new(key), session_id);
+                    }
+                }
+            }
+        }
+        if let Some(start) = contended_start {
+            for i in start..batch.len() {
+                let (pk, _) = batch.pair(i);
+                self.lock_row(session_id, db, table, pk)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Re-entering a held lock does not allocate another retained lock.
     pub fn lock_row(
         &self,
@@ -147,7 +194,7 @@ impl RowLockManager {
         table: &str,
         pk_bytes: &[u8],
     ) -> Result<(), HpqlError> {
-        let key = (db.to_owned(), table.to_owned(), pk_bytes.to_vec());
+        let key: LockKey = (Arc::from(db), Arc::from(table), pk_bytes.into());
         let retain_cost = 192 + db.len() + table.len() + pk_bytes.len();
         let mut state = self.state.lock().map_err(|_| poisoned())?;
         let owner = state.owners.get(&key).copied();

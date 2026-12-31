@@ -3,6 +3,7 @@
 //! Pure-Rust `MySQL` / `MariaDB` wire protocol v10 framing, authentication, text resultsets,
 //! and binary prepared statements (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE`).
 
+use std::fmt::Write as _;
 use std::io;
 
 use hpql_core::{Row, Value};
@@ -98,8 +99,9 @@ pub(crate) async fn read_packet_header<R: AsyncRead + Unpin>(
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Reads a packet body incrementally in bounded 64 KiB chunks so a malicious client
-/// declaring an 8 MiB header without sending bytes cannot force eager allocation.
+/// Reads a packet body incrementally in bounded 64 KiB chunks directly into `payload`
+/// so a malicious client declaring an 8 MiB header without sending bytes cannot force
+/// eager allocation, while avoiding intermediate stack scratch copies.
 pub(crate) async fn read_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     len: usize,
@@ -109,17 +111,18 @@ pub(crate) async fn read_body<R: AsyncRead + Unpin>(
     }
     let mut payload = Vec::with_capacity(len.min(READ_CHUNK_SIZE));
     let mut remaining = len;
-    let mut chunk = [0u8; 8192];
     while remaining > 0 {
-        let to_read = remaining.min(chunk.len());
-        let n = reader.read(&mut chunk[..to_read]).await?;
+        let to_read = remaining.min(8192);
+        let old_len = payload.len();
+        payload.resize(old_len + to_read, 0);
+        let n = reader.read(&mut payload[old_len..]).await?;
+        payload.truncate(old_len + n);
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated MySQL packet body",
             ));
         }
-        payload.extend_from_slice(&chunk[..n]);
         remaining -= n;
     }
     Ok(payload)
@@ -382,26 +385,51 @@ pub(crate) async fn write_text_resultset<W: AsyncWrite + Unpin>(
     write_eof_unflushed(writer, seq, status_flags).await?;
     seq = seq.wrapping_add(1);
 
+    let mut buf = Vec::with_capacity(128);
+    let mut num_buf = String::with_capacity(32);
     for row in rows {
-        let mut buf = Vec::with_capacity(64);
+        buf.clear();
         for col_idx in 0..columns.len() {
             match row.values.get(col_idx).unwrap_or(&Value::Null) {
                 Value::Null => buf.push(0xFB),
                 Value::Bool(b) => put_lenenc_str(&mut buf, if *b { "1" } else { "0" }),
-                Value::I32(n) => put_lenenc_str(&mut buf, &n.to_string()),
-                Value::I64(n) => put_lenenc_str(&mut buf, &n.to_string()),
+                Value::I32(n) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{n}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
+                Value::I64(n) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{n}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
                 Value::Timestamp(us) => put_lenenc_str(&mut buf, &format_timestamp_mysql(*us)),
                 Value::Date(d) => put_lenenc_str(&mut buf, &format_date_mysql(*d)),
-                Value::F64(f) => put_lenenc_str(&mut buf, &f.to_string()),
+                Value::F64(f) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{f}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
                 Value::Decimal { mantissa, scale } => {
                     put_lenenc_str(&mut buf, &format_decimal(*mantissa, *scale));
                 }
-                Value::Str(s) => put_lenenc_str(&mut buf, s),
+                Value::Str(s) | Value::Json(s) => put_lenenc_str(&mut buf, s),
                 Value::Bytes(b) => put_lenenc_bytes(&mut buf, b),
-                Value::Uuid(u) => put_lenenc_str(&mut buf, &u.to_string()),
-                Value::Json(v) => put_lenenc_str(&mut buf, v),
-                Value::VecF32(v) => put_lenenc_str(&mut buf, &format!("{v:?}")),
-                other => put_lenenc_str(&mut buf, &format!("{other:?}")),
+                Value::Uuid(u) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{u}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
+                Value::VecF32(v) => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{v:?}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
+                other => {
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{other:?}");
+                    put_lenenc_str(&mut buf, &num_buf);
+                }
             }
         }
         write_packet_unflushed(writer, seq, &buf).await?;
@@ -708,8 +736,10 @@ pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
     seq = seq.wrapping_add(1);
 
     let bitmap_len = (columns.len() + 9) / 8;
+    let mut buf = Vec::with_capacity(128);
+    let mut scratch = String::with_capacity(32);
     for row in rows {
-        let mut buf = Vec::with_capacity(64);
+        buf.clear();
         buf.push(0x00); // binary row packet header
         let bitmap_start = buf.len();
         buf.resize(bitmap_start + bitmap_len, 0u8);
@@ -721,7 +751,7 @@ pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
                 buf[bitmap_start + bit_index / 8] |= 1u8 << (bit_index % 8);
                 continue;
             }
-            encode_binary_cell(&mut buf, ty, val);
+            encode_binary_cell(&mut buf, &mut scratch, ty, val);
         }
 
         write_packet_unflushed(writer, seq, &buf).await?;
@@ -731,7 +761,7 @@ pub(crate) async fn write_binary_resultset<W: AsyncWrite + Unpin>(
     write_eof(writer, seq, status_flags).await
 }
 
-fn encode_binary_cell(buf: &mut Vec<u8>, ty: u8, val: &Value) {
+fn encode_binary_cell(buf: &mut Vec<u8>, scratch: &mut String, ty: u8, val: &Value) {
     match ty {
         MYSQL_TYPE_TINY => {
             let b: u8 = match val {
@@ -787,29 +817,54 @@ fn encode_binary_cell(buf: &mut Vec<u8>, ty: u8, val: &Value) {
         }
         MYSQL_TYPE_BLOB => match val {
             Value::Bytes(b) => put_lenenc_bytes(buf, b),
-            Value::Str(s) => put_lenenc_bytes(buf, s.as_bytes()),
-            other => put_lenenc_str(buf, &value_to_string(other)),
+            Value::Str(s) | Value::Json(s) => put_lenenc_bytes(buf, s.as_bytes()),
+            other => put_value_as_lenenc_str(buf, scratch, other),
         },
-        _ => put_lenenc_str(buf, &value_to_string(val)),
+        _ => put_value_as_lenenc_str(buf, scratch, val),
     }
 }
 
-fn value_to_string(v: &Value) -> String {
+fn put_value_as_lenenc_str(buf: &mut Vec<u8>, scratch: &mut String, v: &Value) {
     match v {
-        Value::Null => String::new(),
-        Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
-        Value::I32(n) => n.to_string(),
-        Value::I64(n) => n.to_string(),
-        Value::Timestamp(us) => format_timestamp_mysql(*us),
-        Value::Date(d) => format_date_mysql(*d),
-        Value::F64(f) => f.to_string(),
-        Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
-        Value::Str(s) => s.clone(),
-        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        Value::Uuid(u) => u.to_string(),
-        Value::Json(j) => j.clone(),
-        Value::VecF32(v) => format!("{v:?}"),
-        other => format!("{other:?}"),
+        Value::Null => put_lenenc_str(buf, ""),
+        Value::Bool(b) => put_lenenc_str(buf, if *b { "1" } else { "0" }),
+        Value::I32(n) => {
+            scratch.clear();
+            let _ = write!(scratch, "{n}");
+            put_lenenc_str(buf, scratch);
+        }
+        Value::I64(n) => {
+            scratch.clear();
+            let _ = write!(scratch, "{n}");
+            put_lenenc_str(buf, scratch);
+        }
+        Value::Timestamp(us) => put_lenenc_str(buf, &format_timestamp_mysql(*us)),
+        Value::Date(d) => put_lenenc_str(buf, &format_date_mysql(*d)),
+        Value::F64(f) => {
+            scratch.clear();
+            let _ = write!(scratch, "{f}");
+            put_lenenc_str(buf, scratch);
+        }
+        Value::Decimal { mantissa, scale } => {
+            put_lenenc_str(buf, &format_decimal(*mantissa, *scale));
+        }
+        Value::Str(s) | Value::Json(s) => put_lenenc_str(buf, s),
+        Value::Bytes(b) => put_lenenc_str(buf, &String::from_utf8_lossy(b)),
+        Value::Uuid(u) => {
+            scratch.clear();
+            let _ = write!(scratch, "{u}");
+            put_lenenc_str(buf, scratch);
+        }
+        Value::VecF32(v) => {
+            scratch.clear();
+            let _ = write!(scratch, "{v:?}");
+            put_lenenc_str(buf, scratch);
+        }
+        other => {
+            scratch.clear();
+            let _ = write!(scratch, "{other:?}");
+            put_lenenc_str(buf, scratch);
+        }
     }
 }
 

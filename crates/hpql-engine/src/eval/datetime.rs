@@ -180,14 +180,15 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32, u32, i64)> {
         (s, 0_i64)
     };
 
-    let parts: Vec<&str> = time_part.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
+    let mut parts = time_part.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let min: u32 = parts.next()?.parse().ok()?;
+    let sec_part = parts.next();
+    if parts.next().is_some() {
         return None;
     }
-    let hour: u32 = parts[0].parse().ok()?;
-    let min: u32 = parts[1].parse().ok()?;
-    let (sec, micros) = if parts.len() == 3 {
-        if let Some((sec_s, frac_s)) = parts[2].split_once('.') {
+    let (sec, micros) = if let Some(sp) = sec_part {
+        if let Some((sec_s, frac_s)) = sp.split_once('.') {
             let sec: u32 = sec_s.parse().ok()?;
             let mut frac_us = 0_u32;
             let mut scale = 100_000_u32;
@@ -200,7 +201,7 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32, u32, i64)> {
             }
             (sec, frac_us)
         } else {
-            (parts[2].parse().ok()?, 0)
+            (sp.parse().ok()?, 0)
         }
     } else {
         (0, 0)
@@ -229,13 +230,13 @@ fn parse_iso_datetime(raw: &str) -> Option<UtcTime> {
     } else {
         (s, None)
     };
-    let dparts: Vec<&str> = date_str.split('-').collect();
-    if dparts.len() != 3 {
+    let mut dparts = date_str.split('-');
+    let year: i64 = dparts.next()?.parse().ok()?;
+    let month: u32 = dparts.next()?.parse().ok()?;
+    let day: u32 = dparts.next()?.parse().ok()?;
+    if dparts.next().is_some() {
         return None;
     }
-    let year: i64 = dparts[0].parse().ok()?;
-    let month: u32 = dparts[1].parse().ok()?;
-    let day: u32 = dparts[2].parse().ok()?;
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }

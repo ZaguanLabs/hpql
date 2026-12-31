@@ -1,8 +1,6 @@
 //! String offsets in SQL are one-based. Text positions count characters,
 //! whereas `LENGTH` / `OCTET_LENGTH` returns byte counts for strings and binary data.
 
-use std::fmt::Write as _;
-
 use super::{HpqlError, Value, charge, float_number};
 
 fn integer(v: &Value) -> Result<i64, HpqlError> {
@@ -15,6 +13,24 @@ fn integer(v: &Value) -> Result<i64, HpqlError> {
             actual: "non-integer argument".into(),
         }),
     }
+}
+
+fn signed_str(raw: &str) -> Result<Value, HpqlError> {
+    charge(0, 1 + raw.len() / 64)?;
+    let s = raw.trim_start();
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 {
+        return Ok(Value::I64(0));
+    }
+    let prefix = &s[..s.len() - digits.len() + len];
+    Ok(Value::I64(prefix.parse().unwrap_or_else(|_| {
+        if prefix.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })))
 }
 
 fn signed(v: &Value) -> Result<Value, HpqlError> {
@@ -45,29 +61,55 @@ fn signed(v: &Value) -> Result<Value, HpqlError> {
                 i64::MAX
             })))
         }
-        Value::Str(s) | Value::Json(s) => {
-            charge(0, 1 + s.len() / 64)?;
-            let s = s.trim_start();
-            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-            let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-            if len == 0 {
-                return Ok(Value::I64(0));
-            }
-            let prefix = &s[..s.len() - digits.len() + len];
-            Ok(Value::I64(prefix.parse().unwrap_or_else(|_| {
-                if prefix.starts_with('-') {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }
-            })))
-        }
+        Value::Str(s) | Value::Json(s) => signed_str(s),
         Value::Bytes(b) => {
             let s = String::from_utf8_lossy(b);
-            signed(&Value::Str(s.into_owned()))
+            signed_str(&s)
         }
         _ => integer(v).map(Value::I64),
     }
+}
+
+fn cast_real_str(raw: &str) -> Result<Value, HpqlError> {
+    charge(0, 1 + raw.len() / 64)?;
+    let s = raw.trim_start();
+    // SQLite parses the longest leading numeric float prefix, defaulting to 0.0.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    if !has_digit {
+        return Ok(Value::F64(0.0));
+    }
+    let val = s[..i].parse::<f64>().unwrap_or(0.0);
+    Ok(Value::F64(if val.is_finite() { val } else { 0.0 }))
 }
 
 fn cast_real(v: &Value) -> Result<Value, HpqlError> {
@@ -79,50 +121,10 @@ fn cast_real(v: &Value) -> Result<Value, HpqlError> {
         Value::I64(n) => Ok(Value::F64(*n as f64)),
         Value::Bool(b) => Ok(Value::F64(f64::from(u8::from(*b)))),
         Value::Decimal { .. } => Ok(Value::F64(float_number(v)?)),
-        Value::Str(s) | Value::Json(s) => {
-            charge(0, 1 + s.len() / 64)?;
-            let s = s.trim_start();
-            // SQLite parses the longest leading numeric float prefix, defaulting to 0.0.
-            let bytes = s.as_bytes();
-            let mut i = 0usize;
-            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-                i += 1;
-            }
-            let mut has_digit = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                has_digit = true;
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    has_digit = true;
-                    i += 1;
-                }
-            }
-            if has_digit && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-                let save = i;
-                i += 1;
-                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-                    i += 1;
-                }
-                let exp_start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i == exp_start {
-                    i = save;
-                }
-            }
-            if !has_digit {
-                return Ok(Value::F64(0.0));
-            }
-            let val = s[..i].parse::<f64>().unwrap_or(0.0);
-            Ok(Value::F64(if val.is_finite() { val } else { 0.0 }))
-        }
+        Value::Str(s) | Value::Json(s) => cast_real_str(s),
         Value::Bytes(b) => {
             let s = String::from_utf8_lossy(b);
-            cast_real(&Value::Str(s.into_owned()))
+            cast_real_str(&s)
         }
         _ => Ok(Value::F64(0.0)),
     }
@@ -181,6 +183,36 @@ fn cast_blob(v: &Value) -> Result<Value, HpqlError> {
     }
 }
 
+fn cast_numeric_sqlite_str(s: &str) -> Result<Value, HpqlError> {
+    charge(0, 1 + s.len() / 64)?;
+    let f = super::parse_sqlite_leading_f64(s);
+    if f.is_finite()
+        && f.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+    {
+        // Preserve full 64-bit integer precision if leading prefix is a plain integer.
+        let trimmed = s.trim_start_matches(|c: char| {
+            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+        });
+        let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let next_byte = digits.as_bytes().get(len).copied();
+        if len > 0 && !matches!(next_byte, Some(b'.' | b'e' | b'E')) {
+            let prefix = &trimmed[..trimmed.len() - digits.len() + len];
+            if let Ok(i) = prefix.parse::<i64>() {
+                return Ok(Value::I64(i));
+            }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let i = f as i64;
+        #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+        if (i as f64) == f {
+            return Ok(Value::I64(i));
+        }
+    }
+    Ok(Value::F64(if f.is_finite() { f } else { 0.0 }))
+}
+
 fn cast_numeric(v: &Value) -> Result<Value, HpqlError> {
     if super::is_sqlite_mode() {
         return match v {
@@ -200,38 +232,10 @@ fn cast_numeric(v: &Value) -> Result<Value, HpqlError> {
                 }
                 Ok(Value::F64(*f))
             }
-            Value::Str(s) | Value::Json(s) => {
-                charge(0, 1 + s.len() / 64)?;
-                let f = super::parse_sqlite_leading_f64(s);
-                if f.is_finite()
-                    && f.fract() == 0.0
-                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
-                {
-                    // Preserve full 64-bit integer precision if leading prefix is a plain integer.
-                    let trimmed = s.trim_start_matches(|c: char| {
-                        matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
-                    });
-                    let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
-                    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-                    let next_byte = digits.as_bytes().get(len).copied();
-                    if len > 0 && !matches!(next_byte, Some(b'.' | b'e' | b'E')) {
-                        let prefix = &trimmed[..trimmed.len() - digits.len() + len];
-                        if let Ok(i) = prefix.parse::<i64>() {
-                            return Ok(Value::I64(i));
-                        }
-                    }
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-                    let i = f as i64;
-                    #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
-                    if (i as f64) == f {
-                        return Ok(Value::I64(i));
-                    }
-                }
-                Ok(Value::F64(if f.is_finite() { f } else { 0.0 }))
-            }
+            Value::Str(s) | Value::Json(s) => cast_numeric_sqlite_str(s),
             Value::Bytes(b) => {
                 let s = String::from_utf8_lossy(b);
-                cast_numeric(&Value::Str(s.into_owned()))
+                cast_numeric_sqlite_str(&s)
             }
             other => cast_real(other),
         };
@@ -587,6 +591,9 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
 /// Case-sensitive `SQLite` `GLOB` pattern matcher supporting `*`, `?`, and `[...]` / `[^...]` / `[!...]`.
 /// Runs in worst-case O(N * M) time with explicit query budget charging (no exponential backtracking).
 pub(super) fn checked_glob(text: &str, pattern: &str) -> Result<bool, HpqlError> {
+    if text.is_ascii() && pattern.is_ascii() {
+        return checked_glob_ascii(text.as_bytes(), pattern.as_bytes());
+    }
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     charge(
@@ -647,6 +654,96 @@ pub(super) fn checked_glob(text: &str, pattern: &str) -> Result<bool, HpqlError>
         pi += 1;
     }
     Ok(pi == p.len())
+}
+
+fn checked_glob_ascii(tb: &[u8], pb: &[u8]) -> Result<bool, HpqlError> {
+    charge(
+        tb.len() + pb.len(),
+        1 + (tb.len().saturating_mul(pb.len())) / 64,
+    )?;
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pat: Option<usize> = None;
+    let mut star_txt = 0usize;
+    while ti < tb.len() {
+        if pi < pb.len() {
+            match pb[pi] {
+                b'*' => {
+                    star_pat = Some(pi);
+                    star_txt = ti;
+                    pi += 1;
+                    continue;
+                }
+                b'?' => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                b'[' => {
+                    if let Some((matched, next_pi)) = match_glob_class_ascii(pb, pi, tb[ti]) {
+                        if matched {
+                            ti += 1;
+                            pi = next_pi;
+                            continue;
+                        }
+                    } else if tb[ti] == b'[' {
+                        ti += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                c if c == tb[ti] => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pat {
+            star_txt += 1;
+            ti = star_txt;
+            pi = sp + 1;
+        } else {
+            return Ok(false);
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    Ok(pi == pb.len())
+}
+
+fn match_glob_class_ascii(p: &[u8], open_idx: usize, ch: u8) -> Option<(bool, usize)> {
+    let mut i = open_idx + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = matches!(p[i], b'^' | b'!');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() {
+        if !first && p[i] == b']' {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        let lo = p[i];
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            let hi = p[i + 2];
+            if ch >= lo && ch <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == lo {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 fn match_glob_class(p: &[char], open_idx: usize, ch: char) -> Option<(bool, usize)> {
@@ -803,6 +900,5 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             });
         }
     };
-    let _ = write!(String::new(), "");
     Ok(Value::I64(i64::try_from(n).unwrap_or(i64::MAX)))
 }

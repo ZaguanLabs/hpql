@@ -458,48 +458,13 @@ fn quote_hpql_ident(ident: &str) -> String {
 }
 
 fn is_reserved_hpql_ident(s: &str) -> bool {
-    matches!(
-        s.to_ascii_uppercase().as_str(),
-        "GET"
-            | "PUT"
-            | "UPDATE"
-            | "DELETE"
-            | "SELECT"
-            | "WHERE"
-            | "ORDER"
-            | "GROUP"
-            | "LIMIT"
-            | "OFFSET"
-            | "JOIN"
-            | "INNER"
-            | "LEFT"
-            | "ON"
-            | "AS"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "NULL"
-            | "TRUE"
-            | "FALSE"
-            | "TABLE"
-            | "INDEX"
-            | "UNIQUE"
-            | "PRIMARY"
-            | "KEY"
-            | "DEFAULT"
-            | "VALUES"
-            | "SET"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "BEGIN"
-            | "COMMIT"
-            | "ROLLBACK"
-            | "TRIGGER"
-            | "AFTER"
-    )
+    const RESERVED: &[&str] = &[
+        "GET", "PUT", "UPDATE", "DELETE", "SELECT", "WHERE", "ORDER", "GROUP", "LIMIT", "OFFSET",
+        "JOIN", "INNER", "LEFT", "ON", "AS", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "TABLE",
+        "INDEX", "UNIQUE", "PRIMARY", "KEY", "DEFAULT", "VALUES", "SET", "CASE", "WHEN", "THEN",
+        "ELSE", "END", "BEGIN", "COMMIT", "ROLLBACK", "TRIGGER", "AFTER",
+    ];
+    RESERVED.iter().any(|k| s.eq_ignore_ascii_case(k))
 }
 
 fn parse_pragma(sql: &str) -> SqlitePlan {
@@ -788,29 +753,30 @@ fn rewrite_json_arrows(s: &str) -> String {
                     i += 1;
                 }
                 let word = &cur[start..i];
-                let is_kw = matches!(
-                    word.to_ascii_uppercase().as_str(),
-                    "SELECT"
-                        | "FROM"
-                        | "WHERE"
-                        | "AND"
-                        | "OR"
-                        | "NOT"
-                        | "AS"
-                        | "ON"
-                        | "WHEN"
-                        | "THEN"
-                        | "ELSE"
-                        | "CASE"
-                        | "IN"
-                        | "IS"
-                        | "SET"
-                        | "BY"
-                        | "HAVING"
-                        | "VALUES"
-                        | "RETURNING"
-                        | "DISTINCT"
-                );
+                let is_kw = [
+                    "SELECT",
+                    "FROM",
+                    "WHERE",
+                    "AND",
+                    "OR",
+                    "NOT",
+                    "AS",
+                    "ON",
+                    "WHEN",
+                    "THEN",
+                    "ELSE",
+                    "CASE",
+                    "IN",
+                    "IS",
+                    "SET",
+                    "BY",
+                    "HAVING",
+                    "VALUES",
+                    "RETURNING",
+                    "DISTINCT",
+                ]
+                .iter()
+                .any(|k| word.eq_ignore_ascii_case(k));
                 if is_kw {
                     last_atom = None;
                     prev_was_ident = false;
@@ -1742,29 +1708,31 @@ fn is_subquery_paren_prefix(prefix: &str) -> bool {
         start -= 1;
     }
     let kw = &trimmed[start..];
-    matches!(
-        kw.to_ascii_uppercase().as_str(),
-        "IN" | "EXISTS"
-            | "FROM"
-            | "JOIN"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "WHERE"
-            | "HAVING"
-            | "ON"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "CASE"
-            | "SELECT"
-            | "SET"
-            | "UNION"
-            | "EXCEPT"
-            | "INTERSECT"
-            | "AS"
-            | "RETURNING"
-    )
+    [
+        "IN",
+        "EXISTS",
+        "FROM",
+        "JOIN",
+        "AND",
+        "OR",
+        "NOT",
+        "WHERE",
+        "HAVING",
+        "ON",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "CASE",
+        "SELECT",
+        "SET",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "AS",
+        "RETURNING",
+    ]
+    .iter()
+    .any(|k| kw.eq_ignore_ascii_case(k))
 }
 
 fn is_values_query_arm(sql: &str) -> bool {

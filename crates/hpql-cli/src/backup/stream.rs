@@ -18,12 +18,12 @@ use hpql_engine::{Catalog, RowMap};
 
 use super::format::{
     BATCH_BYTES, BATCH_ROWS, DIFF_DOMAIN, DIFF_MAGIC, DiffFooter, DiffOp, INDEX_BATCH_ENTRIES,
-    INDEX_DOMAIN, INDEX_MAGIC, IndexEntry, IndexFooter, LEGACY_ARCHIVE_ID, LEGACY_MAGIC, MAGIC,
-    MAX_CODEC_SEALED_FRAME, MAX_FRAME, MasterFooter, StateHasher, TAG_BYTES, TableDeltaMode,
-    V2_MAGIC, V3_MAGIC, V4_MAGIC, V5_DOMAIN, decode, decode_canonical_row_values,
-    decode_frame_payload, diff_aad, encode_canonical_row, encode_frame_payload, extract_pk_bytes,
-    index_aad, pk_col_index, read_frame_limited, row_digest, same_row_layout, v5_aad,
-    write_frame_limited,
+    INDEX_DOMAIN, INDEX_MAGIC, IndexEntry, IndexEntryRef, IndexFooter, LEGACY_ARCHIVE_ID,
+    LEGACY_MAGIC, MAGIC, MAX_CODEC_SEALED_FRAME, MAX_FRAME, MasterFooter, StateHasher, TAG_BYTES,
+    TableDeltaMode, V2_MAGIC, V3_MAGIC, V4_MAGIC, V5_DOMAIN, decode, decode_canonical_row_values,
+    decode_frame_payload, diff_aad, encode_canonical_row, encode_frame_payload_into,
+    extract_pk_bytes, index_aad, pk_col_index, read_frame_limited_into, row_digest,
+    same_row_layout, v5_aad, write_frame_limited,
 };
 use super::legacy;
 
@@ -40,6 +40,7 @@ pub(super) struct StreamWriter<W: Write> {
     stream: ArchiveEncryptor,
     aad: Vec<u8>,
     compress: bool,
+    buf: Vec<u8>,
 }
 
 impl<W: Write> StreamWriter<W> {
@@ -49,23 +50,24 @@ impl<W: Write> StreamWriter<W> {
             stream,
             aad,
             compress,
+            buf: Vec::new(),
         }
     }
 
     pub(super) fn write_next(&mut self, plain: &[u8]) -> Result<()> {
-        let mut buf = encode_frame_payload(plain, self.compress)?;
+        encode_frame_payload_into(plain, self.compress, &mut self.buf)?;
         self.stream
-            .encrypt_next_in_place(&self.aad, &mut buf)
+            .encrypt_next_in_place(&self.aad, &mut self.buf)
             .map_err(|_| anyhow::anyhow!("backup encryption failed"))?;
-        write_frame_limited(&mut self.out, &buf, MAX_CODEC_SEALED_FRAME)
+        write_frame_limited(&mut self.out, &self.buf, MAX_CODEC_SEALED_FRAME)
     }
 
     pub(super) fn finish(mut self, plain_footer: &[u8]) -> Result<W> {
-        let mut buf = encode_frame_payload(plain_footer, self.compress)?;
+        encode_frame_payload_into(plain_footer, self.compress, &mut self.buf)?;
         self.stream
-            .encrypt_last_in_place(&self.aad, &mut buf)
+            .encrypt_last_in_place(&self.aad, &mut self.buf)
             .map_err(|_| anyhow::anyhow!("backup finalization failed"))?;
-        write_frame_limited(&mut self.out, &buf, MAX_CODEC_SEALED_FRAME)?;
+        write_frame_limited(&mut self.out, &self.buf, MAX_CODEC_SEALED_FRAME)?;
         Ok(self.out)
     }
 }
@@ -75,6 +77,7 @@ pub(super) struct StreamReader<R: Read> {
     stream: ArchiveDecryptor,
     aad: Vec<u8>,
     has_codec: bool,
+    buf: Vec<u8>,
 }
 
 impl<R: Read> StreamReader<R> {
@@ -84,6 +87,7 @@ impl<R: Read> StreamReader<R> {
             stream,
             aad,
             has_codec,
+            buf: Vec::new(),
         }
     }
 
@@ -97,33 +101,33 @@ impl<R: Read> StreamReader<R> {
 
     pub(super) fn read_next(&mut self) -> Result<Vec<u8>> {
         let max_sealed = self.max_sealed();
-        let mut frame = read_frame_limited(&mut self.reader, max_sealed)?;
+        read_frame_limited_into(&mut self.reader, max_sealed, &mut self.buf)?;
         self.stream
-            .decrypt_next_in_place(&self.aad, &mut frame)
+            .decrypt_next_in_place(&self.aad, &mut self.buf)
             .map_err(|_| {
                 anyhow::anyhow!("backup authentication failed (incorrect key or damaged archive)")
             })?;
         if self.has_codec {
-            decode_frame_payload(&frame)
+            decode_frame_payload(&self.buf)
         } else {
-            Ok(frame)
+            Ok(std::mem::take(&mut self.buf))
         }
     }
 
     pub(super) fn finish(mut self) -> Result<Vec<u8>> {
         let max_sealed = self.max_sealed();
-        let mut frame = read_frame_limited(&mut self.reader, max_sealed)?;
+        read_frame_limited_into(&mut self.reader, max_sealed, &mut self.buf)?;
         self.stream
-            .decrypt_last_in_place(&self.aad, &mut frame)
+            .decrypt_last_in_place(&self.aad, &mut self.buf)
             .map_err(|_| anyhow::anyhow!("invalid backup footer"))?;
         ensure!(
             self.reader.read(&mut [0])? == 0,
             "trailing bytes after backup"
         );
         if self.has_codec {
-            decode_frame_payload(&frame)
+            decode_frame_payload(&self.buf)
         } else {
-            Ok(frame)
+            Ok(self.buf)
         }
     }
 }
@@ -132,6 +136,7 @@ impl<R: Read> StreamReader<R> {
 pub(super) struct IndexWriter<W: Write> {
     writer: StreamWriter<W>,
     batch: Vec<u8>,
+    entry_buf: Vec<u8>,
     batch_count: usize,
     tables: usize,
     rows: usize,
@@ -158,6 +163,7 @@ impl<W: Write> IndexWriter<W> {
         Ok(Self {
             writer,
             batch: Vec::with_capacity(BATCH_BYTES.min(64 * 1024)),
+            entry_buf: Vec::with_capacity(64),
             batch_count: 0,
             tables: 0,
             rows: 0,
@@ -170,20 +176,20 @@ impl<W: Write> IndexWriter<W> {
     }
 
     pub(super) fn push(&mut self, pk: &[u8], digest: [u8; 32]) -> Result<()> {
-        let entry = IndexEntry {
-            pk: pk.to_vec(),
-            digest,
-        };
-        let encoded = postcard::to_allocvec(&entry).context("failed to encode index entry")?;
+        let entry = IndexEntryRef { pk, digest };
+        self.entry_buf.clear();
+        let buf = std::mem::take(&mut self.entry_buf);
+        self.entry_buf =
+            postcard::to_extend(&entry, buf).context("failed to encode index entry")?;
         if self.batch_count > 0
             && (self.batch_count == INDEX_BATCH_ENTRIES
-                || self.batch.len() + encoded.len() > BATCH_BYTES)
+                || self.batch.len() + self.entry_buf.len() > BATCH_BYTES)
         {
             self.writer.write_next(&self.batch)?;
             self.batch.clear();
             self.batch_count = 0;
         }
-        self.batch.extend_from_slice(&encoded);
+        self.batch.extend_from_slice(&self.entry_buf);
         self.batch_count += 1;
         self.rows += 1;
         Ok(())

@@ -13,7 +13,7 @@ use hpql_core::{HpqlError, Row, SortOrder, TableDef, Value};
 use hpql_lang::ast::{BinOp, Expr, GetQuery, SelectItem};
 use hpql_storage::{ReadView, RowRangeScan, RowScan};
 
-use super::row_codec::{IndexedRowView, decode_selected_columns};
+use super::row_codec::{IndexedRowView, ValueRef, decode_selected_columns};
 use super::{
     AccessPlan, DecodedKeySlot, Engine, Params, QueryResult, Session, compare_values,
     decode_index_component, decode_index_component_slot, decode_key_value_typed,
@@ -48,6 +48,109 @@ impl ParamLookup for [(&str, &Value)] {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SliceRowLookup<'a> {
+    row: &'a [Value],
+    cols: &'a [(usize, String)],
+}
+
+impl crate::eval::RowLookup for SliceRowLookup<'_> {
+    #[inline]
+    fn resolve_col(&self, col: &hpql_lang::ast::ColRef) -> Value {
+        for &(ci, ref cname) in self.cols {
+            if *cname == col.name {
+                return self.row.get(ci).cloned().unwrap_or(Value::Null);
+            }
+        }
+        Value::Null
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndexedRowLookup<'a> {
+    view: IndexedRowView<'a>,
+    cols: &'a [(usize, String)],
+}
+
+impl crate::eval::RowLookup for IndexedRowLookup<'_> {
+    #[inline]
+    fn resolve_col(&self, col: &hpql_lang::ast::ColRef) -> Value {
+        for &(ci, ref cname) in self.cols {
+            if *cname == col.name {
+                return self.view.decode_col(ci).unwrap_or(Value::Null);
+            }
+        }
+        Value::Null
+    }
+}
+
+enum FastTribool {
+    Known(Option<bool>),
+    Fallback,
+}
+
+/// Zero-allocation fast-path binary comparison directly on a borrowed [`ValueRef`]
+/// against a bound [`Value`] RHS.
+#[inline]
+fn try_eval_bin_ref(lhs: ValueRef<'_>, op: BinOp, rhs: &Value) -> FastTribool {
+    if matches!(op, BinOp::Is | BinOp::IsNot) {
+        if matches!(lhs, ValueRef::Null) && matches!(rhs, Value::Null) {
+            return FastTribool::Known(Some(op == BinOp::Is));
+        }
+        if matches!(lhs, ValueRef::Null) || matches!(rhs, Value::Null) {
+            return FastTribool::Known(Some(op == BinOp::IsNot));
+        }
+    }
+    if matches!(lhs, ValueRef::Null) || matches!(rhs, Value::Null) {
+        return FastTribool::Known(None);
+    }
+    let ord = match (lhs, rhs) {
+        (ValueRef::I64(a), Value::I64(b)) | (ValueRef::Timestamp(a), Value::Timestamp(b)) => {
+            a.cmp(b)
+        }
+        (ValueRef::I64(a), Value::I32(b)) => a.cmp(&i64::from(*b)),
+        (ValueRef::I32(a), Value::I64(b)) => i64::from(a).cmp(b),
+        (ValueRef::I32(a), Value::I32(b)) | (ValueRef::Date(a), Value::Date(b)) => a.cmp(b),
+        (ValueRef::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (ValueRef::Str(a), Value::Str(b)) => a.cmp(b.as_str()),
+        (ValueRef::F64(a), Value::F64(b)) if !a.is_nan() && !b.is_nan() => {
+            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        _ => return FastTribool::Fallback,
+    };
+    let res = match op {
+        BinOp::Eq | BinOp::Is => ord == std::cmp::Ordering::Equal,
+        BinOp::NotEq | BinOp::IsNot => ord != std::cmp::Ordering::Equal,
+        BinOp::Lt => ord == std::cmp::Ordering::Less,
+        BinOp::LtEq => ord != std::cmp::Ordering::Greater,
+        BinOp::Gt => ord == std::cmp::Ordering::Greater,
+        BinOp::GtEq => ord != std::cmp::Ordering::Less,
+        _ => return FastTribool::Fallback,
+    };
+    FastTribool::Known(Some(res))
+}
+
+#[inline]
+#[allow(clippy::float_cmp)]
+fn try_eq_ref(lhs: ValueRef<'_>, rhs: &Value) -> Option<bool> {
+    if matches!(lhs, ValueRef::Null) || matches!(rhs, Value::Null) {
+        return Some(false);
+    }
+    match (lhs, rhs) {
+        (ValueRef::I64(a), Value::I64(b)) | (ValueRef::Timestamp(a), Value::Timestamp(b)) => {
+            Some(a == *b)
+        }
+        (ValueRef::I64(a), Value::I32(b)) => Some(a == i64::from(*b)),
+        (ValueRef::I32(a), Value::I64(b)) => Some(i64::from(a) == *b),
+        (ValueRef::I32(a), Value::I32(b)) | (ValueRef::Date(a), Value::Date(b)) => Some(a == *b),
+        (ValueRef::Bool(a), Value::Bool(b)) => Some(a == *b),
+        (ValueRef::Str(a), Value::Str(b)) => Some(a == b.as_str()),
+        (ValueRef::F64(a), Value::F64(b)) if !a.is_nan() && !b.is_nan() => Some(a == *b),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum PosPred {
     Bin {
         col: usize,
@@ -167,13 +270,10 @@ impl PosPred {
                 self.eval_atom_tribool(lhs)
             }
             Self::Expr { expr, cols } => {
-                let mut map = super::RowMap::new();
-                for (ci, cname) in cols {
-                    let v = row.get(*ci).cloned().unwrap_or(Value::Null);
-                    map.insert(cname.clone(), v);
-                }
-                let empty_params = Params::new();
-                let out = eval_expr(expr, Some(&map), &empty_params)?;
+                static EMPTY_PARAMS: OnceLock<Params> = OnceLock::new();
+                let empty_params = EMPTY_PARAMS.get_or_init(Params::new);
+                let lookup = SliceRowLookup { row, cols };
+                let out = crate::eval::eval_expr_with_lookup(expr, lookup, empty_params)?;
                 Ok(crate::eval::as_tribool(&out))
             }
             Self::Const(v) => Ok(*v),
@@ -207,21 +307,65 @@ impl PosPred {
 
     fn eval_tribool_indexed(&self, view: &IndexedRowView<'_>) -> Result<Option<bool>, HpqlError> {
         match self {
-            Self::Bin { col, .. }
-            | Self::IsNull { col, .. }
-            | Self::InList { col, .. }
-            | Self::ColTruthy(col) => {
+            Self::IsNull { col, negated } => {
+                let is_null = view.col_is_null(*col);
+                Ok(Some(if *negated { !is_null } else { is_null }))
+            }
+            Self::Bin { col, op, rhs } => {
+                let vref = view.col_ref(*col)?;
+                if let FastTribool::Known(fast) = try_eval_bin_ref(vref, *op, rhs) {
+                    return Ok(fast);
+                }
+                let lhs = vref.to_owned_value(view, *col)?;
+                self.eval_atom_tribool(&lhs)
+            }
+            Self::InList {
+                col,
+                negated,
+                values,
+            } => {
+                if values.is_empty() {
+                    return Ok(Some(*negated));
+                }
+                let vref = view.col_ref(*col)?;
+                if matches!(vref, ValueRef::Null) {
+                    return Ok(None);
+                }
+                let mut saw_null = false;
+                let mut owned_fallback: Option<Value> = None;
+                for item in values {
+                    if matches!(item, Value::Null) {
+                        saw_null = true;
+                        continue;
+                    }
+                    let matched = if let Some(eq) = try_eq_ref(vref, item) {
+                        eq
+                    } else {
+                        let lhs = match owned_fallback.as_ref() {
+                            Some(v) => v,
+                            None => owned_fallback.insert(vref.to_owned_value(view, *col)?),
+                        };
+                        crate::eval::sqlite_affinity_values_equal(lhs, true, item, false)
+                    };
+                    if matched {
+                        return Ok(Some(!*negated));
+                    }
+                }
+                if saw_null {
+                    Ok(None)
+                } else {
+                    Ok(Some(*negated))
+                }
+            }
+            Self::ColTruthy(col) => {
                 let lhs = view.decode_col(*col)?;
                 self.eval_atom_tribool(&lhs)
             }
             Self::Expr { expr, cols } => {
-                let mut map = super::RowMap::new();
-                for (ci, cname) in cols {
-                    let v = view.decode_col(*ci)?;
-                    map.insert(cname.clone(), v);
-                }
-                let empty_params = Params::new();
-                let out = eval_expr(expr, Some(&map), &empty_params)?;
+                static EMPTY_PARAMS: OnceLock<Params> = OnceLock::new();
+                let empty_params = EMPTY_PARAMS.get_or_init(Params::new);
+                let lookup = IndexedRowLookup { view: *view, cols };
+                let out = crate::eval::eval_expr_with_lookup(expr, lookup, empty_params)?;
                 Ok(crate::eval::as_tribool(&out))
             }
             Self::Const(v) => Ok(*v),
@@ -312,14 +456,18 @@ impl PredTemplate {
     ) -> Result<bool, HpqlError> {
         match self {
             Self::Bin { col, op, rhs } => {
-                let lhs = view.decode_col(*col)?;
                 let r = rhs.resolve(params)?;
+                let vref = view.col_ref(*col)?;
+                if let FastTribool::Known(fast) = try_eval_bin_ref(vref, *op, r) {
+                    return Ok(fast == Some(true));
+                }
+                let lhs = vref.to_owned_value(view, *col)?;
                 Ok(is_truthy(&crate::eval::sqlite_affinity_cmp_values(
                     &lhs, true, *op, r, false,
                 )?))
             }
             Self::IsNull { col, negated } => {
-                let is_null = matches!(view.decode_col(*col)?, Value::Null);
+                let is_null = view.col_is_null(*col);
                 Ok(if *negated { !is_null } else { is_null })
             }
             Self::InList {
@@ -330,18 +478,28 @@ impl PredTemplate {
                 if values.is_empty() {
                     return Ok(*negated);
                 }
-                let lhs = view.decode_col(*col)?;
-                if matches!(lhs, Value::Null) {
+                let vref = view.col_ref(*col)?;
+                if matches!(vref, ValueRef::Null) {
                     return Ok(false);
                 }
                 let mut saw_null = false;
+                let mut owned_fallback: Option<Value> = None;
                 for item in values {
                     let v = item.resolve(params)?;
                     if matches!(v, Value::Null) {
                         saw_null = true;
                         continue;
                     }
-                    if crate::eval::sqlite_affinity_values_equal(&lhs, true, v, false) {
+                    let matched = if let Some(eq) = try_eq_ref(vref, v) {
+                        eq
+                    } else {
+                        let lhs = match owned_fallback.as_ref() {
+                            Some(val) => val,
+                            None => owned_fallback.insert(vref.to_owned_value(view, *col)?),
+                        };
+                        crate::eval::sqlite_affinity_values_equal(lhs, true, v, false)
+                    };
+                    if matched {
                         return Ok(!*negated);
                     }
                 }
@@ -1457,11 +1615,16 @@ impl ProjectionSpec {
     }
 }
 
-fn col_pos(tbl: &TableDef, q: &GetQuery, col: &hpql_lang::ast::ColRef) -> Option<usize> {
-    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, q.alias.as_deref()) {
+#[inline]
+fn col_pos_alias(tbl: &TableDef, alias: Option<&str>, col: &hpql_lang::ast::ColRef) -> Option<usize> {
+    if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
         return None;
     }
     tbl.resolve_column_index(&col.name)
+}
+
+pub(super) fn col_pos(tbl: &TableDef, q: &GetQuery, col: &hpql_lang::ast::ColRef) -> Option<usize> {
+    col_pos_alias(tbl, q.alias.as_deref(), col)
 }
 
 fn compile_projection(tbl: &TableDef, q: &GetQuery) -> Option<ProjectionSpec> {
@@ -1836,9 +1999,9 @@ type CountCandidate = (
 );
 
 #[allow(clippy::too_many_lines)]
-fn compile_pred_templates(
+fn compile_pred_templates_alias(
     tbl: &TableDef,
-    q: &GetQuery,
+    alias: Option<&str>,
     expr: &Expr,
     out: &mut Vec<PredTemplate>,
 ) -> bool {
@@ -1848,7 +2011,8 @@ fn compile_pred_templates(
             op: BinOp::And,
             right,
         } => {
-            compile_pred_templates(tbl, q, left, out) && compile_pred_templates(tbl, q, right, out)
+            compile_pred_templates_alias(tbl, alias, left, out)
+                && compile_pred_templates_alias(tbl, alias, right, out)
         }
         Expr::Binary { left, op, right }
             if matches!(
@@ -1859,7 +2023,7 @@ fn compile_pred_templates(
             if let Expr::Col(col) = left.as_ref()
                 && let Some(rhs) = parse_const_or_param(right)
             {
-                let Some(idx) = col_pos(tbl, q, col) else {
+                let Some(idx) = col_pos_alias(tbl, alias, col) else {
                     return false;
                 };
                 out.push(PredTemplate::Bin {
@@ -1872,7 +2036,7 @@ fn compile_pred_templates(
             if let Expr::Col(col) = right.as_ref()
                 && let Some(rhs) = parse_const_or_param(left)
             {
-                let Some(idx) = col_pos(tbl, q, col) else {
+                let Some(idx) = col_pos_alias(tbl, alias, col) else {
                     return false;
                 };
                 let flipped = match op {
@@ -1895,7 +2059,7 @@ fn compile_pred_templates(
             let Expr::Col(col) = expr.as_ref() else {
                 return false;
             };
-            let Some(idx) = col_pos(tbl, q, col) else {
+            let Some(idx) = col_pos_alias(tbl, alias, col) else {
                 return false;
             };
             out.push(PredTemplate::IsNull {
@@ -1912,7 +2076,7 @@ fn compile_pred_templates(
             let Expr::Col(col) = expr.as_ref() else {
                 return false;
             };
-            let Some(idx) = col_pos(tbl, q, col) else {
+            let Some(idx) = col_pos_alias(tbl, alias, col) else {
                 return false;
             };
             let mut vals = Vec::with_capacity(list.len());
@@ -1937,7 +2101,7 @@ fn compile_pred_templates(
             let Expr::Col(col) = &args[0] else {
                 return false;
             };
-            let Some(idx) = col_pos(tbl, q, col) else {
+            let Some(idx) = col_pos_alias(tbl, alias, col) else {
                 return false;
             };
             let (Some(lo), Some(hi)) = (
@@ -1960,6 +2124,15 @@ fn compile_pred_templates(
         }
         _ => false,
     }
+}
+
+fn compile_pred_templates(
+    tbl: &TableDef,
+    q: &GetQuery,
+    expr: &Expr,
+    out: &mut Vec<PredTemplate>,
+) -> bool {
+    compile_pred_templates_alias(tbl, q.alias.as_deref(), expr, out)
 }
 
 fn col_pos_unaliased(tbl: &TableDef, col: &hpql_lang::ast::ColRef) -> Option<usize> {
@@ -2142,15 +2315,15 @@ pub(crate) fn eval_delete_preds_slice(preds: &[PosPred], row: &[Value]) -> Resul
     matches_preds_slice(preds, row)
 }
 
-fn compile_filter(
+pub(super) fn compile_filter_for_alias(
     tbl: &TableDef,
-    q: &GetQuery,
+    alias: Option<&str>,
     expr: &Expr,
     params: &Params,
     out: &mut Vec<PosPred>,
 ) -> Result<bool, HpqlError> {
     let mut templates = Vec::new();
-    if !compile_pred_templates(tbl, q, expr, &mut templates) {
+    if !compile_pred_templates_alias(tbl, alias, expr, &mut templates) {
         return Ok(false);
     }
     for tmpl in templates {
@@ -2187,6 +2360,16 @@ fn compile_filter(
     Ok(true)
 }
 
+pub(super) fn compile_filter(
+    tbl: &TableDef,
+    q: &GetQuery,
+    expr: &Expr,
+    params: &Params,
+    out: &mut Vec<PosPred>,
+) -> Result<bool, HpqlError> {
+    compile_filter_for_alias(tbl, q.alias.as_deref(), expr, params, out)
+}
+
 fn compile_order(tbl: &TableDef, q: &GetQuery) -> Option<Vec<(usize, SortOrder)>> {
     let mut order = Vec::with_capacity(q.order_by.len());
     for item in &q.order_by {
@@ -2213,7 +2396,7 @@ fn index_satisfies_order(
 }
 
 #[inline]
-fn matches_preds_indexed(preds: &[PosPred], view: &IndexedRowView<'_>) -> Result<bool, HpqlError> {
+pub(super) fn matches_preds_indexed(preds: &[PosPred], view: &IndexedRowView<'_>) -> Result<bool, HpqlError> {
     for pred in preds {
         if !pred.eval_indexed(view)? {
             return Ok(false);
@@ -2223,7 +2406,7 @@ fn matches_preds_indexed(preds: &[PosPred], view: &IndexedRowView<'_>) -> Result
 }
 
 #[inline]
-fn matches_preds_slice(preds: &[PosPred], row: &[Value]) -> Result<bool, HpqlError> {
+pub(super) fn matches_preds_slice(preds: &[PosPred], row: &[Value]) -> Result<bool, HpqlError> {
     for pred in preds {
         if !pred.eval_slice(row)? {
             return Ok(false);
@@ -2286,7 +2469,7 @@ fn encode_i64_key_stack(v: i64) -> [u8; 9] {
     out
 }
 
-fn encode_value_for_key(
+pub(super) fn encode_value_for_key(
     val: &Value,
     expected: &hpql_core::ColumnType,
 ) -> Option<Vec<u8>> {
@@ -2581,7 +2764,29 @@ impl Engine {
             return Ok(None);
         };
         if tbl.is_composite_pk() {
-            return Ok(None);
+            if !q.allow_scan || !order.is_empty() || q.limit.is_some() || limit_param.is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(CompiledGet {
+                schema_generation: schema_gen,
+                database: db.to_owned(),
+                data_table: Self::data_table_name(db, &tbl.name),
+                table: tbl,
+                access: CompiledAccess::FullScan {
+                    ordered_reverse: Some(false),
+                    requires_non_strict: false,
+                    covering: None,
+                },
+                columns: Arc::from(proj.columns),
+                proj_indices: proj.indices,
+                preds,
+                order,
+                pk_idx,
+                offset: q.offset.unwrap_or_default(),
+                offset_param,
+                limit: None,
+                limit_param: None,
+            }));
         }
 
         // Extract equality and range predicates on columns to select PK or best secondary index once.
@@ -3905,6 +4110,13 @@ impl Engine {
                     };
                     return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
                 }
+                let (needed_cols, proj_remap, order_remap, pk_remap, proj_identity) =
+                    build_sorted_projection_plan(
+                        &plan.proj_indices,
+                        &plan.order,
+                        plan.pk_idx,
+                        need_cursor && limit.is_some(),
+                    );
                 let mut matched: Vec<Vec<Value>> = Vec::new();
                 view.walk_rows_range(
                     RowRangeScan {
@@ -3915,38 +4127,40 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if active_preds.is_empty()
-                            || matches_templates_slice(active_preds, &vals, params)?
-                        {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if active_preds.is_empty()
+                                || matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                let vals = iv.decode_selected(&needed_cols)?;
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(vals);
+                            }
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if active_preds.is_empty()
+                                || matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(select_from_slice(&vals, &needed_cols));
+                            }
                         }
                         Ok(true)
                     },
                 )?;
-                sort_positional(&mut matched, &plan.order);
+                sort_positional(&mut matched, &order_remap);
                 let start = offset.min(matched.len());
                 let end = limit.map_or(matched.len(), |l| {
                     start.saturating_add(l).min(matched.len())
                 });
-                let next_cursor = if start < end && end < matched.len() {
-                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                let next_cursor = if let Some(pk_pos) = pk_remap
+                    && start < end
+                    && end < matched.len()
+                {
+                    matched[end - 1].get(pk_pos).map(format_cursor_value)
                 } else {
                     None
                 };
-                let rows = matched
-                    .into_iter()
-                    .skip(start)
-                    .take(end - start)
-                    .map(|vals| Row {
-                        values: plan
-                            .proj_indices
-                            .iter()
-                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
-                            .collect(),
-                    })
-                    .collect();
+                let rows = project_sorted_slice(matched, start, end, &proj_remap, proj_identity);
                 Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
             }
             CompiledAccess::IndexRangeScan {
@@ -4061,6 +4275,13 @@ impl Engine {
                     };
                     return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
                 }
+                let (needed_cols, proj_remap, order_remap, pk_remap, proj_identity) =
+                    build_sorted_projection_plan(
+                        &plan.proj_indices,
+                        &plan.order,
+                        plan.pk_idx,
+                        need_cursor && limit.is_some(),
+                    );
                 let mut matched: Vec<Vec<Value>> = Vec::new();
                 view.walk_rows_range(
                     RowRangeScan {
@@ -4071,38 +4292,40 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if active_preds.is_empty()
-                            || matches_templates_slice(active_preds, &vals, params)?
-                        {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if active_preds.is_empty()
+                                || matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                let vals = iv.decode_selected(&needed_cols)?;
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(vals);
+                            }
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if active_preds.is_empty()
+                                || matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(select_from_slice(&vals, &needed_cols));
+                            }
                         }
                         Ok(true)
                     },
                 )?;
-                sort_positional(&mut matched, &plan.order);
+                sort_positional(&mut matched, &order_remap);
                 let start = offset.min(matched.len());
                 let end = limit.map_or(matched.len(), |l| {
                     start.saturating_add(l).min(matched.len())
                 });
-                let next_cursor = if start < end && end < matched.len() {
-                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                let next_cursor = if let Some(pk_pos) = pk_remap
+                    && start < end
+                    && end < matched.len()
+                {
+                    matched[end - 1].get(pk_pos).map(format_cursor_value)
                 } else {
                     None
                 };
-                let rows = matched
-                    .into_iter()
-                    .skip(start)
-                    .take(end - start)
-                    .map(|vals| Row {
-                        values: plan
-                            .proj_indices
-                            .iter()
-                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
-                            .collect(),
-                    })
-                    .collect();
+                let rows = project_sorted_slice(matched, start, end, &proj_remap, proj_identity);
                 Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
             }
             CompiledAccess::FullScan {
@@ -4249,6 +4472,13 @@ impl Engine {
                     };
                     return Ok(Some((Arc::clone(&plan.columns), out_rows, next_cursor)));
                 }
+                let (needed_cols, proj_remap, order_remap, pk_remap, proj_identity) =
+                    build_sorted_projection_plan(
+                        &plan.proj_indices,
+                        &plan.order,
+                        plan.pk_idx,
+                        need_cursor && limit.is_some(),
+                    );
                 let mut matched: Vec<Vec<Value>> = Vec::new();
                 view.walk_rows(
                     RowScan {
@@ -4257,38 +4487,40 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if active_preds.is_empty()
-                            || matches_templates_slice(active_preds, &vals, params)?
-                        {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if active_preds.is_empty()
+                                || matches_templates_indexed(active_preds, &iv, params)?
+                            {
+                                let vals = iv.decode_selected(&needed_cols)?;
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(vals);
+                            }
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if active_preds.is_empty()
+                                || matches_templates_slice(active_preds, &vals, params)?
+                            {
+                                charge(size_of::<Vec<Value>>(), 0)?;
+                                matched.push(select_from_slice(&vals, &needed_cols));
+                            }
                         }
                         Ok(true)
                     },
                 )?;
-                sort_positional(&mut matched, &plan.order);
+                sort_positional(&mut matched, &order_remap);
                 let start = offset.min(matched.len());
                 let end = limit.map_or(matched.len(), |l| {
                     start.saturating_add(l).min(matched.len())
                 });
-                let next_cursor = if start < end && end < matched.len() {
-                    matched[end - 1].get(plan.pk_idx).map(format_cursor_value)
+                let next_cursor = if let Some(pk_pos) = pk_remap
+                    && start < end
+                    && end < matched.len()
+                {
+                    matched[end - 1].get(pk_pos).map(format_cursor_value)
                 } else {
                     None
                 };
-                let rows = matched
-                    .into_iter()
-                    .skip(start)
-                    .take(end - start)
-                    .map(|vals| Row {
-                        values: plan
-                            .proj_indices
-                            .iter()
-                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
-                            .collect(),
-                    })
-                    .collect();
+                let rows = project_sorted_slice(matched, start, end, &proj_remap, proj_identity);
                 Ok(Some((Arc::clone(&plan.columns), rows, next_cursor)))
             }
         }
@@ -4460,7 +4692,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = Some(iv.decode_col(pk_idx)?);
                             }
                             let values = iv.decode_selected(&proj.indices)?;
@@ -4482,7 +4714,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = vals.get(pk_idx).cloned();
                             }
                             let row = proj.project(vals);
@@ -4544,7 +4776,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = Some(iv.decode_col(pk_idx)?);
                             }
                             let values = iv.decode_selected(&proj.indices)?;
@@ -4566,7 +4798,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = vals.get(pk_idx).cloned();
                             }
                             let row = proj.project(vals);
@@ -4631,7 +4863,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = Some(iv.decode_col(pk_idx)?);
                             }
                             let values = iv.decode_selected(&proj.indices)?;
@@ -4653,7 +4885,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = vals.get(pk_idx).cloned();
                             }
                             let row = proj.project(vals);
@@ -4730,7 +4962,7 @@ impl Engine {
                             has_more = true;
                             return Ok(false);
                         }
-                        if limit.is_some() {
+                        if need_cursor && limit.is_some() {
                             last_pk_val = decode_key_value_typed(pk_bytes, &cov.pk_type);
                         }
                         let mut values = Vec::with_capacity(cov.proj.len());
@@ -4794,7 +5026,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = Some(iv.decode_col(pk_idx)?);
                             }
                             let values = iv.decode_selected(&proj.indices)?;
@@ -4816,7 +5048,7 @@ impl Engine {
                                 has_more = true;
                                 return Ok(false);
                             }
-                            if limit.is_some() {
+                            if need_cursor && limit.is_some() {
                                 last_pk_val = vals.get(pk_idx).cloned();
                             }
                             let row = proj.project(vals);
@@ -4870,8 +5102,31 @@ impl Engine {
             }
         }
 
-        // 3. Collect positional Vec<Value> rows for PkMultiLookup, IndexMultiScan, or sorted scans.
+        // 3. Collect ONLY needed positional columns for PkMultiLookup, IndexMultiScan, or sorted scans.
+        let (needed_cols, proj_remap, order_remap, pk_remap, proj_identity) =
+            build_sorted_projection_plan(
+                &proj.indices,
+                &order,
+                pk_idx,
+                need_cursor && limit.is_some(),
+            );
         let mut matched: Vec<Vec<Value>> = Vec::new();
+        let push_matched_raw = |raw: &[u8], matched: &mut Vec<Vec<Value>>| -> Result<(), HpqlError> {
+            if let Some(iv) = IndexedRowView::parse(raw) {
+                if matches_preds_indexed(&preds, &iv)? {
+                    let vals = iv.decode_selected(&needed_cols)?;
+                    charge(size_of::<Vec<Value>>(), 0)?;
+                    matched.push(vals);
+                }
+            } else {
+                let vals = decode_positional_for_table(tbl, raw)?;
+                if matches_preds_slice(&preds, &vals)? {
+                    charge(size_of::<Vec<Value>>(), 0)?;
+                    matched.push(select_from_slice(&vals, &needed_cols));
+                }
+            }
+            Ok(())
+        };
         match plan {
             AccessPlan::PkMultiLookup { key_vals } => {
                 let mut seen = HashSet::with_capacity(key_vals.len());
@@ -4891,12 +5146,10 @@ impl Engine {
                         }
                     }
                 }
-                for raw in view.get_many(&data_tbl, &keys)? {
-                    let vals = decode_positional_for_table(tbl, &raw)?;
-                    if matches_preds_slice(&preds, &vals)? {
-                        charge(size_of::<Vec<Value>>(), 0)?;
-                        matched.push(vals);
-                    }
+                for key in &keys {
+                    let _ = view.get_with(&data_tbl, key, &mut |raw| {
+                        push_matched_raw(raw, &mut matched)
+                    })?;
                 }
             }
             AccessPlan::IndexScan {
@@ -4914,11 +5167,7 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if matches_preds_slice(&preds, &vals)? {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
-                        }
+                        push_matched_raw(raw, &mut matched)?;
                         Ok(true)
                     },
                 )?;
@@ -4928,12 +5177,18 @@ impl Engine {
                 prefixes,
             } => {
                 let idx_tbl = Self::idx_table_name(db, &tbl.name, index_name);
-                for raw in view.scan_index_multi_lookup(&idx_tbl, &data_tbl, prefixes)? {
-                    let vals = decode_positional_for_table(tbl, &raw)?;
-                    if matches_preds_slice(&preds, &vals)? {
-                        charge(size_of::<Vec<Value>>(), 0)?;
-                        matched.push(vals);
-                    }
+                for prefix in prefixes {
+                    view.walk_rows(
+                        RowScan {
+                            data: &data_tbl,
+                            index: Some((&idx_tbl, prefix)),
+                            reverse: false,
+                        },
+                        &mut |_, raw| {
+                            push_matched_raw(raw, &mut matched)?;
+                            Ok(true)
+                        },
+                    )?;
                 }
             }
             AccessPlan::PkRangeScan {
@@ -4948,11 +5203,7 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if matches_preds_slice(&preds, &vals)? {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
-                        }
+                        push_matched_raw(raw, &mut matched)?;
                         Ok(true)
                     },
                 )?;
@@ -4973,11 +5224,7 @@ impl Engine {
                         reverse: false,
                     },
                     &mut |_, raw| {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if matches_preds_slice(&preds, &vals)? {
-                            charge(size_of::<Vec<Value>>(), 0)?;
-                            matched.push(vals);
-                        }
+                        push_matched_raw(raw, &mut matched)?;
                         Ok(true)
                     },
                 )?;
@@ -4987,11 +5234,7 @@ impl Engine {
                     Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, true)
                 });
                 let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
-                    let vals = decode_positional_for_table(tbl, raw)?;
-                    if matches_preds_slice(&preds, &vals)? {
-                        charge(size_of::<Vec<Value>>(), 0)?;
-                        matched.push(vals);
-                    }
+                    push_matched_raw(raw, &mut matched)?;
                     Ok(true)
                 };
                 if let Some(ref pred) = zone_pred {
@@ -5019,23 +5262,21 @@ impl Engine {
             _ => unreachable!(),
         }
 
-        sort_positional(&mut matched, &order);
+        sort_positional(&mut matched, &order_remap);
 
         let start = offset.min(matched.len());
         let end = limit.map_or(matched.len(), |l| {
             start.saturating_add(l).min(matched.len())
         });
-        let next_cursor = if start < end && end < matched.len() {
-            matched[end - 1].get(pk_idx).map(format_cursor_value)
+        let next_cursor = if let Some(pk_pos) = pk_remap
+            && start < end
+            && end < matched.len()
+        {
+            matched[end - 1].get(pk_pos).map(format_cursor_value)
         } else {
             None
         };
-        let rows = matched
-            .into_iter()
-            .skip(start)
-            .take(end - start)
-            .map(|vals| proj.project(vals))
-            .collect();
+        let rows = project_sorted_slice(matched, start, end, &proj_remap, proj_identity);
 
         let _ = decode_selected_columns;
         Ok(Some(QueryResult::Rows {
@@ -5089,15 +5330,103 @@ fn eval_covering_pred(
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn build_sorted_projection_plan(
+    proj_indices: &[usize],
+    order: &[(usize, SortOrder)],
+    pk_idx: usize,
+    need_pk: bool,
+) -> (
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, SortOrder)>,
+    Option<usize>,
+    bool,
+) {
+    let mut needed: Vec<usize> = Vec::with_capacity(proj_indices.len() + order.len() + 1);
+    let mut add_col = |c: usize| -> usize {
+        if let Some(pos) = needed.iter().position(|&x| x == c) {
+            pos
+        } else {
+            let pos = needed.len();
+            needed.push(c);
+            pos
+        }
+    };
+    let proj_remap: Vec<usize> = proj_indices.iter().map(|&c| add_col(c)).collect();
+    let order_remap: Vec<(usize, SortOrder)> =
+        order.iter().map(|&(c, dir)| (add_col(c), dir)).collect();
+    let pk_remap = need_pk.then(|| add_col(pk_idx));
+    let proj_identity =
+        proj_remap.len() == needed.len() && proj_remap.iter().enumerate().all(|(i, &p)| i == p);
+    (needed, proj_remap, order_remap, pk_remap, proj_identity)
+}
+
 #[inline]
-fn charge_row_mem(values: &[Value]) -> Result<(), HpqlError> {
+fn select_from_slice(vals: &[Value], needed_cols: &[usize]) -> Vec<Value> {
+    needed_cols
+        .iter()
+        .map(|&idx| vals.get(idx).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
+fn project_sorted_slice(
+    matched: Vec<Vec<Value>>,
+    start: usize,
+    end: usize,
+    proj_remap: &[usize],
+    proj_identity: bool,
+) -> Vec<Row> {
+    let unique_proj = if proj_identity {
+        true
+    } else {
+        let mut unique = true;
+        'outer: for (i, &p) in proj_remap.iter().enumerate() {
+            for &q in &proj_remap[i + 1..] {
+                if p == q {
+                    unique = false;
+                    break 'outer;
+                }
+            }
+        }
+        unique
+    };
+    matched
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .map(|mut vals| {
+            if proj_identity {
+                Row { values: vals }
+            } else if unique_proj {
+                let mut out = Vec::with_capacity(proj_remap.len());
+                for &idx in proj_remap {
+                    out.push(
+                        vals.get_mut(idx)
+                            .map_or(Value::Null, |slot| std::mem::replace(slot, Value::Null)),
+                    );
+                }
+                Row { values: out }
+            } else {
+                let mut out = Vec::with_capacity(proj_remap.len());
+                for &idx in proj_remap {
+                    out.push(vals.get(idx).cloned().unwrap_or(Value::Null));
+                }
+                Row { values: out }
+            }
+        })
+        .collect()
+}
+
+#[inline]
+pub(super) fn charge_row_mem(values: &[Value]) -> Result<(), HpqlError> {
     let bytes = size_of::<Row>()
         + values.len().saturating_mul(size_of::<Value>())
         + values.iter().map(super::heap_bytes).sum::<usize>();
     charge(bytes, 1)
 }
 
-fn sort_positional(rows: &mut [Vec<Value>], order: &[(usize, SortOrder)]) {
+pub(super) fn sort_positional(rows: &mut [Vec<Value>], order: &[(usize, SortOrder)]) {
     if order.is_empty() {
         return;
     }

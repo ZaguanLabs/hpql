@@ -146,7 +146,11 @@ pub(super) fn record(
     old: Option<&RowMap>,
     new: Option<&RowMap>,
 ) -> Result<(), HpqlError> {
-    if tx.untracked.contains(&tbl.name) {
+    if !tx
+        .any_change_tracked
+        .load(std::sync::atomic::Ordering::Acquire)
+        || tx.untracked.contains(&tbl.name)
+    {
         return Ok(());
     }
     let table = name(db, &tbl.name);

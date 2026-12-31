@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hpql_core::HpqlError;
 use hpql_storage::Transaction;
 
-use super::{Catalog, Engine, RowMap, decode_row_for_table, encode_key_value, now_micros};
+use super::{Catalog, Engine, RowMap, decode_row_for_table, now_micros};
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -73,14 +73,29 @@ impl Snapshot {
             .and_then(|d| d.tables.get(table))
             .ok_or_else(|| invalid("unknown table"))?;
         let pk = Engine::pk_col(schema)?;
+        let ttl_idx = Engine::ttl_col_idx(schema);
+        let no_vgen = !schema.has_virtual_generated_columns();
+        let mut pk_buf = Vec::with_capacity(32);
         self.tx
             .snapshot()
             .visit(&Engine::data_table_name(db, table), &mut |key, value| {
+                if no_vgen
+                    && ttl_idx.is_some()
+                    && let Some(iv) = super::row_codec::IndexedRowView::parse(value)
+                    && Engine::is_expired_indexed(&iv, ttl_idx, self.cutoff)
+                {
+                    return Ok(());
+                }
                 let row = decode_row_for_table(schema, value)?;
-                if row.get(&pk.name).is_none_or(|v| encode_key_value(v) != key) {
+                pk_buf.clear();
+                let Some(pk_val) = row.get(&pk.name) else {
+                    return Err(invalid("row primary key mismatch"));
+                };
+                crate::eval::encode_key_value_into(pk_val, &mut pk_buf);
+                if pk_buf.as_slice() != key {
                     return Err(invalid("row primary key mismatch"));
                 }
-                if !Engine::is_expired(schema, &row, self.cutoff) {
+                if ttl_idx.is_none() || !Engine::is_expired(schema, &row, self.cutoff) {
                     visitor(key, row)?;
                 }
                 Ok(())

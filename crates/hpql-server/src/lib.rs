@@ -102,12 +102,10 @@ impl AuthRateLimiter {
     }
 }
 
-fn canonical_peer_ip(ip: IpAddr) -> String {
+fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or_else(|| ip.to_string(), |v4| v4.to_string()),
-        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
 }
 
@@ -372,10 +370,11 @@ pub fn spawn_tls_accept_loop_with_limits(
             match listener.accept().await {
                 Ok((tcp, peer)) => {
                     let _ = tcp.set_nodelay(true);
-                    let peer_ip = canonical_peer_ip(peer.ip());
-                    let Some(permit) = limits.network_connection(&peer_ip) else {
+                    let peer_addr = canonical_ip(peer.ip());
+                    let Some(permit) = limits.network_connection(peer_addr) else {
                         continue;
                     };
+                    let peer_ip = peer_addr.to_string();
                     let policy = Arc::clone(&limits);
                     let eng = Arc::clone(&engine);
                     let acc = acceptor.clone();
@@ -432,10 +431,11 @@ pub fn spawn_insecure_tcp_accept_loop_with_limits(
             match listener.accept().await {
                 Ok((tcp, peer)) => {
                     let _ = tcp.set_nodelay(true);
-                    let peer_ip = canonical_peer_ip(peer.ip());
-                    let Some(permit) = limits.network_connection(&peer_ip) else {
+                    let peer_addr = canonical_ip(peer.ip());
+                    let Some(permit) = limits.network_connection(peer_addr) else {
                         continue;
                     };
+                    let peer_ip = peer_addr.to_string();
                     let policy = Arc::clone(&limits);
                     let eng = Arc::clone(&engine);
                     tokio::spawn(async move {
@@ -754,10 +754,10 @@ fn is_tx_end_query_frame(frame: &Frame) -> bool {
     if frame.payload.len() > 256 {
         return false;
     }
-    let Ok(req) = frame.decode_json::<QueryRequest>() else {
+    let Some(statement) = frame.peek_query_statement() else {
         return false;
     };
-    let trimmed = req.statement.trim().trim_end_matches(';').trim();
+    let trimmed = statement.trim().trim_end_matches(';').trim();
     trimmed.eq_ignore_ascii_case("COMMIT")
         || trimmed.eq_ignore_ascii_case("ROLLBACK")
         || trimmed.eq_ignore_ascii_case("END")
@@ -964,6 +964,7 @@ async fn dispatch_frame(
             dispatch_bulk(engine, session, frame, limits).await
         }
         Opcode::TxBegin => {
+            static STMT_BEGIN: OnceLock<Arc<Statement>> = OnceLock::new();
             let read_only = match frame.payload.as_ref() {
                 [] | [0] => false,
                 [1] => true,
@@ -972,7 +973,7 @@ async fn dispatch_frame(
             run_statement(
                 engine,
                 session,
-                Arc::new(Statement::Begin),
+                Arc::clone(STMT_BEGIN.get_or_init(|| Arc::new(Statement::Begin))),
                 HashMap::new(),
                 limits,
             )
@@ -990,16 +991,17 @@ async fn dispatch_frame(
             })
         }
         Opcode::TxCommit | Opcode::TxRollback => {
+            static STMT_COMMIT: OnceLock<Arc<Statement>> = OnceLock::new();
+            static STMT_ROLLBACK: OnceLock<Arc<Statement>> = OnceLock::new();
             if !wire_tx.is_some_and(|tx| frame.payload.as_ref() == tx.id.to_le_bytes()) {
                 return Err(HpqlError::TransactionState("invalid transaction ID"));
             }
             let stmt = if frame.opcode == Opcode::TxCommit {
-                Statement::Commit
+                Arc::clone(STMT_COMMIT.get_or_init(|| Arc::new(Statement::Commit)))
             } else {
-                Statement::Rollback
+                Arc::clone(STMT_ROLLBACK.get_or_init(|| Arc::new(Statement::Rollback)))
             };
-            let result =
-                run_statement(engine, session, Arc::new(stmt), HashMap::new(), limits).await;
+            let result = run_statement(engine, session, stmt, HashMap::new(), limits).await;
             if !session.as_ref().is_some_and(Session::in_transaction) {
                 *wire_tx = None;
             }

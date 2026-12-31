@@ -367,11 +367,7 @@ fn hash_partition_value(v: &Value, state: &mut impl Hasher) {
         }
         Value::Decimal { mantissa, scale } => {
             2_u8.hash(state);
-            let f = if *mantissa == 0 {
-                0.0
-            } else {
-                format!("{mantissa}e-{scale}").parse::<f64>().unwrap_or(0.0)
-            };
+            let f = super::group::decimal_to_f64_lossy(*mantissa, *scale);
             f.to_bits().hash(state);
         }
         Value::Str(s) => {
@@ -528,11 +524,7 @@ impl RunningSum {
                 Ok(())
             }
             Value::Decimal { mantissa, scale } => {
-                let f = if *mantissa == 0 {
-                    0.0
-                } else {
-                    format!("{mantissa}e-{scale}").parse::<f64>().unwrap_or(0.0)
-                };
+                let f = super::group::decimal_to_f64_lossy(*mantissa, *scale);
                 self.add_f64(f);
                 Ok(())
             }
@@ -932,30 +924,32 @@ pub(super) fn evaluate_windows(
 
     for plan in &plans {
         let sqlite_mode = crate::eval::is_sqlite_mode();
-        let mut partitions: HashMap<PartitionKey, Vec<usize>> = HashMap::new();
-        for (row_idx, row) in rows.iter().enumerate() {
-            let mut pkey = Vec::with_capacity(plan.over.partition_by.len());
-            let mut key_bytes = 64usize;
-            for expr in &plan.over.partition_by {
-                let mut v = eval_expr(expr, Some(row), params)?;
-                if matches!(expr, Expr::Collate { nocase: true, .. })
-                    && let Value::Str(s) = v
-                {
-                    v = Value::Str(if sqlite_mode {
-                        s.to_ascii_lowercase()
-                    } else {
-                        s.to_lowercase()
-                    });
+        let partitions: Vec<Vec<usize>> = if plan.over.partition_by.is_empty() {
+            vec![(0..rows.len()).collect()]
+        } else {
+            let mut map: HashMap<PartitionKey, Vec<usize>> = HashMap::new();
+            for (row_idx, row) in rows.iter().enumerate() {
+                let mut pkey = Vec::with_capacity(plan.over.partition_by.len());
+                let mut key_bytes = 64usize;
+                for expr in &plan.over.partition_by {
+                    let mut v = eval_expr(expr, Some(row), params)?;
+                    if matches!(expr, Expr::Collate { nocase: true, .. })
+                        && let Value::Str(s) = v
+                    {
+                        v = Value::Str(if sqlite_mode {
+                            s.to_ascii_lowercase()
+                        } else {
+                            s.to_lowercase()
+                        });
+                    }
+                    key_bytes += heap_bytes(&v) + 24;
+                    pkey.push(v);
                 }
-                key_bytes += heap_bytes(&v) + 24;
-                pkey.push(v);
+                charge(key_bytes, 1)?;
+                map.entry(PartitionKey(pkey)).or_default().push(row_idx);
             }
-            charge(key_bytes, 1)?;
-            partitions
-                .entry(PartitionKey(pkey))
-                .or_default()
-                .push(row_idx);
-        }
+            map.into_values().collect()
+        };
 
         let is_top_n_target =
             top_n_hint.is_some_and(|(alias, _)| plan.alias.as_deref() == Some(alias));
@@ -969,7 +963,7 @@ pub(super) fn evaluate_windows(
         }
 
         let mut computed: Vec<(usize, Value)> = Vec::with_capacity(rows.len());
-        for (_pkey, indices) in partitions {
+        for indices in partitions {
             let mut entries: Vec<(usize, Vec<Value>)> = Vec::with_capacity(indices.len());
             for row_idx in indices {
                 let mut okeys = Vec::with_capacity(plan.over.order_by.len());

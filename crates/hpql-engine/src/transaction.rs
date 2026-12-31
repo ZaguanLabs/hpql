@@ -48,6 +48,20 @@ impl Locks {
         self.acquired.store(true, Ordering::Relaxed);
         Ok(())
     }
+
+    pub(crate) fn lock_flat(
+        &self,
+        db: &str,
+        table: &str,
+        batch: &hpql_storage::FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.manager.lock_rows_flat(self.owner, db, table, batch)?;
+        self.acquired.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl Drop for Locks {
@@ -110,6 +124,7 @@ pub(crate) struct ActiveTx {
     /// Deferred vector index additions (`Some`) or removals (`None`) from transactional DDL.
     pub pending_vector_defs: BTreeMap<(String, String, String), Option<Arc<FlatVectorIndex>>>,
     pub live_hub: crate::exec::live::LiveHub,
+    pub any_change_tracked: Arc<AtomicBool>,
     pub live_events: Vec<crate::exec::live::PendingLiveEvent>,
     pub live_events_bytes: usize,
     pub live_overflow: BTreeMap<(String, String), u64>,
@@ -126,6 +141,7 @@ impl ActiveTx {
         generation: u64,
         pinned: crate::exec::vector::Pinned,
         live_hub: crate::exec::live::LiveHub,
+        any_change_tracked: Arc<AtomicBool>,
     ) -> Self {
         Self {
             data,
@@ -141,6 +157,7 @@ impl ActiveTx {
             pending_created_tables: std::collections::BTreeSet::new(),
             pending_vector_defs: BTreeMap::new(),
             live_hub,
+            any_change_tracked,
             live_events: Vec::new(),
             live_events_bytes: 0,
             live_overflow: BTreeMap::new(),
@@ -244,6 +261,15 @@ impl ActiveTx {
         pks: &[Vec<u8>],
     ) -> Result<(), HpqlError> {
         self.locks.lock_batch(db, table, pks)
+    }
+
+    pub(crate) fn lock_flat(
+        &self,
+        db: &str,
+        table: &str,
+        batch: &hpql_storage::FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        self.locks.lock_flat(db, table, batch)
     }
 }
 

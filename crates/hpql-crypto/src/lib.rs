@@ -12,8 +12,8 @@ use argon2::{
 use blake2::{Blake2bMac, digest::Mac, digest::consts::U32};
 use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::{
-    Key, XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, Payload},
+    Key, Tag, XChaCha20Poly1305, XNonce,
+    aead::{AeadCore, AeadInPlace, KeyInit},
 };
 use hpql_core::HpqlError;
 use sha1::{Digest, Sha1};
@@ -24,6 +24,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const MASTER_KEY_LEN: usize = 32;
 /// Size of an `XChaCha20-Poly1305` nonce in bytes.
 pub const NONCE_LEN: usize = 24;
+/// Size of a `Poly1305` authentication tag in bytes.
+pub const TAG_LEN: usize = 16;
 
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
 pub fn fill_random(dest: &mut [u8]) {
@@ -204,46 +206,123 @@ impl PageCipher {
         }
     }
 
+    /// Encrypts `plaintext` with arbitrary caller-supplied `aad` directly into fixed slice `out`
+    /// (`out.len()` must equal `NONCE_LEN + plaintext.len() + TAG_LEN`), with zero heap allocs.
+    pub fn encrypt_authenticated_into_slice(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), HpqlError> {
+        let expected = NONCE_LEN + plaintext.len() + TAG_LEN;
+        if out.len() != expected {
+            return Err(HpqlError::Crypto(
+                "invalid sealed page buffer length".to_owned(),
+            ));
+        }
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        out[..NONCE_LEN].copy_from_slice(nonce.as_slice());
+        let ct_end = NONCE_LEN + plaintext.len();
+        out[NONCE_LEN..ct_end].copy_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, aad, &mut out[NONCE_LEN..ct_end])
+            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
+        out[ct_end..].copy_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Decrypts `sealed` with arbitrary caller-supplied `aad` directly into fixed slice `out`
+    /// (`out.len()` must equal `sealed.len() - NONCE_LEN - TAG_LEN`), with zero heap allocs.
+    pub fn decrypt_authenticated_into_slice(
+        &self,
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), HpqlError> {
+        if sealed.len() < NONCE_LEN + TAG_LEN {
+            return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
+        }
+        let plain_len = sealed.len() - NONCE_LEN - TAG_LEN;
+        if out.len() != plain_len {
+            return Err(HpqlError::Crypto(
+                "invalid plaintext page buffer length".to_owned(),
+            ));
+        }
+        let (nonce_bytes, rest) = sealed.split_at(NONCE_LEN);
+        let (ct, tag_bytes) = rest.split_at(plain_len);
+        out.copy_from_slice(ct);
+        self.cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(nonce_bytes),
+                aad,
+                out,
+                Tag::from_slice(tag_bytes),
+            )
+            .map_err(|_| HpqlError::Crypto("page authentication failed".to_owned()))
+    }
+
+    /// Encrypts `plaintext` with arbitrary caller-supplied `aad`, appending
+    /// `nonce || ciphertext || tag` directly into `out` in place (zero intermediate buffers).
+    pub fn encrypt_authenticated_into(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        out.reserve(NONCE_LEN + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(nonce.as_slice());
+        let ct_start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, aad, &mut out[ct_start..])
+            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
     /// Encrypts `plaintext` with arbitrary caller-supplied `aad`, returning `nonce || ciphertext || tag`.
     pub fn encrypt_authenticated(
         &self,
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, HpqlError> {
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let ciphertext = self
-            .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
-
-        let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        out.extend_from_slice(nonce.as_slice());
-        out.extend_from_slice(&ciphertext);
+        let mut out = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
+        self.encrypt_authenticated_into(aad, plaintext, &mut out)?;
         Ok(out)
+    }
+
+    /// Decrypts and authenticates ciphertext produced by [`Self::encrypt_authenticated`],
+    /// writing plaintext into `out` (reusing its backing allocation).
+    pub fn decrypt_authenticated_into(
+        &self,
+        aad: &[u8],
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        if sealed.len() < NONCE_LEN + TAG_LEN {
+            return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
+        }
+        let (nonce_bytes, rest) = sealed.split_at(NONCE_LEN);
+        let (ct, tag_bytes) = rest.split_at(rest.len() - TAG_LEN);
+        let nonce = XNonce::from_slice(nonce_bytes);
+        let tag = Tag::from_slice(tag_bytes);
+        out.clear();
+        out.extend_from_slice(ct);
+        if self.cipher.decrypt_in_place_detached(nonce, aad, out, tag).is_err() {
+            out.clear();
+            return Err(HpqlError::Crypto("page authentication failed".to_owned()));
+        }
+        Ok(())
     }
 
     /// Decrypts and authenticates ciphertext produced by [`Self::encrypt_authenticated`].
     pub fn decrypt_authenticated(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, HpqlError> {
-        if sealed.len() < NONCE_LEN {
-            return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
-        }
-        let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
-        let nonce = XNonce::from_slice(nonce_bytes);
-        self.cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| HpqlError::Crypto("page authentication failed".to_owned()))
+        let mut out = Vec::with_capacity(sealed.len().saturating_sub(NONCE_LEN + TAG_LEN));
+        self.decrypt_authenticated_into(aad, sealed, &mut out)?;
+        Ok(out)
     }
 
     fn page_aad(&self, page_id: u64) -> ([u8; 26], usize) {
@@ -258,10 +337,111 @@ impl PageCipher {
         }
     }
 
+    /// Encrypts `plaintext` bound to `page_id` (and `db_id` in v2), appending
+    /// `nonce || ciphertext || tag` directly into `out`.
+    pub fn encrypt_page_into(
+        &self,
+        page_id: u64,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        let (aad, len) = self.page_aad(page_id);
+        self.encrypt_authenticated_into(&aad[..len], plaintext, out)
+    }
+
+    /// Encrypts `[flag] || body` bound to `page_id` directly into `out` without allocating
+    /// an intermediate combined plaintext buffer.
+    pub fn encrypt_page_with_flag_into(
+        &self,
+        page_id: u64,
+        flag: u8,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        let (aad, aad_len) = self.page_aad(page_id);
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        out.reserve(NONCE_LEN + 1 + body.len() + TAG_LEN);
+        out.extend_from_slice(nonce.as_slice());
+        let ct_start = out.len();
+        out.push(flag);
+        out.extend_from_slice(body);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, &aad[..aad_len], &mut out[ct_start..])
+            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Encrypts `plaintext` bound to `page_id` directly into fixed slice `out`
+    /// (`out.len()` must equal `NONCE_LEN + plaintext.len() + TAG_LEN`), with zero heap allocs.
+    pub fn encrypt_page_into_slice(
+        &self,
+        page_id: u64,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), HpqlError> {
+        let expected = NONCE_LEN + plaintext.len() + TAG_LEN;
+        if out.len() != expected {
+            return Err(HpqlError::Crypto("invalid sealed page buffer length".to_owned()));
+        }
+        let (aad, aad_len) = self.page_aad(page_id);
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        out[..NONCE_LEN].copy_from_slice(nonce.as_slice());
+        let ct_end = NONCE_LEN + plaintext.len();
+        out[NONCE_LEN..ct_end].copy_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(&nonce, &aad[..aad_len], &mut out[NONCE_LEN..ct_end])
+            .map_err(|_| HpqlError::Crypto("page encryption failed".to_owned()))?;
+        out[ct_end..].copy_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Decrypts `sealed` bound to `page_id` directly into fixed slice `out`
+    /// (`out.len()` must equal `sealed.len() - NONCE_LEN - TAG_LEN`), with zero heap allocs.
+    pub fn decrypt_page_into_slice(
+        &self,
+        page_id: u64,
+        sealed: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), HpqlError> {
+        if sealed.len() < NONCE_LEN + TAG_LEN {
+            return Err(HpqlError::Crypto("sealed page truncated".to_owned()));
+        }
+        let plain_len = sealed.len() - NONCE_LEN - TAG_LEN;
+        if out.len() != plain_len {
+            return Err(HpqlError::Crypto("invalid plaintext page buffer length".to_owned()));
+        }
+        let (aad, aad_len) = self.page_aad(page_id);
+        let (nonce_bytes, rest) = sealed.split_at(NONCE_LEN);
+        let (ct, tag_bytes) = rest.split_at(plain_len);
+        out.copy_from_slice(ct);
+        self.cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(nonce_bytes),
+                &aad[..aad_len],
+                out,
+                Tag::from_slice(tag_bytes),
+            )
+            .map_err(|_| HpqlError::Crypto("page authentication failed".to_owned()))
+    }
+
     /// Encrypts `plaintext` bound to `page_id` (and `db_id` in v2), returning `nonce || ciphertext || tag`.
     pub fn encrypt_page(&self, page_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, HpqlError> {
         let (aad, len) = self.page_aad(page_id);
         self.encrypt_authenticated(&aad[..len], plaintext)
+    }
+
+    /// Decrypts and authenticates a page previously produced by [`Self::encrypt_page`] into `out`.
+    pub fn decrypt_page_into(
+        &self,
+        page_id: u64,
+        sealed: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HpqlError> {
+        let (aad, len) = self.page_aad(page_id);
+        self.decrypt_authenticated_into(&aad[..len], sealed, out)
     }
 
     /// Decrypts and authenticates a page previously produced by [`Self::encrypt_page`].

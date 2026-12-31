@@ -350,6 +350,20 @@ impl Frame {
             .map_err(|e| HpqlError::Wire(format!("failed to decode payload: {e}")))
     }
 
+    /// Borrows the `"statement"` string from a JSON [`QueryRequest`] frame without
+    /// allocating the parameter map or cloning unescaped statements.
+    #[must_use]
+    pub fn peek_query_statement(&self) -> Option<std::borrow::Cow<'_, str>> {
+        #[derive(Deserialize)]
+        struct StatementPeek<'a> {
+            #[serde(borrow)]
+            statement: std::borrow::Cow<'a, str>,
+        }
+        serde_json::from_slice::<StatementPeek<'_>>(&self.payload)
+            .ok()
+            .map(|p| p.statement)
+    }
+
     /// Encodes the frame into `dst`.
     pub fn encode(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
         self.encode_header(dst)?;
@@ -357,7 +371,7 @@ impl Frame {
         Ok(())
     }
 
-    fn encode_header(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
+    fn encode_header_array(&self) -> Result<[u8; FRAME_HEADER_LEN], HpqlError> {
         if self.payload.len() > MAX_PAYLOAD_LEN {
             return Err(HpqlError::Wire(format!(
                 "payload length {} exceeds limit {MAX_PAYLOAD_LEN}",
@@ -366,12 +380,17 @@ impl Frame {
         }
         let payload_len = u32::try_from(self.payload.len())
             .map_err(|_| HpqlError::Wire("payload length overflow".to_owned()))?;
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        hdr[..4].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&self.stream_id.to_le_bytes());
+        hdr[8] = self.opcode as u8;
+        hdr[9] = self.flags;
+        Ok(hdr)
+    }
 
-        dst.reserve(FRAME_HEADER_LEN);
-        dst.put_u32_le(payload_len);
-        dst.put_u32_le(self.stream_id);
-        dst.put_u8(self.opcode as u8);
-        dst.put_u8(self.flags);
+    fn encode_header(&self, dst: &mut BytesMut) -> Result<(), HpqlError> {
+        let hdr = self.encode_header_array()?;
+        dst.put_slice(&hdr);
         Ok(())
     }
 
@@ -444,19 +463,31 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), HpqlError> {
-    // Coalesce small responses into one write. Stream large bodies from Bytes.
-    let small = frame.payload.len() <= 8192;
-    let mut buf =
-        BytesMut::with_capacity(FRAME_HEADER_LEN + if small { frame.payload.len() } else { 0 });
-    frame.encode_header(&mut buf)?;
-    if small {
+    // Coalesce tiny frames on the stack (zero heap alloc), medium frames in one buffer,
+    // and stream large payloads directly after a stack header array.
+    let hdr = frame.encode_header_array()?;
+    let payload_len = frame.payload.len();
+    if payload_len <= 256 {
+        let mut stack = [0u8; FRAME_HEADER_LEN + 256];
+        stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+        stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload_len].copy_from_slice(&frame.payload);
+        writer
+            .write_all(&stack[..FRAME_HEADER_LEN + payload_len])
+            .await
+            .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
+    } else if payload_len <= 8192 {
+        let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + payload_len);
+        buf.put_slice(&hdr);
         buf.put_slice(&frame.payload);
-    }
-    writer
-        .write_all(&buf)
-        .await
-        .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
-    if !small {
+        writer
+            .write_all(&buf)
+            .await
+            .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
+    } else {
+        writer
+            .write_all(&hdr)
+            .await
+            .map_err(|e| HpqlError::Wire(format!("frame write failed: {e}")))?;
         writer
             .write_all(&frame.payload)
             .await
@@ -536,9 +567,10 @@ impl FrameHeader {
         self.stream_id
     }
 
-    /// Incrementally reads the frame payload in bounded 64 KiB chunks so an
-    /// attacker sending a 10-byte header claiming 16 MiB cannot force an
-    /// immediate 16 MiB allocation before any body bytes arrive.
+    /// Incrementally reads the frame payload in bounded 64 KiB chunks directly into a
+    /// `BytesMut` buffer so an attacker sending a 10-byte header claiming 16 MiB cannot
+    /// force an immediate 16 MiB allocation before any body bytes arrive, while avoiding
+    /// intermediate stack scratch copies.
     pub async fn read_body<R: AsyncRead + Unpin>(self, reader: &mut R) -> Result<Frame, HpqlError> {
         const CHUNK_SIZE: usize = 64 * 1024;
         let Self {
@@ -547,29 +579,31 @@ impl FrameHeader {
             opcode,
             flags,
         } = self;
-        let mut payload = Vec::with_capacity(payload_len.min(CHUNK_SIZE));
+        let mut payload = BytesMut::with_capacity(payload_len.min(CHUNK_SIZE));
         let mut remaining = payload_len;
-        let mut scratch = [0u8; 8192];
         while remaining > 0 {
-            let want = remaining.min(scratch.len());
-            let n = reader
-                .read(&mut scratch[..want])
-                .await
-                .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
-            if n == 0 {
-                return Err(HpqlError::Wire(
-                    "frame payload read failed: unexpected eof".to_owned(),
-                ));
+            let step = remaining.min(CHUNK_SIZE);
+            payload.reserve(step);
+            let mut limited = (&mut *reader).take(step as u64);
+            while limited.limit() > 0 {
+                let n = limited
+                    .read_buf(&mut payload)
+                    .await
+                    .map_err(|e| HpqlError::Wire(format!("frame payload read failed: {e}")))?;
+                if n == 0 {
+                    return Err(HpqlError::Wire(
+                        "frame payload read failed: unexpected eof".to_owned(),
+                    ));
+                }
+                remaining -= n;
             }
-            payload.extend_from_slice(&scratch[..n]);
-            remaining -= n;
         }
 
         Ok(Frame {
             stream_id,
             opcode,
             flags,
-            payload: Bytes::from(payload),
+            payload: payload.freeze(),
         })
     }
 }

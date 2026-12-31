@@ -12,14 +12,13 @@ use super::compact::{
 };
 use super::{
     AggCtx, CteEnv, Engine, Params, QueryResult, RowMap, Session, compare_keys,
-    eval_aggregate_expr, eval_having_expr_with_select, heap_bytes, resolve_col, subquery,
-    values_equal,
+    eval_aggregate_expr, eval_having_expr_with_select, heap_bytes, subquery, values_equal,
 };
 
 /// Single-value distinct key for `COUNT(DISTINCT)` and `SUM(DISTINCT)` that
 /// unifies numeric equivalence classes (`I32`, `I64`, `Bool`, `F64`, `Decimal`)
 /// while preserving `Hash`/`Eq` consistency.
-pub(super) struct DistinctValue(Value);
+pub(super) struct DistinctValue(pub(super) Value);
 
 impl DistinctValue {
     pub(super) fn new(value: Value) -> Option<Self> {
@@ -52,6 +51,29 @@ impl PartialEq for DistinctValue {
 
 impl Eq for DistinctValue {}
 
+/// Lossy conversion from `Decimal(mantissa, scale)` to `f64` matching
+/// `format!("{mantissa}e-{scale}").parse::<f64>()` bit-for-bit without heap allocation.
+#[inline]
+pub(super) fn decimal_to_f64_lossy(mantissa: i128, scale: u8) -> f64 {
+    use std::io::Write;
+    if mantissa == 0 {
+        return 0.0;
+    }
+    if scale == 0 {
+        #[allow(clippy::cast_precision_loss)]
+        return mantissa as f64;
+    }
+    let mut buf = [0u8; 64];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if write!(&mut cur, "{mantissa}e-{scale}").is_ok() {
+        let len = usize::try_from(cur.position()).unwrap_or(0);
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return s.parse::<f64>().unwrap_or(0.0);
+        }
+    }
+    0.0
+}
+
 fn canonical_numeric_hash_bits(v: &Value) -> Option<u64> {
     let f = match v {
         Value::Bool(b) => f64::from(u8::from(*b)),
@@ -59,18 +81,7 @@ fn canonical_numeric_hash_bits(v: &Value) -> Option<u64> {
         #[allow(clippy::cast_precision_loss)]
         Value::I64(n) => *n as f64,
         Value::F64(f) => *f,
-        Value::Decimal { mantissa, scale } => {
-            if *mantissa == 0 {
-                0.0
-            } else if *scale == 0 {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    *mantissa as f64
-                }
-            } else {
-                format!("{mantissa}e-{scale}").parse::<f64>().unwrap_or(0.0)
-            }
-        }
+        Value::Decimal { mantissa, scale } => decimal_to_f64_lossy(*mantissa, *scale),
         _ => return None,
     };
     Some(if f == 0.0 {
@@ -213,11 +224,11 @@ pub(super) fn deduplicate_with_nocase(
 ) -> Result<(), HpqlError> {
     let any_nocase = nocase_cols.iter().any(|&b| b);
     let sqlite_mode = crate::eval::is_sqlite_mode();
-    let mut seen = HashSet::new();
     let mut keep = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        charge(1, row.values.len().max(1))?;
-        let unique = if any_nocase {
+    if any_nocase {
+        let mut seen = HashSet::new();
+        for row in rows.iter() {
+            charge(1, row.values.len().max(1))?;
             let norm: Vec<Value> = row
                 .values
                 .iter()
@@ -236,16 +247,23 @@ pub(super) fn deduplicate_with_nocase(
                     }
                 })
                 .collect();
-            Key::new(norm).is_none_or(|key| seen.insert(key))
-        } else {
-            Key::new(row.values.clone()).is_none_or(|key| seen.insert(key))
-        };
-        if unique {
-            charge(48, 0)?;
+            let unique = Key::new(norm).is_none_or(|key| seen.insert(key));
+            if unique {
+                charge(48, 0)?;
+            }
+            keep.push(unique);
         }
-        keep.push(unique);
+    } else {
+        let mut seen: HashSet<Key<&[Value]>> = HashSet::with_capacity(rows.len().min(4096));
+        for row in rows.iter() {
+            charge(1, row.values.len().max(1))?;
+            let unique = Key::new(row.values.as_slice()).is_none_or(|key| seen.insert(key));
+            if unique {
+                charge(48, 0)?;
+            }
+            keep.push(unique);
+        }
     }
-    drop(seen);
     let mut flags = keep.iter();
     rows.retain(|_| flags.next() == Some(&true));
     if let Some(source) = source {
@@ -290,10 +308,8 @@ fn try_fast_single_col_buckets<'a>(
 
     for row in rows {
         charge(size_of::<Value>(), 1)?;
-        let val_ref_owned;
         let val: &Value = if let Some(c) = col_ref {
-            val_ref_owned = resolve_col(c, Some(row));
-            &val_ref_owned
+            crate::eval::resolve_col_ref(c, Some(row))
         } else {
             let v = super::eval_expr(expr, Some(row), params)?;
             charge(heap_bytes(&v), 0)?;
@@ -368,10 +384,10 @@ fn try_fast_single_col_buckets<'a>(
 
             for (i, row) in rows.iter().enumerate() {
                 let key_opt = if let Some(c) = col_ref {
-                    match resolve_col(c, Some(row)) {
+                    match crate::eval::resolve_col_ref(c, Some(row)) {
                         Value::Null => None,
-                        Value::I64(n) | Value::Timestamp(n) => Some(n),
-                        Value::I32(n) | Value::Date(n) => Some(i64::from(n)),
+                        Value::I64(n) | Value::Timestamp(n) => Some(*n),
+                        Value::I32(n) | Value::Date(n) => Some(i64::from(*n)),
                         _ => unreachable!("verified homogeneous integer domain"),
                     }
                 } else {
@@ -415,15 +431,13 @@ fn try_fast_single_col_buckets<'a>(
         Some(SingleColDomain::Str) => {
             let mut arena = StringArena::new();
             let mut keys: Vec<(CompactStr, u64)> = Vec::new();
-            let mut table = SaltedHashTable::with_capacity(rows.len().min(4096));
+            let mut table = SaltedHashTable::with_capacity(rows.len().min(256));
             let mut null_group = EMPTY_SLOT;
             let mut groups: Vec<Vec<&RowMap>> = Vec::new();
 
             for (i, row) in rows.iter().enumerate() {
-                let owned_val;
                 let str_opt: Option<&str> = if let Some(c) = col_ref {
-                    owned_val = resolve_col(c, Some(row));
-                    match &owned_val {
+                    match crate::eval::resolve_col_ref(c, Some(row)) {
                         Value::Null => None,
                         Value::Str(s) => Some(s.as_str()),
                         _ => unreachable!("verified homogeneous Str domain"),

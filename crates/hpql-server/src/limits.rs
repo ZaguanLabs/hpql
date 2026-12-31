@@ -2,6 +2,7 @@
 
 use hpql_storage::DiskReserve;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ pub(crate) enum AdmitClass {
 pub struct ServerLimits {
     pub(crate) connections: Connections,
     network_connections: Option<Arc<Semaphore>>,
-    per_ip: Arc<Mutex<HashMap<String, usize>>>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_ip: usize,
     pub(crate) counters: Counters,
     pub(crate) slow_threshold: Duration,
@@ -56,8 +57,8 @@ pub struct ServerLimits {
 pub(crate) struct NetworkConnectionPermit {
     _global: tokio::sync::OwnedSemaphorePermit,
     _network: Option<tokio::sync::OwnedSemaphorePermit>,
-    per_ip: Arc<Mutex<HashMap<String, usize>>>,
-    peer_ip: String,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    peer_ip: IpAddr,
 }
 
 impl Drop for NetworkConnectionPermit {
@@ -177,7 +178,7 @@ impl ServerLimits {
 
     /// Admits a remote TCP/TLS connection while preserving reserved Unix-socket
     /// capacity and enforcing a per-IP connection ceiling.
-    pub(crate) fn network_connection(&self, peer_ip: &str) -> Option<NetworkConnectionPermit> {
+    pub(crate) fn network_connection(&self, peer_ip: IpAddr) -> Option<NetworkConnectionPermit> {
         let network = if let Some(ref sem) = self.network_connections {
             match Arc::clone(sem).try_acquire_owned() {
                 Ok(p) => Some(p),
@@ -191,20 +192,20 @@ impl ServerLimits {
                 .per_ip
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current = counts.get(peer_ip).copied().unwrap_or(0);
-            if current >= self.max_per_ip {
+            let entry = counts.entry(peer_ip).or_insert(0);
+            if *entry >= self.max_per_ip {
                 return None;
             }
-            counts.insert(peer_ip.to_owned(), current + 1);
+            *entry += 1;
         }
         let Some(global) = self.connection() else {
             let mut counts = self
                 .per_ip
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(n) = counts.get_mut(peer_ip) {
+            if let Some(n) = counts.get_mut(&peer_ip) {
                 if *n <= 1 {
-                    counts.remove(peer_ip);
+                    counts.remove(&peer_ip);
                 } else {
                     *n -= 1;
                 }
@@ -215,7 +216,7 @@ impl ServerLimits {
             _global: global,
             _network: network,
             per_ip: Arc::clone(&self.per_ip),
-            peer_ip: peer_ip.to_owned(),
+            peer_ip,
         })
     }
 

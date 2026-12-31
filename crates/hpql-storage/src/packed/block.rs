@@ -221,10 +221,13 @@ pub(crate) fn compress_block_into<'a>(
     allow_shuffle: bool,
 ) -> (u8, &'a [u8]) {
     let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-    scratch.comp.resize(4 + max_out, 0);
+    let needed = 4 + max_out;
+    if scratch.comp.len() < needed {
+        scratch.comp.resize(needed, 0);
+    }
     let raw_len_u32 = u32::try_from(raw.len()).unwrap_or(u32::MAX);
     scratch.comp[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
-    let plain_total = lz4_flex::block::compress_into(raw, &mut scratch.comp[4..])
+    let plain_total = lz4_flex::block::compress_into(raw, &mut scratch.comp[4..needed])
         .ok()
         .map(|w| 4 + w)
         .filter(|&t| t < raw.len());
@@ -234,23 +237,23 @@ pub(crate) fn compress_block_into<'a>(
         allow_shuffle && raw.len() >= 1024 && plain_total.is_none_or(|t| t * 10 > raw.len() * 6);
     if probe_shuffle {
         super::codec::byte_shuffle_4_into(raw, &mut scratch.shuf_in);
-        scratch.shuf_out.resize(4 + max_out, 0);
+        if scratch.shuf_out.len() < needed {
+            scratch.shuf_out.resize(needed, 0);
+        }
         scratch.shuf_out[0..4].copy_from_slice(&raw_len_u32.to_le_bytes());
         if let Ok(written) =
-            lz4_flex::block::compress_into(&scratch.shuf_in, &mut scratch.shuf_out[4..])
+            lz4_flex::block::compress_into(&scratch.shuf_in, &mut scratch.shuf_out[4..needed])
         {
             let shuf_total = 4 + written;
             let baseline = plain_total.unwrap_or(raw.len());
             if shuf_total < raw.len() && shuf_total * 100 <= baseline * 88 {
-                scratch.shuf_out.truncate(shuf_total);
-                return (FLAG_SHUFFLE_LZ4, scratch.shuf_out.as_slice());
+                return (FLAG_SHUFFLE_LZ4, &scratch.shuf_out[..shuf_total]);
             }
         }
     }
 
     if let Some(total) = plain_total {
-        scratch.comp.truncate(total);
-        return (FLAG_LZ4, scratch.comp.as_slice());
+        return (FLAG_LZ4, &scratch.comp[..total]);
     }
     (0, raw)
 }
@@ -284,10 +287,9 @@ fn seal_block_with_options(
     let (flag, body) = compress_block_into(raw, &mut scratch, allow_shuffle);
 
     if let Some(c) = cipher {
-        let mut plain = Vec::with_capacity(1 + body.len());
-        plain.push(flag);
-        plain.extend_from_slice(body);
-        c.encrypt_page(offset, &plain)
+        let mut out = Vec::with_capacity(hpql_crypto::NONCE_LEN + 1 + body.len() + hpql_crypto::TAG_LEN);
+        c.encrypt_page_with_flag_into(offset, flag, body, &mut out)?;
+        Ok(out)
     } else {
         let mut out = Vec::with_capacity(5 + body.len());
         out.push(flag);
@@ -302,48 +304,117 @@ fn seal_block_with_options(
     }
 }
 
+struct UnsealScratch {
+    decrypt_buf: Vec<u8>,
+    shuf_buf: Vec<u8>,
+}
+
+thread_local! {
+    static UNSEAL_SCRATCH: std::cell::RefCell<UnsealScratch> = const {
+        std::cell::RefCell::new(UnsealScratch {
+            decrypt_buf: Vec::new(),
+            shuf_buf: Vec::new(),
+        })
+    };
+}
+
+fn decompress_body_to_vec(
+    flag: u8,
+    body: &[u8],
+    shuf_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, HpqlError> {
+    if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
+        return Err(HpqlError::Corrupt(format!(
+            "unsupported block compression flags 0x{flag:02x}"
+        )));
+    }
+    if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+        if body.len() < 4 {
+            return Err(HpqlError::Corrupt(
+                "truncated shuffle-LZ4 block header".into(),
+            ));
+        }
+        let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        if raw_len > body.len().saturating_mul(256).saturating_add(1024) {
+            return Err(HpqlError::Corrupt(
+                "block shuffle-LZ4 declared size exceeds bounds".into(),
+            ));
+        }
+        if shuf_buf.len() < raw_len {
+            shuf_buf.resize(raw_len, 0);
+        }
+        let n = lz4_flex::block::decompress_into(&body[4..], &mut shuf_buf[..raw_len]).map_err(
+            |e| HpqlError::Corrupt(format!("block shuffle-LZ4 decompression failed: {e}")),
+        )?;
+        let mut raw = vec![0u8; n];
+        super::codec::byte_unshuffle_4_into(&shuf_buf[..n], &mut raw);
+        if shuf_buf.capacity() > OUTLIER_SHRINK_THRESHOLD
+            && raw_len.saturating_mul(4) < shuf_buf.capacity()
+        {
+            shuf_buf.clear();
+            shuf_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+        }
+        Ok(raw)
+    } else if (flag & FLAG_LZ4) != 0 {
+        lz4_flex::decompress_size_prepended(body)
+            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
 /// Verifies integrity (CRC32C or AEAD) and decompresses a sealed block.
 pub(crate) fn unseal_block(
     sealed: &[u8],
     offset: u64,
     cipher: Option<&PageCipher>,
 ) -> Result<BlockData, HpqlError> {
-    let decrypted;
-    let (flag, body): (u8, &[u8]) = if let Some(c) = cipher {
-        decrypted = c.decrypt_page(offset, sealed)?;
-        let (&flag, rest) = decrypted
-            .split_first()
-            .ok_or_else(|| HpqlError::Corrupt("empty encrypted block".into()))?;
-        (flag, rest)
-    } else {
-        if sealed.len() < 5 {
-            return Err(HpqlError::Corrupt("truncated data block".into()));
-        }
-        let flag = sealed[0];
-        let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
-        let body = &sealed[5..];
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&[flag]);
-        hasher.update(&offset.to_le_bytes());
-        hasher.update(body);
-        if hasher.finalize() != expected_crc {
-            return Err(HpqlError::Corrupt(format!(
-                "data block checksum mismatch at offset {offset} (corruption detected)"
-            )));
-        }
-        (flag, body)
-    };
+    if let Some(c) = cipher {
+        let raw = UNSEAL_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let UnsealScratch {
+                decrypt_buf,
+                shuf_buf,
+            } = &mut *scratch;
+            c.decrypt_page_into(offset, sealed, decrypt_buf)?;
+            let (&flag, body) = decrypt_buf
+                .split_first()
+                .ok_or_else(|| HpqlError::Corrupt("empty encrypted block".into()))?;
+            let res = decompress_body_to_vec(flag, body, shuf_buf);
+            if decrypt_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
+                decrypt_buf.clear();
+                decrypt_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+            }
+            res
+        })?;
+        return BlockData::parse(raw);
+    }
 
-    if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
+    if sealed.len() < 5 {
+        return Err(HpqlError::Corrupt("truncated data block".into()));
+    }
+    let flag = sealed[0];
+    let expected_crc = u32::from_le_bytes([sealed[1], sealed[2], sealed[3], sealed[4]]);
+    let body = &sealed[5..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&[flag]);
+    hasher.update(&offset.to_le_bytes());
+    hasher.update(body);
+    if hasher.finalize() != expected_crc {
+        return Err(HpqlError::Corrupt(format!(
+            "data block checksum mismatch at offset {offset} (corruption detected)"
+        )));
+    }
+
+    let raw = if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+        UNSEAL_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            decompress_body_to_vec(flag, body, &mut scratch.shuf_buf)
+        })?
+    } else if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
         return Err(HpqlError::Corrupt(format!(
             "unsupported block compression flags 0x{flag:02x}"
         )));
-    }
-    let raw = if (flag & FLAG_SHUFFLE_LZ4) != 0 {
-        let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
-            HpqlError::Corrupt(format!("block shuffle-LZ4 decompression failed: {e}"))
-        })?;
-        super::codec::byte_unshuffle_4(&shuffled)
     } else if (flag & FLAG_LZ4) != 0 {
         lz4_flex::decompress_size_prepended(body)
             .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?
@@ -419,42 +490,108 @@ impl KeyBuf {
     }
 }
 
-impl BlockData {
-    pub(crate) fn parse(raw: Vec<u8>) -> Result<Self, HpqlError> {
-        if raw.len() < 4 {
-            return Err(HpqlError::Corrupt(
-                "corrupt block: missing restart count".into(),
-            ));
+type RevEntryMeta = (usize, usize, Option<(usize, usize)>);
+
+/// Stack-first per-restart-interval entry collector for zero-allocation reverse block scans.
+/// Holds up to 16 entries and 512 bytes of reconstructed keys on the stack, seamlessly
+/// spilling to heap only for oversized keys or custom intervals > 16 entries.
+struct RevIntervalBuf {
+    keys_stack: [u8; 512],
+    keys_len: usize,
+    keys_heap: Option<Vec<u8>>,
+    meta_stack: [RevEntryMeta; 16],
+    meta_len: usize,
+    meta_heap: Option<Vec<RevEntryMeta>>,
+}
+
+impl RevIntervalBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            keys_stack: [0u8; 512],
+            keys_len: 0,
+            keys_heap: None,
+            meta_stack: [(0, 0, None); 16],
+            meta_len: 0,
+            meta_heap: None,
         }
-        let count_off = raw.len() - 4;
-        let num_restarts = u32::from_le_bytes([
-            raw[count_off],
-            raw[count_off + 1],
-            raw[count_off + 2],
-            raw[count_off + 3],
-        ]) as usize;
-        let restart_bytes = num_restarts
-            .checked_mul(4)
-            .ok_or_else(|| HpqlError::Corrupt("corrupt block restart table".into()))?;
-        if restart_bytes > count_off {
-            return Err(HpqlError::Corrupt(
-                "corrupt block: restart table overflow".into(),
-            ));
-        }
-        let restarts_offset = count_off - restart_bytes;
-        Ok(Self {
-            raw: raw.into_boxed_slice(),
-            data_end: restarts_offset,
-            restarts_offset,
-            num_restarts,
-        })
     }
 
     #[inline]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.raw.len() + size_of::<Self>()
+    fn clear(&mut self) {
+        self.keys_len = 0;
+        if let Some(ref mut v) = self.keys_heap {
+            v.clear();
+        }
+        self.meta_len = 0;
+        if let Some(ref mut v) = self.meta_heap {
+            v.clear();
+        }
     }
 
+    #[inline]
+    fn push(&mut self, key: &[u8], val_range: Option<(usize, usize)>) {
+        let k_off = if let Some(ref mut v) = self.keys_heap {
+            let off = v.len();
+            v.extend_from_slice(key);
+            off
+        } else if self.keys_len + key.len() <= self.keys_stack.len() {
+            let off = self.keys_len;
+            self.keys_stack[off..off + key.len()].copy_from_slice(key);
+            self.keys_len += key.len();
+            off
+        } else {
+            let mut v = Vec::with_capacity(self.keys_len + key.len() + 128);
+            v.extend_from_slice(&self.keys_stack[..self.keys_len]);
+            let off = v.len();
+            v.extend_from_slice(key);
+            self.keys_heap = Some(v);
+            off
+        };
+        let entry = (k_off, key.len(), val_range);
+        if let Some(ref mut v) = self.meta_heap {
+            v.push(entry);
+        } else if self.meta_len < self.meta_stack.len() {
+            self.meta_stack[self.meta_len] = entry;
+            self.meta_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(self.meta_len + 16);
+            v.extend_from_slice(&self.meta_stack[..self.meta_len]);
+            v.push(entry);
+            self.meta_heap = Some(v);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.meta_heap.as_ref().map_or(self.meta_len, Vec::len)
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> (&[u8], Option<(usize, usize)>) {
+        let (k_off, k_len, val_range) = match self.meta_heap.as_ref() {
+            Some(v) => v[idx],
+            None => self.meta_stack[idx],
+        };
+        let key = match self.keys_heap.as_deref() {
+            Some(v) => &v[k_off..k_off + k_len],
+            None => &self.keys_stack[k_off..k_off + k_len],
+        };
+        (key, val_range)
+    }
+}
+
+/// Borrowed view over a decompressed block buffer shared between cached [`BlockData`]
+/// and reusable cache-bypass [`ReusableBlockCursor`].
+#[derive(Clone, Copy)]
+pub(crate) struct BlockView<'a> {
+    raw: &'a [u8],
+    data_end: usize,
+    restarts_offset: usize,
+    num_restarts: usize,
+}
+
+impl<'a> BlockView<'a> {
     #[inline]
     fn restart_pos(&self, idx: usize) -> usize {
         let off = self.restarts_offset + idx * 4;
@@ -467,7 +604,7 @@ impl BlockData {
     }
 
     #[inline]
-    fn restart_key(&self, idx: usize) -> Option<&[u8]> {
+    fn restart_key(&self, idx: usize) -> Option<&'a [u8]> {
         let pos = self.restart_pos(idx);
         let slice = self.raw.get(pos..self.data_end)?;
         let (shared, rest) = decode_varint(slice)?;
@@ -479,8 +616,7 @@ impl BlockData {
         rest.get(..unshared)
     }
 
-    /// Binary-searches restart points then scans at most `RESTART_INTERVAL` entries.
-    pub(crate) fn get(&self, target: &[u8]) -> Result<BlockHit<'_>, HpqlError> {
+    pub(crate) fn get(&self, target: &[u8]) -> Result<BlockHit<'a>, HpqlError> {
         if self.num_restarts == 0 {
             return Ok(BlockHit::Missing);
         }
@@ -531,8 +667,6 @@ impl BlockData {
         Ok(BlockHit::Missing)
     }
 
-    /// Visits all entries in this block matching `prefix` (starting via restart binary search).
-    /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
     pub(crate) fn visit_prefix(
         &self,
         prefix: &[u8],
@@ -601,21 +735,106 @@ impl BlockData {
         Ok(true)
     }
 
-    /// Collects all entries matching `prefix` in this block (for reverse iteration).
-    pub(crate) fn collect_prefix(
+    /// Visits entries matching `prefix` in strictly descending key order without allocating
+    /// per-entry `Vec`s, decoding one restart interval (`<= 8` keys) at a time on the stack.
+    /// Returns `Ok(true)` to continue to earlier blocks, `Ok(false)` to stop early.
+    pub(crate) fn visit_prefix_rev(
         &self,
         prefix: &[u8],
-    ) -> Result<super::OptionalEntries, HpqlError> {
-        let mut out = Vec::new();
-        let _ = self.visit_prefix(prefix, &mut |k, v| {
-            out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
-            Ok(true)
-        })?;
-        Ok(out)
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if self.num_restarts == 0 {
+            return Ok(true);
+        }
+        let end_restart = if prefix.is_empty() {
+            self.num_restarts - 1
+        } else {
+            let mut lo = 0usize;
+            let mut hi = self.num_restarts;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_key = self
+                    .restart_key(mid)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
+                if mid_key > prefix && !mid_key.starts_with(prefix) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if lo == 0 {
+                return Ok(true);
+            }
+            lo - 1
+        };
+
+        let mut key_buf = KeyBuf::new();
+        let mut interval = RevIntervalBuf::new();
+        for r in (0..=end_restart).rev() {
+            let start_pos = self.restart_pos(r);
+            let end_pos = if r + 1 < self.num_restarts {
+                self.restart_pos(r + 1)
+            } else {
+                self.data_end
+            };
+            if start_pos > end_pos || end_pos > self.data_end {
+                return Err(HpqlError::Corrupt("corrupt block restart bounds".into()));
+            }
+            interval.clear();
+            let mut pos = start_pos;
+            let mut first_in_interval_lt_prefix = false;
+            let mut idx_in_interval = 0usize;
+            while pos < end_pos {
+                let slice = &self.raw[pos..end_pos];
+                let (shared, rest) = decode_varint(slice)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let (unshared, rest) = decode_varint(rest)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let (vtag, rest) = decode_varint(rest)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let vlen = vtag.saturating_sub(1);
+                if shared > key_buf.len() || rest.len() < unshared + vlen {
+                    return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
+                }
+                key_buf.set_delta(shared, &rest[..unshared]);
+                let val_start = end_pos - rest.len() + unshared;
+                let next_pos = val_start + vlen;
+                let cur_key = key_buf.as_slice();
+                if idx_in_interval == 0 && !prefix.is_empty() && cur_key < prefix {
+                    first_in_interval_lt_prefix = true;
+                }
+                idx_in_interval += 1;
+                if !prefix.is_empty() {
+                    if cur_key < prefix {
+                        pos = next_pos;
+                        continue;
+                    }
+                    if !cur_key.starts_with(prefix) {
+                        break;
+                    }
+                }
+                let val_range = if vtag == 0 {
+                    None
+                } else {
+                    Some((val_start, next_pos))
+                };
+                interval.push(cur_key, val_range);
+                pos = next_pos;
+            }
+            for i in (0..interval.len()).rev() {
+                let (k, vr) = interval.get(i);
+                let val = vr.map(|(s, e)| &self.raw[s..e]);
+                if !visitor(k, val)? {
+                    return Ok(false);
+                }
+            }
+            if first_in_interval_lt_prefix {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// Counts live (non-tombstone) entries in this block matching `prefix` purely over key
-    /// headers, skipping value payloads entirely. Returns `(count, continue_to_next_block)`.
     pub(crate) fn count_prefix(&self, prefix: &[u8]) -> Result<(u64, bool), HpqlError> {
         if self.num_restarts == 0 {
             return Ok((0, true));
@@ -676,8 +895,6 @@ impl BlockData {
         Ok((count, true))
     }
 
-    /// Visits all entries in this block whose key lies in `[start_key, end_key)`.
-    /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
     pub(crate) fn visit_range(
         &self,
         start_key: &[u8],
@@ -752,7 +969,243 @@ impl BlockData {
         Ok(true)
     }
 
-    /// Collects all entries in `[start_key, end_key)` in this block (for reverse iteration).
+    /// Visits entries in `[start_key, end_key)` in strictly descending key order with zero
+    /// per-entry heap allocations. Returns `Ok(true)` to continue to earlier blocks,
+    /// `Ok(false)` to stop early.
+    pub(crate) fn visit_range_rev(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        if self.num_restarts == 0 {
+            return Ok(true);
+        }
+        if let Some(end) = end_key
+            && start_key >= end
+        {
+            return Ok(false);
+        }
+        let end_restart = match end_key {
+            None => self.num_restarts - 1,
+            Some(end) => {
+                let mut lo = 0usize;
+                let mut hi = self.num_restarts;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mid_key = self
+                        .restart_key(mid)
+                        .ok_or_else(|| HpqlError::Corrupt("corrupt block restart entry".into()))?;
+                    if mid_key >= end {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if lo == 0 {
+                    return Ok(true);
+                }
+                lo - 1
+            }
+        };
+
+        let mut key_buf = KeyBuf::new();
+        let mut interval = RevIntervalBuf::new();
+        for r in (0..=end_restart).rev() {
+            let start_pos = self.restart_pos(r);
+            let end_pos = if r + 1 < self.num_restarts {
+                self.restart_pos(r + 1)
+            } else {
+                self.data_end
+            };
+            if start_pos > end_pos || end_pos > self.data_end {
+                return Err(HpqlError::Corrupt("corrupt block restart bounds".into()));
+            }
+            interval.clear();
+            let mut pos = start_pos;
+            let mut first_in_interval_lt_start = false;
+            let mut idx_in_interval = 0usize;
+            while pos < end_pos {
+                let slice = &self.raw[pos..end_pos];
+                let (shared, rest) = decode_varint(slice)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let (unshared, rest) = decode_varint(rest)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let (vtag, rest) = decode_varint(rest)
+                    .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
+                let vlen = vtag.saturating_sub(1);
+                if shared > key_buf.len() || rest.len() < unshared + vlen {
+                    return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
+                }
+                key_buf.set_delta(shared, &rest[..unshared]);
+                let val_start = end_pos - rest.len() + unshared;
+                let next_pos = val_start + vlen;
+                let cur_key = key_buf.as_slice();
+                if idx_in_interval == 0 && !start_key.is_empty() && cur_key < start_key {
+                    first_in_interval_lt_start = true;
+                }
+                idx_in_interval += 1;
+                if !start_key.is_empty() && cur_key < start_key {
+                    pos = next_pos;
+                    continue;
+                }
+                if let Some(end) = end_key
+                    && cur_key >= end
+                {
+                    break;
+                }
+                let val_range = if vtag == 0 {
+                    None
+                } else {
+                    Some((val_start, next_pos))
+                };
+                interval.push(cur_key, val_range);
+                pos = next_pos;
+            }
+            for i in (0..interval.len()).rev() {
+                let (k, vr) = interval.get(i);
+                let val = vr.map(|(s, e)| &self.raw[s..e]);
+                if !visitor(k, val)? {
+                    return Ok(false);
+                }
+            }
+            if first_in_interval_lt_start {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl BlockData {
+    pub(crate) fn parse(raw: Vec<u8>) -> Result<Self, HpqlError> {
+        if raw.len() < 4 {
+            return Err(HpqlError::Corrupt(
+                "corrupt block: missing restart count".into(),
+            ));
+        }
+        let count_off = raw.len() - 4;
+        let num_restarts = u32::from_le_bytes([
+            raw[count_off],
+            raw[count_off + 1],
+            raw[count_off + 2],
+            raw[count_off + 3],
+        ]) as usize;
+        let restart_bytes = num_restarts
+            .checked_mul(4)
+            .ok_or_else(|| HpqlError::Corrupt("corrupt block restart table".into()))?;
+        if restart_bytes > count_off {
+            return Err(HpqlError::Corrupt(
+                "corrupt block: restart table overflow".into(),
+            ));
+        }
+        let restarts_offset = count_off - restart_bytes;
+        Ok(Self {
+            raw: raw.into_boxed_slice(),
+            data_end: restarts_offset,
+            restarts_offset,
+            num_restarts,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_view(&self) -> BlockView<'_> {
+        BlockView {
+            raw: &self.raw,
+            data_end: self.data_end,
+            restarts_offset: self.restarts_offset,
+            num_restarts: self.num_restarts,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.raw.len() + size_of::<Self>()
+    }
+
+    #[inline]
+    fn restart_pos(&self, idx: usize) -> usize {
+        self.as_view().restart_pos(idx)
+    }
+
+    #[inline]
+    fn restart_key(&self, idx: usize) -> Option<&[u8]> {
+        self.as_view().restart_key(idx)
+    }
+
+    /// Binary-searches restart points then scans at most `RESTART_INTERVAL` entries.
+    #[inline]
+    pub(crate) fn get(&self, target: &[u8]) -> Result<BlockHit<'_>, HpqlError> {
+        self.as_view().get(target)
+    }
+
+    /// Visits all entries in this block matching `prefix` (starting via restart binary search).
+    /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
+    #[inline]
+    pub(crate) fn visit_prefix(
+        &self,
+        prefix: &[u8],
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.as_view().visit_prefix(prefix, visitor)
+    }
+
+    /// Visits all entries matching `prefix` in descending order without allocating per entry.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn visit_prefix_rev(
+        &self,
+        prefix: &[u8],
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.as_view().visit_prefix_rev(prefix, visitor)
+    }
+
+    /// Collects all entries matching `prefix` in this block (for reverse k-way merge).
+    pub(crate) fn collect_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> Result<super::OptionalEntries, HpqlError> {
+        let mut out = Vec::new();
+        let _ = self.visit_prefix(prefix, &mut |k, v| {
+            out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Counts live (non-tombstone) entries in this block matching `prefix` purely over key
+    /// headers, skipping value payloads entirely. Returns `(count, continue_to_next_block)`.
+    #[inline]
+    pub(crate) fn count_prefix(&self, prefix: &[u8]) -> Result<(u64, bool), HpqlError> {
+        self.as_view().count_prefix(prefix)
+    }
+
+    /// Visits all entries in this block whose key lies in `[start_key, end_key)`.
+    /// Returns `Ok(true)` to continue scanning subsequent blocks, `Ok(false)` to stop early.
+    #[inline]
+    pub(crate) fn visit_range(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.as_view().visit_range(start_key, end_key, visitor)
+    }
+
+    /// Visits all entries in `[start_key, end_key)` in descending order without allocating per entry.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn visit_range_rev(
+        &self,
+        start_key: &[u8],
+        end_key: Option<&[u8]>,
+        visitor: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<bool, HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.as_view().visit_range_rev(start_key, end_key, visitor)
+    }
+
+    /// Collects all entries in `[start_key, end_key)` in this block (for reverse k-way merge).
     pub(crate) fn collect_range(
         &self,
         start_key: &[u8],
@@ -767,11 +1220,17 @@ impl BlockData {
     }
 }
 
-/// Reusable zero-allocation sequential cursor over unsealed blocks for streaming compaction.
+/// Reusable zero-allocation block reader/cursor for streaming compaction, cache-bypass scans,
+/// and thrash-resistant point lookups.
 pub(crate) struct ReusableBlockCursor {
     raw: Vec<u8>,
+    raw_len: usize,
     sealed_buf: Vec<u8>,
+    decrypt_buf: Vec<u8>,
+    shuf_buf: Vec<u8>,
     data_end: usize,
+    restarts_offset: usize,
+    num_restarts: usize,
     pos: usize,
     cur_key: Vec<u8>,
     cur_val_range: Option<(usize, usize)>,
@@ -782,8 +1241,13 @@ impl ReusableBlockCursor {
     pub(crate) fn with_capacity(raw_cap: usize) -> Self {
         Self {
             raw: Vec::with_capacity(raw_cap),
+            raw_len: 0,
             sealed_buf: Vec::new(),
+            decrypt_buf: Vec::new(),
+            shuf_buf: Vec::new(),
             data_end: 0,
+            restarts_offset: 0,
+            num_restarts: 0,
             pos: 0,
             cur_key: Vec::with_capacity(64),
             cur_val_range: None,
@@ -795,17 +1259,33 @@ impl ReusableBlockCursor {
     /// do not pin high-water-mark buffers during K-way merge compaction.
     pub(crate) fn release_buffers(&mut self) {
         self.raw = Vec::new();
+        self.raw_len = 0;
         self.sealed_buf = Vec::new();
+        self.decrypt_buf = Vec::new();
+        self.shuf_buf = Vec::new();
         self.cur_key = Vec::new();
         self.data_end = 0;
+        self.restarts_offset = 0;
+        self.num_restarts = 0;
         self.pos = 0;
         self.cur_val_range = None;
         self.valid = false;
     }
 
-    /// Reads a sealed block of `len` bytes using a stack buffer (for `<= 12 KiB`) or this
-    /// cursor's reusable `sealed_buf` (avoiding per-block heap allocation on large JSON blocks),
-    /// then verifies and decompresses it into `self.raw`.
+    /// Exposes a zero-copy [`BlockView`] over the currently loaded block for point lookups
+    /// and forward/reverse scans without allocating an [`Arc<BlockData>`].
+    #[inline]
+    pub(crate) fn as_view(&self) -> BlockView<'_> {
+        BlockView {
+            raw: &self.raw[..self.raw_len],
+            data_end: self.data_end,
+            restarts_offset: self.restarts_offset,
+            num_restarts: self.num_restarts,
+        }
+    }
+
+    /// Reads, verifies, and decompresses a sealed block into this cursor's reusable buffers
+    /// and positions sequential iteration at entry 0.
     pub(crate) fn load_from_reader(
         &mut self,
         len: usize,
@@ -813,45 +1293,89 @@ impl ReusableBlockCursor {
         cipher: Option<&PageCipher>,
         read_exact: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> Result<(), HpqlError> {
-        if len <= 12_288 {
-            let mut stack_buf = [0u8; 12_288];
-            let sealed = &mut stack_buf[..len];
-            read_exact(sealed).map_err(|e| {
-                HpqlError::Storage(format!("block read failed at {offset}: {e}"))
-            })?;
-            if self.sealed_buf.capacity() > OUTLIER_SHRINK_THRESHOLD {
-                self.sealed_buf.clear();
-                self.sealed_buf.shrink_to(OUTLIER_SHRINK_TARGET);
-            }
-            return self.load_sealed(sealed, offset, cipher);
+        self.load_from_reader_inner(len, offset, cipher, read_exact, true)
+    }
+
+    /// Reads, verifies, and decompresses a sealed block into this cursor's reusable buffers
+    /// for [`Self::as_view`] point/range/prefix access without advancing sequential state.
+    pub(crate) fn load_view_from_reader(
+        &mut self,
+        len: usize,
+        offset: u64,
+        cipher: Option<&PageCipher>,
+        read_exact: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> Result<(), HpqlError> {
+        self.load_from_reader_inner(len, offset, cipher, read_exact, false)
+    }
+
+    fn load_from_reader_inner(
+        &mut self,
+        len: usize,
+        offset: u64,
+        cipher: Option<&PageCipher>,
+        read_exact: impl FnOnce(&mut [u8]) -> io::Result<()>,
+        auto_advance: bool,
+    ) -> Result<(), HpqlError> {
+        if self.sealed_buf.len() < len {
+            self.sealed_buf.resize(len, 0);
         }
-        self.sealed_buf.resize(len, 0);
-        read_exact(&mut self.sealed_buf).map_err(|e| {
+        read_exact(&mut self.sealed_buf[..len]).map_err(|e| {
             HpqlError::Storage(format!("block read failed at {offset}: {e}"))
         })?;
-        // Temporarily swap `sealed_buf` out so `load_sealed` can borrow `&mut self` cleanly.
-        let mut sealed = std::mem::take(&mut self.sealed_buf);
-        let res = self.load_sealed(&sealed, offset, cipher);
-        if sealed.capacity() > OUTLIER_SHRINK_THRESHOLD && len.saturating_mul(4) < sealed.capacity()
+        let res = Self::unseal_parts_into(
+            &self.sealed_buf[..len],
+            offset,
+            cipher,
+            &mut self.decrypt_buf,
+            &mut self.shuf_buf,
+            &mut self.raw,
+        );
+        if self.sealed_buf.capacity() > OUTLIER_SHRINK_THRESHOLD
+            && len.saturating_mul(4) < self.sealed_buf.capacity()
         {
-            sealed.clear();
-            sealed.shrink_to(len.max(OUTLIER_SHRINK_TARGET));
+            self.sealed_buf.clear();
+            self.sealed_buf.shrink_to(len.max(OUTLIER_SHRINK_TARGET));
         }
-        self.sealed_buf = sealed;
-        res
+        if self.decrypt_buf.capacity() > OUTLIER_SHRINK_THRESHOLD
+            && len.saturating_mul(4) < self.decrypt_buf.capacity()
+        {
+            self.decrypt_buf.clear();
+            self.decrypt_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+        }
+        let raw_len = res?;
+        self.finish_loaded_raw(raw_len, auto_advance)
     }
 
     /// Verifies and decompresses `sealed` directly into this cursor's reusable buffer.
+    #[cfg(test)]
     pub(crate) fn load_sealed(
         &mut self,
         sealed: &[u8],
         offset: u64,
         cipher: Option<&PageCipher>,
     ) -> Result<(), HpqlError> {
-        let decrypted;
+        let raw_len = Self::unseal_parts_into(
+            sealed,
+            offset,
+            cipher,
+            &mut self.decrypt_buf,
+            &mut self.shuf_buf,
+            &mut self.raw,
+        )?;
+        self.finish_loaded_raw(raw_len, true)
+    }
+
+    fn unseal_parts_into(
+        sealed: &[u8],
+        offset: u64,
+        cipher: Option<&PageCipher>,
+        decrypt_buf: &mut Vec<u8>,
+        shuf_buf: &mut Vec<u8>,
+        raw: &mut Vec<u8>,
+    ) -> Result<usize, HpqlError> {
         let (flag, body): (u8, &[u8]) = if let Some(c) = cipher {
-            decrypted = c.decrypt_page(offset, sealed)?;
-            let (&flag, rest) = decrypted
+            c.decrypt_page_into(offset, sealed, decrypt_buf)?;
+            let (&flag, rest) = decrypt_buf
                 .split_first()
                 .ok_or_else(|| HpqlError::Corrupt("empty encrypted block".into()))?;
             (flag, rest)
@@ -873,45 +1397,86 @@ impl ReusableBlockCursor {
             }
             (flag, body)
         };
-        self.load_body(flag, body)
+        Self::decompress_parts_into(flag, body, shuf_buf, raw)
     }
 
-    /// Decompresses an already-verified `(flag, body)` directly into this cursor's reusable buffer.
-    pub(crate) fn load_body(&mut self, flag: u8, body: &[u8]) -> Result<(), HpqlError> {
+    fn decompress_parts_into(
+        flag: u8,
+        body: &[u8],
+        shuf_buf: &mut Vec<u8>,
+        raw: &mut Vec<u8>,
+    ) -> Result<usize, HpqlError> {
         if (flag & !KNOWN_BLOCK_FLAGS) != 0 {
             return Err(HpqlError::Corrupt(format!(
                 "unsupported block compression flags 0x{flag:02x}"
             )));
         }
-        self.raw.clear();
-        if (flag & FLAG_SHUFFLE_LZ4) != 0 {
-            let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
+        let n = if (flag & FLAG_SHUFFLE_LZ4) != 0 {
+            if body.len() < 4 {
+                return Err(HpqlError::Corrupt(
+                    "truncated shuffle-LZ4 block header".into(),
+                ));
+            }
+            let expected_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            if expected_len > body.len().saturating_mul(256).saturating_add(1024) {
+                return Err(HpqlError::Corrupt(
+                    "block shuffle-LZ4 declared size exceeds bounds".into(),
+                ));
+            }
+            if shuf_buf.len() < expected_len {
+                shuf_buf.resize(expected_len, 0);
+            }
+            let dec = lz4_flex::block::decompress_into(&body[4..], &mut shuf_buf[..expected_len])
+                .map_err(|e| {
                 HpqlError::Corrupt(format!("block shuffle-LZ4 decompression failed: {e}"))
             })?;
-            super::codec::byte_unshuffle_4_into(&shuffled, &mut self.raw);
+            super::codec::byte_unshuffle_4_into(&shuf_buf[..dec], raw);
+            if shuf_buf.capacity() > OUTLIER_SHRINK_THRESHOLD
+                && dec.saturating_mul(4) < shuf_buf.capacity()
+            {
+                shuf_buf.clear();
+                shuf_buf.shrink_to(OUTLIER_SHRINK_TARGET);
+            }
+            dec
         } else if (flag & FLAG_LZ4) != 0 {
             if body.len() < 4 {
                 return Err(HpqlError::Corrupt("truncated LZ4 block header".into()));
             }
-            let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-            self.raw.resize(raw_len, 0);
-            let n = lz4_flex::block::decompress_into(&body[4..], &mut self.raw)
-                .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?;
-            self.raw.truncate(n);
+            let expected_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            if expected_len > body.len().saturating_mul(256).saturating_add(1024) {
+                return Err(HpqlError::Corrupt(
+                    "block LZ4 declared size exceeds bounds".into(),
+                ));
+            }
+            if raw.len() < expected_len {
+                raw.resize(expected_len, 0);
+            }
+            lz4_flex::block::decompress_into(&body[4..], &mut raw[..expected_len])
+                .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?
         } else {
-            self.raw.extend_from_slice(body);
+            if raw.len() < body.len() {
+                raw.resize(body.len(), 0);
+            }
+            raw[..body.len()].copy_from_slice(body);
+            body.len()
+        };
+        if raw.capacity() > OUTLIER_SHRINK_THRESHOLD && n.saturating_mul(4) < raw.capacity() {
+            raw.truncate(n);
+            raw.shrink_to(n.max(OUTLIER_SHRINK_TARGET));
         }
-        if self.raw.capacity() > OUTLIER_SHRINK_THRESHOLD
-            && self.raw.len().saturating_mul(4) < self.raw.capacity()
-        {
-            self.raw
-                .shrink_to(self.raw.len().max(OUTLIER_SHRINK_TARGET));
-        }
+        Ok(n)
+    }
 
-        if self.raw.len() < 4 {
+    /// Decompresses an already-verified `(flag, body)` directly into this cursor's reusable buffer.
+    pub(crate) fn load_body(&mut self, flag: u8, body: &[u8]) -> Result<(), HpqlError> {
+        let raw_len = Self::decompress_parts_into(flag, body, &mut self.shuf_buf, &mut self.raw)?;
+        self.finish_loaded_raw(raw_len, true)
+    }
+
+    fn finish_loaded_raw(&mut self, n: usize, auto_advance: bool) -> Result<(), HpqlError> {
+        if n < 4 {
             return Err(HpqlError::Corrupt("corrupt block: missing trailer".into()));
         }
-        let n = self.raw.len();
         let num_restarts = u32::from_le_bytes([
             self.raw[n - 4],
             self.raw[n - 3],
@@ -926,12 +1491,17 @@ impl ReusableBlockCursor {
                 "corrupt block: restart table out of bounds".into(),
             ));
         }
+        self.raw_len = n;
         self.data_end = n - 4 - restarts_bytes;
+        self.restarts_offset = self.data_end;
+        self.num_restarts = num_restarts;
         self.pos = 0;
         self.cur_key.clear();
         self.cur_val_range = None;
         self.valid = false;
-        self.advance()?;
+        if auto_advance {
+            self.advance()?;
+        }
         Ok(())
     }
 
@@ -987,7 +1557,7 @@ impl ReusableBlockCursor {
 pub(crate) struct BlockStreamCursor {
     block: Arc<BlockData>,
     pos: usize,
-    cur_key: Vec<u8>,
+    cur_key: KeyBuf,
     cur_val_range: Option<(usize, usize)>,
     valid: bool,
 }
@@ -1005,7 +1575,7 @@ impl BlockStreamCursor {
             return Ok(Self {
                 block,
                 pos: 0,
-                cur_key: Vec::new(),
+                cur_key: KeyBuf::new(),
                 cur_val_range: None,
                 valid: false,
             });
@@ -1033,7 +1603,7 @@ impl BlockStreamCursor {
         let mut cursor = Self {
             block,
             pos,
-            cur_key: Vec::with_capacity(64),
+            cur_key: KeyBuf::new(),
             cur_val_range: None,
             valid: false,
         };
@@ -1043,7 +1613,7 @@ impl BlockStreamCursor {
             }
             if let Some(p) = prefix
                 && !p.is_empty()
-                && !cursor.cur_key.starts_with(p)
+                && !cursor.cur_key.as_slice().starts_with(p)
             {
                 cursor.valid = false;
                 return Ok(cursor);
@@ -1075,8 +1645,7 @@ impl BlockStreamCursor {
         if shared > self.cur_key.len() || rest.len() < unshared + vlen {
             return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
         }
-        self.cur_key.truncate(shared);
-        self.cur_key.extend_from_slice(&rest[..unshared]);
+        self.cur_key.set_delta(shared, &rest[..unshared]);
         let val_start = self.block.data_end - rest.len() + unshared;
         let next_pos = val_start + vlen;
         self.cur_val_range = if vtag == 0 {
@@ -1099,7 +1668,7 @@ impl BlockStreamCursor {
         }
         if let Some(p) = prefix
             && !p.is_empty()
-            && !self.cur_key.starts_with(p)
+            && !self.cur_key.as_slice().starts_with(p)
         {
             self.valid = false;
             return Ok(false);
@@ -1120,7 +1689,7 @@ impl BlockStreamCursor {
 
     #[inline]
     pub(crate) fn key(&self) -> &[u8] {
-        &self.cur_key
+        self.cur_key.as_slice()
     }
 
     #[inline]

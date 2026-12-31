@@ -15,9 +15,9 @@ use hpql_engine::catalog::DatabaseMeta;
 use crate::output::Output;
 
 use super::format::{
-    BATCH_BYTES, BATCH_ROWS, DIFF_DOMAIN, DIFF_MAGIC, DiffFooter, DiffOp, MAGIC, MasterFooter,
+    BATCH_BYTES, BATCH_ROWS, DIFF_DOMAIN, DIFF_MAGIC, DiffFooter, DiffOpRef, MAGIC, MasterFooter,
     StateHasher, TableDeltaMode, V5_DOMAIN, decode_canonical_row_values, diff_aad,
-    encode_canonical_row, row_digest, same_row_layout, v5_aad, values_to_row_map,
+    encode_canonical_row_into, row_digest, same_row_layout, v5_aad, values_to_row_map,
 };
 use super::schema;
 use super::stream::{ArchiveCursor, BaseDigestSource, IndexWriter, StreamWriter};
@@ -129,6 +129,7 @@ pub(crate) fn create_diff_backup(
                 }
                 batch.clear();
                 let mut batch_count = 0usize;
+                let mut canonical = Vec::with_capacity(256);
 
                 match mode {
                     TableDeltaMode::Replace => {
@@ -138,7 +139,7 @@ pub(crate) fn create_diff_backup(
                         let mut visitor_err: Option<anyhow::Error> = None;
                         let visit_res = snapshot.visit_rows_with_keys(db, table_name, |pk, row| {
                             let step = (|| -> Result<()> {
-                                let canonical = encode_canonical_row(table_def, &row)?;
+                                encode_canonical_row_into(table_def, &row, &mut canonical)?;
                                 let digest = row_digest(&canonical);
                                 target_hasher.feed_row(pk, &digest)?;
                                 if let Some(idx) = &mut index_writer {
@@ -183,23 +184,27 @@ pub(crate) fn create_diff_backup(
                         let mut pending_base = base_source.next_digest()?;
                         let mut table_upserts = 0usize;
                         let mut table_deletes = 0usize;
+                        let mut op_buf = Vec::with_capacity(256);
 
                         let emit_op = |writer: &mut StreamWriter<BufWriter<&mut File>>,
                                        batch: &mut Vec<u8>,
                                        batch_count: &mut usize,
-                                       op: &DiffOp|
+                                       op_buf: &mut Vec<u8>,
+                                       op: &DiffOpRef<'_>|
                          -> Result<()> {
-                            let encoded =
-                                postcard::to_allocvec(op).context("failed to encode diff op")?;
+                            op_buf.clear();
+                            let buf = std::mem::take(op_buf);
+                            *op_buf =
+                                postcard::to_extend(op, buf).context("failed to encode diff op")?;
                             if *batch_count > 0
                                 && (*batch_count == BATCH_ROWS
-                                    || batch.len() + encoded.len() > BATCH_BYTES)
+                                    || batch.len() + op_buf.len() > BATCH_BYTES)
                             {
                                 writer.write_next(batch)?;
                                 batch.clear();
                                 *batch_count = 0;
                             }
-                            batch.extend_from_slice(&encoded);
+                            batch.extend_from_slice(op_buf);
                             *batch_count += 1;
                             Ok(())
                         };
@@ -216,7 +221,8 @@ pub(crate) fn create_diff_backup(
                                                 &mut writer,
                                                 &mut batch,
                                                 &mut batch_count,
-                                                &DiffOp::Delete { pk: del_pk },
+                                                &mut op_buf,
+                                                &DiffOpRef::Delete { pk: &del_pk },
                                             )?;
                                             table_deletes += 1;
                                             total_deletes += 1;
@@ -226,7 +232,7 @@ pub(crate) fn create_diff_backup(
                                         }
                                     }
 
-                                    let canonical = encode_canonical_row(table_def, &row)?;
+                                    encode_canonical_row_into(table_def, &row, &mut canonical)?;
                                     let digest = row_digest(&canonical);
                                     target_hasher.feed_row(curr_pk, &digest)?;
                                     if let Some(idx) = &mut index_writer {
@@ -250,9 +256,10 @@ pub(crate) fn create_diff_backup(
                                             &mut writer,
                                             &mut batch,
                                             &mut batch_count,
-                                            &DiffOp::Upsert {
-                                                pk: curr_pk.to_vec(),
-                                                row: canonical,
+                                            &mut op_buf,
+                                            &DiffOpRef::Upsert {
+                                                pk: curr_pk,
+                                                row: &canonical,
                                             },
                                         )?;
                                         table_upserts += 1;
@@ -276,7 +283,8 @@ pub(crate) fn create_diff_backup(
                                 &mut writer,
                                 &mut batch,
                                 &mut batch_count,
-                                &DiffOp::Delete { pk: del_pk },
+                                &mut op_buf,
+                                &DiffOpRef::Delete { pk: &del_pk },
                             )?;
                             table_deletes += 1;
                             total_deletes += 1;

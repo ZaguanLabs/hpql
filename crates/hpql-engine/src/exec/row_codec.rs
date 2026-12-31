@@ -88,9 +88,9 @@ fn encode_one_value(val: &Value, out: &mut Vec<u8>) -> Result<(), HpqlError> {
         }
         other => {
             out.push(TAG_FALLBACK);
-            let encoded = postcard::to_allocvec(other)
+            let buf = std::mem::take(out);
+            *out = postcard::to_extend(other, buf)
                 .map_err(|e| HpqlError::Storage(format!("value encode failed: {e}")))?;
-            out.extend_from_slice(&encoded);
         }
     }
     Ok(())
@@ -377,6 +377,58 @@ pub(crate) fn patch_indexed_row_into(
     Ok(())
 }
 
+/// Zero-allocation borrowed reference to a column value directly inside an
+/// [`IndexedRowView`] payload slice.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ValueRef<'a> {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Str(&'a str),
+    Bytes(&'a [u8]),
+    Uuid([u8; 16]),
+    Timestamp(i64),
+    Date(i32),
+    Json(&'a str),
+    Decimal { mantissa: i128, scale: u8 },
+    Other,
+}
+
+impl ValueRef<'_> {
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn is_null(self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Converts this borrowed reference into an owned [`Value`], decoding `Other`
+    /// lazily via `view.decode_col(col_idx)` if needed.
+    #[inline]
+    pub(crate) fn to_owned_value(
+        self,
+        view: &IndexedRowView<'_>,
+        col_idx: usize,
+    ) -> Result<Value, HpqlError> {
+        Ok(match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(b),
+            Self::I32(n) => Value::I32(n),
+            Self::I64(n) => Value::I64(n),
+            Self::F64(f) => Value::F64(f),
+            Self::Str(s) => Value::Str(s.to_owned()),
+            Self::Bytes(b) => Value::Bytes(b.to_vec()),
+            Self::Uuid(u) => Value::Uuid(Uuid::from_bytes(u)),
+            Self::Timestamp(t) => Value::Timestamp(t),
+            Self::Date(d) => Value::Date(d),
+            Self::Json(j) => Value::Json(j.to_owned()),
+            Self::Decimal { mantissa, scale } => Value::Decimal { mantissa, scale },
+            Self::Other => view.decode_col(col_idx)?,
+        })
+    }
+}
+
 /// Zero-allocation view over an offset-indexed (`0x04` u32 or `0x05` u16) encoded row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedRowView<'a> {
@@ -445,6 +497,58 @@ impl<'a> IndexedRowView<'a> {
         let start = self.payload_start + start_rel;
         let end = self.payload_start + end_rel;
         self.bytes.get(start..end).ok_or_else(err).map(Some)
+    }
+
+    /// Zero-allocation borrowed typed view of a single column at `col_idx` in O(1).
+    #[inline]
+    pub(crate) fn col_ref(&self, col_idx: usize) -> Result<ValueRef<'a>, HpqlError> {
+        let Some(slice) = self.col_slice(col_idx)? else {
+            return Ok(ValueRef::Null);
+        };
+        let err = || HpqlError::Storage("corrupt indexed row column payload".into());
+        let (&tag, rest) = slice.split_first().ok_or_else(err)?;
+        Ok(match tag {
+            TAG_NULL => ValueRef::Null,
+            TAG_FALSE => ValueRef::Bool(false),
+            TAG_TRUE => ValueRef::Bool(true),
+            TAG_I32 => {
+                let bytes: [u8; 4] = rest.try_into().map_err(|_| err())?;
+                ValueRef::I32(i32::from_le_bytes(bytes))
+            }
+            TAG_I64 => {
+                let bytes: [u8; 8] = rest.try_into().map_err(|_| err())?;
+                ValueRef::I64(i64::from_le_bytes(bytes))
+            }
+            TAG_F64 => {
+                let bytes: [u8; 8] = rest.try_into().map_err(|_| err())?;
+                ValueRef::F64(f64::from_le_bytes(bytes))
+            }
+            TAG_STR => ValueRef::Str(std::str::from_utf8(rest).map_err(|_| err())?),
+            TAG_BYTES => ValueRef::Bytes(rest),
+            TAG_UUID => {
+                let bytes: [u8; 16] = rest.try_into().map_err(|_| err())?;
+                ValueRef::Uuid(bytes)
+            }
+            TAG_TIMESTAMP => {
+                let bytes: [u8; 8] = rest.try_into().map_err(|_| err())?;
+                ValueRef::Timestamp(i64::from_le_bytes(bytes))
+            }
+            TAG_DATE => {
+                let bytes: [u8; 4] = rest.try_into().map_err(|_| err())?;
+                ValueRef::Date(i32::from_le_bytes(bytes))
+            }
+            TAG_JSON => ValueRef::Json(std::str::from_utf8(rest).map_err(|_| err())?),
+            TAG_DECIMAL => {
+                let (&scale, mbytes) = rest.split_first().ok_or_else(err)?;
+                let arr: [u8; 16] = mbytes.try_into().map_err(|_| err())?;
+                ValueRef::Decimal {
+                    mantissa: i128::from_le_bytes(arr),
+                    scale,
+                }
+            }
+            TAG_VEC_F32 | TAG_FALLBACK => ValueRef::Other,
+            _ => return Err(err()),
+        })
     }
 
     /// Decodes a single column at `col_idx` in O(1), returning `Value::Null` if trailing.

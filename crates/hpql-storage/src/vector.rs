@@ -110,6 +110,17 @@ struct Block {
 }
 
 impl Block {
+    fn with_capacity(dim: usize) -> Self {
+        Self {
+            revision: 0,
+            text: Vec::with_capacity(BLOCK),
+            fields: Vec::new(),
+            keys: Vec::with_capacity(BLOCK),
+            norms: Vec::with_capacity(BLOCK),
+            values: Vec::with_capacity(BLOCK * dim),
+        }
+    }
+
     fn set_fields(&mut self, slot: usize, len: usize, values: Vec<Option<Value>>) {
         if len == 0 {
             self.fields = values.into_iter().map(Field::Uniform).collect();
@@ -604,7 +615,7 @@ impl FlatVectorIndex {
         } else {
             let id = positions.len();
             if id % BLOCK == 0 {
-                blocks.push(Arc::default());
+                blocks.push(Arc::new(Block::with_capacity(self.dim)));
             }
             let b = Arc::make_mut(&mut blocks[id / BLOCK]);
             let key: Arc<[u8]> = key.into();
@@ -641,27 +652,47 @@ impl VectorIndex for FlatVectorIndex {
             *graph = Arc::default();
         }
         let blocks = Arc::make_mut(blocks);
-        let last = Arc::make_mut(&mut blocks[positions.len() / BLOCK]);
+        let last_block_idx = positions.len() / BLOCK;
+        let last = Arc::make_mut(&mut blocks[last_block_idx]);
         last.revision = next_revision();
         let text = last.text.pop().expect("directory text");
         let moved = last.keys.pop().expect("directory slot");
         let n = last.norms.pop().expect("directory norm");
         let fields = last.fields.iter_mut().map(Field::pop).collect();
         let cut = last.values.len() - self.dim;
-        let values = last.values.split_off(cut);
-        if last.keys.is_empty() {
-            blocks.pop();
-        }
-        if id != positions.len() {
-            let b = Arc::make_mut(&mut blocks[id / BLOCK]);
+        if id == positions.len() {
+            last.values.truncate(cut);
+            if last.keys.is_empty() {
+                blocks.pop();
+            }
+        } else if id / BLOCK == last_block_idx {
             let i = id % BLOCK;
             positions.insert(Arc::clone(&moved), id);
-            b.revision = next_revision();
-            b.keys[i] = moved;
-            b.text[i] = text;
-            b.set_fields(i, b.keys.len(), fields);
-            b.norms[i] = n;
-            b.values[i * self.dim..(i + 1) * self.dim].copy_from_slice(&values);
+            last.keys[i] = moved;
+            last.text[i] = text;
+            last.set_fields(i, last.keys.len(), fields);
+            last.norms[i] = n;
+            last.values.copy_within(cut..cut + self.dim, i * self.dim);
+            last.values.truncate(cut);
+        } else {
+            let last_is_empty = last.keys.is_empty();
+            let dst_block_idx = id / BLOCK;
+            let i = id % BLOCK;
+            positions.insert(Arc::clone(&moved), id);
+            // Copy tail vector slice directly between distinct blocks without heap alloc.
+            let (first, second) = blocks.split_at_mut(last_block_idx);
+            let dst = Arc::make_mut(&mut first[dst_block_idx]);
+            let src = Arc::make_mut(&mut second[0]);
+            dst.revision = next_revision();
+            dst.keys[i] = moved;
+            dst.text[i] = text;
+            dst.set_fields(i, dst.keys.len(), fields);
+            dst.norms[i] = n;
+            dst.values[i * self.dim..(i + 1) * self.dim].copy_from_slice(&src.values[cut..]);
+            src.values.truncate(cut);
+            if last_is_empty {
+                blocks.pop();
+            }
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! `SQLite` JSON1-compatible scalar functions and `json_each` table-valued function.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use hpql_core::budget::charge;
 use hpql_core::{HpqlError, Row, Value};
@@ -54,15 +55,17 @@ impl RowJsonCache {
     }
 }
 
+type ScopedJsonCache = Vec<(u64, String, Rc<JsonValue>)>;
+
 thread_local! {
-    static SCOPED_JSON_CACHE: RefCell<Option<Vec<(u64, String, JsonValue)>>> =
+    static SCOPED_JSON_CACHE: RefCell<Option<ScopedJsonCache>> =
         const { RefCell::new(None) };
 }
 
 /// RAII guard enabling a short-lived thread-local parsed JSON cache for the duration of
 /// evaluating multiple partial/expression index predicates on a single row.
 pub(crate) struct ScopedJsonCacheGuard {
-    prev: Option<Vec<(u64, String, JsonValue)>>,
+    prev: Option<ScopedJsonCache>,
 }
 
 impl ScopedJsonCacheGuard {
@@ -160,12 +163,12 @@ pub fn eval_json_each(args: &[Value]) -> Result<Vec<Row>, HpqlError> {
             return Ok(Vec::new());
         };
         let segs = parse_path(raw_path)?;
-        let Some(found) = lookup_path(&doc, &segs) else {
+        let Some(found) = lookup_path(doc.as_ref(), &segs) else {
             return Ok(Vec::new());
         };
         (raw_path.to_owned(), found)
     } else {
-        ("$".to_owned(), &doc)
+        ("$".to_owned(), doc.as_ref())
     };
 
     let mut rows = Vec::new();
@@ -282,7 +285,7 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
             {
                 return Ok(Value::I64(1));
             }
-            let valid = serde_json::from_str::<JsonValue>(s).is_ok();
+            let valid = serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
             Ok(Value::I64(i64::from(valid)))
         }
         Value::I32(_) | Value::I64(_) | Value::Bool(_) if super::is_sqlite_mode() => {
@@ -292,7 +295,7 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
         Value::Bytes(b) if super::is_sqlite_mode() => {
             charge(b.len(), 1 + b.len() / 64)?;
             let valid = std::str::from_utf8(b)
-                .is_ok_and(|s| serde_json::from_str::<JsonValue>(s).is_ok());
+                .is_ok_and(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok());
             Ok(Value::I64(i64::from(valid)))
         }
         _ => Ok(Value::I64(0)),
@@ -306,9 +309,14 @@ fn eval_json_arrow(args: &[Value], return_json: bool) -> Result<Value, HpqlError
             message: "JSON arrow operator expects 2 arguments".to_owned(),
         });
     };
-    let Some(doc) = parse_json_input(doc_val)? else {
+    if matches!(doc_val, Value::Null) || matches!(path_val, Value::Null) {
+        if matches!(doc_val, Value::Null) {
+            return Ok(Value::Null);
+        }
+        // Validate JSON before returning NULL on NULL path.
+        let _ = parse_json_input(doc_val)?;
         return Ok(Value::Null);
-    };
+    }
     let segs = match path_val {
         Value::Null => return Ok(Value::Null),
         Value::I64(i) => {
@@ -317,6 +325,7 @@ fn eval_json_arrow(args: &[Value], return_json: bool) -> Result<Value, HpqlError
             } else if let Some(abs) = i.checked_neg().and_then(|n| usize::try_from(n).ok()) {
                 vec![PathSeg::FromEnd(abs)]
             } else {
+                let _ = parse_json_input(doc_val)?;
                 return Ok(Value::Null);
             }
         }
@@ -347,7 +356,29 @@ fn eval_json_arrow(args: &[Value], return_json: bool) -> Result<Value, HpqlError
             }
         }
     };
-    match lookup_path(&doc, &segs) {
+    // Zero-DOM streaming fast path for `->` / `->>` on raw JSON text!
+    if crate::opt::plan_opt_enabled()
+        && let Value::Json(raw) | Value::Str(raw) = doc_val
+        && !scoped_json_cache_active()
+        && segs
+            .iter()
+            .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(_)))
+    {
+        charge(raw.len(), 1 + raw.len() / 64)?;
+        match stream_scan_json(raw, &segs) {
+            StreamScan::Matched(span) => {
+                if !return_json {
+                    return decode_json_slice(&raw[span.start..span.end]);
+                }
+            }
+            StreamScan::NotFound => return Ok(Value::Null),
+            StreamScan::Fallback => {}
+        }
+    }
+    let Some(doc) = parse_json_input(doc_val)? else {
+        return Ok(Value::Null);
+    };
+    match lookup_path(doc.as_ref(), &segs) {
         Some(found) => {
             if return_json {
                 serialize_json_value(found)
@@ -588,9 +619,10 @@ fn eval_json_mutate(args: &[Value], mode: MutMode) -> Result<Value, HpqlError> {
             message: format!("{name}() expects a JSON document followed by (path, value) pairs"),
         });
     }
-    let Some(mut doc) = parse_json_input(&args[0])? else {
+    let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
     };
+    let mut doc = Rc::unwrap_or_clone(doc);
     for pair in args[1..].chunks_exact(2) {
         let Some(raw_path) = expect_path_str(&pair[0])? else {
             continue;
@@ -609,9 +641,10 @@ fn eval_json_remove(args: &[Value]) -> Result<Value, HpqlError> {
             message: "json_remove() expects at least 1 argument".to_owned(),
         });
     }
-    let Some(mut doc) = parse_json_input(&args[0])? else {
+    let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
     };
+    let mut doc = Rc::unwrap_or_clone(doc);
     for path_arg in &args[1..] {
         let Some(raw_path) = expect_path_str(path_arg)? else {
             return Ok(Value::Null);
@@ -636,7 +669,7 @@ fn eval_json_patch(args: &[Value]) -> Result<Value, HpqlError> {
     else {
         return Ok(Value::Null);
     };
-    let merged = apply_merge_patch(target, patch)?;
+    let merged = apply_merge_patch(Rc::unwrap_or_clone(target), Rc::unwrap_or_clone(patch))?;
     serialize_json_value(&merged)
 }
 
@@ -691,7 +724,7 @@ fn parse_json_input_uncached(v: &Value) -> Result<Option<JsonValue>, HpqlError> 
     }
 }
 
-fn parse_json_input(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
+fn parse_json_input(v: &Value) -> Result<Option<Rc<JsonValue>>, HpqlError> {
     if let Value::Json(s) | Value::Str(s) = v {
         let cached = SCOPED_JSON_CACHE.with(|cell| {
             let borrow = cell.borrow();
@@ -700,25 +733,25 @@ fn parse_json_input(v: &Value) -> Result<Option<JsonValue>, HpqlError> {
             entries
                 .iter()
                 .find(|(eh, es, _)| *eh == h && es == s)
-                .map(|(_, _, doc)| doc.clone())
+                .map(|(_, _, doc)| Rc::clone(doc))
         });
         if let Some(doc) = cached {
             return Ok(Some(doc));
         }
-        let parsed = parse_json_input_uncached(v)?;
+        let parsed = parse_json_input_uncached(v)?.map(Rc::new);
         if let Some(ref doc) = parsed {
             SCOPED_JSON_CACHE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 if let Some(entries) = borrow.as_mut()
                     && entries.len() < 4
                 {
-                    entries.push((quick_str_hash(s), s.clone(), doc.clone()));
+                    entries.push((quick_str_hash(s), s.clone(), Rc::clone(doc)));
                 }
             });
         }
         return Ok(parsed);
     }
-    parse_json_input_uncached(v)
+    Ok(parse_json_input_uncached(v)?.map(Rc::new))
 }
 
 fn expect_path_str(v: &Value) -> Result<Option<&str>, HpqlError> {

@@ -172,6 +172,7 @@ impl FtsPkKind {
 }
 
 /// Pre-resolved column positions, weights, tokenizer, and PK kind for one [`FulltextIndexDef`].
+#[derive(Clone)]
 pub(crate) struct ResolvedFulltextIndex {
     pub(crate) table: String,
     pub(crate) cols: Vec<(usize, u16)>,
@@ -938,8 +939,152 @@ impl FtsDocScratch {
         Ok(())
     }
 
+    /// Extracts weighted postings for one positional row directly into a compact
+    /// [`hpql_storage::FlatChangeBatch`] with zero per-token heap allocations.
+    pub(crate) fn extract_into_flat_changes(
+        &mut self,
+        fidx: &ResolvedFulltextIndex,
+        vals: &[Value],
+        pk_val: &Value,
+        out: &mut hpql_storage::FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        self.pk_suffix_buf.clear();
+        if !fidx
+            .pk_kind
+            .encode_suffix_into(pk_val, &mut self.pk_suffix_buf)
+        {
+            return Ok(());
+        }
+        self.tok_bytes.clear();
+        self.spans.clear();
+        let mut total_tokens = 0u32;
+
+        for (field_i, &(col_idx, weight_tenths)) in fidx.cols.iter().enumerate() {
+            let Some(Value::Str(text)) = vals.get(col_idx) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let field_num = u16::try_from(field_i).unwrap_or(u16::MAX);
+            total_tokens = total_tokens.saturating_add(self.tokenize_field(
+                fidx.tokenizer,
+                text,
+                field_num,
+                weight_tenths,
+            ));
+        }
+        if self.spans.is_empty() {
+            return Ok(());
+        }
+        let doc_len = u16::try_from(total_tokens.min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+        let max_tokens = max_tokens_for_tokenizer(fidx.tokenizer);
+        let tok_bytes = self.tok_bytes.as_slice();
+        self.spans.sort_unstable_by(|a, b| {
+            let ta = &tok_bytes[a.0 as usize..a.0 as usize + a.1 as usize];
+            let tb = &tok_bytes[b.0 as usize..b.0 as usize + b.1 as usize];
+            ta.cmp(tb).then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut emitted = 0usize;
+        let mut idx = 0usize;
+        let n = self.spans.len();
+        while idx < n && emitted < max_tokens {
+            let (s0, l0, _, _) = self.spans[idx];
+            let tok = &self.tok_bytes[s0 as usize..s0 as usize + l0 as usize];
+            let mut wtf: u16 = 0;
+            while idx < n {
+                let (si, li, field_num, w) = self.spans[idx];
+                if &self.tok_bytes[si as usize..si as usize + li as usize] != tok {
+                    break;
+                }
+                let mut field_tf: u16 = 0;
+                while idx < n {
+                    let (sj, lj, fj, _) = self.spans[idx];
+                    if fj != field_num
+                        || &self.tok_bytes[sj as usize..sj as usize + lj as usize] != tok
+                    {
+                        break;
+                    }
+                    if field_tf < 15 {
+                        field_tf += 1;
+                    }
+                    idx += 1;
+                }
+                wtf = wtf.saturating_add(w.saturating_mul(field_tf));
+            }
+            self.key_buf.clear();
+            self.key_buf.extend_from_slice(tok);
+            self.key_buf.push(0x00);
+            self.key_buf.extend_from_slice(&self.pk_suffix_buf);
+            let mut val_arr = [0u8; 4];
+            val_arr[0..2].copy_from_slice(&wtf.to_le_bytes());
+            val_arr[2..4].copy_from_slice(&doc_len.to_le_bytes());
+            out.push_put(&self.key_buf, &val_arr)?;
+            emitted += 1;
+        }
+        Ok(())
+    }
+
+    /// Extracts unique token tombstones directly into a [`hpql_storage::FlatChangeBatch`].
+    pub(crate) fn extract_delete_into_flat_changes(
+        &mut self,
+        fidx: &ResolvedFulltextIndex,
+        texts: &[&str],
+        pk_val: &Value,
+        out: &mut hpql_storage::FlatChangeBatch,
+    ) -> Result<(), HpqlError> {
+        self.pk_suffix_buf.clear();
+        if !fidx
+            .pk_kind
+            .encode_suffix_into(pk_val, &mut self.pk_suffix_buf)
+        {
+            return Ok(());
+        }
+        self.tok_bytes.clear();
+        self.spans.clear();
+        for &text in texts {
+            if !text.is_empty() {
+                let _ = self.tokenize_field(fidx.tokenizer, text, 0, 1);
+            }
+        }
+        if self.spans.is_empty() {
+            return Ok(());
+        }
+        let max_tokens = max_tokens_for_tokenizer(fidx.tokenizer);
+        let tok_bytes = self.tok_bytes.as_slice();
+        self.spans.sort_unstable_by(|a, b| {
+            let ta = &tok_bytes[a.0 as usize..a.0 as usize + a.1 as usize];
+            let tb = &tok_bytes[b.0 as usize..b.0 as usize + b.1 as usize];
+            ta.cmp(tb)
+        });
+        let mut emitted = 0usize;
+        let mut idx = 0usize;
+        let n = self.spans.len();
+        while idx < n && emitted < max_tokens {
+            let (s0, l0, _, _) = self.spans[idx];
+            let tok = &self.tok_bytes[s0 as usize..s0 as usize + l0 as usize];
+            self.key_buf.clear();
+            self.key_buf.extend_from_slice(tok);
+            self.key_buf.push(0x00);
+            self.key_buf.extend_from_slice(&self.pk_suffix_buf);
+            out.push_delete(&self.key_buf)?;
+            emitted += 1;
+            idx += 1;
+            while idx < n {
+                let (si, li, _, _) = self.spans[idx];
+                if &self.tok_bytes[si as usize..si as usize + li as usize] != tok {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Extracts weighted postings for one positional row directly into incremental stage ops
     /// with zero `HashMap`/`String` allocations per token.
+    #[allow(dead_code)]
     pub(crate) fn extract_into_ops(
         &mut self,
         fidx: &ResolvedFulltextIndex,

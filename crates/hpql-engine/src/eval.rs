@@ -646,53 +646,81 @@ pub fn eval_expr_with_lookup<R: RowLookup + Copy>(
     }
 }
 
-/// Resolves a column reference against a row map (checking `qualifier.name` first, then `name`).
+/// Looks up a qualified key `"{q}.{suffix}"` in `map` using a stack buffer when it fits
+/// (eliminating per-row `format!` heap allocations on qualified column access).
+#[inline]
+fn map_get_qualified<'a>(map: &'a RowMap, q: &str, suffix: &str) -> Option<&'a Value> {
+    let total = q.len() + 1 + suffix.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..q.len()].copy_from_slice(q.as_bytes());
+        buf[q.len()] = b'.';
+        buf[q.len() + 1..total].copy_from_slice(suffix.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..total]) {
+            return map.get(key);
+        }
+    }
+    let mut key = String::with_capacity(total);
+    key.push_str(q);
+    key.push('.');
+    key.push_str(suffix);
+    map.get(&key)
+}
+
+/// Resolves a column reference against a row map without cloning the value or
+/// heap-allocating `qualifier.name` strings (checking `qualifier.name` first, then `name`).
 #[must_use]
-pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
+pub fn resolve_col_ref<'a>(col: &ColRef, row: Option<&'a RowMap>) -> &'a Value {
+    static NULL_VAL: Value = Value::Null;
     let Some(map) = row else {
-        return Value::Null;
+        return &NULL_VAL;
     };
     if let Some(q) = &col.qualifier {
-        let qualified = format!("{q}.{}", col.name);
-        if let Some(v) = map.get(&qualified) {
-            return v.clone();
+        if let Some(v) = map_get_qualified(map, q, &col.name) {
+            return v;
         }
         if hpql_core::is_rowid_alias(&col.name) {
-            if let Some(v) = map.get(&format!("{q}.{}", hpql_core::HIDDEN_ROWID_COLUMN)) {
-                return v.clone();
+            if let Some(v) = map_get_qualified(map, q, hpql_core::HIDDEN_ROWID_COLUMN) {
+                return v;
             }
             if !col.name.eq_ignore_ascii_case("rowid")
-                && let Some(v) = map.get(&format!("{q}.__hpql_rowid_alias"))
+                && let Some(v) = map_get_qualified(map, q, "__hpql_rowid_alias")
             {
-                return v.clone();
+                return v;
             }
-            if let Some(v) = map.get(&format!("{q}.rowid")) {
-                return v.clone();
+            if let Some(v) = map_get_qualified(map, q, "rowid") {
+                return v;
             }
         }
         // Never silently resolve a wrong qualifier against another table's unqualified
         // column once rows have been qualified (e.g. aliases, JOINs, or subqueries).
         if map.keys().any(|k| k.contains('.')) {
-            return Value::Null;
+            return &NULL_VAL;
         }
     }
     if let Some(v) = map.get(&col.name) {
-        return v.clone();
+        return v;
     }
     if hpql_core::is_rowid_alias(&col.name) {
         if let Some(v) = map.get(hpql_core::HIDDEN_ROWID_COLUMN) {
-            return v.clone();
+            return v;
         }
         if !col.name.eq_ignore_ascii_case("rowid")
             && let Some(v) = map.get("__hpql_rowid_alias")
         {
-            return v.clone();
+            return v;
         }
         if let Some(v) = map.get("rowid") {
-            return v.clone();
+            return v;
         }
     }
-    Value::Null
+    &NULL_VAL
+}
+
+/// Resolves a column reference against a row map (checking `qualifier.name` first, then `name`).
+#[must_use]
+pub fn resolve_col(col: &ColRef, row: Option<&RowMap>) -> Value {
+    resolve_col_ref(col, row).clone()
 }
 
 fn eval_binary<R: RowLookup + Copy>(
@@ -1420,6 +1448,42 @@ fn eval_abs(value: Value) -> Result<Value, HpqlError> {
     }
 }
 
+enum SmallArgs {
+    Stack([Value; 4], usize),
+    Heap(Vec<Value>),
+}
+
+impl SmallArgs {
+    #[inline]
+    fn eval<R: RowLookup + Copy>(
+        args: &[Expr],
+        row: R,
+        params: &Params,
+    ) -> Result<Self, HpqlError> {
+        if args.len() <= 4 {
+            let mut arr = [Value::Null, Value::Null, Value::Null, Value::Null];
+            for (slot, arg) in arr.iter_mut().zip(args) {
+                *slot = eval_expr_with_lookup(arg, row, params)?;
+            }
+            Ok(Self::Stack(arr, args.len()))
+        } else {
+            let mut vec = Vec::with_capacity(args.len());
+            for arg in args {
+                vec.push(eval_expr_with_lookup(arg, row, params)?);
+            }
+            Ok(Self::Heap(vec))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn eval_func<R: RowLookup + Copy>(
     name: &str,
@@ -1427,7 +1491,18 @@ fn eval_func<R: RowLookup + Copy>(
     row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
-    match name.to_ascii_lowercase().as_str() {
+    let mut stack_buf = [0u8; 32];
+    let heap_lower;
+    let op_str: &str = if name.is_ascii() && name.len() <= stack_buf.len() {
+        for (dst, &b) in stack_buf.iter_mut().zip(name.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..name.len()]).unwrap_or("")
+    } else {
+        heap_lower = name.to_ascii_lowercase();
+        heap_lower.as_str()
+    };
+    match op_str {
         op @ ("hour" | "add_seconds" | "sub_seconds") => eval_time(op, args, row, params),
         "now" => Ok(Value::Timestamp(now_micros())),
         "unix_timestamp" if args.is_empty() => Ok(Value::I64(now_micros() / 1_000_000)),
@@ -1475,20 +1550,14 @@ fn eval_func<R: RowLookup + Copy>(
             Ok(va)
         }
         op @ ("julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime") => {
-            let values = args
-                .iter()
-                .map(|arg| eval_expr_with_lookup(arg, row, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            datetime::evaluate(op, &values)
+            let values = SmallArgs::eval(args, row, params)?;
+            datetime::evaluate(op, values.as_slice())
         }
         op @ ("json" | "json_valid" | "json_extract" | "json_arrow" | "json_arrow_text"
         | "json_type" | "json_array_length" | "json_object" | "json_array" | "json_set"
         | "json_insert" | "json_replace" | "json_remove" | "json_patch" | "json_quote") => {
-            let values = args
-                .iter()
-                .map(|arg| eval_expr_with_lookup(arg, row, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            json1::evaluate(op, &values)
+            let values = SmallArgs::eval(args, row, params)?;
+            json1::evaluate(op, values.as_slice())
         }
         op @ ("substring" | "substr" | "length" | "char_length" | "character_length"
         | "octet_length" | "locate" | "instr" | "trim" | "ltrim" | "rtrim" | "replace"
@@ -1500,11 +1569,8 @@ fn eval_func<R: RowLookup + Copy>(
                     message: format!("too many arguments to {op}()"),
                 });
             }
-            let values = args
-                .iter()
-                .map(|arg| eval_expr_with_lookup(arg, row, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            strings::evaluate(op, &values)
+            let values = SmallArgs::eval(args, row, params)?;
+            strings::evaluate(op, values.as_slice())
         }
         "coalesce" | "ifnull" => {
             first_non_null(args, |arg| eval_expr_with_lookup(arg, row, params))
@@ -1533,13 +1599,22 @@ fn eval_func<R: RowLookup + Copy>(
             })?;
             match eval_expr_with_lookup(arg, row, params)? {
                 Value::Null => Ok(Value::Null),
-                Value::Str(s) => {
+                Value::Str(mut s) => {
                     charge(s.len().saturating_mul(3), 1)?;
-                    Ok(Value::Str(if op == "lower" {
-                        s.to_lowercase()
+                    if s.is_ascii() {
+                        if op == "lower" {
+                            s.make_ascii_lowercase();
+                        } else {
+                            s.make_ascii_uppercase();
+                        }
+                        Ok(Value::Str(s))
                     } else {
-                        s.to_uppercase()
-                    }))
+                        Ok(Value::Str(if op == "lower" {
+                            s.to_lowercase()
+                        } else {
+                            s.to_uppercase()
+                        }))
+                    }
                 }
                 other => Err(HpqlError::TypeMismatch {
                     expected: "str".to_owned(),
@@ -1871,6 +1946,43 @@ fn checked_like(text: &str, pattern: &str, case_insensitive: bool) -> Result<boo
 }
 
 fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, HpqlError> {
+    if text.is_ascii() && pattern.is_ascii() {
+        charge(text.len() + pattern.len(), 0)?;
+        let tb = text.as_bytes();
+        let pb = pattern.as_bytes();
+        let ci = mode != LikeCase::Sensitive;
+        let (mut ti, mut pi) = (0usize, 0usize);
+        let mut wildcard_pat: Option<usize> = None;
+        let mut match_pos = 0usize;
+        while ti < tb.len() {
+            charge(0, 1)?;
+            if pi < pb.len()
+                && (pb[pi] == b'_'
+                    || if ci {
+                        pb[pi].eq_ignore_ascii_case(&tb[ti])
+                    } else {
+                        pb[pi] == tb[ti]
+                    })
+            {
+                ti += 1;
+                pi += 1;
+            } else if pi < pb.len() && pb[pi] == b'%' {
+                wildcard_pat = Some(pi);
+                pi += 1;
+                match_pos = ti;
+            } else if let Some(wp) = wildcard_pat {
+                pi = wp + 1;
+                match_pos += 1;
+                ti = match_pos;
+            } else {
+                return Ok(false);
+            }
+        }
+        while pi < pb.len() && pb[pi] == b'%' {
+            pi += 1;
+        }
+        return Ok(pi == pb.len());
+    }
     charge(
         (text.len() + pattern.len()).saturating_mul(if mode == LikeCase::Sensitive { 4 } else { 8 }),
         0,
@@ -2595,7 +2707,7 @@ pub fn encode_key_value_into(val: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(u.as_bytes());
         }
         Value::Decimal { mantissa, scale } => {
-            out.extend_from_slice(&encode_decimal_key(*mantissa, *scale));
+            encode_decimal_key_into(*mantissa, *scale, out);
         }
         other => out.extend_from_slice(format!("{other:?}").as_bytes()),
     }
@@ -2610,18 +2722,35 @@ pub fn encode_key_value(val: &Value) -> Vec<u8> {
 }
 
 /// Encodes a decimal `(mantissa, scale)` into a canonical, scale-normalized,
-/// strictly order-preserving byte sequence.
-fn encode_decimal_key(mantissa: i128, scale: u8) -> Vec<u8> {
+/// strictly order-preserving byte sequence directly into `out` (zero heap allocation).
+fn encode_decimal_key_into(mantissa: i128, scale: u8, out: &mut Vec<u8>) {
     if mantissa == 0 {
-        return vec![0x09, 0x01];
+        out.extend_from_slice(&[0x09, 0x01]);
+        return;
     }
     let neg = mantissa < 0;
-    let digits = mantissa.unsigned_abs().to_string();
-    let sig = digits.trim_end_matches('0').as_bytes();
-    let exp = i16::try_from(digits.len()).unwrap_or(0) - 1 - i16::from(scale);
+    let mut abs = mantissa.unsigned_abs();
+    let mut rev = [0u8; 40];
+    let mut dlen = 0usize;
+    while abs > 0 {
+        rev[dlen] = b'0' + u8::try_from(abs % 10).unwrap_or(0);
+        abs /= 10;
+        dlen += 1;
+    }
+    // Reverse digits into forward order in stack buffer.
+    let mut digits = [0u8; 40];
+    for i in 0..dlen {
+        digits[i] = rev[dlen - 1 - i];
+    }
+    let mut sig_len = dlen;
+    while sig_len > 0 && digits[sig_len - 1] == b'0' {
+        sig_len -= 1;
+    }
+    let sig = &digits[..sig_len];
+    let exp = i16::try_from(dlen).unwrap_or(0) - 1 - i16::from(scale);
     let biased_exp = u16::from_be_bytes(exp.to_be_bytes()) ^ 0x8000;
 
-    let mut out = Vec::with_capacity(5 + sig.len());
+    out.reserve(5 + sig.len());
     out.push(0x09);
     if neg {
         out.push(0x00);
@@ -2638,7 +2767,6 @@ fn encode_decimal_key(mantissa: i128, scale: u8) -> Vec<u8> {
         out.extend_from_slice(sig);
         out.push(0x00);
     }
-    out
 }
 
 #[inline]
@@ -2706,6 +2834,25 @@ pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, o
             out.reserve(b.len() + 3);
             out.push(0x07);
             push_escaped_bytes(b, out);
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        Value::F64(f) => {
+            let canon = if *f == 0.0 {
+                0.0_f64
+            } else if f.is_nan() {
+                f64::NAN
+            } else {
+                *f
+            };
+            let bits = canon.to_bits();
+            let ordered = if bits & (1_u64 << 63) != 0 {
+                !bits
+            } else {
+                bits ^ (1_u64 << 63)
+            };
+            out.reserve(20);
+            out.push(0x04);
+            push_escaped_bytes(&ordered.to_be_bytes(), out);
             out.extend_from_slice(&[0x00, 0x00]);
         }
         Value::Uuid(u) => {

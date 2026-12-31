@@ -57,21 +57,28 @@ pub(super) struct SubqueryCache {
     pub(super) decorr_scalars: HashMap<usize, DecorrelatedScalarState>,
 }
 
+enum InSetStorage {
+    FastSet {
+        family: u8,
+        set: HashSet<DistinctValue>,
+    },
+    Linear(Vec<Value>),
+}
+
 pub(super) struct CachedInSubquery {
     empty: bool,
     has_null: bool,
-    values: Vec<Value>,
-    fast_set: Option<(u8, HashSet<DistinctValue>)>,
+    storage: InSetStorage,
 }
 
 impl CachedInSubquery {
     pub(super) fn from_rows(rows: Vec<Row>) -> Result<Self, HpqlError> {
         let empty = rows.is_empty();
         let mut has_null = false;
-        let mut values = Vec::with_capacity(rows.len());
         let mut family: Option<u8> = None;
-        let mut set: Option<HashSet<DistinctValue>> =
+        let mut fast: Option<HashSet<DistinctValue>> =
             Some(HashSet::with_capacity(rows.len().min(1024)));
+        let mut linear: Vec<Value> = Vec::new();
 
         for row in rows {
             let val = row.values.into_iter().next().unwrap_or(Value::Null);
@@ -79,29 +86,38 @@ impl CachedInSubquery {
                 has_null = true;
                 continue;
             }
-            if let Some(ref mut fast) = set {
+            if let Some(ref mut set) = fast {
                 let f = join::hash_family(&val);
                 if f > 9 || family.is_some_and(|prev| prev != f) {
-                    set = None;
+                    if let Some(old_set) = fast.take() {
+                        linear.reserve(old_set.len() + 1);
+                        linear.extend(old_set.into_iter().map(|dv| dv.0));
+                    }
+                    linear.push(val);
                 } else {
                     family = Some(f);
                     charge(64, 1)?;
-                    if let Some(key) = DistinctValue::new(val.clone()) {
-                        fast.insert(key);
-                    } else {
-                        set = None;
+                    if let Some(key) = DistinctValue::new(val) {
+                        set.insert(key);
+                    } else if let Some(old_set) = fast.take() {
+                        linear.reserve(old_set.len());
+                        linear.extend(old_set.into_iter().map(|dv| dv.0));
                     }
                 }
+            } else {
+                linear.push(val);
             }
-            values.push(val);
         }
 
-        let fast_set = set.zip(family).map(|(s, f)| (f, s));
+        let storage = match (fast, family) {
+            (Some(set), Some(family)) => InSetStorage::FastSet { family, set },
+            (Some(_), None) => InSetStorage::Linear(Vec::new()),
+            (None, _) => InSetStorage::Linear(linear),
+        };
         Ok(Self {
             empty,
             has_null,
-            values,
-            fast_set,
+            storage,
         })
     }
 
@@ -118,25 +134,43 @@ impl CachedInSubquery {
         if matches!(lhs, Value::Null) {
             return Ok(None);
         }
-        let found = if !nocase
-            && let Some((fam, set)) = &self.fast_set
-            && join::hash_family(&lhs) == *fam
-        {
-            DistinctValue::new(lhs).is_some_and(|key| set.contains(&key))
-        } else {
-            let mut matched = false;
-            for v in &self.values {
-                let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
-                    crate::eval::values_equal_nocase(&lhs, v)?
-                } else {
-                    crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false)
-                };
-                if eq {
-                    matched = true;
-                    break;
-                }
+        let found = match &self.storage {
+            InSetStorage::FastSet { family, set }
+                if !nocase && join::hash_family(&lhs) == *family =>
+            {
+                DistinctValue::new(lhs).is_some_and(|key| set.contains(&key))
             }
-            matched
+            InSetStorage::FastSet { set, .. } => {
+                let mut matched = false;
+                for dv in set {
+                    let v = &dv.0;
+                    let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
+                        crate::eval::values_equal_nocase(&lhs, v)?
+                    } else {
+                        crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false)
+                    };
+                    if eq {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            }
+            InSetStorage::Linear(values) => {
+                let mut matched = false;
+                for v in values {
+                    let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
+                        crate::eval::values_equal_nocase(&lhs, v)?
+                    } else {
+                        crate::eval::sqlite_affinity_values_equal(&lhs, lhs_is_col, v, false)
+                    };
+                    if eq {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            }
         };
         if found {
             Ok(Some(!negated))

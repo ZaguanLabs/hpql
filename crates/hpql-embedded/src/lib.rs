@@ -453,7 +453,9 @@ impl BulkLoader<'_> {
     /// Marks `table` complete so its flat bulk arenas are released as soon as its remaining
     /// buffered rows are flushed (or immediately if already empty).
     pub fn finish_table(&mut self, table: &str) -> &mut Self {
-        self.batch.mark_table_finished(table);
+        if self.batch.mark_table_finished(table) {
+            self.tracker.release_table(&self.db.default_db, table);
+        }
         self
     }
 
@@ -606,7 +608,9 @@ impl OwnedBulkLoader {
     /// Marks `table` complete so its flat bulk arenas are released as soon as its remaining
     /// buffered rows are flushed (or immediately if already empty).
     pub fn finish_table(&mut self, table: &str) -> &mut Self {
-        self.batch.mark_table_finished(table);
+        if self.batch.mark_table_finished(table) {
+            self.tracker.release_table(&self.db.default_db, table);
+        }
         self
     }
 

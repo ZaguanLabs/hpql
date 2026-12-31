@@ -532,6 +532,33 @@ impl ReadView for MultiSnapshot {
         self.with_view(table, |v| v.get(table, key))
     }
 
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.with_view(table, |v| v.get_with(table, key, visitor))
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        self.with_view(table, |v| v.prefix_exists(table, prefix))
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        self.with_view(table, |v| v.count_prefix(table, prefix))
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.with_view(table, |v| v.walk_prefix_raw(table, prefix, reverse, visitor))
+    }
+
     fn matches_value(
         &self,
         table: &str,
@@ -651,6 +678,41 @@ impl ReadView for MultiDbStorage {
 
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, HpqlError> {
         self.inner.store_for_table(table, true)?.get(table, key)
+    }
+
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.inner
+            .store_for_table(table, true)?
+            .get_with(table, key, visitor)
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        self.inner
+            .store_for_table(table, true)?
+            .prefix_exists(table, prefix)
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        self.inner
+            .store_for_table(table, true)?
+            .count_prefix(table, prefix)
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.inner
+            .store_for_table(table, true)?
+            .walk_prefix_raw(table, prefix, reverse, visitor)
     }
 
     fn matches_value(
@@ -1027,6 +1089,37 @@ impl StorageEngine for MultiDbStorage {
         }
         if !sys_ops.is_empty() {
             self.inner.system.apply_batch(&sys_ops)?;
+        }
+        Ok(())
+    }
+
+    fn bulk_put_flat_sorted(
+        &self,
+        tables: Vec<(String, crate::FlatKvTable)>,
+    ) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, flat)| flat.is_empty()) {
+            return Ok(());
+        }
+        let mut sys_tables = Vec::new();
+        let mut db_tables: BTreeMap<String, Vec<(String, crate::FlatKvTable)>> = BTreeMap::new();
+        for (table, flat) in tables {
+            if flat.is_empty() {
+                continue;
+            }
+            match storage_table_db(&table) {
+                None => sys_tables.push((table, flat)),
+                Some(db) => db_tables
+                    .entry(db.to_owned())
+                    .or_default()
+                    .push((table, flat)),
+            }
+        }
+        for (db, batch) in db_tables {
+            let store = self.inner.get_or_open_db(&db, true)?;
+            store.bulk_put_flat_sorted(batch)?;
+        }
+        if !sys_tables.is_empty() {
+            self.inner.system.bulk_put_flat_sorted(sys_tables)?;
         }
         Ok(())
     }

@@ -74,6 +74,7 @@ enum Batch {
     Direct(Vec<BatchOp>),
     Checked(Transaction),
     BulkSorted(Vec<(String, KvPairs)>),
+    BulkFlatSorted(Vec<(String, crate::FlatKvTable)>),
 }
 
 struct CommitRequest {
@@ -753,6 +754,18 @@ fn apply_group_tx(
                     }
                 }
             }
+            Batch::BulkFlatSorted(table_batches) => {
+                for (table, flat) in table_batches {
+                    if flat.is_empty() {
+                        continue;
+                    }
+                    let t = tables.table(&table)?;
+                    for i in 0..flat.len() {
+                        let (key, value) = flat.pair(i);
+                        t.insert(key, value).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
             Batch::Checked(mut tx) => {
                 // A snapshot pinned since the last published group is still
                 // current only for the first request. Later requests must see
@@ -777,9 +790,9 @@ fn apply_group_tx(
                 for (table, staged) in tx.changes {
                     let has_puts = staged.has_puts();
                     if has_puts {
-                        apply_changes(tables.table(&table)?, staged.into_vec_ops())?;
+                        apply_staged_changes(tables.table(&table)?, &staged)?;
                     } else if let Some(t) = tables.open_existing(&table)? {
-                        apply_changes(t, staged.into_vec_ops())?;
+                        apply_staged_changes(t, &staged)?;
                     }
                 }
             }
@@ -793,6 +806,20 @@ fn apply_group_tx(
         return write_tx.abort().map_err(|e| e.to_string());
     }
     write_tx.commit().map_err(|e| e.to_string())
+}
+
+fn apply_staged_changes(
+    table: &mut WriteTable<'_>,
+    staged: &crate::transaction::StagedTable,
+) -> Result<(), String> {
+    for (key, value) in staged.iter_range(&[], None, false) {
+        if let Some(value) = value {
+            table.insert(key, value).map_err(|e| e.to_string())?;
+        } else {
+            table.remove(key).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_changes(
@@ -852,6 +879,106 @@ impl ReadView for redb::ReadTransaction {
             .map_err(|e| HpqlError::Storage(e.to_string()))?;
         charge(value.as_ref().map_or(0, |v| v.value().len()), 1)?;
         Ok(value.map(|guard| guard.value().to_vec()))
+    }
+
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let Some(guard) = tbl
+            .get(key)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        let bytes = guard.value();
+        charge(bytes.len(), 1)?;
+        visitor(bytes)?;
+        Ok(true)
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let mut iter = tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        if let Some(entry) = iter.next() {
+            charge(0, 1)?;
+            let (k, _) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            return Ok(k.value().starts_with(prefix));
+        }
+        Ok(false)
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        if prefix.is_empty() {
+            return self.row_count(table);
+        }
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let mut count = 0_u64;
+        for entry in tbl
+            .range(prefix..)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?
+        {
+            charge(0, 1)?;
+            let (k, _) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(table);
+        let tbl = match self.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(HpqlError::Storage(e.to_string())),
+        };
+        let end = prefix_end(prefix);
+        let bounds = (Included(prefix), end.as_deref().map_or(Unbounded, Excluded));
+        let mut entries = tbl
+            .range::<&[u8]>(bounds)
+            .map_err(|e| HpqlError::Storage(e.to_string()))?;
+        while let Some(entry) = if reverse {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
+            charge(0, 1)?;
+            let (k, v) = entry.map_err(|e| HpqlError::Storage(e.to_string()))?;
+            if !visitor(k.value(), v.value())? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
@@ -1215,6 +1342,55 @@ impl ReadView for RedbStorage {
         self.read()?.get(table, key)
     }
 
+    fn get_with(
+        &self,
+        table: &str,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]) -> Result<(), HpqlError>,
+    ) -> Result<bool, HpqlError> {
+        self.read()?.get_with(table, key, visitor)
+    }
+
+    fn matches_value(
+        &self,
+        table: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<bool, HpqlError> {
+        self.read()?.matches_value(table, key, expected)
+    }
+
+    fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
+        self.read()?.prefix_exists(table, prefix)
+    }
+
+    fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
+        self.read()?.count_prefix(table, prefix)
+    }
+
+    fn walk_prefix_raw(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        reverse: bool,
+        visitor: &mut RowVisitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.read()?.walk_prefix_raw(table, prefix, reverse, visitor)
+    }
+
+    fn visit(&self, table: &str, visitor: &mut crate::Visitor<'_>) -> Result<(), HpqlError> {
+        self.read()?.visit(table, visitor)
+    }
+
+    fn visit_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        visitor: &mut crate::Visitor<'_>,
+    ) -> Result<(), HpqlError> {
+        self.read()?.visit_prefix(table, prefix, visitor)
+    }
+
     fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
         self.read()?.get_many(table, keys)
     }
@@ -1319,20 +1495,20 @@ impl StorageEngine for RedbStorage {
     }
 
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<(), HpqlError> {
-        self.apply_batch(&[BatchOp::Put {
+        self.submit(Batch::Direct(vec![BatchOp::Put {
             table: table.to_owned(),
             key: key.to_vec(),
             value: value.to_vec(),
-        }])
+        }]))
     }
 
     fn delete(&self, table: &str, key: &[u8]) -> Result<bool, HpqlError> {
-        let existed = self.get(table, key)?.is_some();
+        let existed = self.get_with(table, key, &mut |_| Ok(()))?;
         if existed {
-            self.apply_batch(&[BatchOp::Delete {
+            self.submit(Batch::Direct(vec![BatchOp::Delete {
                 table: table.to_owned(),
                 key: key.to_vec(),
-            }])?;
+            }]))?;
         }
         Ok(existed)
     }
@@ -1349,6 +1525,16 @@ impl StorageEngine for RedbStorage {
             return Ok(());
         }
         self.submit(Batch::BulkSorted(tables))
+    }
+
+    fn bulk_put_flat_sorted(
+        &self,
+        tables: Vec<(String, crate::FlatKvTable)>,
+    ) -> Result<(), HpqlError> {
+        if tables.iter().all(|(_, flat)| flat.is_empty()) {
+            return Ok(());
+        }
+        self.submit(Batch::BulkFlatSorted(tables))
     }
 }
 

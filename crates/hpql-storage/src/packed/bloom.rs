@@ -5,7 +5,7 @@
 /// Immutable bitset Bloom filter attached to each table inside a [`super::segment::Segment`].
 #[derive(Debug, Clone)]
 pub(crate) struct BloomFilter {
-    bits: Vec<u8>,
+    bits: Box<[u8]>,
     k: u8,
 }
 
@@ -18,14 +18,14 @@ impl BloomFilter {
         let count = keys.len();
         if count == 0 {
             return Self {
-                bits: Vec::new(),
+                bits: Box::new([]),
                 k: Self::DEFAULT_K,
             };
         }
         let bit_count = (count.saturating_mul(Self::BITS_PER_KEY)).max(64);
         let byte_len = bit_count.div_ceil(8);
         let total_bits = (byte_len * 8) as u64;
-        let mut bits = vec![0u8; byte_len];
+        let mut bits = vec![0u8; byte_len].into_boxed_slice();
         for key in keys {
             let (h1, h2) = hash_pair(key);
             for i in 0..u64::from(Self::DEFAULT_K) {
@@ -45,14 +45,14 @@ impl BloomFilter {
     pub(crate) fn with_capacity(expected_keys: usize) -> Self {
         if expected_keys == 0 {
             return Self {
-                bits: Vec::new(),
+                bits: Box::new([]),
                 k: Self::DEFAULT_K,
             };
         }
         let bit_count = (expected_keys.saturating_mul(Self::BITS_PER_KEY)).max(64);
         let byte_len = bit_count.div_ceil(8);
         Self {
-            bits: vec![0u8; byte_len],
+            bits: vec![0u8; byte_len].into_boxed_slice(),
             k: Self::DEFAULT_K,
         }
     }
@@ -78,14 +78,14 @@ impl BloomFilter {
         let count = hashes.len();
         if count == 0 {
             return Self {
-                bits: Vec::new(),
+                bits: Box::new([]),
                 k: Self::DEFAULT_K,
             };
         }
         let bit_count = (count.saturating_mul(Self::BITS_PER_KEY)).max(64);
         let byte_len = bit_count.div_ceil(8);
         let total_bits = (byte_len * 8) as u64;
-        let mut bits = vec![0u8; byte_len];
+        let mut bits = vec![0u8; byte_len].into_boxed_slice();
         for &(h1, h2) in hashes {
             for i in 0..u64::from(Self::DEFAULT_K) {
                 let idx =
@@ -149,7 +149,7 @@ impl BloomFilter {
         let (bits, tail) = rest.split_at(len);
         Some((
             Self {
-                bits: bits.to_vec(),
+                bits: Box::<[u8]>::from(bits),
                 k: k.max(1),
             },
             tail,

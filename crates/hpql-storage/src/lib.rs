@@ -17,6 +17,7 @@ pub mod packed;
 pub mod redb_backend;
 mod transaction;
 pub mod vector;
+pub mod work_pool;
 
 pub use transaction::Transaction;
 
@@ -77,6 +78,20 @@ impl FlatKvTable {
         self.data.extend_from_slice(val);
         self.entries.push((k_off, k_len, v_off, v_len));
         Ok(())
+    }
+
+    /// Pre-reserves space for `additional_entries` and `additional_bytes` to avoid repeated
+    /// reallocations when merging encoded worker chunks.
+    pub fn reserve(&mut self, additional_entries: usize, additional_bytes: usize) {
+        self.entries.reserve(additional_entries);
+        self.data.reserve(additional_bytes);
+    }
+
+    /// Raw packed byte length of all keys and values in this arena.
+    #[inline]
+    #[must_use]
+    pub fn raw_bytes_len(&self) -> usize {
+        self.data.len()
     }
 
     pub fn append_from(&mut self, other: &Self) -> Result<(), HpqlError> {
@@ -462,11 +477,14 @@ impl FlatChangeBatch {
         if already_strict {
             return;
         }
-        // Stable sort preserves insertion order so later writes to the same key come last.
-        self.entries.sort_by(|a, b| {
+        // Unstable sort with `a.offset.cmp(&b.offset)` tie-breaker preserves exact insertion
+        // order (since `offset` grows monotonically per push) with zero TimSort heap scratch.
+        self.entries.sort_unstable_by(|a, b| {
             let sa = usize::try_from(a.offset).unwrap_or(0);
             let sb = usize::try_from(b.offset).unwrap_or(0);
-            data[sa..sa + a.key_len as usize].cmp(&data[sb..sb + b.key_len as usize])
+            data[sa..sa + a.key_len as usize]
+                .cmp(&data[sb..sb + b.key_len as usize])
+                .then_with(|| a.offset.cmp(&b.offset))
         });
         // Keep the last entry of every equal-key run.
         let mut write = 0usize;
@@ -769,12 +787,29 @@ pub trait ReadView: Send + Sync {
         key: &[u8],
         expected: Option<&[u8]>,
     ) -> Result<bool, HpqlError> {
-        Ok(self.get(table, key)?.as_deref() == expected)
+        let mut matched = false;
+        let found = self.get_with(table, key, &mut |actual| {
+            matched = expected == Some(actual);
+            Ok(())
+        })?;
+        Ok(if found { matched } else { expected.is_none() })
     }
 
     /// Fetches multiple values by key from `table` in a single read transaction.
     fn get_many(&self, table: &str, keys: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HpqlError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(keys.len());
+        if let Some(mut cursor) = self.point_cursor_opt(table)? {
+            for k in keys {
+                let _ = cursor.get_with(k, &mut |v| {
+                    out.push(v.to_vec());
+                    Ok(())
+                })?;
+            }
+            return Ok(out);
+        }
         for k in keys {
             if let Some(v) = self.get(table, k)? {
                 out.push(v);
@@ -937,20 +972,23 @@ pub trait ReadView: Send + Sync {
         prefix: &[u8],
         limit: Option<usize>,
     ) -> Result<Vec<Vec<u8>>, HpqlError> {
-        let entries = self.scan_prefix(index_table, prefix)?;
-        let cap = limit.map_or(entries.len(), |l| l.min(entries.len()));
-        let mut rows = Vec::with_capacity(cap);
-        for (_, raw_idx_val) in entries {
-            if let Some(lim) = limit
-                && rows.len() >= lim
-            {
-                break;
-            }
-            let pk_bytes = index_value_pk(&raw_idx_val);
-            if let Some(raw) = self.get(data_table, pk_bytes)? {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::with_capacity(limit.unwrap_or(0).min(1024));
+        let mut data_cursor = self.point_cursor_opt(data_table)?;
+        self.walk_prefix_raw(index_table, prefix, false, &mut |_, raw_idx_val| {
+            let pk_bytes = index_value_pk(raw_idx_val);
+            if let Some(cur) = data_cursor.as_deref_mut() {
+                let _ = cur.get_with(pk_bytes, &mut |raw| {
+                    rows.push(raw.to_vec());
+                    Ok(())
+                })?;
+            } else if let Some(raw) = self.get(data_table, pk_bytes)? {
                 rows.push(raw);
             }
-        }
+            Ok(limit.is_none_or(|lim| rows.len() < lim))
+        })?;
         Ok(rows)
     }
 
@@ -1005,8 +1043,20 @@ pub trait ReadView: Send + Sync {
     /// Scans a `[offset .. offset + limit)` window of key-value pairs in lexicographic key order,
     /// avoiding value allocation/copying for skipped leading entries.
     fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
-        let all = self.scan_all(table)?;
-        Ok(all.into_iter().skip(offset).take(limit).collect())
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let mut skipped = 0usize;
+        self.walk_prefix_raw(table, &[], false, &mut |k, v| {
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(out.len() < limit)
+        })?;
+        Ok(out)
     }
 
     #[doc(hidden)]

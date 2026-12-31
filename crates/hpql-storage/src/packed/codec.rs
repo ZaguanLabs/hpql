@@ -42,7 +42,6 @@ const POW10_F32: [f32; 8] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
 /// Transposes 4-byte aligned words in `src` into 4 contiguous byte lanes in `dst`,
 /// copying any trailing `0..3` remainder bytes verbatim.
 pub fn byte_shuffle_4_into(src: &[u8], dst: &mut Vec<u8>) {
-    dst.clear();
     dst.resize(src.len(), 0);
     let chunks = src.len() / 4;
     if chunks == 0 {
@@ -74,7 +73,6 @@ pub fn byte_shuffle_4(src: &[u8]) -> Vec<u8> {
 
 /// Reverses [`byte_shuffle_4_into`], restoring the exact original byte sequence into `dst`.
 pub fn byte_unshuffle_4_into(src: &[u8], dst: &mut Vec<u8>) {
-    dst.clear();
     dst.resize(src.len(), 0);
     let chunks = src.len() / 4;
     if chunks == 0 {

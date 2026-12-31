@@ -7,7 +7,7 @@
 //! bounds total cached bytes to keep RSS tiny.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use super::block::BlockData;
@@ -85,13 +85,16 @@ impl Shard {
 /// Bounded concurrent cache mapping physical block file offsets to decompressed [`BlockData`].
 pub(crate) struct BlockCache {
     shards: Box<[RwLock<Shard>]>,
+    limit_bytes: usize,
+    approx_bytes: AtomicUsize,
 }
 
 impl std::fmt::Debug for BlockCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockCache")
             .field("shards", &self.shards.len())
-            .finish()
+            .field("limit_bytes", &self.limit_bytes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -102,7 +105,22 @@ impl BlockCache {
             .map(|_| RwLock::new(Shard::new(per_shard)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { shards }
+        Self {
+            shards,
+            limit_bytes: per_shard * SHARDS,
+            approx_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    #[inline]
+    pub(crate) fn is_nearly_full(&self) -> bool {
+        let lim = self.limit_bytes;
+        lim == 0 || self.approx_bytes.load(Ordering::Relaxed) >= (lim.saturating_mul(7) / 8)
     }
 
     #[inline]
@@ -115,6 +133,9 @@ impl BlockCache {
 
     #[inline]
     pub(crate) fn get(&self, epoch: u64, offset: u64) -> Option<Arc<BlockData>> {
+        if self.limit_bytes == 0 {
+            return None;
+        }
         let shard = self.shards[Self::shard_idx(offset)].read().ok()?;
         let entry = shard.entries.get(&(epoch, offset))?;
         if !entry.referenced.load(Ordering::Relaxed) {
@@ -124,8 +145,24 @@ impl BlockCache {
     }
 
     pub(crate) fn insert(&self, epoch: u64, offset: u64, block: Arc<BlockData>) {
+        if self.limit_bytes == 0 {
+            return;
+        }
         if let Ok(mut shard) = self.shards[Self::shard_idx(offset)].write() {
+            let before = shard.bytes;
             shard.insert((epoch, offset), block);
+            let after = shard.bytes;
+            if after >= before {
+                self.approx_bytes
+                    .fetch_add(after - before, Ordering::Relaxed);
+            } else {
+                let delta = before - after;
+                let _ = self
+                    .approx_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(delta))
+                    });
+            }
         }
     }
 
@@ -133,39 +170,102 @@ impl BlockCache {
         for shard in &self.shards {
             if let Ok(mut g) = shard.write() {
                 g.entries.clear();
+                g.entries.shrink_to_fit();
                 g.order.clear();
+                g.order.shrink_to_fit();
                 g.bytes = 0;
             }
         }
+        self.approx_bytes.store(0, Ordering::Relaxed);
     }
 }
 
 /// Compact 4-shard slot-indexed Clock point-row cache keyed by `(top_seg_id, table_hash, key)`.
 ///
-/// Caches hot individual rows (~150-450 B) with zero duplicate key storage and zero
-/// `VecDeque` allocation churn, while staying 100% MVCC-safe because segments are immutable
-/// and `mem` is always checked before `RowCache`.
+/// Packs `[top_seg_id: 8][table_h1: 8][table_h2: 8][key_len: 2][key...][value...]` into a
+/// single [`Arc<[u8]>`] per cached row shared between the hash index and slot array (1 heap
+/// allocation per cached row instead of 3, zero duplicate key storage, and zero `VecDeque`
+/// churn), while staying 100% MVCC-safe because segments are immutable and `mem` is always
+/// checked before `RowCache`.
 pub(crate) struct RowCache {
     shards: Box<[RwLock<RowShard>]>,
     enabled: bool,
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
-struct RowKey {
-    top_seg_id: u64,
-    table_h1: u64,
-    table_h2: u64,
-    key: Box<[u8]>,
+const PACKED_ROW_HDR: usize = 26; // 8 + 8 + 8 + 2
+
+#[derive(Clone)]
+struct PackedRowEntry(Arc<[u8]>);
+
+impl PackedRowEntry {
+    fn new(top_seg_id: u64, table_h1: u64, table_h2: u64, key: &[u8], value: &[u8]) -> Self {
+        let klen = u16::try_from(key.len()).expect("row cache key exceeds u16::MAX");
+        let mut buf = Vec::with_capacity(PACKED_ROW_HDR + key.len() + value.len());
+        buf.extend_from_slice(&top_seg_id.to_le_bytes());
+        buf.extend_from_slice(&table_h1.to_le_bytes());
+        buf.extend_from_slice(&table_h2.to_le_bytes());
+        buf.extend_from_slice(&klen.to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
+        Self(Arc::<[u8]>::from(buf))
+    }
+
+    #[inline]
+    fn key_parts(&self) -> (u64, u64, u64, &[u8]) {
+        let b = self.0.as_ref();
+        let top_seg_id = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let table_h1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let table_h2 =
+            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+        let klen = u16::from_le_bytes([b[24], b[25]]) as usize;
+        (
+            top_seg_id,
+            table_h1,
+            table_h2,
+            &b[PACKED_ROW_HDR..PACKED_ROW_HDR + klen],
+        )
+    }
+
+    #[inline]
+    fn value(&self) -> &[u8] {
+        let b = self.0.as_ref();
+        let klen = u16::from_le_bytes([b[24], b[25]]) as usize;
+        &b[PACKED_ROW_HDR + klen..]
+    }
+
+    #[inline]
+    fn payload_len(&self) -> usize {
+        self.0.len() - PACKED_ROW_HDR
+    }
+}
+
+impl PartialEq for PackedRowEntry {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for PackedRowEntry {}
+
+impl std::hash::Hash for PackedRowEntry {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (a, b, c, d) = self.key_parts();
+        a.hash(state);
+        b.hash(state);
+        c.hash(state);
+        d.hash(state);
+    }
 }
 
 struct RowSlot {
-    key: RowKey,
-    value: Arc<[u8]>,
+    entry: PackedRowEntry,
     referenced: AtomicBool,
 }
 
 struct RowShard {
-    index: HashMap<RowKey, usize>,
+    index: HashMap<PackedRowEntry, usize>,
     slots: Vec<Option<RowSlot>>,
     free: Vec<usize>,
     clock: usize,
@@ -244,8 +344,11 @@ impl RowCache {
         for shard in &self.shards {
             if let Ok(mut g) = shard.write() {
                 g.index.clear();
+                g.index.shrink_to_fit();
                 g.slots.clear();
+                g.slots.shrink_to_fit();
                 g.free.clear();
+                g.free.shrink_to_fit();
                 g.clock = 0;
                 g.bytes = 0;
             }
@@ -266,7 +369,7 @@ impl RowCache {
         }
         let (table_h1, table_h2) = hash_table_128(table);
         let shard_idx = hash_row_shard(table_h1, key);
-        let value = {
+        let entry = {
             let shard = self.shards[shard_idx].read().ok()?;
             let probe = BorrowedRowKey {
                 top_seg_id,
@@ -279,9 +382,9 @@ impl RowCache {
             if !slot.referenced.load(Ordering::Relaxed) {
                 slot.referenced.store(true, Ordering::Relaxed);
             }
-            Arc::clone(&slot.value)
+            slot.entry.clone()
         };
-        Some(visitor(&value))
+        Some(visitor(entry.value()))
     }
 
     pub(crate) fn insert(&self, top_seg_id: u64, table: &str, key: &[u8], value: &[u8]) {
@@ -303,13 +406,18 @@ impl RowCache {
             table_h2,
             key,
         };
-        if let Some(slot_idx) = shard.get_slot_borrowed(&probe)
-            && let Some(slot) = shard.slots[slot_idx].as_mut()
-        {
-            let old_cost = slot.key.key.len() + slot.value.len() + Self::ROW_OVERHEAD;
-            slot.value = Arc::<[u8]>::from(value);
-            slot.referenced.store(true, Ordering::Relaxed);
-            shard.bytes = shard.bytes.saturating_sub(old_cost).saturating_add(cost);
+        if let Some(slot_idx) = shard.get_slot_borrowed(&probe) {
+            let packed = PackedRowEntry::new(top_seg_id, table_h1, table_h2, key, value);
+            let old_entry = shard.slots[slot_idx].as_mut().map(|slot| {
+                slot.referenced.store(true, Ordering::Relaxed);
+                std::mem::replace(&mut slot.entry, packed.clone())
+            });
+            if let Some(old) = old_entry {
+                let old_cost = old.payload_len() + Self::ROW_OVERHEAD;
+                shard.index.remove(&old);
+                shard.index.insert(packed, slot_idx);
+                shard.bytes = shard.bytes.saturating_sub(old_cost).saturating_add(cost);
+            }
             // Evict other entries via Clock if an in-place update grew past `shard.limit`.
             let nslots = shard.slots.len();
             if shard.bytes > shard.limit && nslots > 1 {
@@ -327,9 +435,8 @@ impl RowCache {
                         None => false,
                     };
                     if should_evict && let Some(evicted) = shard.slots[idx].take() {
-                        let ev_cost =
-                            evicted.key.key.len() + evicted.value.len() + Self::ROW_OVERHEAD;
-                        shard.index.remove(&evicted.key);
+                        let ev_cost = evicted.entry.payload_len() + Self::ROW_OVERHEAD;
+                        shard.index.remove(&evicted.entry);
                         shard.bytes = shard.bytes.saturating_sub(ev_cost);
                         shard.free.push(idx);
                     }
@@ -350,37 +457,29 @@ impl RowCache {
                         None => false,
                     };
                     if should_evict && let Some(evicted) = shard.slots[idx].take() {
-                        let ev_cost =
-                            evicted.key.key.len() + evicted.value.len() + Self::ROW_OVERHEAD;
-                        shard.index.remove(&evicted.key);
+                        let ev_cost = evicted.entry.payload_len() + Self::ROW_OVERHEAD;
+                        shard.index.remove(&evicted.entry);
                         shard.bytes = shard.bytes.saturating_sub(ev_cost);
                         shard.free.push(idx);
                     }
                 }
             }
-            let rk = RowKey {
-                top_seg_id,
-                table_h1,
-                table_h2,
-                key: Box::<[u8]>::from(key),
-            };
+            let packed = PackedRowEntry::new(top_seg_id, table_h1, table_h2, key, value);
             let slot_idx = if let Some(free_idx) = shard.free.pop() {
                 shard.slots[free_idx] = Some(RowSlot {
-                    key: rk.clone(),
-                    value: Arc::<[u8]>::from(value),
+                    entry: packed.clone(),
                     referenced: AtomicBool::new(true),
                 });
                 free_idx
             } else {
                 let idx = shard.slots.len();
                 shard.slots.push(Some(RowSlot {
-                    key: rk.clone(),
-                    value: Arc::<[u8]>::from(value),
+                    entry: packed.clone(),
                     referenced: AtomicBool::new(true),
                 }));
                 idx
             };
-            shard.index.insert(rk, slot_idx);
+            shard.index.insert(packed, slot_idx);
             shard.bytes = shard.bytes.saturating_add(cost);
         }
     }
@@ -390,10 +489,10 @@ trait RowKeyRef {
     fn parts(&self) -> (u64, u64, u64, &[u8]);
 }
 
-impl RowKeyRef for RowKey {
+impl RowKeyRef for PackedRowEntry {
     #[inline]
     fn parts(&self) -> (u64, u64, u64, &[u8]) {
-        (self.top_seg_id, self.table_h1, self.table_h2, &self.key)
+        self.key_parts()
     }
 }
 
@@ -404,7 +503,7 @@ impl RowKeyRef for BorrowedRowKey<'_> {
     }
 }
 
-impl<'a> std::borrow::Borrow<dyn RowKeyRef + 'a> for RowKey {
+impl<'a> std::borrow::Borrow<dyn RowKeyRef + 'a> for PackedRowEntry {
     #[inline]
     fn borrow(&self) -> &(dyn RowKeyRef + 'a) {
         self

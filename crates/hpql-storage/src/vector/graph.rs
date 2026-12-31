@@ -12,8 +12,9 @@
 //!   HNSW shortlist before merging to top-`k`.
 //! - A failed or interrupted build never replaces a usable graph.
 
+use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrder};
 use std::sync::{Arc, Mutex};
 
@@ -36,12 +37,18 @@ pub(super) struct Cache {
 
 #[derive(Debug)]
 struct Graph {
-    layers: Vec<Vec<Vec<usize>>>,
+    layer0_stride: usize,
+    layer0_links: Box<[u32]>,
+    layer0_lens: Box<[u8]>,
+    node_levels: Box<[u8]>,
+    upper_node_off: Box<[u32]>,
+    upper_offsets: Box<[u32]>,
+    upper_links: Box<[u32]>,
     entry: usize,
     degree: usize,
     effort: usize,
     bytes: usize,
-    /// Number of prefix slots `0..indexed_len` covered by `layers`.
+    /// Number of prefix slots `0..indexed_len` covered by this graph.
     indexed_len: usize,
     /// Block revisions of `blocks[0..indexed_len.div_ceil(BLOCK)]` when built,
     /// enabling `HnswContinuity` to detect modified base blocks in O(blocks).
@@ -49,6 +56,26 @@ struct Graph {
 }
 
 impl Graph {
+    #[inline]
+    fn num_layers(&self, node: usize) -> usize {
+        usize::from(self.node_levels[node])
+    }
+
+    #[inline]
+    fn neighbors(&self, node: usize, level: usize) -> &[u32] {
+        if level == 0 {
+            let base = node * self.layer0_stride;
+            let len = usize::from(self.layer0_lens[node]);
+            &self.layer0_links[base..base + len]
+        } else {
+            let off = self.upper_node_off[node] as usize;
+            let slot = off + (level - 1);
+            let start = self.upper_offsets[slot] as usize;
+            let end = self.upper_offsets[slot + 1] as usize;
+            &self.upper_links[start..end]
+        }
+    }
+
     /// Returns `true` if `self` can answer ANN queries against `snapshot` using
     /// `HnswContinuity` (graph over `0..indexed_len` + exact scan of dirty blocks
     /// and appended tail `indexed_len..snapshot.len`).
@@ -142,6 +169,117 @@ impl VisitedTable {
     }
 }
 
+const MAX_POOLED_VISITED_CAP: usize = 1_048_576;
+
+/// Reusable scratch buffers pooled across HNSW build iterations and ANN queries,
+/// eliminating per-query `VisitedTable` and per-layer `BinaryHeap` heap allocations.
+struct SearchScratch {
+    visited: VisitedTable,
+    frontier: BinaryHeap<Reverse<Neighbor>>,
+    best: BinaryHeap<Neighbor>,
+    out: Vec<Neighbor>,
+}
+
+impl SearchScratch {
+    fn new(capacity: usize) -> Self {
+        Self {
+            visited: VisitedTable::new(capacity),
+            frontier: BinaryHeap::with_capacity(64),
+            best: BinaryHeap::with_capacity(64),
+            out: Vec::with_capacity(64),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.visited.stamps.capacity() > MAX_POOLED_VISITED_CAP {
+            self.visited = VisitedTable::new(0);
+        }
+        self.frontier.clear();
+        self.best.clear();
+        self.out.clear();
+    }
+}
+
+thread_local! {
+    static HNSW_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new(0));
+}
+
+struct GraphBuilder {
+    layer0_stride: usize,
+    layer0_links: Vec<u32>,
+    layer0_lens: Vec<u8>,
+    node_levels: Vec<u8>,
+    upper: HashMap<usize, Vec<Vec<u32>>>,
+    built_len: usize,
+}
+
+impl GraphBuilder {
+    fn new(total_nodes: usize, degree: usize) -> Self {
+        let layer0_stride = degree * 2;
+        Self {
+            layer0_stride,
+            layer0_links: vec![0u32; total_nodes * layer0_stride],
+            layer0_lens: vec![0u8; total_nodes],
+            node_levels: vec![1u8; total_nodes],
+            upper: HashMap::new(),
+            built_len: 0,
+        }
+    }
+
+    #[inline]
+    fn neighbors(&self, node: usize, level: usize) -> &[u32] {
+        if level == 0 {
+            let base = node * self.layer0_stride;
+            let len = usize::from(self.layer0_lens[node]);
+            &self.layer0_links[base..base + len]
+        } else {
+            self.upper
+                .get(&node)
+                .and_then(|lvls| lvls.get(level - 1))
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
+    fn freeze(
+        self,
+        entry: usize,
+        degree: usize,
+        effort: usize,
+        bytes: usize,
+        base_block_revs: Vec<u64>,
+    ) -> Graph {
+        let total = self.built_len;
+        let mut upper_node_off = vec![u32::MAX; total];
+        let mut upper_offsets: Vec<u32> = Vec::new();
+        let mut upper_links: Vec<u32> = Vec::new();
+        for (id, slot_off) in upper_node_off.iter_mut().enumerate().take(total) {
+            if let Some(lvls) = self.upper.get(&id) {
+                *slot_off = u32::try_from(upper_offsets.len()).unwrap_or(u32::MAX);
+                for links in lvls {
+                    upper_offsets.push(u32::try_from(upper_links.len()).unwrap_or(u32::MAX));
+                    upper_links.extend_from_slice(links);
+                }
+            }
+        }
+        upper_offsets.push(u32::try_from(upper_links.len()).unwrap_or(u32::MAX));
+        Graph {
+            layer0_stride: self.layer0_stride,
+            layer0_links: self.layer0_links.into_boxed_slice(),
+            layer0_lens: self.layer0_lens.into_boxed_slice(),
+            node_levels: self.node_levels.into_boxed_slice(),
+            upper_node_off: upper_node_off.into_boxed_slice(),
+            upper_offsets: upper_offsets.into_boxed_slice(),
+            upper_links: upper_links.into_boxed_slice(),
+            entry,
+            degree,
+            effort,
+            bytes,
+            indexed_len: total,
+            base_block_revs,
+        }
+    }
+}
+
 struct Probe<'a> {
     index: &'a VectorSnapshot,
     scorer: Scorer<'a>,
@@ -188,38 +326,46 @@ impl<'a> Probe<'a> {
         Ok(best.1)
     }
 
-    fn layer(
+    fn layer_with<'g>(
         &mut self,
-        graph: &Graph,
-        visited: &mut VisitedTable,
+        num_nodes: usize,
+        neighbors: impl Fn(usize, usize) -> &'g [u32],
+        scratch: &mut SearchScratch,
         from: usize,
         level: usize,
         ef: usize,
-    ) -> Result<Vec<Neighbor>, HpqlError> {
-        visited.begin(graph.layers.len());
-        visited.mark(from);
+    ) -> Result<(), HpqlError> {
+        scratch.visited.begin(num_nodes);
+        scratch.visited.mark(from);
         let start = self.distance(from)?;
-        let mut frontier = BinaryHeap::from([Reverse(start)]);
-        let mut best = BinaryHeap::from([start]);
-        while let Some(Reverse(head)) = frontier.pop() {
-            if best.len() == ef && best.peek().is_some_and(|last| head > *last) {
+        scratch.frontier.clear();
+        scratch.best.clear();
+        scratch.frontier.push(Reverse(start));
+        scratch.best.push(start);
+        while let Some(Reverse(head)) = scratch.frontier.pop() {
+            if scratch.best.len() == ef && scratch.best.peek().is_some_and(|last| head > *last) {
                 break;
             }
-            for &slot in &graph.layers[head.1][level] {
-                if !visited.mark(slot) {
+            for &slot_u32 in neighbors(head.1, level) {
+                let slot = slot_u32 as usize;
+                if !scratch.visited.mark(slot) {
                     continue;
                 }
                 let item = self.distance(slot)?;
-                if best.len() < ef || best.peek().is_some_and(|last| item < *last) {
-                    frontier.push(Reverse(item));
-                    best.push(item);
-                    if best.len() > ef {
-                        best.pop();
+                if scratch.best.len() < ef || scratch.best.peek().is_some_and(|last| item < *last)
+                {
+                    scratch.frontier.push(Reverse(item));
+                    scratch.best.push(item);
+                    if scratch.best.len() > ef {
+                        scratch.best.pop();
                     }
                 }
             }
         }
-        Ok(best.into_sorted_vec())
+        scratch.out.clear();
+        scratch.out.extend(scratch.best.drain());
+        scratch.out.sort_unstable();
+        Ok(())
     }
 }
 
@@ -248,19 +394,12 @@ impl Graph {
         effort: usize,
         check: &impl Fn() -> Result<(), HpqlError>,
     ) -> Result<(Self, usize), HpqlError> {
-        let bytes = index.len.saturating_mul(160 + 32 * degree);
+        let bytes = index.len.saturating_mul(24 + 8 * degree);
         charge(bytes, index.len)?;
         let base_block_revs = index.blocks.iter().map(|b| b.revision).collect();
-        let mut graph = Self {
-            layers: Vec::with_capacity(index.len),
-            entry: 0,
-            degree,
-            effort,
-            bytes,
-            indexed_len: index.len,
-            base_block_revs,
-        };
-        let mut visited = VisitedTable::new(index.len);
+        let mut gb = GraphBuilder::new(index.len, degree);
+        let mut entry_node = 0usize;
+        let mut scratch = SearchScratch::new(index.len);
         let mut comparisons = 0;
         // Reproducible, geometrically distributed levels from a fixed PRNG.
         let mut random = 0x9e37_79b9_7f4a_7c15u64;
@@ -274,49 +413,103 @@ impl Graph {
             random ^= random >> 7;
             random ^= random << 17;
             let level = (random.trailing_zeros() / degree.ilog2()).min(16) as usize;
-            graph.layers.push(vec![Vec::new(); level + 1]);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                gb.node_levels[id] = (level + 1) as u8;
+            }
+            if level > 0 {
+                gb.upper.insert(id, vec![Vec::new(); level]);
+            }
+            gb.built_len = id + 1;
             if id == 0 {
                 continue;
             }
+            let id_u32 = u32::try_from(id)
+                .map_err(|_| HpqlError::Storage("HNSW node count exceeds u32::MAX".into()))?;
             let mut probe = Probe::new(index, index.get(id).expect("slot").1)?;
-            let mut entry = graph.entry;
-            let highest = graph.layers[entry].len() - 1;
+            let mut entry = entry_node;
+            let highest = usize::from(gb.node_levels[entry]) - 1;
             for l in (0..=highest).rev() {
                 if l == 0 {
                     entry = probe.entry(entry, id, effort)?;
                 }
-                let neighbors = probe.layer(
-                    &graph,
-                    &mut visited,
+                probe.layer_with(
+                    gb.built_len,
+                    |n, lv| gb.neighbors(n, lv),
+                    &mut scratch,
                     entry,
                     l,
                     if l > level { 1 } else { effort },
                 )?;
-                entry = neighbors[0].1;
+                entry = scratch.out[0].1;
                 if l > level {
                     continue;
                 }
                 let m = if l == 0 { degree * 2 } else { degree };
-                for Neighbor(_, other) in neighbors.into_iter().take(m) {
-                    graph.layers[id][l].push(other);
-                    let links = &mut graph.layers[other][l];
-                    links.push(id);
-                    if links.len() > m {
-                        let mut reverse = Probe::new(index, index.get(other).expect("neighbor").1)?;
-                        let mut worst = (0, Neighbor(f64::NEG_INFINITY, 0));
-                        for (i, &slot) in links.iter().enumerate() {
-                            let item = reverse.distance(slot)?;
-                            if item > worst.1 {
-                                worst = (i, item);
-                            }
+                let take_n = scratch.out.len().min(m);
+                if l == 0 {
+                    let id_base = id * gb.layer0_stride;
+                    for ni in 0..take_n {
+                        let other = scratch.out[ni].1;
+                        let other_u32 = u32::try_from(other).unwrap_or(u32::MAX);
+                        let id_len = usize::from(gb.layer0_lens[id]);
+                        gb.layer0_links[id_base + id_len] = other_u32;
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            gb.layer0_lens[id] = (id_len + 1) as u8;
                         }
-                        links.swap_remove(worst.0);
-                        comparisons += reverse.count;
+
+                        let other_base = other * gb.layer0_stride;
+                        let other_len = usize::from(gb.layer0_lens[other]);
+                        if other_len < m {
+                            gb.layer0_links[other_base + other_len] = id_u32;
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                gb.layer0_lens[other] = (other_len + 1) as u8;
+                            }
+                        } else {
+                            let mut reverse =
+                                Probe::new(index, index.get(other).expect("neighbor").1)?;
+                            let mut worst = (0usize, Neighbor(f64::NEG_INFINITY, 0));
+                            for i in 0..other_len {
+                                let slot = gb.layer0_links[other_base + i] as usize;
+                                let item = reverse.distance(slot)?;
+                                if item > worst.1 {
+                                    worst = (i, item);
+                                }
+                            }
+                            let id_item = reverse.distance(id)?;
+                            if id_item <= worst.1 {
+                                gb.layer0_links[other_base + worst.0] = id_u32;
+                            }
+                            comparisons += reverse.count;
+                        }
+                    }
+                } else {
+                    for ni in 0..take_n {
+                        let other = scratch.out[ni].1;
+                        let other_u32 = u32::try_from(other).unwrap_or(u32::MAX);
+                        gb.upper.get_mut(&id).expect("upper id")[l - 1].push(other_u32);
+                        let links = &mut gb.upper.get_mut(&other).expect("upper other")[l - 1];
+                        links.push(id_u32);
+                        if links.len() > m {
+                            let mut reverse =
+                                Probe::new(index, index.get(other).expect("neighbor").1)?;
+                            let mut worst = (0usize, Neighbor(f64::NEG_INFINITY, 0));
+                            for (i, &slot_u32) in links.iter().enumerate() {
+                                let item = reverse.distance(slot_u32 as usize)?;
+                                if item > worst.1 {
+                                    worst = (i, item);
+                                }
+                            }
+                            links.swap_remove(worst.0);
+                            comparisons += reverse.count;
+                        }
                     }
                 }
             }
             if level > highest {
-                graph.entry = id;
+                entry_node = id;
             }
             comparisons += probe.count;
         }
@@ -335,23 +528,41 @@ impl Graph {
             let j = usize::try_from(random % (i as u64 + 1)).expect("bounded slot");
             cycle.swap(i, j);
         }
+        let max_keep = (degree * 2).saturating_sub(2);
         for (i, &id) in cycle.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 check()?;
             }
-            let links = &mut graph.layers[id][0];
             let prev = cycle[(i + cycle.len() - 1) % cycle.len()];
             let next = cycle[(i + 1) % cycle.len()];
-            links.retain(|&slot| slot != prev && slot != next);
-            links.truncate(degree * 2 - 2);
+            let prev_u32 = u32::try_from(prev).unwrap_or(u32::MAX);
+            let next_u32 = u32::try_from(next).unwrap_or(u32::MAX);
+            let base = id * gb.layer0_stride;
+            let cur_len = usize::from(gb.layer0_lens[id]);
+            let mut write = 0usize;
+            for r in 0..cur_len {
+                let s = gb.layer0_links[base + r];
+                if s != prev_u32 && s != next_u32 {
+                    gb.layer0_links[base + write] = s;
+                    write += 1;
+                }
+            }
+            let mut new_len = write.min(max_keep);
             if prev != id {
-                links.push(prev);
+                gb.layer0_links[base + new_len] = prev_u32;
+                new_len += 1;
             }
             if next != prev {
-                links.push(next);
+                gb.layer0_links[base + new_len] = next_u32;
+                new_len += 1;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                gb.layer0_lens[id] = new_len as u8;
             }
         }
         check()?;
+        let graph = gb.freeze(entry_node, degree, effort, bytes, base_block_revs);
         Ok((graph, comparisons))
     }
 
@@ -377,18 +588,15 @@ impl Graph {
         body.extend_from_slice(&eff_u32.to_le_bytes());
         body.extend_from_slice(&fp.to_le_bytes());
 
-        for node_layers in &self.layers {
-            let nl = u8::try_from(node_layers.len())
-                .map_err(|_| HpqlError::Storage("HNSW layer depth exceeds u8::MAX".into()))?;
+        for id in 0..self.indexed_len {
+            let nl = self.node_levels[id];
             body.push(nl);
-            for links in node_layers {
+            for lv in 0..usize::from(nl) {
+                let links = self.neighbors(id, lv);
                 let d = u16::try_from(links.len())
                     .map_err(|_| HpqlError::Storage("HNSW link count exceeds u16::MAX".into()))?;
                 body.extend_from_slice(&d.to_le_bytes());
-                for &nbr in links {
-                    let nbr_u32 = u32::try_from(nbr).map_err(|_| {
-                        HpqlError::Storage("HNSW neighbor id exceeds u32::MAX".into())
-                    })?;
+                for &nbr_u32 in links {
                     body.extend_from_slice(&nbr_u32.to_le_bytes());
                 }
             }
@@ -405,6 +613,7 @@ impl Graph {
     /// Decodes and validates a persisted `HPQLHN01` graph against `index`.
     /// Returns `Ok(None)` if the graph is valid but stale (different key fingerprint / length / dim),
     /// or `Err(HpqlError::Corrupt)` if the magic, CRC32C, or slot bounds are corrupt.
+    #[allow(clippy::too_many_lines)]
     fn decode_bytes(bytes: &[u8], index: &VectorSnapshot) -> Result<Option<Self>, HpqlError> {
         let err = || HpqlError::Corrupt("corrupt persisted HNSW graph payload".into());
         if bytes.len() < 12 + 28 || &bytes[0..8] != HNSW_MAGIC {
@@ -432,41 +641,80 @@ impl Graph {
             return Err(err());
         }
 
+        let layer0_stride = degree * 2;
+        let mut layer0_links = vec![0u32; indexed_len * layer0_stride];
+        let mut layer0_lens = vec![0u8; indexed_len];
+        let mut node_levels = vec![1u8; indexed_len];
+        let mut upper_node_off = vec![u32::MAX; indexed_len];
+        let mut upper_offsets: Vec<u32> = Vec::new();
+        let mut upper_links: Vec<u32> = Vec::new();
+
         let mut pos = 28usize;
-        let mut layers = Vec::with_capacity(indexed_len);
-        for _ in 0..indexed_len {
+        for id in 0..indexed_len {
             let nl = usize::from(*body.get(pos).ok_or_else(err)?);
             pos += 1;
             if nl == 0 || nl > 32 {
                 return Err(err());
             }
-            let mut node_layers = Vec::with_capacity(nl);
-            for _ in 0..nl {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                node_levels[id] = nl as u8;
+            }
+            if nl > 1 {
+                upper_node_off[id] = u32::try_from(upper_offsets.len()).map_err(|_| err())?;
+            }
+            for lv in 0..nl {
                 let d_slice = body.get(pos..pos + 2).ok_or_else(err)?;
                 let d = usize::from(u16::from_le_bytes([d_slice[0], d_slice[1]]));
                 pos += 2;
-                let mut links = Vec::with_capacity(d);
-                for _ in 0..d {
-                    let n_slice = body.get(pos..pos + 4).ok_or_else(err)?;
-                    let nbr = u32::from_le_bytes([n_slice[0], n_slice[1], n_slice[2], n_slice[3]])
-                        as usize;
-                    pos += 4;
-                    if nbr >= indexed_len {
+                if lv == 0 {
+                    if d > layer0_stride {
                         return Err(err());
                     }
-                    links.push(nbr);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        layer0_lens[id] = d as u8;
+                    }
+                    let base = id * layer0_stride;
+                    for i in 0..d {
+                        let n_slice = body.get(pos..pos + 4).ok_or_else(err)?;
+                        let nbr =
+                            u32::from_le_bytes([n_slice[0], n_slice[1], n_slice[2], n_slice[3]]);
+                        pos += 4;
+                        if (nbr as usize) >= indexed_len {
+                            return Err(err());
+                        }
+                        layer0_links[base + i] = nbr;
+                    }
+                } else {
+                    upper_offsets.push(u32::try_from(upper_links.len()).map_err(|_| err())?);
+                    for _ in 0..d {
+                        let n_slice = body.get(pos..pos + 4).ok_or_else(err)?;
+                        let nbr =
+                            u32::from_le_bytes([n_slice[0], n_slice[1], n_slice[2], n_slice[3]]);
+                        pos += 4;
+                        if (nbr as usize) >= indexed_len {
+                            return Err(err());
+                        }
+                        upper_links.push(nbr);
+                    }
                 }
-                node_layers.push(links);
             }
-            layers.push(node_layers);
         }
         if pos != body.len() {
             return Err(err());
         }
-        let bytes_est = indexed_len.saturating_mul(160 + 32 * degree);
+        upper_offsets.push(u32::try_from(upper_links.len()).map_err(|_| err())?);
+        let bytes_est = indexed_len.saturating_mul(24 + 8 * degree);
         let base_block_revs = index.blocks.iter().map(|b| b.revision).collect();
         Ok(Some(Self {
-            layers,
+            layer0_stride,
+            layer0_links: layer0_links.into_boxed_slice(),
+            layer0_lens: layer0_lens.into_boxed_slice(),
+            node_levels: node_levels.into_boxed_slice(),
+            upper_node_off: upper_node_off.into_boxed_slice(),
+            upper_offsets: upper_offsets.into_boxed_slice(),
+            upper_links: upper_links.into_boxed_slice(),
             entry,
             degree,
             effort,
@@ -612,76 +860,97 @@ impl VectorSnapshot {
             g
         };
 
-        let mut visited = VisitedTable::new(self.len);
-        let mut entry = graph.entry;
-        for layer in (1..graph.layers[entry].len()).rev() {
-            check()?;
-            entry = probe.layer(&graph, &mut visited, entry, layer, ef.min(16))?[0].1;
-        }
-        entry = probe.entry(entry, graph.indexed_len, ef)?;
-        let shortlist = probe.layer(&graph, &mut visited, entry, 0, ef)?;
+        let hits = HNSW_SCRATCH.with(|cell| -> Result<Vec<(Vec<u8>, f64)>, HpqlError> {
+            let mut scratch = cell.borrow_mut();
+            let res = (|| -> Result<Vec<(Vec<u8>, f64)>, HpqlError> {
+                let mut entry = graph.entry;
+                for layer in (1..graph.num_layers(entry)).rev() {
+                    check()?;
+                    probe.layer_with(
+                        graph.indexed_len,
+                        |n, lv| graph.neighbors(n, lv),
+                        &mut scratch,
+                        entry,
+                        layer,
+                        ef.min(16),
+                    )?;
+                    entry = scratch.out[0].1;
+                }
+                entry = probe.entry(entry, graph.indexed_len, ef)?;
+                probe.layer_with(
+                    graph.indexed_len,
+                    |n, lv| graph.neighbors(n, lv),
+                    &mut scratch,
+                    entry,
+                    0,
+                    ef,
+                )?;
 
-        let has_dirty_block = graph
-            .base_block_revs
-            .iter()
-            .enumerate()
-            .any(|(bi, &rev)| self.blocks[bi].revision != rev);
-        let has_tail = self.len > graph.indexed_len;
+                let has_dirty_block = graph
+                    .base_block_revs
+                    .iter()
+                    .enumerate()
+                    .any(|(bi, &rev)| self.blocks[bi].revision != rev);
+                let has_tail = self.len > graph.indexed_len;
 
-        if !has_dirty_block && !has_tail {
-            let mut hits = Vec::with_capacity(shortlist.len().min(k));
-            for Neighbor(dist, slot) in shortlist.into_iter().take(k) {
-                let key = self.get(slot).expect("finalist").0;
-                charge(key.len() + 32, 1)?;
-                hits.push((key.to_vec(), dist));
-            }
-            hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            out.hits = hits;
-            out.comparisons = probe.count;
-            out.bytes = graph.bytes;
-            return Ok(out);
-        }
+                if !has_dirty_block && !has_tail {
+                    let take_n = scratch.out.len().min(k);
+                    let mut hits = Vec::with_capacity(take_n);
+                    for &Neighbor(dist, slot) in &scratch.out[..take_n] {
+                        let key = self.get(slot).expect("finalist").0;
+                        charge(key.len() + 32, 1)?;
+                        hits.push((key.to_vec(), dist));
+                    }
+                    hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    return Ok(hits);
+                }
 
-        // Reuse `visited` (zero extra allocation) to merge base HNSW shortlist with
-        // HnswContinuity dirty base blocks & appended tail!
-        visited.begin(self.len);
-        let mut hits = Vec::with_capacity(shortlist.len() + (self.len - graph.indexed_len));
-        for Neighbor(dist, slot) in shortlist {
-            if visited.mark(slot) {
-                let key = self.get(slot).expect("finalist").0;
-                charge(key.len() + 32, 1)?;
-                hits.push((key.to_vec(), dist));
-            }
-        }
-        // Score any modified base blocks whose revision drifted since the graph was built.
-        if has_dirty_block {
-            for (bi, &expected_rev) in graph.base_block_revs.iter().enumerate() {
-                if self.blocks[bi].revision != expected_rev {
-                    let start = bi * BLOCK;
-                    let end = (start + BLOCK).min(graph.indexed_len);
-                    for slot in start..end {
-                        if visited.mark(slot) {
-                            let dist = probe.distance(slot)?.0;
-                            let key = self.get(slot).expect("dirty continuity slot").0;
-                            charge(key.len() + 32, 1)?;
-                            hits.push((key.to_vec(), dist));
+                // Merge base shortlist + HnswContinuity dirty blocks & tail as cheap `(f64, usize)`
+                // pairs, selecting top-k BEFORE cloning any key bytes!
+                let SearchScratch { visited, out, .. } = &mut *scratch;
+                visited.begin(self.len);
+                let mut candidates: Vec<Neighbor> =
+                    Vec::with_capacity(out.len() + (self.len - graph.indexed_len));
+                for &nbr in out.iter() {
+                    if visited.mark(nbr.1) {
+                        candidates.push(nbr);
+                    }
+                }
+                if has_dirty_block {
+                    for (bi, &expected_rev) in graph.base_block_revs.iter().enumerate() {
+                        if self.blocks[bi].revision != expected_rev {
+                            let start = bi * BLOCK;
+                            let end = (start + BLOCK).min(graph.indexed_len);
+                            for slot in start..end {
+                                if visited.mark(slot) {
+                                    candidates.push(probe.distance(slot)?);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        // Score all newly appended tail slots `indexed_len..self.len`.
-        for slot in graph.indexed_len..self.len {
-            if visited.mark(slot) {
-                let dist = probe.distance(slot)?.0;
-                let key = self.get(slot).expect("appended continuity slot").0;
-                charge(key.len() + 32, 1)?;
-                hits.push((key.to_vec(), dist));
-            }
-        }
+                for slot in graph.indexed_len..self.len {
+                    if visited.mark(slot) {
+                        candidates.push(probe.distance(slot)?);
+                    }
+                }
 
-        hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        hits.truncate(k);
+                if candidates.len() > k {
+                    candidates.select_nth_unstable(k);
+                    candidates.truncate(k);
+                }
+                let mut hits = Vec::with_capacity(candidates.len());
+                for Neighbor(dist, slot) in candidates {
+                    let key = self.get(slot).expect("continuity finalist").0;
+                    charge(key.len() + 32, 1)?;
+                    hits.push((key.to_vec(), dist));
+                }
+                hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                Ok(hits)
+            })();
+            scratch.trim_oversized();
+            res
+        })?;
         out.hits = hits;
         out.comparisons = probe.count;
         out.bytes = graph.bytes;

@@ -238,15 +238,16 @@ impl SpillRunWriter {
 
     fn write_record(&mut self, rec: &SpillRecord, scratch: &mut Vec<u8>) -> Result<(), HpqlError> {
         scratch.clear();
-        let encoded = postcard::to_allocvec(rec)
+        let buf = std::mem::take(scratch);
+        *scratch = postcard::to_extend(rec, buf)
             .map_err(|e| HpqlError::Storage(format!("spill record encode failed: {e}")))?;
-        let len = u32::try_from(encoded.len())
+        let len = u32::try_from(scratch.len())
             .map_err(|_| HpqlError::Storage("spill record exceeds 4 GiB".into()))?;
-        let crc = crc32fast::hash(&encoded);
+        let crc = crc32fast::hash(scratch);
         self.writer
             .write_all(&len.to_le_bytes())
             .and_then(|()| self.writer.write_all(&crc.to_le_bytes()))
-            .and_then(|()| self.writer.write_all(&encoded))
+            .and_then(|()| self.writer.write_all(scratch))
             .map_err(|e| HpqlError::Storage(format!("spill record write failed: {e}")))
     }
 
@@ -407,6 +408,8 @@ pub(super) fn external_sort_rows(
         }
     }
     flush_chunk(&mut chunk, &mut runs, &mut scratch)?;
+    drop(chunk);
+    drop(scratch);
 
     // Fast path if all rows fit in a single run.
     if runs.len() == 1 {

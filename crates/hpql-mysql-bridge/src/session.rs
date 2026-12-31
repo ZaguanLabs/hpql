@@ -43,7 +43,8 @@ pub(crate) struct BridgeConfig {
 }
 
 struct PreparedStmt {
-    sql: String,
+    sql_len: usize,
+    plan: Arc<SqlPlan>,
     num_params: usize,
     param_types: Vec<(u8, bool)>,
     long_data: HashMap<u16, Vec<u8>>,
@@ -503,7 +504,8 @@ async fn execute_query_cmd(
             close: false,
         };
     };
-    match execute_sql(session, &sql, &values, true, slot).await {
+    let plan = plan_sql(&sql);
+    match execute_plan(session, &plan, values, true, slot).await {
         Ok(ExecOutcome::Ok {
             affected,
             last_insert_id,
@@ -532,7 +534,7 @@ async fn execute_query_cmd(
 }
 
 fn execute_prepare_cmd(session: &mut BridgeSession, body: &[u8]) -> CommandReply {
-    let sql = String::from_utf8_lossy(body).into_owned();
+    let sql = String::from_utf8_lossy(body);
     let num_params = count_placeholders(&sql);
     if !can_prepare(&session.stmts, sql.len(), num_params) {
         return CommandReply::Err {
@@ -544,10 +546,12 @@ fn execute_prepare_cmd(session: &mut BridgeSession, body: &[u8]) -> CommandReply
     }
     let stmt_id = session.next_stmt_id;
     session.next_stmt_id = session.next_stmt_id.wrapping_add(1).max(1);
+    let plan = Arc::new(plan_sql(&sql));
     session.stmts.insert(
         stmt_id,
         PreparedStmt {
-            sql,
+            sql_len: sql.len(),
+            plan,
             num_params: usize::from(num_params),
             param_types: Vec::new(),
             long_data: HashMap::new(),
@@ -636,7 +640,7 @@ fn can_prepare(stmts: &HashMap<u32, PreparedStmt>, bytes: usize, params: u16) ->
     }
     let retained = stmts
         .values()
-        .map(|stmt| stmt.sql.len() + 2 * stmt.num_params)
+        .map(|stmt| stmt.sql_len + 2 * stmt.num_params)
         .sum::<usize>();
     retained + bytes + 2 * usize::from(params) <= 1024 * 1024
 }
@@ -655,7 +659,7 @@ async fn execute_stmt(
         };
     }
     let stmt_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-    let (sql, bound_values) = {
+    let (plan, bound_values) = {
         let Some(stmt) = session.stmts.get_mut(&stmt_id) else {
             return CommandReply::Err {
                 code: 1243,
@@ -681,7 +685,7 @@ async fn execute_stmt(
         );
         stmt.clear_long_data();
         match decoded {
-            Ok(vals) => (stmt.sql.clone(), vals),
+            Ok(vals) => (Arc::clone(&stmt.plan), vals),
             Err(e) => {
                 return CommandReply::Err {
                     code: 1210,
@@ -693,7 +697,7 @@ async fn execute_stmt(
         }
     };
 
-    match execute_sql(session, &sql, &bound_values, false, slot).await {
+    match execute_plan(session, &plan, bound_values, false, slot).await {
         Ok(ExecOutcome::Ok {
             affected,
             last_insert_id,
@@ -730,18 +734,18 @@ fn scalar_result(column: &str, value: Value) -> ExecOutcome {
     }
 }
 
-async fn execute_sql(
+async fn execute_plan(
     session: &mut BridgeSession,
-    sql: &str,
-    bound: &[Value],
+    plan: &SqlPlan,
+    bound: Vec<Value>,
     text_protocol: bool,
     slot: Option<tokio::sync::SemaphorePermit<'_>>,
 ) -> Result<ExecOutcome, BridgeError> {
-    match plan_sql(sql) {
+    match plan {
         SqlPlan::NamedLock(call) => {
             // A waiter must not occupy the backend slot its owner may need to finish.
             drop(slot);
-            let value = session.locks.execute(&call, bound).await;
+            let value = session.locks.execute(call, &bound).await;
             Ok(scalar_result(call.column(), value))
         }
         SqlPlan::OkNoOp => Ok(ExecOutcome::Ok {
@@ -749,7 +753,7 @@ async fn execute_sql(
             last_insert_id: 0,
         }),
         SqlPlan::UseDatabase(db) => {
-            if validate_ident(&db).is_none() {
+            if validate_ident(db).is_none() {
                 return Err(BridgeError::MySql {
                     code: 1102,
                     state: "42000",
@@ -760,24 +764,24 @@ async fn execute_sql(
                 .hpql
                 .query(&format!("USE `{db}`;"), HashMap::new())
                 .await?;
-            session.database = db;
+            session.database.clone_from(db);
             Ok(ExecOutcome::Ok {
                 affected: 0,
                 last_insert_id: 0,
             })
         }
         SqlPlan::SystemSelect { columns, values } => {
-            Ok(build_system_select(session, columns, values))
+            Ok(build_system_select(session, columns.clone(), values.clone()))
         }
         SqlPlan::ShowVariables(like) => Ok(build_show_variables(like.as_deref())),
         SqlPlan::ShowCollation => Ok(build_show_collation()),
         SqlPlan::ShowTables { full, like_pattern } => {
-            Ok(build_show_tables(session, full, like_pattern.as_deref()).await?)
+            Ok(build_show_tables(session, *full, like_pattern.as_deref()).await?)
         }
         SqlPlan::ShowColumns { table, full } => {
-            Ok(build_show_columns(session, &table, full).await?)
+            Ok(build_show_columns(session, table, *full).await?)
         }
-        SqlPlan::ShowIndexes { table } => Ok(build_show_indexes(session, &table).await?),
+        SqlPlan::ShowIndexes { table } => Ok(build_show_indexes(session, table).await?),
         SqlPlan::InfoSchemata => Ok(scalar_result(
             "DEFAULT_COLLATION_NAME",
             Value::Str("utf8mb4_bin".into()),
@@ -786,33 +790,33 @@ async fn execute_sql(
             select_cols,
             table_filter,
         } => {
-            let filter = resolve_table_filter(table_filter, bound);
-            Ok(build_info_tables(session, &select_cols, filter.as_deref()).await?)
+            let filter = resolve_table_filter(table_filter.clone(), &bound);
+            Ok(build_info_tables(session, select_cols, filter.as_deref()).await?)
         }
         SqlPlan::InfoColumns {
             select_cols,
             table_filter,
         } => {
-            let filter = resolve_table_filter(table_filter, bound);
-            Ok(build_info_columns(session, &select_cols, filter.as_deref()).await?)
+            let filter = resolve_table_filter(table_filter.clone(), &bound);
+            Ok(build_info_columns(session, select_cols, filter.as_deref()).await?)
         }
         SqlPlan::InfoStatistics {
             select_cols,
             table_filter,
             index_filter,
         } => {
-            let filter = resolve_table_filter(table_filter, bound);
-            let idx_filter = resolve_index_filter(index_filter, bound);
+            let filter = resolve_table_filter(table_filter.clone(), &bound);
+            let idx_filter = resolve_index_filter(index_filter.clone(), &bound);
             Ok(build_info_statistics(
                 session,
-                &select_cols,
+                select_cols,
                 filter.as_deref(),
                 idx_filter.as_deref(),
             )
             .await?)
         }
         SqlPlan::Hpql(stmt) => {
-            Ok(execute_hpql_statement(session, &stmt, bound, text_protocol).await?)
+            Ok(execute_hpql_statement(session, stmt, bound, text_protocol).await?)
         }
         SqlPlan::TooComplex => Err(BridgeError::MySql {
             code: 1226,
@@ -827,7 +831,7 @@ async fn execute_sql(
         SqlPlan::Unsupported(message) => Err(BridgeError::MySql {
             code: 1235,
             state: "42000",
-            message,
+            message: message.clone(),
         }),
     }
 }
@@ -835,12 +839,12 @@ async fn execute_sql(
 async fn execute_hpql_statement(
     session: &mut BridgeSession,
     stmt: &str,
-    bound: &[Value],
+    bound: Vec<Value>,
     text_protocol: bool,
 ) -> Result<ExecOutcome, HpqlError> {
     let mut params = HashMap::with_capacity(bound.len());
-    for (i, val) in bound.iter().enumerate() {
-        params.insert(format!("p{}", i + 1), val.clone());
+    for (i, val) in bound.into_iter().enumerate() {
+        params.insert(format!("p{}", i + 1), val);
     }
 
     if text_protocol && !params.is_empty() {
@@ -1705,7 +1709,8 @@ mod tests {
             statements.insert(
                 id,
                 PreparedStmt {
-                    sql: "SELECT ?".into(),
+                    sql_len: "SELECT ?".len(),
+                    plan: Arc::new(plan_sql("SELECT ?")),
                     num_params: 1,
                     param_types: Vec::new(),
                     long_data: HashMap::new(),

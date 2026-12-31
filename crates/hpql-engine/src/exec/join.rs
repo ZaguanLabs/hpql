@@ -1,5 +1,6 @@
 //! Restrict the build side of an equijoin when the left side needs few keys.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -9,8 +10,8 @@ use hpql_lang::ast::{BinOp, ColRef, Expr, GetQuery, JoinClause, JoinKind};
 use hpql_storage::ReadView;
 
 use super::{
-    Engine, RowMap, Session, decode_live_rows, encode_index_component, encode_key_value,
-    extract_equijoin_cols, heap_bytes, resolve_col, values_equal,
+    Engine, RowMap, Session, decode_live_rows, decode_row_for_table, encode_index_component,
+    encode_key_value, extract_equijoin_cols, heap_bytes, now_micros, values_equal,
 };
 
 const MAX_PROBES: usize = 128;
@@ -90,7 +91,21 @@ pub(super) fn probe_one(
     if !compatible_for_probe(probe.target, val) {
         return Ok(None);
     }
-    let key = probe_key(val, probe.target, &probe.access);
+    let mut key = Vec::with_capacity(24);
+    probe_key_into(val, probe.target, &probe.access, &mut key);
+    if matches!(probe.access, Lookup::Primary) {
+        let data = Engine::data_table_name(db, &table.name);
+        let now = table.ttl_column.is_some().then(now_micros);
+        let mut matched = Vec::new();
+        let _ = view.get_with(&data, &key, &mut |raw| {
+            let row = decode_row_for_table(table, raw)?;
+            if now.is_none_or(|t| !Engine::is_expired(table, &row, t)) {
+                matched.push(row);
+            }
+            Ok(())
+        })?;
+        return Ok(Some(matched));
+    }
     let mut matched = fetch(view, db, table, &probe.access, &[key])?;
     if probe.composite && matched.len() > 1 {
         let pk = &Engine::pk_col(table)?.name;
@@ -138,41 +153,58 @@ fn compatible_for_probe(target: &ColumnType, value: &Value) -> bool {
     )
 }
 
-fn coerce_probe_val(value: &Value, target: &ColumnType) -> Value {
+fn coerce_probe_val<'a>(value: &'a Value, target: &ColumnType) -> Cow<'a, Value> {
     match (target, value) {
-        (ColumnType::U32 | ColumnType::I64, Value::I32(n)) => Value::I64(i64::from(*n)),
+        (ColumnType::U32 | ColumnType::I64, Value::I32(n)) => Cow::Owned(Value::I64(i64::from(*n))),
         (ColumnType::I16 | ColumnType::I32, Value::I64(n)) => {
-            i32::try_from(*n).map_or_else(|_| value.clone(), Value::I32)
+            i32::try_from(*n).map_or(Cow::Borrowed(value), |i| Cow::Owned(Value::I32(i)))
         }
-        _ => value.clone(),
+        _ => Cow::Borrowed(value),
+    }
+}
+
+fn probe_key_into(value: &Value, target: &ColumnType, access: &Lookup, out: &mut Vec<u8>) {
+    out.clear();
+    let coerced = coerce_probe_val(value, target);
+    match access {
+        Lookup::Primary => crate::eval::encode_key_value_into(&coerced, out),
+        Lookup::Secondary(_, order) => {
+            encode_index_component(&coerced, *order, out);
+        }
     }
 }
 
 fn probe_key(value: &Value, target: &ColumnType, access: &Lookup) -> Vec<u8> {
-    let coerced = coerce_probe_val(value, target);
-    match access {
-        Lookup::Primary => encode_key_value(&coerced),
-        Lookup::Secondary(_, order) => {
-            let mut out = Vec::new();
-            encode_index_component(&coerced, *order, &mut out);
-            out
-        }
-    }
+    let mut out = Vec::with_capacity(24);
+    probe_key_into(value, target, access, &mut out);
+    out
 }
 
-pub(super) fn probe_key_for_pk(value: &Value, target: &ColumnType) -> Option<Vec<u8>> {
+pub(super) fn probe_key_for_pk_into(
+    value: &Value,
+    target: &ColumnType,
+    out: &mut Vec<u8>,
+) -> bool {
     if matches!(value, Value::Null) || !compatible_for_probe(target, value) {
-        return None;
+        return false;
     }
-    Some(probe_key(value, target, &Lookup::Primary))
+    probe_key_into(value, target, &Lookup::Primary, out);
+    true
 }
 
 // Hash joins need one representation for equal integers of different widths.
-pub(super) fn hash_key(value: &Value) -> Vec<u8> {
+pub(super) fn hash_key_into(value: &Value, out: &mut Vec<u8>) {
+    out.clear();
     match value {
-        Value::I32(n) => encode_key_value(&Value::I64(i64::from(*n))),
-        _ => encode_key_value(value),
+        Value::I32(n) => crate::eval::encode_key_value_into(&Value::I64(i64::from(*n)), out),
+        _ => crate::eval::encode_key_value_into(value, out),
     }
+}
+
+pub(super) fn hash_key(value: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    hash_key_into(value, &mut out);
+    out
 }
 
 /// Type family used to guard hash joins against cross-type `values_equal` mismatches
@@ -231,17 +263,21 @@ pub(super) fn candidates(
     } else {
         return Ok(None);
     };
-    let mut keys = HashSet::new();
+    let mut keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut key_buf = Vec::with_capacity(24);
     for row in left_rows {
-        let v = resolve_col(left, Some(row));
+        let v = crate::eval::resolve_col_ref(left, Some(row));
         if !matches!(v, Value::Null) {
-            if !compatible_for_probe(target, &v) {
+            if !compatible_for_probe(target, v) {
                 return Ok(None);
             }
-            charge(48 + heap_bytes(&v), 1)?;
-            keys.insert(probe_key(&v, target, &access));
-            if keys.len() > MAX_PROBES {
-                return Ok(None);
+            charge(48 + heap_bytes(v), 1)?;
+            probe_key_into(v, target, &access, &mut key_buf);
+            if !keys.contains(key_buf.as_slice()) {
+                keys.insert(key_buf.clone());
+                if keys.len() > MAX_PROBES {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -327,7 +363,8 @@ pub(super) fn children_batch(
     let Some((access, target)) = lookup(table, column) else {
         return Engine::scan_table_rows(view, db, table);
     };
-    let mut keys = HashSet::with_capacity(values.len());
+    let mut keys: HashSet<Vec<u8>> = HashSet::with_capacity(values.len());
+    let mut key_buf = Vec::with_capacity(24);
     for &value in values {
         if matches!(value, Value::Null) {
             continue;
@@ -336,7 +373,10 @@ pub(super) fn children_batch(
             return Engine::scan_table_rows(view, db, table);
         }
         charge(48 + heap_bytes(value), 1)?;
-        keys.insert(probe_key(value, target, &access));
+        probe_key_into(value, target, &access, &mut key_buf);
+        if !keys.contains(key_buf.as_slice()) {
+            keys.insert(key_buf.clone());
+        }
     }
     if keys.is_empty() {
         return Ok(Vec::new());

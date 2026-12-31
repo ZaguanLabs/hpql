@@ -48,6 +48,12 @@ pub(super) struct IndexEntry {
     pub(super) digest: [u8; 32],
 }
 
+#[derive(Serialize)]
+pub(super) struct IndexEntryRef<'a> {
+    pub(super) pk: &'a [u8],
+    pub(super) digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct IndexFooter {
     pub(super) tables: usize,
@@ -65,6 +71,12 @@ pub(super) enum TableDeltaMode {
 pub(super) enum DiffOp {
     Upsert { pk: Vec<u8>, row: Vec<u8> },
     Delete { pk: Vec<u8> },
+}
+
+#[derive(Serialize)]
+pub(super) enum DiffOpRef<'a> {
+    Upsert { pk: &'a [u8], row: &'a [u8] },
+    Delete { pk: &'a [u8] },
 }
 
 impl DiffOp {
@@ -121,7 +133,11 @@ pub(super) fn write_frame_limited(
     Ok(())
 }
 
-pub(super) fn read_frame_limited(reader: &mut impl Read, max_sealed: usize) -> Result<Vec<u8>> {
+pub(super) fn read_frame_limited_into(
+    reader: &mut impl Read,
+    max_sealed: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let mut len = [0; 4];
     reader
         .read_exact(&mut len)
@@ -131,10 +147,11 @@ pub(super) fn read_frame_limited(reader: &mut impl Read, max_sealed: usize) -> R
         (TAG_BYTES..=max_sealed).contains(&len),
         "invalid backup frame length"
     );
-    let mut sealed = Vec::new();
-    reader.take(len as u64).read_to_end(&mut sealed)?;
-    ensure!(sealed.len() == len, "truncated backup record");
-    Ok(sealed)
+    out.clear();
+    out.reserve(len);
+    reader.take(len as u64).read_to_end(out)?;
+    ensure!(out.len() == len, "truncated backup record");
+    Ok(())
 }
 
 pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -143,24 +160,35 @@ pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(value)
 }
 
-pub(super) fn encode_frame_payload(plain: &[u8], compress: bool) -> Result<Vec<u8>> {
+pub(super) fn encode_frame_payload_into(
+    plain: &[u8],
+    compress: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     ensure!(
         plain.len() <= MAX_FRAME,
         "backup frame payload exceeds 64 MiB"
     );
+    out.clear();
     if compress && plain.len() >= LZ4_MIN_FRAME_BYTES {
-        let compressed = lz4_flex::compress_prepend_size(plain);
-        if compressed.len() < plain.len() {
-            let mut out = Vec::with_capacity(1 + compressed.len() + TAG_BYTES);
-            out.push(FRAME_CODEC_LZ4);
-            out.extend_from_slice(&compressed);
-            return Ok(out);
+        let max_len = lz4_flex::block::get_maximum_output_size(plain.len());
+        out.reserve(1 + 4 + max_len + TAG_BYTES);
+        out.resize(5 + max_len, 0);
+        if let Ok(written) = lz4_flex::block::compress_into(plain, &mut out[5..])
+            && 4 + written < plain.len()
+        {
+            out[0] = FRAME_CODEC_LZ4;
+            let len_u32 = u32::try_from(plain.len())?;
+            out[1..5].copy_from_slice(&len_u32.to_le_bytes());
+            out.truncate(5 + written);
+            return Ok(());
         }
+        out.clear();
     }
-    let mut out = Vec::with_capacity(1 + plain.len() + TAG_BYTES);
+    out.reserve(1 + plain.len() + TAG_BYTES);
     out.push(FRAME_CODEC_RAW);
     out.extend_from_slice(plain);
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn decode_frame_payload(framed: &[u8]) -> Result<Vec<u8>> {
@@ -218,10 +246,13 @@ pub(super) fn same_row_layout(a: &TableDef, b: &TableDef) -> bool {
         })
 }
 
-/// Encodes a row positionally in `table.columns` order with `postcard`, omitting repeated
-/// column names. Produces a deterministic canonical representation shared by `HPQLBAK5`,
-/// `HPQLDIF1`, `HPQLIDX1`, and `StateHasher`.
-pub(super) fn encode_canonical_row(table: &TableDef, row: &RowMap) -> Result<Vec<u8>> {
+/// Encodes a row positionally in `table.columns` order into `out` with `postcard`,
+/// reusing `out`'s allocation across rows.
+pub(super) fn encode_canonical_row_into(
+    table: &TableDef,
+    row: &RowMap,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     ensure!(
         row.len() == table.columns.len(),
         "row column count does not match table `{}`",
@@ -237,7 +268,19 @@ pub(super) fn encode_canonical_row(table: &TableDef, row: &RowMap) -> Result<Vec
         })?;
         values.push(val);
     }
-    postcard::to_allocvec(&values).context("failed to encode canonical row")
+    out.clear();
+    let buf = std::mem::take(out);
+    *out = postcard::to_extend(&values, buf).context("failed to encode canonical row")?;
+    Ok(())
+}
+
+/// Encodes a row positionally in `table.columns` order with `postcard`, omitting repeated
+/// column names. Produces a deterministic canonical representation shared by `HPQLBAK5`,
+/// `HPQLDIF1`, `HPQLIDX1`, and `StateHasher`.
+pub(super) fn encode_canonical_row(table: &TableDef, row: &RowMap) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    encode_canonical_row_into(table, row, &mut out)?;
+    Ok(out)
 }
 
 pub(super) fn decode_canonical_row_values(table: &TableDef, bytes: &[u8]) -> Result<Vec<Value>> {

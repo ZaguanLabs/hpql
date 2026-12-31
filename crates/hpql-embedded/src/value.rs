@@ -93,6 +93,12 @@ impl IntoValue for JsonValue {
     }
 }
 
+impl IntoValue for &JsonValue {
+    fn into_value(self) -> Value {
+        Value::Json(self.to_string())
+    }
+}
+
 impl<T: IntoValue> IntoValue for Option<T> {
     fn into_value(self) -> Value {
         self.map_or(Value::Null, IntoValue::into_value)
@@ -102,6 +108,12 @@ impl<T: IntoValue> IntoValue for Option<T> {
 /// Extracts a typed Rust value from a borrowed HPQL [`Value`].
 pub trait FromValue: Sized {
     fn from_value(value: &Value) -> Result<Self, HpqlError>;
+
+    /// Extracts a typed Rust value from an owned HPQL [`Value`], moving buffers
+    /// when possible instead of cloning.
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        Self::from_value(&value)
+    }
 }
 
 fn type_err(expected: &str, actual: &Value) -> HpqlError {
@@ -114,6 +126,10 @@ fn type_err(expected: &str, actual: &Value) -> HpqlError {
 impl FromValue for Value {
     fn from_value(value: &Value) -> Result<Self, HpqlError> {
         Ok(value.clone())
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        Ok(value)
     }
 }
 
@@ -169,6 +185,14 @@ impl FromValue for String {
             other => Err(type_err("str", other)),
         }
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        match value {
+            Value::Str(s) | Value::Json(s) => Ok(s),
+            Value::Uuid(u) => Ok(u.to_string()),
+            other => Err(type_err("str", &other)),
+        }
+    }
 }
 
 impl FromValue for Vec<u8> {
@@ -176,6 +200,13 @@ impl FromValue for Vec<u8> {
         match value {
             Value::Bytes(b) => Ok(b.clone()),
             other => Err(type_err("bytes", other)),
+        }
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        match value {
+            Value::Bytes(b) => Ok(b),
+            other => Err(type_err("bytes", &other)),
         }
     }
 }
@@ -197,6 +228,13 @@ impl FromValue for Vec<f32> {
             other => Err(type_err("vec<f32>", other)),
         }
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        match value {
+            Value::VecF32(v) => Ok(v),
+            other => Err(type_err("vec<f32>", &other)),
+        }
+    }
 }
 
 impl FromValue for JsonValue {
@@ -211,6 +249,14 @@ impl<T: FromValue> FromValue for Option<T> {
             Ok(None)
         } else {
             T::from_value(value).map(Some)
+        }
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, HpqlError> {
+        if matches!(value, Value::Null) {
+            Ok(None)
+        } else {
+            T::from_owned_value(value).map(Some)
         }
     }
 }
@@ -465,7 +511,7 @@ impl<'a> RowRef<'a> {
                     return T::from_value(val);
                 }
                 let val = sr.decode_col(index)?;
-                T::from_value(&val)
+                T::from_owned_value(val)
             }
         }
     }

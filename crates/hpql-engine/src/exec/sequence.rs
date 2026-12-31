@@ -40,37 +40,74 @@ struct Range {
 }
 
 #[derive(Default)]
-pub(super) struct Ranges(HashMap<(String, String), Range>);
+pub(super) struct Ranges(HashMap<String, HashMap<String, Range>>);
 
 impl Ranges {
     // A logical backup and a clean close only need IDs actually issued,
     // including reservations consumed by rolled-back transactions.
     pub(super) fn trim(&self, catalog: &mut Catalog) -> bool {
         let mut changed = false;
-        for ((db, table), range) in &self.0 {
-            if range.issued < range.ceiling
-                && let Some(max) = catalog
-                    .databases
-                    .get_mut(db)
-                    .and_then(|d| d.sequences.get_mut(table))
-                && *max == range.ceiling
-            {
-                *max = range.issued;
-                changed = true;
+        for (db, tables) in &self.0 {
+            let Some(db_meta) = catalog.databases.get_mut(db) else {
+                continue;
+            };
+            for (table, range) in tables {
+                if range.issued < range.ceiling
+                    && let Some(max) = db_meta.sequences.get_mut(table)
+                    && *max == range.ceiling
+                {
+                    *max = range.issued;
+                    changed = true;
+                }
             }
         }
         changed
     }
 
+    #[inline]
     pub(super) fn issued_for(&self, db: &str, table: &str) -> Option<i64> {
         self.0
-            .get(&(db.to_owned(), table.to_owned()))
+            .get(db)
+            .and_then(|tables| tables.get(table))
             .map(|r| r.issued)
     }
 
-    pub(super) fn invalidate(&mut self, db: &str, table: Option<&str>) {
+    #[inline]
+    fn get_mut(&mut self, db: &str, table: &str) -> Option<&mut Range> {
+        self.0.get_mut(db).and_then(|tables| tables.get_mut(table))
+    }
+
+    #[inline]
+    fn insert(&mut self, db: &str, table: &str, range: Range) {
+        if let Some(tables) = self.0.get_mut(db) {
+            tables.insert(table.to_owned(), range);
+        } else {
+            let mut tables = HashMap::new();
+            tables.insert(table.to_owned(), range);
+            self.0.insert(db.to_owned(), tables);
+        }
+    }
+
+    #[inline]
+    fn entry_or_insert(&mut self, db: &str, table: &str, default: Range) -> &mut Range {
+        if !self.0.contains_key(db) {
+            self.0.insert(db.to_owned(), HashMap::new());
+        }
         self.0
-            .retain(|(database, name), _| database != db || table.is_some_and(|t| t != name));
+            .get_mut(db)
+            .expect("inserted above")
+            .entry(table.to_owned())
+            .or_insert(default)
+    }
+
+    pub(super) fn invalidate(&mut self, db: &str, table: Option<&str>) {
+        if let Some(t) = table {
+            if let Some(tables) = self.0.get_mut(db) {
+                tables.remove(t);
+            }
+        } else {
+            self.0.remove(db);
+        }
     }
 }
 
@@ -117,12 +154,15 @@ impl Engine {
         sqlite_mode: bool,
     ) -> Result<i64, HpqlError> {
         let max = pk_max_for_table(table)?;
-        let key = (db.to_owned(), table.name.clone());
         // Tables created inside an uncommitted transaction keep their sequence state inside
         // `tx.pending_catalog` so commits atomically publish the watermark and rollbacks /
         // savepoints leave `self.catalog` and `self.sequences` untouched.
         if let Some(active_tx) = tx.as_deref_mut()
-            && active_tx.pending_created_tables.contains(&key)
+            && !active_tx.pending_created_tables.is_empty()
+            && active_tx
+                .pending_created_tables
+                .iter()
+                .any(|(d, t)| d == db && t == &table.name)
             && let Some(pcat) = active_tx.pending_catalog.as_mut()
             && let Some(database) = pcat.databases.get_mut(db)
         {
@@ -147,6 +187,7 @@ impl Engine {
         // the transaction's local `tx_sequences` map and are only published on commit, so
         // `ROLLBACK` and `ROLLBACK TO SAVEPOINT` restore the sequence counter cleanly.
         if sqlite_mode && let Some(active_tx) = tx.as_deref_mut() {
+            let key = (db.to_owned(), table.name.clone());
             let previous = if let Some(&v) = active_tx.tx_sequences.get(&key) {
                 v
             } else {
@@ -156,7 +197,7 @@ impl Engine {
                         .0
                         .lock()
                         .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
-                    ranges.0.get(&key).map(|r| r.issued)
+                    ranges.issued_for(db, &table.name)
                 };
                 if let Some(issued) = cached {
                     issued
@@ -193,7 +234,7 @@ impl Engine {
             .0
             .lock()
             .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
-        if let Some(range) = ranges.0.get_mut(&key) {
+        if let Some(range) = ranges.get_mut(db, &table.name) {
             if let Some(id) = advance_to {
                 if id <= range.ceiling {
                     range.issued = range.issued.max(id);
@@ -216,10 +257,14 @@ impl Engine {
         let previous = database.sequences.get(&table.name).copied().unwrap_or(0);
         let (issued, ceiling) = if let Some(id) = advance_to {
             if id <= previous {
-                ranges.0.entry(key).or_insert(Range {
-                    issued: previous,
-                    ceiling: previous,
-                });
+                ranges.entry_or_insert(
+                    db,
+                    &table.name,
+                    Range {
+                        issued: previous,
+                        ceiling: previous,
+                    },
+                );
                 return Ok(id);
             }
             (id, ceiling_with_headroom(id, max))
@@ -258,7 +303,7 @@ impl Engine {
             tx.advance_pinned_revision(before, after);
         }
         *catalog = next;
-        ranges.0.insert(key, Range { issued, ceiling });
+        ranges.insert(db, &table.name, Range { issued, ceiling });
         Ok(issued)
     }
 
@@ -280,13 +325,12 @@ impl Engine {
             return Ok(1);
         }
         let max = pk_max_for_table(table)?;
-        let key = (db.to_owned(), table.name.clone());
         let mut ranges = self
             .sequences
             .0
             .lock()
             .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
-        if let Some(range) = ranges.0.get_mut(&key)
+        if let Some(range) = ranges.get_mut(db, &table.name)
             && range.ceiling - range.issued >= count_i64
         {
             let first = range.issued + 1;
@@ -301,10 +345,9 @@ impl Engine {
             .databases
             .get(db)
             .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
-        let previous = ranges.0.get(&key).map_or_else(
-            || database.sequences.get(&table.name).copied().unwrap_or(0),
-            |r| r.issued,
-        );
+        let previous = ranges.issued_for(db, &table.name).unwrap_or_else(|| {
+            database.sequences.get(&table.name).copied().unwrap_or(0)
+        });
         if max - previous < count_i64 {
             return Err(HpqlError::Storage(format!(
                 "AUTO_INCREMENT exhausted on `{db}.{}`",
@@ -322,8 +365,9 @@ impl Engine {
             .insert(table.name.clone(), ceiling);
         next.save(self.storage.as_ref())?;
         *catalog = next;
-        ranges.0.insert(
-            key,
+        ranges.insert(
+            db,
+            &table.name,
             Range {
                 issued: last,
                 ceiling,
@@ -346,8 +390,7 @@ impl Engine {
             .map_err(|_| HpqlError::Storage("sequence lock poisoned".into()))?;
         let mut pending_catalog: Vec<(&str, &str, i64)> = Vec::new();
         for ((db, table), &id) in advances {
-            let key = (db.clone(), table.clone());
-            if let Some(range) = ranges.0.get_mut(&key)
+            if let Some(range) = ranges.get_mut(db, table)
                 && id <= range.ceiling
             {
                 range.issued = range.issued.max(id);
@@ -396,10 +439,7 @@ impl Engine {
         }
         for (db, table, id) in pending_catalog {
             if let Some(&(issued, ceiling)) = advanced_tables.get(&(db, table)) {
-                let entry = ranges
-                    .0
-                    .entry((db.to_owned(), table.to_owned()))
-                    .or_insert(Range { issued, ceiling });
+                let entry = ranges.entry_or_insert(db, table, Range { issued, ceiling });
                 entry.issued = entry.issued.max(issued);
                 entry.ceiling = entry.ceiling.max(ceiling);
             } else {
@@ -409,13 +449,14 @@ impl Engine {
                     .and_then(|d| d.sequences.get(table))
                     .copied()
                     .unwrap_or(id);
-                let entry = ranges
-                    .0
-                    .entry((db.to_owned(), table.to_owned()))
-                    .or_insert(Range {
+                let entry = ranges.entry_or_insert(
+                    db,
+                    table,
+                    Range {
                         issued: prev,
                         ceiling: prev,
-                    });
+                    },
+                );
                 entry.issued = entry.issued.max(id);
                 entry.ceiling = entry.ceiling.max(prev);
             }
@@ -440,8 +481,7 @@ impl Engine {
         self.publish(data, vector_ops)?;
         let mut pending_catalog: Vec<(&str, &str, i64)> = Vec::new();
         for ((db, table), &id) in advances {
-            let key = (db.clone(), table.clone());
-            if let Some(range) = ranges.0.get_mut(&key)
+            if let Some(range) = ranges.get_mut(db, table)
                 && id <= range.ceiling
             {
                 range.issued = range.issued.max(id);
@@ -490,10 +530,7 @@ impl Engine {
         }
         for (db, table, id) in pending_catalog {
             if let Some(&(issued, ceiling)) = advanced_tables.get(&(db, table)) {
-                let entry = ranges
-                    .0
-                    .entry((db.to_owned(), table.to_owned()))
-                    .or_insert(Range { issued, ceiling });
+                let entry = ranges.entry_or_insert(db, table, Range { issued, ceiling });
                 entry.issued = entry.issued.max(issued);
                 entry.ceiling = entry.ceiling.max(ceiling);
             } else {
@@ -503,16 +540,17 @@ impl Engine {
                     .and_then(|d| d.sequences.get(table))
                     .copied()
                     .unwrap_or(id);
-                let entry = ranges
-                    .0
-                    .entry((db.to_owned(), table.to_owned()))
-                    // An explicit ID below a pre-existing high-water mark cannot
-                    // prove that any of those IDs are unused. This also applies
-                    // when restoring rows after deleting the highest ID.
-                    .or_insert(Range {
+                // An explicit ID below a pre-existing high-water mark cannot
+                // prove that any of those IDs are unused. This also applies
+                // when restoring rows after deleting the highest ID.
+                let entry = ranges.entry_or_insert(
+                    db,
+                    table,
+                    Range {
                         issued: prev,
                         ceiling: prev,
-                    });
+                    },
+                );
                 entry.issued = entry.issued.max(id);
                 entry.ceiling = entry.ceiling.max(prev);
             }

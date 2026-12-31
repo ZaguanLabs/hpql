@@ -13,7 +13,8 @@
 //!   non-blocking `try_send`. Slow consumers set an atomic `lagged` counter and receive
 //!   [`LiveMessage::ResnapshotRequired`] instead of stalling OLTP commits.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, RwLock};
@@ -54,31 +55,81 @@ pub struct FieldDiff {
 /// On updates, unchanged columns are omitted so subscribers only receive minimal deltas.
 #[must_use]
 pub fn compute_row_diff(old: Option<&RowMap>, new: Option<&RowMap>) -> Vec<FieldDiff> {
-    let mut cols: BTreeSet<&str> = BTreeSet::new();
-    if let Some(o) = old {
-        for k in o.keys() {
-            cols.insert(k.as_str());
+    match (old, new) {
+        (None, None) => Vec::new(),
+        (Some(o), None) => o
+            .iter()
+            .map(|(k, v)| FieldDiff {
+                column: k.clone(),
+                old: Some(v.clone()),
+                new: None,
+            })
+            .collect(),
+        (None, Some(n)) => n
+            .iter()
+            .map(|(k, v)| FieldDiff {
+                column: k.clone(),
+                old: None,
+                new: Some(v.clone()),
+            })
+            .collect(),
+        (Some(o), Some(n)) => {
+            let mut diffs = Vec::with_capacity(o.len().max(n.len()));
+            let mut oi = o.iter().peekable();
+            let mut ni = n.iter().peekable();
+            loop {
+                match (oi.peek(), ni.peek()) {
+                    (Some(&(ok, ov)), Some(&(nk, nv))) => match ok.cmp(nk) {
+                        CmpOrdering::Less => {
+                            diffs.push(FieldDiff {
+                                column: ok.clone(),
+                                old: Some(ov.clone()),
+                                new: None,
+                            });
+                            oi.next();
+                        }
+                        CmpOrdering::Greater => {
+                            diffs.push(FieldDiff {
+                                column: nk.clone(),
+                                old: None,
+                                new: Some(nv.clone()),
+                            });
+                            ni.next();
+                        }
+                        CmpOrdering::Equal => {
+                            if ov != nv {
+                                diffs.push(FieldDiff {
+                                    column: ok.clone(),
+                                    old: Some(ov.clone()),
+                                    new: Some(nv.clone()),
+                                });
+                            }
+                            oi.next();
+                            ni.next();
+                        }
+                    },
+                    (Some(&(ok, ov)), None) => {
+                        diffs.push(FieldDiff {
+                            column: ok.clone(),
+                            old: Some(ov.clone()),
+                            new: None,
+                        });
+                        oi.next();
+                    }
+                    (None, Some(&(nk, nv))) => {
+                        diffs.push(FieldDiff {
+                            column: nk.clone(),
+                            old: None,
+                            new: Some(nv.clone()),
+                        });
+                        ni.next();
+                    }
+                    (None, None) => break,
+                }
+            }
+            diffs
         }
     }
-    if let Some(n) = new {
-        for k in n.keys() {
-            cols.insert(k.as_str());
-        }
-    }
-    let mut diffs = Vec::with_capacity(cols.len());
-    for col in cols {
-        let ov = old.and_then(|m| m.get(col));
-        let nv = new.and_then(|m| m.get(col));
-        if ov == nv {
-            continue;
-        }
-        diffs.push(FieldDiff {
-            column: col.to_owned(),
-            old: ov.cloned(),
-            new: nv.cloned(),
-        });
-    }
-    diffs
 }
 
 /// Committed change event delivered to matching live subscribers.

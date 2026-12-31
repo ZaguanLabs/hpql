@@ -332,6 +332,10 @@ async fn main() -> Result<()> {
         max_concurrent_queries = args.max_concurrent_queries,
         "hpqld ready"
     );
+    // Drop the local `Arc<MultiDbStorage>` handle so `engine` is the sole storage owner
+    // once sessions drain; otherwise `Engine::drop` sees `strong_count == 2` and skips
+    // clean-shutdown `AUTO_INCREMENT` sequence headroom trimming.
+    drop(storage);
 
     hpql_wire::listener::shutdown_signal().await?;
     info!(

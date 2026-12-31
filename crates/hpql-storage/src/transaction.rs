@@ -83,50 +83,45 @@ impl ReadSet {
         self.entries.insert(Read::Prefix(table, prefix));
     }
 
-    fn track(&mut self, read: Read) -> Result<(), HpqlError> {
-        match read {
-            Read::Key(table, key) => {
-                if self.coarse_tables.contains(&table) {
-                    return Ok(());
-                }
-                let entry = Read::Key(table.clone(), key);
-                if self.entries.contains(&entry) {
-                    return Ok(());
-                }
-                let count = self.table_key_counts.get(&table).copied().unwrap_or(0);
-                if count >= COARSE_KEY_THRESHOLD {
-                    retain(96 + table.len())?;
-                    self.coarsen_table(&table);
-                    return Ok(());
-                }
-                let key_len = match &entry {
-                    Read::Key(_, k) | Read::Prefix(_, k) => k.len(),
-                };
-                retain(96 + table.len() + key_len)?;
-                *self.table_key_counts.entry(table).or_insert(0) += 1;
-                self.entries.insert(entry);
-                Ok(())
-            }
-            Read::Prefix(table, prefix) => {
-                if self.coarse_tables.contains(&table) {
-                    return Ok(());
-                }
-                if prefix.is_empty() {
-                    retain(96 + table.len())?;
-                    self.coarsen_table(&table);
-                    return Ok(());
-                }
-                let entry = Read::Prefix(table.clone(), prefix);
-                if !self.entries.contains(&entry) {
-                    let prefix_len = match &entry {
-                        Read::Key(_, k) | Read::Prefix(_, k) => k.len(),
-                    };
-                    retain(96 + table.len() + prefix_len)?;
-                    self.entries.insert(entry);
-                }
-                Ok(())
-            }
+    fn track_key(&mut self, table: &str, key: &[u8]) -> Result<(), HpqlError> {
+        if self.coarse_tables.contains(table) {
+            return Ok(());
         }
+        let count = self.table_key_counts.get(table).copied().unwrap_or(0);
+        if count >= COARSE_KEY_THRESHOLD {
+            retain(96 + table.len())?;
+            self.coarsen_table(table);
+            return Ok(());
+        }
+        let entry = Read::Key(table.to_owned(), key.to_vec());
+        if self.entries.contains(&entry) {
+            return Ok(());
+        }
+        retain(96 + table.len() + key.len())?;
+        if let Some(c) = self.table_key_counts.get_mut(table) {
+            *c += 1;
+        } else {
+            self.table_key_counts.insert(table.to_owned(), 1);
+        }
+        self.entries.insert(entry);
+        Ok(())
+    }
+
+    fn track_prefix(&mut self, table: &str, prefix: &[u8]) -> Result<(), HpqlError> {
+        if self.coarse_tables.contains(table) {
+            return Ok(());
+        }
+        if prefix.is_empty() {
+            retain(96 + table.len())?;
+            self.coarsen_table(table);
+            return Ok(());
+        }
+        let entry = Read::Prefix(table.to_owned(), prefix.to_vec());
+        if !self.entries.contains(&entry) {
+            retain(96 + table.len() + prefix.len())?;
+            self.entries.insert(entry);
+        }
+        Ok(())
     }
 }
 
@@ -151,6 +146,23 @@ const FLAT_MIN_BATCH: usize = 64;
 const DELTA_FOLD_THRESHOLD: usize = 8_192;
 
 impl StagedTable {
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flat.is_empty() && self.delta.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn merged_len(&self) -> usize {
+        if self.flat.is_empty() {
+            self.delta.len()
+        } else if self.delta.is_empty() {
+            self.flat.len()
+        } else {
+            self.iter_range(&[], None, false).count()
+        }
+    }
+
     #[inline]
     pub(crate) fn approx_bytes(&self) -> usize {
         let delta_bytes: usize = self
@@ -159,6 +171,13 @@ impl StagedTable {
             .map(|(k, c)| k.len() + c.value.as_ref().map_or(0, Vec::len) + 64)
             .sum();
         self.flat.approx_bytes().saturating_add(delta_bytes)
+    }
+
+    /// Estimated RAM footprint if these staged writes were inserted into `PackedStorage`'s
+    /// `BTreeMap`-backed `MemTable` (`key + value + ~64B` per entry across both `flat` and `delta`).
+    pub(crate) fn approx_mem_bytes(&self) -> usize {
+        self.approx_bytes()
+            .saturating_add(self.flat.len().saturating_mul(48))
     }
 
     #[inline]
@@ -261,6 +280,7 @@ impl StagedTable {
         Ok(self.flat)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_vec_ops(self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         if self.flat.is_empty() {
             return self
@@ -917,7 +937,8 @@ impl Transaction {
         Ok(())
     }
 
-    fn track(&self, read: Read) -> Result<(), HpqlError> {
+    #[inline]
+    fn track_key(&self, table: &str, key: &[u8]) -> Result<(), HpqlError> {
         if !self.track_reads {
             return Ok(());
         }
@@ -925,7 +946,19 @@ impl Transaction {
             .reads
             .lock()
             .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
-        reads.track(read)
+        reads.track_key(table, key)
+    }
+
+    #[inline]
+    fn track_prefix(&self, table: &str, prefix: &[u8]) -> Result<(), HpqlError> {
+        if !self.track_reads {
+            return Ok(());
+        }
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|_| HpqlError::Storage("transaction read set poisoned".into()))?;
+        reads.track_prefix(table, prefix)
     }
 
     /// Checks whether any live key exists under `prefix` in a **UNIQUE** index table.
@@ -936,7 +969,7 @@ impl Transaction {
     /// avoiding unnecessary cold index block reads during delete-then-reinsert updates.
     pub fn unique_prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
         if !self.changes.contains_key(table) {
-            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            self.track_prefix(table, prefix)?;
             return self.snapshot.prefix_exists(table, prefix);
         }
         let mut deleted_in_tx = false;
@@ -949,7 +982,7 @@ impl Transaction {
                 deleted_in_tx = true;
             }
         }
-        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+        self.track_prefix(table, prefix)?;
         if deleted_in_tx {
             return Ok(false);
         }
@@ -976,7 +1009,7 @@ impl Transaction {
                 None => Ok(true),
             };
         }
-        self.track(Read::Key(data_table.into(), pk.to_vec()))?;
+        self.track_key(data_table, pk)?;
         let mut keep = true;
         let _ = data_cursor.get_with(pk, &mut |raw| {
             keep = visitor(pk, raw)?;
@@ -1101,8 +1134,7 @@ impl PointLookupCursor for TxPointCursor<'_> {
                 None => Ok(false),
             };
         }
-        self.tx
-            .track(Read::Key(self.table.to_owned(), key.to_vec()))?;
+        self.tx.track_key(self.table, key)?;
         self.snap_cursor.get_with(key, visitor)
     }
 }
@@ -1113,7 +1145,7 @@ impl ReadView for Transaction {
             charge(value.map_or(0, <[u8]>::len), 1)?;
             return Ok(value.map(<[u8]>::to_vec));
         }
-        self.track(Read::Key(table.to_owned(), key.to_vec()))?;
+        self.track_key(table, key)?;
         self.snapshot.get(table, key)
     }
 
@@ -1133,7 +1165,7 @@ impl ReadView for Transaction {
                 None => Ok(false),
             };
         }
-        self.track(Read::Key(table.to_owned(), key.to_vec()))?;
+        self.track_key(table, key)?;
         self.snapshot.get_with(table, key, visitor)
     }
 
@@ -1151,7 +1183,7 @@ impl ReadView for Transaction {
     }
 
     fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<KvPairs, HpqlError> {
-        self.track(Read::Prefix(table.to_owned(), prefix.to_vec()))?;
+        self.track_prefix(table, prefix)?;
         let rows = self.snapshot.scan_prefix(table, prefix)?;
         let Some(changes) = self.changes.get(table) else {
             return Ok(rows);
@@ -1170,7 +1202,7 @@ impl ReadView for Transaction {
     }
 
     fn row_count(&self, table: &str) -> Result<u64, HpqlError> {
-        self.track(Read::Prefix(table.into(), Vec::new()))?;
+        self.track_prefix(table, &[])?;
         let mut count = self.snapshot.row_count(table)?;
         if let Some(changes) = self.changes.get(table) {
             let mut snap_cursor = open_point_cursor(self.snapshot.as_ref(), table)?;
@@ -1188,7 +1220,7 @@ impl ReadView for Transaction {
 
     fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<u64, HpqlError> {
         if !self.changes.contains_key(table) {
-            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            self.track_prefix(table, prefix)?;
             return self.snapshot.count_prefix(table, prefix);
         }
         let mut count = 0_u64;
@@ -1202,11 +1234,11 @@ impl ReadView for Transaction {
     fn walk_rows(&self, scan: RowScan<'_>, visitor: &mut RowVisitor<'_>) -> Result<(), HpqlError> {
         let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
         if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
-            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            self.track_prefix(source, prefix)?;
             return self.snapshot.walk_rows(scan, &mut |key, raw| {
                 if scan.index.is_some() {
                     // A concurrent update can leave the secondary key unchanged.
-                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                    self.track_key(scan.data, key)?;
                 }
                 visitor(key, raw)
             });
@@ -1229,10 +1261,10 @@ impl ReadView for Transaction {
     ) -> Result<crate::PruneStats, HpqlError> {
         let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
         if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
-            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            self.track_prefix(source, prefix)?;
             return self.snapshot.walk_rows_pruned(scan, pred, &mut |key, raw| {
                 if scan.index.is_some() {
-                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                    self.track_key(scan.data, key)?;
                 }
                 visitor(key, raw)
             });
@@ -1252,7 +1284,7 @@ impl ReadView for Transaction {
     ) -> Result<crate::PruneStats, HpqlError> {
         let (source, prefix) = scan.index.unwrap_or((scan.data, &[]));
         if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
-            self.track(Read::Prefix(source.into(), prefix.to_vec()))?;
+            self.track_prefix(source, prefix)?;
             return self.snapshot.walk_rows_top_n_ordered(
                 scan,
                 sort_col,
@@ -1261,7 +1293,7 @@ impl ReadView for Transaction {
                 can_skip_block,
                 &mut |key, raw| {
                     if scan.index.is_some() {
-                        self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                        self.track_key(scan.data, key)?;
                     }
                     visitor(key, raw)
                 },
@@ -1283,10 +1315,10 @@ impl ReadView for Transaction {
         }
         let source = scan.index.unwrap_or(scan.data);
         if !self.changes.contains_key(source) && !self.changes.contains_key(scan.data) {
-            self.track(Read::Prefix(source.into(), Vec::new()))?;
+            self.track_prefix(source, &[])?;
             return self.snapshot.walk_rows_range(scan, &mut |key, raw| {
                 if scan.index.is_some() {
-                    self.track(Read::Key(scan.data.into(), key.to_vec()))?;
+                    self.track_key(scan.data, key)?;
                 }
                 visitor(key, raw)
             });
@@ -1332,7 +1364,7 @@ impl ReadView for Transaction {
         {
             return Ok(());
         }
-        self.track(Read::Prefix(table.into(), Vec::new()))?;
+        self.track_prefix(table, &[])?;
         self.merge_stream_range(table, start_key, end_key, reverse, None, visitor)
     }
 
@@ -1343,7 +1375,7 @@ impl ReadView for Transaction {
         reverse: bool,
         visitor: &mut RowVisitor<'_>,
     ) -> Result<(), HpqlError> {
-        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+        self.track_prefix(table, prefix)?;
         if !self.changes.contains_key(table) {
             return self
                 .snapshot
@@ -1362,7 +1394,7 @@ impl ReadView for Transaction {
 
     fn prefix_exists(&self, table: &str, prefix: &[u8]) -> Result<bool, HpqlError> {
         if !self.changes.contains_key(table) {
-            self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+            self.track_prefix(table, prefix)?;
             return self.snapshot.prefix_exists(table, prefix);
         }
         if let Some(changes) = self.changes.get(table) {
@@ -1373,7 +1405,7 @@ impl ReadView for Transaction {
                 }
             }
         }
-        self.track(Read::Prefix(table.into(), prefix.to_vec()))?;
+        self.track_prefix(table, prefix)?;
         let changes = self.changes.get(table);
         let mut found = false;
         self.snapshot
@@ -1390,16 +1422,24 @@ impl ReadView for Transaction {
     }
 
     fn scan_window(&self, table: &str, offset: usize, limit: usize) -> Result<KvPairs, HpqlError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         if !self.changes.contains_key(table) {
-            self.track(Read::Prefix(table.to_owned(), Vec::new()))?;
+            self.track_prefix(table, &[])?;
             return self.snapshot.scan_window(table, offset, limit);
         }
-        Ok(self
-            .scan_all(table)?
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect())
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let mut skipped = 0usize;
+        self.walk_prefix_raw(table, &[], false, &mut |k, v| {
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(out.len() < limit)
+        })?;
+        Ok(out)
     }
 
     fn scan_all(&self, table: &str) -> Result<KvPairs, HpqlError> {

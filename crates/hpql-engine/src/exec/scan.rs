@@ -773,17 +773,29 @@ impl Engine {
             && q.offset.unwrap_or_default() == 0
             && let Some(filter) = &q.filter
         {
+            let mut fast_preds = Vec::new();
+            let use_fast_preds = outer_row.is_none()
+                && !tbl.has_virtual_generated_columns()
+                && super::fast_read::compile_filter(tbl, q, filter, params, &mut fast_preds)?;
             let view = session.view(self);
             let data = Self::data_table_name(&session.database, &tbl.name);
             let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
                 hpql_core::budget::temporary(|| {
-                    // Fast NULL check before allocating a RowMap or evaluating residual predicates:
-                    // NULL sorts at the end of MAX scans (stop immediately) and the start of MIN scans (skip).
+                    // Fast NULL check + PosPred filter before allocating a RowMap:
+                    // NULL sorts at the end of MAX scans (stop immediately) and start of MIN scans (skip).
                     if !tbl.has_virtual_generated_columns()
                         && let Some(iv) = IndexedRowView::parse(raw)
-                        && matches!(iv.decode_col(spec.col_idx)?, Value::Null)
                     {
-                        return Ok(!spec.is_max);
+                        if iv.col_is_null(spec.col_idx) {
+                            return Ok(!spec.is_max);
+                        }
+                        if use_fast_preds {
+                            if !super::fast_read::matches_preds_indexed(&fast_preds, &iv)? {
+                                return Ok(true);
+                            }
+                            result = iv.decode_col(spec.col_idx)?;
+                            return Ok(false);
+                        }
                     }
                     let mut row = decode_row_for_table(tbl, raw)?;
                     super::attach_rowid_alias(tbl, &mut row);
@@ -957,9 +969,21 @@ impl Engine {
             return session.view(self).count_prefix(&idx_tbl, &prefix);
         }
 
+        let mut fast_preds = Vec::new();
+        let use_fast_preds = !tbl.has_virtual_generated_columns()
+            && super::fast_read::compile_filter_for_alias(tbl, alias, filter, params, &mut fast_preds)?;
+
         let mut count = 0_u64;
         let mut visit = |_: &[u8], raw: &[u8]| {
             hpql_core::budget::temporary(|| {
+                if use_fast_preds && let Some(iv) = IndexedRowView::parse(raw) {
+                    if super::fast_read::matches_preds_indexed(&fast_preds, &iv)? {
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| HpqlError::Storage("row count overflow".into()))?;
+                    }
+                    return Ok(true);
+                }
                 let mut row = decode_row_for_table(tbl, raw)?;
                 super::attach_rowid_alias(tbl, &mut row);
                 if alias.is_some() {
@@ -1224,7 +1248,8 @@ impl Engine {
         if tests.is_empty() {
             return Ok(None);
         }
-        let now = now_micros();
+        let ttl_idx = Self::ttl_col_idx(tbl);
+        let now = if ttl_idx.is_some() { now_micros() } else { 0 };
         let mut rows = Vec::new();
         let zone_pred = q.filter.as_ref().and_then(|f| {
             Self::extract_zone_predicate(tbl, q.alias.as_deref(), f, params, q.joins.is_empty())
@@ -1234,6 +1259,9 @@ impl Engine {
                 if !tbl.has_virtual_generated_columns()
                     && let Some(iv) = IndexedRowView::parse(raw)
                 {
+                    if Self::is_expired_indexed(&iv, ttl_idx, now) {
+                        return Ok(None);
+                    }
                     for (col_idx, _, op, v) in &tests {
                         charge(0, 1)?;
                         let value = iv.decode_col(*col_idx)?;
@@ -1250,13 +1278,10 @@ impl Engine {
                         }
                     }
                     let row = decode_row_for_table(tbl, raw)?;
-                    if Self::is_expired(tbl, &row, now) {
-                        return Ok(None);
-                    }
                     return Ok(Some(row));
                 }
                 let row = decode_row_for_table(tbl, raw)?;
-                if Self::is_expired(tbl, &row, now) {
+                if ttl_idx.is_some() && Self::is_expired(tbl, &row, now) {
                     return Ok(None);
                 }
                 for (_, col, op, v) in &tests {
@@ -1729,21 +1754,55 @@ impl Engine {
             return Self::scan_table_rows_window(view, db, tbl, skip, take);
         }
         let data = Self::data_table_name(db, &tbl.name);
-        let now = now_micros();
+        let ttl_idx = Self::ttl_col_idx(tbl);
+        let now = if ttl_idx.is_some() { now_micros() } else { 0 };
         let mut rows = Vec::with_capacity(take.min(32));
         let done = std::cell::Cell::new(false);
         let mut sub_cache = super::subquery::SubqueryCache::default();
         let filter_has_subq = q.filter.as_ref().is_some_and(expr_has_subquery);
         let need_qual = q.alias.is_some() || outer_row.is_some() || filter_has_subq;
         let needed_cols = compute_needed_table_cols(tbl, q, q.alias.as_deref(), true);
+        let mut fast_preds = Vec::new();
+        let use_fast_preds = outer_row.is_none()
+            && !filter_has_subq
+            && !tbl.has_virtual_generated_columns()
+            && match &q.filter {
+                Some(f) => super::fast_read::compile_filter(tbl, q, f, params, &mut fast_preds)?,
+                None => true,
+            };
         let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
-            if skip > 0 && q.filter.is_none() && tbl.ttl_column.is_none() {
+            if skip > 0 && q.filter.is_none() && ttl_idx.is_none() {
                 skip -= 1;
                 return Ok(true);
             }
             let kept = hpql_core::budget::temporary(|| {
+                if use_fast_preds && let Some(iv) = IndexedRowView::parse(raw) {
+                    if Self::is_expired_indexed(&iv, ttl_idx, now) {
+                        return Ok(None);
+                    }
+                    if !fast_preds.is_empty()
+                        && !super::fast_read::matches_preds_indexed(&fast_preds, &iv)?
+                    {
+                        return Ok(None);
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        return Ok(None);
+                    }
+                    let mut row = decode_selected_or_full(tbl, raw, needed_cols.as_deref())?;
+                    super::attach_rowid_alias(tbl, &mut row);
+                    if need_qual {
+                        qualify_base_rows(
+                            std::slice::from_mut(&mut row),
+                            &tbl.name,
+                            q.alias.as_deref(),
+                            outer_row,
+                        )?;
+                    }
+                    return Ok(Some(row));
+                }
                 let mut row = decode_selected_or_full(tbl, raw, needed_cols.as_deref())?;
-                if Self::is_expired(tbl, &row, now) {
+                if ttl_idx.is_some() && Self::is_expired(tbl, &row, now) {
                     return Ok(None);
                 }
                 super::attach_rowid_alias(tbl, &mut row);
@@ -2087,7 +2146,14 @@ impl Engine {
         let db = &session.database;
         let reverse = spec.order == SortOrder::Desc;
         let data = Self::data_table_name(db, &tbl.name);
-        let now = now_micros();
+        let ttl_idx = Self::ttl_col_idx(tbl);
+        let rhs_ttl_idxs: Vec<Option<usize>> = spec
+            .steps
+            .iter()
+            .map(|s| Self::ttl_col_idx(&s.right_tbl))
+            .collect();
+        let any_ttl = ttl_idx.is_some() || rhs_ttl_idxs.iter().any(Option::is_some);
+        let now = if any_ttl { now_micros() } else { 0 };
         let mut rows = Vec::with_capacity(take.min(64));
         let done = std::cell::Cell::new(false);
         let mut sub_cache = super::subquery::SubqueryCache::default();
@@ -2096,14 +2162,33 @@ impl Engine {
             .iter()
             .map(|s| Self::data_table_name(db, &s.right_tbl.name))
             .collect();
-        let mut caches: Vec<HashMap<Vec<u8>, Option<RowMap>>> =
+        let rhs_null_keys: Vec<Vec<String>> = spec
+            .steps
+            .iter()
+            .map(|s| {
+                s.right_cols
+                    .iter()
+                    .map(|col_name| format!("{}.{col_name}", s.right_prefix))
+                    .collect()
+            })
+            .collect();
+        let mut caches: Vec<HashMap<Vec<u8>, Option<Arc<RowMap>>>> =
             (0..spec.steps.len()).map(|_| HashMap::new()).collect();
-        let mut fallback_scans: Vec<Option<Vec<RowMap>>> = vec![None; spec.steps.len()];
+        let mut fallback_scans: Vec<Option<Vec<Arc<RowMap>>>> = vec![None; spec.steps.len()];
+        let mut pk_key_buf: Vec<u8> = Vec::with_capacity(32);
+        let mut qual_buf: String = String::with_capacity(64);
 
         let mut visit = |_: &[u8], raw: &[u8]| -> Result<bool, HpqlError> {
             let kept = hpql_core::budget::temporary(|| {
+                if ttl_idx.is_some()
+                    && !tbl.has_virtual_generated_columns()
+                    && let Some(iv) = IndexedRowView::parse(raw)
+                    && Self::is_expired_indexed(&iv, ttl_idx, now)
+                {
+                    return Ok(None);
+                }
                 let mut row = decode_selected_or_full(tbl, raw, spec.needed_base_cols.as_deref())?;
-                if Self::is_expired(tbl, &row, now) {
+                if ttl_idx.is_some() && Self::is_expired(tbl, &row, now) {
                     return Ok(None);
                 }
                 super::attach_rowid_alias(tbl, &mut row);
@@ -2125,14 +2210,15 @@ impl Engine {
                         }
                         None => true,
                     };
-                    let mut matched_rrow: Option<RowMap> = None;
+                    let mut matched_rrow: Option<Arc<RowMap>> = None;
                     if guard_ok {
-                        let lv = match &step.probe_key {
+                        let lv_owned;
+                        let lv: &Value = match &step.probe_key {
                             LeftPkProbeKey::Col(left_col) => {
-                                super::resolve_col(left_col, Some(&row))
+                                crate::eval::resolve_col_ref(left_col, Some(&row))
                             }
                             LeftPkProbeKey::Expr { expr, has_subquery } => {
-                                if *has_subquery {
+                                lv_owned = if *has_subquery {
                                     self.eval_expr_with_subquery_and_ctes(
                                         session,
                                         expr,
@@ -2144,43 +2230,59 @@ impl Engine {
                                     )?
                                 } else {
                                     super::eval_expr(expr, Some(&row), params)?
-                                }
+                                };
+                                &lv_owned
                             }
                         };
                         if !matches!(lv, Value::Null) {
-                            if let Some(pk_key) =
-                                super::join::probe_key_for_pk(&lv, &step.pk_col_type)
-                            {
-                                if let Some(cached) = caches[step_idx].get(&pk_key) {
-                                    matched_rrow.clone_from(cached);
+                            if super::join::probe_key_for_pk_into(
+                                lv,
+                                &step.pk_col_type,
+                                &mut pk_key_buf,
+                            ) {
+                                if let Some(cached) = caches[step_idx].get(pk_key_buf.as_slice()) {
+                                    matched_rrow = cached.as_ref().map(Arc::clone);
                                 } else {
-                                    let fetched = match view
-                                        .get(&rhs_data_tables[step_idx], &pk_key)?
-                                    {
-                                        Some(raw_rhs) => {
+                                    let mut fetched: Option<Arc<RowMap>> = None;
+                                    let r_ttl = rhs_ttl_idxs[step_idx];
+                                    let _ = view.get_with(
+                                        &rhs_data_tables[step_idx],
+                                        &pk_key_buf,
+                                        &mut |raw_rhs| {
+                                            if r_ttl.is_some()
+                                                && !step.right_tbl.has_virtual_generated_columns()
+                                                && let Some(riv) = IndexedRowView::parse(raw_rhs)
+                                                && Self::is_expired_indexed(&riv, r_ttl, now)
+                                            {
+                                                return Ok(());
+                                            }
                                             let mut rr = decode_selected_or_full(
                                                 &step.right_tbl,
-                                                &raw_rhs,
+                                                raw_rhs,
                                                 step.needed_right_cols.as_deref(),
                                             )?;
-                                            if Self::is_expired(&step.right_tbl, &rr, now) {
-                                                None
-                                            } else {
-                                                if step.right_tbl.hidden_rowid_col().is_none()
-                                                    && step.right_tbl.rowid_column_name().is_some()
-                                                {
-                                                    super::attach_rowid_alias(
-                                                        &step.right_tbl,
-                                                        &mut rr,
-                                                    );
-                                                }
-                                                Some(rr)
+                                            if r_ttl.is_some()
+                                                && Self::is_expired(&step.right_tbl, &rr, now)
+                                            {
+                                                return Ok(());
                                             }
-                                        }
-                                        None => None,
-                                    };
+                                            if step.right_tbl.hidden_rowid_col().is_none()
+                                                && step.right_tbl.rowid_column_name().is_some()
+                                            {
+                                                super::attach_rowid_alias(
+                                                    &step.right_tbl,
+                                                    &mut rr,
+                                                );
+                                            }
+                                            fetched = Some(Arc::new(rr));
+                                            Ok(())
+                                        },
+                                    )?;
                                     if caches[step_idx].len() < 4096 {
-                                        caches[step_idx].insert(pk_key, fetched.clone());
+                                        caches[step_idx].insert(
+                                            pk_key_buf.clone(),
+                                            fetched.as_ref().map(Arc::clone),
+                                        );
                                     }
                                     matched_rrow = fetched;
                                 }
@@ -2196,7 +2298,8 @@ impl Engine {
                                             super::attach_rowid_alias(&step.right_tbl, r);
                                         }
                                     }
-                                    fallback_scans[step_idx] = Some(scanned);
+                                    fallback_scans[step_idx] =
+                                        Some(scanned.into_iter().map(Arc::new).collect());
                                 }
                                 if let Some(scanned) = &fallback_scans[step_idx] {
                                     let probe_is_col = match &step.probe_key {
@@ -2210,11 +2313,11 @@ impl Engine {
                                             crate::eval::sqlite_affinity_values_equal(
                                                 pv,
                                                 true,
-                                                &lv,
+                                                lv,
                                                 probe_is_col,
                                             )
                                         }) {
-                                            matched_rrow = Some(cand.clone());
+                                            matched_rrow = Some(Arc::clone(cand));
                                             break;
                                         }
                                     }
@@ -2227,9 +2330,13 @@ impl Engine {
                     if let Some(rrow) = matched_rrow {
                         if let Some(res_on) = &step.residual_on {
                             let mut trial = row.clone();
-                            for (k, v) in rrow {
-                                trial.insert(format!("{}.{k}", step.right_prefix), v.clone());
-                                trial.entry(k).or_insert(v);
+                            for (k, v) in rrow.iter() {
+                                qual_buf.clear();
+                                qual_buf.push_str(&step.right_prefix);
+                                qual_buf.push('.');
+                                qual_buf.push_str(k);
+                                trial.insert(qual_buf.clone(), v.clone());
+                                trial.entry(k.clone()).or_insert_with(|| v.clone());
                             }
                             if self.eval_join_on(
                                 session,
@@ -2244,16 +2351,20 @@ impl Engine {
                                 joined = true;
                             }
                         } else {
-                            for (k, v) in rrow {
-                                row.insert(format!("{}.{k}", step.right_prefix), v.clone());
-                                row.entry(k).or_insert(v);
+                            for (k, v) in rrow.iter() {
+                                qual_buf.clear();
+                                qual_buf.push_str(&step.right_prefix);
+                                qual_buf.push('.');
+                                qual_buf.push_str(k);
+                                row.insert(qual_buf.clone(), v.clone());
+                                row.entry(k.clone()).or_insert_with(|| v.clone());
                             }
                             joined = true;
                         }
                     }
                     if !joined {
-                        for col_name in &step.right_cols {
-                            row.insert(format!("{}.{col_name}", step.right_prefix), Value::Null);
+                        for qk in &rhs_null_keys[step_idx] {
+                            row.insert(qk.clone(), Value::Null);
                         }
                     }
                 }

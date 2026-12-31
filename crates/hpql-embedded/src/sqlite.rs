@@ -247,16 +247,9 @@ fn eval_fts_query_expr(expr: &str, params: &Params) -> Result<String, HpqlError>
 
 impl Database {
     fn table_column_names(&self, table: &str) -> Option<Vec<String>> {
-        let cat = self.engine().ok()?.catalog_snapshot().ok()?;
-        let db = cat.databases.get(&self.default_db)?;
-        let tbl = db.tables.get(table)?;
-        Some(
-            tbl.columns
-                .iter()
-                .filter(|c| !c.hidden && !c.is_generated())
-                .map(|c| c.name.clone())
-                .collect(),
-        )
+        self.engine()
+            .ok()?
+            .session_table_columns(None, &self.default_db, table)
     }
 
     fn new_sqlite_session(&self) -> Session {
@@ -316,19 +309,8 @@ impl Database {
             if trimmed.is_empty() {
                 continue;
             }
-            let cat = engine.session_catalog_snapshot(&sess)?;
-            let db_name = sess.database.clone();
             let plan = translate_sqlite_with_schema(trimmed, |tbl| {
-                cat.databases
-                    .get(&db_name)
-                    .and_then(|d| d.tables.get(tbl))
-                    .map(|t| {
-                        t.columns
-                            .iter()
-                            .filter(|c| !c.hidden && !c.is_generated())
-                            .map(|c| c.name.clone())
-                            .collect()
-                    })
+                engine.session_table_columns(Some(&sess), &sess.database, tbl)
             })?;
             let _ = self.exec_sqlite_plan(&plan, &empty, Some(&mut sess))?;
             executed += 1;
@@ -605,9 +587,21 @@ impl Database {
                 ))
             }
             SqlitePlan::Pragma { name, arg, is_set } => {
-                let cat = match tx_session.as_deref() {
-                    Some(sess) => Some(self.engine()?.session_catalog_snapshot(sess)?),
-                    None => None,
+                let needs_cat = matches!(
+                    name.as_str(),
+                    "table_info"
+                        | "table_xinfo"
+                        | "index_list"
+                        | "index_info"
+                        | "foreign_key_list"
+                );
+                let cat = if needs_cat {
+                    match tx_session.as_deref() {
+                        Some(sess) => Some(self.engine()?.session_catalog_snapshot(sess)?),
+                        None => None,
+                    }
+                } else {
+                    None
                 };
                 self.exec_sqlite_pragma(name, arg.as_deref(), *is_set, cat.as_ref(), tx_session)
             }
@@ -1581,19 +1575,9 @@ impl Database {
 impl EmbeddedTx<'_> {
     /// Executes a single `SQLite` SQL statement inside this transaction.
     pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
-        let cat = self.engine.session_catalog_snapshot(&self.session)?;
-        let db_name = self.session.database.clone();
         let plan = translate_sqlite_with_schema(sql, |tbl| {
-            cat.databases
-                .get(&db_name)
-                .and_then(|d| d.tables.get(tbl))
-                .map(|t| {
-                    t.columns
-                        .iter()
-                        .filter(|c| !c.hidden && !c.is_generated())
-                        .map(|c| c.name.clone())
-                        .collect()
-                })
+            self.engine
+                .session_table_columns(Some(&self.session), &self.session.database, tbl)
         })?;
         if matches!(
             plan,
@@ -1617,19 +1601,8 @@ impl OwnedEmbeddedTx {
     /// Executes a single `SQLite` SQL statement inside this owned transaction.
     pub fn execute_sql(&mut self, sql: &str, params: &Params) -> Result<ExecOutcome, HpqlError> {
         let engine = self.db.engine()?;
-        let cat = engine.session_catalog_snapshot(&self.session)?;
-        let db_name = self.session.database.clone();
         let plan = translate_sqlite_with_schema(sql, |tbl| {
-            cat.databases
-                .get(&db_name)
-                .and_then(|d| d.tables.get(tbl))
-                .map(|t| {
-                    t.columns
-                        .iter()
-                        .filter(|c| !c.hidden && !c.is_generated())
-                        .map(|c| c.name.clone())
-                        .collect()
-                })
+            engine.session_table_columns(Some(&self.session), &self.session.database, tbl)
         })?;
         self.db
             .exec_sqlite_plan(&plan, params, Some(&mut self.session))
