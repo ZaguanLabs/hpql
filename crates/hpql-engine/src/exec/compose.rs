@@ -757,7 +757,9 @@ fn eval_window_extremum(
                     acc.add(&v);
                 }
                 let best = acc.to_value();
+                let best_bytes = size_of::<Value>() + heap_bytes(&best);
                 for (row_idx, _) in entries {
+                    charge(best_bytes, 1)?;
                     computed.push((*row_idx, best.clone()));
                 }
             }
@@ -767,7 +769,9 @@ fn eval_window_extremum(
                 for (row_idx, _) in entries.iter().rev() {
                     let v = eval_expr(arg, Some(&rows[*row_idx]), params)?;
                     acc.add(&v);
-                    suffix.push((*row_idx, acc.to_value()));
+                    let cur = acc.to_value();
+                    charge(size_of::<Value>() + heap_bytes(&cur), 1)?;
+                    suffix.push((*row_idx, cur));
                 }
                 computed.extend(suffix.into_iter().rev());
             }
@@ -786,7 +790,9 @@ fn eval_window_extremum(
                             acc.add(val);
                         }
                     }
-                    computed.push((*row_idx, acc.to_value()));
+                    let cur = acc.to_value();
+                    charge(size_of::<Value>() + heap_bytes(&cur), 1)?;
+                    computed.push((*row_idx, cur));
                 }
             }
         }
@@ -797,7 +803,9 @@ fn eval_window_extremum(
             acc.add(&v);
         }
         let best = acc.to_value();
+        let best_bytes = size_of::<Value>() + heap_bytes(&best);
         for (row_idx, _) in entries {
+            charge(best_bytes, 1)?;
             computed.push((*row_idx, best.clone()));
         }
     } else {
@@ -815,7 +823,9 @@ fn eval_window_extremum(
                 acc.add(&v);
             }
             let cur = acc.to_value();
+            let cur_bytes = size_of::<Value>() + heap_bytes(&cur);
             for (row_idx, _) in &entries[i..j] {
+                charge(cur_bytes, 1)?;
                 computed.push((*row_idx, cur.clone()));
             }
             i = j;
@@ -827,20 +837,23 @@ fn eval_window_extremum(
 fn order_keys_equal(a: &[Value], b: &[Value], order: &[OrderItem]) -> bool {
     let sqlite_mode = crate::eval::is_sqlite_mode();
     a.len() == b.len()
-        && a.iter().zip(b).zip(order).all(|((x, y), item)| match (x, y) {
-            (Value::Null, Value::Null) => true,
-            (Value::Null, _) | (_, Value::Null) => false,
-            (Value::Str(ls), Value::Str(rs))
-                if matches!(item.expr, Expr::Collate { nocase: true, .. }) =>
-            {
-                if sqlite_mode {
-                    ls.eq_ignore_ascii_case(rs)
-                } else {
-                    ls.to_lowercase() == rs.to_lowercase()
+        && a.iter()
+            .zip(b)
+            .zip(order)
+            .all(|((x, y), item)| match (x, y) {
+                (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
+                (Value::Str(ls), Value::Str(rs))
+                    if matches!(item.expr, Expr::Collate { nocase: true, .. }) =>
+                {
+                    if sqlite_mode {
+                        ls.eq_ignore_ascii_case(rs)
+                    } else {
+                        ls.to_lowercase() == rs.to_lowercase()
+                    }
                 }
-            }
-            _ => values_equal(x, y),
-        })
+                _ => values_equal(x, y),
+            })
 }
 
 /// Resolves a `ROWS` window frame to an inclusive partition index range for row `pos`,
@@ -2367,6 +2380,9 @@ impl Engine {
 
         let mut inlined_any = false;
         for i in 0..ctes.len() {
+            if hpql_core::budget::check_interrupt().is_err() {
+                break;
+            }
             let is_recursive =
                 q.with_recursive && query_references_table(&ctes[i].query, &ctes[i].name);
             if is_recursive || ctes[i].materialized == Some(true) {
@@ -2902,6 +2918,12 @@ impl Engine {
         let mut inlined_any = false;
         let mut j_idx = 0usize;
         while j_idx < consumer.joins.len() {
+            if hpql_core::budget::check_interrupt().is_err() {
+                break;
+            }
+            if consumer.joins.len().saturating_add(cte_query.joins.len()) > MAX_INLINED_JOINS {
+                break;
+            }
             let j = &consumer.joins[j_idx];
             if j.kind != hpql_lang::ast::JoinKind::Inner
                 || j.subquery.is_some()
@@ -2910,6 +2932,23 @@ impl Engine {
                 || j.index_hint.is_some()
                 || !j.using_cols.is_empty()
             {
+                j_idx += 1;
+                continue;
+            }
+            let join_qual_check = j.alias.as_deref().unwrap_or(&j.table).to_owned();
+            let join_unaliased_check = if j.alias.is_some() {
+                ""
+            } else {
+                j.table.as_str()
+            };
+            if !can_inline_within_ast_budget(
+                consumer,
+                cte_query,
+                &join_qual_check,
+                join_unaliased_check,
+                col_map,
+                true,
+            ) {
                 j_idx += 1;
                 continue;
             }
@@ -4616,6 +4655,19 @@ fn try_inline_cte_into_base(
     if !consumer.joins.is_empty() && consumer_has_unqualified_col_in_map(consumer, col_map) {
         return false;
     }
+    if hpql_core::budget::check_interrupt().is_err()
+        || consumer.joins.len().saturating_add(cte_query.joins.len()) > MAX_INLINED_JOINS
+        || !can_inline_within_ast_budget(
+            consumer,
+            cte_query,
+            &consumer_qual,
+            consumer_unaliased_name,
+            col_map,
+            false,
+        )
+    {
+        return false;
+    }
 
     let lookup_map: HashMap<&str, &Expr> = col_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
@@ -4840,6 +4892,276 @@ fn expr_has_unqualified_in_map(expr: &Expr, col_map: &[(String, Expr)]) -> bool 
         }
         _ => false,
     }
+}
+
+const MAX_INLINED_AST_NODES: usize = 8_192;
+const MAX_INLINED_AST_DEPTH: usize = 64;
+const MAX_INLINED_JOINS: usize = 16;
+
+fn expr_ast_stats_capped(root: &Expr, cap_nodes: usize, cap_depth: usize) -> (usize, usize) {
+    let mut stack = vec![(root, 1usize)];
+    let mut nodes = 0usize;
+    let mut max_depth = 0usize;
+    while let Some((e, d)) = stack.pop() {
+        nodes += 1;
+        if d > max_depth {
+            max_depth = d;
+        }
+        if nodes > cap_nodes || max_depth > cap_depth {
+            return (nodes, max_depth);
+        }
+        match e {
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => {
+                stack.push((inner, d + 1));
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push((left, d + 1));
+                stack.push((right, d + 1));
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push((expr, d + 1));
+                for item in list {
+                    stack.push((item, d + 1));
+                }
+            }
+            Expr::FuncCall { args, .. } => {
+                for a in args {
+                    stack.push((a, d + 1));
+                }
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (w, t) in branches {
+                    stack.push((w, d + 1));
+                    stack.push((t, d + 1));
+                }
+                if let Some(el) = else_expr {
+                    stack.push((el, d + 1));
+                }
+            }
+            Expr::Window { func, over } => {
+                stack.push((func, d + 1));
+                for p in &over.partition_by {
+                    stack.push((p, d + 1));
+                }
+                for o in &over.order_by {
+                    stack.push((&o.expr, d + 1));
+                }
+            }
+            Expr::GroupConcat(gc) => {
+                for ge in gc.expressions() {
+                    stack.push((ge, d + 1));
+                }
+            }
+            Expr::FilteredAgg { agg, filter } => {
+                stack.push((agg, d + 1));
+                stack.push((filter, d + 1));
+            }
+            _ => {}
+        }
+    }
+    (nodes, max_depth)
+}
+
+fn check_substituted_expr_budget(
+    root: &Expr,
+    consumer_qual: &str,
+    consumer_unaliased: &str,
+    col_stats: &HashMap<&str, (usize, usize)>,
+    in_subquery: bool,
+    total_nodes: &mut usize,
+) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((e, d)) = stack.pop() {
+        if d > MAX_INLINED_AST_DEPTH || *total_nodes > MAX_INLINED_AST_NODES {
+            return false;
+        }
+        match e {
+            Expr::Col(c) => {
+                let matches_consumer = match c.qualifier.as_deref() {
+                    Some(q) => {
+                        q == consumer_qual
+                            || (!consumer_unaliased.is_empty() && q == consumer_unaliased)
+                    }
+                    None => !in_subquery,
+                };
+                if matches_consumer && let Some(&(cn, cd)) = col_stats.get(c.name.as_str()) {
+                    *total_nodes = total_nodes.saturating_add(cn);
+                    if *total_nodes > MAX_INLINED_AST_NODES
+                        || d.saturating_add(cd) > MAX_INLINED_AST_DEPTH
+                    {
+                        return false;
+                    }
+                } else {
+                    *total_nodes = total_nodes.saturating_add(1);
+                }
+            }
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                stack.push((inner, d + 1));
+            }
+            Expr::Binary { left, right, .. } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                stack.push((left, d + 1));
+                stack.push((right, d + 1));
+            }
+            Expr::InList { expr, list, .. } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                stack.push((expr, d + 1));
+                for item in list {
+                    stack.push((item, d + 1));
+                }
+            }
+            Expr::FuncCall { args, .. } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                for a in args {
+                    stack.push((a, d + 1));
+                }
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                for (w, t) in branches {
+                    stack.push((w, d + 1));
+                    stack.push((t, d + 1));
+                }
+                if let Some(el) = else_expr {
+                    stack.push((el, d + 1));
+                }
+            }
+            Expr::Window { func, over } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                stack.push((func, d + 1));
+                for p in &over.partition_by {
+                    stack.push((p, d + 1));
+                }
+                for o in &over.order_by {
+                    stack.push((&o.expr, d + 1));
+                }
+            }
+            Expr::GroupConcat(gc) => {
+                *total_nodes = total_nodes.saturating_add(1);
+                for ge in gc.expressions() {
+                    stack.push((ge, d + 1));
+                }
+            }
+            Expr::FilteredAgg { agg, filter } => {
+                *total_nodes = total_nodes.saturating_add(1);
+                stack.push((agg, d + 1));
+                stack.push((filter, d + 1));
+            }
+            _ => {
+                *total_nodes = total_nodes.saturating_add(1);
+            }
+        }
+    }
+    *total_nodes <= MAX_INLINED_AST_NODES
+}
+
+fn can_inline_within_ast_budget(
+    consumer: &GetQuery,
+    cte_query: &GetQuery,
+    consumer_qual: &str,
+    consumer_unaliased: &str,
+    col_map: &[(String, Expr)],
+    in_subquery: bool,
+) -> bool {
+    let mut col_stats: HashMap<&str, (usize, usize)> = HashMap::with_capacity(col_map.len());
+    for (k, v) in col_map {
+        let stats = expr_ast_stats_capped(v, MAX_INLINED_AST_NODES, MAX_INLINED_AST_DEPTH);
+        if stats.0 > MAX_INLINED_AST_NODES || stats.1 > MAX_INLINED_AST_DEPTH {
+            return false;
+        }
+        col_stats.insert(k.as_str(), stats);
+    }
+    let mut total_nodes = 0usize;
+    if let Some(cf) = &cte_query.filter {
+        let (fnodes, fdepth) =
+            expr_ast_stats_capped(cf, MAX_INLINED_AST_NODES, MAX_INLINED_AST_DEPTH);
+        if fnodes > MAX_INLINED_AST_NODES || fdepth + 1 > MAX_INLINED_AST_DEPTH {
+            return false;
+        }
+        total_nodes = total_nodes.saturating_add(fnodes);
+    }
+    for item in &consumer.select {
+        if let SelectItem::Expr { expr, .. } = item
+            && !check_substituted_expr_budget(
+                expr,
+                consumer_qual,
+                consumer_unaliased,
+                &col_stats,
+                in_subquery,
+                &mut total_nodes,
+            )
+        {
+            return false;
+        }
+    }
+    for opt_e in [
+        consumer.filter.as_ref(),
+        consumer.having.as_ref(),
+        consumer.limit_expr.as_ref(),
+        consumer.offset_expr.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !check_substituted_expr_budget(
+            opt_e,
+            consumer_qual,
+            consumer_unaliased,
+            &col_stats,
+            in_subquery,
+            &mut total_nodes,
+        ) {
+            return false;
+        }
+    }
+    for g in &consumer.group_by {
+        if !check_substituted_expr_budget(
+            g,
+            consumer_qual,
+            consumer_unaliased,
+            &col_stats,
+            in_subquery,
+            &mut total_nodes,
+        ) {
+            return false;
+        }
+    }
+    for o in &consumer.order_by {
+        if !check_substituted_expr_budget(
+            &o.expr,
+            consumer_qual,
+            consumer_unaliased,
+            &col_stats,
+            in_subquery,
+            &mut total_nodes,
+        ) {
+            return false;
+        }
+    }
+    for j in &consumer.joins {
+        if !check_substituted_expr_budget(
+            &j.on,
+            consumer_qual,
+            consumer_unaliased,
+            &col_stats,
+            in_subquery,
+            &mut total_nodes,
+        ) {
+            return false;
+        }
+    }
+    total_nodes <= MAX_INLINED_AST_NODES
 }
 
 #[allow(clippy::too_many_lines)]

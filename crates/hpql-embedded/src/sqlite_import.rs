@@ -36,6 +36,7 @@ const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
 const MAX_BTREE_DEPTH: usize = 64;
 const MAX_OVERFLOW_HOPS: usize = 1_000_000;
+const MAX_SQLITE_RECORD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Options controlling [`Database::import_sqlite_native`].
 #[derive(Debug, Clone)]
@@ -90,6 +91,7 @@ struct SqliteFileReader {
     page_size: usize,
     usable_size: usize,
     page_count: u32,
+    max_payload_bytes: usize,
     text_encoding: TextEncoding,
 }
 
@@ -162,10 +164,12 @@ impl SqliteFileReader {
         let wal_path = std::path::PathBuf::from(wal_os);
         let mut wal_file = None;
         let mut wal_pages = HashMap::new();
+        let mut wal_len = 0u64;
         if let Ok(mut wf) = File::open(&wal_path)
             && let Ok(meta) = wf.metadata()
             && meta.len() >= 32
         {
+            wal_len = meta.len();
             let (pages, wal_db_pages) = load_wal_index(&mut wf, meta.len(), page_size)?;
             if !pages.is_empty() {
                 if wal_db_pages > 0 {
@@ -176,6 +180,13 @@ impl SqliteFileReader {
             }
         }
 
+        let max_from_pages = u64::from(page_count.max(1)).saturating_mul(usable_size as u64);
+        let max_from_files = file_len.saturating_add(wal_len);
+        let max_payload_bytes =
+            usize::try_from(max_from_pages.min(max_from_files).max(usable_size as u64))
+                .unwrap_or(MAX_SQLITE_RECORD_BYTES)
+                .min(MAX_SQLITE_RECORD_BYTES);
+
         // If page 1 was updated in WAL, re-check usable_size & encoding from WAL page 1.
         let mut reader = Self {
             db_file,
@@ -184,6 +195,7 @@ impl SqliteFileReader {
             page_size,
             usable_size,
             page_count,
+            max_payload_bytes,
             text_encoding,
         };
         if reader.wal_pages.contains_key(&1) {
@@ -237,6 +249,7 @@ impl SqliteFileReader {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble_payload<'a>(
         &mut self,
         page: &'a [u8],
@@ -245,7 +258,14 @@ impl SqliteFileReader {
         is_index_btree: bool,
         scratch: &'a mut Vec<u8>,
         overflow_page_buf: &mut [u8],
+        visited_overflow: &mut HashSet<u32>,
     ) -> Result<&'a [u8], HpqlError> {
+        if payload_len > self.max_payload_bytes {
+            return Err(HpqlError::Corrupt(format!(
+                "SQLite payload length ({payload_len}) exceeds database size ({})",
+                self.max_payload_bytes
+            )));
+        }
         let usable = self.usable_size;
         let max_local = if is_index_btree {
             ((usable - 12) * 64 / 255).saturating_sub(23)
@@ -283,7 +303,9 @@ impl SqliteFileReader {
         if scratch.capacity() > 256 * 1024 && payload_len.saturating_mul(4) < scratch.capacity() {
             scratch.shrink_to(payload_len.max(64 * 1024));
         }
-        scratch.reserve(payload_len);
+        // Cap initial upfront reservation so forged large `payload_len` headers never
+        // pre-allocate huge buffers before overflow pages are verified.
+        scratch.reserve(payload_len.min(64 * 1024));
         scratch.extend_from_slice(&page[payload_start..local_end]);
         let mut next_page = u32::from_be_bytes([
             page[local_end],
@@ -293,11 +315,18 @@ impl SqliteFileReader {
         ]);
         let per_overflow = usable - 4;
         let mut hops = 0usize;
+        visited_overflow.clear();
         while scratch.len() < payload_len {
+            hpql_core::budget::check_interrupt()?;
             if next_page == 0 || hops >= MAX_OVERFLOW_HOPS {
                 return Err(HpqlError::Corrupt(
                     "truncated or cyclic SQLite overflow chain".to_owned(),
                 ));
+            }
+            if !visited_overflow.insert(next_page) {
+                return Err(HpqlError::Corrupt(format!(
+                    "cyclic SQLite overflow chain at page {next_page}"
+                )));
             }
             hops += 1;
             self.read_page_into(next_page, overflow_page_buf)?;
@@ -324,11 +353,7 @@ impl SqliteFileReader {
         })
     }
 
-    fn walk_table_btree_raw<F>(
-        &mut self,
-        root_page: u32,
-        on_cell: &mut F,
-    ) -> Result<(), HpqlError>
+    fn walk_table_btree_raw<F>(&mut self, root_page: u32, on_cell: &mut F) -> Result<(), HpqlError>
     where
         F: FnMut(i64, &[u8], TextEncoding, &mut Vec<u64>) -> Result<(), HpqlError>,
     {
@@ -336,6 +361,8 @@ impl SqliteFileReader {
         let mut overflow_buf = vec![0u8; self.page_size];
         let mut serial_buf = Vec::with_capacity(32);
         let mut page_stack: Vec<Vec<u8>> = Vec::with_capacity(8);
+        let mut visited_pages: HashSet<u32> = HashSet::new();
+        let mut visited_overflow: HashSet<u32> = HashSet::new();
         self.walk_table_btree_inner(
             root_page,
             0,
@@ -343,6 +370,8 @@ impl SqliteFileReader {
             &mut payload_buf,
             &mut overflow_buf,
             &mut serial_buf,
+            &mut visited_pages,
+            &mut visited_overflow,
             on_cell,
         )
     }
@@ -356,15 +385,23 @@ impl SqliteFileReader {
         payload_buf: &mut Vec<u8>,
         overflow_buf: &mut [u8],
         serial_buf: &mut Vec<u64>,
+        visited_pages: &mut HashSet<u32>,
+        visited_overflow: &mut HashSet<u32>,
         on_cell: &mut F,
     ) -> Result<(), HpqlError>
     where
         F: FnMut(i64, &[u8], TextEncoding, &mut Vec<u64>) -> Result<(), HpqlError>,
     {
+        hpql_core::budget::check_interrupt()?;
         if depth > MAX_BTREE_DEPTH {
             return Err(HpqlError::Corrupt(
                 "SQLite table B-tree exceeded maximum depth".to_owned(),
             ));
+        }
+        if !visited_pages.insert(page_no) {
+            return Err(HpqlError::Corrupt(format!(
+                "cyclic SQLite table B-tree reference to page {page_no}"
+            )));
         }
         if page_stack.len() <= depth {
             page_stack.push(vec![0u8; self.page_size]);
@@ -398,6 +435,7 @@ impl SqliteFileReader {
                 ]);
                 let ptr_start = base + 12;
                 for idx in 0..cell_count {
+                    hpql_core::budget::check_interrupt()?;
                     let p_off = ptr_start + idx * 2;
                     let cell_off = usize::from(u16::from_be_bytes([
                         page_stack[depth][p_off],
@@ -421,6 +459,8 @@ impl SqliteFileReader {
                         payload_buf,
                         overflow_buf,
                         serial_buf,
+                        visited_pages,
+                        visited_overflow,
                         on_cell,
                     )?;
                 }
@@ -431,6 +471,8 @@ impl SqliteFileReader {
                     payload_buf,
                     overflow_buf,
                     serial_buf,
+                    visited_pages,
+                    visited_overflow,
                     on_cell,
                 )
             }
@@ -449,6 +491,10 @@ impl SqliteFileReader {
                 let page = std::mem::take(&mut page_stack[depth]);
                 let mut res = Ok(());
                 for idx in 0..cell_count {
+                    if let Err(e) = hpql_core::budget::check_interrupt() {
+                        res = Err(e);
+                        break;
+                    }
                     let p_off = ptr_start + idx * 2;
                     let cell_off = usize::from(u16::from_be_bytes([page[p_off], page[p_off + 1]]));
                     let Some(cell) = page.get(cell_off..) else {
@@ -484,6 +530,7 @@ impl SqliteFileReader {
                         false,
                         payload_buf,
                         overflow_buf,
+                        visited_overflow,
                     ) {
                         Ok(p) => p,
                         Err(e) => {
@@ -491,7 +538,8 @@ impl SqliteFileReader {
                             break;
                         }
                     };
-                    if let Err(e) = on_cell(rowid_u64.cast_signed(), payload, encoding, serial_buf) {
+                    if let Err(e) = on_cell(rowid_u64.cast_signed(), payload, encoding, serial_buf)
+                    {
                         res = Err(e);
                         break;
                     }
@@ -505,11 +553,7 @@ impl SqliteFileReader {
         }
     }
 
-    fn walk_index_btree_raw<F>(
-        &mut self,
-        root_page: u32,
-        on_cell: &mut F,
-    ) -> Result<(), HpqlError>
+    fn walk_index_btree_raw<F>(&mut self, root_page: u32, on_cell: &mut F) -> Result<(), HpqlError>
     where
         F: FnMut(&[u8], TextEncoding, &mut Vec<u64>) -> Result<(), HpqlError>,
     {
@@ -517,6 +561,8 @@ impl SqliteFileReader {
         let mut overflow_buf = vec![0u8; self.page_size];
         let mut serial_buf = Vec::with_capacity(32);
         let mut page_stack: Vec<Vec<u8>> = Vec::with_capacity(8);
+        let mut visited_pages: HashSet<u32> = HashSet::new();
+        let mut visited_overflow: HashSet<u32> = HashSet::new();
         self.walk_index_btree_inner(
             root_page,
             0,
@@ -524,6 +570,8 @@ impl SqliteFileReader {
             &mut payload_buf,
             &mut overflow_buf,
             &mut serial_buf,
+            &mut visited_pages,
+            &mut visited_overflow,
             on_cell,
         )
     }
@@ -537,15 +585,23 @@ impl SqliteFileReader {
         payload_buf: &mut Vec<u8>,
         overflow_buf: &mut [u8],
         serial_buf: &mut Vec<u64>,
+        visited_pages: &mut HashSet<u32>,
+        visited_overflow: &mut HashSet<u32>,
         on_cell: &mut F,
     ) -> Result<(), HpqlError>
     where
         F: FnMut(&[u8], TextEncoding, &mut Vec<u64>) -> Result<(), HpqlError>,
     {
+        hpql_core::budget::check_interrupt()?;
         if depth > MAX_BTREE_DEPTH {
             return Err(HpqlError::Corrupt(
                 "SQLite index B-tree exceeded maximum depth".to_owned(),
             ));
+        }
+        if !visited_pages.insert(page_no) {
+            return Err(HpqlError::Corrupt(format!(
+                "cyclic SQLite index B-tree reference to page {page_no}"
+            )));
         }
         if page_stack.len() <= depth {
             page_stack.push(vec![0u8; self.page_size]);
@@ -581,6 +637,7 @@ impl SqliteFileReader {
                 ]);
                 let ptr_start = base + 12;
                 for idx in 0..cell_count {
+                    hpql_core::budget::check_interrupt()?;
                     let p_off = ptr_start + idx * 2;
                     let cell_off = usize::from(u16::from_be_bytes([
                         page_stack[depth][p_off],
@@ -604,6 +661,8 @@ impl SqliteFileReader {
                         payload_buf,
                         overflow_buf,
                         serial_buf,
+                        visited_pages,
+                        visited_overflow,
                         on_cell,
                     )?;
                     let page = std::mem::take(&mut page_stack[depth]);
@@ -620,6 +679,7 @@ impl SqliteFileReader {
                             true,
                             payload_buf,
                             overflow_buf,
+                            visited_overflow,
                         )?;
                         on_cell(payload, encoding, serial_buf)
                     })();
@@ -633,6 +693,8 @@ impl SqliteFileReader {
                     payload_buf,
                     overflow_buf,
                     serial_buf,
+                    visited_pages,
+                    visited_overflow,
                     on_cell,
                 )
             }
@@ -647,6 +709,10 @@ impl SqliteFileReader {
                 let page = std::mem::take(&mut page_stack[depth]);
                 let mut res = Ok(());
                 for idx in 0..cell_count {
+                    if let Err(e) = hpql_core::budget::check_interrupt() {
+                        res = Err(e);
+                        break;
+                    }
                     let p_off = ptr_start + idx * 2;
                     let cell_off = usize::from(u16::from_be_bytes([page[p_off], page[p_off + 1]]));
                     let Some(cell) = page.get(cell_off..) else {
@@ -675,6 +741,7 @@ impl SqliteFileReader {
                         true,
                         payload_buf,
                         overflow_buf,
+                        visited_overflow,
                     ) {
                         Ok(p) => p,
                         Err(e) => {
@@ -757,7 +824,10 @@ fn load_wal_index(
     let mut pending: Vec<(u32, u64)> = Vec::new();
     let mut db_pages = 0u32;
 
-    while offset + frame_stride <= wal_len {
+    while let Some(next_off) = offset.checked_add(frame_stride)
+        && next_off <= wal_len
+    {
+        hpql_core::budget::check_interrupt()?;
         wal.read_exact(&mut frame_hdr)
             .map_err(|e| HpqlError::Storage(format!("WAL frame header read failed: {e}")))?;
         let page_no = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
@@ -788,7 +858,7 @@ fn load_wal_index(
             }
             db_pages = commit_pages;
         }
-        offset += frame_stride;
+        offset = next_off;
     }
     Ok((committed, db_pages))
 }
@@ -872,6 +942,23 @@ fn serial_type_body_len(st: u64) -> Result<usize, HpqlError> {
 }
 
 #[inline]
+fn take_body_slice<'a>(
+    payload: &'a [u8],
+    body_pos: &mut usize,
+    len: usize,
+    err_msg: &str,
+) -> Result<&'a [u8], HpqlError> {
+    let end = body_pos
+        .checked_add(len)
+        .ok_or_else(|| HpqlError::Corrupt("SQLite record body offset overflow".to_owned()))?;
+    let slice = payload
+        .get(*body_pos..end)
+        .ok_or_else(|| HpqlError::Corrupt(err_msg.to_owned()))?;
+    *body_pos = end;
+    Ok(slice)
+}
+
+#[inline]
 fn decode_serial_value(
     st: u64,
     payload: &[u8],
@@ -881,43 +968,27 @@ fn decode_serial_value(
     let val = match st {
         0 | 10 | 11 => Value::Null,
         1 => {
-            let b = *payload.get(*body_pos).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i8 in SQLite record".to_owned())
-            })?;
-            *body_pos += 1;
-            Value::I64(i64::from(b.cast_signed()))
+            let slice = take_body_slice(payload, body_pos, 1, "truncated i8 in SQLite record")?;
+            Value::I64(i64::from(slice[0].cast_signed()))
         }
         2 => {
-            let slice = payload.get(*body_pos..*body_pos + 2).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i16 in SQLite record".to_owned())
-            })?;
-            *body_pos += 2;
+            let slice = take_body_slice(payload, body_pos, 2, "truncated i16 in SQLite record")?;
             Value::I64(i64::from(i16::from_be_bytes([slice[0], slice[1]])))
         }
         3 => {
-            let slice = payload.get(*body_pos..*body_pos + 3).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i24 in SQLite record".to_owned())
-            })?;
-            *body_pos += 3;
-            let u =
-                (u32::from(slice[0]) << 16) | (u32::from(slice[1]) << 8) | u32::from(slice[2]);
+            let slice = take_body_slice(payload, body_pos, 3, "truncated i24 in SQLite record")?;
+            let u = (u32::from(slice[0]) << 16) | (u32::from(slice[1]) << 8) | u32::from(slice[2]);
             let signed = (u << 8).cast_signed() >> 8;
             Value::I64(i64::from(signed))
         }
         4 => {
-            let slice = payload.get(*body_pos..*body_pos + 4).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i32 in SQLite record".to_owned())
-            })?;
-            *body_pos += 4;
+            let slice = take_body_slice(payload, body_pos, 4, "truncated i32 in SQLite record")?;
             Value::I64(i64::from(i32::from_be_bytes([
                 slice[0], slice[1], slice[2], slice[3],
             ])))
         }
         5 => {
-            let slice = payload.get(*body_pos..*body_pos + 6).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i48 in SQLite record".to_owned())
-            })?;
-            *body_pos += 6;
+            let slice = take_body_slice(payload, body_pos, 6, "truncated i48 in SQLite record")?;
             let u = (u64::from(slice[0]) << 40)
                 | (u64::from(slice[1]) << 32)
                 | (u64::from(slice[2]) << 24)
@@ -928,19 +999,13 @@ fn decode_serial_value(
             Value::I64(signed)
         }
         6 => {
-            let slice = payload.get(*body_pos..*body_pos + 8).ok_or_else(|| {
-                HpqlError::Corrupt("truncated i64 in SQLite record".to_owned())
-            })?;
-            *body_pos += 8;
+            let slice = take_body_slice(payload, body_pos, 8, "truncated i64 in SQLite record")?;
             Value::I64(i64::from_be_bytes([
                 slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
             ]))
         }
         7 => {
-            let slice = payload.get(*body_pos..*body_pos + 8).ok_or_else(|| {
-                HpqlError::Corrupt("truncated f64 in SQLite record".to_owned())
-            })?;
-            *body_pos += 8;
+            let slice = take_body_slice(payload, body_pos, 8, "truncated f64 in SQLite record")?;
             Value::F64(f64::from_be_bytes([
                 slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
             ]))
@@ -950,19 +1015,13 @@ fn decode_serial_value(
         n if n >= 12 && n % 2 == 0 => {
             let len = usize::try_from((n - 12) / 2)
                 .map_err(|_| HpqlError::Corrupt("SQLite blob length overflow".to_owned()))?;
-            let slice = payload.get(*body_pos..*body_pos + len).ok_or_else(|| {
-                HpqlError::Corrupt("truncated blob in SQLite record".to_owned())
-            })?;
-            *body_pos += len;
+            let slice = take_body_slice(payload, body_pos, len, "truncated blob in SQLite record")?;
             Value::Bytes(slice.to_vec())
         }
         n => {
             let len = usize::try_from((n - 13) / 2)
                 .map_err(|_| HpqlError::Corrupt("SQLite text length overflow".to_owned()))?;
-            let slice = payload.get(*body_pos..*body_pos + len).ok_or_else(|| {
-                HpqlError::Corrupt("truncated text in SQLite record".to_owned())
-            })?;
-            *body_pos += len;
+            let slice = take_body_slice(payload, body_pos, len, "truncated text in SQLite record")?;
             Value::Str(decode_text(slice, encoding)?)
         }
     };
@@ -980,6 +1039,7 @@ fn parse_record_header(payload: &[u8], serial_buf: &mut Vec<u64>) -> Result<usiz
     }
     serial_buf.clear();
     while hdr_pos < hdr_len {
+        hpql_core::budget::check_interrupt()?;
         let (st, n) = read_varint(&payload[hdr_pos..hdr_len])?;
         serial_buf.push(st);
         hdr_pos += n;
@@ -995,6 +1055,7 @@ fn decode_record(
     let mut body_pos = parse_record_header(payload, serial_buf)?;
     let mut values = Vec::with_capacity(serial_buf.len());
     for &st in serial_buf.iter() {
+        hpql_core::budget::check_interrupt()?;
         values.push(decode_serial_value(st, payload, &mut body_pos, encoding)?);
     }
     Ok(values)
@@ -1272,6 +1333,7 @@ impl Database {
         sqlite_path: impl AsRef<Path>,
         options: &SqliteImportOptions,
     ) -> Result<SqliteImportStats, HpqlError> {
+        hpql_core::budget::check_interrupt_now()?;
         let start = Instant::now();
         let flush_bytes = options.flush_bytes.max(1024 * 1024);
         let batch_rows = options.batch_rows.max(128);
@@ -1362,10 +1424,12 @@ impl Database {
         //    `ALTER TABLE RENAME` or forward-declared SQLite schemas).
         let mut pending_tables: Vec<&MasterEntry> = physical_tables.iter().collect();
         while !pending_tables.is_empty() {
+            hpql_core::budget::check_interrupt_now()?;
             let mut next_pending = Vec::new();
             let mut made_progress = false;
             let mut last_err: Option<HpqlError> = None;
             for tbl in pending_tables {
+                hpql_core::budget::check_interrupt_now()?;
                 match self.execute_sql(&tbl.sql, &empty_params) {
                     Ok(_) => {
                         table_count += 1;
@@ -1384,6 +1448,7 @@ impl Database {
             pending_tables = next_pending;
         }
         for idx in &indexes {
+            hpql_core::budget::check_interrupt_now()?;
             if vtab_names.contains(&idx.tbl_name) || is_shadow_table(&idx.tbl_name, &vtab_names) {
                 continue;
             }
@@ -1391,6 +1456,7 @@ impl Database {
             index_count += 1;
         }
         for vtab in &virtual_tables {
+            hpql_core::budget::check_interrupt_now()?;
             self.execute_sql(&vtab.sql, &empty_params)?;
             table_count += 1;
         }
@@ -1414,6 +1480,7 @@ impl Database {
         loader.set_auto_compact_on_finish(false);
 
         for tbl_entry in &physical_tables {
+            hpql_core::budget::check_interrupt_now()?;
             if tbl_entry.rootpage == 0 {
                 continue;
             }
@@ -1438,7 +1505,8 @@ impl Database {
                         let mut filled_count = 0usize;
                         for (rec_idx, &st) in serial_buf.iter().enumerate() {
                             if let Some(&col_idx) = col_map.get(rec_idx) {
-                                let val = decode_serial_value(st, payload, &mut body_pos, encoding)?;
+                                let val =
+                                    decode_serial_value(st, payload, &mut body_pos, encoding)?;
                                 out[col_idx] =
                                     coerce_sqlite_import_value(val, &tbl_def.columns[col_idx]);
                                 filled_count += 1;
@@ -1474,13 +1542,8 @@ impl Database {
                 reader.walk_table_btree_raw(
                     tbl_entry.rootpage,
                     &mut |cell_rowid, payload, encoding, serial_buf| {
-                        let out = layout.decode_direct(
-                            cell_rowid,
-                            payload,
-                            encoding,
-                            serial_buf,
-                            &tbl_def,
-                        )?;
+                        let out = layout
+                            .decode_direct(cell_rowid, payload, encoding, serial_buf, &tbl_def)?;
                         batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&out));
                         batch.push(out);
                         total_rows += 1;
@@ -1509,6 +1572,7 @@ impl Database {
         // 4. Populate readable FTS5 virtual tables (standalone via `<vtab>_content`, external
         //    content via backing physical table; skip contentless `content = ''`).
         for vtab in &virtual_tables {
+            hpql_core::budget::check_interrupt_now()?;
             if !vtab.sql.to_ascii_lowercase().contains("fts5") {
                 continue;
             }
@@ -1539,17 +1603,23 @@ impl Database {
                         .skip(1) // col 0 is `rowid`
                         .map(|c| backing_def.columns.iter().position(|bc| bc.name == c.name))
                         .collect();
+                    let fts_src_rec_slots: Vec<Option<usize>> = fts_src_indices
+                        .iter()
+                        .map(|src_col_opt| {
+                            src_col_opt.and_then(|src_col| {
+                                backing_layout
+                                    .record_col_map
+                                    .iter()
+                                    .position(|&ci| ci == src_col)
+                            })
+                        })
+                        .collect();
                     // Build record-slot projection masks so non-FTS columns (e.g. large JSON/blobs)
                     // are skipped directly in O(1) without ever decoding or allocating Values!
                     let num_rec_slots = backing_layout.record_col_map.len();
                     let mut rec_slot_to_fts: Vec<Option<usize>> = vec![None; num_rec_slots];
-                    for (fts_pos, src_col_opt) in fts_src_indices.iter().enumerate() {
-                        if let Some(src_col) = *src_col_opt
-                            && let Some(rec_slot) = backing_layout
-                                .record_col_map
-                                .iter()
-                                .position(|&ci| ci == src_col)
-                        {
+                    for (fts_pos, rec_slot_opt) in fts_src_rec_slots.iter().enumerate() {
+                        if let Some(rec_slot) = *rec_slot_opt {
                             rec_slot_to_fts[rec_slot] = Some(fts_pos + 1);
                         }
                     }
@@ -1573,9 +1643,7 @@ impl Database {
                                 if target_fts.is_none() && !is_rowid_slot {
                                     let len = serial_type_body_len(st)?;
                                     body_pos = body_pos.checked_add(len).ok_or_else(|| {
-                                        HpqlError::Corrupt(
-                                            "SQLite record skip overflow".to_owned(),
-                                        )
+                                        HpqlError::Corrupt("SQLite record skip overflow".to_owned())
                                     })?;
                                     continue;
                                 }
@@ -1597,10 +1665,8 @@ impl Database {
                                     } else {
                                         val
                                     };
-                                    fts_row[fts_col] = coerce_sqlite_import_value(
-                                        val,
-                                        &vtab_def.columns[fts_col],
-                                    );
+                                    fts_row[fts_col] =
+                                        coerce_sqlite_import_value(val, &vtab_def.columns[fts_col]);
                                 }
                             }
                             // Backfill defaults / synthetic rowid if backing record had fewer cols.
@@ -1615,10 +1681,7 @@ impl Database {
                                             &vtab_def.columns[fts_col],
                                         );
                                     } else if matches!(fts_row[fts_col], Value::Null)
-                                        && let Some(rec_slot) = backing_layout
-                                            .record_col_map
-                                            .iter()
-                                            .position(|&ci| ci == src_col)
+                                        && let Some(rec_slot) = fts_src_rec_slots[fts_pos]
                                         && rec_slot >= serial_buf.len()
                                         && !matches!(backing_layout.defaults[src_col], Value::Null)
                                     {
@@ -1674,15 +1737,14 @@ impl Database {
                                 if ci == 0 || ci >= expected_cols {
                                     let len = serial_type_body_len(st)?;
                                     body_pos = body_pos.checked_add(len).ok_or_else(|| {
-                                        HpqlError::Corrupt(
-                                            "SQLite record skip overflow".to_owned(),
-                                        )
+                                        HpqlError::Corrupt("SQLite record skip overflow".to_owned())
                                     })?;
                                     continue;
                                 }
                                 let val =
                                     decode_serial_value(st, payload, &mut body_pos, encoding)?;
-                                fts_row[ci] = coerce_sqlite_import_value(val, &vtab_def.columns[ci]);
+                                fts_row[ci] =
+                                    coerce_sqlite_import_value(val, &vtab_def.columns[ci]);
                             }
                             batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&fts_row));
                             batch.push(fts_row);
@@ -1718,6 +1780,7 @@ impl Database {
         // 5. Create triggers AFTER bulk load so triggers do not fire on migrated rows
         //    and all physical + virtual tables already exist.
         for trg in &triggers {
+            hpql_core::budget::check_interrupt_now()?;
             self.execute_sql(&trg.sql, &empty_params)?;
             trigger_count += 1;
         }
@@ -1725,6 +1788,7 @@ impl Database {
         // 6. Restore durability; when `options.compact` is enabled, fold all bulk segments and
         //    post-load triggers into one clean segment in a single pass; when `false`, flush
         //    without auto-compacting and sync durably.
+        hpql_core::budget::check_interrupt_now()?;
         dur_guard.restore()?;
         if options.compact {
             let _ = self.compact()?;

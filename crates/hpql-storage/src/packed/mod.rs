@@ -643,11 +643,7 @@ impl KWayIndexHeap {
     fn is_better(&self, a: usize, b: usize, sources: &[KWaySource<'_>]) -> bool {
         let ka = sources[a].current_key().unwrap_or(&[]);
         let kb = sources[b].current_key().unwrap_or(&[]);
-        let ord = if self.reverse {
-            kb.cmp(ka)
-        } else {
-            ka.cmp(kb)
-        };
+        let ord = if self.reverse { kb.cmp(ka) } else { ka.cmp(kb) };
         match ord {
             std::cmp::Ordering::Less => true,
             std::cmp::Ordering::Greater => false,
@@ -751,9 +747,7 @@ impl KWaySource<'_> {
     #[inline]
     fn current_val(&self) -> Option<&[u8]> {
         match self {
-            Self::SegForward { cursor, .. } => {
-                cursor.as_deref().and_then(BlockStreamCursor::val)
-            }
+            Self::SegForward { cursor, .. } => cursor.as_deref().and_then(BlockStreamCursor::val),
             Self::SegReverse { entries, .. } | Self::MemReverse { entries } => {
                 entries.last().and_then(|(_, v)| v.as_deref())
             }
@@ -1853,6 +1847,19 @@ impl PackedInner {
             })?;
             unseal_block(sealed, handle.offset, self.cipher.as_ref())
         } else {
+            let file_len = store
+                .len()
+                .map_err(|e| HpqlError::Storage(format!("block stat failed: {e}")))?;
+            let end = handle
+                .offset
+                .checked_add(u64::from(handle.len))
+                .ok_or_else(|| HpqlError::Corrupt("block offset overflow".into()))?;
+            if len > MAX_RECORD_DECOMPRESSED_BYTES || end > file_len {
+                return Err(HpqlError::Corrupt(format!(
+                    "block span {}+{} exceeds file length {file_len}",
+                    handle.offset, handle.len
+                )));
+            }
             let mut sealed = vec![0u8; len];
             store
                 .read_exact_at(handle.offset, &mut sealed)
@@ -2194,29 +2201,30 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            let apply_tbl =
-                |tbl: &VersionedTable, merged: &mut BTreeMap<Vec<u8>, Vec<u8>>| -> Result<(), HpqlError> {
-                    let iter = tbl.range::<[u8], _>((
-                        std::ops::Bound::Included(prefix),
-                        std::ops::Bound::Unbounded,
-                    ));
-                    for (k, versions) in iter {
-                        if !k.starts_with(prefix) {
-                            break;
+            let apply_tbl = |tbl: &VersionedTable,
+                             merged: &mut BTreeMap<Vec<u8>, Vec<u8>>|
+             -> Result<(), HpqlError> {
+                let iter = tbl.range::<[u8], _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ));
+                for (k, versions) in iter {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    match versions.get_at(view.read_seq) {
+                        BlockHit::Missing => {}
+                        BlockHit::Value(val) => {
+                            charge(32 + k.len() + val.len(), 1)?;
+                            merged.insert(k.to_vec(), val.to_vec());
                         }
-                        match versions.get_at(view.read_seq) {
-                            BlockHit::Missing => {}
-                            BlockHit::Value(val) => {
-                                charge(32 + k.len() + val.len(), 1)?;
-                                merged.insert(k.to_vec(), val.to_vec());
-                            }
-                            BlockHit::Tombstone => {
-                                merged.remove(k.as_ref());
-                            }
+                        BlockHit::Tombstone => {
+                            merged.remove(k.as_ref());
                         }
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
             for fm in &guard.frozen_mems {
                 if fm.flush_gen > view.flush_gen
                     && let Some(tbl) = fm.mem.get(table)
@@ -2437,12 +2445,7 @@ impl PackedInner {
                     .state
                     .read()
                     .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-                guard.mem_get_owned(
-                    ctx.data_table,
-                    key,
-                    ctx.view.read_seq,
-                    ctx.view.flush_gen,
-                )
+                guard.mem_get_owned(ctx.data_table, key, ctx.view.read_seq, ctx.view.flush_gen)
             };
             match hit {
                 OwnedBlockHit::Missing => {}
@@ -2611,6 +2614,7 @@ impl PackedInner {
             let mut scratch: Option<ReusableBlockCursor> = None;
             if scan.reverse {
                 for bi in (0..n).rev() {
+                    hpql_core::budget::check_interrupt()?;
                     if pred.eval_cols(zonemaps.block_cols(bi)) == ZoneMapVerdict::AlwaysFalse {
                         stats.blocks_skipped += 1;
                         continue;
@@ -2623,6 +2627,7 @@ impl PackedInner {
                         &mut scratch,
                         |block| {
                             let _ = block.visit_prefix_rev(&[], &mut |k, v| {
+                                charge(0, 1)?;
                                 if let Some(val) = v
                                     && !visitor(k, val)?
                                 {
@@ -2640,6 +2645,7 @@ impl PackedInner {
                 }
             } else {
                 for bi in 0..n {
+                    hpql_core::budget::check_interrupt()?;
                     if pred.eval_cols(zonemaps.block_cols(bi)) == ZoneMapVerdict::AlwaysFalse {
                         stats.blocks_skipped += 1;
                         continue;
@@ -2652,6 +2658,7 @@ impl PackedInner {
                         &mut scratch,
                         |block| {
                             let _ = block.visit_prefix(&[], &mut |k, v| {
+                                charge(0, 1)?;
                                 if let Some(val) = v
                                     && !visitor(k, val)?
                                 {
@@ -2702,6 +2709,7 @@ impl PackedInner {
             let mut scratch: Option<ReusableBlockCursor> = None;
             let mut tmp_zm = BlockZoneMap::unprunable();
             for bi in order {
+                hpql_core::budget::check_interrupt()?;
                 let cols = zonemaps.block_cols(bi);
                 if pred.is_some_and(|p| p.eval_cols(cols) == ZoneMapVerdict::AlwaysFalse) {
                     stats.blocks_skipped += 1;
@@ -2720,6 +2728,7 @@ impl PackedInner {
                     &mut scratch,
                     |block| {
                         let _ = block.visit_prefix(&[], &mut |k, v| {
+                            charge(0, 1)?;
                             if let Some(val) = v
                                 && !visitor(k, val)?
                             {
@@ -2884,9 +2893,8 @@ impl PackedInner {
                                         let Some(val) = v else {
                                             return Ok(true);
                                         };
-                                        let keep = self.emit_walk_row(
-                                            &mut ctx, is_index, k, val, visitor,
-                                        )?;
+                                        let keep = self
+                                            .emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
                                         if !keep {
                                             stopped = true;
                                         }
@@ -3245,7 +3253,8 @@ impl PackedInner {
                                             return Ok(false);
                                         }
                                     } else if let Some(val) = v
-                                        && !self.emit_walk_row(&mut ctx, is_index, k, val, visitor)?
+                                        && !self
+                                            .emit_walk_row(&mut ctx, is_index, k, val, visitor)?
                                     {
                                         stopped = true;
                                         return Ok(false);
@@ -3312,8 +3321,7 @@ impl PackedInner {
                             &mut scratch,
                             |block| {
                                 block.visit_range(scan.start_key, scan.end_key, &mut |k, v| {
-                                    while mi < mem_entries.len()
-                                        && mem_entries[mi].0.as_slice() < k
+                                    while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k
                                     {
                                         if let Some(mv) = &mem_entries[mi].1
                                             && !self.emit_walk_row(
@@ -3348,9 +3356,8 @@ impl PackedInner {
                                         return Ok(keep);
                                     }
                                     if let Some(val) = v {
-                                        let keep = self.emit_walk_row(
-                                            &mut ctx, is_index, k, val, visitor,
-                                        )?;
+                                        let keep = self
+                                            .emit_walk_row(&mut ctx, is_index, k, val, visitor)?;
                                         if !keep {
                                             stopped = true;
                                         }
@@ -3479,6 +3486,7 @@ impl PackedInner {
         if matching.is_empty() {
             if reverse {
                 for (k, v) in mem_entries.iter().rev() {
+                    hpql_core::budget::check_interrupt()?;
                     if let Some(mv) = v
                         && !visitor(k, mv)?
                     {
@@ -3487,6 +3495,7 @@ impl PackedInner {
                 }
             } else {
                 for (k, v) in &mem_entries {
+                    hpql_core::budget::check_interrupt()?;
                     if let Some(mv) = v
                         && !visitor(k, mv)?
                     {
@@ -3602,8 +3611,7 @@ impl PackedInner {
                         |block| {
                             let mut on_entry =
                                 |k: &[u8], v: Option<&[u8]>| -> Result<bool, HpqlError> {
-                                    while mi < mem_entries.len()
-                                        && mem_entries[mi].0.as_slice() < k
+                                    while mi < mem_entries.len() && mem_entries[mi].0.as_slice() < k
                                     {
                                         if let Some(mv) = &mem_entries[mi].1
                                             && !visitor(&mem_entries[mi].0, mv)?
@@ -3864,6 +3872,7 @@ impl PackedInner {
                     if reverse {
                         let mut mi = mem_entries.len();
                         for bi in (start..end).rev() {
+                            hpql_core::budget::check_interrupt()?;
                             let mut stopped = false;
                             let cont = self.with_scan_block_view(
                                 view,
@@ -3872,6 +3881,7 @@ impl PackedInner {
                                 &mut scratch,
                                 |block| {
                                     block.visit_prefix_rev(prefix, &mut |k, v| {
+                                        charge(0, 1)?;
                                         while mi > 0 && mem_entries[mi - 1].0.as_slice() > k {
                                             mi -= 1;
                                             if let Some(mv) = &mem_entries[mi].1
@@ -3908,6 +3918,7 @@ impl PackedInner {
                         }
                         while mi > 0 {
                             mi -= 1;
+                            charge(0, 1)?;
                             if let Some(mv) = &mem_entries[mi].1
                                 && !visitor(&mem_entries[mi].0, mv)?
                             {
@@ -3916,6 +3927,7 @@ impl PackedInner {
                         }
                     } else if mem_entries.is_empty() {
                         for bi in start..end {
+                            hpql_core::budget::check_interrupt()?;
                             let mut stopped = false;
                             let cont = self.with_scan_block_view(
                                 view,
@@ -3924,10 +3936,10 @@ impl PackedInner {
                                 &mut scratch,
                                 |block| {
                                     block.visit_prefix(prefix, &mut |k, v| {
+                                        charge(0, 1)?;
                                         let Some(val) = v else {
                                             return Ok(true);
                                         };
-                                        charge(0, 1)?;
                                         let keep = visitor(k, val)?;
                                         if !keep {
                                             stopped = true;
@@ -3943,6 +3955,7 @@ impl PackedInner {
                     } else {
                         let mut mi = 0usize;
                         for bi in start..end {
+                            hpql_core::budget::check_interrupt()?;
                             let mut stopped = false;
                             let cont = self.with_scan_block_view(
                                 view,
@@ -3951,9 +3964,11 @@ impl PackedInner {
                                 &mut scratch,
                                 |block| {
                                     block.visit_prefix(prefix, &mut |k, v| {
+                                        charge(0, 1)?;
                                         while mi < mem_entries.len()
                                             && mem_entries[mi].0.as_slice() < k
                                         {
+                                            charge(0, 1)?;
                                             if let Some(mv) = &mem_entries[mi].1
                                                 && !visitor(&mem_entries[mi].0, mv)?
                                             {
@@ -3977,7 +3992,6 @@ impl PackedInner {
                                             return Ok(keep);
                                         }
                                         if let Some(val) = v {
-                                            charge(0, 1)?;
                                             let keep = visitor(k, val)?;
                                             if !keep {
                                                 stopped = true;
@@ -3996,6 +4010,7 @@ impl PackedInner {
                             }
                         }
                         while mi < mem_entries.len() {
+                            charge(0, 1)?;
                             if let Some(mv) = &mem_entries[mi].1
                                 && !visitor(&mem_entries[mi].0, mv)?
                             {
@@ -4006,6 +4021,7 @@ impl PackedInner {
                     }
                 } else if reverse {
                     for (k, v) in mem_entries.iter().rev() {
+                        charge(0, 1)?;
                         if let Some(mv) = v
                             && !visitor(k, mv)?
                         {
@@ -4014,6 +4030,7 @@ impl PackedInner {
                     }
                 } else {
                     for (k, v) in &mem_entries {
+                        charge(0, 1)?;
                         if let Some(mv) = v
                             && !visitor(k, mv)?
                         {
@@ -4031,7 +4048,13 @@ impl PackedInner {
                 .state
                 .read()
                 .map_err(|_| HpqlError::Storage("packed state lock poisoned".into()))?;
-            Self::collect_mem_prefix_from_state(&guard, view.read_seq, view.flush_gen, table, prefix)
+            Self::collect_mem_prefix_from_state(
+                &guard,
+                view.read_seq,
+                view.flush_gen,
+                table,
+                prefix,
+            )
         };
         self.kway_stream_entries(
             view,
@@ -4085,9 +4108,11 @@ impl PackedInner {
             if let Some(tbl) = seg_tbl {
                 let (start, end) = tbl.block_range_for_prefix(prefix);
                 for bi in start..end {
+                    hpql_core::budget::check_interrupt()?;
                     let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                     let mut found = false;
                     let cont = block.visit_prefix(prefix, &mut |k, v| {
+                        hpql_core::budget::check_interrupt()?;
                         if v.is_some() {
                             let hidden = deleted_in_mem.as_ref().is_some_and(|dels| {
                                 dels.binary_search_by(|d| d.as_slice().cmp(k)).is_ok()
@@ -4137,9 +4162,11 @@ impl PackedInner {
                 }
                 let (start, end) = tbl.block_range_for_prefix(prefix);
                 for bi in start..end {
+                    hpql_core::budget::check_interrupt()?;
                     let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                     let mut found = false;
                     let cont = block.visit_prefix(prefix, &mut |_, v| {
+                        hpql_core::budget::check_interrupt()?;
                         if v.is_some() {
                             found = true;
                             return Ok(false);
@@ -4179,14 +4206,15 @@ impl PackedInner {
             let mut count = 0_u64;
             let (start, end) = tbl.block_range_for_prefix(prefix);
             for bi in start..end {
+                hpql_core::budget::check_interrupt()?;
                 let block = self.load_block(&view.store, view.file_epoch, tbl.block_ref(bi))?;
                 let (blk_count, keep_going) = block.count_prefix(prefix)?;
                 count += blk_count;
+                charge(0, usize::try_from(blk_count).unwrap_or(usize::MAX).max(1))?;
                 if !keep_going {
                     break;
                 }
             }
-            charge(0, usize::try_from(count).unwrap_or(usize::MAX).max(1))?;
             return Ok(count);
         }
         let mut count = 0_u64;
@@ -4300,7 +4328,7 @@ impl PackedInner {
         let err = || HpqlError::Corrupt("corrupt WAL frame".into());
         let (count, rest) = decode_varint(input).ok_or_else(err)?;
         input = rest;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(count.min(input.len() / 3));
         for _ in 0..count {
             let (tlen, rest) = decode_varint(input).ok_or_else(err)?;
             if rest.len() < tlen {
@@ -4927,8 +4955,7 @@ impl PackedInner {
         for (table, staged) in changes {
             let count = staged.merged_len();
             if count > 0 {
-                est_payload = est_payload
-                    .saturating_add(table.len() + 16 + staged.approx_bytes());
+                est_payload = est_payload.saturating_add(table.len() + 16 + staged.approx_bytes());
                 grouped.push((table, staged, count));
             }
         }
@@ -4959,7 +4986,8 @@ impl PackedInner {
         if let Some(c) = self.cipher.as_ref() {
             let mut raw_ops = Vec::with_capacity(est_payload);
             Self::encode_wal_staged_into(&grouped, &mut raw_ops);
-            let sealed_len_usize = hpql_crypto::NONCE_LEN + 1 + raw_ops.len() + hpql_crypto::TAG_LEN;
+            let sealed_len_usize =
+                hpql_crypto::NONCE_LEN + 1 + raw_ops.len() + hpql_crypto::TAG_LEN;
             let sealed_len = u32::try_from(sealed_len_usize)
                 .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
             let needed = 16 + sealed_len_usize;
@@ -4993,26 +5021,26 @@ impl PackedInner {
 
         let frame_len = wal_buf.len() as u64;
         self.ensure_wal_preallocated_locked(&store, wal_offset.saturating_add(frame_len))?;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        let write_err = store.write_all_at(wal_offset, wal_buf);
-        wal_buf.clear();
-        if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
-            wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
-        }
-        if let Err(e) = write_err {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
-        }
-        if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "WAL sync failed after write: {e}"
-            )));
-        }
-
         let should_flush = {
+            let _suppress = hpql_core::budget::suppress_interrupts();
+            let write_err = store.write_all_at(wal_offset, wal_buf);
+            wal_buf.clear();
+            if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
+                wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
+            }
+            if let Err(e) = write_err {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+            }
+            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "WAL sync failed after write: {e}"
+                )));
+            }
+
             let mut guard = self
                 .state
                 .write()
@@ -5090,7 +5118,8 @@ impl PackedInner {
         if let Some(c) = self.cipher.as_ref() {
             let mut raw_ops = Vec::with_capacity(ops.len() * 64 + 8);
             Self::encode_wal_ops_into(&ops, &mut raw_ops);
-            let sealed_len_usize = hpql_crypto::NONCE_LEN + 1 + raw_ops.len() + hpql_crypto::TAG_LEN;
+            let sealed_len_usize =
+                hpql_crypto::NONCE_LEN + 1 + raw_ops.len() + hpql_crypto::TAG_LEN;
             let sealed_len = u32::try_from(sealed_len_usize)
                 .map_err(|_| HpqlError::Storage("WAL frame exceeds 4 GiB".into()))?;
             let needed = 16 + sealed_len_usize;
@@ -5128,26 +5157,26 @@ impl PackedInner {
 
         let frame_len = wal_buf.len() as u64;
         self.ensure_wal_preallocated_locked(&store, wal_offset.saturating_add(frame_len))?;
-        let _suppress = hpql_core::budget::suppress_interrupts();
-        let write_err = store.write_all_at(wal_offset, wal_buf);
-        wal_buf.clear();
-        if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
-            wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
-        }
-        if let Err(e) = write_err {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
-        }
-        if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
-            && let Err(e) = store.sync_data()
-        {
-            self.writer_failed.store(true, Ordering::Release);
-            return Err(HpqlError::CommitOutcomeUnknown(format!(
-                "WAL sync failed after write: {e}"
-            )));
-        }
-
         let should_flush = {
+            let _suppress = hpql_core::budget::suppress_interrupts();
+            let write_err = store.write_all_at(wal_offset, wal_buf);
+            wal_buf.clear();
+            if wal_buf.capacity() > MAX_RETAINED_WAL_BUF_CAP {
+                wal_buf.shrink_to(MAX_RETAINED_WAL_BUF_CAP);
+            }
+            if let Err(e) = write_err {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::Storage(format!("WAL write failed: {e}")));
+            }
+            if Durability::from_u8(self.durability.load(Ordering::Acquire)) == Durability::Full
+                && let Err(e) = store.sync_data()
+            {
+                self.writer_failed.store(true, Ordering::Release);
+                return Err(HpqlError::CommitOutcomeUnknown(format!(
+                    "WAL sync failed after write: {e}"
+                )));
+            }
+
             let mut guard = self
                 .state
                 .write()
@@ -6222,7 +6251,8 @@ impl PackedStorage {
                     "truncated packed database header or superblock".into(),
                 ));
             }
-            let (is_encrypted_file, new_db_id, mut features) = Self::read_packed_header(&new_store)?;
+            let (is_encrypted_file, new_db_id, mut features) =
+                Self::read_packed_header(&new_store)?;
             if is_encrypted_file != self.inner.cipher.is_some() {
                 return Err(HpqlError::Storage(
                     "database encryption mode changed; reopen required".into(),
@@ -6247,10 +6277,7 @@ impl PackedStorage {
                 Ok(v) => v,
                 Err(first_err) => {
                     let (enc2, db_id2, features2) = Self::read_packed_header(&new_store)?;
-                    if enc2 == is_encrypted_file
-                        && db_id2 == new_db_id
-                        && features2 != features
-                    {
+                    if enc2 == is_encrypted_file && db_id2 == new_db_id && features2 != features {
                         features2.validate_open(self.inner.read_only)?;
                         features = features2;
                         let file_len2 = new_store.len().map_err(|e| {
@@ -6461,9 +6488,9 @@ impl PackedStorage {
                 {
                     features2.validate_open(self.inner.read_only)?;
                     disk_features = features2;
-                    let file_len2 = cur_store.len().map_err(|e| {
-                        HpqlError::Storage(format!("failed to stat database: {e}"))
-                    })?;
+                    let file_len2 = cur_store
+                        .len()
+                        .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
                     Self::load_active_superblock_and_manifest(
                         &cur_store,
                         &cur_db_id,
@@ -6889,6 +6916,7 @@ impl PackedStorage {
             }
         }
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let write_guard = self
             .inner
             .write_mu
@@ -7323,6 +7351,7 @@ impl PackedStorage {
         run_auto_compact: bool,
     ) -> Result<(), HpqlError> {
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let write_guard = self
             .inner
             .write_mu
@@ -7521,6 +7550,7 @@ impl PackedStorage {
             }
         }
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let Some(path) = self.inner.path.as_deref() else {
             return Ok(CompactOutcome::Skipped);
         };
@@ -7804,6 +7834,7 @@ impl PackedStorage {
                     for (_, tbl) in &tbl_segs {
                         live_count = live_count.saturating_add(tbl.live_count);
                         for bi in 0..tbl.num_blocks() {
+                            hpql_core::budget::check_interrupt()?;
                             if bi == 0 && !prev_seg_last.is_empty() {
                                 let sep = shortest_separator(prev_seg_last, tbl.first_key_0());
                                 key_builder.push(sep);
@@ -7815,7 +7846,22 @@ impl PackedStorage {
                             }
 
                             let handle = tbl.block_ref(bi);
-                            read_buf.resize(handle.len as usize, 0);
+                            let block_len = handle.len as usize;
+                            let old_file_len = compact_old_store.len().map_err(|e| {
+                                HpqlError::Storage(format!("compact stat failed: {e}"))
+                            })?;
+                            if block_len > MAX_RECORD_DECOMPRESSED_BYTES
+                                || handle
+                                    .offset
+                                    .checked_add(u64::from(handle.len))
+                                    .is_none_or(|end| end > old_file_len)
+                            {
+                                return Err(HpqlError::Corrupt(format!(
+                                    "compact block span {}+{} exceeds file length {old_file_len}",
+                                    handle.offset, handle.len
+                                )));
+                            }
+                            read_buf.resize(block_len, 0);
                             compact_old_store
                                 .read_exact_at(handle.offset, &mut read_buf)
                                 .map_err(|e| {
@@ -7961,8 +8007,13 @@ impl PackedStorage {
             for (seg_idx, tbl) in &tbl_segs {
                 est_live =
                     est_live.saturating_add(usize::try_from(tbl.live_count).unwrap_or(usize::MAX));
-                let c =
-                    CompactCursor::from_segment(&compact_inner, &compact_old_store, tbl, *seg_idx, 0)?;
+                let c = CompactCursor::from_segment(
+                    &compact_inner,
+                    &compact_old_store,
+                    tbl,
+                    *seg_idx,
+                    0,
+                )?;
                 if c.peek_key().is_some() {
                     sources.push(c);
                 }
@@ -8453,8 +8504,8 @@ impl PackedStorage {
             guard.features = final_features;
             guard.file_epoch = guard.file_epoch.wrapping_add(1);
             guard.segments = Arc::new(next_segments);
-            let (all_empty, has_frozen) = guard
-                .clear_mem_preserving_active(self.inner.active_views.load(Ordering::Acquire));
+            let (all_empty, has_frozen) =
+                guard.clear_mem_preserving_active(self.inner.active_views.load(Ordering::Acquire));
             guard.active_slot = next_slot;
             guard.generation = next_gen;
             guard.next_seg_id = next_seg_id;
@@ -8575,13 +8626,7 @@ impl PackedStorage {
             wal_start: DATA_START_OFFSET,
             commit_seq: 0,
         };
-        let sb_sealed = seal_superblock(
-            &sb,
-            &db_id,
-            0,
-            HeaderFeatures::ZERO,
-            sb_cipher.as_ref(),
-        )?;
+        let sb_sealed = seal_superblock(&sb, &db_id, 0, HeaderFeatures::ZERO, sb_cipher.as_ref())?;
         let slot_a = usize::try_from(SLOT_A_OFFSET).unwrap_or(4096);
         prefix[slot_a..slot_a + sb_sealed.len()].copy_from_slice(&sb_sealed);
 
@@ -8696,13 +8741,8 @@ impl PackedStorage {
         file_len: u64,
         reuse: &[Arc<Segment>],
     ) -> Result<(u8, Superblock, Vec<Arc<Segment>>), HpqlError> {
-        let candidates = Self::read_superblock_candidates(
-            store,
-            db_id,
-            is_encrypted_file,
-            features,
-            sb_cipher,
-        )?;
+        let candidates =
+            Self::read_superblock_candidates(store, db_id, is_encrypted_file, features, sb_cipher)?;
         let has_fallback = candidates.len() > 1;
         let mut first_err: Option<HpqlError> = None;
 
@@ -8759,7 +8799,21 @@ impl PackedStorage {
         if sb.manifest_len == 0 {
             return Ok(Vec::new());
         }
-        let mut m_sealed = vec![0u8; sb.manifest_len as usize];
+        let file_len = store
+            .len()
+            .map_err(|e| HpqlError::Storage(format!("failed to stat manifest: {e}")))?;
+        let m_len = sb.manifest_len as usize;
+        let m_end = sb
+            .manifest_offset
+            .checked_add(u64::from(sb.manifest_len))
+            .ok_or_else(|| HpqlError::Corrupt("manifest offset overflow".into()))?;
+        if m_len > MAX_RECORD_DECOMPRESSED_BYTES || m_end > file_len {
+            return Err(HpqlError::Corrupt(format!(
+                "manifest span {}+{} exceeds file length {file_len}",
+                sb.manifest_offset, sb.manifest_len
+            )));
+        }
+        let mut m_sealed = vec![0u8; m_len];
         store
             .read_exact_at(sb.manifest_offset, &mut m_sealed)
             .map_err(|e| HpqlError::Storage(format!("failed to read manifest: {e}")))?;
@@ -8817,6 +8871,11 @@ impl PackedStorage {
         let mut pos = start;
         let mut buf = vec![0u8; CHUNK + OVERLAP];
         let mut payload_buf: Vec<u8> = Vec::new();
+        let max_verify_bytes = file_len
+            .saturating_sub(start)
+            .saturating_mul(4)
+            .max(4 * 1024 * 1024);
+        let mut verified_bytes = 0u64;
         while pos + 16 <= file_len {
             let to_read =
                 usize::try_from((file_len - pos).min(buf.len() as u64)).unwrap_or(buf.len());
@@ -8847,7 +8906,16 @@ impl PackedStorage {
                     let frame_end = frame_off
                         .saturating_add(16)
                         .saturating_add(sealed_len as u64);
-                    if sealed_len > 0 && frame_end <= file_len && frame_seq > min_seq {
+                    if sealed_len > 0
+                        && sealed_len <= MAX_RECORD_DECOMPRESSED_BYTES
+                        && frame_end <= file_len
+                        && frame_seq > min_seq
+                    {
+                        if verified_bytes.saturating_add(sealed_len as u64) > max_verify_bytes {
+                            // Fail closed: crafted corrupt tail cannot force O(N^2) WAL verification.
+                            return true;
+                        }
+                        verified_bytes = verified_bytes.saturating_add(sealed_len as u64);
                         payload_buf.resize(sealed_len, 0);
                         if store
                             .read_exact_at(frame_off + 16, &mut payload_buf)
@@ -8892,26 +8960,21 @@ impl PackedStorage {
                 if &fhdr[0..3] == b"HPW" {
                     let sealed_len =
                         u32::from_le_bytes([fhdr[4], fhdr[5], fhdr[6], fhdr[7]]) as usize;
-                    let frame_seq =
-                        u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
+                    let frame_seq = u64::from_le_bytes(fhdr[8..16].try_into().unwrap_or([0; 8]));
                     let expected_seq = commit_seq.checked_add(1);
                     let frame_end = cursor.saturating_add(16).saturating_add(sealed_len as u64);
                     if sealed_len > 0 && frame_end <= file_len && expected_seq == Some(frame_seq) {
                         sealed_buf.resize(sealed_len, 0);
-                        let payload_authenticated = store
-                            .read_exact_at(cursor + 16, &mut sealed_buf)
-                            .is_ok()
-                            && !matches!(
-                                unseal_raw_classified(&sealed_buf, cursor + 16, cipher),
-                                Err(UnsealRawError::Integrity(_))
-                            );
+                        let payload_authenticated =
+                            store.read_exact_at(cursor + 16, &mut sealed_buf).is_ok()
+                                && !matches!(
+                                    unseal_raw_classified(&sealed_buf, cursor + 16, cipher),
+                                    Err(UnsealRawError::Integrity(_))
+                                );
                         if payload_authenticated || fhdr[3].is_ascii_alphanumeric() {
                             return Err(HpqlError::Storage(format!(
                                 "unsupported WAL frame format `{}{}{}{}` at offset {cursor}; upgrade HPQL before opening",
-                                fhdr[0] as char,
-                                fhdr[1] as char,
-                                fhdr[2] as char,
-                                fhdr[3] as char,
+                                fhdr[0] as char, fhdr[1] as char, fhdr[2] as char, fhdr[3] as char,
                             )));
                         }
                     }
@@ -9114,9 +9177,9 @@ impl PackedStorage {
                 if enc2 == is_encrypted_file && db_id2 == db_id && features2 != features {
                     features2.validate_open(read_only)?;
                     features = features2;
-                    let file_len2 = store.len().map_err(|e| {
-                        HpqlError::Storage(format!("failed to stat database: {e}"))
-                    })?;
+                    let file_len2 = store
+                        .len()
+                        .map_err(|e| HpqlError::Storage(format!("failed to stat database: {e}")))?;
                     Self::load_active_superblock_and_manifest(
                         &store,
                         &db_id,
@@ -9587,21 +9650,21 @@ impl<'a> StreamingRawRecordWriter<'a> {
         if write_pos == start_offset {
             buf[1..5].copy_from_slice(&crc_bytes);
             if !buf.is_empty() {
-                store
-                    .write_all_at(write_pos, &buf)
-                    .map_err(|e| HpqlError::Storage(format!("streaming metadata write failed: {e}")))?;
-                write_pos = write_pos
-                    .checked_add(buf.len() as u64)
-                    .ok_or_else(|| HpqlError::Storage("streaming metadata offset overflow".into()))?;
+                store.write_all_at(write_pos, &buf).map_err(|e| {
+                    HpqlError::Storage(format!("streaming metadata write failed: {e}"))
+                })?;
+                write_pos = write_pos.checked_add(buf.len() as u64).ok_or_else(|| {
+                    HpqlError::Storage("streaming metadata offset overflow".into())
+                })?;
             }
         } else {
             if !buf.is_empty() {
-                store
-                    .write_all_at(write_pos, &buf)
-                    .map_err(|e| HpqlError::Storage(format!("streaming metadata write failed: {e}")))?;
-                write_pos = write_pos
-                    .checked_add(buf.len() as u64)
-                    .ok_or_else(|| HpqlError::Storage("streaming metadata offset overflow".into()))?;
+                store.write_all_at(write_pos, &buf).map_err(|e| {
+                    HpqlError::Storage(format!("streaming metadata write failed: {e}"))
+                })?;
+                write_pos = write_pos.checked_add(buf.len() as u64).ok_or_else(|| {
+                    HpqlError::Storage("streaming metadata offset overflow".into())
+                })?;
             }
             store
                 .write_all_at(start_offset + 1, &crc_bytes)
@@ -9821,8 +9884,12 @@ fn splice_and_write_compacted_zonemaps_with_threshold(
             // Drop previous blob BEFORE allocating the next so at most 1 segment blob is resident.
             *cached = None;
             let blob = old_segs[seg_idx]
-                .load_raw_zonemaps_blob(|off, len| read_unsealed_record(old_store, cipher, off, len))?
-                .ok_or_else(|| HpqlError::Corrupt("missing expected segment zone-map blob".into()))?;
+                .load_raw_zonemaps_blob(|off, len| {
+                    read_unsealed_record(old_store, cipher, off, len)
+                })?
+                .ok_or_else(|| {
+                    HpqlError::Corrupt("missing expected segment zone-map blob".into())
+                })?;
             *cached = Some((seg_idx, blob));
         }
         Ok(cached.as_ref().expect("cached blob populated").1.as_slice())
@@ -9858,9 +9925,8 @@ fn splice_and_write_compacted_zonemaps_with_threshold(
         if !old_segs[seg_idx].has_zonemaps() {
             continue;
         }
-        let Some(blob) = old_segs[seg_idx].load_raw_zonemaps_blob(|off, len| {
-            read_unsealed_record(old_store, cipher, off, len)
-        })?
+        let Some(blob) = old_segs[seg_idx]
+            .load_raw_zonemaps_blob(|off, len| read_unsealed_record(old_store, cipher, off, len))?
         else {
             continue;
         };
@@ -9998,9 +10064,10 @@ fn splice_and_write_compacted_zonemaps_with_threshold(
                             cipher,
                             seg_idx,
                         )?;
-                        let slice = extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(
-                            || HpqlError::Corrupt("missing table zone-map slice".into()),
-                        )?;
+                        let slice =
+                            extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(|| {
+                                HpqlError::Corrupt("missing table zone-map slice".into())
+                            })?;
                         let (_, body) = decode_varint(slice).ok_or_else(|| {
                             HpqlError::Corrupt("corrupt table zone-map block count".into())
                         })?;
@@ -10049,9 +10116,10 @@ fn splice_and_write_compacted_zonemaps_with_threshold(
                             cipher,
                             seg_idx,
                         )?;
-                        let slice = extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(
-                            || HpqlError::Corrupt("missing table zone-map slice".into()),
-                        )?;
+                        let slice =
+                            extract_single_table_zonemaps_raw(blob, &name)?.ok_or_else(|| {
+                                HpqlError::Corrupt("missing table zone-map slice".into())
+                            })?;
                         let (_, body) = decode_varint(slice).ok_or_else(|| {
                             HpqlError::Corrupt("corrupt table zone-map block count".into())
                         })?;
@@ -10217,6 +10285,32 @@ fn seal_raw_uncompressed(
     }
 }
 
+const MAX_RECORD_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+fn decompress_lz4_record_bounded(body: &[u8], label: &str) -> Result<Vec<u8>, UnsealRawError> {
+    if body.len() < 4 {
+        return Err(UnsealRawError::Integrity(HpqlError::Corrupt(format!(
+            "truncated {label} record header"
+        ))));
+    }
+    let expected_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    if expected_len > MAX_RECORD_DECOMPRESSED_BYTES
+        || expected_len > body.len().saturating_mul(256).saturating_add(1024)
+    {
+        return Err(UnsealRawError::Integrity(HpqlError::Corrupt(format!(
+            "{label} declared decompressed size {expected_len} exceeds bounds"
+        ))));
+    }
+    let mut out = vec![0u8; expected_len];
+    let n = lz4_flex::block::decompress_into(&body[4..], &mut out).map_err(|e| {
+        UnsealRawError::Integrity(HpqlError::Corrupt(format!(
+            "{label} decompression failed: {e}"
+        )))
+    })?;
+    out.truncate(n);
+    Ok(out)
+}
+
 enum UnsealRawError {
     Integrity(HpqlError),
     UnsupportedFormat(HpqlError),
@@ -10242,20 +10336,10 @@ fn unseal_raw_classified<'a>(
             )));
         }
         return if (flag & 0x02) != 0 {
-            let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
-                UnsealRawError::Integrity(HpqlError::Corrupt(format!(
-                    "LZ4 shuffle decompression failed: {e}"
-                )))
-            })?;
+            let shuffled = decompress_lz4_record_bounded(body, "LZ4 shuffle")?;
             Ok(Cow::Owned(codec::byte_unshuffle_4(&shuffled)))
         } else if (flag & 0x01) != 0 {
-            lz4_flex::decompress_size_prepended(body)
-                .map(Cow::Owned)
-                .map_err(|e| {
-                    UnsealRawError::Integrity(HpqlError::Corrupt(format!(
-                        "LZ4 decompression failed: {e}"
-                    )))
-                })
+            decompress_lz4_record_bounded(body, "LZ4").map(Cow::Owned)
         } else {
             decrypted.remove(0);
             Ok(Cow::Owned(decrypted))
@@ -10287,20 +10371,10 @@ fn unseal_raw_classified<'a>(
         )));
     }
     if (flag & 0x02) != 0 {
-        let shuffled = lz4_flex::decompress_size_prepended(body).map_err(|e| {
-            UnsealRawError::Integrity(HpqlError::Corrupt(format!(
-                "LZ4 shuffle decompression failed: {e}"
-            )))
-        })?;
+        let shuffled = decompress_lz4_record_bounded(body, "LZ4 shuffle")?;
         Ok(Cow::Owned(codec::byte_unshuffle_4(&shuffled)))
     } else if (flag & 0x01) != 0 {
-        lz4_flex::decompress_size_prepended(body)
-            .map(Cow::Owned)
-            .map_err(|e| {
-                UnsealRawError::Integrity(HpqlError::Corrupt(format!(
-                    "LZ4 decompression failed: {e}"
-                )))
-            })
+        decompress_lz4_record_bounded(body, "LZ4").map(Cow::Owned)
     } else {
         Ok(Cow::Borrowed(body))
     }
@@ -10614,6 +10688,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let write_guard = self
             .inner
             .write_mu
@@ -10642,6 +10717,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let write_guard = self
             .inner
             .write_mu
@@ -10663,6 +10739,7 @@ impl StorageEngine for PackedStorage {
             return Ok(());
         }
         self.require_writable()?;
+        hpql_core::budget::check_interrupt_now()?;
         let write_guard = self
             .inner
             .write_mu
@@ -11639,13 +11716,7 @@ mod tests {
                 wal_start: new_end,
                 commit_seq: cur_seq,
             };
-            let sb_sealed = seal_superblock(
-                &sb,
-                &db_id,
-                next_slot,
-                HeaderFeatures::ZERO,
-                None,
-            )?;
+            let sb_sealed = seal_superblock(&sb, &db_id, next_slot, HeaderFeatures::ZERO, None)?;
             bs.write_all_at(slot_offset(next_slot), &sb_sealed)?;
         }
 
@@ -12150,13 +12221,7 @@ mod tests {
                 wal_start: new_end,
                 commit_seq: cur_seq,
             };
-            let sb_sealed = seal_superblock(
-                &sb,
-                &db_id,
-                next_slot,
-                HeaderFeatures::ZERO,
-                None,
-            )?;
+            let sb_sealed = seal_superblock(&sb, &db_id, next_slot, HeaderFeatures::ZERO, None)?;
             bs.write_all_at(slot_offset(next_slot), &sb_sealed)?;
         }
 
@@ -12760,7 +12825,10 @@ mod tests {
         // Verify streaming wrote FLAG_RAW (0x00) and decoded bytes match compressed path identically.
         let mut first_byte = [0u8; 1];
         dst_stream.read_exact_at(s_off, &mut first_byte)?;
-        assert_eq!(first_byte[0], 0x00, "streaming metadata must write FLAG_RAW");
+        assert_eq!(
+            first_byte[0], 0x00,
+            "streaming metadata must write FLAG_RAW"
+        );
         let raw_stream = read_unsealed_record(&dst_stream, None, s_off, s_len)?;
         let raw_comp = read_unsealed_record(&dst_comp, None, c_off, c_len)?;
         assert_eq!(raw_stream, raw_comp);
@@ -13335,17 +13403,16 @@ mod tests {
         // Inside RowCache hit callback for key 0, probe 32 sibling keys (guaranteed to miss
         // and call `RowCache::insert` on all 4 shards, including key 0's own shard!).
         let mut inner_hits = 0usize;
-        let cached_hit =
-            store.get_with("db:default:tbl:t", &0_u32.to_be_bytes(), &mut |raw| {
-                assert_eq!(raw, b"mem_val");
-                for j in 1..8_u32 {
-                    if store.get_with("db:default:tbl:t", &j.to_be_bytes(), &mut |_| Ok(()))? {
-                        inner_hits += 1;
-                    }
+        let cached_hit = store.get_with("db:default:tbl:t", &0_u32.to_be_bytes(), &mut |raw| {
+            assert_eq!(raw, b"mem_val");
+            for j in 1..8_u32 {
+                if store.get_with("db:default:tbl:t", &j.to_be_bytes(), &mut |_| Ok(()))? {
+                    inner_hits += 1;
                 }
-                store.put("db:default:tbl:t", &101_u32.to_be_bytes(), b"after_cache")?;
-                Ok(())
-            })?;
+            }
+            store.put("db:default:tbl:t", &101_u32.to_be_bytes(), b"after_cache")?;
+            Ok(())
+        })?;
         assert!(cached_hit);
         assert_eq!(inner_hits, 7);
         assert_eq!(
@@ -13368,7 +13435,10 @@ mod tests {
 
         // Open an MVCC snapshot BEFORE flush/compaction.
         let snap = store.begin_transaction()?;
-        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
+        assert_eq!(
+            snap.get("db:default:tbl:t", b"k1")?,
+            Some(b"v1_orig".to_vec())
+        );
 
         // Mutate and flush to segment while `snap` is still active!
         store.put("db:default:tbl:t", b"k1", b"v1_updated")?;
@@ -13377,8 +13447,14 @@ mod tests {
         store.flush()?;
 
         // Snapshot MUST still see pre-flush MVCC values via every ReadView method!
-        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
-        assert_eq!(snap.get("db:default:tbl:t", b"k2")?, Some(b"v2_orig".to_vec()));
+        assert_eq!(
+            snap.get("db:default:tbl:t", b"k1")?,
+            Some(b"v1_orig".to_vec())
+        );
+        assert_eq!(
+            snap.get("db:default:tbl:t", b"k2")?,
+            Some(b"v2_orig".to_vec())
+        );
         assert_eq!(snap.get("db:default:tbl:t", b"k3")?, None);
         assert_eq!(snap.row_count("db:default:tbl:t")?, 2);
         let scanned = snap.scan_prefix("db:default:tbl:t", b"k")?;
@@ -13393,8 +13469,14 @@ mod tests {
         // Now also run full online `compact_in_place` while `snap` is STILL open!
         store.put("db:default:tbl:t", b"k1", b"v1_compacted")?;
         let _ = store.compact_in_place()?;
-        assert_eq!(snap.get("db:default:tbl:t", b"k1")?, Some(b"v1_orig".to_vec()));
-        assert_eq!(snap.get("db:default:tbl:t", b"k2")?, Some(b"v2_orig".to_vec()));
+        assert_eq!(
+            snap.get("db:default:tbl:t", b"k1")?,
+            Some(b"v1_orig".to_vec())
+        );
+        assert_eq!(
+            snap.get("db:default:tbl:t", b"k2")?,
+            Some(b"v2_orig".to_vec())
+        );
         assert_eq!(snap.get("db:default:tbl:t", b"k3")?, None);
 
         // Fresh reader sees latest committed values cleanly.
@@ -13403,7 +13485,10 @@ mod tests {
             Some(b"v1_compacted".to_vec())
         );
         assert_eq!(store.get("db:default:tbl:t", b"k2")?, None);
-        assert_eq!(store.get("db:default:tbl:t", b"k3")?, Some(b"v3_new".to_vec()));
+        assert_eq!(
+            store.get("db:default:tbl:t", b"k3")?,
+            Some(b"v3_new".to_vec())
+        );
 
         // Dropping the last active snapshot immediately reaps frozen memtables.
         drop(snap);
@@ -13412,5 +13497,60 @@ mod tests {
             "frozen_mems should be reclaimed once active_views drops to 0"
         );
         Ok(())
+    }
+
+    #[test]
+    fn packed_decompression_bombs_and_overflows_rejected() {
+        // 1. Crafted CRC32C-valid unencrypted LZ4 (0x01) and shuffle-LZ4 (0x02) records
+        // declaring 4 GiB uncompressed size in only 10 bytes!
+        for flag in [0x01u8, 0x02u8] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&u32::MAX.to_le_bytes()); // 4 GiB declared size
+            body.extend_from_slice(&[0u8; 6]);
+            let offset = 4096u64;
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&[flag]);
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&body);
+            let crc = hasher.finalize();
+            let mut sealed = Vec::with_capacity(5 + body.len());
+            sealed.push(flag);
+            sealed.extend_from_slice(&crc.to_le_bytes());
+            sealed.extend_from_slice(&body);
+
+            let err_raw =
+                unseal_raw(&sealed, offset, None).expect_err("unseal_raw must reject 4 GiB bomb");
+            assert!(matches!(err_raw, HpqlError::Corrupt(_)), "{err_raw}");
+
+            let err_blk = block::unseal_block(&sealed, offset, None)
+                .expect_err("unseal_block must reject 4 GiB bomb");
+            assert!(matches!(err_blk, HpqlError::Corrupt(_)), "{err_blk}");
+        }
+
+        // 2. BlockData entry with `unshared = usize::MAX` and `vtag = 2` (`vlen = 1`) must NOT
+        // panic on `unshared + vlen` arithmetic overflow!
+        let mut raw_blk = Vec::new();
+        raw_blk.push(0x00); // shared = 0
+        // unshared = u64::MAX varint (10 bytes: 9x 0xFF, 0x01)
+        raw_blk.extend_from_slice(&[0xFF; 9]);
+        raw_blk.push(0x01);
+        raw_blk.push(0x02); // vtag = 2 -> vlen = 1 -> unshared + vlen wraps to 0 if unchecked!
+        raw_blk.extend_from_slice(&0u32.to_le_bytes()); // restart[0] = 0
+        raw_blk.extend_from_slice(&1u32.to_le_bytes()); // num_restarts = 1
+        let parsed = block::BlockData::parse(raw_blk).expect("block framing valid");
+        let err_get = parsed
+            .get(b"k")
+            .expect_err("must cleanly reject unshared+vlen overflow");
+        assert!(matches!(err_get, HpqlError::Corrupt(_)), "{err_get}");
+        let err_scan = parsed
+            .visit_prefix(b"", &mut |_, _| Ok(true))
+            .expect_err("must cleanly reject unshared+vlen overflow in scan");
+        assert!(matches!(err_scan, HpqlError::Corrupt(_)), "{err_scan}");
+
+        // 3. Untrusted varint counts in WAL ops, zone maps, and manifests must NOT OOM!
+        let huge_varint: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00];
+        assert!(PackedInner::decode_wal_ops(&huge_varint).is_err());
+        assert!(zonemap::decode_flat_table_zonemaps(&huge_varint).is_err());
+        assert!(segment::index_segment_zonemaps(&huge_varint).is_err());
     }
 }

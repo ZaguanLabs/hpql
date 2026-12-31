@@ -203,7 +203,8 @@ impl CompactStr {
         let len = self.len as usize;
         let mut buf = Vec::with_capacity(len);
         self.copy_into(arena, &mut buf);
-        String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 
@@ -306,7 +307,18 @@ impl StringArena {
     }
 }
 
-/// Fast non-cryptographic 64-bit hash (FNV-1a + `SplitMix64` finalizer) respecting
+/// Per-process random 64-bit hash seed defeating offline `HashDoS` collision construction.
+#[inline]
+fn process_hash_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        hpql_crypto::fill_random(&mut bytes);
+        u64::from_le_bytes(bytes) | 1
+    })
+}
+
+/// Fast per-process-seeded 64-bit hash (FNV-1a + `SplitMix64` finalizer) respecting
 /// [`crate::opt::force_hash_zero`] for deterministic collision testing.
 #[inline]
 #[must_use]
@@ -314,7 +326,8 @@ pub(crate) fn hash_bytes_salted(bytes: &[u8]) -> u64 {
     if crate::opt::force_hash_zero() {
         return 0;
     }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let seed = process_hash_seed();
+    let mut h: u64 = (0xcbf2_9ce4_8422_2325 ^ seed) ^ (bytes.len() as u64);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let word = u64::from_le_bytes([
@@ -328,10 +341,11 @@ pub(crate) fn hash_bytes_salted(bytes: &[u8]) -> u64 {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    mix_hash64(h)
+    mix_hash64(h ^ seed)
 }
 
-/// Fast 64-bit integer hash (`SplitMix64`) respecting [`crate::opt::force_hash_zero`].
+/// Fast per-process-seeded 64-bit integer hash (`SplitMix64`) respecting
+/// [`crate::opt::force_hash_zero`].
 #[allow(dead_code)]
 #[inline]
 #[must_use]
@@ -339,7 +353,7 @@ pub(crate) fn hash_u64_salted(x: u64) -> u64 {
     if crate::opt::force_hash_zero() {
         return 0;
     }
-    mix_hash64(x)
+    mix_hash64(x ^ process_hash_seed())
 }
 
 #[inline]

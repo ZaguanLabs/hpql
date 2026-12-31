@@ -352,7 +352,8 @@ impl KeyIndex {
             };
         }
         let err = || HpqlError::Corrupt("corrupt packed key index stream".into());
-        let mut restarts = Vec::with_capacity(num_blocks.div_ceil(KEY_INDEX_STRIDE));
+        let mut restarts =
+            Vec::with_capacity(num_blocks.min(data.len()).div_ceil(KEY_INDEX_STRIDE));
         let mut pos = 0usize;
         let mut prev_len = 0usize;
         for bi in 0..num_blocks {
@@ -1577,7 +1578,9 @@ pub(crate) fn build_segment_streaming(
                     if build_bloom_now {
                         let nm = Arc::clone(&name_arc);
                         let ent = Arc::clone(&entries_arc);
-                        jobs.push(Box::new(move || WaveOut::Bloom(build_table_bloom(&nm, &ent))));
+                        jobs.push(Box::new(move || {
+                            WaveOut::Bloom(build_table_bloom(&nm, &ent))
+                        }));
                     }
                     for &(start, end, chunk_bytes) in wave {
                         let nm = Arc::clone(&name_arc);
@@ -1625,6 +1628,7 @@ pub(crate) fn build_segment_streaming(
             }
 
             for (blocks, live, tomb) in wave_chunks {
+                hpql_core::budget::check_interrupt()?;
                 live_count += live;
                 has_tombstones |= tomb;
                 if want_zm && blocks.zonemaps.len() == blocks.len() {
@@ -1771,6 +1775,7 @@ pub(crate) fn build_segment_direct_flat(
                                prev_last_key: &mut Vec<u8>|
          -> Result<(), HpqlError> {
             let (first, raw) = builder.finish_borrow();
+            hpql_core::budget::check_interrupt()?;
             let sep = shortest_separator(prev_last_key, first);
             key_builder.push(sep);
             if let Some(zb) = zm_builder.as_mut() {
@@ -2017,7 +2022,7 @@ fn decode_segment_tables_v2(
     let err = || HpqlError::Corrupt("corrupt packed database segment metadata".into());
     let (tbl_count, rest) = decode_varint(input).ok_or_else(err)?;
     input = rest;
-    let mut tables = HashMap::with_capacity(tbl_count);
+    let mut tables = HashMap::with_capacity(tbl_count.min(input.len() / 16));
     for _ in 0..tbl_count {
         let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
         if rest.len() < name_len {
@@ -2047,7 +2052,7 @@ fn decode_segment_tables_v2(
             let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
             let base = u64::from_le_bytes(*base_bytes);
             rest = r;
-            let mut end_rel = Vec::with_capacity(blk_count);
+            let mut end_rel = Vec::with_capacity(blk_count.min(rest.len()));
             let mut acc = 0u32;
             for _ in 0..blk_count {
                 let (blen, r) = decode_varint(rest).ok_or_else(err)?;
@@ -2064,8 +2069,9 @@ fn decode_segment_tables_v2(
             let (base_bytes, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
             let base = u64::from_le_bytes(*base_bytes);
             rest = r;
-            let mut lens = Vec::with_capacity(blk_count);
-            let mut checkpoints = Vec::with_capacity(blk_count.div_ceil(CONTIG64_STRIDE));
+            let safe_cap = blk_count.min(rest.len());
+            let mut lens = Vec::with_capacity(safe_cap);
+            let mut checkpoints = Vec::with_capacity(safe_cap.div_ceil(CONTIG64_STRIDE));
             let mut acc = 0u64;
             for bi in 0..blk_count {
                 let (blen, r) = decode_varint(rest).ok_or_else(err)?;
@@ -2084,8 +2090,9 @@ fn decode_segment_tables_v2(
                 lens: lens.into_boxed_slice(),
             }
         } else if dir_kind == 0x00 {
-            let mut offsets = Vec::with_capacity(blk_count);
-            let mut lens = Vec::with_capacity(blk_count);
+            let safe_cap = blk_count.min(rest.len() / 12);
+            let mut offsets = Vec::with_capacity(safe_cap);
+            let mut lens = Vec::with_capacity(safe_cap);
             for _ in 0..blk_count {
                 let (ob, r) = rest.split_first_chunk::<8>().ok_or_else(err)?;
                 let (lb, r) = r.split_first_chunk::<4>().ok_or_else(err)?;
@@ -2189,7 +2196,7 @@ pub(crate) fn index_segment_zonemaps(input: &[u8]) -> Result<HashMap<&str, &[u8]
     if let Some(mut rest) = input.strip_prefix(ZONEMAP_BLOCK_V2_MAGIC) {
         let (zm_count, r) = decode_varint(rest).ok_or_else(err)?;
         rest = r;
-        let mut out = HashMap::with_capacity(zm_count);
+        let mut out = HashMap::with_capacity(zm_count.min(rest.len() / 2));
         for _ in 0..zm_count {
             let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
             if r.len() < name_len {
@@ -2212,7 +2219,7 @@ pub(crate) fn index_segment_zonemaps(input: &[u8]) -> Result<HashMap<&str, &[u8]
     }
 
     let (zm_count, mut rest) = decode_varint(input).ok_or_else(err)?;
-    let mut out = HashMap::with_capacity(zm_count);
+    let mut out = HashMap::with_capacity(zm_count.min(rest.len() / 2));
     for _ in 0..zm_count {
         let (name_len, r) = decode_varint(rest).ok_or_else(err)?;
         if r.len() < name_len {
@@ -2499,7 +2506,7 @@ fn decode_manifest_v3(
             .map(|s| ((s.id, s.footer_offset, s.footer_len), s))
             .collect()
     };
-    let mut segments = Vec::with_capacity(seg_count);
+    let mut segments = Vec::with_capacity(seg_count.min(input.len() / 20));
     for _ in 0..seg_count {
         let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
         let (off_bytes, rest) = rest.split_first_chunk::<8>().ok_or_else(err)?;
@@ -2532,7 +2539,7 @@ fn decode_manifest_v2(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
     let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
     let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
     input = rest;
-    let mut segments = Vec::with_capacity(seg_count);
+    let mut segments = Vec::with_capacity(seg_count.min(input.len() / 8));
     for _ in 0..seg_count {
         let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
         let id = u64::from_le_bytes(*id_bytes);
@@ -2551,13 +2558,13 @@ fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
     let err = || HpqlError::Corrupt("corrupt packed database manifest".into());
     let (seg_count, rest) = decode_varint(input).ok_or_else(err)?;
     input = rest;
-    let mut segments = Vec::with_capacity(seg_count);
+    let mut segments = Vec::with_capacity(seg_count.min(input.len() / 8));
     for _ in 0..seg_count {
         let (id_bytes, rest) = input.split_first_chunk::<8>().ok_or_else(err)?;
         let id = u64::from_le_bytes(*id_bytes);
         let (tbl_count, rest) = decode_varint(rest).ok_or_else(err)?;
         input = rest;
-        let mut tables = HashMap::with_capacity(tbl_count);
+        let mut tables = HashMap::with_capacity(tbl_count.min(input.len() / 16));
         for _ in 0..tbl_count {
             let (name_len, rest) = decode_varint(input).ok_or_else(err)?;
             if rest.len() < name_len {
@@ -2576,10 +2583,11 @@ fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
             }
             let (table_last_key, mut rest) = rest.split_at(lk_len);
 
-            let mut key_builder = KeyIndexBuilder::with_capacity(blk_count);
+            let safe_blk_cap = blk_count.min(rest.len() / 12);
+            let mut key_builder = KeyIndexBuilder::with_capacity(safe_blk_cap);
             let mut base_off = 0u64;
             let mut expected_off = 0u64;
-            let mut end_rel: Vec<u32> = Vec::with_capacity(blk_count);
+            let mut end_rel: Vec<u32> = Vec::with_capacity(safe_blk_cap);
             let mut sparse_offsets: Vec<u64> = Vec::new();
             let mut sparse_lens: Vec<u32> = Vec::new();
             let mut is_contiguous = true;
@@ -2611,8 +2619,8 @@ fn decode_manifest_v1(mut input: &[u8]) -> Result<Vec<std::sync::Arc<Segment>>, 
                         expected_off = off + u64::from(blen);
                     } else {
                         is_contiguous = false;
-                        sparse_offsets.reserve(blk_count);
-                        sparse_lens.reserve(blk_count);
+                        sparse_offsets.reserve(safe_blk_cap);
+                        sparse_lens.reserve(safe_blk_cap);
                         let mut prev = 0u32;
                         for &er in &end_rel {
                             sparse_offsets.push(base_off + u64::from(prev));

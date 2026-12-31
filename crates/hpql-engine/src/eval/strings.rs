@@ -191,9 +191,7 @@ fn cast_numeric_sqlite_str(s: &str) -> Result<Value, HpqlError> {
         && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
     {
         // Preserve full 64-bit integer precision if leading prefix is a plain integer.
-        let trimmed = s.trim_start_matches(|c: char| {
-            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
-        });
+        let trimmed = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
         let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
         let len = digits.bytes().take_while(u8::is_ascii_digit).count();
         let next_byte = digits.as_bytes().get(len).copied();
@@ -347,7 +345,8 @@ fn substring(s: &str, pos: i64, len: i64) -> Result<Value, HpqlError> {
 }
 
 fn trim_str(s: &str, chars: Option<&str>, left: bool, right: bool) -> Result<Value, HpqlError> {
-    charge(s.len(), 1 + s.len() / 64)?;
+    let set_len = chars.map_or(0, str::len);
+    charge(s.len(), 1 + (s.len().saturating_add(set_len)) / 64)?;
     let out = match chars {
         None if super::is_sqlite_mode() => match (left, right) {
             (true, true) => s.trim_matches(' '),
@@ -361,8 +360,34 @@ fn trim_str(s: &str, chars: Option<&str>, left: bool, right: bool) -> Result<Val
             (false, true) => s.trim_end(),
             (false, false) => s,
         },
-        Some(set) => {
+        Some(set) if set.len() <= 8 => {
             let pat = |c: char| set.contains(c);
+            match (left, right) {
+                (true, true) => s.trim_matches(pat),
+                (true, false) => s.trim_start_matches(pat),
+                (false, true) => s.trim_end_matches(pat),
+                (false, false) => s,
+            }
+        }
+        Some(set) => {
+            // O(|set| + |s|) membership lookup instead of O(|s| * |set|).
+            let mut ascii = [false; 128];
+            let mut non_ascii: Option<std::collections::HashSet<char>> = None;
+            for ch in set.chars() {
+                hpql_core::budget::check_interrupt()?;
+                if ch.is_ascii() {
+                    ascii[ch as usize] = true;
+                } else {
+                    non_ascii.get_or_insert_with(Default::default).insert(ch);
+                }
+            }
+            let pat = |c: char| {
+                if c.is_ascii() {
+                    ascii[c as usize]
+                } else {
+                    non_ascii.as_ref().is_some_and(|m| m.contains(&c))
+                }
+            };
             match (left, right) {
                 (true, true) => s.trim_matches(pat),
                 (true, false) => s.trim_start_matches(pat),
@@ -487,8 +512,17 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
         if i >= bytes.len() {
             break;
         }
-        let spec = bytes[i];
-        i += 1;
+        hpql_core::budget::check_interrupt()?;
+        let spec_ch = fmt[i..].chars().next().expect("valid char");
+        i += spec_ch.len_utf8();
+        let spec = if spec_ch.is_ascii() {
+            spec_ch as u8
+        } else {
+            // Non-ASCII character immediately after `%`: emit verbatim without splitting UTF-8.
+            out.push('%');
+            out.push(spec_ch);
+            continue;
+        };
 
         let val = args.get(arg_idx).unwrap_or(&Value::Null);
         arg_idx += 1;
@@ -601,12 +635,14 @@ pub(super) fn checked_glob(text: &str, pattern: &str) -> Result<bool, HpqlError>
         1 + (t.len().saturating_mul(p.len())) / 64,
     )?;
 
+    let last_rbracket = p.iter().rposition(|&c| c == ']');
     let mut ti = 0usize;
     let mut pi = 0usize;
     let mut star_pat: Option<usize> = None;
     let mut star_txt = 0usize;
 
     while ti < t.len() {
+        charge(0, 1)?;
         if pi < p.len() {
             match p[pi] {
                 '*' => {
@@ -621,7 +657,12 @@ pub(super) fn checked_glob(text: &str, pattern: &str) -> Result<bool, HpqlError>
                     continue;
                 }
                 '[' => {
-                    if let Some((matched, next_pi)) = match_glob_class(&p, pi, t[ti]) {
+                    let class_res = if last_rbracket.is_some_and(|r| r > pi + 1) {
+                        match_glob_class(&p, pi, t[ti])
+                    } else {
+                        None
+                    };
+                    if let Some((matched, next_pi)) = class_res {
                         if matched {
                             ti += 1;
                             pi = next_pi;
@@ -661,10 +702,12 @@ fn checked_glob_ascii(tb: &[u8], pb: &[u8]) -> Result<bool, HpqlError> {
         tb.len() + pb.len(),
         1 + (tb.len().saturating_mul(pb.len())) / 64,
     )?;
+    let last_rbracket = pb.iter().rposition(|&b| b == b']');
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pat: Option<usize> = None;
     let mut star_txt = 0usize;
     while ti < tb.len() {
+        charge(0, 1)?;
         if pi < pb.len() {
             match pb[pi] {
                 b'*' => {
@@ -679,7 +722,12 @@ fn checked_glob_ascii(tb: &[u8], pb: &[u8]) -> Result<bool, HpqlError> {
                     continue;
                 }
                 b'[' => {
-                    if let Some((matched, next_pi)) = match_glob_class_ascii(pb, pi, tb[ti]) {
+                    let class_res = if last_rbracket.is_some_and(|r| r > pi + 1) {
+                        match_glob_class_ascii(pb, pi, tb[ti])
+                    } else {
+                        None
+                    };
+                    if let Some((matched, next_pi)) = class_res {
                         if matched {
                             ti += 1;
                             pi = next_pi;
@@ -861,14 +909,51 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             }
         }
         ("instr", [Value::Bytes(haystack), Value::Bytes(needle)]) => {
-            charge(0, 1 + (needle.len() + haystack.len()) / 64)?;
+            charge(
+                needle.len().saturating_mul(size_of::<usize>()),
+                1 + (needle.len() + haystack.len()) / 64,
+            )?;
             if needle.is_empty() {
                 1
+            } else if needle.len() > haystack.len() {
+                0
             } else {
-                haystack
-                    .windows(needle.len())
-                    .position(|w| w == needle.as_slice())
-                    .map_or(0, |i| i + 1)
+                // Linear O(N + M) KMP search with cooperative interrupt checks.
+                let m = needle.len();
+                let mut lps = vec![0usize; m];
+                let mut len = 0usize;
+                let mut i = 1usize;
+                while i < m {
+                    hpql_core::budget::check_interrupt()?;
+                    if needle[i] == needle[len] {
+                        len += 1;
+                        lps[i] = len;
+                        i += 1;
+                    } else if len != 0 {
+                        len = lps[len - 1];
+                    } else {
+                        i += 1;
+                    }
+                }
+                let mut found = 0usize;
+                let mut hi = 0usize;
+                let mut ni = 0usize;
+                while hi < haystack.len() {
+                    hpql_core::budget::check_interrupt()?;
+                    if haystack[hi] == needle[ni] {
+                        hi += 1;
+                        ni += 1;
+                        if ni == m {
+                            found = hi - m + 1;
+                            break;
+                        }
+                    } else if ni != 0 {
+                        ni = lps[ni - 1];
+                    } else {
+                        hi += 1;
+                    }
+                }
+                found
             }
         }
         ("trim", [Value::Str(s)]) => return trim_str(s, None, true, true),

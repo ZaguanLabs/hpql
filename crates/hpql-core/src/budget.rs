@@ -128,15 +128,111 @@ pub fn suppress_interrupts() -> SuppressInterrupts {
     SuppressInterrupts { active }
 }
 
+/// Lightweight snapshot of cooperative deadline and cancellation state that can be
+/// propagated from a calling thread onto persistent worker-pool threads.
+#[derive(Debug, Clone)]
+pub struct InterruptContext {
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+    suppressed: bool,
+}
+
+impl InterruptContext {
+    /// Creates an interrupt context directly from an optional deadline and/or cancel flag.
+    #[must_use]
+    pub const fn new(deadline: Option<Instant>, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            deadline,
+            cancelled,
+            suppressed: false,
+        }
+    }
+
+    /// Returns `true` if cancellation or deadline has already fired (and is not suppressed).
+    #[inline]
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        if self.suppressed {
+            return false;
+        }
+        if let Some(ref flag) = self.cancelled
+            && flag.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Captures the active thread's cooperative deadline and cancellation token (if any) so
+/// parallel worker threads can honor the same interrupts.
+#[must_use]
+pub fn capture_interrupt_context() -> Option<InterruptContext> {
+    CURRENT.with_borrow(|current| {
+        let budget = current.as_ref()?;
+        if budget.deadline.is_none() && budget.cancelled.is_none() {
+            return None;
+        }
+        Some(InterruptContext {
+            deadline: budget.deadline,
+            cancelled: budget.cancelled.clone(),
+            suppressed: budget.suppress_interrupts != 0,
+        })
+    })
+}
+
+/// Runs `f` with `ctx` installed as an interrupt-only budget on the current thread when no
+/// thread-local budget is already active (e.g., on persistent worker-pool threads).
+pub fn with_interrupt_context<R>(ctx: Option<&InterruptContext>, f: impl FnOnce() -> R) -> R {
+    let Some(ctx) = ctx else {
+        return f();
+    };
+    if is_active() {
+        return f();
+    }
+    let mut budget = QueryLimits::unlimited().start();
+    budget.deadline = ctx.deadline;
+    budget.cancelled.clone_from(&ctx.cancelled);
+    budget.suppress_interrupts = u16::from(ctx.suppressed);
+    let _scope = Scope(CURRENT.replace(Some(budget)));
+    f()
+}
+
 /// Throttled cooperative interrupt check (no-op outside an active budget).
 #[inline]
 pub fn check_interrupt() -> Result<(), HpqlError> {
     CURRENT.with_borrow_mut(|current| {
-        if let Some(budget) = current
-            && let Err(reason) = budget.poll_interrupt_throttled()
-        {
-            budget.failure = Some(reason);
-            return Err(HpqlError::ResourceLimit(reason.into()));
+        if let Some(budget) = current {
+            if let Some(reason) = budget.failure {
+                return Err(HpqlError::ResourceLimit(reason.into()));
+            }
+            if let Err(reason) = budget.poll_interrupt_throttled() {
+                budget.failure = Some(reason);
+                return Err(HpqlError::ResourceLimit(reason.into()));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Unthrottled cooperative interrupt check for coarse outer boundaries such as
+/// chunk flushes, compaction steps, and parallel job entry points.
+#[inline]
+pub fn check_interrupt_now() -> Result<(), HpqlError> {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(budget) = current {
+            if let Some(reason) = budget.failure {
+                return Err(HpqlError::ResourceLimit(reason.into()));
+            }
+            if let Err(reason) = budget.check_interrupt_now() {
+                budget.failure = Some(reason);
+                return Err(HpqlError::ResourceLimit(reason.into()));
+            }
         }
         Ok(())
     })
@@ -251,6 +347,10 @@ impl Budget {
             return Err(reason);
         }
         self.poll_interrupt_throttled()?;
+        self.debit_resources(bytes, work)
+    }
+
+    fn debit_resources(&mut self, bytes: usize, work: usize) -> Result<(), &'static str> {
         if work > self.limits.work - self.work {
             return Err("query work limit exceeded");
         }
@@ -334,9 +434,16 @@ pub fn charge(bytes: usize, work: usize) -> Result<(), HpqlError> {
 /// budget unchanged. The caller must skip the optimization on refusal.
 pub fn try_charge_cache(bytes: usize, work: usize) -> bool {
     CURRENT.with_borrow_mut(|current| {
-        current
-            .as_mut()
-            .is_none_or(|b| work <= (b.limits.work - b.work) / 2 && b.debit(bytes, work).is_ok())
+        current.as_mut().is_none_or(|b| {
+            if b.failure.is_some() {
+                return false;
+            }
+            if let Err(reason) = b.poll_interrupt_throttled() {
+                b.failure = Some(reason);
+                return false;
+            }
+            work <= (b.limits.work - b.work) / 2 && b.debit_resources(bytes, work).is_ok()
+        })
     })
 }
 

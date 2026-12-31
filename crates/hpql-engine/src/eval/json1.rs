@@ -174,12 +174,15 @@ pub fn eval_json_each(args: &[Value]) -> Result<Vec<Row>, HpqlError> {
     let mut rows = Vec::new();
     match target {
         JsonValue::Array(items) => {
-            rows.reserve(items.len());
+            rows.reserve(items.len().min(1024));
             for (idx, elem) in items.iter().enumerate() {
                 let val = json_to_hpql_value(elem)?;
                 let atom = if elem.is_array() || elem.is_object() {
                     Value::Null
                 } else {
+                    if let Value::Str(s) | Value::Json(s) = &val {
+                        charge(s.len(), 0)?;
+                    }
                     val.clone()
                 };
                 let fullkey = format!("{base_path}[{idx}]");
@@ -199,12 +202,15 @@ pub fn eval_json_each(args: &[Value]) -> Result<Vec<Row>, HpqlError> {
             }
         }
         JsonValue::Object(map) => {
-            rows.reserve(map.len());
+            rows.reserve(map.len().min(1024));
             for (idx, (k, elem)) in map.iter().enumerate() {
                 let val = json_to_hpql_value(elem)?;
                 let atom = if elem.is_array() || elem.is_object() {
                     Value::Null
                 } else {
+                    if let Value::Str(s) | Value::Json(s) = &val {
+                        charge(s.len(), 0)?;
+                    }
                     val.clone()
                 };
                 let fullkey = format_object_fullkey(&base_path, k);
@@ -442,13 +448,17 @@ fn eval_json_extract(args: &[Value]) -> Result<Value, HpqlError> {
     let mut out = Vec::with_capacity(args.len() - 1);
     for path_arg in &args[1..] {
         let Some(raw_path) = expect_path_str(path_arg)? else {
+            charge(32, 1)?;
             out.push(JsonValue::Null);
             continue;
         };
         let segs = parse_path(raw_path)?;
-        match lookup_path(&doc, &segs) {
-            Some(found) => out.push(found.clone()),
-            None => out.push(JsonValue::Null),
+        if let Some(found) = lookup_path(&doc, &segs) {
+            charge_json_dom_clone(found)?;
+            out.push(found.clone());
+        } else {
+            charge(32, 1)?;
+            out.push(JsonValue::Null);
         }
     }
     serialize_json_value(&JsonValue::Array(out))
@@ -622,6 +632,9 @@ fn eval_json_mutate(args: &[Value], mode: MutMode) -> Result<Value, HpqlError> {
     let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
     };
+    if Rc::strong_count(&doc) > 1 {
+        charge_json_dom_clone(&doc)?;
+    }
     let mut doc = Rc::unwrap_or_clone(doc);
     for pair in args[1..].chunks_exact(2) {
         let Some(raw_path) = expect_path_str(&pair[0])? else {
@@ -629,7 +642,7 @@ fn eval_json_mutate(args: &[Value], mode: MutMode) -> Result<Value, HpqlError> {
         };
         let segs = parse_path(raw_path)?;
         let new_val = hpql_to_json_value(&pair[1])?;
-        apply_mutation(&mut doc, &segs, new_val, mode);
+        apply_mutation(&mut doc, &segs, new_val, mode)?;
     }
     serialize_json_value(&doc)
 }
@@ -644,6 +657,9 @@ fn eval_json_remove(args: &[Value]) -> Result<Value, HpqlError> {
     let Some(doc) = parse_json_input(&args[0])? else {
         return Ok(Value::Null);
     };
+    if Rc::strong_count(&doc) > 1 {
+        charge_json_dom_clone(&doc)?;
+    }
     let mut doc = Rc::unwrap_or_clone(doc);
     for path_arg in &args[1..] {
         let Some(raw_path) = expect_path_str(path_arg)? else {
@@ -653,7 +669,7 @@ fn eval_json_remove(args: &[Value]) -> Result<Value, HpqlError> {
         if segs.is_empty() {
             return Ok(Value::Null);
         }
-        apply_remove(&mut doc, &segs);
+        apply_remove(&mut doc, &segs)?;
     }
     serialize_json_value(&doc)
 }
@@ -669,6 +685,12 @@ fn eval_json_patch(args: &[Value]) -> Result<Value, HpqlError> {
     else {
         return Ok(Value::Null);
     };
+    if Rc::strong_count(&target) > 1 {
+        charge_json_dom_clone(&target)?;
+    }
+    if Rc::strong_count(&patch) > 1 {
+        charge_json_dom_clone(&patch)?;
+    }
     let merged = apply_merge_patch(Rc::unwrap_or_clone(target), Rc::unwrap_or_clone(patch))?;
     serialize_json_value(&merged)
 }
@@ -709,7 +731,7 @@ fn parse_json_input_uncached(v: &Value) -> Result<Option<JsonValue>, HpqlError> 
     match v {
         Value::Null => Ok(None),
         Value::Json(s) | Value::Str(s) => {
-            charge(s.len().saturating_mul(2), 1 + s.len() / 64)?;
+            charge(s.len().saturating_mul(4), 1 + s.len() / 64)?;
             let parsed =
                 serde_json::from_str::<JsonValue>(s).map_err(|e| HpqlError::TypeMismatch {
                     expected: "valid JSON".to_owned(),
@@ -765,8 +787,62 @@ fn expect_path_str(v: &Value) -> Result<Option<&str>, HpqlError> {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
+fn json_value_depth(root: &JsonValue) -> usize {
+    let mut stack = vec![(root, 0usize)];
+    let mut max_depth = 0usize;
+    while let Some((node, d)) = stack.pop() {
+        if d > max_depth {
+            max_depth = d;
+        }
+        if max_depth > MAX_JSON_DEPTH {
+            return max_depth;
+        }
+        match node {
+            JsonValue::Array(items) => {
+                for item in items {
+                    stack.push((item, d + 1));
+                }
+            }
+            JsonValue::Object(map) => {
+                for val in map.values() {
+                    stack.push((val, d + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+fn charge_json_dom_clone(root: &JsonValue) -> Result<(), HpqlError> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            JsonValue::String(s) => charge(32 + s.len(), 1)?,
+            JsonValue::Array(items) => {
+                charge(32 + items.len().saturating_mul(32), 1)?;
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            JsonValue::Object(map) => {
+                charge(32 + map.len().saturating_mul(48), 1)?;
+                for (k, val) in map {
+                    charge(k.len(), 0)?;
+                    stack.push(val);
+                }
+            }
+            _ => charge(32, 1)?,
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
+    charge(16, 1)?;
     let bytes = path.as_bytes();
     if bytes.first() != Some(&b'$') {
         return Err(HpqlError::Syntax {
@@ -777,6 +853,11 @@ pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
     let mut segs = Vec::new();
     let mut i = 1usize;
     while i < bytes.len() {
+        if segs.len() >= MAX_JSON_DEPTH {
+            return Err(HpqlError::ResourceLimit(
+                "JSON path nesting depth limit exceeded".into(),
+            ));
+        }
         charge(32, 1)?;
         match bytes[i] {
             b'.' => {
@@ -792,20 +873,25 @@ pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
                     let mut field = String::new();
                     let mut closed = false;
                     while i < bytes.len() {
+                        hpql_core::budget::check_interrupt()?;
                         if bytes[i] == b'\\' && i + 1 < bytes.len() {
                             i += 1;
-                            match bytes[i] {
-                                b'"' => field.push('"'),
-                                b'\\' => field.push('\\'),
-                                b'n' => field.push('\n'),
-                                b'r' => field.push('\r'),
-                                b't' => field.push('\t'),
+                            let ch = path[i..].chars().next().ok_or_else(|| HpqlError::Syntax {
+                                offset: i,
+                                message: format!("invalid UTF-8 in JSON path `{path}`"),
+                            })?;
+                            match ch {
+                                '"' => field.push('"'),
+                                '\\' => field.push('\\'),
+                                'n' => field.push('\n'),
+                                'r' => field.push('\r'),
+                                't' => field.push('\t'),
                                 other => {
                                     field.push('\\');
-                                    field.push(char::from(other));
+                                    field.push(other);
                                 }
                             }
-                            i += 1;
+                            i += ch.len_utf8();
                         } else if bytes[i] == b'"' {
                             i += 1;
                             closed = true;
@@ -825,6 +911,7 @@ pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
                             message: format!("unterminated quoted key in JSON path `{path}`"),
                         });
                     }
+                    charge(field.len(), 0)?;
                     segs.push(PathSeg::Field(field));
                 } else {
                     let start = i;
@@ -837,7 +924,9 @@ pub(super) fn parse_path(path: &str) -> Result<Vec<PathSeg>, HpqlError> {
                             message: format!("empty member name in JSON path `{path}`"),
                         });
                     }
-                    segs.push(PathSeg::Field(path[start..i].to_owned()));
+                    let name = &path[start..i];
+                    charge(name.len(), 0)?;
+                    segs.push(PathSeg::Field(name.to_owned()));
                 }
             }
             b'[' => {
@@ -906,65 +995,81 @@ fn lookup_path<'a>(mut cur: &'a JsonValue, segs: &[PathSeg]) -> Option<&'a JsonV
     Some(cur)
 }
 
-fn can_create_suffix(tail: &[PathSeg]) -> bool {
-    tail.iter()
-        .all(|s| matches!(s, PathSeg::Field(_) | PathSeg::Index(0) | PathSeg::Append))
-}
-
-fn apply_mutation(doc: &mut JsonValue, segs: &[PathSeg], val: JsonValue, mode: MutMode) {
+#[allow(clippy::too_many_lines)]
+fn apply_mutation(
+    doc: &mut JsonValue,
+    segs: &[PathSeg],
+    val: JsonValue,
+    mode: MutMode,
+) -> Result<(), HpqlError> {
+    if segs.len().saturating_add(json_value_depth(&val)) > MAX_JSON_DEPTH {
+        return Err(HpqlError::ResourceLimit(
+            "JSON nesting depth limit exceeded".into(),
+        ));
+    }
     if segs.is_empty() {
         if matches!(mode, MutMode::Set | MutMode::Replace) {
             *doc = val;
         }
-        return;
+        return Ok(());
     }
     let create_missing = matches!(mode, MutMode::Set | MutMode::Insert);
+    // Precompute in O(D) the first index from which all trailing segments are creatable,
+    // replacing O(D^2) repeated suffix scans.
+    let first_creatable_tail = segs
+        .iter()
+        .rposition(|s| !matches!(s, PathSeg::Field(_) | PathSeg::Index(0) | PathSeg::Append))
+        .map_or(0, |idx| idx + 1);
     let mut cur = doc;
     for pos in 0..segs.len() - 1 {
+        charge(32, 1)?;
         let seg = &segs[pos];
         let next_seg = &segs[pos + 1];
+        let suffix_creatable = pos + 1 >= first_creatable_tail;
         match (cur, seg) {
             (JsonValue::Object(map), PathSeg::Field(k)) => {
                 if !map.contains_key(k) {
-                    if !create_missing || !can_create_suffix(&segs[pos + 1..]) {
-                        return;
+                    if !create_missing || !suffix_creatable {
+                        return Ok(());
                     }
                     let container = match next_seg {
                         PathSeg::Field(_) => JsonValue::Object(Map::new()),
                         PathSeg::Index(0) | PathSeg::Append => JsonValue::Array(Vec::new()),
-                        _ => return,
+                        _ => return Ok(()),
                     };
+                    charge(k.len() + 48, 1)?;
                     map.insert(k.clone(), container);
                 }
                 let Some(next) = map.get_mut(k) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
             (JsonValue::Array(arr), PathSeg::Index(idx)) => {
-                if *idx == arr.len() && create_missing && can_create_suffix(&segs[pos + 1..]) {
+                if *idx == arr.len() && create_missing && suffix_creatable {
                     let container = match next_seg {
                         PathSeg::Field(_) => JsonValue::Object(Map::new()),
                         PathSeg::Index(0) | PathSeg::Append => JsonValue::Array(Vec::new()),
-                        _ => return,
+                        _ => return Ok(()),
                     };
+                    charge(48, 1)?;
                     arr.push(container);
                 }
                 let Some(next) = arr.get_mut(*idx) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
             (JsonValue::Array(arr), PathSeg::FromEnd(n)) => {
                 let Some(idx) = arr.len().checked_sub(*n) else {
-                    return;
+                    return Ok(());
                 };
                 let Some(next) = arr.get_mut(idx) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
-            _ => return,
+            _ => return Ok(()),
         }
     }
     match (cur, &segs[segs.len() - 1]) {
@@ -972,12 +1077,15 @@ fn apply_mutation(doc: &mut JsonValue, segs: &[PathSeg], val: JsonValue, mode: M
             let exists = map.contains_key(k);
             match mode {
                 MutMode::Set => {
+                    charge(k.len() + 32, 1)?;
                     map.insert(k.clone(), val);
                 }
                 MutMode::Insert if !exists => {
+                    charge(k.len() + 32, 1)?;
                     map.insert(k.clone(), val);
                 }
                 MutMode::Replace if exists => {
+                    charge(k.len() + 32, 1)?;
                     map.insert(k.clone(), val);
                 }
                 MutMode::Insert | MutMode::Replace => {}
@@ -1006,53 +1114,59 @@ fn apply_mutation(doc: &mut JsonValue, segs: &[PathSeg], val: JsonValue, mode: M
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn apply_remove(doc: &mut JsonValue, segs: &[PathSeg]) {
+fn apply_remove(doc: &mut JsonValue, segs: &[PathSeg]) -> Result<(), HpqlError> {
     if segs.is_empty() {
-        return;
+        return Ok(());
     }
     let mut cur = doc;
     for seg in &segs[..segs.len() - 1] {
+        charge(0, 1)?;
         match (cur, seg) {
             (JsonValue::Object(map), PathSeg::Field(k)) => {
                 let Some(next) = map.get_mut(k) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
             (JsonValue::Array(arr), PathSeg::Index(idx)) => {
                 let Some(next) = arr.get_mut(*idx) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
             (JsonValue::Array(arr), PathSeg::FromEnd(n)) => {
                 let Some(idx) = arr.len().checked_sub(*n) else {
-                    return;
+                    return Ok(());
                 };
                 let Some(next) = arr.get_mut(idx) else {
-                    return;
+                    return Ok(());
                 };
                 cur = next;
             }
-            _ => return,
+            _ => return Ok(()),
         }
     }
     match (cur, &segs[segs.len() - 1]) {
         (JsonValue::Object(map), PathSeg::Field(k)) => {
+            charge(0, 1)?;
             map.remove(k);
         }
         (JsonValue::Array(arr), PathSeg::Index(idx)) if *idx < arr.len() => {
+            charge(0, (arr.len() - *idx).max(1))?;
             arr.remove(*idx);
         }
         (JsonValue::Array(arr), PathSeg::FromEnd(n)) => {
             if let Some(idx) = arr.len().checked_sub(*n) {
+                charge(0, (arr.len() - idx).max(1))?;
                 arr.remove(idx);
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn json_type_name(v: &JsonValue) -> &'static str {
@@ -1132,7 +1246,7 @@ pub(crate) fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
             Ok(JsonValue::String(s.clone()))
         }
         Value::Json(s) => {
-            charge(s.len(), 1)?;
+            charge(s.len().saturating_mul(4), 1 + s.len() / 64)?;
             serde_json::from_str::<JsonValue>(s).map_err(|e| HpqlError::TypeMismatch {
                 expected: "valid JSON".to_owned(),
                 actual: format!("malformed JSON: {e}"),
@@ -1160,10 +1274,41 @@ pub(crate) fn hpql_to_json_value(v: &Value) -> Result<JsonValue, HpqlError> {
     }
 }
 
+struct BudgetedJsonWriter {
+    buf: Vec<u8>,
+    limit_err: Option<HpqlError>,
+}
+
+impl std::io::Write for BudgetedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Err(err) = charge(data.len(), 1) {
+            self.limit_err = Some(err);
+            return Err(std::io::Error::other("query budget exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn serialize_json_value(v: &JsonValue) -> Result<Value, HpqlError> {
-    let serialized = serde_json::to_string(v)
-        .map_err(|e| HpqlError::Storage(format!("JSON serialization failed: {e}")))?;
-    charge(serialized.len(), 1)?;
+    let mut writer = BudgetedJsonWriter {
+        buf: Vec::new(),
+        limit_err: None,
+    };
+    if let Err(e) = serde_json::to_writer(&mut writer, v) {
+        if let Some(err) = writer.limit_err {
+            return Err(err);
+        }
+        return Err(HpqlError::Storage(format!(
+            "JSON serialization failed: {e}"
+        )));
+    }
+    let serialized = String::from_utf8(writer.buf)
+        .map_err(|e| HpqlError::Storage(format!("JSON UTF-8 serialization failed: {e}")))?;
     Ok(Value::Json(serialized))
 }
 
@@ -1502,6 +1647,7 @@ fn decode_json_slice(slice: &str) -> Result<Value, HpqlError> {
             json_to_hpql_value(&jv)
         }
         Some(b'{' | b'[') => {
+            charge(slice.len().saturating_mul(4), 1 + slice.len() / 64)?;
             let jv: JsonValue =
                 serde_json::from_str(slice).map_err(|e| HpqlError::TypeMismatch {
                     expected: "valid JSON".to_owned(),

@@ -583,10 +583,52 @@ impl TableDef {
     }
 }
 
+/// Maximum recursion depth permitted when deserializing nested [`Value::NestedRows`].
+pub const MAX_VALUE_NESTING_DEPTH: usize = 64;
+
+thread_local! {
+    static VALUE_DESER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A single row of typed HPQL values.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Row {
     pub values: Vec<Value>,
+}
+
+impl<'de> Deserialize<'de> for Row {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "Row")]
+        struct RawRow {
+            values: Vec<Value>,
+        }
+
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                VALUE_DESER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+
+        let next = VALUE_DESER_DEPTH.with(|d| {
+            let cur = d.get();
+            d.set(cur.saturating_add(1));
+            cur.saturating_add(1)
+        });
+        let _guard = DepthGuard;
+        if next > MAX_VALUE_NESTING_DEPTH {
+            return Err(serde::de::Error::custom(
+                "Value::NestedRows nesting depth limit exceeded",
+            ));
+        }
+
+        let raw = RawRow::deserialize(deserializer)?;
+        Ok(Self { values: raw.values })
+    }
 }
 
 /// Runtime typed value in HPQL queries, parameters, and result sets.

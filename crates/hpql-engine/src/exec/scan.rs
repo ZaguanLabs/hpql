@@ -971,7 +971,13 @@ impl Engine {
 
         let mut fast_preds = Vec::new();
         let use_fast_preds = !tbl.has_virtual_generated_columns()
-            && super::fast_read::compile_filter_for_alias(tbl, alias, filter, params, &mut fast_preds)?;
+            && super::fast_read::compile_filter_for_alias(
+                tbl,
+                alias,
+                filter,
+                params,
+                &mut fast_preds,
+            )?;
 
         let mut count = 0_u64;
         let mut visit = |_: &[u8], raw: &[u8]| {
@@ -2074,7 +2080,7 @@ impl Engine {
         let base_only_filter = q.filter.as_ref().and_then(|f| {
             let mut conjuncts = Vec::new();
             super::collect_and_conjuncts(f, &mut conjuncts);
-            let mut out: Option<Expr> = None;
+            let mut terms = Vec::new();
             for c in conjuncts {
                 if expr_has_subquery(c) {
                     continue;
@@ -2089,16 +2095,9 @@ impl Engine {
                 if expr_has_unqualified_col(c) {
                     continue;
                 }
-                out = Some(match out {
-                    None => c.clone(),
-                    Some(prev) => Expr::Binary {
-                        left: Box::new(prev),
-                        op: BinOp::And,
-                        right: Box::new(c.clone()),
-                    },
-                });
+                terms.push(c.clone());
             }
-            out
+            super::build_balanced_and(terms)
         });
         let needed_base_cols = compute_needed_table_cols(base_tbl, q, q.alias.as_deref(), true);
         Ok(Some(LeftPkJoinStreamSpec {
@@ -2269,10 +2268,7 @@ impl Engine {
                                             if step.right_tbl.hidden_rowid_col().is_none()
                                                 && step.right_tbl.rowid_column_name().is_some()
                                             {
-                                                super::attach_rowid_alias(
-                                                    &step.right_tbl,
-                                                    &mut rr,
-                                                );
+                                                super::attach_rowid_alias(&step.right_tbl, &mut rr);
                                             }
                                             fetched = Some(Arc::new(rr));
                                             Ok(())
@@ -2309,6 +2305,7 @@ impl Engine {
                                         }
                                     };
                                     for cand in scanned {
+                                        charge(0, 1)?;
                                         if cand.get(&step.pk_col_name).is_some_and(|pv| {
                                             crate::eval::sqlite_affinity_values_equal(
                                                 pv,
@@ -3111,7 +3108,7 @@ fn extract_residual_without_pk_col_eq(
     let mut conjuncts = Vec::new();
     super::collect_and_conjuncts(on, &mut conjuncts);
     let mut dropped = false;
-    let mut out: Option<Expr> = None;
+    let mut terms = Vec::new();
     for c in conjuncts {
         if !dropped
             && let Expr::Binary {
@@ -3128,16 +3125,9 @@ fn extract_residual_without_pk_col_eq(
                 continue;
             }
         }
-        out = Some(match out {
-            None => c.clone(),
-            Some(prev) => Expr::Binary {
-                left: Box::new(prev),
-                op: BinOp::And,
-                right: Box::new(c.clone()),
-            },
-        });
+        terms.push(c.clone());
     }
-    out
+    super::build_balanced_and(terms)
 }
 
 fn split_pre_probe_guard(
@@ -3151,32 +3141,21 @@ fn split_pre_probe_guard(
     };
     let mut conjuncts = Vec::new();
     super::collect_and_conjuncts(res, &mut conjuncts);
-    let mut guard: Option<Expr> = None;
-    let mut post: Option<Expr> = None;
+    let mut guard_terms = Vec::new();
+    let mut post_terms = Vec::new();
     for c in conjuncts {
         if !expr_has_subquery(c)
             && !super::expr_refs_right_cols(c, right_prefix, right_table, right_has_col, false)
         {
-            guard = Some(match guard {
-                None => c.clone(),
-                Some(prev) => Expr::Binary {
-                    left: Box::new(prev),
-                    op: BinOp::And,
-                    right: Box::new(c.clone()),
-                },
-            });
+            guard_terms.push(c.clone());
         } else {
-            post = Some(match post {
-                None => c.clone(),
-                Some(prev) => Expr::Binary {
-                    left: Box::new(prev),
-                    op: BinOp::And,
-                    right: Box::new(c.clone()),
-                },
-            });
+            post_terms.push(c.clone());
         }
     }
-    (guard, post)
+    (
+        super::build_balanced_and(guard_terms),
+        super::build_balanced_and(post_terms),
+    )
 }
 
 fn expr_has_unqualified_col(expr: &Expr) -> bool {

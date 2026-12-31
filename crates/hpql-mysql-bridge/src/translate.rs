@@ -600,11 +600,11 @@ fn translate_dml_or_ddl(q: &str) -> SqlPlan {
     let upper = q.to_ascii_uppercase();
 
     if upper.starts_with("SELECT ") {
-        if let Some(hpql) = translate_select_or_union(q) {
+        if let Some(hpql) = translate_select_or_union(q, 0) {
             return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("WITH ") {
-        if let Some(hpql) = translate_with(q) {
+        if let Some(hpql) = translate_with(q, 0) {
             return SqlPlan::Hpql(hpql);
         }
     } else if upper.starts_with("INSERT ") {
@@ -739,7 +739,10 @@ fn peel_union_outer_tail(branch: &str) -> (&str, Option<String>) {
     }
 }
 
-fn translate_select_or_union(q: &str) -> Option<String> {
+fn translate_select_or_union(q: &str, depth: usize) -> Option<String> {
+    if depth > 16 || q.len() > MAX_SQL_BYTES || hpql_core::budget::check_interrupt().is_err() {
+        return None;
+    }
     let trimmed = q.trim();
     let parts = split_top_level_unions(trimmed);
     if parts.len() <= 1 {
@@ -749,6 +752,9 @@ fn translate_select_or_union(q: &str) -> Option<String> {
     let mut outer_tail: Option<String> = None;
     let last_idx = parts.len() - 1;
     for (idx, (raw_branch, op_before)) in parts.into_iter().enumerate() {
+        if hpql_core::budget::check_interrupt().is_err() {
+            return None;
+        }
         if let Some(is_all) = op_before {
             out.push_str(if is_all { " UNION ALL " } else { " UNION " });
         }
@@ -770,7 +776,7 @@ fn translate_select_or_union(q: &str) -> Option<String> {
             {
                 trimmed_inner.trim_end_matches(';').to_owned()
             } else {
-                translate_select_or_union(trimmed_inner)?
+                translate_select_or_union(trimmed_inner, depth + 1)?
                     .trim_end_matches(';')
                     .to_owned()
             };
@@ -786,6 +792,9 @@ fn translate_select_or_union(q: &str) -> Option<String> {
                 .to_owned()
         };
         out.push_str(&hpql_branch);
+        if out.len() > MAX_SQL_BYTES {
+            return None;
+        }
     }
     if let Some(tail) = outer_tail {
         out.push(' ');
@@ -795,7 +804,10 @@ fn translate_select_or_union(q: &str) -> Option<String> {
     Some(out)
 }
 
-fn translate_with(q: &str) -> Option<String> {
+fn translate_with(q: &str, depth: usize) -> Option<String> {
+    if depth > 16 || q.len() > MAX_SQL_BYTES || hpql_core::budget::check_interrupt().is_err() {
+        return None;
+    }
     let mut rest = strip_kw_prefix(q.trim(), "WITH")?;
     let recursive = if let Some(after_rec) = strip_kw_prefix(rest, "RECURSIVE") {
         rest = after_rec;
@@ -810,7 +822,15 @@ fn translate_with(q: &str) -> Option<String> {
         "WITH "
     });
     let mut first = true;
+    let mut cte_count = 0usize;
     loop {
+        if hpql_core::budget::check_interrupt().is_err() {
+            return None;
+        }
+        cte_count += 1;
+        if cte_count > 128 {
+            return None;
+        }
         if !first {
             out.push_str(", ");
         }
@@ -838,13 +858,16 @@ fn translate_with(q: &str) -> Option<String> {
         {
             body_trimmed.trim_end_matches(';').to_owned()
         } else {
-            translate_select_or_union(body_trimmed)?
+            translate_select_or_union(body_trimmed, depth + 1)?
                 .trim_end_matches(';')
                 .to_owned()
         };
         out.push_str(" AS (");
         out.push_str(&body_hpql);
         out.push(')');
+        if out.len() > MAX_SQL_BYTES {
+            return None;
+        }
         rest = after_close.trim_start();
         if let Some(after_comma) = rest.strip_prefix(',') {
             rest = after_comma.trim_start();
@@ -859,7 +882,7 @@ fn translate_with(q: &str) -> Option<String> {
     {
         format!("{};", rest.trim_end_matches(';'))
     } else {
-        translate_select_or_union(rest)?
+        translate_select_or_union(rest, depth + 1)?
     };
     out.push(' ');
     out.push_str(&main_hpql);
@@ -1401,7 +1424,11 @@ fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> 
                         .is_some_and(|s| {
                             s.get(..6)
                                 .is_some_and(|verb| verb.eq_ignore_ascii_case("SELECT"))
-                                && s.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+                                && s.as_bytes().get(6).is_some_and(|&b| {
+                                    b.is_ascii_whitespace()
+                                        || (b == b'/' && s.as_bytes().get(7) == Some(&b'*'))
+                                        || (b == b'-' && s.as_bytes().get(7) == Some(&b'-'))
+                                })
                         })
                 {
                     found_open = Some(pos);
@@ -1418,7 +1445,7 @@ fn translate_inline_subqueries(q: &str, depth: usize, remaining: &mut usize) -> 
         *remaining = remaining.checked_sub(1)?;
         if let Some((inner, after_close)) = extract_balanced_parens(current.get(open_pos + 1..)?) {
             let inner_recursed = translate_inline_subqueries(inner.trim(), depth + 1, remaining)?;
-            if let Some(sub_hpql) = translate_select_or_union(&inner_recursed) {
+            if let Some(sub_hpql) = translate_select_or_union(&inner_recursed, depth + 1) {
                 let sub = sub_hpql.trim_end_matches(';');
                 if open_pos + sub.len() + 2 + after_close.len() > MAX_SQL_BYTES {
                     return None;
@@ -1921,26 +1948,39 @@ fn strip_leading_comments(mut s: &str) -> &str {
 }
 
 fn trim_sql_statement(sql: &str) -> &str {
-    let mut s = strip_leading_comments(sql).trim();
-    loop {
-        let segs = scan_sql_segments(s);
-        let Some(last) = segs.last() else {
-            return "";
-        };
-        match last.kind {
+    let s = strip_leading_comments(sql).trim();
+    if s.is_empty() {
+        return "";
+    }
+    // Single-pass O(N) scan instead of rescanning from byte 0 per trailing comment/semicolon.
+    let segs = scan_sql_segments(s);
+    let mut end = s.len();
+    for seg in segs.iter().rev() {
+        if seg.start >= end {
+            continue;
+        }
+        let seg_end = seg.end.min(end);
+        match seg.kind {
             SegmentKind::Comment => {
-                s = s[..last.start].trim_end();
+                end = seg.start;
             }
             SegmentKind::Code => {
-                let trimmed = s.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
-                if trimmed.len() == s.len() {
-                    return s;
+                let slice = &s[seg.start..seg_end];
+                let trimmed = slice.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+                if trimmed.is_empty() {
+                    end = seg.start;
+                } else {
+                    end = seg.start + trimmed.len();
+                    break;
                 }
-                s = trimmed;
             }
-            _ => return s,
+            _ => {
+                end = seg_end;
+                break;
+            }
         }
     }
+    s[..end].trim_end()
 }
 
 fn next_ident_token(sql: &str) -> Option<(String, &str)> {
@@ -2011,25 +2051,84 @@ fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
 }
 
 fn extract_balanced_parens(after_open: &str) -> Option<(&str, &str)> {
+    // Lazy single-pass scanner that stops immediately upon reaching depth == 0,
+    // avoiding O(N^2) eager full-suffix segmentation across multi-row INSERT/WITH lists.
     let bytes = after_open.as_bytes();
     let mut depth = 1usize;
-    for seg in scan_sql_segments(after_open) {
-        if seg.kind != SegmentKind::Code {
-            continue;
-        }
-        for (idx, &b) in bytes[seg.start..seg.end].iter().enumerate() {
-            let pos = seg.start + idx;
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((&after_open[..pos], &after_open[pos + 1..]));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
                     }
+                    if bytes[i] == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
                 }
-                _ => {}
+                continue;
             }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        if bytes.get(i + 1) == Some(&b'`') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b'-') =>
+            {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'#' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&after_open[..i], &after_open[i + 1..]));
+                }
+            }
+            _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -2720,5 +2819,52 @@ mod limit_tests {
         ] {
             let _ = plan_sql(sql);
         }
+    }
+
+    #[test]
+    fn trim_sql_statement_and_extract_parens_stay_linear() {
+        use std::time::{Duration, Instant};
+
+        // Trailing /**/\n repeated 50,000 times used to be O(N^2) in trim_sql_statement.
+        let trailing_comments = format!("SELECT 1 FROM t{}", "/**/\n".repeat(50_000));
+        let t0 = Instant::now();
+        assert_eq!(trim_sql_statement(&trailing_comments), "SELECT 1 FROM t");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "trim_sql_statement was superlinear: {:?}",
+            t0.elapsed()
+        );
+
+        // Bulk INSERT with 8,000 tuples used to be O(N^2) in extract_balanced_parens.
+        let tuples = vec!["(1, 'a')"; 8_000].join(", ");
+        let bulk_ins = format!("INSERT INTO t (id, name) VALUES {tuples}");
+        let t1 = Instant::now();
+        let plan = plan_sql(&bulk_ins);
+        assert!(matches!(plan, SqlPlan::Hpql(_)), "{plan:?}");
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "bulk INSERT extract_balanced_parens was superlinear: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn deep_union_and_commented_select_recursion_are_bounded() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let deep_union = format!(
+                    "SELECT 1 FROM t{} UNION SELECT 1 FROM t{}",
+                    " UNION (SELECT/*x*/ 1 FROM t".repeat(500),
+                    ")".repeat(500)
+                );
+                let plan = plan_sql(&deep_union);
+                assert!(
+                    matches!(plan, SqlPlan::TooComplex | SqlPlan::Unsupported(_)),
+                    "deep parenthesized UNION must not overflow or succeed: {plan:?}"
+                );
+            })
+            .expect("spawn thread");
+        handle.join().expect("thread panicked");
     }
 }

@@ -1147,7 +1147,7 @@ pub(crate) fn decode_flat_table_zonemaps(
 ) -> Result<(FlatTableZoneMaps, &[u8]), HpqlError> {
     let err = || HpqlError::Corrupt("corrupt segment block zone maps".into());
     let (n_blocks, mut rest) = decode_varint(input).ok_or_else(err)?;
-    let mut builder = FlatTableZoneMapsBuilder::with_capacity(n_blocks);
+    let mut builder = FlatTableZoneMapsBuilder::with_capacity(n_blocks.min(rest.len()));
     let mut row_cols: Vec<ColZoneSummary> = Vec::with_capacity(MAX_ZONEMAP_COLS);
     for _ in 0..n_blocks {
         let (n_cols, r) = decode_varint(rest).ok_or_else(err)?;

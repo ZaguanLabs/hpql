@@ -23,8 +23,10 @@ use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use hpql_core::budget::{InterruptContext, check_interrupt_now, with_interrupt_context};
 use hpql_core::{HpqlError, Value};
 use hpql_crypto::MasterKey;
 use hpql_engine::{
@@ -422,6 +424,8 @@ pub struct BulkLoader<'a> {
     committed_rows: usize,
     defer_active: bool,
     auto_compact_on_finish: bool,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for BulkLoader<'_> {
@@ -435,6 +439,50 @@ impl Drop for BulkLoader<'_> {
 }
 
 impl BulkLoader<'_> {
+    /// Sets a cooperative wall-clock deadline checked during bulk staging, sorting, and flushing.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Sets a cooperative relative timeout from now for bulk staging, sorting, and flushing.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Instant::now().checked_add(timeout);
+        self
+    }
+
+    /// Sets an external cooperative cancellation flag checked during bulk staging, sorting, and flushing.
+    #[must_use]
+    pub fn with_cancel(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancelled);
+        self
+    }
+
+    fn interrupt_context(&self) -> Option<InterruptContext> {
+        if self.deadline.is_none() && self.cancel.is_none() {
+            None
+        } else {
+            Some(InterruptContext::new(self.deadline, self.cancel.clone()))
+        }
+    }
+
+    fn check_interrupt(&self) -> Result<(), HpqlError> {
+        check_interrupt_now()?;
+        if let Some(ref flag) = self.cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(HpqlError::ResourceLimit("query cancelled".into()));
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(HpqlError::ResourceLimit("query deadline exceeded".into()));
+        }
+        Ok(())
+    }
+
     /// Skips per-row foreign-key checks during bulk migration of an already-consistent
     /// external database (equivalent to `PRAGMA foreign_keys = OFF` during `SQLite` restore),
     /// enabling the parallel zero-allocation sorted bulk path on tables with `REFERENCES`.
@@ -461,20 +509,29 @@ impl BulkLoader<'_> {
 
     /// Immediately encodes and stages a single positional row for `table`.
     pub fn push(&mut self, table: &str, row: Vec<Value>) -> &mut Self {
+        if self.check_interrupt().is_err() {
+            return self;
+        }
+        let ctx = self.interrupt_context();
         if let Ok(engine) = self.db.engine() {
-            self.batch.push_row(engine, &self.db.default_db, table, row);
+            with_interrupt_context(ctx.as_ref(), || {
+                self.batch.push_row(engine, &self.db.default_db, table, row);
+            });
         }
         self
     }
 
     /// Immediately encodes and stages a batch of positional rows for `table`.
     pub fn extend(&mut self, table: &str, rows: Vec<Vec<Value>>) -> &mut Self {
-        if rows.is_empty() {
+        if rows.is_empty() || self.check_interrupt().is_err() {
             return self;
         }
+        let ctx = self.interrupt_context();
         if let Ok(engine) = self.db.engine() {
-            self.batch
-                .push_rows(engine, &self.db.default_db, table, rows);
+            with_interrupt_context(ctx.as_ref(), || {
+                self.batch
+                    .push_rows(engine, &self.db.default_db, table, rows);
+            });
         }
         self
     }
@@ -498,9 +555,11 @@ impl BulkLoader<'_> {
     /// multi-chunk cold builds avoid O(N^2) manifest amplification while remaining 100%
     /// atomic against the previous committed superblock on crash.
     pub fn flush_chunk(&mut self) -> Result<usize, HpqlError> {
+        self.check_interrupt()?;
         if self.batch.is_empty() {
             return Ok(0);
         }
+        let ctx = self.interrupt_context();
         let storage = self.db.storage_ref()?;
         let prev_dur = self.db.durability()?;
         if prev_dur != Durability::None {
@@ -508,11 +567,13 @@ impl BulkLoader<'_> {
         }
         storage.set_bulk_defer_manifest(true);
         self.defer_active = true;
-        let res = self.db.engine()?.flush_streaming_bulk(
-            &self.db.default_db,
-            &mut self.batch,
-            &mut self.tracker,
-        );
+        let res = with_interrupt_context(ctx.as_ref(), || {
+            self.db.engine()?.flush_streaming_bulk(
+                &self.db.default_db,
+                &mut self.batch,
+                &mut self.tracker,
+            )
+        });
         if prev_dur != Durability::None {
             let _ = self.db.set_durability(prev_dur);
         }
@@ -525,6 +586,8 @@ impl BulkLoader<'_> {
     /// publishing one manifest, flipping the A/B superblock, and syncing according to
     /// the database's configured [`StorageDurability`].
     pub fn finish(mut self) -> Result<usize, HpqlError> {
+        self.check_interrupt()?;
+        let ctx = self.interrupt_context();
         let storage = self.db.storage_ref()?;
         if !self.batch.is_empty() {
             // Write the final segment with deferred manifest, then release ALL bulk arena
@@ -535,17 +598,20 @@ impl BulkLoader<'_> {
             }
             storage.set_bulk_defer_manifest(true);
             self.defer_active = true;
-            let res = self.db.engine()?.flush_streaming_bulk(
-                &self.db.default_db,
-                &mut self.batch,
-                &mut self.tracker,
-            );
+            let res = with_interrupt_context(ctx.as_ref(), || {
+                self.db.engine()?.flush_streaming_bulk(
+                    &self.db.default_db,
+                    &mut self.batch,
+                    &mut self.tracker,
+                )
+            });
             if prev_dur != Durability::None {
                 let _ = self.db.set_durability(prev_dur);
             }
             let n = res?;
             self.committed_rows = self.committed_rows.saturating_add(n);
         }
+        self.check_interrupt()?;
         let deferred_seqs = self.batch.take_deferred_sequences();
         // Release all flat arenas and Bloom filters before sequence/manifest serialization!
         self.batch = StreamingBulkBatch::new();
@@ -556,14 +622,19 @@ impl BulkLoader<'_> {
                 if prev_dur != Durability::None {
                     self.db.set_durability(Durability::None)?;
                 }
-                let seq_res = self.db.engine()?.flush_deferred_sequences(&deferred_seqs);
+                let seq_res = with_interrupt_context(ctx.as_ref(), || {
+                    self.db.engine()?.flush_deferred_sequences(&deferred_seqs)
+                });
                 if prev_dur != Durability::None {
                     let _ = self.db.set_durability(prev_dur);
                 }
                 seq_res?;
             }
+            self.check_interrupt()?;
             self.defer_active = false;
-            storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)?;
+            with_interrupt_context(ctx.as_ref(), || {
+                storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)
+            })?;
         } else {
             self.defer_active = false;
             storage.set_bulk_defer_manifest(false);
@@ -585,6 +656,8 @@ pub struct OwnedBulkLoader {
     committed_rows: usize,
     defer_active: bool,
     auto_compact_on_finish: bool,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for OwnedBulkLoader {
@@ -598,6 +671,50 @@ impl Drop for OwnedBulkLoader {
 }
 
 impl OwnedBulkLoader {
+    /// Sets a cooperative wall-clock deadline checked during bulk staging, sorting, and flushing.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Sets a cooperative relative timeout from now for bulk staging, sorting, and flushing.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Instant::now().checked_add(timeout);
+        self
+    }
+
+    /// Sets an external cooperative cancellation flag checked during bulk staging, sorting, and flushing.
+    #[must_use]
+    pub fn with_cancel(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancelled);
+        self
+    }
+
+    fn interrupt_context(&self) -> Option<InterruptContext> {
+        if self.deadline.is_none() && self.cancel.is_none() {
+            None
+        } else {
+            Some(InterruptContext::new(self.deadline, self.cancel.clone()))
+        }
+    }
+
+    fn check_interrupt(&self) -> Result<(), HpqlError> {
+        check_interrupt_now()?;
+        if let Some(ref flag) = self.cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(HpqlError::ResourceLimit("query cancelled".into()));
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(HpqlError::ResourceLimit("query deadline exceeded".into()));
+        }
+        Ok(())
+    }
+
     /// Skips per-row foreign-key checks during bulk migration of an already-consistent
     /// external database.
     pub fn set_skip_fk_checks(&mut self, skip: bool) -> &mut Self {
@@ -616,20 +733,29 @@ impl OwnedBulkLoader {
 
     /// Immediately encodes and stages a single positional row for `table`.
     pub fn push(&mut self, table: &str, row: Vec<Value>) -> &mut Self {
+        if self.check_interrupt().is_err() {
+            return self;
+        }
+        let ctx = self.interrupt_context();
         if let Ok(engine) = self.db.engine() {
-            self.batch.push_row(engine, &self.db.default_db, table, row);
+            with_interrupt_context(ctx.as_ref(), || {
+                self.batch.push_row(engine, &self.db.default_db, table, row);
+            });
         }
         self
     }
 
     /// Immediately encodes and stages a batch of positional rows for `table`.
     pub fn extend(&mut self, table: &str, rows: Vec<Vec<Value>>) -> &mut Self {
-        if rows.is_empty() {
+        if rows.is_empty() || self.check_interrupt().is_err() {
             return self;
         }
+        let ctx = self.interrupt_context();
         if let Ok(engine) = self.db.engine() {
-            self.batch
-                .push_rows(engine, &self.db.default_db, table, rows);
+            with_interrupt_context(ctx.as_ref(), || {
+                self.batch
+                    .push_rows(engine, &self.db.default_db, table, rows);
+            });
         }
         self
     }
@@ -649,9 +775,11 @@ impl OwnedBulkLoader {
     /// Flushes all currently buffered rows into a compressed sorted segment and releases
     /// their in-memory buffers immediately, deferring manifest & `fsync` until [`Self::finish`].
     pub fn flush_chunk(&mut self) -> Result<usize, HpqlError> {
+        self.check_interrupt()?;
         if self.batch.is_empty() {
             return Ok(0);
         }
+        let ctx = self.interrupt_context();
         let storage = self.db.storage_ref()?;
         let prev_dur = self.db.durability()?;
         if prev_dur != Durability::None {
@@ -659,11 +787,13 @@ impl OwnedBulkLoader {
         }
         storage.set_bulk_defer_manifest(true);
         self.defer_active = true;
-        let res = self.db.engine()?.flush_streaming_bulk(
-            &self.db.default_db,
-            &mut self.batch,
-            &mut self.tracker,
-        );
+        let res = with_interrupt_context(ctx.as_ref(), || {
+            self.db.engine()?.flush_streaming_bulk(
+                &self.db.default_db,
+                &mut self.batch,
+                &mut self.tracker,
+            )
+        });
         if prev_dur != Durability::None {
             let _ = self.db.set_durability(prev_dur);
         }
@@ -674,6 +804,8 @@ impl OwnedBulkLoader {
 
     /// Finalizes the bulk load, publishing one manifest and flipping the A/B superblock.
     pub fn finish(mut self) -> Result<usize, HpqlError> {
+        self.check_interrupt()?;
+        let ctx = self.interrupt_context();
         let storage = self.db.storage_ref()?;
         if !self.batch.is_empty() {
             let prev_dur = self.db.durability()?;
@@ -682,17 +814,20 @@ impl OwnedBulkLoader {
             }
             storage.set_bulk_defer_manifest(true);
             self.defer_active = true;
-            let res = self.db.engine()?.flush_streaming_bulk(
-                &self.db.default_db,
-                &mut self.batch,
-                &mut self.tracker,
-            );
+            let res = with_interrupt_context(ctx.as_ref(), || {
+                self.db.engine()?.flush_streaming_bulk(
+                    &self.db.default_db,
+                    &mut self.batch,
+                    &mut self.tracker,
+                )
+            });
             if prev_dur != Durability::None {
                 let _ = self.db.set_durability(prev_dur);
             }
             let n = res?;
             self.committed_rows = self.committed_rows.saturating_add(n);
         }
+        self.check_interrupt()?;
         let deferred_seqs = self.batch.take_deferred_sequences();
         self.batch = StreamingBulkBatch::new();
         self.tracker = BulkUniqueTracker::new();
@@ -702,14 +837,19 @@ impl OwnedBulkLoader {
                 if prev_dur != Durability::None {
                     self.db.set_durability(Durability::None)?;
                 }
-                let seq_res = self.db.engine()?.flush_deferred_sequences(&deferred_seqs);
+                let seq_res = with_interrupt_context(ctx.as_ref(), || {
+                    self.db.engine()?.flush_deferred_sequences(&deferred_seqs)
+                });
                 if prev_dur != Durability::None {
                     let _ = self.db.set_durability(prev_dur);
                 }
                 seq_res?;
             }
+            self.check_interrupt()?;
             self.defer_active = false;
-            storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)?;
+            with_interrupt_context(ctx.as_ref(), || {
+                storage.publish_deferred_manifest_with_auto_compact(self.auto_compact_on_finish)
+            })?;
         } else {
             self.defer_active = false;
             storage.set_bulk_defer_manifest(false);
@@ -1490,6 +1630,8 @@ impl Database {
             committed_rows: 0,
             defer_active: false,
             auto_compact_on_finish: true,
+            deadline: None,
+            cancel: None,
         }
     }
 
@@ -1506,6 +1648,8 @@ impl Database {
             committed_rows: 0,
             defer_active: false,
             auto_compact_on_finish: true,
+            deadline: None,
+            cancel: None,
         }
     }
 

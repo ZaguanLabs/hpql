@@ -965,8 +965,13 @@ impl GroupDir {
                 };
                 let Some(opt_k) = key_opt else {
                     self.promote_to_multi(sqlite_mode);
-                    return self
-                        .get_or_insert_indexed(group_cols, iv, sqlite_mode, agg_specs, states);
+                    return self.get_or_insert_indexed(
+                        group_cols,
+                        iv,
+                        sqlite_mode,
+                        agg_specs,
+                        states,
+                    );
                 };
                 if let Some(k) = opt_k {
                     let h = hash_u64_salted(k.cast_unsigned());
@@ -1378,8 +1383,13 @@ impl Engine {
                 if !preds.is_empty() && !matches_preds_indexed(&preds, &iv)? {
                     return Ok(true);
                 }
-                let gidx =
-                    dir.get_or_insert_indexed(&group_cols, &iv, sqlite_mode, &agg_specs, &mut states)?;
+                let gidx = dir.get_or_insert_indexed(
+                    &group_cols,
+                    &iv,
+                    sqlite_mode,
+                    &agg_specs,
+                    &mut states,
+                )?;
                 let base = gidx * aggs_per_group;
                 for (a_i, &kind) in agg_specs.iter().enumerate() {
                     states[base + a_i].update_indexed(kind, &iv, sqlite_mode)?;
@@ -1389,8 +1399,13 @@ impl Engine {
                 if !preds.is_empty() && !matches_preds_slice(&preds, &vals)? {
                     return Ok(true);
                 }
-                let gidx =
-                    dir.get_or_insert_slice(&group_cols, &vals, sqlite_mode, &agg_specs, &mut states)?;
+                let gidx = dir.get_or_insert_slice(
+                    &group_cols,
+                    &vals,
+                    sqlite_mode,
+                    &agg_specs,
+                    &mut states,
+                )?;
                 let base = gidx * aggs_per_group;
                 for (a_i, &kind) in agg_specs.iter().enumerate() {
                     states[base + a_i].update_slice(kind, &vals, sqlite_mode)?;
@@ -2070,8 +2085,7 @@ impl Engine {
                     expr: Expr::Col(c),
                     alias,
                 } => {
-                    let Some(src) =
-                        resolve_join_col(c, tbl, left_alias, &right_tbl, right_alias)
+                    let Some(src) = resolve_join_col(c, tbl, left_alias, &right_tbl, right_alias)
                     else {
                         return Ok(None);
                     };
@@ -2196,8 +2210,7 @@ impl Engine {
             && (matches!(
                 plan,
                 AccessPlan::PkLookup { .. } | AccessPlan::PkMultiLookup { .. }
-            ) || (can_stream_limit
-                && limit.is_some_and(|l| offset.saturating_add(l) <= 256)));
+            ) || (can_stream_limit && limit.is_some_and(|l| offset.saturating_add(l) <= 256)));
         // Never downgrade a selective left access plan (e.g. `PkLookup`/`IndexScan`) into a
         // full right-table scan when the right join column is indexed (let bounded index probe run).
         if !prefer_pk_probe
@@ -2583,18 +2596,18 @@ impl Engine {
             true
         };
 
-        let mut out_rows: Vec<Row> =
-            Vec::with_capacity(limit.map_or(64, |l| l.min(4096)));
+        let mut out_rows: Vec<Row> = Vec::with_capacity(limit.map_or(64, |l| l.min(4096)));
         let mut left_buf: Vec<Value> = Vec::with_capacity(left_needed.len());
         let mut skip = if can_stream_limit { offset } else { 0 };
         let stream_limit = if can_stream_limit { limit } else { None };
         let mut left_type_mismatch = false;
 
         let emit_pair = |left_vals: &[Value],
-                             right_slice: Option<&[Value]>,
-                             out_rows: &mut Vec<Row>,
-                             skip: &mut usize|
+                         right_slice: Option<&[Value]>,
+                         out_rows: &mut Vec<Row>,
+                         skip: &mut usize|
          -> Result<bool, HpqlError> {
+            charge(0, 1)?;
             if let Some(rs) = right_slice {
                 if !post_right_preds.is_empty() && !matches_preds_slice(&post_right_preds, rs)? {
                     return Ok(true);

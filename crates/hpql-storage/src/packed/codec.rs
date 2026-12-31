@@ -28,6 +28,7 @@ const FLOAT_MODE_RAW: u8 = 3;
 
 const RD_MAX_DICT: usize = 15;
 const RD_ESCAPE: u64 = 15;
+const MAX_CODEC_ELEMENTS: usize = 16 * 1024 * 1024;
 
 const POW10_F64: [f64; 16] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -147,6 +148,11 @@ fn pack_bits_u64(values: impl Iterator<Item = u64>, width: u8, out: &mut Vec<u8>
 }
 
 fn unpack_bits_u64(input: &[u8], count: usize, width: u8) -> Result<Vec<u64>, HpqlError> {
+    if count > MAX_CODEC_ELEMENTS {
+        return Err(HpqlError::Corrupt(
+            "bitpack element count exceeds maximum limit".into(),
+        ));
+    }
     if width > 64 {
         return Err(HpqlError::Corrupt(format!("invalid bitpack width {width}")));
     }
@@ -306,6 +312,11 @@ impl BitpackIntCodec {
         }
         let mode = bytes[0];
         let count = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        if count > MAX_CODEC_ELEMENTS {
+            return Err(HpqlError::Corrupt(
+                "bitpack int element count exceeds maximum limit".into(),
+            ));
+        }
         let body = &bytes[5..];
         match mode {
             INT_MODE_CONSTANT => {
@@ -448,6 +459,11 @@ impl AlpFloatCodec {
         }
         let mode = bytes[0];
         let count = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        if count > MAX_CODEC_ELEMENTS {
+            return Err(HpqlError::Corrupt(
+                "ALP f64 element count exceeds maximum limit".into(),
+            ));
+        }
         let body = &bytes[5..];
         match mode {
             FLOAT_MODE_CONSTANT => {
@@ -533,6 +549,11 @@ impl AlpFloatCodec {
         }
         let mode = bytes[0];
         let count = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        if count > MAX_CODEC_ELEMENTS {
+            return Err(HpqlError::Corrupt(
+                "ALP f32 element count exceeds maximum limit".into(),
+            ));
+        }
         let body = &bytes[5..];
         match mode {
             FLOAT_MODE_CONSTANT => {

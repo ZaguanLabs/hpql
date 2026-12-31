@@ -287,7 +287,8 @@ fn seal_block_with_options(
     let (flag, body) = compress_block_into(raw, &mut scratch, allow_shuffle);
 
     if let Some(c) = cipher {
-        let mut out = Vec::with_capacity(hpql_crypto::NONCE_LEN + 1 + body.len() + hpql_crypto::TAG_LEN);
+        let mut out =
+            Vec::with_capacity(hpql_crypto::NONCE_LEN + 1 + body.len() + hpql_crypto::TAG_LEN);
         c.encrypt_page_with_flag_into(offset, flag, body, &mut out)?;
         Ok(out)
     } else {
@@ -318,6 +319,26 @@ thread_local! {
     };
 }
 
+const MAX_BLOCK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BLOCK_SEALED_BYTES: usize = 64 * 1024 * 1024 + 4096;
+
+fn validate_lz4_block_len(body: &[u8], label: &str) -> Result<usize, HpqlError> {
+    if body.len() < 4 {
+        return Err(HpqlError::Corrupt(format!(
+            "truncated {label} block header"
+        )));
+    }
+    let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    if raw_len > MAX_BLOCK_DECOMPRESSED_BYTES
+        || raw_len > body.len().saturating_mul(256).saturating_add(1024)
+    {
+        return Err(HpqlError::Corrupt(format!(
+            "block {label} declared size exceeds bounds"
+        )));
+    }
+    Ok(raw_len)
+}
+
 fn decompress_body_to_vec(
     flag: u8,
     body: &[u8],
@@ -329,17 +350,7 @@ fn decompress_body_to_vec(
         )));
     }
     if (flag & FLAG_SHUFFLE_LZ4) != 0 {
-        if body.len() < 4 {
-            return Err(HpqlError::Corrupt(
-                "truncated shuffle-LZ4 block header".into(),
-            ));
-        }
-        let raw_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-        if raw_len > body.len().saturating_mul(256).saturating_add(1024) {
-            return Err(HpqlError::Corrupt(
-                "block shuffle-LZ4 declared size exceeds bounds".into(),
-            ));
-        }
+        let raw_len = validate_lz4_block_len(body, "shuffle-LZ4")?;
         if shuf_buf.len() < raw_len {
             shuf_buf.resize(raw_len, 0);
         }
@@ -356,8 +367,12 @@ fn decompress_body_to_vec(
         }
         Ok(raw)
     } else if (flag & FLAG_LZ4) != 0 {
-        lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))
+        let raw_len = validate_lz4_block_len(body, "LZ4")?;
+        let mut raw = vec![0u8; raw_len];
+        let n = lz4_flex::block::decompress_into(&body[4..], &mut raw)
+            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?;
+        raw.truncate(n);
+        Ok(raw)
     } else {
         Ok(body.to_vec())
     }
@@ -416,8 +431,12 @@ pub(crate) fn unseal_block(
             "unsupported block compression flags 0x{flag:02x}"
         )));
     } else if (flag & FLAG_LZ4) != 0 {
-        lz4_flex::decompress_size_prepended(body)
-            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?
+        let raw_len = validate_lz4_block_len(body, "LZ4")?;
+        let mut raw = vec![0u8; raw_len];
+        let n = lz4_flex::block::decompress_into(&body[4..], &mut raw)
+            .map_err(|e| HpqlError::Corrupt(format!("block LZ4 decompression failed: {e}")))?;
+        raw.truncate(n);
+        raw
     } else {
         body.to_vec()
     };
@@ -645,7 +664,11 @@ impl<'a> BlockView<'a> {
             let (vtag, rest) = decode_varint(rest)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
-            if shared > key_buf.len() || rest.len() < unshared + vlen {
+            if shared > key_buf.len()
+                || unshared
+                    .checked_add(vlen)
+                    .is_none_or(|need| rest.len() < need)
+            {
                 return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
@@ -705,7 +728,11 @@ impl<'a> BlockView<'a> {
             let (vtag, rest) = decode_varint(rest)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
-            if shared > key_buf.len() || rest.len() < unshared + vlen {
+            if shared > key_buf.len()
+                || unshared
+                    .checked_add(vlen)
+                    .is_none_or(|need| rest.len() < need)
+            {
                 return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
@@ -870,7 +897,11 @@ impl<'a> BlockView<'a> {
             let (vtag, rest) = decode_varint(rest)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
-            if shared > key_buf.len() || rest.len() < unshared + vlen {
+            if shared > key_buf.len()
+                || unshared
+                    .checked_add(vlen)
+                    .is_none_or(|need| rest.len() < need)
+            {
                 return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
@@ -939,7 +970,11 @@ impl<'a> BlockView<'a> {
             let (vtag, rest) = decode_varint(rest)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
             let vlen = vtag.saturating_sub(1);
-            if shared > key_buf.len() || rest.len() < unshared + vlen {
+            if shared > key_buf.len()
+                || unshared
+                    .checked_add(vlen)
+                    .is_none_or(|need| rest.len() < need)
+            {
                 return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
             }
             key_buf.set_delta(shared, &rest[..unshared]);
@@ -1316,12 +1351,16 @@ impl ReusableBlockCursor {
         read_exact: impl FnOnce(&mut [u8]) -> io::Result<()>,
         auto_advance: bool,
     ) -> Result<(), HpqlError> {
+        if len > MAX_BLOCK_SEALED_BYTES {
+            return Err(HpqlError::Corrupt(format!(
+                "block sealed length {len} exceeds maximum limit"
+            )));
+        }
         if self.sealed_buf.len() < len {
             self.sealed_buf.resize(len, 0);
         }
-        read_exact(&mut self.sealed_buf[..len]).map_err(|e| {
-            HpqlError::Storage(format!("block read failed at {offset}: {e}"))
-        })?;
+        read_exact(&mut self.sealed_buf[..len])
+            .map_err(|e| HpqlError::Storage(format!("block read failed at {offset}: {e}")))?;
         let res = Self::unseal_parts_into(
             &self.sealed_buf[..len],
             offset,
@@ -1412,17 +1451,7 @@ impl ReusableBlockCursor {
             )));
         }
         let n = if (flag & FLAG_SHUFFLE_LZ4) != 0 {
-            if body.len() < 4 {
-                return Err(HpqlError::Corrupt(
-                    "truncated shuffle-LZ4 block header".into(),
-                ));
-            }
-            let expected_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-            if expected_len > body.len().saturating_mul(256).saturating_add(1024) {
-                return Err(HpqlError::Corrupt(
-                    "block shuffle-LZ4 declared size exceeds bounds".into(),
-                ));
-            }
+            let expected_len = validate_lz4_block_len(body, "shuffle-LZ4")?;
             if shuf_buf.len() < expected_len {
                 shuf_buf.resize(expected_len, 0);
             }
@@ -1439,15 +1468,7 @@ impl ReusableBlockCursor {
             }
             dec
         } else if (flag & FLAG_LZ4) != 0 {
-            if body.len() < 4 {
-                return Err(HpqlError::Corrupt("truncated LZ4 block header".into()));
-            }
-            let expected_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-            if expected_len > body.len().saturating_mul(256).saturating_add(1024) {
-                return Err(HpqlError::Corrupt(
-                    "block LZ4 declared size exceeds bounds".into(),
-                ));
-            }
+            let expected_len = validate_lz4_block_len(body, "LZ4")?;
             if raw.len() < expected_len {
                 raw.resize(expected_len, 0);
             }
@@ -1518,7 +1539,11 @@ impl ReusableBlockCursor {
         let (vtag, rest) =
             decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
         let vlen = vtag.saturating_sub(1);
-        if shared > self.cur_key.len() || rest.len() < unshared + vlen {
+        if shared > self.cur_key.len()
+            || unshared
+                .checked_add(vlen)
+                .is_none_or(|need| rest.len() < need)
+        {
             return Err(HpqlError::Storage("corrupt block entry bounds".into()));
         }
         self.cur_key.truncate(shared);
@@ -1642,7 +1667,11 @@ impl BlockStreamCursor {
         let (vtag, rest) =
             decode_varint(rest).ok_or_else(|| HpqlError::Corrupt("corrupt block varint".into()))?;
         let vlen = vtag.saturating_sub(1);
-        if shared > self.cur_key.len() || rest.len() < unshared + vlen {
+        if shared > self.cur_key.len()
+            || unshared
+                .checked_add(vlen)
+                .is_none_or(|need| rest.len() < need)
+        {
             return Err(HpqlError::Corrupt("corrupt block entry bounds".into()));
         }
         self.cur_key.set_delta(shared, &rest[..unshared]);

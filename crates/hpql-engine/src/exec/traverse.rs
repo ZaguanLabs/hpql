@@ -705,6 +705,7 @@ impl Engine {
         let mut data_cursor: Option<PointCursor<'_>> = None;
 
         for depth in 0..max_hops {
+            hpql_core::budget::charge(0, 1)?;
             if frontier.is_empty() || seen.len() >= max_visited {
                 break;
             }
@@ -720,6 +721,7 @@ impl Engine {
 
             // Expand frontier in exact FIFO order (preserving BFS determinism & fan_out).
             for (src, entry) in frontier.iter().copied().zip(resolved) {
+                hpql_core::budget::charge(0, 1)?;
                 if seen.len() >= max_visited {
                     break;
                 }
@@ -727,6 +729,7 @@ impl Engine {
                     Some(CachedAdjacency::Inline(neighbors)) => {
                         let mut fan = 0usize;
                         for &next in neighbors.iter() {
+                            hpql_core::budget::charge(24, 1)?;
                             if fan >= fan_out || seen.len() >= max_visited {
                                 break;
                             }

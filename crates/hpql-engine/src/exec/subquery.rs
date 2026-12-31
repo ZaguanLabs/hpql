@@ -143,6 +143,7 @@ impl CachedInSubquery {
             InSetStorage::FastSet { set, .. } => {
                 let mut matched = false;
                 for dv in set {
+                    charge(0, 1)?;
                     let v = &dv.0;
                     let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
                         crate::eval::values_equal_nocase(&lhs, v)?
@@ -159,6 +160,7 @@ impl CachedInSubquery {
             InSetStorage::Linear(values) => {
                 let mut matched = false;
                 for v in values {
+                    charge(0, 1)?;
                     let eq = if nocase && matches!((&lhs, v), (Value::Str(_), Value::Str(_))) {
                         crate::eval::values_equal_nocase(&lhs, v)?
                     } else {
@@ -463,7 +465,14 @@ fn check_query_and_columns(
         }
     }
     let out_scope_tbl = ScopeTable::Columns(out_cols.clone());
-    if !check_set_tail(engine, session, q, scopes, active_ctes, Some(&out_scope_tbl)) {
+    if !check_set_tail(
+        engine,
+        session,
+        q,
+        scopes,
+        active_ctes,
+        Some(&out_scope_tbl),
+    ) {
         return None;
     }
 
@@ -932,20 +941,13 @@ fn analyze_single_corr_eq(
     }
     let (corr_i, inner_col, outer_expr) = found_idx?;
 
-    let mut residual: Option<Expr> = None;
-    for (i, part) in parts.into_iter().enumerate() {
-        if i == corr_i {
-            continue;
-        }
-        residual = Some(match residual {
-            None => part.clone(),
-            Some(prev) => Expr::Binary {
-                left: Box::new(prev),
-                op: BinOp::And,
-                right: Box::new(part.clone()),
-            },
-        });
-    }
+    let residual_parts: Vec<Expr> = parts
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| i != corr_i)
+        .map(|(_, part)| part.clone())
+        .collect();
+    let residual = super::build_balanced_and(residual_parts);
 
     let inner_col_indexed = phys_tbl
         .as_deref()

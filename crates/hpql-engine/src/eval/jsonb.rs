@@ -154,7 +154,11 @@ fn decode_varint(buf: &[u8], mut pos: usize) -> Result<(usize, usize), HpqlError
             .get(pos)
             .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb varint".into()))?;
         pos += 1;
-        val |= usize::from(b & 0x7F)
+        let chunk = usize::from(b & 0x7F);
+        if shift == usize::BITS - 1 && chunk > 1 {
+            return Err(HpqlError::Corrupt("Jsonb varint overflow".into()));
+        }
+        val |= chunk
             .checked_shl(shift)
             .ok_or_else(|| HpqlError::Corrupt("Jsonb varint overflow".into()))?;
         if (b & 0x80) == 0 {
@@ -201,6 +205,7 @@ fn encode_value(val: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), 
             "JSON nesting depth limit exceeded".into(),
         ));
     }
+    charge(16, 1)?;
     match val {
         JsonValue::Null => out.push(TAG_NULL),
         JsonValue::Bool(false) => out.push(TAG_FALSE),
@@ -231,6 +236,7 @@ fn encode_value(val: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), 
         JsonValue::Array(items) => {
             let count = u32::try_from(items.len())
                 .map_err(|_| HpqlError::ResourceLimit("Jsonb array too large".into()))?;
+            charge(items.len().saturating_mul(4), items.len().max(1))?;
             let header_pos = out.len();
             out.push(TAG_ARRAY);
             out.extend_from_slice(&0u32.to_le_bytes()); // total_payload_len placeholder
@@ -250,6 +256,7 @@ fn encode_value(val: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), 
             out[header_pos + 1..header_pos + 5].copy_from_slice(&total_payload.to_le_bytes());
         }
         JsonValue::Object(map) => {
+            charge(map.len().saturating_mul(24), map.len().max(1))?;
             // Sort entries lexicographically by key bytes for O(log K) binary search.
             let mut entries: Vec<(&str, &JsonValue)> =
                 map.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -271,6 +278,7 @@ fn encode_value(val: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), 
             // Write contiguous key pool first for cache-friendly binary search comparisons.
             let mut key_spans: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
             for (k, _) in &entries {
+                charge(k.len(), 1)?;
                 let koff = u32::try_from(out.len() - body_base)
                     .map_err(|_| HpqlError::ResourceLimit("Jsonb object exceeds 4 GiB".into()))?;
                 let klen = u32::try_from(k.len())
@@ -301,14 +309,24 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
     if depth > MAX_NESTING_DEPTH {
         return Err(HpqlError::Corrupt("Jsonb nesting depth exceeded".into()));
     }
+    charge(0, 1)?;
     let tag = *buf
         .get(off)
         .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb node".into()))?;
     match tag {
         TAG_NULL | TAG_FALSE | TAG_TRUE => Ok(off + 1),
-        TAG_I64 | TAG_F64 => {
+        TAG_I64 => {
             if off + 9 > buf.len() {
                 return Err(HpqlError::Corrupt("truncated Jsonb numeric".into()));
+            }
+            Ok(off + 9)
+        }
+        TAG_F64 => {
+            if off + 9 > buf.len() {
+                return Err(HpqlError::Corrupt("truncated Jsonb numeric".into()));
+            }
+            if !read_f64(buf, off + 1)?.is_finite() {
+                return Err(HpqlError::Corrupt("non-finite f64 in Jsonb".into()));
             }
             Ok(off + 9)
         }
@@ -318,6 +336,7 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
                 .checked_add(len)
                 .filter(|&e| e <= buf.len())
                 .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb string".into()))?;
+            charge(0, 1 + len / 64)?;
             std::str::from_utf8(&buf[start..end])
                 .map_err(|_| HpqlError::Corrupt("invalid UTF-8 in Jsonb string".into()))?;
             Ok(end)
@@ -330,17 +349,25 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
                 .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb array".into()))?;
             let count = read_u32(buf, off + 5)? as usize;
             let table_start = off + 9;
+            let table_bytes = count
+                .checked_mul(4)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb array table".into()))?;
             let payload_base = table_start
-                .checked_add(count.saturating_mul(4))
+                .checked_add(table_bytes)
                 .filter(|&b| b <= end)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb array table".into()))?;
+            // Enforce strictly disjoint, monotonically advancing element byte spans so every
+            // byte of the buffer is visited at most once (blocks O(K^D) DAG hangs & bombs).
+            let mut cursor = payload_base;
             for i in 0..count {
                 let rel = read_u32(buf, table_start + i * 4)? as usize;
                 let elem_off = payload_base
                     .checked_add(rel)
-                    .filter(|&o| o < end)
+                    .filter(|&o| o >= cursor && o < end)
                     .ok_or_else(|| {
-                        HpqlError::Corrupt("corrupt Jsonb array element offset".into())
+                        HpqlError::Corrupt(
+                            "corrupt or overlapping Jsonb array element offset".into(),
+                        )
                     })?;
                 let elem_end = validate_node(buf, elem_off, depth + 1)?;
                 if elem_end > end {
@@ -348,6 +375,7 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
                         "Jsonb array element out of bounds".into(),
                     ));
                 }
+                cursor = elem_end;
             }
             Ok(end)
         }
@@ -359,19 +387,27 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
                 .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb object".into()))?;
             let count = read_u32(buf, off + 5)? as usize;
             let dir_start = off + 9;
+            let dir_bytes = count
+                .checked_mul(12)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb object directory".into()))?;
             let body_base = dir_start
-                .checked_add(count.saturating_mul(12))
+                .checked_add(dir_bytes)
                 .filter(|&b| b <= end)
                 .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb object directory".into()))?;
+            // Pass 1: validate strictly disjoint, monotonically advancing, strictly sorted keys.
             let mut prev_key: Option<&[u8]> = None;
+            let mut key_cursor = body_base;
             for i in 0..count {
+                charge(0, 1)?;
                 let slot = dir_start + i * 12;
                 let koff = read_u32(buf, slot)? as usize;
                 let klen = read_u32(buf, slot + 4)? as usize;
-                let voff = read_u32(buf, slot + 8)? as usize;
                 let kstart = body_base
                     .checked_add(koff)
-                    .ok_or_else(|| HpqlError::Corrupt("Jsonb key offset overflow".into()))?;
+                    .filter(|&s| s >= key_cursor)
+                    .ok_or_else(|| {
+                        HpqlError::Corrupt("overlapping or out-of-order Jsonb key offset".into())
+                    })?;
                 let kend = kstart
                     .checked_add(klen)
                     .filter(|&e| e <= end)
@@ -387,14 +423,24 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
                     ));
                 }
                 prev_key = Some(key_bytes);
+                key_cursor = kend;
+            }
+            // Pass 2: validate strictly disjoint, monotonically advancing values after keys.
+            let mut val_cursor = key_cursor;
+            for i in 0..count {
+                let slot = dir_start + i * 12;
+                let voff = read_u32(buf, slot + 8)? as usize;
                 let val_off = body_base
                     .checked_add(voff)
-                    .filter(|&o| o < end)
-                    .ok_or_else(|| HpqlError::Corrupt("Jsonb value offset out of bounds".into()))?;
+                    .filter(|&o| o >= val_cursor && o < end)
+                    .ok_or_else(|| {
+                        HpqlError::Corrupt("overlapping or out-of-bounds Jsonb value offset".into())
+                    })?;
                 let val_end = validate_node(buf, val_off, depth + 1)?;
                 if val_end > end {
                     return Err(HpqlError::Corrupt("Jsonb value out of bounds".into()));
                 }
+                val_cursor = val_end;
             }
             Ok(end)
         }
@@ -405,6 +451,7 @@ fn validate_node(buf: &[u8], off: usize, depth: usize) -> Result<usize, HpqlErro
 fn navigate_path(buf: &[u8], segs: &[PathSeg]) -> Result<Option<usize>, HpqlError> {
     let mut cur = 0usize;
     for seg in segs {
+        charge(0, 1)?;
         let tag = *buf
             .get(cur)
             .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb node".into()))?;
@@ -422,6 +469,7 @@ fn navigate_path(buf: &[u8], segs: &[PathSeg]) -> Result<Option<usize>, HpqlErro
                 let mut hi = count;
                 let mut matched = None;
                 while lo < hi {
+                    hpql_core::budget::check_interrupt()?;
                     let mid = lo + (hi - lo) / 2;
                     let slot = dir_start + mid * 12;
                     let koff = read_u32(buf, slot)? as usize;
@@ -503,6 +551,7 @@ fn decode_value(buf: &[u8], off: usize, depth: usize) -> Result<(JsonValue, usiz
     if depth > MAX_NESTING_DEPTH {
         return Err(HpqlError::Corrupt("Jsonb nesting depth exceeded".into()));
     }
+    charge(32, 1)?;
     let tag = *buf
         .get(off)
         .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb node".into()))?;
@@ -520,22 +569,35 @@ fn decode_value(buf: &[u8], off: usize, depth: usize) -> Result<(JsonValue, usiz
         }
         TAG_STR => {
             let (len, start) = decode_varint(buf, off + 1)?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb string".into()))?;
             let slice = buf
-                .get(start..start + len)
+                .get(start..end)
                 .ok_or_else(|| HpqlError::Corrupt("truncated Jsonb string".into()))?;
             let s = std::str::from_utf8(slice)
                 .map_err(|_| HpqlError::Corrupt("invalid UTF-8 in Jsonb string".into()))?;
-            Ok((JsonValue::String(s.to_owned()), start + len))
+            charge(s.len(), 0)?;
+            Ok((JsonValue::String(s.to_owned()), end))
         }
         TAG_ARRAY => {
             let payload_len = read_u32(buf, off + 1)? as usize;
             let count = read_u32(buf, off + 5)? as usize;
             let table_start = off + 9;
-            let payload_base = table_start + count * 4;
-            let mut items = Vec::with_capacity(count);
+            let table_bytes = count
+                .checked_mul(4)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb array table".into()))?;
+            let payload_base = table_start
+                .checked_add(table_bytes)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb array table".into()))?;
+            charge(count.saturating_mul(32), 1)?;
+            let mut items = Vec::with_capacity(count.min(buf.len() / 4));
             for i in 0..count {
                 let rel = read_u32(buf, table_start + i * 4)? as usize;
-                let (item, _) = decode_value(buf, payload_base + rel, depth + 1)?;
+                let elem_off = payload_base
+                    .checked_add(rel)
+                    .ok_or_else(|| HpqlError::Corrupt("Jsonb array offset overflow".into()))?;
+                let (item, _) = decode_value(buf, elem_off, depth + 1)?;
                 items.push(item);
             }
             Ok((JsonValue::Array(items), off + 5 + payload_len))
@@ -544,19 +606,35 @@ fn decode_value(buf: &[u8], off: usize, depth: usize) -> Result<(JsonValue, usiz
             let payload_len = read_u32(buf, off + 1)? as usize;
             let count = read_u32(buf, off + 5)? as usize;
             let dir_start = off + 9;
-            let body_base = dir_start + count * 12;
-            let mut map = Map::with_capacity(count);
+            let dir_bytes = count
+                .checked_mul(12)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb object directory".into()))?;
+            let body_base = dir_start
+                .checked_add(dir_bytes)
+                .ok_or_else(|| HpqlError::Corrupt("corrupt Jsonb object directory".into()))?;
+            charge(count.saturating_mul(48), 1)?;
+            let mut map = Map::with_capacity(count.min(buf.len() / 12));
             for i in 0..count {
                 let slot = dir_start + i * 12;
                 let koff = read_u32(buf, slot)? as usize;
                 let klen = read_u32(buf, slot + 4)? as usize;
                 let voff = read_u32(buf, slot + 8)? as usize;
+                let kstart = body_base
+                    .checked_add(koff)
+                    .ok_or_else(|| HpqlError::Corrupt("Jsonb key offset overflow".into()))?;
+                let kend = kstart
+                    .checked_add(klen)
+                    .ok_or_else(|| HpqlError::Corrupt("Jsonb key length overflow".into()))?;
                 let kslice = buf
-                    .get(body_base + koff..body_base + koff + klen)
+                    .get(kstart..kend)
                     .ok_or_else(|| HpqlError::Corrupt("Jsonb key out of bounds".into()))?;
                 let key = std::str::from_utf8(kslice)
                     .map_err(|_| HpqlError::Corrupt("invalid UTF-8 in Jsonb key".into()))?;
-                let (val, _) = decode_value(buf, body_base + voff, depth + 1)?;
+                charge(key.len(), 0)?;
+                let val_off = body_base
+                    .checked_add(voff)
+                    .ok_or_else(|| HpqlError::Corrupt("Jsonb value offset overflow".into()))?;
+                let (val, _) = decode_value(buf, val_off, depth + 1)?;
                 map.insert(key.to_owned(), val);
             }
             Ok((JsonValue::Object(map), off + 5 + payload_len))

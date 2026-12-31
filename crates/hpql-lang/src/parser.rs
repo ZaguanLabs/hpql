@@ -60,6 +60,7 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
     let mut parser = Parser::new(input, &tokens);
     let mut stmts = Vec::new();
     while !parser.is_eof() {
+        hpql_core::budget::check_interrupt()?;
         while parser.eat_kind(&TokenKind::Semicolon) {}
         if parser.is_eof() {
             break;
@@ -72,7 +73,20 @@ pub fn parse_program(input: &str) -> Result<Vec<Statement>, HpqlError> {
         // Reset per-statement operator counter so large dumps do not accumulate across statements.
         parser.operators = 0;
         parser.chain_height = 0;
+        let stmt_start_tok = parser.pos;
+        let stmt_start_byte = parser.peek().map_or(input.len(), |t| t.span.start);
         stmts.push(parser.parse_stmt()?);
+        let stmt_end_byte = parser
+            .tokens
+            .get(parser.pos.saturating_sub(1))
+            .map_or(stmt_start_byte, |t| t.span.end);
+        if parser.pos.saturating_sub(stmt_start_tok) > MAX_STATEMENT_TOKENS
+            || stmt_end_byte.saturating_sub(stmt_start_byte) > MAX_STATEMENT_BYTES
+        {
+            return Err(HpqlError::ResourceLimit(
+                "statement exceeds per-statement size or token limit".into(),
+            ));
+        }
         if !parser.is_eof() {
             parser.expect_kind(&TokenKind::Semicolon)?;
         }
@@ -89,12 +103,105 @@ struct Parser<'a> {
     operators: usize,
     chain_height: usize,
     counters: Vec<String>,
+    tuple_lparens: Option<Vec<bool>>,
 }
 
 const MAX_STMT_NESTING: usize = 32;
 const MAX_EXPR_NESTING: usize = 128;
 const MAX_EXPRESSION_OPERATORS: usize = 16_384;
 const MAX_CHAIN_HEIGHT: usize = 256;
+const MAX_CTES: usize = 128;
+const MAX_USING_COLS: usize = 256;
+
+fn build_balanced_binary(terms: Vec<Expr>, op: BinOp) -> Expr {
+    fn combine(terms: &mut std::vec::IntoIter<Expr>, n: usize, op: BinOp) -> Expr {
+        if n == 1 {
+            return terms.next().expect("counted operand");
+        }
+        let left = n.div_ceil(2);
+        Expr::Binary {
+            left: Box::new(combine(terms, left, op)),
+            op,
+            right: Box::new(combine(terms, n - left, op)),
+        }
+    }
+    let n = terms.len();
+    debug_assert!(n >= 1);
+    combine(&mut terms.into_iter(), n, op)
+}
+
+fn expr_node_count_capped(root: &Expr, cap: usize) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count > cap {
+            return count;
+        }
+        match node {
+            Expr::Not(e) | Expr::Collate { expr: e, .. } | Expr::IsNull { expr: e, .. } => {
+                stack.push(e);
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list.iter());
+            }
+            Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+            Expr::FuncCall { args, .. } => stack.extend(args.iter()),
+            Expr::Window { func, over } => {
+                stack.push(func);
+                stack.extend(over.partition_by.iter());
+                stack.extend(over.order_by.iter().map(|o| &o.expr));
+            }
+            Expr::GroupConcat(gc) => stack.extend(gc.expressions()),
+            Expr::FilteredAgg { agg, filter } => {
+                stack.push(agg);
+                stack.push(filter);
+            }
+            Expr::Exists {
+                filter: Some(f), ..
+            } => stack.push(f),
+            _ => {}
+        }
+    }
+    count
+}
+
+fn compute_tuple_lparens(tokens: &[Token]) -> Vec<bool> {
+    let mut out = vec![false; tokens.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen => stack.push(idx),
+            TokenKind::RParen => {
+                let _ = stack.pop();
+            }
+            TokenKind::Comma => {
+                if let Some(&open_idx) = stack.last() {
+                    out[open_idx] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 impl<'a> Parser<'a> {
     const fn new(input: &'a str, tokens: &'a [Token]) -> Self {
@@ -107,6 +214,7 @@ impl<'a> Parser<'a> {
             operators: 0,
             chain_height: 0,
             counters: Vec::new(),
+            tuple_lparens: None,
         }
     }
 
@@ -119,6 +227,7 @@ impl<'a> Parser<'a> {
                 "statement nesting limit exceeded".into(),
             ));
         }
+        hpql_core::budget::check_interrupt()?;
         self.depth += 1;
         let result = parse(self);
         self.depth -= 1;
@@ -128,7 +237,11 @@ impl<'a> Parser<'a> {
     // Bound the expression's total width independently from the recursive
     // paths walked by planning, evaluation, cloning and drop.
     fn count_operator(&mut self) -> Result<(), HpqlError> {
-        self.operators += 1;
+        self.add_operators(1)
+    }
+
+    fn add_operators(&mut self, n: usize) -> Result<(), HpqlError> {
+        self.operators = self.operators.saturating_add(n);
         if self.operators > MAX_EXPRESSION_OPERATORS {
             return Err(HpqlError::ResourceLimit(
                 "expression operator limit exceeded".into(),
@@ -1285,6 +1398,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, HpqlError> {
         let mut joins = Vec::new();
         while self.is_kw("INNER") || self.is_kw("LEFT") || self.is_kw("CROSS") || self.is_kw("JOIN")
@@ -1339,6 +1453,12 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("USING") {
                 self.expect_kind(&TokenKind::LParen)?;
                 loop {
+                    hpql_core::budget::check_interrupt()?;
+                    if using_cols.len() >= MAX_USING_COLS {
+                        return Err(HpqlError::ResourceLimit(
+                            "JOIN USING column limit exceeded".into(),
+                        ));
+                    }
                     using_cols.push(self.expect_ident()?);
                     if !self.eat_kind(&TokenKind::Comma) {
                         break;
@@ -1346,9 +1466,9 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind(&TokenKind::RParen)?;
                 let right_qual = join_alias.as_deref().unwrap_or(&join_table).to_owned();
-                let mut acc: Option<Expr> = None;
+                let mut eqs = Vec::with_capacity(using_cols.len());
                 for col in &using_cols {
-                    let eq = Expr::Binary {
+                    eqs.push(Expr::Binary {
                         left: Box::new(Expr::Col(ColRef {
                             qualifier: None,
                             name: col.clone(),
@@ -1358,17 +1478,13 @@ impl<'a> Parser<'a> {
                             qualifier: Some(right_qual.clone()),
                             name: col.clone(),
                         })),
-                    };
-                    acc = Some(match acc {
-                        None => eq,
-                        Some(prev) => Expr::Binary {
-                            left: Box::new(prev),
-                            op: BinOp::And,
-                            right: Box::new(eq),
-                        },
                     });
                 }
-                acc.unwrap_or(Expr::Bool(true))
+                if eqs.is_empty() {
+                    Expr::Bool(true)
+                } else {
+                    build_balanced_binary(eqs, BinOp::And)
+                }
             } else if is_cross || kind == JoinKind::Left || table_func.is_some() {
                 Expr::Bool(true)
             } else {
@@ -1511,6 +1627,12 @@ impl<'a> Parser<'a> {
         let with_recursive = self.eat_kw("RECURSIVE");
         let mut ctes = Vec::new();
         loop {
+            hpql_core::budget::check_interrupt()?;
+            if ctes.len() >= MAX_CTES {
+                return Err(HpqlError::ResourceLimit(
+                    "WITH CTE count limit exceeded".into(),
+                ));
+            }
             let name = self.expect_ident()?;
             let mut columns = Vec::new();
             if self.eat_kind(&TokenKind::LParen) {
@@ -2273,31 +2395,33 @@ impl<'a> Parser<'a> {
                 "statement nesting limit exceeded".into(),
             ));
         }
+        hpql_core::budget::check_interrupt()?;
         self.expr_depth += 1;
-        let outer = std::mem::take(&mut self.chain_height);
-        let first = self.parse_and();
-        let result = match first {
-            Ok(expr) if self.is_kw("OR") => {
-                self.logical_chain_rest(outer, expr, "OR", BinOp::Or, Self::parse_and)
+        let saved_chain = self.chain_height;
+        let result = (|| {
+            self.extend_chain(1)?;
+            let first = self.parse_and()?;
+            if self.is_kw("OR") {
+                self.logical_chain_rest(saved_chain, first, "OR", BinOp::Or, Self::parse_and)
+            } else {
+                Ok(first)
             }
-            Ok(expr) => {
-                self.chain_height = self.chain_height.max(outer);
-                Ok(expr)
-            }
-            Err(e) => Err(e),
-        };
+        })();
+        self.chain_height = saved_chain;
         self.expr_depth -= 1;
         result
     }
 
     fn parse_and(&mut self) -> Result<Expr, HpqlError> {
-        let outer = std::mem::take(&mut self.chain_height);
+        let saved_chain = self.chain_height;
         let first = self.parse_cmp()?;
         if !self.is_kw("AND") {
-            self.chain_height = self.chain_height.max(outer);
+            self.chain_height = saved_chain;
             return Ok(first);
         }
-        self.logical_chain_rest(outer, first, "AND", BinOp::And, Self::parse_cmp)
+        let res = self.logical_chain_rest(saved_chain, first, "AND", BinOp::And, Self::parse_cmp);
+        self.chain_height = saved_chain;
+        res
     }
 
     // AND and OR are associative under three-valued logic. Balance each
@@ -2311,34 +2435,21 @@ impl<'a> Parser<'a> {
         op: BinOp,
         operand: fn(&mut Self) -> Result<Expr, HpqlError>,
     ) -> Result<Expr, HpqlError> {
-        fn combine(terms: &mut std::vec::IntoIter<Expr>, n: usize, op: BinOp) -> Expr {
-            if n == 1 {
-                return terms.next().expect("counted operand");
-            }
-            let left = n.div_ceil(2);
-            Expr::Binary {
-                left: Box::new(combine(terms, left, op)),
-                op,
-                right: Box::new(combine(terms, n - left, op)),
-            }
-        }
-
         let mut terms = vec![first];
-        let mut deepest = self.chain_height;
         while self.eat_kw(keyword) {
+            hpql_core::budget::check_interrupt()?;
             self.count_operator()?;
-            self.chain_height = 0;
+            self.chain_height = outer;
             terms.push(operand(self)?);
-            deepest = deepest.max(self.chain_height);
         }
         let n = terms.len();
-        self.chain_height = deepest;
+        self.chain_height = outer;
         self.extend_chain(n.next_power_of_two().ilog2() as usize)?;
-        self.chain_height = self.chain_height.max(outer);
-        Ok(combine(&mut terms.into_iter(), n, op))
+        self.chain_height = outer;
+        Ok(build_balanced_binary(terms, op))
     }
 
-    fn is_tuple_ahead(&self) -> bool {
+    fn is_tuple_ahead(&mut self) -> bool {
         if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
             return false;
         }
@@ -2351,8 +2462,12 @@ impl<'a> Parser<'a> {
         ) {
             return false;
         }
+        if let Some(ref cache) = self.tuple_lparens {
+            return cache.get(self.pos).copied().unwrap_or(false);
+        }
         let mut depth = 0usize;
         let mut idx = self.pos;
+        let mut scanned = 0usize;
         while let Some(tok) = self.tokens.get(idx) {
             match tok.kind {
                 TokenKind::LParen => depth += 1,
@@ -2366,6 +2481,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             idx += 1;
+            scanned += 1;
+            if scanned >= 64 {
+                let cache = compute_tuple_lparens(self.tokens);
+                let ans = cache.get(self.pos).copied().unwrap_or(false);
+                self.tuple_lparens = Some(cache);
+                return ans;
+            }
         }
         false
     }
@@ -2384,7 +2506,7 @@ impl<'a> Parser<'a> {
     }
 
     fn desugar_tuple_cmp(
-        &self,
+        &mut self,
         lhs: Vec<Expr>,
         op: BinOp,
         rhs: Vec<Expr>,
@@ -2393,50 +2515,50 @@ impl<'a> Parser<'a> {
             return Err(self.err("row-value tuple comparison requires matching arity >= 2"));
         }
         let k = lhs.len();
+        self.add_operators(k)?;
         match op {
             BinOp::Eq | BinOp::Is => {
-                let mut iter = lhs.into_iter().zip(rhs);
-                let (l0, r0) = iter.next().expect("arity >= 2");
-                let mut acc = Expr::Binary {
-                    left: Box::new(l0),
-                    op,
-                    right: Box::new(r0),
-                };
-                for (l, r) in iter {
-                    acc = Expr::Binary {
-                        left: Box::new(acc),
-                        op: BinOp::And,
-                        right: Box::new(Expr::Binary {
-                            left: Box::new(l),
-                            op,
-                            right: Box::new(r),
-                        }),
-                    };
+                let mut eqs = Vec::with_capacity(k);
+                for (l, r) in lhs.into_iter().zip(rhs) {
+                    eqs.push(Expr::Binary {
+                        left: Box::new(l),
+                        op,
+                        right: Box::new(r),
+                    });
                 }
-                Ok(acc)
+                Ok(build_balanced_binary(eqs, BinOp::And))
             }
             BinOp::NotEq | BinOp::IsNot => {
-                let mut iter = lhs.into_iter().zip(rhs);
-                let (l0, r0) = iter.next().expect("arity >= 2");
-                let mut acc = Expr::Binary {
-                    left: Box::new(l0),
-                    op,
-                    right: Box::new(r0),
-                };
-                for (l, r) in iter {
-                    acc = Expr::Binary {
-                        left: Box::new(acc),
-                        op: BinOp::Or,
-                        right: Box::new(Expr::Binary {
-                            left: Box::new(l),
-                            op,
-                            right: Box::new(r),
-                        }),
-                    };
+                let mut neqs = Vec::with_capacity(k);
+                for (l, r) in lhs.into_iter().zip(rhs) {
+                    neqs.push(Expr::Binary {
+                        left: Box::new(l),
+                        op,
+                        right: Box::new(r),
+                    });
                 }
-                Ok(acc)
+                Ok(build_balanced_binary(neqs, BinOp::Or))
             }
             BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let remaining = MAX_EXPRESSION_OPERATORS.saturating_sub(self.operators);
+                // Charge every duplicated subtree BEFORE cloning to block 3^d exponential AST bombs.
+                let mut dup_nodes = 0usize;
+                for i in 0..k - 1 {
+                    let copies = if i == 0 { 2 } else { 1 };
+                    let ln = expr_node_count_capped(&lhs[i], remaining);
+                    let rn = expr_node_count_capped(&rhs[i], remaining);
+                    dup_nodes = dup_nodes
+                        .saturating_add(ln.saturating_add(rn).saturating_mul(copies))
+                        .saturating_add(3);
+                    if dup_nodes > remaining {
+                        return Err(HpqlError::ResourceLimit(
+                            "expression operator limit exceeded".into(),
+                        ));
+                    }
+                }
+                self.add_operators(dup_nodes)?;
+                self.extend_chain(k.saturating_mul(2))?;
+
                 let (strict, loose) = match op {
                     BinOp::Lt | BinOp::LtEq => (BinOp::Lt, BinOp::LtEq),
                     _ => (BinOp::Gt, BinOp::GtEq),
@@ -2506,18 +2628,22 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("IN") {
             self.expect_kind(&TokenKind::LParen)?;
+            let remaining = MAX_EXPRESSION_OPERATORS.saturating_sub(self.operators);
+            let mut lhs_nodes = 0usize;
+            for e in &lhs {
+                lhs_nodes = lhs_nodes.saturating_add(expr_node_count_capped(e, remaining));
+            }
             let first_rhs = self.parse_tuple_exprs()?;
-            let mut acc = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, first_rhs)?;
+            let mut terms = vec![self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, first_rhs)?];
             while self.eat_kind(&TokenKind::Comma) {
+                hpql_core::budget::check_interrupt()?;
+                // Charge full cloned LHS size on every additional RHS tuple to stop O(M*|lhs|) bombs.
+                self.add_operators(lhs_nodes.max(1))?;
                 let next_rhs = self.parse_tuple_exprs()?;
-                let term = self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, next_rhs)?;
-                acc = Expr::Binary {
-                    left: Box::new(acc),
-                    op: BinOp::Or,
-                    right: Box::new(term),
-                };
+                terms.push(self.desugar_tuple_cmp(lhs.clone(), BinOp::Eq, next_rhs)?);
             }
             self.expect_kind(&TokenKind::RParen)?;
+            let acc = build_balanced_binary(terms, BinOp::Or);
             return Ok(if negated_in {
                 Expr::Not(Box::new(acc))
             } else {
@@ -2566,6 +2692,7 @@ impl<'a> Parser<'a> {
         }
         let mut list = vec![self.parse_expr()?];
         while self.eat_kind(&TokenKind::Comma) {
+            hpql_core::budget::check_interrupt()?;
             list.push(self.parse_expr()?);
         }
         self.expect_kind(&TokenKind::RParen)?;
@@ -2577,18 +2704,26 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, HpqlError> {
-        if self.eat_kw("NOT") {
-            return Ok(Expr::Not(Box::new(self.parse_cmp()?)));
+        let mut not_count = 0usize;
+        while self.eat_kw("NOT") {
+            self.count_operator()?;
+            self.extend_chain(1)?;
+            not_count += 1;
         }
-        if self.is_tuple_ahead() {
-            return self.parse_tuple_cmp();
-        }
-        let left = self.parse_arith(1)?;
-        if self.peek_starts_cmp_tail() {
-            self.parse_cmp_tail(left)
+        let mut expr = if self.is_tuple_ahead() {
+            self.parse_tuple_cmp()?
         } else {
-            Ok(left)
+            let left = self.parse_arith(1)?;
+            if self.peek_starts_cmp_tail() {
+                self.parse_cmp_tail(left)?
+            } else {
+                left
+            }
+        };
+        for _ in 0..not_count {
+            expr = Expr::Not(Box::new(expr));
         }
+        Ok(expr)
     }
 
     fn peek_starts_cmp_tail(&self) -> bool {
@@ -2721,40 +2856,48 @@ impl<'a> Parser<'a> {
     /// Precedence-climbing arithmetic/bitwise parser collapsing `|`, `&`, `<<`/`>>`,
     /// `+`/`-`/`||`, `*`/`/`/`%`/`FDIV`, and `COLLATE` into a single stack frame.
     fn parse_arith(&mut self, min_prec: u8) -> Result<Expr, HpqlError> {
-        let mut left = self.parse_primary()?;
-        while self.eat_kw("COLLATE") {
-            left = self.parse_collate_rhs(left)?;
-        }
-        while let Some((prec, op)) = self.peek_arith_op() {
-            if prec < min_prec {
-                break;
+        let saved_chain = self.chain_height;
+        let res = (|| {
+            let mut left = self.parse_primary()?;
+            while self.eat_kw("COLLATE") {
+                self.count_operator()?;
+                self.extend_chain(1)?;
+                left = self.parse_collate_rhs(left)?;
             }
-            self.pos += 1;
-            let interval = matches!(op, BinOp::Add | BinOp::Sub) && self.eat_kw("INTERVAL");
-            let right = self.parse_arith(prec + 1)?;
-            self.count_operator()?;
-            self.extend_chain(1)?;
-            if interval {
-                self.expect_kw("SECOND")?;
-                left = Expr::FuncCall {
-                    name: if op == BinOp::Add {
-                        "add_seconds"
-                    } else {
-                        "sub_seconds"
-                    }
-                    .into(),
-                    distinct: false,
-                    args: vec![left, right],
+            while let Some((prec, op)) = self.peek_arith_op() {
+                if prec < min_prec {
+                    break;
+                }
+                hpql_core::budget::check_interrupt()?;
+                self.pos += 1;
+                let interval = matches!(op, BinOp::Add | BinOp::Sub) && self.eat_kw("INTERVAL");
+                self.count_operator()?;
+                self.extend_chain(1)?;
+                let right = self.parse_arith(prec + 1)?;
+                if interval {
+                    self.expect_kw("SECOND")?;
+                    left = Expr::FuncCall {
+                        name: if op == BinOp::Add {
+                            "add_seconds"
+                        } else {
+                            "sub_seconds"
+                        }
+                        .into(),
+                        distinct: false,
+                        args: vec![left, right],
+                    };
+                    continue;
+                }
+                left = Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
                 };
-                continue;
             }
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+            Ok(left)
+        })();
+        self.chain_height = saved_chain;
+        res
     }
 
     fn peek_arith_op(&self) -> Option<(u8, BinOp)> {

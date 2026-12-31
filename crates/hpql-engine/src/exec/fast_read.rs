@@ -200,6 +200,7 @@ impl PosPred {
                 }
                 let mut saw_null = false;
                 for item in values {
+                    charge(0, 1)?;
                     if matches!(item, Value::Null) {
                         saw_null = true;
                         continue;
@@ -334,6 +335,7 @@ impl PosPred {
                 let mut saw_null = false;
                 let mut owned_fallback: Option<Value> = None;
                 for item in values {
+                    charge(0, 1)?;
                     if matches!(item, Value::Null) {
                         saw_null = true;
                         continue;
@@ -485,6 +487,7 @@ impl PredTemplate {
                 let mut saw_null = false;
                 let mut owned_fallback: Option<Value> = None;
                 for item in values {
+                    charge(0, 1)?;
                     let v = item.resolve(params)?;
                     if matches!(v, Value::Null) {
                         saw_null = true;
@@ -539,6 +542,7 @@ impl PredTemplate {
                 }
                 let mut saw_null = false;
                 for item in values {
+                    charge(0, 1)?;
                     let v = item.resolve(params)?;
                     if matches!(v, Value::Null) {
                         saw_null = true;
@@ -1616,7 +1620,11 @@ impl ProjectionSpec {
 }
 
 #[inline]
-fn col_pos_alias(tbl: &TableDef, alias: Option<&str>, col: &hpql_lang::ast::ColRef) -> Option<usize> {
+fn col_pos_alias(
+    tbl: &TableDef,
+    alias: Option<&str>,
+    col: &hpql_lang::ast::ColRef,
+) -> Option<usize> {
     if !qualifier_matches_table(col.qualifier.as_deref(), &tbl.name, alias) {
         return None;
     }
@@ -2396,7 +2404,10 @@ fn index_satisfies_order(
 }
 
 #[inline]
-pub(super) fn matches_preds_indexed(preds: &[PosPred], view: &IndexedRowView<'_>) -> Result<bool, HpqlError> {
+pub(super) fn matches_preds_indexed(
+    preds: &[PosPred],
+    view: &IndexedRowView<'_>,
+) -> Result<bool, HpqlError> {
     for pred in preds {
         if !pred.eval_indexed(view)? {
             return Ok(false);
@@ -3774,6 +3785,7 @@ impl Engine {
                                     || matches_templates_indexed(active_preds, &iv, params)?
                                 {
                                     let values = iv.decode_selected(&plan.proj_indices)?;
+                                    charge_row_mem(&values)?;
                                     rows.push(Row { values });
                                 }
                             } else {
@@ -3781,11 +3793,12 @@ impl Engine {
                                 if active_preds.is_empty()
                                     || matches_templates_slice(active_preds, &vals, params)?
                                 {
-                                    let values = plan
+                                    let values: Vec<Value> = plan
                                         .proj_indices
                                         .iter()
                                         .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
                                         .collect();
+                                    charge_row_mem(&values)?;
                                     rows.push(Row { values });
                                 }
                             }
@@ -3877,6 +3890,7 @@ impl Engine {
                                         &key_vals_buf,
                                     )?);
                                 }
+                                charge_row_mem(&values)?;
                                 out_rows.push(Row { values });
                                 Ok(out_rows.len() < want)
                             },
@@ -3927,6 +3941,7 @@ impl Engine {
                                         }
                                     }
                                     let values = iv.decode_selected(&plan.proj_indices)?;
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 } else {
@@ -3949,11 +3964,12 @@ impl Engine {
                                             last_pk_val = vals.get(plan.pk_idx).cloned();
                                         }
                                     }
-                                    let values = plan
+                                    let values: Vec<Value> = plan
                                         .proj_indices
                                         .iter()
                                         .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
                                         .collect();
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 }
@@ -3981,6 +3997,7 @@ impl Engine {
                         if active_preds.is_empty()
                             || matches_templates_slice(active_preds, &vals, params)?
                         {
+                            charge_row_mem(&vals)?;
                             matched.push(vals);
                         }
                         Ok(true)
@@ -4070,6 +4087,7 @@ impl Engine {
                                         }
                                     }
                                     let values = iv.decode_selected(&plan.proj_indices)?;
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 } else {
@@ -4092,11 +4110,12 @@ impl Engine {
                                             last_pk_val = vals.get(plan.pk_idx).cloned();
                                         }
                                     }
-                                    let values = plan
+                                    let values: Vec<Value> = plan
                                         .proj_indices
                                         .iter()
                                         .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
                                         .collect();
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 }
@@ -4132,7 +4151,7 @@ impl Engine {
                                 || matches_templates_indexed(active_preds, &iv, params)?
                             {
                                 let vals = iv.decode_selected(&needed_cols)?;
-                                charge(size_of::<Vec<Value>>(), 0)?;
+                                charge_row_mem(&vals)?;
                                 matched.push(vals);
                             }
                         } else {
@@ -4140,8 +4159,9 @@ impl Engine {
                             if active_preds.is_empty()
                                 || matches_templates_slice(active_preds, &vals, params)?
                             {
-                                charge(size_of::<Vec<Value>>(), 0)?;
-                                matched.push(select_from_slice(&vals, &needed_cols));
+                                let selected = select_from_slice(&vals, &needed_cols);
+                                charge_row_mem(&selected)?;
+                                matched.push(selected);
                             }
                         }
                         Ok(true)
@@ -4235,6 +4255,7 @@ impl Engine {
                                         }
                                     }
                                     let values = iv.decode_selected(&plan.proj_indices)?;
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 } else {
@@ -4257,11 +4278,12 @@ impl Engine {
                                             last_pk_val = vals.get(plan.pk_idx).cloned();
                                         }
                                     }
-                                    let values = plan
+                                    let values: Vec<Value> = plan
                                         .proj_indices
                                         .iter()
                                         .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
                                         .collect();
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 }
@@ -4297,7 +4319,7 @@ impl Engine {
                                 || matches_templates_indexed(active_preds, &iv, params)?
                             {
                                 let vals = iv.decode_selected(&needed_cols)?;
-                                charge(size_of::<Vec<Value>>(), 0)?;
+                                charge_row_mem(&vals)?;
                                 matched.push(vals);
                             }
                         } else {
@@ -4305,8 +4327,9 @@ impl Engine {
                             if active_preds.is_empty()
                                 || matches_templates_slice(active_preds, &vals, params)?
                             {
-                                charge(size_of::<Vec<Value>>(), 0)?;
-                                matched.push(select_from_slice(&vals, &needed_cols));
+                                let selected = select_from_slice(&vals, &needed_cols);
+                                charge_row_mem(&selected)?;
+                                matched.push(selected);
                             }
                         }
                         Ok(true)
@@ -4432,6 +4455,7 @@ impl Engine {
                                         }
                                     }
                                     let values = iv.decode_selected(&plan.proj_indices)?;
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 } else {
@@ -4454,11 +4478,12 @@ impl Engine {
                                             last_pk_val = vals.get(plan.pk_idx).cloned();
                                         }
                                     }
-                                    let values = plan
+                                    let values: Vec<Value> = plan
                                         .proj_indices
                                         .iter()
                                         .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
                                         .collect();
+                                    charge_row_mem(&values)?;
                                     out_rows.push(Row { values });
                                     Ok(out_rows.len() < want)
                                 }
@@ -4492,7 +4517,7 @@ impl Engine {
                                 || matches_templates_indexed(active_preds, &iv, params)?
                             {
                                 let vals = iv.decode_selected(&needed_cols)?;
-                                charge(size_of::<Vec<Value>>(), 0)?;
+                                charge_row_mem(&vals)?;
                                 matched.push(vals);
                             }
                         } else {
@@ -4500,8 +4525,9 @@ impl Engine {
                             if active_preds.is_empty()
                                 || matches_templates_slice(active_preds, &vals, params)?
                             {
-                                charge(size_of::<Vec<Value>>(), 0)?;
-                                matched.push(select_from_slice(&vals, &needed_cols));
+                                let selected = select_from_slice(&vals, &needed_cols);
+                                charge_row_mem(&selected)?;
+                                matched.push(selected);
                             }
                         }
                         Ok(true)
@@ -5111,35 +5137,35 @@ impl Engine {
                 need_cursor && limit.is_some(),
             );
         let mut matched: Vec<Vec<Value>> = Vec::new();
-        let push_matched_raw = |raw: &[u8], matched: &mut Vec<Vec<Value>>| -> Result<(), HpqlError> {
-            if let Some(iv) = IndexedRowView::parse(raw) {
-                if matches_preds_indexed(&preds, &iv)? {
-                    let vals = iv.decode_selected(&needed_cols)?;
-                    charge(size_of::<Vec<Value>>(), 0)?;
-                    matched.push(vals);
+        let push_matched_raw =
+            |raw: &[u8], matched: &mut Vec<Vec<Value>>| -> Result<(), HpqlError> {
+                if let Some(iv) = IndexedRowView::parse(raw) {
+                    if matches_preds_indexed(&preds, &iv)? {
+                        let vals = iv.decode_selected(&needed_cols)?;
+                        charge_row_mem(&vals)?;
+                        matched.push(vals);
+                    }
+                } else {
+                    let vals = decode_positional_for_table(tbl, raw)?;
+                    if matches_preds_slice(&preds, &vals)? {
+                        let selected = select_from_slice(&vals, &needed_cols);
+                        charge_row_mem(&selected)?;
+                        matched.push(selected);
+                    }
                 }
-            } else {
-                let vals = decode_positional_for_table(tbl, raw)?;
-                if matches_preds_slice(&preds, &vals)? {
-                    charge(size_of::<Vec<Value>>(), 0)?;
-                    matched.push(select_from_slice(&vals, &needed_cols));
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         match plan {
             AccessPlan::PkMultiLookup { key_vals } => {
                 let mut seen = HashSet::with_capacity(key_vals.len());
                 let mut keys = Vec::with_capacity(key_vals.len());
                 for kv in key_vals {
-                    if let crate::eval::EqProbe::Match(coerced) =
-                        crate::eval::coerce_exact_eq_probe(
-                            kv,
-                            &tbl.columns[pk_idx].col_type,
-                            false,
-                            &tbl.columns[pk_idx].name,
-                        )
-                    {
+                    if let crate::eval::EqProbe::Match(coerced) = crate::eval::coerce_exact_eq_probe(
+                        kv,
+                        &tbl.columns[pk_idx].col_type,
+                        false,
+                        &tbl.columns[pk_idx].name,
+                    ) {
                         let k = encode_key_value(&coerced);
                         if seen.insert(k.clone()) {
                             keys.push(k);

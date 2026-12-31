@@ -589,7 +589,8 @@ impl ResolvedPositionalIndex {
                     for (ci, cname) in cols {
                         map.insert(cname.clone(), vals.get(*ci).cloned().unwrap_or(Value::Null));
                     }
-                    let v = normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
+                    let v =
+                        normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
                     if matches!(v, Value::Null) {
                         has_null = true;
                     }
@@ -669,7 +670,8 @@ impl ResolvedPositionalIndex {
                     for (ci, cname) in cols {
                         map.insert(cname.clone(), lookup(*ci));
                     }
-                    let v = normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
+                    let v =
+                        normalize_expr_index_val(expr, eval_expr(expr, Some(&map), &empty_params)?);
                     if matches!(v, Value::Null) {
                         has_null = true;
                     }
@@ -1013,6 +1015,10 @@ impl StreamingBulkBatch {
         if self.first_err.is_some() {
             return;
         }
+        if let Err(e) = hpql_core::budget::check_interrupt() {
+            self.first_err = Some(e);
+            return;
+        }
         match self.get_or_init_table(engine, db, table) {
             Ok(pos) => {
                 if let Err(e) = self.encode_one_row(engine, db, pos, row, false) {
@@ -1025,6 +1031,10 @@ impl StreamingBulkBatch {
 
     pub fn push_rows(&mut self, engine: &Engine, db: &str, table: &str, mut rows: Vec<Vec<Value>>) {
         if rows.is_empty() || self.first_err.is_some() {
+            return;
+        }
+        if let Err(e) = hpql_core::budget::check_interrupt_now() {
+            self.first_err = Some(e);
             return;
         }
         let pos = match self.get_or_init_table(engine, db, table) {
@@ -1045,18 +1055,14 @@ impl StreamingBulkBatch {
         // (avoiding per-64-row catalog writes AND preserving exact input rowid order across
         // parallel workers). Also avoids redundant non-auto column re-coercion (e.g. JSON
         // re-validation) inside `encode_sorted_chunk` when `preassign_auto_sequences` already ran.
-        let prevalidated_non_auto = match Self::preassign_auto_sequences(
-            engine,
-            db,
-            &self.tables[pos].tbl,
-            &mut rows,
-        ) {
-            Ok(done) => done,
-            Err(e) => {
-                self.first_err = Some(e);
-                return;
-            }
-        };
+        let prevalidated_non_auto =
+            match Self::preassign_auto_sequences(engine, db, &self.tables[pos].tbl, &mut rows) {
+                Ok(done) => done,
+                Err(e) => {
+                    self.first_err = Some(e);
+                    return;
+                }
+            };
         let count = rows.len();
         let workers = if count >= 256 {
             hpql_storage::work_pool::max_parallelism().min((count / 64).max(1))
@@ -3006,7 +3012,11 @@ impl Engine {
         Ok(())
     }
 
-    fn commit_catalog_locked(&self, cat: &mut Catalog, mut next: Catalog) -> Result<u64, HpqlError> {
+    fn commit_catalog_locked(
+        &self,
+        cat: &mut Catalog,
+        mut next: Catalog,
+    ) -> Result<u64, HpqlError> {
         next.sync_required_features();
         let next_gen = self.schema_generation.load(Ordering::Acquire) + 1;
         let _seq = CommitSeqGuard::enter(&self.schema_commit_seq);
@@ -6261,7 +6271,15 @@ impl Engine {
         }
         let joins = get.map_or(&[][..], |q| q.joins.as_slice());
         let mut eq_preds = filter.map_or_else(Vec::new, |f| {
-            collect_eq_predicates_with_joins(f, Some(table), &table.name, alias, joins, outer, params)
+            collect_eq_predicates_with_joins(
+                f,
+                Some(table),
+                &table.name,
+                alias,
+                joins,
+                outer,
+                params,
+            )
         });
         let mut in_preds = filter.map_or_else(Vec::new, |f| {
             collect_in_predicates(f, Some(table), &table.name, alias, joins, outer, params)
@@ -6581,16 +6599,14 @@ impl Engine {
             if matches!(disj, Expr::Bool(false)) {
                 continue;
             }
-            let mut branch_expr = disj.clone();
+            let mut branch_terms = Vec::with_capacity(conjuncts.len());
             for (ci, &conj) in conjuncts.iter().enumerate() {
                 if ci != or_idx {
-                    branch_expr = Expr::Binary {
-                        left: Box::new(conj.clone()),
-                        op: BinOp::And,
-                        right: Box::new(branch_expr),
-                    };
+                    branch_terms.push(conj.clone());
                 }
             }
+            branch_terms.push(disj.clone());
+            let branch_expr = build_balanced_and(branch_terms).unwrap_or_else(|| disj.clone());
             let branch_get = disable_secondary_indexes.then_some(&synthetic_q);
             match Self::relational_access_inner(
                 table,
@@ -7250,6 +7266,7 @@ impl Engine {
             // Validate schemas and parallelize in-place sorting across all unsorted flat arenas
             // (data, secondary indexes, nullable unique prefixes, and FTS postings) before checking
             // uniqueness, saturating multiple CPU cores on wide-index monorepo bulk loads (FR-21).
+            hpql_core::budget::check_interrupt_now()?;
             let mut sortable_table_flags: Vec<(usize, bool)> = Vec::new();
             for (tb_idx, tb) in batch.tables.iter().enumerate() {
                 if tb.row_count == 0 {
@@ -7281,7 +7298,8 @@ impl Engine {
                     }
                     if !tb.data_pairs.is_strictly_sorted() {
                         total_unsorted_entries += tb.data_pairs.len();
-                        unsorted.push((ArenaSlot::Data(tb_idx), std::mem::take(&mut tb.data_pairs)));
+                        unsorted
+                            .push((ArenaSlot::Data(tb_idx), std::mem::take(&mut tb.data_pairs)));
                     }
                     for (idx_pos, ((idx, pairs), uq)) in tb
                         .resolved_indexes
@@ -7292,17 +7310,11 @@ impl Engine {
                     {
                         if !pairs.is_sorted() {
                             total_unsorted_entries += pairs.len();
-                            unsorted.push((
-                                ArenaSlot::Idx(tb_idx, idx_pos),
-                                std::mem::take(pairs),
-                            ));
+                            unsorted.push((ArenaSlot::Idx(tb_idx, idx_pos), std::mem::take(pairs)));
                         }
                         if idx.unique && !idx.all_cols_non_null && !uq.is_strictly_sorted() {
                             total_unsorted_entries += uq.len();
-                            unsorted.push((
-                                ArenaSlot::Unique(tb_idx, idx_pos),
-                                std::mem::take(uq),
-                            ));
+                            unsorted.push((ArenaSlot::Unique(tb_idx, idx_pos), std::mem::take(uq)));
                         }
                     }
                     for (f_pos, pairs) in tb.fts_pairs.iter_mut().enumerate() {
@@ -7422,6 +7434,7 @@ impl Engine {
                         });
                     if !strictly_above_existing {
                         for i in 0..tb.data_pairs.len() {
+                            hpql_core::budget::check_interrupt()?;
                             if existing.get_with(
                                 &tb.data_table,
                                 tb.data_pairs.key(i),
@@ -7469,6 +7482,7 @@ impl Engine {
                             continue;
                         }
                         for i in 0..pairs.len() {
+                            hpql_core::budget::check_interrupt()?;
                             let (k, v) = pairs.pair(i);
                             let pk_len = hpql_storage::index_value_pk(v).len();
                             let prefix = &k[..k.len().saturating_sub(pk_len)];
@@ -7521,6 +7535,7 @@ impl Engine {
                             let prev_bound = prev_max.as_deref().unwrap_or(&[]);
                             if filter.had_prior_chunks {
                                 for i in 0..tb.data_pairs.len() {
+                                    hpql_core::budget::check_interrupt()?;
                                     let pk = tb.data_pairs.key(i);
                                     if pk > prev_bound {
                                         // Guaranteed above all previously committed keys: zero probes!
@@ -7630,6 +7645,7 @@ impl Engine {
                             let prev_bound = prev_max.as_deref().unwrap_or(&[]);
                             let check_existing = filter.had_prior_chunks;
                             for i in 0..pairs.len() {
+                                hpql_core::budget::check_interrupt()?;
                                 let (k, v) = pairs.pair(i);
                                 let pk_len = hpql_storage::index_value_pk(v).len();
                                 let prefix = &k[..k.len().saturating_sub(pk_len)];
@@ -7929,6 +7945,7 @@ impl Engine {
         });
 
         for mut vals in rows {
+            hpql_core::budget::check_interrupt()?;
             if !prevalidated_non_auto {
                 Self::normalize_positional_row(tbl, &mut vals)?;
             }
@@ -8847,7 +8864,11 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::type_complexity, clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::type_complexity,
+        clippy::too_many_arguments
+    )]
     fn insert_positional_fast_tx(
         &self,
         db: &str,
@@ -8951,11 +8972,7 @@ impl Engine {
             let dup_pk = pk_table
                 .find(pk_hash, |i| pk_entries[i].0.eq_bytes(&pk_bytes, &pk_arena))
                 .is_some();
-            if dup_pk
-                || tx
-                    .data
-                    .get_with(data_table, &pk_bytes, &mut |_| Ok(()))?
-            {
+            if dup_pk || tx.data.get_with(data_table, &pk_bytes, &mut |_| Ok(()))? {
                 return Err(HpqlError::Storage(format!(
                     "unique or primary key conflict on table `{}`",
                     tbl.name
@@ -9398,10 +9415,14 @@ impl Engine {
         pk_bytes: &[u8],
     ) -> Result<Option<RowMap>, HpqlError> {
         let mut decoded = None;
-        let _ = view.get_with(&Self::data_table_name(db, &table.name), pk_bytes, &mut |raw| {
-            decoded = Some(decode_row_for_table(table, raw)?);
-            Ok(())
-        })?;
+        let _ = view.get_with(
+            &Self::data_table_name(db, &table.name),
+            pk_bytes,
+            &mut |raw| {
+                decoded = Some(decode_row_for_table(table, raw)?);
+                Ok(())
+            },
+        )?;
         Ok(decoded)
     }
 
@@ -9751,8 +9772,8 @@ impl Engine {
             literals.push(incoming);
         }
         let caller = self.session_user_snapshot(session)?;
-        let need_incoming_fks = q.on_conflict.is_some()
-            || q.conflict_policy == Some(ConflictPolicy::Replace);
+        let need_incoming_fks =
+            q.on_conflict.is_some() || q.conflict_policy == Some(ConflictPolicy::Replace);
         let incoming_fks = if need_incoming_fks {
             self.incoming_fks_map_for_session(session, &session.database)?
         } else {
@@ -10187,7 +10208,8 @@ impl Engine {
             )?;
             for conflict in conflicts {
                 if let Some(oc) = &q.on_conflict
-                    && !self.conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)?
+                    && !self
+                        .conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)?
                 {
                     return Err(HpqlError::Storage(format!(
                         "unique or primary key conflict on table `{}`",
@@ -10239,14 +10261,9 @@ impl Engine {
                     )?;
                 }
             }
-        } else if let Some(conflict) = Self::find_conflict_pk(
-            session.view(self),
-            &db,
-            tbl,
-            &row,
-            &explicit_pk_bytes,
-            None,
-        )? {
+        } else if let Some(conflict) =
+            Self::find_conflict_pk(session.view(self), &db, tbl, &row, &explicit_pk_bytes, None)?
+        {
             let Some(oc) = &q.on_conflict else {
                 if q.conflict_policy == Some(ConflictPolicy::Ignore) {
                     return Ok(None);
@@ -11672,8 +11689,15 @@ impl Engine {
             && q.joins.len() == 1
             && q.group_by.is_empty()
             && !has_aggregates(&q.select)
-            && let Some(result) =
-                self.try_exec_fast_join(session, &tbl, q, &plan, effective_scan, need_cursor, params)?
+            && let Some(result) = self.try_exec_fast_join(
+                session,
+                &tbl,
+                q,
+                &plan,
+                effective_scan,
+                need_cursor,
+                params,
+            )?
         {
             return Ok(result);
         }
@@ -12010,7 +12034,11 @@ impl Engine {
                         .iter()
                         .filter(|c| !c.hidden)
                         .map(|c| c.collate_nocase)
-                        .chain(joined_schemas.iter().flat_map(|j| vec![false; j.columns.len()]))
+                        .chain(
+                            joined_schemas
+                                .iter()
+                                .flat_map(|j| vec![false; j.columns.len()]),
+                        )
                         .collect::<Vec<_>>(),
                     SelectItem::TableStar(qual) => {
                         if let Some(j) = joined_schemas.iter().find(|j| {
@@ -12145,14 +12173,12 @@ impl Engine {
                 charge(key_vals.len().saturating_mul(64), key_vals.len())?;
                 let mut keys = Vec::with_capacity(key_vals.len());
                 for kv in key_vals {
-                    if let crate::eval::EqProbe::Match(coerced) =
-                        crate::eval::coerce_exact_eq_probe(
-                            kv,
-                            &pk_col.col_type,
-                            false,
-                            &pk_col.name,
-                        )
-                    {
+                    if let crate::eval::EqProbe::Match(coerced) = crate::eval::coerce_exact_eq_probe(
+                        kv,
+                        &pk_col.col_type,
+                        false,
+                        &pk_col.name,
+                    ) {
                         keys.push(encode_key_value(&coerced));
                     }
                 }
@@ -12763,7 +12789,10 @@ impl Engine {
         left_rows: &[RowMap],
         params: &Params,
     ) -> Result<(Option<Expr>, Option<Params>, bool), HpqlError> {
-        let mut filter = extract_rhs_single_table_filter(join, where_filter, outer_row);
+        let mut filter_terms: Vec<Expr> =
+            extract_rhs_single_table_filter(join, where_filter, outer_row)
+                .into_iter()
+                .collect();
         let mut extra_params: Option<Params> = None;
         let mut param_seq = 0usize;
 
@@ -12874,17 +12903,10 @@ impl Engine {
                         negated: false,
                     }
                 };
-                filter = Some(match filter {
-                    None => pred,
-                    Some(existing) => Expr::Binary {
-                        left: Box::new(existing),
-                        op: BinOp::And,
-                        right: Box::new(pred),
-                    },
-                });
+                filter_terms.push(pred);
             }
         }
-        Ok((filter, extra_params, false))
+        Ok((build_balanced_and(filter_terms), extra_params, false))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -13519,6 +13541,7 @@ impl Engine {
                     }
                 } else if right_family.is_some() {
                     for rrow in right_rows {
+                        charge(0, 1)?;
                         let rhs_val = resolve_col(&right_unqual, Some(rrow));
                         if matches!(rhs_val, Value::Null)
                             || !crate::eval::sqlite_affinity_values_equal(
@@ -13634,6 +13657,7 @@ impl Engine {
                         }
                     }
                     for rrow in &rrows {
+                        charge(0, 1)?;
                         let rhs_val = resolve_col(&right_unqual, Some(rrow));
                         if matches!(rhs_val, Value::Null)
                             || !crate::eval::sqlite_affinity_values_equal(
@@ -13684,6 +13708,7 @@ impl Engine {
                     }
                     if let Some(rows) = &fallback_scan {
                         for rrow in rows {
+                            charge(0, 1)?;
                             let rhs_val = resolve_col(&right_unqual, Some(rrow));
                             if matches!(rhs_val, Value::Null)
                                 || !crate::eval::sqlite_affinity_values_equal(
@@ -14037,6 +14062,7 @@ impl Engine {
             combined
         };
         for lrow in left_rows {
+            charge(0, 1)?;
             let lv = crate::eval::resolve_col_ref(left_col, Some(lrow));
             let mut matched = false;
             if !matches!(lv, Value::Null) {
@@ -15938,10 +15964,8 @@ impl Engine {
             .iter()
             .map(|_| HashSet::new())
             .collect();
-        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> = affected_idx_positions
-            .iter()
-            .map(|_| Vec::new())
-            .collect();
+        let mut touched_unique_prefixes: Vec<Vec<Vec<u8>>> =
+            affected_idx_positions.iter().map(|_| Vec::new()).collect();
         let mut fts_scratch = fts::FtsDocScratch::default();
         let mut val_buf: Vec<u8> = Vec::with_capacity(256);
         let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
@@ -16257,13 +16281,12 @@ impl Engine {
             set_col_indices.push(col_idx);
         }
 
-        let incoming_fks = if self.any_foreign_keys.load(Ordering::Acquire)
-            || session.has_pending_catalog()
-        {
-            self.incoming_fks_map_for_session(session, &db)?
-        } else {
-            HashMap::new()
-        };
+        let incoming_fks =
+            if self.any_foreign_keys.load(Ordering::Acquire) || session.has_pending_catalog() {
+                self.incoming_fks_map_for_session(session, &db)?
+            } else {
+                HashMap::new()
+            };
 
         let needs_fallback = tbl.ttl_column.is_some()
             || tbl.is_composite_pk()
@@ -17626,13 +17649,8 @@ impl Engine {
             let Some(parent_val) = row.get(&fk.target_col) else {
                 continue;
             };
-            let matching_children = Self::matching_fk_children(
-                &tx.data,
-                db,
-                child_tbl,
-                &col.name,
-                Some(parent_val),
-            )?;
+            let matching_children =
+                Self::matching_fk_children(&tx.data, db, child_tbl, &col.name, Some(parent_val))?;
             if matching_children.is_empty() {
                 continue;
             }
@@ -18079,9 +18097,11 @@ const MAX_DECOMPRESSED_ROW_BYTES: usize = 64 * 1024 * 1024;
 fn charge_decompression(bytes: &[u8]) -> Result<(), HpqlError> {
     if let Some(len) = bytes.first_chunk::<4>() {
         let uncompressed = u32::from_le_bytes(*len) as usize;
-        if uncompressed > MAX_DECOMPRESSED_ROW_BYTES {
+        if uncompressed > MAX_DECOMPRESSED_ROW_BYTES
+            || uncompressed > bytes.len().saturating_mul(256).saturating_add(1024)
+        {
             return Err(HpqlError::ResourceLimit(
-                "decompressed row exceeds 64 MiB limit".into(),
+                "decompressed row exceeds bounds".into(),
             ));
         }
         // Both the decompression buffer and the decoded values can be live.
@@ -19143,7 +19163,10 @@ fn eval_aggregate_func(
         "JSON_GROUP_ARRAY" => eval_json_group_array_aggregate(distinct, args, bucket, ctx),
         "JSON_GROUP_OBJECT" => eval_json_group_object_aggregate(args, bucket, ctx),
         "MIN" | "MAX" if args.len() >= 2 => {
-            let nocase = args.iter().find_map(crate::eval::expr_collation).unwrap_or(false);
+            let nocase = args
+                .iter()
+                .find_map(crate::eval::expr_collation)
+                .unwrap_or(false);
             let sqlite_mode = crate::eval::is_sqlite_mode();
             let mut best: Option<Value> = None;
             for arg in args {
@@ -19154,9 +19177,7 @@ fn eval_aggregate_func(
                 best = Some(match best {
                     None => v,
                     Some(curr) => {
-                        let ord = if nocase
-                            && let (Value::Str(a), Value::Str(b)) = (&v, &curr)
-                        {
+                        let ord = if nocase && let (Value::Str(a), Value::Str(b)) = (&v, &curr) {
                             if sqlite_mode {
                                 a.as_bytes()
                                     .iter()
@@ -19195,9 +19216,7 @@ fn eval_aggregate_func(
                 best = Some(match best {
                     None => v,
                     Some(curr) => {
-                        let ord = if nocase
-                            && let (Value::Str(a), Value::Str(b)) = (&v, &curr)
-                        {
+                        let ord = if nocase && let (Value::Str(a), Value::Str(b)) = (&v, &curr) {
                             if sqlite_mode {
                                 a.as_bytes()
                                     .iter()
@@ -19307,7 +19326,7 @@ fn eval_json_group_array_aggregate(
                 }
                 seen_null = true;
             } else {
-                charge(64, 1)?;
+                charge(64 + heap_bytes(&v), 1)?;
                 if let Some(key) = group::DistinctValue::new(v.clone())
                     && !set.insert(key)
                 {
@@ -19343,7 +19362,10 @@ fn eval_json_group_object_aggregate(
             Value::F64(f) => f.to_string(),
             Value::Bool(b) => if b { "1" } else { "0" }.to_owned(),
             Value::Uuid(u) => u.to_string(),
-            other => format!("{other:?}"),
+            other => {
+                charge(heap_bytes(&other).saturating_mul(4), 1)?;
+                format!("{other:?}")
+            }
         };
         let v = ctx.eval_row(val_expr, r)?;
         charge(key_str.len() + 32, 1)?;
@@ -19929,7 +19951,10 @@ fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
             nocase: true,
         },
         Expr::Not(inner) => Expr::Not(Box::new(tag_nocase_expr(inner, specs))),
-        Expr::IsNull { expr: inner, negated } => Expr::IsNull {
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => Expr::IsNull {
             expr: Box::new(tag_nocase_expr(inner, specs)),
             negated: *negated,
         },
@@ -20076,7 +20101,11 @@ impl Engine {
                         if j.alias.is_some() {
                             specs.qualified.push((jtbl.name.clone(), c.name.clone()));
                         }
-                        if !tbl.columns.iter().any(|bc| bc.name.eq_ignore_ascii_case(&c.name)) {
+                        if !tbl
+                            .columns
+                            .iter()
+                            .any(|bc| bc.name.eq_ignore_ascii_case(&c.name))
+                        {
                             specs.unqualified.push(c.name.clone());
                         }
                     }
@@ -20187,9 +20216,7 @@ fn get_has_values_call(q: &GetQuery) -> bool {
         || q.set_ops.iter().any(|b| get_has_values_call(&b.query))
         || q.set_order_by.iter().any(|o| expr_has_values_call(&o.expr))
         || q.set_limit_expr.as_ref().is_some_and(expr_has_values_call)
-        || q.set_offset_expr
-            .as_ref()
-            .is_some_and(expr_has_values_call)
+        || q.set_offset_expr.as_ref().is_some_and(expr_has_values_call)
 }
 
 fn expr_has_values_call(expr: &Expr) -> bool {
@@ -21375,27 +21402,53 @@ fn raw_expr_implies_not_null(raw: &Expr, target: &Expr) -> bool {
     }
 }
 
+const MAX_NORM_IMPLIES_STEPS: usize = 512;
+const MAX_NORM_IMPLIES_DEPTH: usize = 64;
+
 fn norm_implies(have: &NormPred, need: &NormPred) -> bool {
+    let mut steps = 0usize;
+    norm_implies_bounded(have, need, 0, &mut steps)
+}
+
+#[allow(clippy::too_many_lines)]
+fn norm_implies_bounded(have: &NormPred, need: &NormPred, depth: usize, steps: &mut usize) -> bool {
+    if depth > MAX_NORM_IMPLIES_DEPTH || *steps >= MAX_NORM_IMPLIES_STEPS {
+        return false;
+    }
+    *steps += 1;
     if have == need {
         return true;
     }
     if let NormPred::And(needs) = need {
-        return needs.iter().all(|n| norm_implies(have, n));
+        return needs
+            .iter()
+            .all(|n| norm_implies_bounded(have, n, depth + 1, steps));
     }
     if let NormPred::Or(haves) = have {
-        return !haves.is_empty() && haves.iter().all(|h| norm_implies(h, need));
+        return !haves.is_empty()
+            && haves
+                .iter()
+                .all(|h| norm_implies_bounded(h, need, depth + 1, steps));
     }
     if let NormPred::And(haves) = have {
-        if haves.iter().any(|h| norm_implies(h, need)) {
+        if haves
+            .iter()
+            .any(|h| norm_implies_bounded(h, need, depth + 1, steps))
+        {
             return true;
         }
         if let NormPred::Or(needs) = need {
-            return needs.iter().any(|n| norm_implies(have, n));
+            return needs
+                .iter()
+                .any(|n| norm_implies_bounded(have, n, depth + 1, steps));
         }
         return false;
     }
     if let NormPred::Or(needs) = need {
-        if needs.iter().any(|n| norm_implies(have, n)) {
+        if needs
+            .iter()
+            .any(|n| norm_implies_bounded(have, n, depth + 1, steps))
+        {
             return true;
         }
         if let NormPred::Atom(PartialAtom::InList {
@@ -21407,13 +21460,15 @@ fn norm_implies(have: &NormPred, need: &NormPred) -> bool {
             && !vals.iter().any(|v| matches!(v, Value::Null))
         {
             return vals.iter().all(|v| {
-                norm_implies(
+                norm_implies_bounded(
                     &NormPred::Atom(PartialAtom::Cmp {
                         col: col.clone(),
                         op: BinOp::Eq,
                         val: v.clone(),
                     }),
                     need,
+                    depth + 1,
+                    steps,
                 )
             });
         }
@@ -21680,9 +21735,17 @@ pub(super) fn compute_col_range_bounds(
                 return Some((vec![0xFF], Some(vec![0x00])));
             }
             let (min_v, max_v, max_excl_f): (i64, i64, f64) = match col_def.col_type {
-                ColumnType::I16 => (i64::from(i16::MIN), i64::from(i16::MAX), f64::from(i16::MAX) + 1.0),
+                ColumnType::I16 => (
+                    i64::from(i16::MIN),
+                    i64::from(i16::MAX),
+                    f64::from(i16::MAX) + 1.0,
+                ),
                 ColumnType::U32 => (0, i64::from(u32::MAX), f64::from(u32::MAX) + 1.0),
-                ColumnType::I32 => (i64::from(i32::MIN), i64::from(i32::MAX), f64::from(i32::MAX) + 1.0),
+                ColumnType::I32 => (
+                    i64::from(i32::MIN),
+                    i64::from(i32::MAX),
+                    f64::from(i32::MAX) + 1.0,
+                ),
                 _ => (i64::MIN, i64::MAX, 9_223_372_036_854_775_808.0),
             };
             #[allow(clippy::cast_precision_loss)]
@@ -22596,7 +22659,12 @@ fn select_best_index_plan(
             MatchedEq::Col(col, val) => {
                 charge(size_of::<Value>() + heap_bytes(val), 1)?;
                 if let Some(cd) = table.columns.iter().find(|c| c.name == *col) {
-                    match crate::eval::coerce_exact_eq_probe(val, &cd.col_type, cd.nullable, &cd.name) {
+                    match crate::eval::coerce_exact_eq_probe(
+                        val,
+                        &cd.col_type,
+                        cd.nullable,
+                        &cd.name,
+                    ) {
                         crate::eval::EqProbe::Match(coerced) => prefix_vals.push(coerced),
                         crate::eval::EqProbe::Impossible => {
                             return Ok(Some(AccessPlan::IndexMultiScan {
@@ -22748,8 +22816,15 @@ fn select_best_index_plan(
                         }
                     }
                 }
-                let mut next_prefixes =
-                    Vec::with_capacity(prefixes.len().saturating_mul(comps.len()));
+                let max_in_composite_prefixes: usize = 4_096;
+                let Some(next_cap) = prefixes.len().checked_mul(comps.len()) else {
+                    return Ok(None);
+                };
+                if next_cap > max_in_composite_prefixes {
+                    return Ok(None);
+                }
+                charge(next_cap.saturating_mul(32), 1)?;
+                let mut next_prefixes = Vec::with_capacity(next_cap);
                 for p in &prefixes {
                     for comp in &comps {
                         let len = p.len() + comp.len();
@@ -23709,21 +23784,29 @@ fn extract_right_expr_probe(
     }
 
     let (_, chosen_idx, rc, probe_expr) = best?;
-    let mut residual: Option<Expr> = None;
-    for (i, c) in conjuncts.into_iter().enumerate() {
-        if i == chosen_idx {
-            continue;
+    let residual_terms: Vec<Expr> = conjuncts
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| i != chosen_idx)
+        .map(|(_, c)| c.clone())
+        .collect();
+    Some((rc, probe_expr, build_balanced_and(residual_terms)))
+}
+
+pub(super) fn build_balanced_and(terms: Vec<Expr>) -> Option<Expr> {
+    fn combine(iter: &mut std::vec::IntoIter<Expr>, n: usize) -> Expr {
+        if n == 1 {
+            return iter.next().expect("counted conjunct");
         }
-        residual = Some(match residual {
-            None => c.clone(),
-            Some(acc) => Expr::Binary {
-                left: Box::new(acc),
-                op: BinOp::And,
-                right: Box::new(c.clone()),
-            },
-        });
+        let left = n.div_ceil(2);
+        Expr::Binary {
+            left: Box::new(combine(iter, left)),
+            op: BinOp::And,
+            right: Box::new(combine(iter, n - left)),
+        }
     }
-    Some((rc, probe_expr, residual))
+    let n = terms.len();
+    (n > 0).then(|| combine(&mut terms.into_iter(), n))
 }
 
 #[allow(clippy::type_complexity)]
@@ -23786,21 +23869,18 @@ fn extract_right_index_probe<'a>(
     }
 
     let (_, chosen_idx, rc, probe_expr, probe_idx) = best?;
-    let mut residual: Option<Expr> = None;
-    for (i, c) in conjuncts.into_iter().enumerate() {
-        if i == chosen_idx {
-            continue;
-        }
-        residual = Some(match residual {
-            None => c.clone(),
-            Some(acc) => Expr::Binary {
-                left: Box::new(acc),
-                op: BinOp::And,
-                right: Box::new(c.clone()),
-            },
-        });
-    }
-    Some((rc, probe_expr, residual, probe_idx))
+    let residual_terms: Vec<Expr> = conjuncts
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| i != chosen_idx)
+        .map(|(_, c)| c.clone())
+        .collect();
+    Some((
+        rc,
+        probe_expr,
+        build_balanced_and(residual_terms),
+        probe_idx,
+    ))
 }
 
 fn extract_equijoin_cols(
@@ -24001,21 +24081,11 @@ fn extract_rhs_single_table_filter(
     {
         collect_and_conjuncts(wf, &mut conjuncts);
     }
-    let mut combined: Option<Expr> = None;
-    let push_conjunct = |combined: &mut Option<Expr>, pred: Expr| {
-        *combined = Some(match combined.take() {
-            None => pred,
-            Some(prev) => Expr::Binary {
-                left: Box::new(prev),
-                op: BinOp::And,
-                right: Box::new(pred),
-            },
-        });
-    };
+    let mut terms: Vec<Expr> = Vec::new();
     for c in conjuncts {
         if expr_refs_right_qualifier(c, right_prefix, right_table) {
             if expr_only_refs_right_or_outer(c, right_prefix, right_table, outer_row) {
-                push_conjunct(&mut combined, c.clone());
+                terms.push(c.clone());
             } else if let Expr::Binary {
                 left,
                 op:
@@ -24039,19 +24109,16 @@ fn extract_rhs_single_table_filter(
                     if expr_refs_right_qualifier(side, right_prefix, right_table)
                         && expr_only_refs_right_or_outer(side, right_prefix, right_table, outer_row)
                     {
-                        push_conjunct(
-                            &mut combined,
-                            Expr::IsNull {
-                                expr: Box::new(side.clone()),
-                                negated: true,
-                            },
-                        );
+                        terms.push(Expr::IsNull {
+                            expr: Box::new(side.clone()),
+                            negated: true,
+                        });
                     }
                 }
             }
         }
     }
-    combined
+    build_balanced_and(terms)
 }
 
 fn collect_equijoin_expr_pairs(
@@ -24314,41 +24381,19 @@ fn plan_where_select_aliases(
     known_cols: &std::collections::HashSet<String>,
     allow_bare_col_rewrite: bool,
 ) -> Option<WhereAliasPlan> {
-    fn visit_name(
-        name: &str,
-        select: &[SelectItem],
-        is_known: &dyn Fn(&str) -> bool,
-        visited: &mut std::collections::HashSet<usize>,
-        visiting: &mut std::collections::HashSet<usize>,
-        ordered: &mut Vec<usize>,
-    ) {
-        if is_known(name) {
-            return;
-        }
-        let Some(idx) = find_select_alias_idx(select, name) else {
-            return;
-        };
-        if visited.contains(&idx) || !visiting.insert(idx) {
-            return;
-        }
-        if let SelectItem::Expr { expr, .. } = &select[idx]
-            && select_item_is_where_eligible(expr)
+    // O(S) alias lookup table + lowercased known-column set (replaces O(S^2) scans).
+    let mut alias_by_lower: HashMap<String, usize> = HashMap::new();
+    for (idx, it) in select.iter().enumerate() {
+        if let SelectItem::Expr {
+            alias: Some(alias), ..
+        } = it
         {
-            let mut dep_refs = Vec::new();
-            collect_unqualified_col_names(expr, &mut dep_refs);
-            for dep in dep_refs {
-                visit_name(&dep, select, is_known, visited, visiting, ordered);
-            }
-            ordered.push(idx);
+            alias_by_lower
+                .entry(alias.to_ascii_lowercase())
+                .or_insert(idx);
         }
-        visiting.remove(&idx);
-        visited.insert(idx);
     }
-
-    if !select
-        .iter()
-        .any(|it| matches!(it, SelectItem::Expr { alias: Some(_), .. }))
-    {
+    if alias_by_lower.is_empty() {
         return None;
     }
     let mut initial_refs = Vec::new();
@@ -24357,24 +24402,62 @@ fn plan_where_select_aliases(
         return None;
     }
 
-    let is_known = |name: &str| {
-        known_cols.contains(name) || known_cols.iter().any(|k| k.eq_ignore_ascii_case(name))
-    };
+    let known_lower: std::collections::HashSet<String> =
+        known_cols.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let is_known =
+        |name: &str| known_cols.contains(name) || known_lower.contains(&name.to_ascii_lowercase());
 
-    // Recursively resolve transitive alias dependencies in topological order, guarding cycles.
+    // Iterative post-order DFS resolving transitive alias dependencies in topological order
+    // with O(1) call-stack depth (immune to deep alias chains) and cycle detection.
     let mut ordered_select_idxs: Vec<usize> = Vec::new();
     let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut visiting: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
 
     for name in &initial_refs {
-        visit_name(
-            name,
-            select,
-            &is_known,
-            &mut visited,
-            &mut visiting,
-            &mut ordered_select_idxs,
-        );
+        if is_known(name) {
+            continue;
+        }
+        let Some(&start_idx) = alias_by_lower.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        if visited.contains(&start_idx) {
+            continue;
+        }
+        stack.push((start_idx, false));
+        while let Some((idx, expanded)) = stack.pop() {
+            if expanded {
+                visiting.remove(&idx);
+                if visited.insert(idx) {
+                    ordered_select_idxs.push(idx);
+                }
+                continue;
+            }
+            if visited.contains(&idx) || !visiting.insert(idx) {
+                continue;
+            }
+            if let SelectItem::Expr { expr, .. } = &select[idx]
+                && select_item_is_where_eligible(expr)
+            {
+                stack.push((idx, true));
+                let mut dep_refs = Vec::new();
+                collect_unqualified_col_names(expr, &mut dep_refs);
+                for dep in dep_refs.into_iter().rev() {
+                    if is_known(&dep) {
+                        continue;
+                    }
+                    if let Some(&dep_idx) = alias_by_lower.get(&dep.to_ascii_lowercase())
+                        && !visited.contains(&dep_idx)
+                        && !visiting.contains(&dep_idx)
+                    {
+                        stack.push((dep_idx, false));
+                    }
+                }
+            } else {
+                visiting.remove(&idx);
+                visited.insert(idx);
+            }
+        }
     }
     if ordered_select_idxs.is_empty() {
         return None;
@@ -24382,6 +24465,7 @@ fn plan_where_select_aliases(
 
     let mut bare_rewrites: Vec<(String, Expr)> = Vec::new();
     let mut computed: Vec<WhereSelectAlias> = Vec::new();
+    let mut computed_by_lower: HashMap<String, usize> = HashMap::new();
 
     for sel_idx in ordered_select_idxs {
         let SelectItem::Expr {
@@ -24398,16 +24482,19 @@ fn plan_where_select_aliases(
         }
         let mut dep_refs = Vec::new();
         collect_unqualified_col_names(&eff_expr, &mut dep_refs);
-        let deps: Vec<usize> = computed
-            .iter()
-            .enumerate()
-            .filter_map(|(pos, prev)| {
-                dep_refs
-                    .iter()
-                    .any(|r| r == &prev.name || r.eq_ignore_ascii_case(&prev.name))
-                    .then_some(pos)
-            })
-            .collect();
+        let mut deps: Vec<usize> = Vec::new();
+        let mut seen_deps: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for r in &dep_refs {
+            if let Some(&pos) = computed_by_lower.get(&r.to_ascii_lowercase())
+                && seen_deps.insert(pos)
+            {
+                deps.push(pos);
+            }
+        }
+        let pos = computed.len();
+        computed_by_lower
+            .entry(alias_name.to_ascii_lowercase())
+            .or_insert(pos);
         computed.push(WhereSelectAlias {
             name: alias_name.clone(),
             cache_key: format!("\0sel:{sel_idx}"),
@@ -24479,7 +24566,7 @@ impl Engine {
         expr: &Expr,
         row: &mut RowMap,
         aliases: &[WhereSelectAlias],
-        resolved: &mut Vec<bool>,
+        resolved: &mut [bool],
         params: &Params,
         allow_scan: bool,
         mut cache: Option<&mut subquery::SubqueryCache>,
@@ -24522,7 +24609,7 @@ impl Engine {
         pos: usize,
         row: &mut RowMap,
         aliases: &[WhereSelectAlias],
-        resolved: &mut Vec<bool>,
+        resolved: &mut [bool],
         params: &Params,
         allow_scan: bool,
         mut cache: Option<&mut subquery::SubqueryCache>,
@@ -24531,38 +24618,52 @@ impl Engine {
         if resolved[pos] {
             return Ok(());
         }
-        let a = &aliases[pos];
-        // A real in-scope table/joined column always takes precedence over a SELECT alias.
-        if row.contains_key(&a.name) {
-            resolved[pos] = true;
-            return Ok(());
-        }
-        for &dep in &a.deps {
-            if !resolved[dep] {
-                self.eval_single_where_alias(
+        // Evaluate transitive dependencies iteratively in post-order (O(1) stack depth).
+        let mut stack: Vec<(usize, bool)> = vec![(pos, false)];
+        while let Some((cur, deps_done)) = stack.pop() {
+            if resolved[cur] {
+                continue;
+            }
+            hpql_core::budget::check_interrupt()?;
+            let a = &aliases[cur];
+            // A real in-scope table/joined column always takes precedence over a SELECT alias.
+            if row.contains_key(&a.name) {
+                resolved[cur] = true;
+                continue;
+            }
+            if !deps_done {
+                let mut pushed_dep = false;
+                for &dep in a.deps.iter().rev() {
+                    if !resolved[dep] {
+                        if !pushed_dep {
+                            stack.push((cur, true));
+                            pushed_dep = true;
+                        }
+                        stack.push((dep, false));
+                    }
+                }
+                if pushed_dep {
+                    continue;
+                }
+            }
+            let val = if a.has_subquery {
+                self.eval_expr_with_subquery_and_ctes(
                     session,
-                    dep,
+                    &a.expr,
                     row,
-                    aliases,
-                    resolved,
                     params,
                     allow_scan,
                     cache.as_deref_mut(),
                     ctes,
-                )?;
-            }
+                )?
+            } else {
+                eval_expr(&a.expr, Some(row), params)?
+            };
+            charge(heap_bytes(&val) + a.name.len() + 32, 1)?;
+            row.insert(a.cache_key.clone(), val.clone());
+            row.insert(a.name.clone(), val);
+            resolved[cur] = true;
         }
-        let val = if a.has_subquery {
-            self.eval_expr_with_subquery_and_ctes(
-                session, &a.expr, row, params, allow_scan, cache, ctes,
-            )?
-        } else {
-            eval_expr(&a.expr, Some(row), params)?
-        };
-        charge(heap_bytes(&val) + a.name.len() + 32, 1)?;
-        row.insert(a.cache_key.clone(), val.clone());
-        row.insert(a.name.clone(), val);
-        resolved[pos] = true;
         Ok(())
     }
 
@@ -24604,7 +24705,7 @@ impl Engine {
         expr: &Expr,
         row: &mut RowMap,
         aliases: &[WhereSelectAlias],
-        resolved: &mut Vec<bool>,
+        resolved: &mut [bool],
         params: &Params,
         allow_scan: bool,
         mut cache: Option<&mut subquery::SubqueryCache>,

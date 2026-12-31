@@ -63,9 +63,14 @@ fn global_pool() -> &'static Arc<Pool> {
                     IN_WORKER.with(|c| c.set(true));
                     loop {
                         let task = {
-                            let mut q = p.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut q = p
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             while q.is_empty() {
-                                q = p.cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                                q =
+                                    p.cv.wait(q)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                             }
                             q.pop_front()
                         };
@@ -86,6 +91,7 @@ struct MapBatch<T, R, F> {
     remaining: AtomicUsize,
     done_mu: Mutex<bool>,
     done_cv: Condvar,
+    interrupt_ctx: Option<hpql_core::budget::InterruptContext>,
     func: F,
 }
 
@@ -104,7 +110,10 @@ where
         let Some((idx, item)) = next else {
             break;
         };
-        match catch_unwind(AssertUnwindSafe(|| (batch.func)(item))) {
+        let ctx = batch.interrupt_ctx.as_ref();
+        match catch_unwind(AssertUnwindSafe(|| {
+            hpql_core::budget::with_interrupt_context(ctx, || (batch.func)(item))
+        })) {
             Ok(val) => {
                 let mut res = batch
                     .results
@@ -156,6 +165,7 @@ where
     let mut results = Vec::with_capacity(n);
     results.resize_with(n, || None);
     let pending: VecDeque<(usize, T)> = items.into_iter().enumerate().collect();
+    let interrupt_ctx = hpql_core::budget::capture_interrupt_context();
     let batch = Arc::new(MapBatch {
         pending: Mutex::new(pending),
         results: Mutex::new(results),
@@ -163,6 +173,7 @@ where
         remaining: AtomicUsize::new(n),
         done_mu: Mutex::new(false),
         done_cv: Condvar::new(),
+        interrupt_ctx,
         func: f,
     });
 

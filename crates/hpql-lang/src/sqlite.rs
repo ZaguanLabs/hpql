@@ -4,9 +4,78 @@
 //! structured execution plans for `PRAGMA`, `VACUUM`, `sqlite_schema` / `sqlite_master`,
 //! `FTS5` virtual tables, and session scalar functions (`changes()`, `last_insert_rowid()`).
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use hpql_core::{FulltextTokenizer, HpqlError};
+
+const MAX_SQLITE_DEPTH: usize = 32;
+const MAX_SQLITE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+thread_local! {
+    static SQLITE_TRANSLATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct SqliteDepthGuard;
+
+impl Drop for SqliteDepthGuard {
+    fn drop(&mut self) {
+        SQLITE_TRANSLATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn enter_sqlite_depth() -> Result<SqliteDepthGuard, HpqlError> {
+    hpql_core::budget::check_interrupt()?;
+    let next = SQLITE_TRANSLATE_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur.saturating_add(1));
+        cur.saturating_add(1)
+    });
+    if next > MAX_SQLITE_DEPTH {
+        SQLITE_TRANSLATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Err(HpqlError::ResourceLimit(
+            "SQLite translation nesting limit exceeded".into(),
+        ));
+    }
+    Ok(SqliteDepthGuard)
+}
+
+/// Precomputes matching `)` byte offsets for every `(` outside quotes in a single O(N) pass.
+/// Unmatched `(` entries store `u32::MAX`.
+fn compute_paren_matches(s: &str) -> Vec<u32> {
+    let bytes = s.as_bytes();
+    let mut matches = vec![u32::MAX; bytes.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                i = scan_quoted_end(bytes, i);
+                continue;
+            }
+            b'(' => stack.push(i),
+            b')' => {
+                if let Some(open) = stack.pop()
+                    && let Ok(close_u32) = u32::try_from(i)
+                {
+                    matches[open] = close_u32;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    matches
+}
+
+#[inline]
+fn lookup_paren_match(table: &[u32], open_pos: usize) -> Option<usize> {
+    table
+        .get(open_pos)
+        .copied()
+        .filter(|&v| v != u32::MAX)
+        .map(|v| v as usize)
+}
 
 /// Session scalar function recognized in `SQLite` compatibility mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +178,11 @@ pub enum SqlitePlan {
 /// preserving semicolons inside `CREATE TRIGGER ... BEGIN ... END` blocks and literals.
 #[allow(clippy::too_many_lines)]
 pub fn split_sqlite_statements(input: &str) -> Result<Vec<&str>, HpqlError> {
+    if input.len() > crate::MAX_PROGRAM_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "SQLite script exceeds 64 MiB limit".into(),
+        ));
+    }
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -119,6 +193,7 @@ pub fn split_sqlite_statements(input: &str) -> Result<Vec<&str>, HpqlError> {
     let mut case_depth = 0usize;
 
     while i < bytes.len() {
+        hpql_core::budget::check_interrupt()?;
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -242,6 +317,12 @@ fn translate_sqlite_dyn(
     sql: &str,
     table_columns: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Result<SqlitePlan, HpqlError> {
+    let _depth = enter_sqlite_depth()?;
+    if sql.len() > crate::parser::MAX_STATEMENT_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "SQLite statement exceeds 8 MiB limit".into(),
+        ));
+    }
     let scrubbed = crate::scrub_unicode_whitespace(sql);
     let stripped = strip_sql_comments(&scrubbed);
     let cleaned = stripped.trim();
@@ -302,7 +383,7 @@ fn translate_sqlite_dyn(
     // Normalize SQLite parameter placeholders (`?`, `?N`, `:name`, `@name`, `$name`),
     // `X'...'` hex literals, double-quoted identifiers, `CURRENT_TIMESTAMP`, `->`/`->>`, etc.
     let mut param_counter = 0usize;
-    let norm = normalize_sqlite_tokens(cleaned, &mut param_counter);
+    let norm = normalize_sqlite_tokens(cleaned, &mut param_counter)?;
 
     match first.as_str() {
         "SELECT" | "WITH" | "VALUES" => translate_select_or_with(&norm, table_columns),
@@ -531,12 +612,13 @@ fn parse_pragma(sql: &str) -> SqlitePlan {
 /// - `CURRENT_TIMESTAMP` -> `strftime('%Y-%m-%d %H:%M:%S', 'now')`
 /// - `a ->> '$.p'` / `a -> '$.p'` -> `json_extract(a, '$.p')`
 #[allow(clippy::too_many_lines)]
-fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
+fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> Result<String, HpqlError> {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 16);
     let mut i = 0usize;
 
     while i < bytes.len() {
+        hpql_core::budget::check_interrupt()?;
         let b = bytes[i];
         // Line comment
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
@@ -574,7 +656,15 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
         // Double-quoted SQLite identifier -> HPQL backticked identifier
         if b == b'"' {
             let end = scan_quoted_end(bytes, i);
-            let inner = input[i + 1..end.saturating_sub(1)].replace("\"\"", "\"");
+            let inner_end = if end > i + 1 && bytes[end - 1] == b'"' {
+                end - 1
+            } else {
+                end
+            };
+            let inner = input
+                .get(i + 1..inner_end)
+                .unwrap_or("")
+                .replace("\"\"", "\"");
             out.push('`');
             out.push_str(&inner.replace('`', ""));
             out.push('`');
@@ -672,7 +762,7 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    let arrows = rewrite_json_arrows(&out);
+    let arrows = rewrite_json_arrows(&out)?;
     rewrite_sqlite_group_concat(&arrows)
 }
 
@@ -681,13 +771,15 @@ fn normalize_sqlite_tokens(input: &str, param_counter: &mut usize) -> String {
 /// - `expr ->> '$...'` -> `json_extract(expr, '$...')` (preserves expression-index matching)
 /// - `expr ->> path` -> `json_arrow_text(expr, path)` (unquoted SQL scalar with shorthand/int support)
 #[allow(clippy::too_many_lines)]
-fn rewrite_json_arrows(s: &str) -> String {
+fn rewrite_json_arrows(s: &str) -> Result<String, HpqlError> {
     if !s.contains("->") {
-        return s.to_owned();
+        return Ok(s.to_owned());
     }
     let mut cur = s.to_owned();
     for _ in 0..64 {
+        hpql_core::budget::check_interrupt()?;
         let cb = cur.as_bytes();
+        let paren_matches = compute_paren_matches(&cur);
         let mut i = 0usize;
         let mut last_atom: Option<(usize, usize)> = None;
         let mut prev_was_ident = false;
@@ -727,7 +819,7 @@ fn rewrite_json_arrows(s: &str) -> String {
                 continue;
             }
             if b == b'('
-                && let Some(close) = find_matching_paren(&cur, i)
+                && let Some(close) = lookup_paren_match(&paren_matches, i)
             {
                 let end = close + 1;
                 if prev_was_ident
@@ -748,7 +840,8 @@ fn rewrite_json_arrows(s: &str) -> String {
             }
             if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') {
                 let start = i;
-                while i < cb.len() && (cb[i].is_ascii_alphanumeric() || matches!(cb[i], b'_' | b'$'))
+                while i < cb.len()
+                    && (cb[i].is_ascii_alphanumeric() || matches!(cb[i], b'_' | b'$'))
                 {
                     i += 1;
                 }
@@ -807,7 +900,7 @@ fn rewrite_json_arrows(s: &str) -> String {
         let rhs_end = if rhs_start < cb.len() && matches!(cb[rhs_start], b'\'' | b'"' | b'`') {
             scan_quoted_end(cb, rhs_start)
         } else if rhs_start < cb.len() && cb[rhs_start] == b'(' {
-            find_matching_paren(&cur, rhs_start).map_or(rhs_start, |c| c + 1)
+            lookup_paren_match(&paren_matches, rhs_start).map_or(rhs_start, |c| c + 1)
         } else {
             let mut e = rhs_start;
             if e < cb.len() && matches!(cb[e], b'-' | b'+') {
@@ -823,7 +916,7 @@ fn rewrite_json_arrows(s: &str) -> String {
             }
             if e < cb.len()
                 && cb[e] == b'('
-                && let Some(c) = find_matching_paren(&cur, e)
+                && let Some(c) = lookup_paren_match(&paren_matches, e)
             {
                 e = c + 1;
             }
@@ -847,23 +940,31 @@ fn rewrite_json_arrows(s: &str) -> String {
         next.push_str(&cur[..lhs_start]);
         let _ = write!(next, "{func_name}({lhs}, {rhs})");
         next.push_str(&cur[rhs_end..]);
+        if next.len() > MAX_SQLITE_OUTPUT_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "SQLite translation output limit exceeded".into(),
+            ));
+        }
         cur = next;
     }
-    cur
+    Ok(cur)
 }
 
 /// Rewrites `SQLite` 2-argument `GROUP_CONCAT([DISTINCT] expr, sep [ORDER BY ...])` and
 /// `STRING_AGG([DISTINCT] expr, sep [ORDER BY ...])` into HPQL's
 /// `GROUP_CONCAT([DISTINCT] expr [ORDER BY ...] SEPARATOR sep)`.
-fn rewrite_sqlite_group_concat(s: &str) -> String {
+fn rewrite_sqlite_group_concat(s: &str) -> Result<String, HpqlError> {
+    let _depth = enter_sqlite_depth()?;
     let lower_check = s.to_ascii_lowercase();
     if !lower_check.contains("group_concat") && !lower_check.contains("string_agg") {
-        return s.to_owned();
+        return Ok(s.to_owned());
     }
     let bytes = s.as_bytes();
+    let paren_matches = compute_paren_matches(s);
     let mut out = String::with_capacity(s.len() + 16);
     let mut i = 0usize;
     while i < bytes.len() {
+        hpql_core::budget::check_interrupt()?;
         let b = bytes[i];
         if matches!(b, b'\'' | b'"' | b'`') {
             let end = scan_quoted_end(bytes, i);
@@ -886,10 +987,10 @@ fn rewrite_sqlite_group_concat(s: &str) -> String {
                 }
                 if j < bytes.len()
                     && bytes[j] == b'('
-                    && let Some(close) = find_matching_paren(s, j)
+                    && let Some(close) = lookup_paren_match(&paren_matches, j)
                 {
                     let inner_raw = &s[j + 1..close];
-                    let inner = rewrite_sqlite_group_concat(inner_raw);
+                    let inner = rewrite_sqlite_group_concat(inner_raw)?;
                     if find_top_level_kw(&inner, "SEPARATOR").is_none() {
                         let (distinct_kw, rest) =
                             if let Some(after) = strip_kw_prefix(&inner, "DISTINCT") {
@@ -937,7 +1038,7 @@ fn rewrite_sqlite_group_concat(s: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 // ---------- Top-level helpers for balanced scanning & clause splitting ----------
@@ -1055,10 +1156,13 @@ fn find_top_level_kw_pair(s: &str, kw1: &str, kw2: &str) -> Option<usize> {
 /// Recursively rewrites any nested `(SELECT ...)` or `(WITH ... SELECT ...)` subqueries
 /// inside expressions into HPQL `(GET ...)` or `(WITH ... GET ...)`.
 fn rewrite_subqueries_in_expr(expr: &str) -> Result<String, HpqlError> {
+    let _depth = enter_sqlite_depth()?;
     let bytes = expr.as_bytes();
+    let mut paren_matches: Option<Vec<u32>> = None;
     let mut out = String::with_capacity(expr.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        hpql_core::budget::check_interrupt()?;
         let b = bytes[i];
         if matches!(b, b'\'' | b'"' | b'`') {
             let end = scan_quoted_end(bytes, i);
@@ -1066,23 +1170,35 @@ fn rewrite_subqueries_in_expr(expr: &str) -> Result<String, HpqlError> {
             i = end;
             continue;
         }
-        if b == b'('
-            && let Some(close) = find_matching_paren(expr, i)
-        {
-            let inner = expr[i + 1..close].trim();
-            let kw = first_keyword(inner);
+        if b == b'(' {
+            // Check leading keyword immediately after `(` in O(1) BEFORE scanning to `)`!
+            let kw = first_keyword(expr[i + 1..].trim_start());
             if kw.eq_ignore_ascii_case("SELECT")
                 || kw.eq_ignore_ascii_case("WITH")
-                || (kw.eq_ignore_ascii_case("VALUES")
-                    && is_subquery_paren_prefix(&expr[..i])
-                    && is_values_query_arm(inner))
+                || kw.eq_ignore_ascii_case("VALUES")
             {
-                let translated = translate_select_to_hpql_body(inner)?;
-                out.push('(');
-                out.push_str(&translated);
-                out.push(')');
-                i = close + 1;
-                continue;
+                let table = paren_matches.get_or_insert_with(|| compute_paren_matches(expr));
+                if let Some(close) = lookup_paren_match(table, i) {
+                    let inner = expr[i + 1..close].trim();
+                    if kw.eq_ignore_ascii_case("SELECT")
+                        || kw.eq_ignore_ascii_case("WITH")
+                        || (kw.eq_ignore_ascii_case("VALUES")
+                            && is_subquery_paren_prefix(&expr[..i])
+                            && is_values_query_arm(inner))
+                    {
+                        let translated = translate_select_to_hpql_body(inner)?;
+                        out.push('(');
+                        out.push_str(&translated);
+                        out.push(')');
+                        if out.len() > MAX_SQLITE_OUTPUT_BYTES {
+                            return Err(HpqlError::ResourceLimit(
+                                "SQLite translation output limit exceeded".into(),
+                            ));
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
             }
         }
         let ch = expr[i..].chars().next().unwrap_or(' ');
@@ -1141,8 +1257,10 @@ fn translate_select_or_with(
 /// (`pragma_table_info('t')`, `pragma_table_xinfo('t')`, `pragma_database_list`,
 /// `pragma_page_size`, `pragma_page_count`, `pragma_freelist_count`), rewriting them
 /// into virtual table identifiers and returning their specs for materialization.
+#[allow(clippy::too_many_lines)]
 fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
     let bytes = sql.as_bytes();
+    let mut paren_matches: Option<Vec<u32>> = None;
     let mut out = String::with_capacity(sql.len());
     let mut specs: Vec<PragmaTableSpec> = Vec::new();
     let mut seen_noarg: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
@@ -1174,7 +1292,9 @@ fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
                         let after = sql[i..].trim_start();
                         if after.starts_with('(') {
                             let paren_off = sql.len() - after.len();
-                            if let Some(close) = find_matching_paren(sql, paren_off) {
+                            let table =
+                                paren_matches.get_or_insert_with(|| compute_paren_matches(sql));
+                            if let Some(close) = lookup_paren_match(table, paren_off) {
                                 let arg_expr = sql[paren_off + 1..close].trim().to_owned();
                                 let vtbl = format!("__pragma_ti_{}", specs.len());
                                 let pragma_name = lower.strip_prefix("pragma_").unwrap_or(&lower);
@@ -1215,7 +1335,9 @@ fn extract_pragma_table_funcs(sql: &str) -> (String, Vec<PragmaTableSpec>) {
                         let after = sql[i..].trim_start();
                         if after.starts_with('(') {
                             let paren_off = sql.len() - after.len();
-                            if let Some(close) = find_matching_paren(sql, paren_off)
+                            let table =
+                                paren_matches.get_or_insert_with(|| compute_paren_matches(sql));
+                            if let Some(close) = lookup_paren_match(table, paren_off)
                                 && sql[paren_off + 1..close].trim().is_empty()
                             {
                                 i = close + 1;
@@ -1351,7 +1473,12 @@ fn references_sqlite_schema(sql: &str) -> bool {
         }
         if matches!(b, b'"' | b'`') {
             let end = scan_quoted_end(bytes, i);
-            let inner = &sql[i + 1..end.saturating_sub(1)];
+            let inner_end = if end > i + 1 && bytes[end - 1] == b {
+                end - 1
+            } else {
+                end
+            };
+            let inner = sql.get(i + 1..inner_end).unwrap_or("");
             if inner.eq_ignore_ascii_case("sqlite_master")
                 || inner.eq_ignore_ascii_case("sqlite_schema")
             {
@@ -1382,6 +1509,7 @@ fn references_sqlite_schema(sql: &str) -> bool {
 /// by `fts_match(...)`.
 fn rewrite_bm25_to_rank(s: &str) -> String {
     let bytes = s.as_bytes();
+    let mut paren_matches: Option<Vec<u32>> = None;
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1402,13 +1530,13 @@ fn rewrite_bm25_to_rank(s: &str) -> String {
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len()
-                    && bytes[j] == b'('
-                    && let Some(close) = find_matching_paren(s, j)
-                {
-                    out.push_str("rank");
-                    i = close + 1;
-                    continue;
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let table = paren_matches.get_or_insert_with(|| compute_paren_matches(s));
+                    if let Some(close) = lookup_paren_match(table, j) {
+                        out.push_str("rank");
+                        i = close + 1;
+                        continue;
+                    }
                 }
             }
             out.push_str(word);
@@ -1555,6 +1683,7 @@ fn split_top_level_and(s: &str) -> Vec<&str> {
 
 #[allow(clippy::too_many_lines)]
 fn translate_select_to_hpql_body(sql: &str) -> Result<String, HpqlError> {
+    let _depth = enter_sqlite_depth()?;
     let trimmed = sql.trim();
     // Handle `WITH [RECURSIVE] name [(cols)] AS (SELECT ...), ... SELECT ...`
     if let Some(after_with) = strip_kw_prefix(trimmed, "WITH") {
@@ -2344,8 +2473,16 @@ fn translate_insert(
             }
             schema_cols
         };
+        let col_name_overhead: usize = cols.iter().map(|c| c.len() + 6).sum();
+        if col_name_overhead.saturating_mul(row_tuples.len()) > MAX_SQLITE_OUTPUT_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "SQLite INSERT output amplification exceeds limit".into(),
+            ));
+        }
         let mut hpql_rows = Vec::with_capacity(row_tuples.len());
+        let mut total_out_bytes = out.len();
         for tup in row_tuples {
+            hpql_core::budget::check_interrupt()?;
             if tup.len() != cols.len() {
                 return Err(HpqlError::Syntax {
                     offset: 0,
@@ -2361,7 +2498,14 @@ fn translate_insert(
                 let expr = rewrite_subqueries_in_expr(&v)?;
                 fields.push(format!("{}: {expr}", quote_hpql_ident(c)));
             }
-            hpql_rows.push(format!("{{ {} }}", fields.join(", ")));
+            let row_str = format!("{{ {} }}", fields.join(", "));
+            total_out_bytes = total_out_bytes.saturating_add(row_str.len() + 2);
+            if total_out_bytes > MAX_SQLITE_OUTPUT_BYTES {
+                return Err(HpqlError::ResourceLimit(
+                    "SQLite INSERT output amplification exceeds limit".into(),
+                ));
+            }
+            hpql_rows.push(row_str);
         }
         out.push_str(&hpql_rows.join(", "));
     } else if strip_kw_prefix(source_part, "SELECT").is_some()
@@ -2865,7 +3009,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
         if let Some(after_chk) = strip_kw_prefix(it, "CHECK") {
             let r = after_chk.trim_start();
             if let Some(end) = find_matching_paren(r, 0) {
-                let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0)?;
                 table_checks.push((table_constraint_name, expr));
             }
             continue;
@@ -2957,7 +3101,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             if let Some(a) = strip_kw_prefix(rem, "CHECK") {
                 let r = a.trim_start();
                 if let Some(end) = find_matching_paren(r, 0) {
-                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0)?;
                     table_checks.push((col_constraint_name, expr));
                     rem = r[end + 1..].trim_start();
                     continue;
@@ -2974,7 +3118,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
             {
                 let r = after_gen.trim_start();
                 if let Some(end) = find_matching_paren(r, 0) {
-                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0);
+                    let expr = normalize_sqlite_tokens(r[1..end].trim(), &mut 0)?;
                     let mut after_p = r[end + 1..].trim_start();
                     let mode = if let Some(rest_s) = strip_kw_prefix(after_p, "STORED") {
                         after_p = rest_s.trim_start();
@@ -2991,7 +3135,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
                 }
             }
             if let Some(a) = strip_kw_prefix(rem, "DEFAULT") {
-                let (def_val, after_def) = take_default_literal(a.trim_start());
+                let (def_val, after_def) = take_default_literal(a.trim_start())?;
                 default_sql = def_val;
                 rem = after_def.trim_start();
                 continue;
@@ -3150,7 +3294,7 @@ fn translate_create_index(rest: &str, unique: bool) -> Result<SqlitePlan, HpqlEr
     let (tbl_tok, after_tbl) = take_ident_token(after_on.trim_start())?;
     let table_name = unquote_ident(tbl_tok);
     let mut dummy_counter = 0;
-    let tail_norm = normalize_sqlite_tokens(after_tbl.trim(), &mut dummy_counter);
+    let tail_norm = normalize_sqlite_tokens(after_tbl.trim(), &mut dummy_counter)?;
     let kw = if unique { "UNIQUE INDEX" } else { "INDEX" };
     let hpql = format!(
         "ALTER TABLE {} ADD {kw} {} {tail_norm};",
@@ -3284,7 +3428,7 @@ fn translate_create_trigger(
     };
 
     let mut dummy = 0;
-    let header_norm = normalize_sqlite_tokens(header_raw, &mut dummy);
+    let header_norm = normalize_sqlite_tokens(header_raw, &mut dummy)?;
     let header_norm = rewrite_subqueries_in_expr(&header_norm)?;
     let body_stmts = split_sqlite_statements(body_raw)?;
     let mut hpql_body = Vec::with_capacity(body_stmts.len());
@@ -3330,7 +3474,7 @@ fn translate_drop(sql: &str) -> Result<SqlitePlan, HpqlError> {
         });
     }
     let mut dummy = 0;
-    let norm = normalize_sqlite_tokens(sql, &mut dummy);
+    let norm = normalize_sqlite_tokens(sql, &mut dummy)?;
     Ok(SqlitePlan::Hpql(format!("{norm};")))
 }
 
@@ -3356,7 +3500,7 @@ fn translate_alter(sql: &str) -> Result<SqlitePlan, HpqlError> {
         let not_null = after_t.to_ascii_uppercase().contains("NOT NULL");
         let mut def_clause = String::new();
         if let Some(dp) = find_top_level_kw(after_t, "DEFAULT")
-            && let (Some(dv), _) = take_default_literal(after_t[dp + 7..].trim_start())
+            && let (Some(dv), _) = take_default_literal(after_t[dp + 7..].trim_start())?
         {
             let _ = write!(def_clause, " DEFAULT {dv}");
         }
@@ -3517,31 +3661,32 @@ fn map_sqlite_type(raw_upper: &str) -> (String, bool) {
     }
 }
 
-fn take_default_literal(s: &str) -> (Option<String>, &str) {
+fn take_default_literal(s: &str) -> Result<(Option<String>, &str), HpqlError> {
+    let _depth = enter_sqlite_depth()?;
     let s = s.trim_start();
     if s.is_empty() {
-        return (None, "");
+        return Ok((None, ""));
     }
     let bytes = s.as_bytes();
     if bytes[0] == b'\'' {
         let end = scan_quoted_end(bytes, 0);
-        return (Some(escape_sqlite_string(&s[..end])), &s[end..]);
+        return Ok((Some(escape_sqlite_string(&s[..end])), &s[end..]));
     }
     if bytes[0] == b'('
         && let Some(end) = find_matching_paren(s, 0)
     {
         let inner = s[1..end].trim();
-        if let (Some(lit), rest) = take_default_literal(inner)
+        if let (Some(lit), rest) = take_default_literal(inner)?
             && rest.trim().is_empty()
         {
-            return (Some(lit), &s[end + 1..]);
+            return Ok((Some(lit), &s[end + 1..]));
         }
         let mut dummy = 0;
-        let norm = normalize_sqlite_tokens(inner, &mut dummy);
+        let norm = normalize_sqlite_tokens(inner, &mut dummy)?;
         if norm.is_empty() {
-            return (None, &s[end + 1..]);
+            return Ok((None, &s[end + 1..]));
         }
-        return (Some(format!("({norm})")), &s[end + 1..]);
+        return Ok((Some(format!("({norm})")), &s[end + 1..]));
     }
     // Support optional leading `-` or `+` before a numeric literal (`DEFAULT -1`)
     if matches!(bytes[0], b'-' | b'+') {
@@ -3549,7 +3694,7 @@ fn take_default_literal(s: &str) -> (Option<String>, &str) {
         let (num_tok, after_num) = take_any_token(rest_num);
         if num_tok.parse::<i64>().is_ok() || num_tok.parse::<f64>().is_ok() {
             let sign = if bytes[0] == b'-' { "-" } else { "" };
-            return (Some(format!("{sign}{num_tok}")), after_num);
+            return Ok((Some(format!("{sign}{num_tok}")), after_num));
         }
     }
     let (tok, rest) = take_any_token(s);
@@ -3560,9 +3705,9 @@ fn take_default_literal(s: &str) -> (Option<String>, &str) {
     ) || tok.parse::<i64>().is_ok()
         || tok.parse::<f64>().is_ok()
     {
-        (Some(tok.to_owned()), rest)
+        Ok((Some(tok.to_owned()), rest))
     } else {
-        (None, rest)
+        Ok((None, rest))
     }
 }
 

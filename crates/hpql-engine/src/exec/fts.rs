@@ -307,9 +307,16 @@ fn fold_char_diacritic(c: char, out: &mut Vec<char>) {
 /// Folds `text` into normalized characters for trigram extraction: lowercased, Latin diacritics
 /// stripped, NUL removed, whitespace runs collapsed to a single space and trimmed.
 fn fold_text_for_trigram(text: &str, out: &mut Vec<char>) {
+    fold_text_for_trigram_capped(text, out, usize::MAX);
+}
+
+fn fold_text_for_trigram_capped(text: &str, out: &mut Vec<char>, max_chars: usize) {
     out.clear();
     let mut prev_ws = true;
     for ch in text.chars() {
+        if out.len() >= max_chars {
+            break;
+        }
         if ch == '\0' {
             continue;
         }
@@ -325,6 +332,9 @@ fn fold_text_for_trigram(text: &str, out: &mut Vec<char>) {
         if out.len() > before {
             prev_ws = false;
         }
+    }
+    if out.len() > max_chars {
+        out.truncate(max_chars);
     }
     while out.last() == Some(&' ') {
         out.pop();
@@ -592,8 +602,30 @@ pub(crate) struct FtsDocScratch {
     char_buf: Vec<char>,
 }
 
+const MAX_RAW_SPANS_PER_DOC: usize = 65_536;
+const SCRATCH_SHRINK_THRESHOLD: usize = 256 * 1024;
+const SCRATCH_SHRINK_TARGET: usize = 16 * 1024;
+
 impl FtsDocScratch {
+    fn maybe_shrink(&mut self) {
+        if self.tok_bytes.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.tok_bytes.clear();
+            self.tok_bytes.shrink_to(SCRATCH_SHRINK_TARGET);
+        }
+        if self.spans.capacity() > 16_384 {
+            self.spans.clear();
+            self.spans.shrink_to(4_096);
+        }
+        if self.char_buf.capacity() > 65_536 {
+            self.char_buf.clear();
+            self.char_buf.shrink_to(4_096);
+        }
+    }
+
     fn push_raw_token(&mut self, bytes: &[u8], field_idx: u16, weight_tenths: u16) {
+        if self.spans.len() >= MAX_RAW_SPANS_PER_DOC {
+            return;
+        }
         let len = bytes.len();
         if !(1..=MAX_TOKEN_LEN).contains(&len) || bytes.contains(&0x00) {
             return;
@@ -609,6 +641,9 @@ impl FtsDocScratch {
     }
 
     fn push_lower_token_ascii(&mut self, s: &str, field_idx: u16, weight_tenths: u16) {
+        if self.spans.len() >= MAX_RAW_SPANS_PER_DOC {
+            return;
+        }
         let len = s.len();
         if !(1..=MAX_TOKEN_LEN).contains(&len) {
             return;
@@ -629,6 +664,9 @@ impl FtsDocScratch {
     }
 
     fn push_lower_token_unicode(&mut self, s: &str, field_idx: u16, weight_tenths: u16) {
+        if self.spans.len() >= MAX_RAW_SPANS_PER_DOC || s.len() > MAX_TOKEN_LEN.saturating_mul(4) {
+            return;
+        }
         let lower = s.to_lowercase();
         self.push_raw_token(lower.as_bytes(), field_idx, weight_tenths);
     }
@@ -751,8 +789,13 @@ impl FtsDocScratch {
 
     fn tokenize_field_trigram(&mut self, text: &str, field_idx: u16, weight_tenths: u16) -> u32 {
         let before = self.spans.len();
+        if before >= MAX_RAW_SPANS_PER_DOC {
+            return 0;
+        }
+        let budget_chars = (MAX_RAW_SPANS_PER_DOC - before).saturating_add(2);
+        // Cap folded buffer length so multi-MiB docs never allocate tens of MiBs of Vec<char>.
         let mut folded = std::mem::take(&mut self.char_buf);
-        fold_text_for_trigram(text, &mut folded);
+        fold_text_for_trigram_capped(text, &mut folded, budget_chars);
         let mut enc = [0u8; 16];
         if folded.len() < 3 {
             let mut len = 0usize;
@@ -765,6 +808,9 @@ impl FtsDocScratch {
             }
         } else {
             for win in folded.windows(3) {
+                if self.spans.len() >= MAX_RAW_SPANS_PER_DOC {
+                    break;
+                }
                 let mut len = 0usize;
                 for &ch in win {
                     let n = ch.encode_utf8(&mut enc[len..]).len();
@@ -870,6 +916,7 @@ impl FtsDocScratch {
         }
         self.tok_bytes.clear();
         self.spans.clear();
+        hpql_core::budget::check_interrupt()?;
         let mut total_tokens = 0u32;
 
         for (field_i, &(col_idx, weight_tenths)) in fidx.cols.iter().enumerate() {
@@ -903,6 +950,7 @@ impl FtsDocScratch {
         let mut idx = 0usize;
         let n = self.spans.len();
         while idx < n && emitted < max_tokens {
+            hpql_core::budget::check_interrupt()?;
             let (s0, l0, _, _) = self.spans[idx];
             let tok = &self.tok_bytes[s0 as usize..s0 as usize + l0 as usize];
             let mut wtf: u16 = 0;
@@ -936,6 +984,7 @@ impl FtsDocScratch {
             out.push(&self.key_buf, &val_arr)?;
             emitted += 1;
         }
+        self.maybe_shrink();
         Ok(())
     }
 
@@ -957,6 +1006,7 @@ impl FtsDocScratch {
         }
         self.tok_bytes.clear();
         self.spans.clear();
+        hpql_core::budget::check_interrupt()?;
         let mut total_tokens = 0u32;
 
         for (field_i, &(col_idx, weight_tenths)) in fidx.cols.iter().enumerate() {
@@ -990,6 +1040,7 @@ impl FtsDocScratch {
         let mut idx = 0usize;
         let n = self.spans.len();
         while idx < n && emitted < max_tokens {
+            hpql_core::budget::check_interrupt()?;
             let (s0, l0, _, _) = self.spans[idx];
             let tok = &self.tok_bytes[s0 as usize..s0 as usize + l0 as usize];
             let mut wtf: u16 = 0;
@@ -1062,6 +1113,7 @@ impl FtsDocScratch {
         let mut idx = 0usize;
         let n = self.spans.len();
         while idx < n && emitted < max_tokens {
+            hpql_core::budget::check_interrupt()?;
             let (s0, l0, _, _) = self.spans[idx];
             let tok = &self.tok_bytes[s0 as usize..s0 as usize + l0 as usize];
             self.key_buf.clear();
@@ -1167,6 +1219,7 @@ impl FtsDocScratch {
             out.push((key, Some(val)));
             emitted += 1;
         }
+        self.maybe_shrink();
     }
 
     /// Extracts unique token tombstone ops directly from string slices with zero `HashSet`/`String` allocs.
@@ -2281,6 +2334,7 @@ impl Engine {
         let mut out = Vec::with_capacity(options.limit.min(candidates.len()));
 
         for hit in candidates {
+            hpql_core::budget::check_interrupt()?;
             if out.len() >= options.limit {
                 break;
             }
@@ -2574,6 +2628,7 @@ impl Engine {
             let mut hits = Vec::with_capacity(options.limit.min(1024));
 
             view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                hpql_core::budget::check_interrupt()?;
                 if k.len() < 9 || v.len() < 4 {
                     return Ok(true);
                 }
@@ -2706,6 +2761,7 @@ impl Engine {
                     };
                     let mut matched = 0usize;
                     for c in &mut cands {
+                        hpql_core::budget::check_interrupt()?;
                         probe_key.clear();
                         probe_key.extend_from_slice(term.as_bytes());
                         probe_key.push(0x00);
@@ -2886,6 +2942,7 @@ impl Engine {
         for list in &term_postings {
             let df = list.len();
             for &(rowid, wtf, dlen) in list {
+                hpql_core::budget::check_interrupt()?;
                 let s = bm25_score(corpus_n, avgdl, df, wtf, dlen);
                 acc.entry(rowid)
                     .and_modify(|(score, cnt)| {
@@ -2953,6 +3010,7 @@ impl Engine {
             let mut hits = Vec::with_capacity(options.limit.min(1024));
 
             view.walk_prefix_raw(fts_tbl, &prefix0, false, &mut |k, v| {
+                hpql_core::budget::check_interrupt()?;
                 if v.len() < 4 || k.len() <= prefix0.len() {
                     return Ok(true);
                 }
@@ -3109,6 +3167,7 @@ impl Engine {
                     };
                     let mut matched = 0usize;
                     for c in &mut cands {
+                        hpql_core::budget::check_interrupt()?;
                         let pk_slice = &pk_arena[c.off as usize..c.off as usize + c.len as usize];
                         probe_key.clear();
                         probe_key.extend_from_slice(term.as_bytes());
@@ -3326,6 +3385,7 @@ impl Engine {
         for list in term_postings {
             let df = list.len();
             for (pk_bytes, wtf, dlen) in list {
+                hpql_core::budget::check_interrupt()?;
                 let s = bm25_score(corpus_n, avgdl, df, wtf, dlen);
                 acc.entry(pk_bytes)
                     .and_modify(|(score, cnt)| {

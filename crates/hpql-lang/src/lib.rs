@@ -37,6 +37,7 @@ pub fn split_statements(input: &str) -> Result<Vec<&str>, HpqlError> {
     let mut case_depth: usize = 0;
 
     for tok in &tokens {
+        hpql_core::budget::check_interrupt()?;
         if tok.kind == TokenKind::Semicolon {
             if in_trigger_body {
                 stmt_end = tok.span.end;
@@ -254,6 +255,7 @@ fn tokenize_limited(input: &str, limit: usize) -> Result<Vec<Token>, HpqlError> 
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
+        hpql_core::budget::check_interrupt()?;
         if bytes[i].is_ascii_whitespace() {
             i += 1;
             continue;
