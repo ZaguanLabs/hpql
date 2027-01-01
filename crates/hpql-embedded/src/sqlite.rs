@@ -777,7 +777,7 @@ impl Database {
                         match params.get(pname) {
                             Some(Value::I64(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
                             Some(Value::I32(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(*limit),
-                            Some(Value::I64(_) | Value::I32(_)) => usize::MAX,
+                            Some(Value::I64(_) | Value::I32(_) | Value::Null) | None => usize::MAX,
                             _ => {
                                 return Err(HpqlError::TypeMismatch {
                                     expected: "integer".to_owned(),

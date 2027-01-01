@@ -12,6 +12,14 @@ use thiserror::Error;
 use uuid::Uuid;
 
 /// Top-level error type shared across `hpql` library crates.
+fn format_storage_error(msg: &str) -> std::borrow::Cow<'_, str> {
+    if msg.starts_with("UNIQUE constraint failed:") {
+        std::borrow::Cow::Borrowed(msg)
+    } else {
+        std::borrow::Cow::Owned(format!("storage error: {msg}"))
+    }
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum HpqlError {
@@ -48,7 +56,7 @@ pub enum HpqlError {
     #[error("transaction state error: {0}")]
     TransactionState(&'static str),
 
-    #[error("storage error: {0}")]
+    #[error("{}", format_storage_error(.0))]
     Storage(String),
 
     #[error("corrupt database: {0}")]

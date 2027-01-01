@@ -435,6 +435,22 @@ fn random_blob(n: i64) -> Result<Value, HpqlError> {
     Ok(Value::Bytes(buf))
 }
 
+const MAX_ZEROBLOB_BYTES: usize = 256 * 1024 * 1024;
+
+fn zero_blob(n: i64) -> Result<Value, HpqlError> {
+    if n <= 0 {
+        return Ok(Value::Bytes(Vec::new()));
+    }
+    let len = usize::try_from(n).unwrap_or(usize::MAX);
+    if len > MAX_ZEROBLOB_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "zeroblob size exceeds limit".to_owned(),
+        ));
+    }
+    charge(len, 1 + len / 64)?;
+    Ok(Value::Bytes(vec![0u8; len]))
+}
+
 #[allow(clippy::too_many_lines)]
 fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
     let Some(first) = values.first() else {
@@ -981,6 +997,17 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             return encode_hex(s.as_bytes());
         }
         ("randomblob", [v]) => return random_blob(integer(v)?),
+        ("zeroblob", [v]) => {
+            let n = if super::is_sqlite_mode() {
+                match signed(v)? {
+                    Value::I64(n) => n,
+                    _ => 0,
+                }
+            } else {
+                integer(v)?
+            };
+            return zero_blob(n);
+        }
         _ => {
             return Err(HpqlError::Syntax {
                 offset: 0,

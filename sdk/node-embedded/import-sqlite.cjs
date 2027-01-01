@@ -168,15 +168,28 @@ function importSqliteViaNodeSqlite(sqlitePath, targetPathOrDb, options = {}) {
       if (srcCols.length === 0) {
         return;
       }
-      const needsSyntheticRowid =
-        dstCols.length === srcCols.length + 1 && dstCols[0] === 'rowid' && !srcCols.includes('rowid');
       const withoutRowid = !isVirtual && /\bWITHOUT\s+ROWID\b/i.test(tbl.sql);
+      const srcColsLower = new Set(srcCols.map((c) => c.toLowerCase()));
+      const hasSrcPk = srcInfo.some((c) => c.pk > 0);
+      const needsSyntheticRowid =
+        ((isVirtual || (!withoutRowid && !hasSrcPk)) && !srcColsLower.has('rowid')) ||
+        (dstCols.length === srcCols.length + 1 &&
+          dstCols[0] === 'rowid' &&
+          !srcColsLower.has('rowid'));
+      const rowidAlias = !srcColsLower.has('rowid')
+        ? 'rowid'
+        : !srcColsLower.has('_rowid_')
+          ? '_rowid_'
+          : !srcColsLower.has('oid')
+            ? 'oid'
+            : null;
 
       const qCols = srcCols.map(quoteIdent).join(', ');
-      const orderClause = withoutRowid ? '' : ' ORDER BY rowid ASC';
-      const selectSql = needsSyntheticRowid
-        ? `SELECT rowid, ${qCols} FROM ${quotedName}${orderClause}`
-        : `SELECT ${qCols} FROM ${quotedName}${orderClause}`;
+      const orderClause = withoutRowid || !rowidAlias ? '' : ` ORDER BY ${rowidAlias} ASC`;
+      const selectSql =
+        needsSyntheticRowid && rowidAlias
+          ? `SELECT ${rowidAlias}, ${qCols} FROM ${quotedName}${orderClause}`
+          : `SELECT ${qCols} FROM ${quotedName}${orderClause}`;
 
       let stmt;
       try {

@@ -424,10 +424,19 @@ impl ConstOrParam {
     ) -> Result<&'a Value, HpqlError> {
         match self {
             Self::Const(v) => Ok(v),
-            Self::Param(name) => params.get_param(name).ok_or_else(|| HpqlError::Syntax {
-                offset: 0,
-                message: format!("missing parameter `${name}`"),
-            }),
+            Self::Param(name) => {
+                if let Some(v) = params.get_param(name) {
+                    Ok(v)
+                } else if crate::eval::is_sqlite_mode() && !crate::eval::strict_unbound_params() {
+                    static NULL_VAL: Value = Value::Null;
+                    Ok(&NULL_VAL)
+                } else {
+                    Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: format!("missing parameter `${name}`"),
+                    })
+                }
+            }
         }
     }
 }
@@ -1530,10 +1539,14 @@ fn resolve_compiled_limit_offset(
                 });
             }
             None => {
-                return Err(HpqlError::Syntax {
-                    offset: 0,
-                    message: format!("unbound parameter `${pname}`"),
-                });
+                if crate::eval::is_sqlite_mode() && !crate::eval::strict_unbound_params() {
+                    0
+                } else {
+                    return Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: format!("unbound parameter `${pname}`"),
+                    });
+                }
             }
         }
     } else {
@@ -1551,10 +1564,14 @@ fn resolve_compiled_limit_offset(
                 });
             }
             None => {
-                return Err(HpqlError::Syntax {
-                    offset: 0,
-                    message: format!("unbound parameter `${pname}`"),
-                });
+                if crate::eval::is_sqlite_mode() && !crate::eval::strict_unbound_params() {
+                    None
+                } else {
+                    return Err(HpqlError::Syntax {
+                        offset: 0,
+                        message: format!("unbound parameter `${pname}`"),
+                    });
+                }
             }
         }
     } else {

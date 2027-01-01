@@ -240,6 +240,51 @@ impl StagedTable {
         Ok(())
     }
 
+    fn fold_delta_into_flat_with_undo(
+        &mut self,
+        table: &str,
+        log: &mut SavepointLog,
+    ) -> Result<(), HpqlError> {
+        if self.delta.is_empty() {
+            return Ok(());
+        }
+        let delta = std::mem::take(&mut self.delta);
+        let delta_bytes: usize = delta
+            .iter()
+            .map(|(k, ch)| k.len() + ch.value.as_ref().map_or(0, Vec::len))
+            .sum();
+        let mut delta_flat = FlatChangeBatch::with_capacity(delta.len(), delta_bytes);
+        let mut prev_delta = Vec::with_capacity(delta.len());
+        for (k, ch) in delta {
+            match &ch.value {
+                Some(v) => delta_flat.push_put(&k, v)?,
+                None => delta_flat.push_delete(&k)?,
+            }
+            prev_delta.push((k, ch.value));
+        }
+        if self.flat.is_empty() {
+            let mut undo_flat = FlatUndoBatch::with_capacity(delta_flat.len(), delta_bytes);
+            for i in 0..delta_flat.len() {
+                undo_flat.push_remove(delta_flat.key(i))?;
+            }
+            self.flat = delta_flat;
+            log.undo.push(UndoAction::FlatMerge {
+                table: table.to_owned(),
+                undo_flat,
+                prev_delta,
+            });
+            return Ok(());
+        }
+        let (merged, undo_flat) = merge_flat_with_undo(&self.flat, &delta_flat)?;
+        self.flat = merged;
+        log.undo.push(UndoAction::FlatMerge {
+            table: table.to_owned(),
+            undo_flat,
+            prev_delta,
+        });
+        Ok(())
+    }
+
     pub(crate) fn stage_flat_batch(&mut self, mut batch: FlatChangeBatch) -> Result<(), HpqlError> {
         if batch.is_empty() {
             return Ok(());
@@ -432,21 +477,238 @@ impl<'a> Iterator for StagedRangeIter<'a> {
 
 type Changes = BTreeMap<String, StagedTable>;
 
-struct UndoEntry {
-    table: String,
-    key: Vec<u8>,
-    /// Prior `delta` value for `(table, key)`:
-    /// - `None` if the key was absent from `delta` (rollback removes it, exposing `flat`/`snapshot`).
-    /// - `Some(v)` if the key was present in `delta` with staged value `v`.
-    #[allow(clippy::option_option)]
-    prev_delta: Option<Option<Vec<u8>>>,
+#[derive(Clone, Copy)]
+struct FlatUndoEntry {
+    offset: u64,
+    key_len: u32,
+    /// `0` = remove key from `flat` on rollback;
+    /// `1` = restore delete tombstone (`None`) in `flat` on rollback;
+    /// `len + 2` = restore put value of `len` bytes at `offset + key_len`.
+    val_tag: u32,
+}
+
+enum FlatUndoVal<'a> {
+    Remove,
+    Restore(Option<&'a [u8]>),
+}
+
+struct FlatUndoBatch {
+    data: Vec<u8>,
+    entries: Vec<FlatUndoEntry>,
+}
+
+impl FlatUndoBatch {
+    fn with_capacity(entries: usize, bytes: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bytes),
+            entries: Vec::with_capacity(entries),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn push_remove(&mut self, key: &[u8]) -> Result<(), HpqlError> {
+        let offset = self.data.len() as u64;
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| HpqlError::Storage("staged undo key too large".into()))?;
+        self.data.extend_from_slice(key);
+        self.entries.push(FlatUndoEntry {
+            offset,
+            key_len,
+            val_tag: 0,
+        });
+        Ok(())
+    }
+
+    fn push_restore(&mut self, key: &[u8], val: Option<&[u8]>) -> Result<(), HpqlError> {
+        let offset = self.data.len() as u64;
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| HpqlError::Storage("staged undo key too large".into()))?;
+        let val_tag = match val {
+            None => 1,
+            Some(v) => u32::try_from(v.len())
+                .ok()
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| HpqlError::Storage("staged undo value too large".into()))?,
+        };
+        self.data.extend_from_slice(key);
+        if let Some(v) = val {
+            self.data.extend_from_slice(v);
+        }
+        self.entries.push(FlatUndoEntry {
+            offset,
+            key_len,
+            val_tag,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn pair(&self, idx: usize) -> (&[u8], FlatUndoVal<'_>) {
+        let e = self.entries[idx];
+        let k_start = usize::try_from(e.offset).unwrap_or(usize::MAX);
+        let k_end = k_start + e.key_len as usize;
+        let key = &self.data[k_start..k_end];
+        let val = match e.val_tag {
+            0 => FlatUndoVal::Remove,
+            1 => FlatUndoVal::Restore(None),
+            tag => FlatUndoVal::Restore(Some(&self.data[k_end..k_end + (tag - 2) as usize])),
+        };
+        (key, val)
+    }
+}
+
+/// Linear O(N + M) merge of two strictly sorted [`FlatChangeBatch`]es (`newer` overrides
+/// `base`), simultaneously building a compact sorted [`FlatUndoBatch`] sized only to `newer`.
+fn merge_flat_with_undo(
+    base: &FlatChangeBatch,
+    newer: &FlatChangeBatch,
+) -> Result<(FlatChangeBatch, FlatUndoBatch), HpqlError> {
+    let mut merged = FlatChangeBatch::with_capacity(
+        base.len() + newer.len(),
+        base.approx_bytes() + newer.approx_bytes(),
+    );
+    let mut undo = FlatUndoBatch::with_capacity(newer.len(), newer.approx_bytes());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < base.len() && j < newer.len() {
+        let (base_k, base_v) = base.pair(i);
+        let (new_k, new_v) = newer.pair(j);
+        match base_k.cmp(new_k) {
+            std::cmp::Ordering::Less => {
+                match base_v {
+                    Some(v) => merged.push_put(base_k, v)?,
+                    None => merged.push_delete(base_k)?,
+                }
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                match new_v {
+                    Some(v) => merged.push_put(new_k, v)?,
+                    None => merged.push_delete(new_k)?,
+                }
+                undo.push_remove(new_k)?;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                match new_v {
+                    Some(v) => merged.push_put(new_k, v)?,
+                    None => merged.push_delete(new_k)?,
+                }
+                undo.push_restore(base_k, base_v)?;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < base.len() {
+        let (base_k, base_v) = base.pair(i);
+        match base_v {
+            Some(v) => merged.push_put(base_k, v)?,
+            None => merged.push_delete(base_k)?,
+        }
+        i += 1;
+    }
+    while j < newer.len() {
+        let (new_k, new_v) = newer.pair(j);
+        match new_v {
+            Some(v) => merged.push_put(new_k, v)?,
+            None => merged.push_delete(new_k)?,
+        }
+        undo.push_remove(new_k)?;
+        j += 1;
+    }
+    Ok((merged, undo))
+}
+
+/// Linear O(N + M) reverse merge restoring a [`FlatChangeBatch`] to its exact pre-merge state.
+fn unmerge_flat_with_undo(
+    cur: &FlatChangeBatch,
+    undo: &FlatUndoBatch,
+) -> Result<FlatChangeBatch, HpqlError> {
+    let mut restored = FlatChangeBatch::with_capacity(cur.len(), cur.approx_bytes());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < cur.len() && j < undo.len() {
+        let (cur_k, cur_v) = cur.pair(i);
+        let (undo_k, undo_v) = undo.pair(j);
+        match cur_k.cmp(undo_k) {
+            std::cmp::Ordering::Less => {
+                match cur_v {
+                    Some(v) => restored.push_put(cur_k, v)?,
+                    None => restored.push_delete(cur_k)?,
+                }
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let FlatUndoVal::Restore(val) = undo_v {
+                    match val {
+                        Some(v) => restored.push_put(undo_k, v)?,
+                        None => restored.push_delete(undo_k)?,
+                    }
+                }
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if let FlatUndoVal::Restore(val) = undo_v {
+                    match val {
+                        Some(v) => restored.push_put(undo_k, v)?,
+                        None => restored.push_delete(undo_k)?,
+                    }
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < cur.len() {
+        let (cur_k, cur_v) = cur.pair(i);
+        match cur_v {
+            Some(v) => restored.push_put(cur_k, v)?,
+            None => restored.push_delete(cur_k)?,
+        }
+        i += 1;
+    }
+    while j < undo.len() {
+        let (undo_k, undo_v) = undo.pair(j);
+        if let FlatUndoVal::Restore(val) = undo_v {
+            match val {
+                Some(v) => restored.push_put(undo_k, v)?,
+                None => restored.push_delete(undo_k)?,
+            }
+        }
+        j += 1;
+    }
+    Ok(restored)
+}
+
+enum UndoAction {
+    DeltaKey {
+        table: String,
+        key: Vec<u8>,
+        /// Prior `delta` value for `(table, key)`:
+        /// - `None` if the key was absent from `delta` (rollback removes it, exposing `flat`/`snapshot`).
+        /// - `Some(v)` if the key was present in `delta` with staged value `v`.
+        #[allow(clippy::option_option)]
+        prev_delta: Option<Option<Vec<u8>>>,
+    },
+    /// First flat batch staged into a previously empty `StagedTable`: rollback clears `flat`.
+    ClearFlat { table: String },
+    /// Compact sorted undo diff for a flat-batch merge or delta-to-flat fold.
+    FlatMerge {
+        table: String,
+        undo_flat: FlatUndoBatch,
+        prev_delta: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    },
 }
 
 #[derive(Default)]
 struct SavepointLog {
     /// `(name, undo_len, is_internal)`
     stack: Vec<(String, usize, bool)>,
-    undo: Vec<UndoEntry>,
+    undo: Vec<UndoAction>,
     user_depth: usize,
 }
 
@@ -539,31 +801,69 @@ impl Transaction {
         };
         let target_undo_len = log.stack[pos].1;
         while log.undo.len() > target_undo_len {
-            let Some(entry) = log.undo.pop() else {
+            let Some(action) = log.undo.pop() else {
                 break;
             };
-            if let Some(staged) = self.changes.get_mut(&entry.table) {
-                match entry.prev_delta {
-                    None => {
-                        staged.delta.remove(&entry.key);
+            match action {
+                UndoAction::DeltaKey {
+                    table,
+                    key,
+                    prev_delta,
+                } => {
+                    if let Some(staged) = self.changes.get_mut(&table) {
+                        match prev_delta {
+                            None => {
+                                staged.delta.remove(&key);
+                            }
+                            Some(prev_val) => {
+                                if let Some(slot) = staged.delta.get_mut(&key) {
+                                    slot.value = prev_val;
+                                } else {
+                                    let bytes = prev_val.as_ref().map_or(0, Vec::capacity);
+                                    staged.delta.insert(
+                                        key,
+                                        Change {
+                                            value: prev_val,
+                                            reserved: bytes,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if staged.delta.is_empty() && staged.flat.is_empty() {
+                            self.changes.remove(&table);
+                        }
                     }
-                    Some(prev_val) => {
-                        if let Some(slot) = staged.delta.get_mut(&entry.key) {
-                            slot.value = prev_val;
-                        } else {
+                }
+                UndoAction::ClearFlat { table } => {
+                    if let Some(staged) = self.changes.get_mut(&table) {
+                        staged.flat = FlatChangeBatch::new();
+                        if staged.delta.is_empty() {
+                            self.changes.remove(&table);
+                        }
+                    }
+                }
+                UndoAction::FlatMerge {
+                    table,
+                    undo_flat,
+                    prev_delta,
+                } => {
+                    if let Some(staged) = self.changes.get_mut(&table) {
+                        staged.flat = unmerge_flat_with_undo(&staged.flat, &undo_flat)?;
+                        for (key, prev_val) in prev_delta {
                             let bytes = prev_val.as_ref().map_or(0, Vec::capacity);
                             staged.delta.insert(
-                                entry.key,
+                                key,
                                 Change {
                                     value: prev_val,
                                     reserved: bytes,
                                 },
                             );
                         }
+                        if staged.delta.is_empty() && staged.flat.is_empty() {
+                            self.changes.remove(&table);
+                        }
                     }
-                }
-                if staged.delta.is_empty() && staged.flat.is_empty() {
-                    self.changes.remove(&entry.table);
                 }
             }
         }
@@ -604,6 +904,12 @@ impl Transaction {
     #[must_use]
     pub fn savepoint_depth(&self) -> usize {
         self.savepoints.as_ref().map_or(0, |log| log.stack.len())
+    }
+
+    /// Returns the number of currently active user-created savepoints on this transaction.
+    #[must_use]
+    pub fn user_savepoint_depth(&self) -> usize {
+        self.savepoints.as_ref().map_or(0, |log| log.user_depth)
     }
 
     /// Returns the number of retained undo-log entries for active savepoints.
@@ -701,12 +1007,60 @@ impl Transaction {
     pub fn stage_table_flat(
         &mut self,
         table: String,
-        batch: FlatChangeBatch,
+        mut batch: FlatChangeBatch,
     ) -> Result<(), HpqlError> {
         if batch.is_empty() {
             return Ok(());
         }
-        if !self.track_write_reads && !hpql_core::budget::is_active() && self.savepoints.is_none() {
+        if !self.track_write_reads && !hpql_core::budget::is_active() {
+            if let Some(log) = self.savepoints.as_mut() {
+                let staged = self.changes.entry(table.clone()).or_default();
+                if staged.flat.is_empty() && staged.delta.is_empty() {
+                    batch.sort_and_dedup();
+                    staged.flat = batch;
+                    log.undo.push(UndoAction::ClearFlat { table });
+                    return Ok(());
+                }
+                if !staged.flat.is_empty()
+                    && (batch.len() < FLAT_MIN_BATCH
+                        || (batch.len().saturating_mul(8) < staged.flat.len()
+                            && staged.delta.len().saturating_add(batch.len())
+                                < DELTA_FOLD_THRESHOLD))
+                {
+                    for i in 0..batch.len() {
+                        let (k, v) = batch.pair(i);
+                        let key = k.to_vec();
+                        let prev_delta = staged.delta.get(&key).map(|c| c.value.clone());
+                        log.undo.push(UndoAction::DeltaKey {
+                            table: table.clone(),
+                            key: key.clone(),
+                            prev_delta,
+                        });
+                        staged.insert_delta(key, v.map(<[u8]>::to_vec));
+                    }
+                    if staged.delta.len() >= DELTA_FOLD_THRESHOLD {
+                        staged.fold_delta_into_flat_with_undo(&table, log)?;
+                    }
+                    return Ok(());
+                }
+                batch.sort_and_dedup();
+                if !staged.delta.is_empty() {
+                    staged.fold_delta_into_flat_with_undo(&table, log)?;
+                }
+                if staged.flat.is_empty() {
+                    staged.flat = batch;
+                    log.undo.push(UndoAction::ClearFlat { table });
+                } else {
+                    let (merged, undo_flat) = merge_flat_with_undo(&staged.flat, &batch)?;
+                    staged.flat = merged;
+                    log.undo.push(UndoAction::FlatMerge {
+                        table,
+                        undo_flat,
+                        prev_delta: Vec::new(),
+                    });
+                }
+                return Ok(());
+            }
             return self
                 .changes
                 .entry(table)
@@ -732,16 +1086,35 @@ impl Transaction {
             return Ok(());
         }
         if !self.track_write_reads && !hpql_core::budget::is_active() {
-            if let Some(log) = self.savepoints.as_mut() {
-                let staged = self.changes.entry(table.clone()).or_default();
-                for (key, value) in ops {
-                    let prev_delta = staged.delta.get(&key).map(|c| c.value.clone());
-                    log.undo.push(UndoEntry {
-                        table: table.clone(),
-                        key: key.clone(),
-                        prev_delta,
-                    });
-                    staged.insert_delta(key, value);
+            if self.savepoints.is_some() {
+                if ops.len() >= FLAT_MIN_BATCH {
+                    let est_bytes: usize = ops
+                        .iter()
+                        .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+                        .sum();
+                    let mut flat = FlatChangeBatch::with_capacity(ops.len(), est_bytes);
+                    for (key, value) in ops {
+                        match value {
+                            Some(v) => flat.push_put(&key, &v)?,
+                            None => flat.push_delete(&key)?,
+                        }
+                    }
+                    return self.stage_table_flat(table, flat);
+                }
+                if let Some(log) = self.savepoints.as_mut() {
+                    let staged = self.changes.entry(table.clone()).or_default();
+                    for (key, value) in ops {
+                        let prev_delta = staged.delta.get(&key).map(|c| c.value.clone());
+                        log.undo.push(UndoAction::DeltaKey {
+                            table: table.clone(),
+                            key: key.clone(),
+                            prev_delta,
+                        });
+                        staged.insert_delta(key, value);
+                    }
+                    if staged.delta.len() >= DELTA_FOLD_THRESHOLD {
+                        staged.fold_delta_into_flat_with_undo(&table, log)?;
+                    }
                 }
                 return Ok(());
             }
@@ -820,7 +1193,7 @@ impl Transaction {
                 let tbl_map = &mut self.changes.entry(table.clone()).or_default().delta;
                 if let Some(slot) = tbl_map.get_mut(&key) {
                     if let Some(log) = self.savepoints.as_mut() {
-                        log.undo.push(UndoEntry {
+                        log.undo.push(UndoAction::DeltaKey {
                             table,
                             key,
                             prev_delta: Some(slot.value.clone()),
@@ -830,7 +1203,7 @@ impl Transaction {
                     slot.value = value;
                 } else {
                     if let Some(log) = self.savepoints.as_mut() {
-                        log.undo.push(UndoEntry {
+                        log.undo.push(UndoAction::DeltaKey {
                             table,
                             key: key.clone(),
                             prev_delta: None,
@@ -924,7 +1297,7 @@ impl Transaction {
                 .and_then(|rows| rows.delta.get_mut(&key))
             {
                 if let Some(log) = self.savepoints.as_mut() {
-                    log.undo.push(UndoEntry {
+                    log.undo.push(UndoAction::DeltaKey {
                         table,
                         key,
                         prev_delta: Some(slot.value.clone()),
@@ -938,7 +1311,7 @@ impl Transaction {
                 reads.insert_key_unbudgeted(table.clone(), key.clone());
             }
             if let Some(log) = self.savepoints.as_mut() {
-                log.undo.push(UndoEntry {
+                log.undo.push(UndoAction::DeltaKey {
                     table: table.clone(),
                     key: key.clone(),
                     prev_delta: None,
@@ -1538,5 +1911,92 @@ mod savepoint_tests {
         assert_eq!(tx.undo_log_len(), 0);
         assert_eq!(tx.get("t", b"k001").unwrap(), Some(b"final".to_vec()));
         assert!(tx.release_savepoint("sp1").is_err());
+    }
+
+    #[test]
+    fn flat_batch_savepoint_undo_keeps_flat_compact_and_restores_exact_state() {
+        let store = PackedStorage::in_memory().unwrap();
+        let mut tx = store.begin_transaction().unwrap();
+        tx.track_write_reads = false;
+
+        // 1. First flat batch staged while an internal savepoint is active takes ClearFlat
+        //    (keeps `delta` empty and `undo_log_len() == 1` instead of per-key explosion).
+        assert_eq!(tx.user_savepoint_depth(), 0);
+        tx.savepoint_internal("sp_empty").unwrap();
+        assert_eq!(tx.savepoint_depth(), 1);
+        assert_eq!(tx.user_savepoint_depth(), 0);
+        let mut batch1 = FlatChangeBatch::new();
+        for i in 0u32..120 {
+            batch1
+                .push_put(format!("k{i:04}").as_bytes(), b"v1")
+                .unwrap();
+        }
+        tx.stage_table_flat("t".to_owned(), batch1).unwrap();
+        assert_eq!(tx.undo_log_len(), 1);
+        assert!(tx.changes.get("t").unwrap().delta.is_empty());
+        assert_eq!(tx.changes.get("t").unwrap().flat.len(), 120);
+
+        tx.rollback_to_savepoint("sp_empty").unwrap();
+        assert!(!tx.changes.contains_key("t"));
+        assert_eq!(tx.get("t", b"k0000").unwrap(), None);
+        tx.release_savepoint("sp_empty").unwrap();
+
+        // 2. Stage an initial flat batch containing both puts and a delete tombstone.
+        let mut init = FlatChangeBatch::new();
+        for i in 0u32..100 {
+            if i == 50 {
+                init.push_delete(format!("k{i:04}").as_bytes()).unwrap();
+            } else {
+                init.push_put(format!("k{i:04}").as_bytes(), b"base")
+                    .unwrap();
+            }
+        }
+        tx.stage_table_flat("t".to_owned(), init).unwrap();
+
+        // User savepoint + small delta override + large flat merge overlapping puts, tombstone, and new keys.
+        tx.savepoint("u1").unwrap();
+        assert_eq!(tx.user_savepoint_depth(), 1);
+        tx.stage_table(
+            "t".to_owned(),
+            vec![(b"k0010".to_vec(), Some(b"delta1".to_vec()))],
+        )
+        .unwrap();
+
+        tx.savepoint("u2").unwrap();
+        assert_eq!(tx.user_savepoint_depth(), 2);
+        let mut batch2 = FlatChangeBatch::new();
+        for i in 40u32..140 {
+            if i == 45 {
+                batch2.push_delete(format!("k{i:04}").as_bytes()).unwrap();
+            } else {
+                batch2
+                    .push_put(format!("k{i:04}").as_bytes(), b"merged")
+                    .unwrap();
+            }
+        }
+        tx.stage_table_flat("t".to_owned(), batch2).unwrap();
+        assert!(tx.changes.get("t").unwrap().delta.is_empty());
+        assert_eq!(tx.get("t", b"k0010").unwrap(), Some(b"delta1".to_vec()));
+        assert_eq!(tx.get("t", b"k0045").unwrap(), None);
+        assert_eq!(tx.get("t", b"k0050").unwrap(), Some(b"merged".to_vec()));
+        assert_eq!(tx.get("t", b"k0130").unwrap(), Some(b"merged".to_vec()));
+
+        // Rollback to inner u2 restores u1's delta and pre-u2 flat (including delete tombstone at k0050).
+        tx.rollback_to_savepoint("u2").unwrap();
+        assert_eq!(tx.get("t", b"k0010").unwrap(), Some(b"delta1".to_vec()));
+        assert_eq!(tx.get("t", b"k0045").unwrap(), Some(b"base".to_vec()));
+        assert_eq!(tx.changes.get("t").unwrap().get(b"k0050"), Some(None));
+        assert_eq!(tx.get("t", b"k0130").unwrap(), None);
+
+        // Rollback to outer u1 restores original base flat with empty delta.
+        tx.rollback_to_savepoint("u1").unwrap();
+        assert_eq!(tx.user_savepoint_depth(), 1);
+        assert_eq!(tx.get("t", b"k0010").unwrap(), Some(b"base".to_vec()));
+        assert_eq!(tx.changes.get("t").unwrap().get(b"k0050"), Some(None));
+        assert!(tx.changes.get("t").unwrap().delta.is_empty());
+
+        tx.release_savepoint("u1").unwrap();
+        assert_eq!(tx.user_savepoint_depth(), 0);
+        assert_eq!(tx.savepoint_depth(), 0);
     }
 }

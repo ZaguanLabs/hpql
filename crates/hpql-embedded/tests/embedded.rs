@@ -14119,3 +14119,304 @@ fn prepared_statements_and_traverse_reject_cross_database_and_cross_engine_reuse
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issues_66_through_71_sqlite_compat_and_bulk_tx_regressions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::in_memory()?;
+
+    // --- Issue #66: correlated outer-alias .rowid / ._rowid_ / .oid in nested subqueries ---
+    db.execute_sql_batch(
+        r"
+        CREATE TABLE outbox (effect_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+        INSERT INTO outbox VALUES ('e1', 't1', 'pending'), ('e2', 't1', 'pending'), ('e3', 't2', 'pending');
+        CREATE TABLE int_box (id INTEGER PRIMARY KEY, grp TEXT NOT NULL);
+        INSERT INTO int_box VALUES (10, 'g1'), (20, 'g1');
+        CREATE TABLE wr_box (k TEXT PRIMARY KEY, grp TEXT NOT NULL) WITHOUT ROWID;
+        INSERT INTO wr_box VALUES ('a', 'g1'), ('b', 'g1');
+        ",
+    )?;
+
+    let pending = db.query_sql(
+        "SELECT c.effect_id FROM outbox AS c
+         WHERE c.status = 'pending'
+           AND NOT EXISTS (
+             SELECT 1 FROM outbox AS a
+             WHERE a.thread_id = c.thread_id AND a.rowid < c.rowid
+           )
+         ORDER BY c.rowid ASC",
+        &params! {},
+    )?;
+    let ids: Vec<String> = pending
+        .iter()
+        .map(|r| r.get::<String>("effect_id").unwrap())
+        .collect();
+    assert_eq!(ids, vec!["e1", "e3"]);
+
+    // Also test _rowid_ and oid aliases on INTEGER PRIMARY KEY outer table.
+    let int_first = db.query_sql(
+        "SELECT c.id FROM int_box AS c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM int_box AS a
+           WHERE a.grp = c.grp AND a._rowid_ < c.oid
+         )",
+        &params! {},
+    )?;
+    assert_eq!(int_first.len(), 1);
+    assert_eq!(int_first.first().unwrap().get::<i64>("id")?, 10);
+
+    // WITHOUT ROWID outer table must still fail closed on correlated .rowid.
+    let wr_err = db
+        .query_sql(
+            "SELECT c.k FROM wr_box AS c
+             WHERE NOT EXISTS (SELECT 1 FROM wr_box AS a WHERE a.grp = c.grp AND a.k < c.rowid)",
+            &params! {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wr_err.contains("no such column: c.rowid"),
+        "expected no such column on WITHOUT ROWID correlated .rowid, got: {wr_err}"
+    );
+
+    // UPDATE ... WHERE effect_id = COALESCE((SELECT ... NOT EXISTS (... a.rowid < c.rowid)), NULL) RETURNING
+    let claim_sql = "UPDATE outbox SET status = 'running'
+        WHERE effect_id = COALESCE((
+          SELECT c.effect_id FROM outbox AS c
+          WHERE c.status = 'pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM outbox AS a
+              WHERE a.thread_id = c.thread_id AND a.rowid < c.rowid
+            )
+          ORDER BY c.rowid ASC LIMIT 1
+        ), NULL)
+        RETURNING effect_id";
+    let claimed1 = db.query_sql(claim_sql, &params! {})?;
+    assert_eq!(claimed1.len(), 1);
+    assert_eq!(claimed1.first().unwrap().get::<String>("effect_id")?, "e1");
+    let claim_prep = db.prepare_sql(claim_sql)?;
+    let claimed2 = db.query_prepared_sql(&claim_prep, &params! {})?;
+    assert_eq!(claimed2.len(), 1);
+    assert_eq!(claimed2.first().unwrap().get::<String>("effect_id")?, "e3");
+
+    // --- Issue #67: BulkLoader auto-normalizes hidden leading synthetic rowid on PK-less tables ---
+    db.execute_sql(
+        "CREATE TABLE pkless_bulk (msg TEXT NOT NULL, sev INTEGER NOT NULL)",
+        &params! {},
+    )?;
+    let mut loader = db.bulk_loader();
+    loader.push("pkless_bulk", vec![Value::Str("boot".into()), Value::I64(1)]);
+    loader.push("pkless_bulk", vec![Value::Str("ready".into()), Value::I64(2)]);
+    loader.finish()?;
+    let pkless_rows = db.query_sql(
+        "SELECT rowid, msg, sev FROM pkless_bulk ORDER BY rowid",
+        &params! {},
+    )?;
+    assert_eq!(pkless_rows.len(), 2);
+    assert_eq!(pkless_rows.get(0).unwrap().get::<i64>("rowid")?, 1);
+    assert_eq!(pkless_rows.get(0).unwrap().get::<String>("msg")?, "boot");
+    assert_eq!(pkless_rows.get(1).unwrap().get::<i64>("rowid")?, 2);
+
+    // --- Issue #68: INDEXED BY existence validated before SELECT column resolution ---
+    db.execute_sql(
+        "CREATE TABLE nodes_68 (node_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL)",
+        &params! {},
+    )?;
+    let idx_err = db
+        .query_sql(
+            "SELECT nonexistent_col FROM nodes_68 INDEXED BY sqlite_autoindex_nodes_68_99",
+            &params! {},
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        idx_err.contains("no such index: sqlite_autoindex_nodes_68_99"),
+        "expected no such index before column check, got: {idx_err}"
+    );
+
+    // --- Issue #69: SQLite-dialect exact UNIQUE constraint failed messages ---
+    db.execute_sql_batch(
+        r"
+        CREATE TABLE receipts (command_id TEXT PRIMARY KEY, payload TEXT);
+        CREATE TABLE comp_pk (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b));
+        CREATE TABLE uq_tbl (id INTEGER PRIMARY KEY, email TEXT UNIQUE, x TEXT, y TEXT, tag TEXT, UNIQUE (x, y));
+        CREATE UNIQUE INDEX uq_lower_tag ON uq_tbl (lower(tag));
+        INSERT INTO receipts VALUES ('c1', 'a');
+        INSERT INTO comp_pk VALUES ('p', 'q');
+        INSERT INTO uq_tbl VALUES (1, 'a@ex.com', 'x1', 'y1', 'Alpha'), (2, 'b@ex.com', 'x2', 'y2', 'Beta');
+        ",
+    )?;
+    assert_eq!(
+        db.execute_sql("INSERT INTO receipts VALUES ('c1', 'b')", &params! {})
+            .unwrap_err()
+            .to_string(),
+        "UNIQUE constraint failed: receipts.command_id"
+    );
+    assert_eq!(
+        db.execute_sql("INSERT INTO comp_pk VALUES ('p', 'q')", &params! {})
+            .unwrap_err()
+            .to_string(),
+        "UNIQUE constraint failed: comp_pk.a, comp_pk.b"
+    );
+    assert_eq!(
+        db.execute_sql(
+            "INSERT INTO uq_tbl VALUES (3, 'a@ex.com', 'x3', 'y3', 'Gamma')",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string(),
+        "UNIQUE constraint failed: uq_tbl.email"
+    );
+    assert_eq!(
+        db.execute_sql(
+            "INSERT INTO uq_tbl VALUES (3, 'c@ex.com', 'x1', 'y1', 'Gamma')",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string(),
+        "UNIQUE constraint failed: uq_tbl.x, uq_tbl.y"
+    );
+    assert_eq!(
+        db.execute_sql(
+            "INSERT INTO uq_tbl VALUES (3, 'c@ex.com', 'x3', 'y3', 'ALPHA')",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string(),
+        "UNIQUE constraint failed: index 'uq_lower_tag'"
+    );
+    assert_eq!(
+        db.execute_sql(
+            "UPDATE uq_tbl SET email = 'a@ex.com' WHERE id = 2",
+            &params! {}
+        )
+        .unwrap_err()
+        .to_string(),
+        "UNIQUE constraint failed: uq_tbl.email"
+    );
+    // Native HPQL mode preserves native error format.
+    db.execute(
+        "TABLE native_uq { id i64 PRIMARY KEY, v str };",
+        &params! {},
+    )?;
+    db.execute("PUT native_uq { id: 1, v: 'a' };", &params! {})?;
+    let native_err = db
+        .execute("PUT native_uq { id: 1, v: 'b' };", &params! {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        native_err.contains("unique or primary key conflict"),
+        "expected native conflict message, got: {native_err}"
+    );
+
+    // --- Issue #70: omitted '?' binds to NULL in SQLite mode + zeroblob(n) ---
+    let p_null = db.query_sql("SELECT ? AS p", &params! {})?;
+    assert_eq!(p_null.first().unwrap().get::<Option<i64>>("p")?, None);
+    let p_partial = db.query_sql("SELECT ? AS a, ? AS b", &params! { "1" => "hello" })?;
+    assert_eq!(p_partial.first().unwrap().get::<String>("a")?, "hello");
+    assert_eq!(p_partial.first().unwrap().get::<Option<String>>("b")?, None);
+    let p_where = db.query_sql("SELECT command_id FROM receipts WHERE payload = ?", &params! {})?;
+    assert!(p_where.is_empty());
+    let prep_q = db.prepare_sql("SELECT command_id FROM receipts WHERE command_id = ?")?;
+    assert!(db.query_prepared_sql(&prep_q, &params! {})?.is_empty());
+    // Native HPQL mode still rejects unbound $params.
+    assert!(
+        db.query("GET native_uq WHERE id = $missing SELECT v;", &params! {})
+            .is_err()
+    );
+    // EXPLAIN QUERY PLAN with unbound '?' in uncorrelated IN subquery still picks index lookup.
+    let eqp = db.query_sql(
+        "EXPLAIN QUERY PLAN SELECT command_id FROM receipts
+         WHERE command_id IN (SELECT command_id FROM receipts WHERE payload = ?)",
+        &params! {},
+    )?;
+    let eqp_text: String = eqp
+        .iter()
+        .map(|r| r.get::<String>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eqp_text.contains("PK_LOOKUP") || eqp_text.contains("PK_MULTI_LOOKUP"),
+        "expected PK index lookup in EXPLAIN with unbound param, got: {eqp_text}"
+    );
+    // zeroblob(n)
+    let zb = db.query_sql(
+        "SELECT length(zeroblob(1024)) AS n, length(zeroblob(0)) AS z0,
+                length(zeroblob(-5)) AS zn, zeroblob(NULL) AS znull,
+                length(zeroblob('16')) AS zstr, zeroblob(4) AS raw",
+        &params! {},
+    )?;
+    let zrow = zb.first().unwrap();
+    assert_eq!(zrow.get::<i64>("n")?, 1024);
+    assert_eq!(zrow.get::<i64>("z0")?, 0);
+    assert_eq!(zrow.get::<i64>("zn")?, 0);
+    assert_eq!(zrow.get::<Option<Vec<u8>>>("znull")?, None);
+    assert_eq!(zrow.get::<i64>("zstr")?, 16);
+    assert_eq!(zrow.get::<Vec<u8>>("raw")?, vec![0u8; 4]);
+    assert!(
+        db.query_sql("SELECT zeroblob(999999999999)", &params! {})
+            .is_err()
+    );
+
+    // --- Issue #71: transactional bulk_insert_positional + bulk_update_by_pk in-place dedup & failure isolation ---
+    db.execute(
+        "TABLE bulk_71 { id i64 PRIMARY KEY, tag str, score i64, INDEX idx_tag (tag) };",
+        &params! {},
+    )?;
+    db.write_transaction(|tx| {
+        let rows: Vec<Vec<Value>> = (1..=200i64)
+            .map(|i| vec![Value::I64(i), Value::Str(format!("t{}", i % 10)), Value::I64(i)])
+            .collect();
+        assert_eq!(tx.bulk_insert_positional("bulk_71", rows)?, 200);
+        // Duplicate PK updates in one batch (last-write-wins) + out-of-order PKs + indexed column change.
+        let updates = vec![
+            (Value::I64(50), vec![Value::Str("first".into()), Value::I64(500)]),
+            (Value::I64(10), vec![Value::Str("ten".into()), Value::I64(100)]),
+            (Value::I64(50), vec![Value::Str("final".into()), Value::I64(505)]),
+        ];
+        assert_eq!(
+            tx.bulk_update_by_pk("bulk_71", &["tag", "score"], updates)?,
+            3
+        );
+        Ok(())
+    })?;
+    let r50 = db.query("GET bulk_71 WHERE id = 50 SELECT tag, score;", &params! {})?;
+    assert_eq!(r50.first().unwrap().get::<String>("tag")?, "final");
+    assert_eq!(r50.first().unwrap().get::<i64>("score")?, 505);
+    assert!(
+        db.query("GET bulk_71 WHERE tag = 'first' SELECT id;", &params! {})?
+            .is_empty()
+    );
+    assert_eq!(
+        db.query("GET bulk_71 WHERE tag = 'final' SELECT id;", &params! {})?
+            .len(),
+        1
+    );
+
+    // Native bulk_update_by_pk error marks tx failed so subsequent writes/commit fail closed.
+    let err_tx = db.write_transaction(|tx| {
+        let _ = tx.bulk_update_by_pk(
+            "bulk_71",
+            &["tag"],
+            vec![(Value::I64(1), vec![Value::Str("ok".into())])],
+        )?;
+        assert!(
+            tx.bulk_update_by_pk("bulk_71", &["no_such_col"], vec![(Value::I64(1), vec![Value::I64(1)])])
+                .is_err()
+        );
+        // Subsequent statement must reject because tx.failed is set.
+        assert!(tx.execute("PUT bulk_71 { id: 999, tag: 'x', score: 1 };", &params! {}).is_err());
+        Ok(())
+    });
+    assert!(err_tx.is_err());
+    assert_eq!(
+        db.query("GET bulk_71 WHERE id = 1 SELECT tag;", &params! {})?
+            .first()
+            .unwrap()
+            .get::<String>("tag")?,
+        "t1"
+    );
+
+    Ok(())
+}

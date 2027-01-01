@@ -135,6 +135,33 @@ pub(crate) fn is_sqlite_mode() -> bool {
     SESSION_DML_STATE.get().3
 }
 
+thread_local! {
+    static STRICT_UNBOUND_PARAMS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Scoped RAII guard forcing unbound `$param` references to error even in `SQLite` mode
+/// (used by `EXPLAIN` subquery pushdown to detect unprovided parameters).
+pub(crate) struct StrictUnboundParamsGuard {
+    prev: bool,
+}
+
+impl StrictUnboundParamsGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = STRICT_UNBOUND_PARAMS.replace(true);
+        Self { prev }
+    }
+}
+
+impl Drop for StrictUnboundParamsGuard {
+    fn drop(&mut self) {
+        STRICT_UNBOUND_PARAMS.set(self.prev);
+    }
+}
+
+pub(crate) fn strict_unbound_params() -> bool {
+    STRICT_UNBOUND_PARAMS.get()
+}
+
 /// Parses a well-formed `SQLite` numeric string (optional ASCII whitespace, sign, digits,
 /// optional fractional/scientific notation; rejects trailing garbage, hex, `NaN`, and `inf`)
 /// into `Value::I64` (preserving full 64-bit integer precision) or `Value::F64`.
@@ -583,12 +610,17 @@ pub fn eval_expr_with_lookup<R: RowLookup + Copy>(
             Ok(Value::VecF32(v.clone()))
         }
         Expr::Param(name) => {
-            let value = params.get(name).ok_or_else(|| HpqlError::Syntax {
-                offset: 0,
-                message: format!("unbound parameter `${name}`"),
-            })?;
-            charge(heap_bytes(value), 0)?;
-            Ok(value.clone())
+            if let Some(value) = params.get(name) {
+                charge(heap_bytes(value), 0)?;
+                Ok(value.clone())
+            } else if is_sqlite_mode() && !strict_unbound_params() {
+                Ok(Value::Null)
+            } else {
+                Err(HpqlError::Syntax {
+                    offset: 0,
+                    message: format!("unbound parameter `${name}`"),
+                })
+            }
         }
         Expr::Col(col) => {
             let value = row.resolve_col(col);
@@ -1559,8 +1591,8 @@ fn eval_func<R: RowLookup + Copy>(
         }
         op @ ("substring" | "substr" | "length" | "char_length" | "character_length"
         | "octet_length" | "locate" | "instr" | "trim" | "ltrim" | "rtrim" | "replace"
-        | "hex" | "printf" | "randomblob" | "cast_signed" | "cast_int" | "cast_real"
-        | "cast_text" | "cast_blob" | "cast_numeric") => {
+        | "hex" | "printf" | "randomblob" | "zeroblob" | "cast_signed" | "cast_int"
+        | "cast_real" | "cast_text" | "cast_blob" | "cast_numeric") => {
             if op != "printf" && args.len() > 3 {
                 return Err(HpqlError::Syntax {
                     offset: 0,
@@ -1770,6 +1802,7 @@ const KNOWN_SCALAR_FUNCTIONS: &[&str] = &[
     "upper",
     "uuid",
     "uuid7",
+    "zeroblob",
 ];
 
 fn eval_char<R: RowLookup + Copy>(

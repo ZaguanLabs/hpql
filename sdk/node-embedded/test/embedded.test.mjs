@@ -2471,4 +2471,92 @@ describe('@hpql/embedded', () => {
 
     db.close();
   });
+
+  it('supports Issues #66, #68, #69, #70: correlated outer .rowid, INDEXED BY order, SQLite UNIQUE error format, omitted ? -> NULL, and zeroblob(n)', () => {
+    const db = Database.inMemory({ strictIndexes: false });
+
+    // Issue #66: correlated outer-alias .rowid / ._rowid_ / .oid in nested subqueries & UPDATE RETURNING
+    db.executeSqlBatch(`
+      CREATE TABLE outbox (effect_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+      INSERT INTO outbox VALUES ('e1', 't1', 'pending'), ('e2', 't1', 'pending'), ('e3', 't2', 'pending');
+    `);
+    assert.deepEqual(
+      db.querySql(`
+        SELECT c.effect_id
+        FROM outbox AS c
+        WHERE c.status = 'pending'
+          AND NOT EXISTS (
+            SELECT 1 FROM outbox AS a
+            WHERE a.thread_id = c.thread_id AND a.rowid < c.rowid
+          )
+        ORDER BY c.rowid ASC
+      `),
+      [{ effect_id: 'e1' }, { effect_id: 'e3' }]
+    );
+
+    const claimSql = `
+      UPDATE outbox
+      SET status = 'running'
+      WHERE effect_id = COALESCE((
+        SELECT c.effect_id
+        FROM outbox AS c
+        WHERE c.status = 'pending'
+          AND NOT EXISTS (
+            SELECT 1 FROM outbox AS a
+            WHERE a.thread_id = c.thread_id AND a.rowid < c.rowid
+          )
+        ORDER BY c.rowid ASC
+        LIMIT 1
+      ), NULL)
+      RETURNING effect_id
+    `;
+    assert.deepEqual(db.querySql(claimSql), [{ effect_id: 'e1' }]);
+    const claimPrep = db.prepareSql(claimSql);
+    assert.deepEqual(claimPrep.query(), [{ effect_id: 'e3' }]);
+
+    // Issue #69: exact SQLite3 UNIQUE constraint failed message (no "storage error: " prefix)
+    db.executeSqlBatch(`
+      CREATE TABLE receipts (command_id TEXT PRIMARY KEY, payload TEXT);
+      CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b));
+      CREATE TABLE users_uq (id INTEGER PRIMARY KEY, email TEXT UNIQUE);
+      INSERT INTO receipts VALUES ('c1', 'a');
+      INSERT INTO pairs VALUES ('x', 'y');
+      INSERT INTO users_uq VALUES (1, 'a@ex.com');
+    `);
+    assert.throws(
+      () => db.executeSql("INSERT INTO receipts VALUES ('c1', 'b')"),
+      (err) =>
+        err instanceof HpqlError &&
+        err.code === 'CONSTRAINT' &&
+        err.message === 'UNIQUE constraint failed: receipts.command_id'
+    );
+    assert.throws(
+      () => db.executeSql("INSERT INTO pairs VALUES ('x', 'y')"),
+      (err) =>
+        err instanceof HpqlError &&
+        err.code === 'CONSTRAINT' &&
+        err.message === 'UNIQUE constraint failed: pairs.a, pairs.b'
+    );
+    assert.throws(
+      () => db.executeSql("INSERT INTO users_uq VALUES (2, 'a@ex.com')"),
+      (err) =>
+        err instanceof HpqlError &&
+        err.code === 'CONSTRAINT' &&
+        err.message === 'UNIQUE constraint failed: users_uq.email'
+    );
+
+    // Issue #70: omitted '?' binds to NULL + zeroblob(n)
+    assert.deepEqual(db.querySql('SELECT ? AS p'), [{ p: null }]);
+    assert.deepEqual(db.querySql('SELECT ? AS a, ? AS b', ['ok']), [{ a: 'ok', b: null }]);
+    assert.deepEqual(db.prepareSql('SELECT ? AS p').query(), [{ p: null }]);
+    assert.deepEqual(db.querySql('SELECT length(zeroblob(1024)) AS n'), [{ n: 1024 }]);
+    assert.deepEqual(db.querySql('SELECT length(zeroblob(0)) AS z0, length(zeroblob(-5)) AS zn, zeroblob(NULL) AS znull'), [
+      { z0: 0, zn: 0, znull: null },
+    ]);
+    const zb = db.queryOneSql('SELECT zeroblob(4) AS b').b;
+    assert.ok(zb instanceof Uint8Array || Buffer.isBuffer(zb));
+    assert.deepEqual(Array.from(zb), [0, 0, 0, 0]);
+
+    db.close();
+  });
 });

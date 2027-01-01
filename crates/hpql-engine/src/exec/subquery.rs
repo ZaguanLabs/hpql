@@ -888,6 +888,7 @@ fn analyze_single_corr_eq(
     let has_col = |name: &str| -> bool {
         if let Some(ref t) = phys_tbl {
             t.columns.iter().any(|c| c.name == name)
+                || (hpql_core::is_rowid_alias(name) && t.rowid_column_name().is_some())
         } else if let Some(ref cols) = cte_cols {
             cols.contains(name)
         } else {

@@ -502,6 +502,9 @@ enum ResolvedIndexKey {
 #[derive(Clone)]
 struct ResolvedPositionalIndex {
     table: String,
+    index_name: String,
+    col_names: Vec<String>,
+    has_key_expr: bool,
     keys: Vec<(ResolvedIndexKey, SortOrder)>,
     include_cols: Vec<usize>,
     where_preds: Option<Vec<fast_read::PosPred>>,
@@ -510,6 +513,30 @@ struct ResolvedPositionalIndex {
 }
 
 impl ResolvedPositionalIndex {
+    fn unique_conflict_err(
+        &self,
+        tbl_name: &str,
+        sqlite_mode: bool,
+        is_update_only: bool,
+    ) -> HpqlError {
+        if sqlite_mode {
+            if self.has_key_expr {
+                return HpqlError::Storage(format!(
+                    "UNIQUE constraint failed: index '{}'",
+                    self.index_name
+                ));
+            }
+            let cols: Vec<&str> = self.col_names.iter().map(String::as_str).collect();
+            return Engine::format_unique_conflict_err(tbl_name, &cols, true, is_update_only);
+        }
+        if is_update_only {
+            HpqlError::Storage(format!("unique constraint violation on `{}`", self.table))
+        } else {
+            HpqlError::Storage(format!(
+                "unique or primary key conflict on table `{tbl_name}`"
+            ))
+        }
+    }
     /// Encodes index key components from a full positional row slice into `out`, returning
     /// `true` if any key component evaluated to `Value::Null`.
     fn encode_prefix_from_slice(
@@ -1248,6 +1275,7 @@ struct ConflictMatch {
     pk_bytes: Vec<u8>,
     row: RowMap,
     columns: Vec<String>,
+    expr_index_name: Option<String>,
 }
 
 impl ConflictMatch {
@@ -1258,6 +1286,17 @@ impl ConflictMatch {
         let target: BTreeSet<&str> = target_cols.iter().map(String::as_str).collect();
         let matched: BTreeSet<&str> = self.columns.iter().map(String::as_str).collect();
         target.len() == target_cols.len() && target == matched
+    }
+
+    fn to_error(&self, tbl_name: &str, sqlite_mode: bool, is_update_only: bool) -> HpqlError {
+        if sqlite_mode {
+            if let Some(idx_name) = &self.expr_index_name {
+                return HpqlError::Storage(format!("UNIQUE constraint failed: index '{idx_name}'"));
+            }
+            let cols: Vec<&str> = self.columns.iter().map(String::as_str).collect();
+            return Engine::format_unique_conflict_err(tbl_name, &cols, true, is_update_only);
+        }
+        Engine::format_unique_conflict_err(tbl_name, &[], false, is_update_only)
     }
 }
 
@@ -2618,7 +2657,9 @@ impl Engine {
             }
         }
         let first_lock = session.writer()?.first_statement && locking;
-        let stmt_sp = if write {
+        let need_stmt_sp =
+            write && (session.sqlite_mode || session.writer()?.data.user_savepoint_depth() > 0);
+        let stmt_sp = if need_stmt_sp {
             let name = format!("__hpql_stmt_sp_{}", session.internal_sp_seq);
             session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
             self.savepoint_internal_tx_session(session, &name)?;
@@ -2684,19 +2725,21 @@ impl Engine {
                 );
                 return result;
             }
-            if let Some(ref sp_name) = stmt_sp {
-                if !crate::eval::is_raise_fail(err) {
+            if !crate::eval::is_raise_fail(err) {
+                if let Some(ref sp_name) = stmt_sp {
                     let _ = self.rollback_to_savepoint_tx_session(session, sp_name);
-                    session.last_changes = saved_dml.0;
-                    session.total_changes = saved_dml.1;
-                    session.last_insert_rowid = saved_dml.2;
-                    crate::eval::update_session_dml_state(
-                        session.last_changes,
-                        session.last_insert_rowid.unwrap_or(0),
-                        session.total_changes,
-                        session.sqlite_mode,
-                    );
                 }
+                session.last_changes = saved_dml.0;
+                session.total_changes = saved_dml.1;
+                session.last_insert_rowid = saved_dml.2;
+                crate::eval::update_session_dml_state(
+                    session.last_changes,
+                    session.last_insert_rowid.unwrap_or(0),
+                    session.total_changes,
+                    session.sqlite_mode,
+                );
+            }
+            if let Some(ref sp_name) = stmt_sp {
                 let _ = self.release_savepoint_tx_session(session, sp_name);
             }
         } else if let Some(ref sp_name) = stmt_sp {
@@ -8907,6 +8950,7 @@ impl Engine {
     ///
     /// When `session` has an active transaction, writes are staged into that transaction
     /// and committed or rolled back with it. Otherwise commits atomically in autocommit mode.
+    #[allow(clippy::too_many_lines)]
     pub fn bulk_insert_positional_in_session(
         &self,
         session: &mut Session,
@@ -8936,9 +8980,15 @@ impl Engine {
         let db = session.database.clone();
         let sqlite_mode = session.sqlite_mode;
         let tbl = self.session_table(session, &db, table_name)?;
-        let sp_name = format!("__hpql_bulk_ins_sp_{}", session.internal_sp_seq);
-        session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
-        self.savepoint_internal_tx_session(session, &sp_name)?;
+        let need_sp = sqlite_mode || session.writer()?.data.user_savepoint_depth() > 0;
+        let sp_name = if need_sp {
+            let name = format!("__hpql_bulk_ins_sp_{}", session.internal_sp_seq);
+            session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+            self.savepoint_internal_tx_session(session, &name)?;
+            Some(name)
+        } else {
+            None
+        };
         let res = if tbl.triggers.is_empty() {
             let tx = session.writer()?;
             self.insert_positional_into_tx(&db, &tbl, rows, tx, sqlite_mode)
@@ -9000,12 +9050,16 @@ impl Engine {
         };
         match res {
             Ok(count) => {
-                let _ = self.release_savepoint_tx_session(session, &sp_name);
+                if let Some(ref sp) = sp_name {
+                    let _ = self.release_savepoint_tx_session(session, sp);
+                }
                 Ok(count)
             }
             Err(e) => {
-                let _ = self.rollback_to_savepoint_tx_session(session, &sp_name);
-                let _ = self.release_savepoint_tx_session(session, &sp_name);
+                if let Some(ref sp) = sp_name {
+                    let _ = self.rollback_to_savepoint_tx_session(session, sp);
+                    let _ = self.release_savepoint_tx_session(session, sp);
+                }
                 if let Ok(tx) = session.writer() {
                     tx.failed = !sqlite_mode || matches!(e, HpqlError::TransactionConflict);
                 }
@@ -9118,11 +9172,10 @@ impl Engine {
                     &row,
                 )?;
             }
-            if Self::find_conflict_pk(&tx.data, db, tbl, &row, &pk_bytes, None)?.is_some() {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
+            if let Some(conflict) =
+                Self::find_conflict_pk(&tx.data, db, tbl, &row, &pk_bytes, None)?
+            {
+                return Err(conflict.to_error(&tbl.name, sqlite_mode, false));
             }
             let expired_old = if tbl.ttl_column.is_some() {
                 Self::fetch_raw_row_by_pk_bytes(&tx.data, db, tbl, &pk_bytes)?
@@ -9181,11 +9234,19 @@ impl Engine {
         if vals.len() == expected_cols {
             return Ok(());
         }
-        if let Some(hidden_idx) = tbl.hidden_rowid_col_index()
-            && vals.len() + 1 == expected_cols
-        {
-            vals.insert(hidden_idx, Value::Null);
-            return Ok(());
+        if vals.len() + 1 == expected_cols {
+            if let Some(hidden_idx) = tbl.hidden_rowid_col_index() {
+                vals.insert(hidden_idx, Value::Null);
+                return Ok(());
+            }
+            if let Some(synth_rowid_idx) = tbl
+                .columns
+                .iter()
+                .position(|c| c.hidden && c.primary_key && c.auto_increment && c.name == "rowid")
+            {
+                vals.insert(synth_rowid_idx, Value::Null);
+                return Ok(());
+            }
         }
         Err(HpqlError::Storage(format!(
             "positional row for `{}` has {} values, expected {expected_cols}",
@@ -9468,10 +9529,13 @@ impl Engine {
                 .find(pk_hash, |i| pk_entries[i].0.eq_bytes(&pk_bytes, &pk_arena))
                 .is_some();
             if dup_pk || tx.data.get_with(data_table, &pk_bytes, &mut |_| Ok(()))? {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
+                let pk_cols = tbl.pk_column_names();
+                return Err(Self::format_unique_conflict_err(
+                    &tbl.name,
+                    &pk_cols,
+                    sqlite_mode,
+                    false,
+                ));
             }
             let pk_cs = pk_arena.intern(&pk_bytes);
             let pk_ei = pk_entries.len();
@@ -9493,10 +9557,7 @@ impl Engine {
                         .find(uh, |i| u_entries[i].0.eq_bytes(&prefix, u_arena))
                         .is_some();
                     if dup_u || tx.data.unique_prefix_exists(&idx.table, &prefix)? {
-                        return Err(HpqlError::Storage(format!(
-                            "unique or primary key conflict on table `{}`",
-                            tbl.name
-                        )));
+                        return Err(idx.unique_conflict_err(&tbl.name, sqlite_mode, false));
                     }
                     let ucs = u_arena.intern(&prefix);
                     let uei = u_entries.len();
@@ -9695,6 +9756,9 @@ impl Engine {
             };
             resolved.push(ResolvedPositionalIndex {
                 table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                index_name: idx.name.clone(),
+                col_names: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
+                has_key_expr: idx.has_expr_keys(),
                 keys,
                 include_cols,
                 where_preds,
@@ -9827,10 +9891,10 @@ impl Engine {
             if check_foreign_keys {
                 self.verify_foreign_keys(&tx.data, db, &tbl, &row)?;
             }
-            if Self::find_conflict_pk(&tx.data, db, &tbl, &row, &pk_bytes, None)?.is_some() {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{table_name}`"
-                )));
+            if let Some(conflict) =
+                Self::find_conflict_pk(&tx.data, db, &tbl, &row, &pk_bytes, None)?
+            {
+                return Err(conflict.to_error(table_name, crate::eval::is_sqlite_mode(), false));
             }
             let expired_old = if tbl.ttl_column.is_some() {
                 Self::fetch_raw_row_by_pk_bytes(&tx.data, db, &tbl, &pk_bytes)?
@@ -10705,10 +10769,7 @@ impl Engine {
                     && !self
                         .conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)?
                 {
-                    return Err(HpqlError::Storage(format!(
-                        "unique or primary key conflict on table `{}`",
-                        tbl.name
-                    )));
+                    return Err(conflict.to_error(&tbl.name, sqlite_mode, false));
                 }
                 let Some(live_c) =
                     Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, &conflict.pk_bytes)?
@@ -10763,19 +10824,13 @@ impl Engine {
                 if q.conflict_policy == Some(ConflictPolicy::Ignore) {
                     return Ok(None);
                 }
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
+                return Err(conflict.to_error(&tbl.name, sqlite_mode, false));
             };
             if !self.conflict_matches_on_conflict(session, tbl, &conflict, oc, params, ctes)? {
                 if q.conflict_policy == Some(ConflictPolicy::Ignore) {
                     return Ok(None);
                 }
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
+                return Err(conflict.to_error(&tbl.name, sqlite_mode, false));
             }
             match &oc.action {
                 ConflictAction::Nothing => return Ok(None),
@@ -10983,10 +11038,7 @@ impl Engine {
                 )?;
                 session.total_changes = session.total_changes.saturating_add(fk_changes);
             } else {
-                return Err(HpqlError::Storage(format!(
-                    "unique or primary key conflict on table `{}`",
-                    tbl.name
-                )));
+                return Err(conflict.to_error(&tbl.name, sqlite_mode, false));
             }
         }
 
@@ -11305,6 +11357,51 @@ impl Engine {
         Ok(())
     }
 
+    fn format_unique_conflict_err(
+        tbl_name: &str,
+        cols: &[&str],
+        sqlite_mode: bool,
+        is_update_only: bool,
+    ) -> HpqlError {
+        if sqlite_mode {
+            if !cols.is_empty() {
+                let list = cols
+                    .iter()
+                    .map(|c| format!("{tbl_name}.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return HpqlError::Storage(format!("UNIQUE constraint failed: {list}"));
+            }
+            return HpqlError::Storage(format!("UNIQUE constraint failed: {tbl_name}"));
+        }
+        if is_update_only {
+            HpqlError::Storage(format!("unique key conflict on table `{tbl_name}`"))
+        } else {
+            HpqlError::Storage(format!(
+                "unique or primary key conflict on table `{tbl_name}`"
+            ))
+        }
+    }
+
+    fn format_unique_index_conflict_err(
+        tbl_name: &str,
+        idx: &IndexDef,
+        sqlite_mode: bool,
+        is_update_only: bool,
+    ) -> HpqlError {
+        if sqlite_mode {
+            if idx.has_expr_keys() {
+                return HpqlError::Storage(format!(
+                    "UNIQUE constraint failed: index '{}'",
+                    idx.name
+                ));
+            }
+            let cols: Vec<&str> = idx.columns.iter().map(|(c, _)| c.as_str()).collect();
+            return Self::format_unique_conflict_err(tbl_name, &cols, true, is_update_only);
+        }
+        Self::format_unique_conflict_err(tbl_name, &[], false, is_update_only)
+    }
+
     fn find_all_conflicts(
         view: &dyn ReadView,
         db: &str,
@@ -11328,6 +11425,7 @@ impl Engine {
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
+                expr_index_name: None,
             });
         }
         for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
@@ -11357,6 +11455,7 @@ impl Engine {
                             pk_bytes: existing_pk.to_vec(),
                             row: existing,
                             columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
+                            expr_index_name: idx.has_expr_keys().then(|| idx.name.clone()),
                         });
                     }
                 }
@@ -11397,6 +11496,7 @@ impl Engine {
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
+                expr_index_name: None,
             }));
         }
         for idx in Self::all_indexes(tbl).into_iter().filter(|i| i.unique) {
@@ -11445,6 +11545,7 @@ impl Engine {
                             pk_bytes: existing_pk.to_vec(),
                             row: existing,
                             columns: idx.columns.iter().map(|(c, _)| c.clone()).collect(),
+                            expr_index_name: idx.has_expr_keys().then(|| idx.name.clone()),
                         }));
                     }
                 }
@@ -11572,7 +11673,7 @@ impl Engine {
                 ));
             }
             if check_unique
-                && Self::find_conflict_pk_with_changed(
+                && let Some(conflict) = Self::find_conflict_pk_with_changed(
                     &tx.data,
                     db,
                     tbl,
@@ -11581,12 +11682,8 @@ impl Engine {
                     old_row,
                     changed_cols.as_ref(),
                 )?
-                .is_some()
             {
-                return Err(HpqlError::Storage(format!(
-                    "unique key conflict on table `{}`",
-                    tbl.name
-                )));
+                return Err(conflict.to_error(&tbl.name, crate::eval::is_sqlite_mode(), true));
             }
         }
         tx.lock(db, &tbl.name, pk_bytes)?;
@@ -11921,6 +12018,17 @@ impl Engine {
             );
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
+        let _ = Self::resolve_index_hint(&tbl, q.index_hint.as_ref())?;
+        for j in &q.joins {
+            if j.index_hint.is_some()
+                && j.subquery.is_none()
+                && j.table_func.is_none()
+                && !ctes.contains_key(&j.table)
+                && let Ok(jtbl) = self.session_table(session, &session.database, &j.table)
+            {
+                let _ = Self::resolve_index_hint(&jtbl, j.index_hint.as_ref())?;
+            }
+        }
         if session.sqlite_mode {
             self.validate_sqlite_get_columns(session, &tbl, q, outer_row, ctes)?;
         }
@@ -15711,10 +15819,12 @@ impl Engine {
                         .zip(&existing_key_vals)
                         .all(|(a, b)| values_equal(a, b))
                     {
-                        return Err(HpqlError::Storage(format!(
-                            "unique key conflict on table `{}`",
-                            tbl.name
-                        )));
+                        return Err(Self::format_unique_index_conflict_err(
+                            &tbl.name,
+                            &idx,
+                            crate::eval::is_sqlite_mode(),
+                            true,
+                        ));
                     }
                 }
             }
@@ -16578,10 +16688,11 @@ impl Engine {
                         if idx.unique && !new_has_null && key_changed {
                             let new_prefix = &new_key_buf[..new_prefix_len];
                             if !batch_unique_seen[i_pos].insert(new_prefix.to_vec()) {
-                                return Err(HpqlError::Storage(format!(
-                                    "unique constraint violation on `{}`",
-                                    idx.table
-                                )));
+                                return Err(idx.unique_conflict_err(
+                                    &tbl.name,
+                                    crate::eval::is_sqlite_mode(),
+                                    true,
+                                ));
                             }
                             touched_unique_prefixes[i_pos].push(new_prefix.to_vec());
                         }
@@ -16675,15 +16786,18 @@ impl Engine {
                 .zip(idx_flats)
                 .zip(touched_unique_prefixes)
             {
-                let idx_table = &meta.resolved_indexes[meta_idx].table;
+                let idx = &meta.resolved_indexes[meta_idx];
+                let idx_table = &idx.table;
                 if !flat.is_empty() {
                     tx.data.stage_table_flat(idx_table.clone(), flat)?;
                 }
                 for prefix in prefixes {
                     if tx.data.count_prefix(idx_table, &prefix)? > 1 {
-                        return Err(HpqlError::Storage(format!(
-                            "unique constraint violation on `{idx_table}`"
-                        )));
+                        return Err(idx.unique_conflict_err(
+                            &tbl.name,
+                            crate::eval::is_sqlite_mode(),
+                            true,
+                        ));
                     }
                 }
             }
@@ -16729,7 +16843,9 @@ impl Engine {
                 "failed transaction rolled back",
             ));
         }
-        let sp = if session.in_transaction() {
+        let sp = if let Some(tx) = session.tx.as_ref()
+            && tx.data.user_savepoint_depth() > 0
+        {
             let name = format!("__hpql_bulk_upd_{}", session.internal_sp_seq);
             session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
             self.savepoint_internal_tx_session(session, &name)?;
@@ -16737,7 +16853,8 @@ impl Engine {
         } else {
             None
         };
-        let res = self.bulk_update_by_pk_inner(session, table, set_cols, updates);
+        let need_sqlite_sp = sp.is_none() && session.in_transaction() && session.sqlite_mode;
+        let res = self.bulk_update_by_pk_inner(session, table, set_cols, updates, need_sqlite_sp);
         match res {
             Ok(n) => {
                 if let Some(sp_name) = sp {
@@ -16749,11 +16866,11 @@ impl Engine {
                 if let Some(sp_name) = sp {
                     let _ = self.rollback_to_savepoint_tx_session(session, &sp_name);
                     let _ = self.release_savepoint_tx_session(session, &sp_name);
-                    if let Some(tx) = session.tx.as_mut()
-                        && (!session.sqlite_mode || matches!(e, HpqlError::TransactionConflict))
-                    {
-                        tx.failed = true;
-                    }
+                }
+                if let Some(tx) = session.tx.as_mut()
+                    && (!session.sqlite_mode || matches!(e, HpqlError::TransactionConflict))
+                {
+                    tx.failed = true;
                 }
                 Err(e)
             }
@@ -16767,6 +16884,7 @@ impl Engine {
         table: &str,
         set_cols: &[&str],
         updates: Vec<(Value, Vec<Value>)>,
+        need_sqlite_sp: bool,
     ) -> Result<usize, HpqlError> {
         let db = session.database.clone();
         let tbl = self.session_table(session, &db, table)?;
@@ -16826,131 +16944,156 @@ impl Engine {
                 && changes::is_tracked(&session.writer()?.data, &db, &tbl.name)?);
 
         if needs_fallback {
-            let caller = self.session_user_snapshot(session)?;
-            let updated_cols: Vec<String> = set_cols.iter().map(|s| (*s).to_owned()).collect();
-            let has_unique = Self::all_indexes(&tbl).iter().any(|i| i.unique);
-            let defer_unique = updates.len() > 1 && has_unique;
-            let mut deferred_unique_pks: Vec<Vec<u8>> = Vec::new();
-            let mut affected_count = 0usize;
-            for (pk_val, vals) in updates {
-                if vals.len() != set_col_indices.len() {
-                    return Err(HpqlError::Storage(format!(
-                        "bulk_update_by_pk value count mismatch: got {}, expected {}",
-                        vals.len(),
-                        set_col_indices.len()
-                    )));
-                }
-                let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
-                let pk_bytes = encode_key_value(&coerced_pk);
-                let Some(current_old) =
-                    Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
-                else {
-                    continue;
-                };
-                let mut coerced_pairs: Vec<(String, Value)> =
-                    Vec::with_capacity(set_col_indices.len());
-                let mut new_row = current_old.clone();
-                for (&col_idx, v) in set_col_indices.iter().zip(vals) {
-                    let cdef = &tbl.columns[col_idx];
-                    let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
-                    new_row.insert(cdef.name.clone(), coerced.clone());
-                    coerced_pairs.push((cdef.name.clone(), coerced));
-                }
-                if tbl.has_generated_columns() {
-                    materialize_generated_columns(&tbl, &mut new_row)?;
-                }
-                let live_old = if tbl.triggers.is_empty() {
-                    current_old
-                } else {
-                    if self.fire_triggers(
-                        session,
-                        &tbl,
-                        hpql_core::TriggerTiming::Before,
-                        &trigger::FiredEvent::Update {
-                            updated_cols: &updated_cols,
-                        },
-                        Some(&current_old),
-                        Some(&new_row),
-                        Some(&pk_bytes),
-                    )? == trigger::TriggerOutcome::Ignore
-                    {
-                        continue;
+            let fallback_sp = if need_sqlite_sp {
+                let name = format!("__hpql_bulk_upd_fb_{}", session.internal_sp_seq);
+                session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+                self.savepoint_internal_tx_session(session, &name)?;
+                Some(name)
+            } else {
+                None
+            };
+            let fb_res: Result<usize, HpqlError> = (|| {
+                let caller = self.session_user_snapshot(session)?;
+                let updated_cols: Vec<String> = set_cols.iter().map(|s| (*s).to_owned()).collect();
+                let has_unique = Self::all_indexes(&tbl).iter().any(|i| i.unique);
+                let defer_unique = updates.len() > 1 && has_unique;
+                let mut deferred_unique_pks: Vec<Vec<u8>> = Vec::new();
+                let mut affected_count = 0usize;
+                for (pk_val, vals) in updates {
+                    if vals.len() != set_col_indices.len() {
+                        return Err(HpqlError::Storage(format!(
+                            "bulk_update_by_pk value count mismatch: got {}, expected {}",
+                            vals.len(),
+                            set_col_indices.len()
+                        )));
                     }
-                    let Some(live_old) =
+                    let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
+                    let pk_bytes = encode_key_value(&coerced_pk);
+                    let Some(current_old) =
                         Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
                     else {
                         continue;
                     };
-                    if live_old != current_old {
-                        let mut rebased = live_old.clone();
-                        for (col, val) in &coerced_pairs {
-                            rebased.insert(col.clone(), val.clone());
-                        }
-                        if tbl.has_generated_columns() {
-                            materialize_generated_columns(&tbl, &mut rebased)?;
-                        }
-                        new_row = rebased;
+                    let mut coerced_pairs: Vec<(String, Value)> =
+                        Vec::with_capacity(set_col_indices.len());
+                    let mut new_row = current_old.clone();
+                    for (&col_idx, v) in set_col_indices.iter().zip(vals) {
+                        let cdef = &tbl.columns[col_idx];
+                        let coerced = coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?;
+                        new_row.insert(cdef.name.clone(), coerced.clone());
+                        coerced_pairs.push((cdef.name.clone(), coerced));
                     }
-                    live_old
-                };
-                if tbl.has_check_constraints() {
-                    verify_check_constraints(&tbl, &new_row)?;
-                }
-                self.verify_foreign_keys_in_cat_filtered(
-                    session.view(self),
-                    session.pending_catalog(),
-                    &db,
-                    &tbl,
-                    &new_row,
-                    Some((&live_old, &updated_cols)),
-                )?;
-                Self::write_row_with_indexes_opts(
-                    &db,
-                    &tbl,
-                    &pk_bytes,
-                    &new_row,
-                    Some(&live_old),
-                    session.writer()?,
-                    !defer_unique,
-                )?;
-                if defer_unique {
-                    deferred_unique_pks.push(pk_bytes.clone());
-                }
-                let fk_changes = self.propagate_fk_updates(
-                    &db,
-                    &tbl,
-                    &live_old,
-                    &new_row,
-                    session.writer()?,
-                    caller.as_ref(),
-                    &incoming_fks,
-                    0,
-                )?;
-                session.total_changes = session.total_changes.saturating_add(fk_changes);
-                if !tbl.triggers.is_empty() {
-                    let _ = self.fire_triggers(
-                        session,
+                    if tbl.has_generated_columns() {
+                        materialize_generated_columns(&tbl, &mut new_row)?;
+                    }
+                    let live_old = if tbl.triggers.is_empty() {
+                        current_old
+                    } else {
+                        if self.fire_triggers(
+                            session,
+                            &tbl,
+                            hpql_core::TriggerTiming::Before,
+                            &trigger::FiredEvent::Update {
+                                updated_cols: &updated_cols,
+                            },
+                            Some(&current_old),
+                            Some(&new_row),
+                            Some(&pk_bytes),
+                        )? == trigger::TriggerOutcome::Ignore
+                        {
+                            continue;
+                        }
+                        let Some(live_old) =
+                            Self::fetch_row_by_pk_bytes(session.view(self), &db, &tbl, &pk_bytes)?
+                        else {
+                            continue;
+                        };
+                        if live_old != current_old {
+                            let mut rebased = live_old.clone();
+                            for (col, val) in &coerced_pairs {
+                                rebased.insert(col.clone(), val.clone());
+                            }
+                            if tbl.has_generated_columns() {
+                                materialize_generated_columns(&tbl, &mut rebased)?;
+                            }
+                            new_row = rebased;
+                        }
+                        live_old
+                    };
+                    if tbl.has_check_constraints() {
+                        verify_check_constraints(&tbl, &new_row)?;
+                    }
+                    self.verify_foreign_keys_in_cat_filtered(
+                        session.view(self),
+                        session.pending_catalog(),
+                        &db,
                         &tbl,
-                        hpql_core::TriggerTiming::After,
-                        &trigger::FiredEvent::Update {
-                            updated_cols: &updated_cols,
-                        },
-                        Some(&live_old),
-                        Some(&new_row),
-                        Some(&pk_bytes),
+                        &new_row,
+                        Some((&live_old, &updated_cols)),
                     )?;
+                    Self::write_row_with_indexes_opts(
+                        &db,
+                        &tbl,
+                        &pk_bytes,
+                        &new_row,
+                        Some(&live_old),
+                        session.writer()?,
+                        !defer_unique,
+                    )?;
+                    if defer_unique {
+                        deferred_unique_pks.push(pk_bytes.clone());
+                    }
+                    let fk_changes = self.propagate_fk_updates(
+                        &db,
+                        &tbl,
+                        &live_old,
+                        &new_row,
+                        session.writer()?,
+                        caller.as_ref(),
+                        &incoming_fks,
+                        0,
+                    )?;
+                    session.total_changes = session.total_changes.saturating_add(fk_changes);
+                    if !tbl.triggers.is_empty() {
+                        let _ = self.fire_triggers(
+                            session,
+                            &tbl,
+                            hpql_core::TriggerTiming::After,
+                            &trigger::FiredEvent::Update {
+                                updated_cols: &updated_cols,
+                            },
+                            Some(&live_old),
+                            Some(&new_row),
+                            Some(&pk_bytes),
+                        )?;
+                    }
+                    affected_count += 1;
                 }
-                affected_count += 1;
-            }
-            if defer_unique {
-                let view = session.view(self);
-                for pk in &deferred_unique_pks {
-                    if let Some(live) = Self::fetch_row_by_pk_bytes(view, &db, &tbl, pk)? {
-                        Self::verify_unique_indexes_for_row(view, &db, &tbl, &live, pk)?;
+                if defer_unique {
+                    let view = session.view(self);
+                    for pk in &deferred_unique_pks {
+                        if let Some(live) = Self::fetch_row_by_pk_bytes(view, &db, &tbl, pk)? {
+                            Self::verify_unique_indexes_for_row(view, &db, &tbl, &live, pk)?;
+                        }
                     }
                 }
+                Ok(affected_count)
+            })();
+            match fb_res {
+                Ok(n) => {
+                    if let Some(ref sp_name) = fallback_sp {
+                        self.release_savepoint_tx_session(session, sp_name)?;
+                    }
+                    return Ok(n);
+                }
+                Err(e) => {
+                    if let Some(ref sp_name) = fallback_sp {
+                        let _ = self.rollback_to_savepoint_tx_session(session, sp_name);
+                        let _ = self.release_savepoint_tx_session(session, sp_name);
+                    }
+                    return Err(e);
+                }
             }
-            return Ok(affected_count);
         }
 
         let affected_indexes: Vec<ResolvedPositionalIndex> =
@@ -17042,8 +17185,9 @@ impl Engine {
         let mut new_vals_buf: Vec<Value> = vec![Value::Null; ncols];
         let mut affected_count = 0usize;
 
-        let mut encoded_updates: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(updates.len());
-        for (pk_val, vals) in updates {
+        let mut encoded_updates: Vec<(Vec<u8>, Vec<Value>, usize)> =
+            Vec::with_capacity(updates.len());
+        for (pk_val, mut vals) in updates {
             if vals.len() != set_col_indices.len() {
                 return Err(HpqlError::Storage(format!(
                     "bulk_update_by_pk value count mismatch: got {}, expected {}",
@@ -17053,34 +17197,36 @@ impl Engine {
             }
             let coerced_pk = coerce_value(pk_val, &pk_col.col_type, false, &pk_col.name)?;
             let pk_bytes = encode_key_value(&coerced_pk);
-            let mut coerced_vals = Vec::with_capacity(set_col_indices.len());
-            for (&col_idx, v) in set_col_indices.iter().zip(vals) {
+            for (&col_idx, slot) in set_col_indices.iter().zip(vals.iter_mut()) {
                 let cdef = &tbl.columns[col_idx];
-                coerced_vals.push(coerce_value(v, &cdef.col_type, cdef.nullable, &cdef.name)?);
+                let raw = std::mem::replace(slot, Value::Null);
+                *slot = coerce_value(raw, &cdef.col_type, cdef.nullable, &cdef.name)?;
             }
-            encoded_updates.push((pk_bytes, coerced_vals));
+            encoded_updates.push((pk_bytes, vals, 1));
         }
         // Stably sort by encoded PK bytes so clustered updates hit each decompressed block once,
-        // then collapse duplicate PKs keeping the last update (last-write-wins) so secondary/FTS
-        // index diffs never emit orphaned keys from an overwritten intermediate update.
+        // then collapse duplicate PKs in place keeping the last update (last-write-wins) so
+        // secondary/FTS index diffs never emit orphaned keys from an overwritten intermediate update.
         encoded_updates.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut deduped_updates: Vec<(Vec<u8>, Vec<Value>, usize)> =
-            Vec::with_capacity(encoded_updates.len());
-        for (pk_bytes, vals) in encoded_updates {
-            if let Some(last) = deduped_updates.last_mut()
-                && last.0 == pk_bytes
-            {
-                last.1 = vals;
-                last.2 += 1;
+        let mut write_idx = 0usize;
+        for read_idx in 0..encoded_updates.len() {
+            if write_idx > 0 && encoded_updates[write_idx - 1].0 == encoded_updates[read_idx].0 {
+                let dup_vals = std::mem::take(&mut encoded_updates[read_idx].1);
+                encoded_updates[write_idx - 1].1 = dup_vals;
+                encoded_updates[write_idx - 1].2 += 1;
             } else {
-                deduped_updates.push((pk_bytes, vals, 1));
+                if write_idx != read_idx {
+                    encoded_updates.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
         }
+        encoded_updates.truncate(write_idx);
 
         {
             let view = session.view(self);
             let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
-            for (pk_bytes, coerced_set_vals, dup_count) in deduped_updates {
+            for (pk_bytes, coerced_set_vals, dup_count) in encoded_updates {
                 let mut found_row = false;
                 let mut any_changed = false;
                 let mut patched_encoded = false;
@@ -17188,10 +17334,11 @@ impl Engine {
                         if idx.unique && !new_has_null && key_changed {
                             let new_prefix = &new_key_buf[..new_prefix_len];
                             if !batch_unique_seen[i_pos].insert(new_prefix.to_vec()) {
-                                return Err(HpqlError::Storage(format!(
-                                    "unique constraint violation on `{}`",
-                                    idx.table
-                                )));
+                                return Err(idx.unique_conflict_err(
+                                    &tbl.name,
+                                    crate::eval::is_sqlite_mode(),
+                                    true,
+                                ));
                             }
                             touched_unique_prefixes[i_pos].push(new_prefix.to_vec());
                         }
@@ -17247,29 +17394,59 @@ impl Engine {
         }
 
         if !data_ops.is_empty() {
-            let tx = session.writer()?;
-            tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
-            tx.data.stage_table_flat(data_table, data_ops)?;
-            for ((idx, ops), prefixes) in affected_indexes
-                .into_iter()
-                .zip(idx_ops)
-                .zip(touched_unique_prefixes)
-            {
-                let idx_table = idx.table;
-                if !ops.is_empty() {
-                    tx.data.stage_table_flat(idx_table.clone(), ops)?;
-                }
-                for prefix in prefixes {
-                    if tx.data.count_prefix(&idx_table, &prefix)? > 1 {
-                        return Err(HpqlError::Storage(format!(
-                            "unique constraint violation on `{idx_table}`"
-                        )));
+            let needs_stage_sp = need_sqlite_sp
+                && (touched_unique_prefixes.iter().any(|p| !p.is_empty())
+                    || hpql_core::budget::is_active());
+            let stage_sp = if needs_stage_sp {
+                let name = format!("__hpql_bulk_upd_stg_{}", session.internal_sp_seq);
+                session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
+                self.savepoint_internal_tx_session(session, &name)?;
+                Some(name)
+            } else {
+                None
+            };
+            let stage_res: Result<(), HpqlError> = (|| {
+                let tx = session.writer()?;
+                tx.lock_batch(&db, &tbl.name, &pks_to_lock)?;
+                tx.data.stage_table_flat(data_table, data_ops)?;
+                for ((idx, ops), prefixes) in affected_indexes
+                    .into_iter()
+                    .zip(idx_ops)
+                    .zip(touched_unique_prefixes)
+                {
+                    let idx_table = &idx.table;
+                    if !ops.is_empty() {
+                        tx.data.stage_table_flat(idx_table.clone(), ops)?;
+                    }
+                    for prefix in prefixes {
+                        if tx.data.count_prefix(idx_table, &prefix)? > 1 {
+                            return Err(idx.unique_conflict_err(
+                                &tbl.name,
+                                crate::eval::is_sqlite_mode(),
+                                true,
+                            ));
+                        }
                     }
                 }
-            }
-            for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
-                if !ops.is_empty() {
-                    tx.data.stage_table(fidx.table, ops)?;
+                for (fidx, ops) in affected_fts.into_iter().zip(fts_ops) {
+                    if !ops.is_empty() {
+                        tx.data.stage_table(fidx.table, ops)?;
+                    }
+                }
+                Ok(())
+            })();
+            match stage_res {
+                Ok(()) => {
+                    if let Some(ref sp_name) = stage_sp {
+                        self.release_savepoint_tx_session(session, sp_name)?;
+                    }
+                }
+                Err(e) => {
+                    if let Some(ref sp_name) = stage_sp {
+                        let _ = self.rollback_to_savepoint_tx_session(session, sp_name);
+                        let _ = self.release_savepoint_tx_session(session, sp_name);
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -24223,16 +24400,18 @@ impl Engine {
                     columns,
                     rows: sub_rows,
                     ..
-                } = (match self.exec_get_with_context(
-                    session, subquery, None, params, allow_scan, ctes, None,
-                ) {
-                    Ok(res) => res,
-                    Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
-                        return Err(e);
+                } = ({
+                    let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
+                    match self.exec_get_with_context(
+                        session, subquery, None, params, allow_scan, ctes, None,
+                    ) {
+                        Ok(res) => res,
+                        Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                            return Err(e);
+                        }
+                        Err(_) => return Ok(expr.clone()),
                     }
-                    Err(_) => return Ok(expr.clone()),
-                })
-                else {
+                }) else {
                     return Ok(expr.clone());
                 };
                 // Leave multi-row or multi-column scalar subqueries unfolded so runtime
@@ -24288,8 +24467,12 @@ impl Engine {
                         negated: *negated,
                     });
                 }
-                let sub_res = self
-                    .exec_get_with_context(session, subquery, None, params, allow_scan, ctes, None);
+                let sub_res = {
+                    let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
+                    self.exec_get_with_context(
+                        session, subquery, None, params, allow_scan, ctes, None,
+                    )
+                };
                 let QueryResult::Rows { rows: sub_rows, .. } = (match sub_res {
                     Ok(res) => res,
                     Err(HpqlError::Syntax { message, .. })
@@ -25913,6 +26096,15 @@ impl SqliteColScope {
             if self.outer_cols.contains(&qual_key) {
                 return Ok(());
             }
+            if hpql_core::is_rowid_alias(&name_lo)
+                && (self.outer_cols.contains(&format!("{q_lo}.__hpql_rowid"))
+                    || self
+                        .outer_cols
+                        .contains(&format!("{q_lo}.__hpql_rowid_alias"))
+                    || self.outer_cols.contains(&format!("{q_lo}.rowid")))
+            {
+                return Ok(());
+            }
             for (tqual, cols) in &self.tables {
                 if tqual == &q_lo && cols.contains(&name_lo) {
                     return Ok(());
@@ -25930,6 +26122,13 @@ impl SqliteColScope {
             return Ok(());
         }
         if self.outer_cols.contains(&name_lo) {
+            return Ok(());
+        }
+        if hpql_core::is_rowid_alias(&name_lo)
+            && (self.outer_cols.contains("__hpql_rowid")
+                || self.outer_cols.contains("__hpql_rowid_alias")
+                || self.outer_cols.contains("rowid"))
+        {
             return Ok(());
         }
         if allow_select_aliases && self.select_aliases.contains(&name_lo) {
