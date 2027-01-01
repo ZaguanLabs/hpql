@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 /// Execution plan produced from an incoming `MySQL` SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqlPlan {
-    NamedLock(crate::named_locks::LockCall),
+    NamedLock(Vec<crate::named_locks::LockCall>),
     TooComplex,
     /// No-op session/metadata command (`SET NAMES`, `SET AUTOCOMMIT=1`, table charset/engine hints).
     OkNoOp,
@@ -548,8 +548,8 @@ fn match_info_schema(trimmed: &str) -> Option<SqlPlan> {
 
 fn try_plan_system_select(sql: &str) -> Option<SqlPlan> {
     let body = sql.get(6..)?.trim();
-    if let Some(call) = crate::named_locks::LockCall::parse(body) {
-        return Some(SqlPlan::NamedLock(call));
+    if let Some(calls) = crate::named_locks::LockCall::parse_list(body) {
+        return Some(SqlPlan::NamedLock(calls));
     }
     let items = split_top_level_csv(body);
     let mut columns = Vec::with_capacity(items.len());

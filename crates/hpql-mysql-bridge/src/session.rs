@@ -824,11 +824,17 @@ async fn execute_plan(
     slot: Option<tokio::sync::SemaphorePermit<'_>>,
 ) -> Result<ExecOutcome, BridgeError> {
     match plan {
-        SqlPlan::NamedLock(call) => {
+        SqlPlan::NamedLock(calls) => {
             // A waiter must not occupy the backend slot its owner may need to finish.
             drop(slot);
-            let value = session.locks.execute(&session.database, call, &bound).await;
-            Ok(scalar_result(call.column(), value))
+            let (columns, values) = session
+                .locks
+                .execute_all(&session.database, session.conn_id, calls, &bound)
+                .await;
+            Ok(ExecOutcome::ResultSet {
+                columns,
+                rows: vec![Row { values }],
+            })
         }
         SqlPlan::OkNoOp => Ok(ExecOutcome::Ok {
             affected: 0,

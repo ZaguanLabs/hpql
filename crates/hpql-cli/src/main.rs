@@ -320,10 +320,23 @@ fn build_client_config(args: &CliArgs) -> ClientConfig {
     }
 }
 
+fn write_stdout_line(line: &str) {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let _ = ignore_broken_pipe(writeln!(out, "{line}").and_then(|()| out.flush()));
+}
+
+fn ignore_broken_pipe(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn print_query_result(res: &QueryResult) {
     match res {
-        QueryResult::Message(msg) => println!("{msg}"),
-        QueryResult::Explain(plan) => println!("{plan}"),
+        QueryResult::Message(msg) => write_stdout_line(msg),
+        QueryResult::Explain(plan) => write_stdout_line(plan),
         QueryResult::Rows {
             columns,
             rows,
@@ -336,8 +349,8 @@ fn print_query_result(res: &QueryResult) {
 
 fn print_wire_response(res: &QueryResponse) {
     match res {
-        QueryResponse::Message(msg) => println!("{msg}"),
-        QueryResponse::Explain(plan) => println!("{plan}"),
+        QueryResponse::Message(msg) => write_stdout_line(msg),
+        QueryResponse::Explain(plan) => write_stdout_line(plan),
         QueryResponse::Rows {
             columns,
             rows,
@@ -345,8 +358,35 @@ fn print_wire_response(res: &QueryResponse) {
             affected,
             ..
         } => print_rows(columns, rows, next_cursor.as_deref(), *affected),
-        _ => println!("{res:?}"),
+        _ => write_stdout_line(&format!("{res:?}")),
     }
+}
+
+fn write_rows_to(
+    out: &mut impl Write,
+    columns: &[String],
+    rows: &[hpql_core::Row],
+    next_cursor: Option<&str>,
+    affected: u64,
+) -> io::Result<()> {
+    if columns.is_empty() {
+        writeln!(out, "OK ({affected} rows affected)")?;
+        return out.flush();
+    }
+    writeln!(out, "{}", columns.join(" | "))?;
+    writeln!(out, "{}", "-".repeat(columns.len() * 12))?;
+    for row in rows {
+        let cells: Vec<String> = row
+            .values
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}")))
+            .collect();
+        writeln!(out, "{}", cells.join(" | "))?;
+    }
+    if let Some(cur) = next_cursor {
+        writeln!(out, "(next_cursor: {cur})")?;
+    }
+    out.flush()
 }
 
 fn print_rows(
@@ -355,23 +395,8 @@ fn print_rows(
     next_cursor: Option<&str>,
     affected: u64,
 ) {
-    if columns.is_empty() {
-        println!("OK ({affected} rows affected)");
-        return;
-    }
-    println!("{}", columns.join(" | "));
-    println!("{}", "-".repeat(columns.len() * 12));
-    for row in rows {
-        let cells: Vec<String> = row
-            .values
-            .iter()
-            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}")))
-            .collect();
-        println!("{}", cells.join(" | "));
-    }
-    if let Some(cur) = next_cursor {
-        println!("(next_cursor: {cur})");
-    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let _ = ignore_broken_pipe(write_rows_to(&mut out, columns, rows, next_cursor, affected));
 }
 
 fn run_local_repl(engine: &Engine, session: &mut Session) -> Result<()> {
@@ -858,9 +883,10 @@ async fn handle_dump(
 
     if let Some(out_path) = output {
         write_new(out_path, content.as_bytes())?;
-        println!("{summary} -> `{}`", out_path.display());
+        write_stdout_line(&format!("{summary} -> `{}`", out_path.display()));
     } else {
-        print!("{content}");
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        ignore_broken_pipe(out.write_all(content.as_bytes()).and_then(|()| out.flush()))?;
     }
     Ok(())
 }
@@ -1265,7 +1291,7 @@ async fn handle_health(args: &CliArgs, metrics: bool, timeout_secs: u32) -> Resu
     })
     .await
     .context("health check timed out")??;
-    println!("{}", serde_json::to_string(&status)?);
+    write_stdout_line(&serde_json::to_string(&status)?);
     if !status.ready {
         bail!("server not ready, check storage and shutdown logs");
     }
@@ -1285,9 +1311,14 @@ async fn main() -> Result<()> {
         }
         Command::Keygen { output } => handle_keygen(output)?,
         Command::Lex { statement } => {
-            for tok in tokenize(statement)? {
-                println!("{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end);
-            }
+            let tokens = tokenize(statement)?;
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            ignore_broken_pipe((|| {
+                for tok in tokens {
+                    writeln!(out, "{:?} @ {}..{}", tok.kind, tok.span.start, tok.span.end)?;
+                }
+                out.flush()
+            })())?;
         }
         Command::Dump {
             table,
@@ -1413,4 +1444,32 @@ fn handle_compact(args: &CliArgs) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod stdout_tests {
+    use super::*;
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    #[test]
+    fn broken_pipe_on_query_output_exits_cleanly_without_panicking() {
+        let mut w = BrokenPipeWriter;
+        let cols = vec!["id".to_owned()];
+        let rows = vec![hpql_core::Row {
+            values: vec![hpql_core::Value::I64(1)],
+        }];
+        let res = ignore_broken_pipe(write_rows_to(&mut w, &cols, &rows, None, 0));
+        assert!(res.is_ok());
+    }
 }

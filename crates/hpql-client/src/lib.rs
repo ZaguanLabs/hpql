@@ -171,25 +171,81 @@ fn classify_tx_state_message(msg: &str) -> &'static str {
     }
 }
 
+fn parse_syntax_error(msg: &str) -> Option<(usize, String)> {
+    let rest = msg.strip_prefix("syntax error at byte ")?;
+    let (off_str, detail) = rest.split_once(": ")?;
+    let offset = off_str.parse::<usize>().ok()?;
+    Some((offset, detail.to_owned()))
+}
+
+fn parse_unindexed_error(msg: &str) -> Option<(String, String)> {
+    let rest = msg.strip_prefix("unindexed query rejected in strict mode on table `")?;
+    let (table, hint_part) = rest.split_once("` (hint: ")?;
+    let hint = hint_part.strip_suffix(')')?;
+    Some((table.to_owned(), hint.to_owned()))
+}
+
 fn decode_server_error(err: ErrorResponse) -> HpqlError {
     match err.code {
-        400 if err.message.starts_with("syntax error") => HpqlError::Syntax {
-            offset: 0,
-            message: err.message,
-        },
+        400 if err.message.starts_with("syntax error") => {
+            if let Some((offset, message)) = parse_syntax_error(&err.message) {
+                HpqlError::Syntax { offset, message }
+            } else {
+                HpqlError::Syntax {
+                    offset: 0,
+                    message: err
+                        .message
+                        .strip_prefix("syntax error: ")
+                        .unwrap_or(&err.message)
+                        .to_owned(),
+                }
+            }
+        }
+        400 if err.message.starts_with("invalid identifier: ") => HpqlError::InvalidIdentifier(
+            err.message
+                .strip_prefix("invalid identifier: ")
+                .unwrap_or(&err.message)
+                .to_owned(),
+        ),
         401 => HpqlError::AuthFailed,
-        403 => HpqlError::PermissionDenied(err.message),
+        403 => HpqlError::PermissionDenied(
+            err.message
+                .strip_prefix("permission denied: ")
+                .unwrap_or(&err.message)
+                .to_owned(),
+        ),
         409 if err.message.contains("conflict") => HpqlError::TransactionConflict,
         409 => HpqlError::TransactionState(classify_tx_state_message(&err.message)),
         410 => HpqlError::Resnapshot,
         413 | 429 | 503 => HpqlError::ResourceLimit(err.message),
-        422 => HpqlError::UnindexedQuery {
-            table: String::new(),
-            hint: err.message,
-        },
-        500 => HpqlError::Storage(err.message),
-        504 => HpqlError::CommitOutcomeUnknown(err.message),
-        _ => HpqlError::Wire(err.message),
+        422 => {
+            if let Some((table, hint)) = parse_unindexed_error(&err.message) {
+                HpqlError::UnindexedQuery { table, hint }
+            } else {
+                HpqlError::UnindexedQuery {
+                    table: String::new(),
+                    hint: err.message,
+                }
+            }
+        }
+        500 => HpqlError::Storage(
+            err.message
+                .strip_prefix("storage error: ")
+                .unwrap_or(&err.message)
+                .to_owned(),
+        ),
+        504 => HpqlError::CommitOutcomeUnknown(
+            err.message
+                .strip_prefix("commit outcome unknown: ")
+                .unwrap_or(&err.message)
+                .to_owned(),
+        ),
+        _ => HpqlError::Wire(
+            err.message
+                .strip_prefix("wire protocol error: ")
+                .unwrap_or(&err.message)
+                .to_owned(),
+        ),
     }
 }
 
@@ -672,5 +728,47 @@ mod tests {
             }),
             HpqlError::CommitOutcomeUnknown(_)
         ));
+
+        // Wire errors must round-trip without duplicating error prefixes.
+        let cases = [
+            (
+                400,
+                "syntax error at byte 20: unexpected trailing tokens",
+                "syntax error at byte 20: unexpected trailing tokens",
+            ),
+            (
+                400,
+                "invalid identifier: bad-name",
+                "invalid identifier: bad-name",
+            ),
+            (
+                403,
+                "permission denied: user `u` lacks Read",
+                "permission denied: user `u` lacks Read",
+            ),
+            (
+                422,
+                "unindexed query rejected in strict mode on table `repository` (hint: use `SCAN`)",
+                "unindexed query rejected in strict mode on table `repository` (hint: use `SCAN`)",
+            ),
+            (
+                500,
+                "storage error: table `default.missing` does not exist",
+                "storage error: table `default.missing` does not exist",
+            ),
+            (
+                504,
+                "commit outcome unknown: WAL sync failed",
+                "commit outcome unknown: WAL sync failed",
+            ),
+        ];
+        for (code, wire_msg, expected_display) in cases {
+            let decoded = decode_server_error(ErrorResponse {
+                code,
+                limit_kind: None,
+                message: wire_msg.into(),
+            });
+            assert_eq!(decoded.to_string(), expected_display);
+        }
     }
 }

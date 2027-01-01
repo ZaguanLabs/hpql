@@ -161,7 +161,7 @@ impl Engine {
         } else if name.eq_ignore_ascii_case("_hpql_indexes") {
             self.build_sys_indexes(session)?
         } else if name.eq_ignore_ascii_case("_hpql_budget") {
-            Self::build_sys_budget(session)
+            self.build_sys_budget(session)?
         } else if name.eq_ignore_ascii_case("_hpql_metrics") {
             self.build_sys_metrics(session)?
         } else if name.eq_ignore_ascii_case("_hpql_live_subscriptions") {
@@ -320,14 +320,32 @@ impl Engine {
         Ok(MaterializedCte::new(cols, rows))
     }
 
-    fn build_sys_budget(session: &Session) -> MaterializedCte {
+    fn build_sys_budget(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
         let cols = virtual_system_columns("_hpql_budget").expect("sys columns");
         let active = hpql_core::budget::is_active();
         let work_used =
             hpql_core::budget::work_used().map_or(Value::Null, |w| Value::I64(to_i64(w)));
-        let (pool_lim, mem_lim, work_lim) = match hpql_core::budget::allowances() {
+        let can_view_pool = if session.is_authenticated() {
+            let cat = self.session_catalog_snapshot(session)?;
+            match session.user(&cat)? {
+                Some(user) => {
+                    Self::authorize_table_privilege(user, "*", "*", super::Privilege::Metrics)
+                        .is_ok()
+                        || Self::authorize_table_privilege(user, "*", "*", super::Privilege::Admin)
+                            .is_ok()
+                }
+                None => false,
+            }
+        } else {
+            true
+        };
+        let (pool_lim, mem_lim, work_lim) = match hpql_core::budget::limits() {
             Some((pool, mem, work)) => (
-                Value::I64(to_i64(pool)),
+                if can_view_pool {
+                    Value::I64(to_i64(pool))
+                } else {
+                    Value::Null
+                },
                 Value::I64(to_i64(mem)),
                 Value::I64(to_i64(work)),
             ),
@@ -350,7 +368,7 @@ impl Engine {
                 Value::Str(dialect.to_owned()),
             ],
         }];
-        MaterializedCte::new(cols, rows)
+        Ok(MaterializedCte::new(cols, rows))
     }
 
     fn build_sys_metrics(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
@@ -617,6 +635,47 @@ mod tests {
             engine
                 .execute_str(&mut reader, "GET _hpql_budget;", &p)
                 .is_ok()
+        );
+        // Active budget reports exact (pool, memory, work) ceilings to admin,
+        // and redacts global pool_bytes_limit for non-admin/non-metrics tenants.
+        let limits = hpql_core::budget::QueryLimits::new(512_000_000, 64_000_000, 10_000_000);
+        let (_, admin_res) = limits.start().run(|| {
+            engine.execute_str(
+                &mut admin,
+                "GET _hpql_budget SELECT budget_active, pool_bytes_limit, memory_bytes_limit, work_units_limit;",
+                &p,
+            )
+        });
+        let QueryResult::Rows { rows, .. } = admin_res? else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows[0].values,
+            vec![
+                Value::Bool(true),
+                Value::I64(512_000_000),
+                Value::I64(64_000_000),
+                Value::I64(10_000_000),
+            ]
+        );
+        let (_, reader_res) = limits.start().run(|| {
+            engine.execute_str(
+                &mut reader,
+                "GET _hpql_budget SELECT budget_active, pool_bytes_limit, memory_bytes_limit, work_units_limit;",
+                &p,
+            )
+        });
+        let QueryResult::Rows { rows, .. } = reader_res? else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows[0].values,
+            vec![
+                Value::Bool(true),
+                Value::Null,
+                Value::I64(64_000_000),
+                Value::I64(10_000_000),
+            ]
         );
         assert!(matches!(
             engine.execute_str(&mut reader, "GET _hpql_metrics;", &p),

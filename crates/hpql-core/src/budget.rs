@@ -12,6 +12,7 @@ use crate::HpqlError;
 #[derive(Debug, Clone)]
 pub struct QueryLimits {
     available: Arc<AtomicUsize>,
+    pool_bytes: usize,
     bytes: usize,
     work: usize,
 }
@@ -20,6 +21,7 @@ impl QueryLimits {
     pub fn new(pool_bytes: usize, bytes: usize, work: usize) -> Self {
         Self {
             available: Arc::new(AtomicUsize::new(pool_bytes)),
+            pool_bytes,
             bytes,
             work,
         }
@@ -401,6 +403,16 @@ pub fn allowances() -> Option<(usize, usize, usize)> {
         scope
             .as_ref()
             .map(|b| (b.limits.work, b.limits.bytes, b.limits.bytes - b.used))
+    })
+}
+
+/// Configured `(pool_bytes, statement_bytes, work_units)` ceilings for the active budget.
+#[must_use]
+pub fn limits() -> Option<(usize, usize, usize)> {
+    CURRENT.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .map(|b| (b.limits.pool_bytes, b.limits.bytes, b.limits.work))
     })
 }
 
