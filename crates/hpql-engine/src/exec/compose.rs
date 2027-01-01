@@ -4007,16 +4007,25 @@ fn collect_referenced_qualifiers_in_expr(expr: &Expr, out: &mut HashSet<String>)
             }
         }
         Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
+            for q in collect_query_qualifiers(sub) {
+                out.insert(q);
+            }
             collect_referenced_qualifiers_in_query(sub, out);
         }
         Expr::InSubquery { expr, subquery, .. } => {
             collect_referenced_qualifiers_in_expr(expr, out);
+            for q in collect_query_qualifiers(subquery) {
+                out.insert(q);
+            }
             collect_referenced_qualifiers_in_query(subquery, out);
         }
         Expr::TupleCmpSubquery { lhs, subquery, .. }
         | Expr::TupleInSubquery { lhs, subquery, .. } => {
             for e in lhs {
                 collect_referenced_qualifiers_in_expr(e, out);
+            }
+            for q in collect_query_qualifiers(subquery) {
+                out.insert(q);
             }
             collect_referenced_qualifiers_in_query(subquery, out);
         }

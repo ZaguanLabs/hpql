@@ -2775,5 +2775,56 @@ describe('@hpql/embedded', () => {
       assert.equal(db.query('GET json_each(\'[null]\') SELECT json_valid($1) AS v;', [deep])[0].v, 0);
       db.close();
     }
+
+    // #81: PUT ... FROM GET with >1000 rows omitting non-PK AUTO_INCREMENT
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch('TABLE t { id str PRIMARY KEY, seq i64 AUTO_INCREMENT, v str };');
+      db.execute(
+        "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 3 SELECT i + 1) PUT t (id, v) FROM GET n SELECT 'small-' || i, '1'"
+      );
+      db.execute(
+        "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 1201 SELECT i + 1) PUT t (id, v) FROM GET n SELECT 'big-' || i, '1'"
+      );
+      assert.deepEqual(
+        db.query('GET t SCAN SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx;'),
+        [{ c: 1204, mn: 1, mx: 1204 }]
+      );
+      db.close();
+    }
+
+    // #82: Database.explain() accepts correlated indexed subqueries (including json_each TVF) under strictIndexes
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch(`
+        TABLE items {
+          id str PRIMARY KEY,
+          thread_id str,
+          run_id str?,
+          ordinal i64,
+          INDEX by_run_ord (run_id, ordinal),
+          INDEX by_thread_ord (thread_id, ordinal DESC, id DESC)
+        };
+      `);
+      const q = `
+        GET items
+        WHERE thread_id = $1
+          AND ordinal >= (
+            GET json_each($2) AS wanted
+            SELECT MIN((
+              GET items
+              WHERE run_id = wanted.value
+              SELECT MIN(ordinal)
+            ))
+          )
+        ORDER BY ordinal DESC
+        LIMIT 5
+        SELECT id
+      `;
+      assert.deepEqual(db.query(q, ['t1', '["r1"]']), []);
+      const plan = db.explain(q, ['t1', '["r1"]']);
+      assert.match(plan, /ACCESS items: INDEX_SCAN USING by_run_ord/);
+      db.close();
+    }
   });
 });

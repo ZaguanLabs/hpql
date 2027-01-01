@@ -8134,12 +8134,308 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    fn adapt_explain_outer_row(
+        tbl: &TableDef,
+        alias: Option<&str>,
+        filter: &Expr,
+        outer_row: &RowMap,
+    ) -> Option<RowMap> {
+        fn resolve_local_col<'a>(
+            expr: &Expr,
+            tbl: &'a TableDef,
+            alias: Option<&str>,
+        ) -> Option<&'a ColumnDef> {
+            let Expr::Col(c) = unwrap_collate(expr) else {
+                return None;
+            };
+            if !qualifier_matches_table(c.qualifier.as_deref(), &tbl.name, alias) {
+                return None;
+            }
+            tbl.columns.iter().find(|cd| cd.name == c.name).or_else(|| {
+                hpql_core::is_rowid_alias(&c.name)
+                    .then(|| {
+                        tbl.rowid_column_name()
+                            .and_then(|rid| tbl.columns.iter().find(|cd| cd.name == rid))
+                    })
+                    .flatten()
+            })
+        }
+
+        fn maybe_adapt(
+            col_expr: &Expr,
+            other: &Expr,
+            tbl: &TableDef,
+            alias: Option<&str>,
+            base: &RowMap,
+            adapted: &mut Option<RowMap>,
+        ) {
+            let Some(local_col) = resolve_local_col(col_expr, tbl, alias) else {
+                return;
+            };
+            let Expr::Col(oc) = unwrap_collate(other) else {
+                return;
+            };
+            if oc.qualifier.is_none()
+                && (tbl.columns.iter().any(|cd| cd.name == oc.name)
+                    || (hpql_core::is_rowid_alias(&oc.name) && tbl.rowid_column_name().is_some()))
+            {
+                return;
+            }
+            let key = oc
+                .qualifier
+                .as_ref()
+                .map_or_else(|| oc.name.clone(), |q| format!("{q}.{}", oc.name));
+            let Some(cur_val) = adapted.as_ref().unwrap_or(base).get(&key) else {
+                return;
+            };
+            if coerce_value(
+                cur_val.clone(),
+                &local_col.col_type,
+                local_col.nullable,
+                &local_col.name,
+            )
+            .is_err()
+            {
+                let dummy = Engine::dummy_value_for_col_type(&local_col.col_type);
+                let map = adapted.get_or_insert_with(|| base.clone());
+                map.insert(key, dummy.clone());
+                if oc.qualifier.is_none() {
+                    map.insert(oc.name.clone(), dummy);
+                }
+            }
+        }
+
+        fn walk(
+            expr: &Expr,
+            tbl: &TableDef,
+            alias: Option<&str>,
+            base: &RowMap,
+            adapted: &mut Option<RowMap>,
+        ) {
+            match expr {
+                Expr::Binary { left, op, right } => {
+                    if matches!(
+                        op,
+                        BinOp::Eq
+                            | BinOp::NotEq
+                            | BinOp::Is
+                            | BinOp::IsNot
+                            | BinOp::Lt
+                            | BinOp::LtEq
+                            | BinOp::Gt
+                            | BinOp::GtEq
+                            | BinOp::Like
+                            | BinOp::ILike
+                            | BinOp::Glob
+                            | BinOp::Contains
+                            | BinOp::StartsWith
+                    ) {
+                        maybe_adapt(left, right, tbl, alias, base, adapted);
+                        maybe_adapt(right, left, tbl, alias, base, adapted);
+                    }
+                    walk(left, tbl, alias, base, adapted);
+                    walk(right, tbl, alias, base, adapted);
+                }
+                Expr::InList { expr, list, .. } => {
+                    for item in list {
+                        maybe_adapt(expr, item, tbl, alias, base, adapted);
+                        walk(item, tbl, alias, base, adapted);
+                    }
+                    walk(expr, tbl, alias, base, adapted);
+                }
+                Expr::Not(inner)
+                | Expr::IsNull { expr: inner, .. }
+                | Expr::Collate { expr: inner, .. } => walk(inner, tbl, alias, base, adapted),
+                Expr::FuncCall { args, .. } => {
+                    for a in args {
+                        walk(a, tbl, alias, base, adapted);
+                    }
+                }
+                Expr::Case {
+                    subject,
+                    branches,
+                    else_expr,
+                } => {
+                    if let Some(s) = subject {
+                        walk(s, tbl, alias, base, adapted);
+                    }
+                    for (c, v) in branches {
+                        walk(c, tbl, alias, base, adapted);
+                        walk(v, tbl, alias, base, adapted);
+                    }
+                    if let Some(e) = else_expr {
+                        walk(e, tbl, alias, base, adapted);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut adapted = None;
+        walk(filter, tbl, alias, outer_row, &mut adapted);
+        adapted
+    }
+
+    fn synthesize_table_func_cols(
+        &self,
+        session: &Session,
+        tf: &hpql_lang::ast::TableFunc,
+    ) -> Vec<(String, Value)> {
+        if let Ok(cols) = table_func_columns(&tf.name) {
+            return cols
+                .into_iter()
+                .map(|c| {
+                    let v = if c == "id" || c == "parent" {
+                        Value::I64(1)
+                    } else {
+                        Value::Str("a".to_owned())
+                    };
+                    (c, v)
+                })
+                .collect();
+        }
+        if tf.name.eq_ignore_ascii_case("fts_match")
+            && let Some(Expr::Str(fts_tbl)) = tf.args.first()
+            && let Ok(t) = self.session_table(session, &session.database, fts_tbl)
+        {
+            let mut out: Vec<(String, Value)> = t
+                .columns
+                .iter()
+                .map(|col| {
+                    (
+                        col.name.clone(),
+                        Self::dummy_value_for_col_type(&col.col_type),
+                    )
+                })
+                .collect();
+            if t.rowid_column_name().is_some() {
+                out.push(("rowid".to_owned(), Value::I64(1)));
+            }
+            out.push(("_score".to_owned(), Value::F64(1.0)));
+            out.push(("rank".to_owned(), Value::F64(-1.0)));
+            return out;
+        }
+        if tf.name.len() > 7 && tf.name[..7].eq_ignore_ascii_case("pragma_") {
+            return [
+                ("name", Value::Str("a".to_owned())),
+                ("type", Value::Str("a".to_owned())),
+                ("value", Value::Str("a".to_owned())),
+                ("cid", Value::I64(0)),
+                ("notnull", Value::I64(0)),
+                ("dflt_value", Value::Str("a".to_owned())),
+                ("pk", Value::I64(0)),
+                ("hidden", Value::I64(0)),
+                ("seq", Value::I64(0)),
+                ("unique", Value::I64(0)),
+                ("origin", Value::Str("a".to_owned())),
+                ("partial", Value::I64(0)),
+                ("id", Value::I64(0)),
+                ("table", Value::Str("a".to_owned())),
+                ("from", Value::Str("a".to_owned())),
+                ("to", Value::Str("a".to_owned())),
+                ("on_update", Value::Str("a".to_owned())),
+                ("on_delete", Value::Str("a".to_owned())),
+                ("match", Value::Str("a".to_owned())),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        }
+        Vec::new()
+    }
+
+    fn synthesize_query_select_cols(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        ctes: &CteEnv,
+    ) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let base_tbl = if q.derived.is_none()
+            && q.table_func.is_none()
+            && !ctes.contains_key(&q.table)
+            && !sys_tables::is_virtual_system_table(&q.table)
+        {
+            self.session_table(session, &session.database, &q.table)
+                .ok()
+        } else {
+            None
+        };
+        for item in &q.select {
+            match item {
+                SelectItem::Star => {
+                    if let Some(t) = &base_tbl {
+                        for col in &t.columns {
+                            out.push((
+                                col.name.clone(),
+                                Self::dummy_value_for_col_type(&col.col_type),
+                            ));
+                        }
+                    } else if let Some(tf) = &q.table_func {
+                        out.extend(self.synthesize_table_func_cols(session, tf));
+                    } else if let Some(cte) = ctes.get(&q.table) {
+                        for c in &cte.columns {
+                            out.push((c.clone(), Value::Str("a".to_owned())));
+                        }
+                    } else if let Some(cols) = sys_tables::virtual_system_columns(&q.table) {
+                        for c in cols {
+                            out.push((c, Value::Str("a".to_owned())));
+                        }
+                    }
+                }
+                SelectItem::TableStar(qual) => {
+                    if let Some(t) = &base_tbl
+                        && qualifier_matches_table(Some(qual), &t.name, q.alias.as_deref())
+                    {
+                        for col in &t.columns {
+                            out.push((
+                                col.name.clone(),
+                                Self::dummy_value_for_col_type(&col.col_type),
+                            ));
+                        }
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let col_name = if let Some(a) = alias {
+                        Some(a.clone())
+                    } else if let Expr::Col(c) = expr {
+                        Some(c.name.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(name) = col_name {
+                        let v = if let Expr::Col(c) = expr
+                            && let Some(t) = &base_tbl
+                            && qualifier_matches_table(
+                                c.qualifier.as_deref(),
+                                &t.name,
+                                q.alias.as_deref(),
+                            )
+                            && let Some(cd) = t.columns.iter().find(|cd| cd.name == c.name)
+                        {
+                            Self::dummy_value_for_col_type(&cd.col_type)
+                        } else {
+                            Value::Str("a".to_owned())
+                        };
+                        out.push((name, v));
+                    }
+                }
+                SelectItem::Nested(_) => {}
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_explain_outer_row(
         &self,
         session: &Session,
         tbl: Option<&TableDef>,
         table_name: &str,
         alias: Option<&str>,
+        table_func: Option<&hpql_lang::ast::TableFunc>,
+        derived: Option<&hpql_lang::ast::DerivedSource>,
         joins: &[hpql_lang::ast::JoinClause],
         parent_outer: Option<&RowMap>,
         ctes: &CteEnv,
@@ -8152,7 +8448,7 @@ impl Engine {
                 if let Some(u) = unaliased {
                     row.insert(format!("{u}.{}", col.name), v.clone());
                 }
-                row.entry(col.name.clone()).or_insert(v);
+                row.insert(col.name.clone(), v);
             }
             if t.rowid_column_name().is_some() {
                 let rv = Value::I64(1);
@@ -8160,20 +8456,44 @@ impl Engine {
                 if let Some(u) = unaliased {
                     row.insert(format!("{u}.rowid"), rv.clone());
                 }
-                row.entry("rowid".to_owned()).or_insert(rv);
+                row.insert("rowid".to_owned(), rv);
+            }
+        };
+        let insert_cols = |row: &mut RowMap, cols: Vec<(String, Value)>, qual: &str| {
+            for (c, v) in cols {
+                row.insert(format!("{qual}.{c}"), v.clone());
+                row.insert(c, v);
             }
         };
         if let Some(t) = tbl {
             let qual = alias.unwrap_or(&t.name);
             let unaliased = alias.is_some().then_some(t.name.as_str());
             insert_table(&mut row, t, qual, unaliased);
+        } else if let Some(tf) = table_func {
+            let qual = alias.unwrap_or(&tf.name);
+            insert_cols(&mut row, self.synthesize_table_func_cols(session, tf), qual);
+        } else if let Some(der) = derived {
+            let qual = alias.unwrap_or(table_name);
+            insert_cols(
+                &mut row,
+                self.synthesize_query_select_cols(session, &der.query, ctes),
+                qual,
+            );
         } else if let Some(cte) = ctes.get(table_name) {
             let qual = alias.unwrap_or(table_name);
-            for c in &cte.columns {
-                let v = Value::Str("a".to_owned());
-                row.insert(format!("{qual}.{c}"), v.clone());
-                row.entry(c.clone()).or_insert(v);
-            }
+            let cols = cte
+                .columns
+                .iter()
+                .map(|c| (c.clone(), Value::Str("a".to_owned())))
+                .collect();
+            insert_cols(&mut row, cols, qual);
+        } else if let Some(vcols) = sys_tables::virtual_system_columns(table_name) {
+            let qual = alias.unwrap_or(table_name);
+            let cols = vcols
+                .into_iter()
+                .map(|c| (c, Value::Str("a".to_owned())))
+                .collect();
+            insert_cols(&mut row, cols, qual);
         }
         for j in joins {
             let jq = j.alias.as_deref().unwrap_or(&j.table);
@@ -8185,14 +8505,27 @@ impl Engine {
             {
                 let unaliased = j.alias.is_some().then_some(jtbl.name.as_str());
                 insert_table(&mut row, &jtbl, jq, unaliased);
-            } else if let Some(tf) = &j.table_func
-                && let Ok(cols) = table_func_columns(&tf.name)
-            {
-                for c in cols {
-                    let v = Value::Str("a".to_owned());
-                    row.insert(format!("{jq}.{c}"), v.clone());
-                    row.entry(c).or_insert(v);
-                }
+            } else if let Some(tf) = &j.table_func {
+                insert_cols(&mut row, self.synthesize_table_func_cols(session, tf), jq);
+            } else if let Some(sub) = &j.subquery {
+                insert_cols(
+                    &mut row,
+                    self.synthesize_query_select_cols(session, sub, ctes),
+                    jq,
+                );
+            } else if let Some(cte) = ctes.get(&j.table) {
+                let cols = cte
+                    .columns
+                    .iter()
+                    .map(|c| (c.clone(), Value::Str("a".to_owned())))
+                    .collect();
+                insert_cols(&mut row, cols, jq);
+            } else if let Some(vcols) = sys_tables::virtual_system_columns(&j.table) {
+                let cols = vcols
+                    .into_iter()
+                    .map(|c| (c, Value::Str("a".to_owned())))
+                    .collect();
+                insert_cols(&mut row, cols, jq);
             }
         }
         row
@@ -8650,12 +8983,17 @@ impl Engine {
                         Self::collect_expr_subqueries(expr, &mut subqs);
                     }
                 }
+                for o in &q.order_by {
+                    Self::collect_expr_subqueries(&o.expr, &mut subqs);
+                }
                 if !subqs.is_empty() {
                     let synth_outer = self.synthesize_explain_outer_row(
                         session,
                         None,
                         &q.table,
                         q.alias.as_deref(),
+                        q.table_func.as_ref(),
+                        q.derived.as_deref(),
                         &q.joins,
                         outer_row,
                         &active_ctes,
@@ -8791,6 +9129,8 @@ impl Engine {
                 Some(&tbl),
                 &tbl.name,
                 q.alias.as_deref(),
+                None,
+                None,
                 &[],
                 None,
                 &active_ctes,
@@ -8915,6 +9255,8 @@ impl Engine {
                 Some(&tbl),
                 &tbl.name,
                 q.alias.as_deref(),
+                None,
+                None,
                 &[],
                 None,
                 &active_ctes,
@@ -9007,6 +9349,9 @@ impl Engine {
                     Self::collect_expr_subqueries(expr, &mut raw_subqs);
                 }
             }
+            for o in &explain_q.order_by {
+                Self::collect_expr_subqueries(&o.expr, &mut raw_subqs);
+            }
             for (label, sq) in raw_subqs {
                 attached_subqs.push((label, sq.clone()));
             }
@@ -9047,9 +9392,16 @@ impl Engine {
             )
         });
         let params_ref = probe_params_owned.as_ref().unwrap_or(partial_params_ref);
+        let adapted_outer = outer_row.and_then(|o| {
+            q_ref
+                .filter
+                .as_ref()
+                .and_then(|f| Self::adapt_explain_outer_row(&tbl, q_ref.alias.as_deref(), f, o))
+        });
+        let effective_outer = adapted_outer.as_ref().or(outer_row);
         let plan_result = Self::plan_access_with_partial_params(
             &tbl,
-            outer_row,
+            effective_outer,
             q_ref.filter.as_ref(),
             Some(q_ref),
             q_ref.allow_scan || always_false,
@@ -9066,7 +9418,13 @@ impl Engine {
                 Err(_) => return Err(plan_result.unwrap_err()),
             };
             self.try_find_unique_rhs_inner_join(
-                session, &tbl, q_ref, probe_plan, outer_row, params_ref, ctes,
+                session,
+                &tbl,
+                q_ref,
+                probe_plan,
+                effective_outer,
+                params_ref,
+                ctes,
             )?
         };
         let mut plan = match plan_result {
@@ -9129,6 +9487,8 @@ impl Engine {
                 Some(&tbl),
                 &tbl.name,
                 q_ref.alias.as_deref(),
+                None,
+                None,
                 &q_ref.joins,
                 outer_row,
                 ctes,
@@ -10602,7 +10962,7 @@ impl Engine {
                     pk_inputs.push((col, pk_in));
                     continue;
                 }
-                if Self::is_hidden_rowid_col(col) {
+                if col.auto_increment {
                     let hr_in = if matches!(val, Value::Null) {
                         None
                     } else {
@@ -10788,7 +11148,7 @@ impl Engine {
     ) -> Result<(), HpqlError> {
         if !skip_non_auto_coercion {
             for (i, col) in tbl.columns.iter().enumerate() {
-                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) || col.is_generated() {
+                if pk_indices.contains(&i) || col.auto_increment || col.is_generated() {
                     continue;
                 }
                 let v = &vals[i];
@@ -10806,7 +11166,7 @@ impl Engine {
             }
         }
         for (i, col) in tbl.columns.iter().enumerate() {
-            if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {
+            if !pk_indices.contains(&i) && !col.auto_increment {
                 continue;
             }
             let raw = std::mem::replace(&mut vals[i], Value::Null);
@@ -10852,10 +11212,10 @@ impl Engine {
         sqlite_mode: bool,
         skip_non_auto_coercion: bool,
     ) -> Result<(), HpqlError> {
-        // Coerce all non-PK columns first so malformed rows never consume sequence IDs.
+        // Coerce all non-PK/non-auto columns first so malformed rows never consume sequence IDs.
         if !skip_non_auto_coercion {
             for (i, col) in tbl.columns.iter().enumerate() {
-                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) || col.is_generated() {
+                if pk_indices.contains(&i) || col.auto_increment || col.is_generated() {
                     continue;
                 }
                 let v = &vals[i];
@@ -10873,7 +11233,7 @@ impl Engine {
             }
         }
         for (i, col) in tbl.columns.iter().enumerate() {
-            if !pk_indices.contains(&i) && !Self::is_hidden_rowid_col(col) {
+            if !pk_indices.contains(&i) && !col.auto_increment {
                 continue;
             }
             let raw = std::mem::replace(&mut vals[i], Value::Null);
@@ -10883,13 +11243,13 @@ impl Engine {
                 if col.col_type == ColumnType::Uuid7 {
                     Value::Uuid(Uuid::now_v7())
                 } else {
-                    Value::I64(self.next_sequence_val(
-                        db,
-                        tbl,
-                        None,
-                        tx.as_deref_mut(),
-                        sqlite_mode,
-                    )?)
+                    let next_id =
+                        self.next_sequence_val(db, tbl, None, tx.as_deref_mut(), sqlite_mode)?;
+                    *max_auto_pk = Some(max_auto_pk.map_or(next_id, |cur| cur.max(next_id)));
+                    match col.col_type {
+                        ColumnType::I64 => Value::I64(next_id),
+                        _ => coerce_value(Value::I64(next_id), &col.col_type, false, &col.name)?,
+                    }
                 }
             } else {
                 let coerced = if fast_read::value_matches_col_type(&raw, &col.col_type)
@@ -10944,9 +11304,18 @@ impl Engine {
         } else if let Some(h) = tbl.hidden_rowid_col_index() {
             Some(h)
         } else if tbl.is_composite_pk() {
-            None
+            tbl.columns.iter().position(|c| c.auto_increment)
         } else {
-            tbl.columns.iter().position(|c| c.primary_key)
+            tbl.columns
+                .iter()
+                .position(|c| {
+                    c.primary_key
+                        && matches!(
+                            c.col_type,
+                            ColumnType::I16 | ColumnType::I32 | ColumnType::I64 | ColumnType::U32
+                        )
+                })
+                .or_else(|| tbl.columns.iter().position(|c| c.auto_increment))
         };
         let mut reported_id: Option<i64> = None;
 
@@ -11321,7 +11690,7 @@ impl Engine {
                 if col.primary_key {
                     continue;
                 }
-                if Self::is_hidden_rowid_col(col) {
+                if col.auto_increment {
                     hidden_rowid_col = Some(col);
                     continue;
                 }
@@ -11343,11 +11712,15 @@ impl Engine {
             }
             let hidden_rowid_in = hidden_rowid_col.and_then(|hcol| {
                 incoming.remove(&hcol.name).or_else(|| {
-                    let alias = incoming
-                        .keys()
-                        .find(|k| hpql_core::is_rowid_alias(k))
-                        .cloned();
-                    alias.and_then(|k| incoming.remove(&k))
+                    if Self::is_hidden_rowid_col(hcol) {
+                        let alias = incoming
+                            .keys()
+                            .find(|k| hpql_core::is_rowid_alias(k))
+                            .cloned();
+                        alias.and_then(|k| incoming.remove(&k))
+                    } else {
+                        None
+                    }
                 })
             });
             if let Some((unknown, _)) = incoming.into_iter().next() {

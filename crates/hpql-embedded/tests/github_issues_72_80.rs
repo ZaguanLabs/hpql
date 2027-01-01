@@ -1094,3 +1094,189 @@ fn issue_80_strict_indexes_bounds_json_depth_case_and_printf() -> Result<(), Hpq
 
     Ok(())
 }
+
+#[test]
+fn issue_81_put_from_get_large_batch_non_pk_auto_increment() -> Result<(), HpqlError> {
+    let db = OpenOptions::new().strict_indexes(true).open_in_memory()?;
+    db.execute_batch(
+        "
+        TABLE parent { pid str PRIMARY KEY };
+        PUT parent { pid: 'p1' };
+        TABLE t { id str PRIMARY KEY, seq i64 AUTO_INCREMENT, v str, INDEX by_seq (seq) };
+        TABLE t_fk { id str PRIMARY KEY, seq i64 AUTO_INCREMENT, pid str REFERENCES parent(pid) };
+        ",
+    )?;
+
+    // 1. Small batch (<= 256 rows) followed by > 1000 rows on non-empty table (exact #81 repro)
+    db.execute(
+        "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 3 SELECT i + 1) PUT t (id, v) FROM GET n SELECT 'small-' || i, '1'",
+        &QueryParams::new(),
+    )?;
+    let big_out = db.execute(
+        "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 1201 SELECT i + 1) PUT t (id, v) FROM GET n SELECT 'big-' || i, '1'",
+        &QueryParams::new(),
+    )?;
+    assert_eq!(big_out.affected(), 1201);
+
+    let stats = db.query(
+        "GET t SCAN SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx;",
+        &QueryParams::new(),
+    )?;
+    let row = stats.first().unwrap();
+    assert_eq!(row.get::<i64>("c")?, 1204);
+    assert_eq!(row.get::<i64>("mn")?, 1);
+    assert_eq!(row.get::<i64>("mx")?, 1204);
+
+    // 2. Large batch inside an explicit transaction (insert_positional_fast_tx path)
+    db.transaction(|tx| {
+        let out = tx.execute(
+            "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 301 SELECT i + 1) PUT t (id, v) FROM GET n SELECT 'tx-' || i, '2'",
+            &QueryParams::new(),
+        )?;
+        assert_eq!(out.affected(), 301);
+        assert_eq!(out.last_insert_id(), Some(1205));
+        Ok(())
+    })?;
+    let max_after_tx: i64 = db
+        .query("GET t SCAN SELECT MAX(seq) AS mx;", &QueryParams::new())?
+        .first()
+        .unwrap()
+        .get("mx")?;
+    assert_eq!(max_after_tx, 1505);
+
+    // 3. Large batch into an initially empty table (> 1024 parallel path) + subsequent single PUT
+    db.execute_batch("TABLE t_empty { id str PRIMARY KEY, seq i64 AUTO_INCREMENT, v str };")?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (GET json_each('[null]') SELECT 1 UNION ALL GET n WHERE i < 1201 SELECT i + 1) PUT t_empty (id, v) FROM GET n SELECT 'e-' || i, '1'",
+        &QueryParams::new(),
+    )?;
+    db.execute("PUT t_empty { id: 'after', v: '2' };", &QueryParams::new())?;
+    let after_seq: i64 = db
+        .query(
+            "GET t_empty WHERE id = 'after' SELECT seq;",
+            &QueryParams::new(),
+        )?
+        .first()
+        .unwrap()
+        .get("seq")?;
+    assert_eq!(after_seq, 1202);
+
+    // 4. BulkLoader with FK fallback (bulk_insert_positional_in_tx path) and null auto-increment slot
+    let mut loader = db.bulk_loader();
+    for i in 1..=5 {
+        loader.push(
+            "t_fk",
+            vec![
+                Value::Str(format!("fk-{i}")),
+                Value::Null,
+                Value::Str("p1".into()),
+            ],
+        );
+    }
+    loader.finish()?;
+    let fk_seqs: Vec<i64> = db
+        .query(
+            "GET t_fk SCAN ORDER BY seq ASC SELECT seq;",
+            &QueryParams::new(),
+        )?
+        .iter()
+        .map(|r| r.get::<i64>("seq").unwrap())
+        .collect();
+    assert_eq!(fk_seqs, vec![1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+#[test]
+fn issue_82_explain_correlated_indexed_subquery_under_strict_indexes() -> Result<(), HpqlError> {
+    let db = OpenOptions::new().strict_indexes(true).open_in_memory()?;
+    db.execute_batch(
+        "
+        TABLE items {
+          id str PRIMARY KEY,
+          thread_id str,
+          run_id str?,
+          ordinal i64,
+          label str?,
+          INDEX by_run_ord (run_id, ordinal),
+          INDEX by_thread_ord (thread_id, ordinal DESC, id DESC),
+          INDEX by_ord (ordinal)
+        };
+        PUT items
+          { id: 'i1', thread_id: 't1', run_id: 'r1', ordinal: 10, label: 'a' },
+          { id: 'i2', thread_id: 't1', run_id: 'r2', ordinal: 20, label: 'b' };
+        ",
+    )?;
+
+    // 1. Exact #82 repro: correlated subquery inside json_each TVF (both bound and unbound params)
+    let q = "
+      GET items
+      WHERE thread_id = $1
+        AND ordinal >= (
+          GET json_each($2) AS wanted
+          SELECT MIN((
+            GET items
+            WHERE run_id = wanted.value
+            SELECT MIN(ordinal)
+          ))
+        )
+      ORDER BY ordinal DESC
+      LIMIT 5
+      SELECT id
+    ";
+    let p = params! { "1" => "t1", "2" => r#"["r1"]"# };
+    let rows = db.query(q, &p)?;
+    assert_eq!(rows.len(), 2);
+
+    let plan_bound = db.explain(q, &p)?;
+    assert!(
+        plan_bound.contains("ACCESS items: INDEX_SCAN USING by_run_ord"),
+        "expected inner correlated subquery to use by_run_ord: {plan_bound}"
+    );
+
+    let plan_unbound = db.explain(q, &QueryParams::new())?;
+    assert!(
+        plan_unbound.contains("ACCESS items: INDEX_SCAN USING by_run_ord"),
+        "expected unbound EXPLAIN to also succeed via by_run_ord: {plan_unbound}"
+    );
+
+    // 2. Polymorphic json_each.value compared to an i64 indexed column (`ordinal = wanted.value`)
+    let plan_int = db.explain(
+        "GET json_each('[10]') AS wanted SELECT (GET items WHERE ordinal = wanted.value SELECT id);",
+        &QueryParams::new(),
+    )?;
+    assert!(
+        plan_int.contains("ACCESS items: INDEX_SCAN USING by_ord"),
+        "expected polymorphic json_each.value to adapt to i64 index: {plan_int}"
+    );
+
+    // 3. Correlated subquery referencing a derived source column and a CTE column
+    let plan_derived = db.explain(
+        "GET (GET items WHERE thread_id = 't1' SELECT run_id AS rid, ordinal AS ord) AS d SELECT (GET items WHERE run_id = d.rid SELECT id), (GET items WHERE ordinal = d.ord SELECT id);",
+        &QueryParams::new(),
+    )?;
+    assert!(
+        plan_derived.contains("ACCESS items: INDEX_SCAN USING by_run_ord")
+            && plan_derived.contains("ACCESS items: INDEX_SCAN USING by_ord"),
+        "expected derived outer columns to satisfy strictIndexes: {plan_derived}"
+    );
+
+    let plan_cte = db.explain(
+        "WITH w AS (GET items WHERE thread_id = 't1' SELECT ordinal) GET w SELECT (GET items WHERE ordinal = w.ordinal SELECT id);",
+        &QueryParams::new(),
+    )?;
+    assert!(
+        plan_cte.contains("ACCESS items: INDEX_SCAN USING by_ord"),
+        "expected CTE outer column to adapt to i64 index: {plan_cte}"
+    );
+
+    // 4. Genuinely unindexed correlated subquery must still fail EXPLAIN under strictIndexes!
+    let bad = db.explain(
+        "GET json_each('[\"a\"]') AS wanted SELECT (GET items WHERE label = wanted.value SELECT id);",
+        &QueryParams::new(),
+    );
+    assert!(
+        matches!(bad, Err(HpqlError::UnindexedQuery { .. })),
+        "unindexed correlated subquery must still return UnindexedQuery: {bad:?}"
+    );
+    Ok(())
+}
