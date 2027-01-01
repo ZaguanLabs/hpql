@@ -260,6 +260,7 @@ fn validate_trigger_refs_get(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_trigger_refs_expr(
     expr: &Expr,
     tbl: &TableDef,
@@ -320,9 +321,13 @@ fn validate_trigger_refs_expr(
             Ok(())
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                validate_trigger_refs_expr(s, tbl, trigger_name, allow_old, allow_new)?;
+            }
             for (c, v) in branches {
                 validate_trigger_refs_expr(c, tbl, trigger_name, allow_old, allow_new)?;
                 validate_trigger_refs_expr(v, tbl, trigger_name, allow_old, allow_new)?;
@@ -334,6 +339,13 @@ fn validate_trigger_refs_expr(
         }
         Expr::InSubquery { expr, subquery, .. } => {
             validate_trigger_refs_expr(expr, tbl, trigger_name, allow_old, allow_new)?;
+            validate_trigger_refs_get(subquery, tbl, trigger_name, allow_old, allow_new)
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            for e in lhs {
+                validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
+            }
             validate_trigger_refs_get(subquery, tbl, trigger_name, allow_old, allow_new)
         }
         Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
@@ -351,6 +363,12 @@ fn validate_trigger_refs_expr(
         }
         Expr::GroupConcat(g) => {
             for e in g.expressions() {
+                validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
+            }
+            Ok(())
+        }
+        Expr::OrderedAgg(oa) => {
+            for e in oa.expressions() {
                 validate_trigger_refs_expr(e, tbl, trigger_name, allow_old, allow_new)?;
             }
             Ok(())
@@ -459,15 +477,41 @@ impl<'a> TriggerBinder<'a> {
                 subquery: Box::new(self.rewrite_get(subquery)?),
                 negated: *negated,
             }),
+            Expr::TupleCmpSubquery { lhs, op, subquery } => Ok(Expr::TupleCmpSubquery {
+                lhs: lhs
+                    .iter()
+                    .map(|e| self.rewrite_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+                op: *op,
+                subquery: Box::new(self.rewrite_get(subquery)?),
+            }),
+            Expr::TupleInSubquery {
+                lhs,
+                subquery,
+                negated,
+            } => Ok(Expr::TupleInSubquery {
+                lhs: lhs
+                    .iter()
+                    .map(|e| self.rewrite_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+                subquery: Box::new(self.rewrite_get(subquery)?),
+                negated: *negated,
+            }),
             Expr::ScalarSubquery(sub) => Ok(Expr::ScalarSubquery(Box::new(self.rewrite_get(sub)?))),
             Expr::ExistsSubquery { subquery, negated } => Ok(Expr::ExistsSubquery {
                 subquery: Box::new(self.rewrite_get(subquery)?),
                 negated: *negated,
             }),
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                let new_subject = subject
+                    .as_deref()
+                    .map(|s| self.rewrite_expr(s))
+                    .transpose()?
+                    .map(Box::new);
                 let mut new_branches = Vec::with_capacity(branches.len());
                 for (c, v) in branches {
                     new_branches.push((self.rewrite_expr(c)?, self.rewrite_expr(v)?));
@@ -478,6 +522,7 @@ impl<'a> TriggerBinder<'a> {
                     .transpose()?
                     .map(Box::new);
                 Ok(Expr::Case {
+                    subject: new_subject,
                     branches: new_branches,
                     else_expr: new_else,
                 })
@@ -511,6 +556,16 @@ impl<'a> TriggerBinder<'a> {
                 value: self.rewrite_expr(&g.value)?,
                 order_by: self.rewrite_order_list(&g.order_by)?,
                 separator: self.rewrite_expr(&g.separator)?,
+            }))),
+            Expr::OrderedAgg(oa) => Ok(Expr::OrderedAgg(Box::new(hpql_lang::ast::OrderedAgg {
+                name: oa.name.clone(),
+                distinct: oa.distinct,
+                args: oa
+                    .args
+                    .iter()
+                    .map(|e| self.rewrite_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+                order_by: self.rewrite_order_list(&oa.order_by)?,
             }))),
             Expr::FilteredAgg { agg, filter } => Ok(Expr::FilteredAgg {
                 agg: Box::new(self.rewrite_expr(agg)?),
@@ -839,8 +894,7 @@ impl Engine {
                     && cur_old.is_some()
                     && let Some(pk) = pk_bytes
                 {
-                    let Some(live) =
-                        Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, pk)?
+                    let Some(live) = Self::fetch_row_by_pk_bytes(session.view(self), &db, tbl, pk)?
                     else {
                         return Ok(TriggerOutcome::Ignore);
                     };
@@ -912,8 +966,7 @@ impl Engine {
                         let inner_sp = if is_dml && session.in_transaction() {
                             let sp_name = format!(
                                 "__hpql_trg_dml_{}_{}",
-                                session.trigger_depth,
-                                session.internal_sp_seq
+                                session.trigger_depth, session.internal_sp_seq
                             );
                             session.internal_sp_seq = session.internal_sp_seq.wrapping_add(1);
                             self.savepoint_internal_tx_session(session, &sp_name)?;

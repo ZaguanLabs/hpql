@@ -41,6 +41,18 @@ try {
   assert.throws(() => db.execute('PUT lines { qty: 0, cents: 100 };'), { code: 'CONSTRAINT' });
   assert.throws(() => db.execute('DELETE orders WHERE id = 10;'), { code: 'CONSTRAINT' });
   assert.equal(db.queryOne('GET users WHERE id = 2 SELECT id;'), null);
+  assert.match(db.explain('GET orders WHERE user_id = $1 ORDER BY id DESC LIMIT $2 SELECT id, status;', [1, 20]), /STREAM PAGE Desc/);
+  assert.match(db.explain('UPDATE users WHERE id = 1 SET name = \'Dee\';'), /ACCESS users: PK_LOOKUP/);
+  assert.match(db.explain('DELETE users WHERE id = 999;'), /ACCESS users: PK_LOOKUP/);
+  assert.deepEqual(
+    db.query("GET events_demo WHERE (seq, id) < (GET events_demo WHERE id = 'e2' SELECT seq, id) SELECT id, seq, meta ->> '$.kind' AS kind_text, CASE meta ->> '$.kind' WHEN 'ok' THEN 1 ELSE 0 END AS is_ok;"),
+    [{ id: 'e1', seq: 1, kind_text: 'ok', is_ok: 1 }],
+  );
+  assert.deepEqual(
+    db.queryOne('GET events_demo SCAN SELECT json_group_array(id ORDER BY seq DESC) AS ids, json_group_object(id, seq ORDER BY seq ASC) AS by_id;'),
+    { ids: ['e2', 'e1'], by_id: { e1: 1, e2: 2 } },
+  );
+  assert.equal(db.query('GET json_tree(\'{"a":[1,2]}\') SELECT fullkey;').length, 4);
 
   for (const sql of examples('references/sqlite-compat', 'sql')) db.executeSqlBatch(sql);
   assert.deepEqual(db.queryValuesSql('SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?', ['sky']), [[7]]);

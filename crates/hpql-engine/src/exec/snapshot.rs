@@ -110,6 +110,18 @@ impl Engine {
             .lock()
             .map_err(|_| invalid("ddl lock poisoned"))?;
         let (tx, mut catalog) = self.sequences.snapshot(self.storage.as_ref())?;
+        for db in catalog.databases.values_mut() {
+            let temp_names: Vec<String> = db
+                .tables
+                .iter()
+                .filter(|&(_, t)| t.temporary)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in temp_names {
+                db.tables.remove(&name);
+                db.sequences.remove(&name);
+            }
+        }
         let cutoff = now_micros();
         validate_catalog(&catalog)?;
         catalog.sync_required_features();

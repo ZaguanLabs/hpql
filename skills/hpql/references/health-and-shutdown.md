@@ -17,6 +17,8 @@ The server checks the current account, live catalog metadata, commit thread and 
 Use the [native CLI](operations-cli-and-bridge.md) or a [server SDK](server-sdks-and-retrieval.md) and send each statement separately. The `_hpql_` prefix is reserved. The catalog views `_hpql_tables`, `_hpql_columns` and `_hpql_indexes` reflect the caller's visible schema.
 
 ```hpql
+GET _hpql_columns WHERE table_name = 'orders'
+  SELECT ordinal, column_name, col_type, nullable, primary_key, auto_increment;
 GET _hpql_indexes WHERE table_name = 'orders'
   SELECT index_name, index_kind, columns, include_columns;
 GET _hpql_budget
@@ -26,9 +28,11 @@ GET _hpql_metrics WHERE metric = 'queries_total' SELECT value;
 GET _hpql_live_subscriptions SELECT database, table_name, capacity, lagged_dropped;
 ```
 
+Note the column-naming difference between `SHOW COLUMNS FROM <table>` (`column`, `type`, `nullable`, `primary_key`, `auto_increment`, `unique`, `default`, `default_sql`) and `GET _hpql_columns` (`database`, `table_name`, `ordinal`, `column_name`, `col_type`, `nullable`, `primary_key`, `unique`, `auto_increment`, `generated`, `has_default`). Temporary (`TEMP`) tables appear in `_hpql_tables`/`_hpql_columns` while open and drop automatically on close or reopen.
+
 `_hpql_budget` describes the current request. Inactive limits or a restricted shared pool size can appear as null. Access to metrics requires monitoring or administrative grants. A METRICS-only account can inspect metrics without gaining access to application data. Subscription entries are also limited by object visibility.
 
-On 413 inspect the [query plan](language-and-sql.md), reduce the work or result size and check transaction duration. Defaults on hpqld 0.9.1 include the following independent limits.
+On 413 inspect the [query plan](language-and-sql.md), reduce the work or result size and check transaction duration. Defaults on hpqld 0.9.2 include the following independent limits.
 
 | Setting | Default | Covers |
 | --- | --- | --- |

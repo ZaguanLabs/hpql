@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1613,9 +1613,14 @@ describe('@hpql/embedded', () => {
       assert.equal(stats.tables, 3); // docs, kv, docs_fts
       assert.equal(stats.indexes, 1); // idx_docs_body
       assert.equal(stats.triggers, 1); // docs_ai
-      assert.equal(stats.rows, 3); // 2 docs + 1 kv (contentless docs_fts skipped safely)
+      assert.equal(stats.rows, 5); // 2 docs + 1 kv + 2 contentless docs_fts rows (#77)
 
       const migrated = Database.open(hpqlPath, { encryption: { mode: 'none' } });
+      // #77: contentless docs_fts rows populated during import are immediately searchable
+      assert.deepEqual(
+        migrated.querySql('SELECT body FROM docs_fts WHERE docs_fts MATCH ?', ['first inserted']),
+        [{ body: 'first inserted doc' }]
+      );
       // Implicit rowid order preserved ('z' before 'a')
       const docsOrdered = migrated.querySql('SELECT id, rowid FROM docs ORDER BY rowid ASC');
       assert.deepEqual(
@@ -2558,5 +2563,217 @@ describe('@hpql/embedded', () => {
     assert.deepEqual(Array.from(zb), [0, 0, 0, 0]);
 
     db.close();
+  });
+
+  it('fixes GitHub issues #72-#80 across native HPQL, BulkLoader, FTS, symlinks, importSqliteNative, and EXPLAIN', async () => {
+    // #72: expression index seek on JSON boolean compared to integer 1
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch(`
+        TABLE t {
+          id str PRIMARY KEY,
+          tid str,
+          p str,
+          INDEX idx (tid, (json_extract(p, '$.b'))) WHERE json_valid(p) = 1
+        };
+      `);
+      db.execute(`PUT t { id: 's1', tid: 't1', p: '{"b":true}' };`);
+      assert.deepEqual(
+        db.query("GET t WHERE tid = 't1' AND json_valid(p) = 1 AND json_extract(p, '$.b') = 1 SELECT id;"),
+        [{ id: 's1' }]
+      );
+      assert.deepEqual(
+        db.query("GET t WHERE tid = 't1' AND json_valid(p) = 1 AND json_extract(p, '$.b') = true SELECT id;"),
+        [{ id: 's1' }]
+      );
+      db.close();
+    }
+
+    // #73 + #75 comment: autocommit changes() and executeMany({ atomic: false }) reset + native rowid error
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch(`TABLE kv { id str PRIMARY KEY, v str };`);
+      const out = db.execute("PUT kv { id: '1', v: 'a' };");
+      assert.equal(out.affected, 1);
+      assert.equal(db.lastChanges, 1);
+      assert.equal(db.query("GET json_each('[null]') SELECT changes() AS c;")[0].c, 1);
+
+      db.transaction((tx) => {
+        tx.execute("PUT kv { id: 'seed', v: '0' };");
+      });
+      const u = db.prepare('UPDATE kv WHERE id = $1 SET v = $2');
+      const p = db.prepare(
+        'PUT kv (id, v) FROM GET json_each(\'[null]\') WHERE changes() = 0 SELECT $1, $2 ON CONFLICT (id) UPDATE { v: VALUES(v) }'
+      );
+      db.executeMany(
+        [
+          { stmt: u, params: ['k_new', 'val'] },
+          { stmt: p, params: ['k_new', 'val'] },
+        ],
+        { atomic: false }
+      );
+      assert.deepEqual(db.query("GET kv WHERE id = 'k_new' SELECT v;"), [{ v: 'val' }]);
+      assert.throws(() => db.query('GET kv SCAN SELECT rowid, id;'));
+      db.close();
+    }
+
+    // #74: BulkLoader evaluates GENERATED ALWAYS AS (...) STORED (omitted or null)
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch(
+        'TABLE m { id str PRIMARY KEY, body str, g str? GENERATED ALWAYS AS (body) STORED, FULLTEXT INDEX ft (g WEIGHT 1) TOKENIZER trigram };'
+      );
+      const loader = db.bulkLoader();
+      loader.extend('m', [
+        ['1', 'hello_omitted'],
+        ['2', 'hello_null', null],
+      ]);
+      loader.finish();
+      assert.deepEqual(db.query("GET m WHERE id = '1' SELECT g;"), [{ g: 'hello_omitted' }]);
+      assert.deepEqual(db.query("GET m WHERE id = '2' SELECT g;"), [{ g: 'hello_null' }]);
+      assert.equal(db.ftsSearch('m', 'ft', 'omitted', { limit: 5 }).length, 1);
+      assert.equal(db.ftsSearch('m', 'ft', 'null', { limit: 5 }).length, 1);
+      db.close();
+    }
+
+    // #75: PK_RANGE_SCAN with empty-string exclusive lower bound (WHERE id > '')
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch('TABLE ob { id str PRIMARY KEY };');
+      db.execute("PUT ob { id: 'a' }, { id: 'e1' }, { id: 'z' };");
+      assert.deepEqual(
+        db.query("GET ob WHERE id > '' ORDER BY id LIMIT 10 SELECT id;").map((r) => r.id),
+        ['a', 'e1', 'z']
+      );
+      assert.deepEqual(
+        db.query("GET ob SCAN WHERE id > '' ORDER BY id LIMIT 10 SELECT id;").map((r) => r.id),
+        ['a', 'e1', 'z']
+      );
+      db.close();
+    }
+
+    // #76: bound LIMIT $2 STREAM PAGE + ftsSearchRowsAsync narrow selectCols + SQLite FTS5 JOIN
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch('TABLE items { id str PRIMARY KEY, tid str, ord i64, INDEX by_t (tid, ord, id) };');
+      const plan = db.explain('GET items WHERE tid = $1 ORDER BY ord DESC, id DESC LIMIT $2 SELECT id;', ['t1', 25]);
+      assert.match(plan, /STREAM PAGE Desc/);
+      assert.ok(!plan.includes('SORT'));
+
+      db.executeBatch(`
+        TABLE msgs {
+          message_id str PRIMARY KEY,
+          thread_id str,
+          body str,
+          INDEX cov (message_id) INCLUDE (thread_id),
+          FULLTEXT INDEX ft (body WEIGHT 1)
+        };
+      `);
+      const pad = 'x'.repeat(1500);
+      const loader = db.bulkLoader();
+      const rows = [];
+      for (let i = 0; i < 100; i++) {
+        rows.push([`m${i}`, `t${i % 5}`, i % 2 === 0 ? `auth_token item_${i} ${pad}` : `other ${i} ${pad}`]);
+      }
+      loader.extend('msgs', rows);
+      loader.finish();
+      const ftsRes = await db.ftsSearchRowsAsync('msgs', 'ft', 'auth_token', {
+        limit: 25,
+        selectCols: ['message_id', 'thread_id'],
+      });
+      assert.equal(ftsRes.rows.length, 25);
+      assert.deepEqual(ftsRes.columns, ['message_id', 'thread_id']);
+      db.close();
+    }
+
+    // #77: symlinked Database.open (RW & RO) + importSqliteNative contentless FTS5
+    await withTempDirAsync(async (dir) => {
+      const real = join(dir, 'real.hpqldb');
+      const link = join(dir, 'link.hpqldb');
+      const db0 = Database.open(real, { encryption: { mode: 'none' } });
+      db0.executeBatch('TABLE t { id i64 PRIMARY KEY }; PUT t { id: 1 };');
+      db0.close();
+      symlinkSync(real, link);
+
+      const rw = Database.open(link, { encryption: { mode: 'none' } });
+      rw.execute('PUT t { id: 2 };');
+      rw.close();
+
+      const ro = Database.open(link, { encryption: { mode: 'none' }, readOnly: true });
+      assert.equal(ro.query('GET t SCAN SELECT COUNT(*) AS c;')[0].c, 2);
+      ro.close();
+
+      const sqPath = join(dir, 'cl.sqlite');
+      const hpPath = join(dir, 'cl.hpqldb');
+      const sdb = new DatabaseSync(sqPath);
+      sdb.exec(`
+        CREATE TABLE msgs (message_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+        CREATE VIRTUAL TABLE msgs_fts USING fts5(text, content='', contentless_delete=1, tokenize='trigram remove_diacritics 1');
+        CREATE TRIGGER msgs_ai AFTER INSERT ON msgs BEGIN
+          INSERT INTO msgs_fts(rowid, text) VALUES (new.rowid, json_extract(new.payload_json, '$.text'));
+        END;
+        INSERT INTO msgs VALUES ('m1', '{"text":"authentication_token_refresh"}');
+      `);
+      sdb.close();
+
+      importSqliteNative(sqPath, hpPath);
+      const hdb = Database.open(hpPath, { encryption: { mode: 'none' }, strictIndexes: false });
+      assert.deepEqual(
+        hdb.querySql(`SELECT m.message_id FROM msgs_fts s JOIN msgs m ON m.rowid = s.rowid WHERE msgs_fts MATCH '"authentication_token"'`),
+        [{ message_id: 'm1' }]
+      );
+      hdb.close();
+    });
+
+    // #78, #79, #80: native ergonomics, EXPLAIN, Greek/Vietnamese trigram, strictIndexes/depth/CASE/printf
+    {
+      const db = Database.inMemory({ strictIndexes: true });
+      db.executeBatch(`
+        TABLE m {
+          id str PRIMARY KEY,
+          seq i64 AUTO_INCREMENT,
+          meta str,
+          body str,
+          INDEX by_seq (seq),
+          FULLTEXT INDEX ft (body WEIGHT 1) TOKENIZER trigram
+        };
+      `);
+      db.execute(`PUT m { id: '1', meta: '{"a":{"b":"ok"}}', body: 'Λόγος λος łódź øresund đặng ħamza ıstanbul điện' };`);
+      db.execute(`PUT m { id: '2', meta: '{"a":{"b":"two"}}', body: 'second' };`);
+
+      // #78
+      assert.match(db.explain("UPDATE m WHERE id = '1' SET body = 'x';"), /ACCESS m: PK_LOOKUP/);
+      assert.match(db.explain("DELETE m WHERE id = '1';"), /ACCESS m: PK_LOOKUP/);
+      assert.deepEqual(db.query("GET m WHERE id = '1' SELECT meta -> '$.a' ->> '$.b' AS v, seq;"), [{ v: 'ok', seq: 1 }]);
+      assert.equal(db.query("GET m WHERE id = '2' SELECT seq;")[0].seq, 2);
+      db.execute("UPDATE m WHERE id = '1' SET meta = json_set(meta, '$.a.c', 99);");
+      assert.equal(db.query("GET m WHERE id = '1' SELECT meta ->> '$.a.c' AS c;")[0].c, 99);
+      assert.deepEqual(
+        db.query("GET m SCAN SELECT json_group_array(id ORDER BY seq DESC) AS arr, json_group_object(id, seq ORDER BY seq ASC) AS obj;"),
+        [{ arr: ['2', '1'], obj: { 1: 1, 2: 2 } }]
+      );
+      assert.equal(db.query(`GET json_tree('{"x":[1,2]}') SELECT COUNT(*) AS c;`)[0].c, 4);
+      assert.deepEqual(
+        db.query("GET m WHERE (seq, id) < (GET m WHERE id = '2' SELECT seq, id) SELECT id;"),
+        [{ id: '1' }]
+      );
+      db.executeBatch("CREATE TEMP TABLE scratch { id i64 PRIMARY KEY, j json }; PUT scratch { id: 1, j: '{\"k\":\"Hello\"}' };");
+      assert.equal(db.query("GET scratch WHERE id = 1 SELECT j ->> '$.k' AS v;")[0].v, 'Hello');
+
+      // #79
+      for (const q of ['λόγος', 'λογος', 'λοσ', 'dang', 'dien', 'đien']) {
+        assert.equal(db.ftsSearch('m', 'ft', q, { limit: 5 }).length, 1, `missing trigram hit for ${q}`);
+      }
+
+      // #80
+      assert.equal(db.query("GET json_each('[null]') SELECT printf('%.*c', 5, '[') AS s;")[0].s, '[[[[[');
+      assert.equal(
+        db.query("GET m WHERE id = '1' SELECT CASE json_type(meta, '$.a.b') WHEN 'text' THEN 'ok' ELSE 'no' END AS k;")[0].k,
+        'ok'
+      );
+      const deep = '{"a":' + '['.repeat(1001) + ']'.repeat(1001) + ',"b":"ok"}';
+      assert.equal(db.query('GET json_each(\'[null]\') SELECT json_valid($1) AS v;', [deep])[0].v, 0);
+      db.close();
+    }
   });
 });

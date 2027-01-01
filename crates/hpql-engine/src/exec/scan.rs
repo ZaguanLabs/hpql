@@ -61,9 +61,7 @@ fn traversal_with_unique(
     for (direction, reverse) in [(SortOrder::Asc, false), (SortOrder::Desc, true)] {
         let mut matched = true;
         for (i, item) in eff_order.iter().enumerate() {
-            if (suffix_strictly_unique && i == suffix.len())
-                || i == suffix.len() + pk_cols.len()
-            {
+            if (suffix_strictly_unique && i == suffix.len()) || i == suffix.len() + pk_cols.len() {
                 // All rows are already strictly unique on the matched prefix; remaining
                 // ORDER BY terms can never break a tie.
                 break;
@@ -176,8 +174,7 @@ pub(super) fn traversal_index(
         let mut matched = true;
         for (i, item) in eff_order.iter().enumerate() {
             let slot = prefix_len + i;
-            if (idx_strictly_unique && slot == idx.columns.len())
-                || i == suffix_len + pk_cols.len()
+            if (idx_strictly_unique && slot == idx.columns.len()) || i == suffix_len + pk_cols.len()
             {
                 break;
             }
@@ -270,7 +267,7 @@ pub(super) fn traversal_index(
 }
 
 pub(super) fn can_stream_base(q: &GetQuery) -> bool {
-    q.limit.is_some()
+    (q.limit.is_some() || q.limit_expr.is_some())
         && q.table_func.is_none()
         && q.ctes.is_empty()
         && q.set_ops.is_empty()
@@ -428,9 +425,19 @@ fn extract_wrapped_minmax(
             })
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            let new_subject = match subject {
+                Some(s) => Some(Box::new(extract_wrapped_minmax(
+                    s,
+                    table,
+                    table_alias,
+                    found,
+                )?)),
+                None => None,
+            };
             let mut new_branches = Vec::with_capacity(branches.len());
             for (c, v) in branches {
                 new_branches.push((
@@ -448,6 +455,7 @@ fn extract_wrapped_minmax(
                 None => None,
             };
             Some(Expr::Case {
+                subject: new_subject,
                 branches: new_branches,
                 else_expr: new_else,
             })
@@ -3050,15 +3058,20 @@ fn collect_table_col_indices(
             .iter()
             .all(|a| collect_table_col_indices(a, tbl, alias, outer_shadowed, out)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().all(|(c, v)| {
-                collect_table_col_indices(c, tbl, alias, outer_shadowed, out)
-                    && collect_table_col_indices(v, tbl, alias, outer_shadowed, out)
-            }) && else_expr
+            subject
                 .as_deref()
-                .is_none_or(|e| collect_table_col_indices(e, tbl, alias, outer_shadowed, out))
+                .is_none_or(|s| collect_table_col_indices(s, tbl, alias, outer_shadowed, out))
+                && branches.iter().all(|(c, v)| {
+                    collect_table_col_indices(c, tbl, alias, outer_shadowed, out)
+                        && collect_table_col_indices(v, tbl, alias, outer_shadowed, out)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| collect_table_col_indices(e, tbl, alias, outer_shadowed, out))
         }
         Expr::GroupConcat(gc) => {
             collect_table_col_indices(&gc.value, tbl, alias, outer_shadowed, out)
@@ -3068,6 +3081,9 @@ fn collect_table_col_indices(
                     .iter()
                     .all(|o| collect_table_col_indices(&o.expr, tbl, alias, outer_shadowed, out))
         }
+        Expr::OrderedAgg(oa) => oa
+            .expressions()
+            .all(|e| collect_table_col_indices(e, tbl, alias, outer_shadowed, out)),
         Expr::FilteredAgg { agg, filter } => {
             collect_table_col_indices(agg, tbl, alias, outer_shadowed, out)
                 && collect_table_col_indices(filter, tbl, alias, outer_shadowed, out)
@@ -3088,6 +3104,12 @@ fn collect_table_col_indices(
         }
         Expr::InSubquery { expr, subquery, .. } => {
             collect_table_col_indices(expr, tbl, alias, outer_shadowed, out)
+                && collect_table_col_indices_in_subquery(subquery, tbl, alias, out)
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter()
+                .all(|e| collect_table_col_indices(e, tbl, alias, outer_shadowed, out))
                 && collect_table_col_indices_in_subquery(subquery, tbl, alias, out)
         }
         Expr::Exists { .. } => false,
@@ -3274,12 +3296,14 @@ fn expr_has_unqualified_col(expr: &Expr) -> bool {
         }
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_unqualified_col),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_unqualified_col(c) || expr_has_unqualified_col(v))
+            subject.as_deref().is_some_and(expr_has_unqualified_col)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_unqualified_col(c) || expr_has_unqualified_col(v))
                 || else_expr.as_deref().is_some_and(expr_has_unqualified_col)
         }
         _ => false,

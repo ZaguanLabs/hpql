@@ -32,7 +32,7 @@ hpql -S /run/hpqld/hpql.sock -d myapp explain 'GET orders WHERE user_id = 1 SELE
 hpql -S /run/hpqld/hpql.sock -d myapp repl
 ```
 
-`explain` adds the keyword. For executed read statistics use `query 'EXPLAIN ANALYZE GET ...;'`. For a disposable load test use `hpql -S "$sock" -d myapp bench --query 'GET users WHERE id = 1 SELECT id;' --concurrency 4 --requests 1000`. Adding `--write-query` and `--write-ratio` can change data.
+`explain` adds the keyword and supports `GET`, `UPDATE` and `DELETE`. For executed read statistics use `query 'EXPLAIN ANALYZE GET ...;'`. For a disposable load test use `hpql -S "$sock" -d myapp bench --query 'GET users WHERE id = 1 SELECT id;' --concurrency 4 --requests 1000`. Adding `--write-query` and `--write-ratio` can change data.
 
 ## Start hpqld and the optional MySQL bridge
 
@@ -86,7 +86,7 @@ hpql import prisma prisma/schema.prisma -o from-prisma.hpql
 2. Apply to a fresh staging database. `migrate` executes statements in order without an automatic enclosing transaction or a migration ledger. Use an explicit transaction for compatible table/trigger changes. Keep database and user administration and `TRACK` outside it. Check existing state before reapplying a partially completed migration.
 3. For NDJSON provide one row object per line, create tables first and load parents before children. Each chunk commits separately. Compare the printed total table count with the expected count and account for any existing rows.
 
-**Check the translated primary key.** The 0.9.1 MariaDB importer looks for a table-level `PRIMARY KEY (id)`. Inline `id BIGINT PRIMARY KEY AUTO_INCREMENT` can produce a synthetic `_hpql_id` and an invalid auto-increment column. Use a table-level key in the input copy or correct the translated schema to `id i64 PRIMARY KEY AUTO_INCREMENT`. Composite keys can become a synthetic ID plus a unique index. Review identity and references before loading data.
+**Check the translated primary key.** The 0.9.2 MariaDB importer looks for a table-level `PRIMARY KEY (id)`. Inline `id BIGINT PRIMARY KEY AUTO_INCREMENT` can produce a synthetic `_hpql_id` primary key and leave `id` as a non-PK auto-increment column instead of the primary key. Use a table-level key in the input copy or correct the translated schema to `id i64 PRIMARY KEY AUTO_INCREMENT`. Composite keys can become a synthetic ID plus a unique index. Review identity and references before loading data.
 
 ```bash
 hpql -S "$sock" -d staging migrate schema.hpql
@@ -103,7 +103,7 @@ For a portable HPQL script containing both schema and rows use `hpql -S "$sock" 
 
 ## Offline backup, restore and compaction
 
-Stop application writes, bridge and daemon before offline access. Verify the actual data path, available space, key, matching CLI and fresh output names. A server backup covers **all databases, users, grants, sequences and live rows** even with a default database configured. It omits expired rows and internal change history. The archive uses the data key by default. If using a separate `--backup-key-file`, retain that key for the whole archive set.
+Stop application writes, bridge and daemon before offline access. Verify the actual data path, available space, key, matching CLI and fresh output names. A server backup covers **all databases, users, grants, sequences and live rows** even with a default database configured. It omits temporary (`TEMP`) tables, expired rows and internal change history. The archive uses the data key by default. If using a separate `--backup-key-file`, retain that key for the whole archive set.
 
 ```bash
 hpql --local "$data" --key-file "$key" backup "$master" --write-index "$index"

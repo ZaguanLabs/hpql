@@ -255,4 +255,19 @@ Omitting a column in a regular or bulk insert applies its declared default. Expl
 
 Defaults must be constant null, Boolean, integer or string literals compatible with the column. An auto-increment column cannot also have a default. Supply timestamps from the application when an expression such as `now()` would otherwise be needed. Earlier HPQL releases discarded default clauses. Reapply the intended values from reviewed schema definitions after upgrading.
 
+## Column Metadata (`SHOW COLUMNS` vs `_hpql_columns`)
+
+Both `SHOW COLUMNS FROM <table>` and `GET _hpql_columns` inspect visible (non-hidden) table columns, using distinct column names for backward compatibility:
+
+| Concept | `SHOW COLUMNS FROM <table>` | `GET _hpql_columns` |
+| --- | --- | --- |
+| Column name | `column` | `column_name` |
+| Column type | `type` | `col_type` |
+| Nullable | `nullable` | `nullable` |
+| Primary key | `primary_key` | `primary_key` |
+| Auto-increment | `auto_increment` | `auto_increment` |
+| Unique | `unique` | `unique` |
+| Defaults / generated | `default`, `default_sql` | `generated`, `has_default` |
+| Table scope / position | _(implicit single table)_ | `database`, `table_name`, `ordinal` |
+
 See [retrieval and change processing](RETRIEVAL.md) for request schemas and result semantics.

@@ -466,6 +466,24 @@ impl GroupConcat {
     }
 }
 
+/// Ordered aggregate call such as `json_group_array(expr ORDER BY ...)` or
+/// `json_group_object(k, v ORDER BY ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderedAgg {
+    pub name: String,
+    pub distinct: bool,
+    pub args: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
+}
+
+impl OrderedAgg {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.args
+            .iter()
+            .chain(self.order_by.iter().map(|item| &item.expr))
+    }
+}
+
 /// Expression AST node.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -497,12 +515,25 @@ pub enum Expr {
         subquery: Box<GetQuery>,
         negated: bool,
     },
+    /// Row-value tuple comparison against a single-row subquery, e.g. `(k1, id) < (GET ...)`.
+    TupleCmpSubquery {
+        lhs: Vec<Expr>,
+        op: BinOp,
+        subquery: Box<GetQuery>,
+    },
+    /// Row-value tuple membership against a subquery, e.g. `(a, b) [NOT] IN (GET ...)`.
+    TupleInSubquery {
+        lhs: Vec<Expr>,
+        subquery: Box<GetQuery>,
+        negated: bool,
+    },
     ScalarSubquery(Box<GetQuery>),
     ExistsSubquery {
         subquery: Box<GetQuery>,
         negated: bool,
     },
     Case {
+        subject: Option<Box<Expr>>,
         branches: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
@@ -521,6 +552,8 @@ pub enum Expr {
         over: WindowSpec,
     },
     GroupConcat(Box<GroupConcat>),
+    /// Aggregate call with an inline `ORDER BY ...` clause (e.g. `json_group_array(x ORDER BY y)`).
+    OrderedAgg(Box<OrderedAgg>),
     /// Aggregate call with a SQL `FILTER (WHERE <filter>)` clause.
     FilteredAgg {
         agg: Box<Expr>,

@@ -1251,6 +1251,45 @@ fn sibling_lock_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn resolve_new_file_parent(path: &Path) -> io::Result<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "database path must include a file name",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(std::fs::canonicalize(parent)?.join(file_name))
+}
+
+/// Safely resolves symlinks on a database path to its canonical target path before opening
+/// with `O_NOFOLLOW`, preserving TOCTOU and regular-file checks on the resolved target.
+fn resolve_storage_path(path: &Path, create: bool) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.file_type().is_symlink()
+            {
+                let mut target = std::fs::read_link(path)?;
+                if !target.is_absolute() {
+                    let base = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    target = base.join(target);
+                }
+                return resolve_new_file_parent(&target);
+            }
+            resolve_new_file_parent(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool, Option<File>)> {
     #[cfg(windows)]
     let lock_file = {
@@ -8552,6 +8591,9 @@ impl PackedStorage {
         create_if_missing: bool,
         read_only: bool,
     ) -> Result<Self, HpqlError> {
+        let resolved_path = resolve_storage_path(path, create_if_missing && !read_only)
+            .map_err(|e| HpqlError::Storage(format!("failed to open `{}`: {e}", path.display())))?;
+        let path = resolved_path.as_path();
         let (file, created, lock_file) = if read_only {
             let file = open_read_only_file(path).map_err(|e| {
                 HpqlError::Storage(format!("failed to open `{}`: {e}", path.display()))

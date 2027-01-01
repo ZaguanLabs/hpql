@@ -248,6 +248,7 @@ impl ScopeTable {
 struct LocalScope {
     tables: HashMap<String, ScopeTable>,
     allow_distance: bool,
+    qualified_only: bool,
 }
 
 /// Conservatively returns `true` only when `sub` cannot reference any column from an
@@ -259,6 +260,62 @@ pub(super) fn is_uncorrelated(
     outer_ctes: &CteEnv,
 ) -> bool {
     let mut scopes = Vec::new();
+    let mut cte_scopes: HashMap<String, ScopeTable> = HashMap::with_capacity(outer_ctes.len());
+    for (name, mat) in outer_ctes {
+        let cols: HashSet<String> = mat.columns.iter().take(mat.visible_cols).cloned().collect();
+        cte_scopes.insert(name.clone(), ScopeTable::Columns(cols));
+    }
+    check_query(engine, session, sub, &mut scopes, &cte_scopes)
+}
+
+/// Returns `true` when `sub` is independent of the current query's `current_tbl` / `current_joins`
+/// and depends only on constants, bound parameters, its own tables/CTEs, and qualified columns
+/// already materialized in `outer_row`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_foldable_for_outer(
+    engine: &Engine,
+    session: &Session,
+    sub: &GetQuery,
+    current_tbl: &TableDef,
+    current_alias: Option<&str>,
+    current_joins: &[hpql_lang::ast::JoinClause],
+    outer_row: Option<&RowMap>,
+    outer_ctes: &CteEnv,
+) -> bool {
+    let Some(outer) = outer_row else {
+        return is_uncorrelated(engine, session, sub, outer_ctes);
+    };
+    let mut outer_tables: HashMap<String, HashSet<String>> = HashMap::new();
+    for key in outer.keys() {
+        let Some((qual, col)) = key.split_once('.') else {
+            continue;
+        };
+        let collides_current =
+            super::qualifier_matches_table(Some(qual), &current_tbl.name, current_alias)
+                || current_joins.iter().any(|j| {
+                    j.alias.as_deref().unwrap_or(&j.table) == qual
+                        || (j.alias.is_none() && j.table == qual)
+                });
+        if collides_current {
+            continue;
+        }
+        outer_tables
+            .entry(qual.to_owned())
+            .or_default()
+            .insert(col.to_owned());
+    }
+    let mut scopes = Vec::with_capacity(2);
+    if !outer_tables.is_empty() {
+        let tables = outer_tables
+            .into_iter()
+            .map(|(k, cols)| (k, ScopeTable::Columns(cols)))
+            .collect();
+        scopes.push(LocalScope {
+            tables,
+            allow_distance: false,
+            qualified_only: true,
+        });
+    }
     let mut cte_scopes: HashMap<String, ScopeTable> = HashMap::with_capacity(outer_ctes.len());
     for (name, mat) in outer_ctes {
         let cols: HashSet<String> = mat.columns.iter().take(mat.visible_cols).cloned().collect();
@@ -353,6 +410,7 @@ fn build_local_tables(
             scopes.push(LocalScope {
                 tables: tables.clone(),
                 allow_distance: false,
+                qualified_only: false,
             });
             let args_ok = jtf
                 .args
@@ -452,6 +510,7 @@ fn check_query_and_columns(
     scopes.push(LocalScope {
         tables,
         allow_distance: q.near.is_some(),
+        qualified_only: false,
     });
     let body_ok = check_query_clauses(engine, session, q, scopes, active_ctes);
     scopes.pop();
@@ -505,6 +564,7 @@ fn check_set_tail(
         scopes.push(LocalScope {
             tables,
             allow_distance: false,
+            qualified_only: false,
         });
         let ok = q
             .set_order_by
@@ -596,9 +656,10 @@ fn check_query_clauses(
 fn check_col(col: &ColRef, scopes: &[LocalScope]) -> bool {
     let Some(qual) = col.qualifier.as_deref() else {
         return scopes.iter().rev().any(|scope| {
-            scope.tables.values().any(|tbl| {
-                tbl.has_column(&col.name) || (scope.allow_distance && col.name == "_distance")
-            })
+            !scope.qualified_only
+                && scope.tables.values().any(|tbl| {
+                    tbl.has_column(&col.name) || (scope.allow_distance && col.name == "_distance")
+                })
         });
     };
     scopes.iter().rev().any(|scope| {
@@ -644,16 +705,25 @@ fn all_unqualified_cols_in_scope(expr: &Expr, scopes: &[LocalScope]) -> bool {
             .iter()
             .all(|e| all_unqualified_cols_in_scope(e, scopes)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().all(|(c, v)| {
-                all_unqualified_cols_in_scope(c, scopes) && all_unqualified_cols_in_scope(v, scopes)
-            }) && else_expr
+            subject
                 .as_deref()
-                .is_none_or(|e| all_unqualified_cols_in_scope(e, scopes))
+                .is_none_or(|s| all_unqualified_cols_in_scope(s, scopes))
+                && branches.iter().all(|(c, v)| {
+                    all_unqualified_cols_in_scope(c, scopes)
+                        && all_unqualified_cols_in_scope(v, scopes)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| all_unqualified_cols_in_scope(e, scopes))
         }
         Expr::GroupConcat(g) => g
+            .expressions()
+            .all(|e| all_unqualified_cols_in_scope(e, scopes)),
+        Expr::OrderedAgg(oa) => oa
             .expressions()
             .all(|e| all_unqualified_cols_in_scope(e, scopes)),
         Expr::FilteredAgg { agg, filter } => {
@@ -689,6 +759,9 @@ fn check_expr(
         Expr::GroupConcat(group) => group
             .expressions()
             .all(|arg| check_expr(engine, session, arg, scopes, cte_scopes)),
+        Expr::OrderedAgg(oa) => oa
+            .expressions()
+            .all(|arg| check_expr(engine, session, arg, scopes, cte_scopes)),
         Expr::FilteredAgg { agg, filter } => {
             check_expr(engine, session, agg, scopes, cte_scopes)
                 && check_expr(engine, session, filter, scopes, cte_scopes)
@@ -707,18 +780,29 @@ fn check_expr(
                 .all(|arg| check_expr(engine, session, arg, scopes, cte_scopes))
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().all(|(c, v)| {
-                check_expr(engine, session, c, scopes, cte_scopes)
-                    && check_expr(engine, session, v, scopes, cte_scopes)
-            }) && else_expr
+            subject
                 .as_deref()
-                .is_none_or(|e| check_expr(engine, session, e, scopes, cte_scopes))
+                .is_none_or(|s| check_expr(engine, session, s, scopes, cte_scopes))
+                && branches.iter().all(|(c, v)| {
+                    check_expr(engine, session, c, scopes, cte_scopes)
+                        && check_expr(engine, session, v, scopes, cte_scopes)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| check_expr(engine, session, e, scopes, cte_scopes))
         }
         Expr::InSubquery { expr, subquery, .. } => {
             check_expr(engine, session, expr, scopes, cte_scopes)
+                && check_query(engine, session, subquery, scopes, cte_scopes)
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter()
+                .all(|e| check_expr(engine, session, e, scopes, cte_scopes))
                 && check_query(engine, session, subquery, scopes, cte_scopes)
         }
         Expr::ExistsSubquery { subquery, .. } | Expr::ScalarSubquery(subquery) => {
@@ -734,6 +818,8 @@ fn expr_has_col_ref(expr: &Expr) -> bool {
         Expr::Col(_)
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
+        | Expr::TupleCmpSubquery { .. }
+        | Expr::TupleInSubquery { .. }
         | Expr::ExistsSubquery { .. }
         | Expr::ScalarSubquery(_) => true,
         Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
@@ -745,15 +831,18 @@ fn expr_has_col_ref(expr: &Expr) -> bool {
         }
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_col_ref),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_col_ref(c) || expr_has_col_ref(v))
+            subject.as_deref().is_some_and(expr_has_col_ref)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_col_ref(c) || expr_has_col_ref(v))
                 || else_expr.as_deref().is_some_and(expr_has_col_ref)
         }
         Expr::GroupConcat(g) => g.expressions().any(expr_has_col_ref),
+        Expr::OrderedAgg(oa) => oa.expressions().any(expr_has_col_ref),
         Expr::FilteredAgg { agg, filter } => expr_has_col_ref(agg) || expr_has_col_ref(filter),
         _ => false,
     }
@@ -810,17 +899,24 @@ fn expr_refs_inner_scope(
             .iter()
             .any(|a| expr_refs_inner_scope(a, inner_qual, inner_tbl_name, has_col)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().any(|(c, v)| {
-                expr_refs_inner_scope(c, inner_qual, inner_tbl_name, has_col)
-                    || expr_refs_inner_scope(v, inner_qual, inner_tbl_name, has_col)
-            }) || else_expr
+            subject
                 .as_deref()
-                .is_some_and(|e| expr_refs_inner_scope(e, inner_qual, inner_tbl_name, has_col))
+                .is_some_and(|s| expr_refs_inner_scope(s, inner_qual, inner_tbl_name, has_col))
+                || branches.iter().any(|(c, v)| {
+                    expr_refs_inner_scope(c, inner_qual, inner_tbl_name, has_col)
+                        || expr_refs_inner_scope(v, inner_qual, inner_tbl_name, has_col)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_refs_inner_scope(e, inner_qual, inner_tbl_name, has_col))
         }
         Expr::InSubquery { .. }
+        | Expr::TupleCmpSubquery { .. }
+        | Expr::TupleInSubquery { .. }
         | Expr::ExistsSubquery { .. }
         | Expr::ScalarSubquery(_)
         | Expr::Exists { .. } => true,

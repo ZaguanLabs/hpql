@@ -12,6 +12,17 @@ use super::{Catalog, Engine};
 const RESERVATION: i64 = 64;
 
 fn pk_max_for_table(table: &TableDef) -> Result<i64, HpqlError> {
+    if let Some(auto_col) = table.columns.iter().find(|c| c.auto_increment) {
+        return match auto_col.col_type {
+            ColumnType::I16 => Ok(i64::from(i16::MAX)),
+            ColumnType::U32 => Ok(i64::from(u32::MAX)),
+            ColumnType::I32 => Ok(i64::from(i32::MAX)),
+            ColumnType::I64 => Ok(i64::MAX),
+            _ => Err(HpqlError::Storage(
+                "AUTO_INCREMENT requires an integer".into(),
+            )),
+        };
+    }
     if table.hidden_rowid_col().is_some() {
         return Ok(i64::MAX);
     }
@@ -345,9 +356,9 @@ impl Engine {
             .databases
             .get(db)
             .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
-        let previous = ranges.issued_for(db, &table.name).unwrap_or_else(|| {
-            database.sequences.get(&table.name).copied().unwrap_or(0)
-        });
+        let previous = ranges
+            .issued_for(db, &table.name)
+            .unwrap_or_else(|| database.sequences.get(&table.name).copied().unwrap_or(0));
         if max - previous < count_i64 {
             return Err(HpqlError::Storage(format!(
                 "AUTO_INCREMENT exhausted on `{db}.{}`",
@@ -595,16 +606,19 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Only the last storage owner can safely return unused IDs. A crash
-        // or failed checkpoint leaves the durable upper bound in place.
+        // Only the last storage owner can safely clean up temporary tables and return unused IDs.
+        // A crash or failed checkpoint leaves durable bounds in place (startup purges temp tables).
         if !std::thread::panicking()
             && let Some(storage) = std::sync::Arc::get_mut(&mut self.storage)
-            && let Ok(ranges) = self.sequences.0.get_mut()
-            && !ranges.0.is_empty()
-            && let Ok(mut catalog) = Catalog::load(storage)
-            && ranges.trim(&mut catalog)
         {
-            let _ = catalog.save(storage);
+            let _ = Self::drop_temporary_tables_on_storage(storage);
+            if let Ok(ranges) = self.sequences.0.get_mut()
+                && !ranges.0.is_empty()
+                && let Ok(mut catalog) = Catalog::load(storage)
+                && ranges.trim(&mut catalog)
+            {
+                let _ = catalog.save(storage);
+            }
         }
     }
 }

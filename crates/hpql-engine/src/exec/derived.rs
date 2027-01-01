@@ -19,12 +19,27 @@ fn project(
 ) -> Result<Value, HpqlError> {
     match expr {
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            for (cond, result) in branches {
-                if is_truthy(&eval_expr(cond, Some(row), params)?) {
-                    return project(result, row, params, counters);
+            if let Some(subj_expr) = subject {
+                let subj_val = project(subj_expr, row, params, counters)?;
+                if !matches!(subj_val, Value::Null) {
+                    for (when_expr, result) in branches {
+                        let when_val = project(when_expr, row, params, counters)?;
+                        if !matches!(when_val, Value::Null)
+                            && crate::eval::values_equal(&subj_val, &when_val)
+                        {
+                            return project(result, row, params, counters);
+                        }
+                    }
+                }
+            } else {
+                for (cond, result) in branches {
+                    if is_truthy(&eval_expr(cond, Some(row), params)?) {
+                        return project(result, row, params, counters);
+                    }
                 }
             }
             else_expr

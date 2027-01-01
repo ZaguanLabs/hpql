@@ -689,6 +689,13 @@ impl Access<'_> {
                 self.expr_with_ctes(table, expr, ctes)?;
                 self.get_with_ctes(subquery, ctes)?;
             }
+            Expr::TupleCmpSubquery { lhs, subquery, .. }
+            | Expr::TupleInSubquery { lhs, subquery, .. } => {
+                for e in lhs {
+                    self.expr_with_ctes(table, e, ctes)?;
+                }
+                self.get_with_ctes(subquery, ctes)?;
+            }
             Expr::ScalarSubquery(q) | Expr::ExistsSubquery { subquery: q, .. } => {
                 self.get_with_ctes(q, ctes)?;
             }
@@ -715,9 +722,13 @@ impl Access<'_> {
                 self.expr_with_ctes(table, inner, ctes)?;
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                if let Some(s) = subject {
+                    self.expr_with_ctes(table, s, ctes)?;
+                }
                 for (condition, value) in branches {
                     self.expr_with_ctes(table, condition, ctes)?;
                     self.expr_with_ctes(table, value, ctes)?;
@@ -734,6 +745,11 @@ impl Access<'_> {
             }
             Expr::GroupConcat(group) => {
                 for expr in group.expressions() {
+                    self.expr_with_ctes(table, expr, ctes)?;
+                }
+            }
+            Expr::OrderedAgg(oa) => {
+                for expr in oa.expressions() {
                     self.expr_with_ctes(table, expr, ctes)?;
                 }
             }
@@ -777,12 +793,14 @@ fn expr_reads_columns(expr: &Expr) -> bool {
             expr_reads_columns(expr) || list.iter().any(expr_reads_columns)
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_reads_columns(c) || expr_reads_columns(v))
+            subject.as_deref().is_some_and(expr_reads_columns)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_reads_columns(c) || expr_reads_columns(v))
                 || else_expr.as_deref().is_some_and(expr_reads_columns)
         }
         Expr::Window { func, over } => {
@@ -791,6 +809,7 @@ fn expr_reads_columns(expr: &Expr) -> bool {
                 || over.order_by.iter().any(|o| expr_reads_columns(&o.expr))
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_reads_columns),
+        Expr::OrderedAgg(oa) => oa.expressions().any(expr_reads_columns),
         Expr::FilteredAgg { agg, filter } => expr_reads_columns(agg) || expr_reads_columns(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_reads_columns),
         // `Col`, subqueries (`ScalarSubquery`, `ExistsSubquery`, `InSubquery`, `Exists`),

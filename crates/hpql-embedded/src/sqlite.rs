@@ -246,7 +246,7 @@ fn eval_fts_query_expr(expr: &str, params: &Params) -> Result<String, HpqlError>
 }
 
 impl Database {
-    fn table_column_names(&self, table: &str) -> Option<Vec<String>> {
+    pub(crate) fn table_column_names(&self, table: &str) -> Option<Vec<String>> {
         self.engine()
             .ok()?
             .session_table_columns(None, &self.default_db, table)
@@ -589,11 +589,7 @@ impl Database {
             SqlitePlan::Pragma { name, arg, is_set } => {
                 let needs_cat = matches!(
                     name.as_str(),
-                    "table_info"
-                        | "table_xinfo"
-                        | "index_list"
-                        | "index_info"
-                        | "foreign_key_list"
+                    "table_info" | "table_xinfo" | "index_list" | "index_info" | "foreign_key_list"
                 );
                 let cat = if needs_cat {
                     match tx_session.as_deref() {
@@ -1047,7 +1043,13 @@ impl Database {
                     .get(&self.default_db)
                     .and_then(|d| d.tables.get(tbl_name))
                 else {
-                    return Ok(ExecOutcome::Rows(Rows::new(cols, Vec::new(), None, 0, None)));
+                    return Ok(ExecOutcome::Rows(Rows::new(
+                        cols,
+                        Vec::new(),
+                        None,
+                        0,
+                        None,
+                    )));
                 };
                 let mut rows = Vec::new();
                 let mut seq = 0_i64;
@@ -1171,7 +1173,13 @@ impl Database {
                     .get(&self.default_db)
                     .and_then(|d| d.tables.get(tbl_name))
                 else {
-                    return Ok(ExecOutcome::Rows(Rows::new(cols, Vec::new(), None, 0, None)));
+                    return Ok(ExecOutcome::Rows(Rows::new(
+                        cols,
+                        Vec::new(),
+                        None,
+                        0,
+                        None,
+                    )));
                 };
                 let fmt_action = |a: hpql_core::FkAction| -> &'static str {
                     match a {
@@ -1202,7 +1210,9 @@ impl Database {
                 }
                 Ok(ExecOutcome::Rows(Rows::new(cols, rows, None, 0, None)))
             }
-            "integrity_check" | "quick_check" => Ok(single_row_outcome(name, Value::Str("ok".into()))),
+            "integrity_check" | "quick_check" => {
+                Ok(single_row_outcome(name, Value::Str("ok".into())))
+            }
             "recursive_triggers" => {
                 if is_set && let Some(v) = arg {
                     let enabled = match v.to_ascii_uppercase().as_str() {
@@ -1327,13 +1337,8 @@ impl Database {
                 Some(expr) => Some(eval_fts_query_expr(expr, params)?),
                 None => None,
             };
-            let outcome = self.exec_sqlite_pragma(
-                &spec.pragma,
-                arg_val.as_deref(),
-                false,
-                Some(cat),
-                None,
-            )?;
+            let outcome =
+                self.exec_sqlite_pragma(&spec.pragma, arg_val.as_deref(), false, Some(cat), None)?;
             let pragma_rows = outcome.into_rows()?;
             let ddl = match spec.pragma.as_str() {
                 "table_info" => format!(

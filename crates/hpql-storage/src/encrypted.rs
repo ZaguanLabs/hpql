@@ -351,6 +351,43 @@ fn check_path(path: &Path, file: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn resolve_new_file_parent(path: &Path) -> io::Result<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "database path must include a file name",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(std::fs::canonicalize(parent)?.join(file_name))
+}
+
+fn resolve_storage_path(path: &Path, create: bool) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.file_type().is_symlink()
+            {
+                let mut target = std::fs::read_link(path)?;
+                if !target.is_absolute() {
+                    let base = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    target = base.join(target);
+                }
+                return resolve_new_file_parent(&target);
+            }
+            resolve_new_file_parent(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn open_locked(path: &Path, create: bool) -> io::Result<(File, bool)> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -422,7 +459,8 @@ impl ReplacementGuard {
 impl EncryptedFileBackend {
     /// Exclusively opens or creates an encrypted database at `path`.
     pub fn open(path: impl AsRef<Path>, master_key: &MasterKey) -> io::Result<Self> {
-        let path = path.as_ref();
+        let resolved = resolve_storage_path(path.as_ref(), true)?;
+        let path = resolved.as_path();
         let (file, created) = open_locked(path, true)?;
         let backend = Self::from_locked(EncFile::Os(file), master_key, created)?;
         #[cfg(unix)]
@@ -440,7 +478,8 @@ impl EncryptedFileBackend {
     ///
     /// Derives a per-database 256-bit key via `Argon2id` salted with the file's random 128-bit `db_id`.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &[u8]) -> io::Result<Self> {
-        let path = path.as_ref();
+        let resolved = resolve_storage_path(path.as_ref(), true)?;
+        let path = resolved.as_path();
         let (file, created) = open_locked(path, true)?;
         let backend = Self::from_locked_passphrase(file, passphrase, created)?;
         #[cfg(unix)]
@@ -455,12 +494,14 @@ impl EncryptedFileBackend {
     }
 
     pub(crate) fn existing_with_passphrase(path: &Path, passphrase: &[u8]) -> io::Result<Self> {
-        let (file, _) = open_locked(path, false)?;
+        let resolved = resolve_storage_path(path, false)?;
+        let (file, _) = open_locked(&resolved, false)?;
         Self::from_locked_passphrase(file, passphrase, false)
     }
 
     pub(crate) fn existing(path: &Path, master_key: &MasterKey) -> io::Result<Self> {
-        let (file, _) = open_locked(path, false)?;
+        let resolved = resolve_storage_path(path, false)?;
+        let (file, _) = open_locked(&resolved, false)?;
         Self::from_locked(EncFile::Os(file), master_key, false)
     }
 
@@ -562,15 +603,8 @@ impl EncryptedFileBackend {
         let mut prefix = vec![0u8; usize::try_from(V2_DATA_OFFSET).unwrap_or(20_480)];
         prefix[0..8].copy_from_slice(HEADER_MAGIC_V2);
         prefix[8..24].copy_from_slice(&db_id);
-        let sealed_slot_a = encode_superblock(
-            &sb_cipher,
-            &db_id,
-            0,
-            HeaderFeatures::ZERO,
-            1,
-            0,
-            &block_0,
-        )?;
+        let sealed_slot_a =
+            encode_superblock(&sb_cipher, &db_id, 0, HeaderFeatures::ZERO, 1, 0, &block_0)?;
         let slot_a_start = usize::try_from(V2_SLOT_A_OFFSET).unwrap_or(4096);
         prefix[slot_a_start..slot_a_start + V2_SB_SEALED_LEN].copy_from_slice(&sealed_slot_a);
         file.write_all_at_raw(0, &prefix)?;
@@ -1121,9 +1155,7 @@ impl EncryptedFileBackend {
         let mut m = meta
             .lock()
             .map_err(|_| io::Error::other("superblock meta lock poisoned"))?;
-        if m.features.contains(required)
-            && (m.features.incompat == 0 || m.features.auth_header())
-        {
+        if m.features.contains(required) && (m.features.incompat == 0 || m.features.auth_header()) {
             return Ok(());
         }
         let prev_features = m.features;

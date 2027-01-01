@@ -19,6 +19,7 @@ const MAX_PROBES: usize = 128;
 #[derive(Debug)]
 pub(super) enum Lookup {
     Primary,
+    CompositePkPrefix,
     Secondary(String, SortOrder),
 }
 
@@ -52,6 +53,14 @@ fn lookup_any<'a>(tbl: &'a TableDef, column: &str) -> Option<(Lookup, &'a Column
     }
     let resolved = tbl.resolve_column_name(column)?;
     let col = tbl.columns.iter().find(|c| c.name == resolved)?;
+    if tbl.is_composite_pk()
+        && tbl
+            .pk_column_names()
+            .first()
+            .is_some_and(|first| *first == resolved)
+    {
+        return Some((Lookup::CompositePkPrefix, &col.col_type));
+    }
     // Any non-partial, non-expression index whose leading column matches supports exact prefix probes.
     Engine::all_indexes(tbl)
         .into_iter()
@@ -107,7 +116,7 @@ pub(super) fn probe_one(
         return Ok(Some(matched));
     }
     let mut matched = fetch(view, db, table, &probe.access, &[key])?;
-    if probe.composite && matched.len() > 1 {
+    if probe.composite && !matches!(probe.access, Lookup::CompositePkPrefix) && matched.len() > 1 {
         let pk = &Engine::pk_col(table)?.name;
         let n = matched.len();
         charge(n.saturating_mul(64), n.saturating_mul(n.ilog2() as usize))?;
@@ -168,6 +177,9 @@ fn probe_key_into(value: &Value, target: &ColumnType, access: &Lookup, out: &mut
     let coerced = coerce_probe_val(value, target);
     match access {
         Lookup::Primary => crate::eval::encode_key_value_into(&coerced, out),
+        Lookup::CompositePkPrefix => {
+            encode_index_component(&coerced, SortOrder::Asc, out);
+        }
         Lookup::Secondary(_, order) => {
             encode_index_component(&coerced, *order, out);
         }
@@ -180,11 +192,7 @@ fn probe_key(value: &Value, target: &ColumnType, access: &Lookup) -> Vec<u8> {
     out
 }
 
-pub(super) fn probe_key_for_pk_into(
-    value: &Value,
-    target: &ColumnType,
-    out: &mut Vec<u8>,
-) -> bool {
+pub(super) fn probe_key_for_pk_into(value: &Value, target: &ColumnType, out: &mut Vec<u8>) -> bool {
     if matches!(value, Value::Null) || !compatible_for_probe(target, value) {
         return false;
     }
@@ -234,6 +242,14 @@ fn fetch(
     let data = Engine::data_table_name(db, &table.name);
     let raw = match access {
         Lookup::Primary => view.get_many(&data, keys)?,
+        Lookup::CompositePkPrefix => {
+            let mut out = Vec::new();
+            for prefix in keys {
+                let rows = view.scan_prefix(&data, prefix)?;
+                out.extend(rows.into_iter().map(|(_, v)| v));
+            }
+            out
+        }
         Lookup::Secondary(index, _) => {
             let name = Engine::idx_table_name(db, &table.name, index);
             if let [prefix] = keys {
@@ -286,7 +302,7 @@ pub(super) fn candidates(
     // A composite prefix is ordered by the remaining index columns. Restore
     // the table scan's PK order within each hash bucket before applying ON,
     // so duplicate matches and LIMIT retain their original encounter order.
-    if composite && matched.len() > 1 {
+    if composite && !matches!(access, Lookup::CompositePkPrefix) && matched.len() > 1 {
         let pk = &Engine::pk_col(table)?.name;
         let n = matched.len();
         charge(n.saturating_mul(64), n.saturating_mul(n.ilog2() as usize))?;
@@ -491,6 +507,7 @@ impl Engine {
         super::extract_equijoin_cols_for_left(filter, prefix, right_table_match, &allowed_left)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn explain_join(
         &self,
         session: &Session,
@@ -501,6 +518,30 @@ impl Engine {
         ctes: &super::compose::CteEnv,
     ) -> Result<String, HpqlError> {
         let mut line = format!("JOIN {:?} {}", join.kind, join.table);
+        if let Some(tf) = &join.table_func {
+            let _ = write!(line, " TABLE_FUNC {}", tf.name);
+            return Ok(line);
+        }
+        if let Some(sub) = &join.subquery {
+            let _ = write!(line, " DERIVED_SCAN");
+            if let Ok(super::QueryResult::Explain(inner)) =
+                self.exec_explain(session, &hpql_lang::Statement::Get(sub.clone()), params)
+            {
+                for sub_line in inner.lines() {
+                    let _ = write!(line, "\n  {sub_line}");
+                }
+            } else {
+                // Propagate strict-index errors inside joined derived subqueries.
+                if session.strict_indexes {
+                    let _ = self.exec_explain(
+                        session,
+                        &hpql_lang::Statement::Get(sub.clone()),
+                        params,
+                    )?;
+                }
+            }
+            return Ok(line);
+        }
         if join.subquery.is_none() && join.table_func.is_none() {
             if ctes.contains_key(&join.table) {
                 let _ = write!(line, " CTE");
@@ -522,7 +563,7 @@ impl Engine {
                     super::extract_right_index_probe(&join.on, prefix, right_table_match, &table)
             {
                 let key = match probe.access {
-                    Lookup::Primary => "PRIMARY".into(),
+                    Lookup::Primary | Lookup::CompositePkPrefix => "PRIMARY".into(),
                     Lookup::Secondary(name, _) => name,
                 };
                 let _ = write!(line, " PROBE {key}");
@@ -571,7 +612,7 @@ impl Engine {
                 && let Some((access, _)) = lookup_any(&table, &right.name)
             {
                 let key = match access {
-                    Lookup::Primary => "PRIMARY".into(),
+                    Lookup::Primary | Lookup::CompositePkPrefix => "PRIMARY".into(),
                     Lookup::Secondary(name, _) => name,
                 };
                 let _ = write!(

@@ -249,6 +249,145 @@ pub fn eval_json_each(args: &[Value]) -> Result<Vec<Row>, HpqlError> {
     Ok(rows)
 }
 
+fn format_path_from_segs(segs: &[PathSeg]) -> String {
+    let mut out = String::from("$");
+    for seg in segs {
+        match seg {
+            PathSeg::Field(k) => {
+                out = format_object_fullkey(&out, k);
+            }
+            PathSeg::Index(idx) => {
+                use std::fmt::Write;
+                let _ = write!(out, "[{idx}]");
+            }
+            PathSeg::FromEnd(n) => {
+                use std::fmt::Write;
+                let _ = write!(out, "[#-{n}]");
+            }
+            PathSeg::Append => {
+                out.push_str("[#]");
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates the `json_tree(doc[, path])` table-valued function, recursively traversing
+/// nested JSON objects and arrays in depth-first pre-order (`SQLite` JSON1 semantics).
+#[allow(clippy::too_many_lines)]
+pub fn eval_json_tree(args: &[Value]) -> Result<Vec<Row>, HpqlError> {
+    struct Frame<'a> {
+        key: Value,
+        fullkey: String,
+        path: String,
+        parent: Value,
+        node: &'a JsonValue,
+    }
+
+    if args.is_empty() || args.len() > 2 {
+        return Err(HpqlError::Syntax {
+            offset: 0,
+            message: "json_tree() expects 1 or 2 arguments".to_owned(),
+        });
+    }
+    let Some(doc) = parse_json_input(&args[0])? else {
+        return Ok(Vec::new());
+    };
+    let (root_key, root_fullkey, root_path, target) = if let Some(path_arg) = args.get(1) {
+        let Some(raw_path) = expect_path_str(path_arg)? else {
+            return Ok(Vec::new());
+        };
+        let segs = parse_path(raw_path)?;
+        let Some(found) = lookup_path(doc.as_ref(), &segs) else {
+            return Ok(Vec::new());
+        };
+        let (rkey, parent_path) = match segs.split_last() {
+            Some((PathSeg::Field(k), prefix)) => {
+                (Value::Str(k.clone()), format_path_from_segs(prefix))
+            }
+            Some((PathSeg::Index(i), prefix)) => (
+                Value::I64(i64::try_from(*i).unwrap_or(i64::MAX)),
+                format_path_from_segs(prefix),
+            ),
+            _ => (Value::Null, "$".to_owned()),
+        };
+        (rkey, raw_path.to_owned(), parent_path, found)
+    } else {
+        (Value::Null, "$".to_owned(), "$".to_owned(), doc.as_ref())
+    };
+
+    let mut rows = Vec::new();
+    let mut stack = vec![Frame {
+        key: root_key,
+        fullkey: root_fullkey,
+        path: root_path,
+        parent: Value::Null,
+        node: target,
+    }];
+    let mut next_id: i64 = 0;
+
+    while let Some(frame) = stack.pop() {
+        hpql_core::budget::check_interrupt()?;
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        let val = json_to_hpql_value(frame.node)?;
+        let is_container = frame.node.is_array() || frame.node.is_object();
+        let atom = if is_container {
+            Value::Null
+        } else {
+            if let Value::Str(s) | Value::Json(s) = &val {
+                charge(s.len(), 0)?;
+            }
+            val.clone()
+        };
+        let child_base = frame.fullkey.clone();
+        charge(160 + frame.fullkey.len() + frame.path.len(), 1)?;
+        rows.push(Row {
+            values: vec![
+                frame.key,
+                val,
+                Value::Str(json_type_name(frame.node).to_owned()),
+                atom,
+                Value::I64(id),
+                frame.parent,
+                Value::Str(frame.fullkey),
+                Value::Str(frame.path),
+            ],
+        });
+
+        match frame.node {
+            JsonValue::Array(items) => {
+                stack.reserve(items.len().min(1024));
+                for (idx, elem) in items.iter().enumerate().rev() {
+                    let fullkey = format!("{child_base}[{idx}]");
+                    stack.push(Frame {
+                        key: Value::I64(i64::try_from(idx).unwrap_or(i64::MAX)),
+                        fullkey,
+                        path: child_base.clone(),
+                        parent: Value::I64(id),
+                        node: elem,
+                    });
+                }
+            }
+            JsonValue::Object(map) => {
+                stack.reserve(map.len().min(1024));
+                for (k, elem) in map.iter().rev() {
+                    let fullkey = format_object_fullkey(&child_base, k);
+                    stack.push(Frame {
+                        key: Value::Str(k.clone()),
+                        fullkey,
+                        path: child_base.clone(),
+                        parent: Value::I64(id),
+                        node: elem,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(rows)
+}
+
 fn format_object_fullkey(base: &str, key: &str) -> String {
     let needs_quotes = key.is_empty()
         || key
@@ -275,6 +414,75 @@ fn eval_json(args: &[Value]) -> Result<Value, HpqlError> {
     serialize_json_value(&doc)
 }
 
+/// Zero-allocation `serde` visitor that walks nested arrays and objects through
+/// `serde_json::Deserializer` so `json_valid()` enforces the exact same 128-level
+/// recursion limit as `serde_json::from_str::<JsonValue>()` used by `json_extract()`.
+struct DepthCheckedIgnored;
+
+impl<'de> serde::Deserialize<'de> for DepthCheckedIgnored {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = DepthCheckedIgnored;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                <DepthCheckedIgnored as serde::Deserialize>::deserialize(d)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<DepthCheckedIgnored>()?.is_some() {}
+                Ok(DepthCheckedIgnored)
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, DepthCheckedIgnored>()?
+                    .is_some()
+                {}
+                Ok(DepthCheckedIgnored)
+            }
+        }
+
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
     let [arg] = args else {
         return Err(HpqlError::Syntax {
@@ -291,7 +499,7 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
             {
                 return Ok(Value::I64(1));
             }
-            let valid = serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
+            let valid = serde_json::from_str::<DepthCheckedIgnored>(s).is_ok();
             Ok(Value::I64(i64::from(valid)))
         }
         Value::I32(_) | Value::I64(_) | Value::Bool(_) if super::is_sqlite_mode() => {
@@ -301,7 +509,7 @@ fn eval_json_valid(args: &[Value]) -> Result<Value, HpqlError> {
         Value::Bytes(b) if super::is_sqlite_mode() => {
             charge(b.len(), 1 + b.len() / 64)?;
             let valid = std::str::from_utf8(b)
-                .is_ok_and(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok());
+                .is_ok_and(|s| serde_json::from_str::<DepthCheckedIgnored>(s).is_ok());
             Ok(Value::I64(i64::from(valid)))
         }
         _ => Ok(Value::I64(0)),

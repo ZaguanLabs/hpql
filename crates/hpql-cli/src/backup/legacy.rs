@@ -77,6 +77,7 @@ impl From<OldCatalog> for Catalog {
                         triggers: Vec::new(),
                         check_constraints: Vec::new(),
                         without_rowid: false,
+                        temporary: false,
                     },
                 );
             }

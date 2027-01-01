@@ -12,7 +12,7 @@ pub(crate) use json1::{
     CompiledJsonPath, RowJsonCache, ScopedJsonCacheGuard, compile_json_path, extract_from_parsed,
     hpql_to_json_value, serialize_json_value,
 };
-pub use json1::{JSON_EACH_COLUMNS, eval_json_each};
+pub use json1::{JSON_EACH_COLUMNS, eval_json_each, eval_json_tree};
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -325,10 +325,7 @@ pub(crate) fn coerce_exact_eq_probe(
         };
     }
     match (col_type, &candidate) {
-        (
-            ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64,
-            Value::F64(f),
-        ) => {
+        (ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64, Value::F64(f)) => {
             if !f.is_finite()
                 || f.fract() != 0.0
                 || *f < -9_223_372_036_854_775_808.0
@@ -649,12 +646,25 @@ pub fn eval_expr_with_lookup<R: RowLookup + Copy>(
             })
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            for (cond, result) in branches {
-                if is_truthy(&eval_expr_with_lookup(cond, row, params)?) {
-                    return eval_expr_with_lookup(result, row, params);
+            if let Some(subj_expr) = subject {
+                let subj_val = eval_expr_with_lookup(subj_expr, row, params)?;
+                if !matches!(subj_val, Value::Null) {
+                    for (when_expr, result) in branches {
+                        let when_val = eval_expr_with_lookup(when_expr, row, params)?;
+                        if !matches!(when_val, Value::Null) && values_equal(&subj_val, &when_val) {
+                            return eval_expr_with_lookup(result, row, params);
+                        }
+                    }
+                }
+            } else {
+                for (cond, result) in branches {
+                    if is_truthy(&eval_expr_with_lookup(cond, row, params)?) {
+                        return eval_expr_with_lookup(result, row, params);
+                    }
                 }
             }
             match else_expr {
@@ -666,6 +676,8 @@ pub fn eval_expr_with_lookup<R: RowLookup + Copy>(
         Expr::FuncCall { name, args, .. } => eval_func(name, args, row, params),
         Expr::Exists { .. }
         | Expr::InSubquery { .. }
+        | Expr::TupleCmpSubquery { .. }
+        | Expr::TupleInSubquery { .. }
         | Expr::ScalarSubquery(_)
         | Expr::ExistsSubquery { .. } => Err(HpqlError::Syntax {
             offset: 0,
@@ -801,9 +813,7 @@ where
             saw_null = true;
         } else {
             let item_nocase = nocase || expr_collation(item).unwrap_or(false);
-            let eq = if item_nocase
-                && matches!(lhs, Value::Str(_))
-                && matches!(rhs, Value::Str(_))
+            let eq = if item_nocase && matches!(lhs, Value::Str(_)) && matches!(rhs, Value::Str(_))
             {
                 values_equal_nocase(lhs, &rhs)?
             } else {
@@ -829,7 +839,7 @@ pub(crate) fn expr_collation(expr: &Expr) -> Option<bool> {
 }
 
 pub(crate) fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlError> {
-    if let (Value::Str(a), Value::Str(b)) = (l, r) {
+    if let (Value::Str(a) | Value::Json(a), Value::Str(b) | Value::Json(b)) = (l, r) {
         charge(a.len() + b.len(), 1)?;
         if is_sqlite_mode() {
             return Ok(a.eq_ignore_ascii_case(b));
@@ -840,7 +850,7 @@ pub(crate) fn values_equal_nocase(l: &Value, r: &Value) -> Result<bool, HpqlErro
 }
 
 fn sql_compare_nocase(l: &Value, r: &Value) -> Result<Option<Ordering>, HpqlError> {
-    if let (Value::Str(a), Value::Str(b)) = (l, r) {
+    if let (Value::Str(a) | Value::Json(a), Value::Str(b) | Value::Json(b)) = (l, r) {
         charge(a.len() + b.len(), 1)?;
         if is_sqlite_mode() {
             return Ok(Some(
@@ -1015,11 +1025,13 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             Some(Ordering::Greater | Ordering::Equal)
         ))),
         BinOp::Contains => match (l, r) {
-            (Value::Str(hay), Value::Str(needle)) => Ok(Value::Bool(hay.contains(needle.as_str()))),
+            (Value::Str(hay) | Value::Json(hay), Value::Str(needle) | Value::Json(needle)) => {
+                Ok(Value::Bool(hay.contains(needle.as_str())))
+            }
             _ => Ok(Value::Bool(false)),
         },
         BinOp::StartsWith => match (l, r) {
-            (Value::Str(hay), Value::Str(prefix)) => {
+            (Value::Str(hay) | Value::Json(hay), Value::Str(prefix) | Value::Json(prefix)) => {
                 Ok(Value::Bool(hay.starts_with(prefix.as_str())))
             }
             _ => Ok(Value::Bool(false)),
@@ -1035,7 +1047,7 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
                 )?))
             } else {
                 match (l, r) {
-                    (Value::Str(hay), Value::Str(pat)) => {
+                    (Value::Str(hay) | Value::Json(hay), Value::Str(pat) | Value::Json(pat)) => {
                         Ok(Value::Bool(checked_like(hay, pat, false)?))
                     }
                     _ => Ok(Value::Bool(false)),
@@ -1043,7 +1055,9 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
             }
         }
         BinOp::ILike => match (l, r) {
-            (Value::Str(hay), Value::Str(pat)) => Ok(Value::Bool(checked_like(hay, pat, true)?)),
+            (Value::Str(hay) | Value::Json(hay), Value::Str(pat) | Value::Json(pat)) => {
+                Ok(Value::Bool(checked_like(hay, pat, true)?))
+            }
             _ => Ok(Value::Bool(false)),
         },
         BinOp::Glob => {
@@ -1053,7 +1067,7 @@ pub(crate) fn eval_binary_values(l: &Value, op: BinOp, r: &Value) -> Result<Valu
                 Ok(Value::Bool(strings::checked_glob(&hay, &pat)?))
             } else {
                 match (l, r) {
-                    (Value::Str(hay), Value::Str(pat)) => {
+                    (Value::Str(hay) | Value::Json(hay), Value::Str(pat) | Value::Json(pat)) => {
                         Ok(Value::Bool(strings::checked_glob(hay, pat)?))
                     }
                     _ => Ok(Value::Bool(false)),
@@ -1322,7 +1336,7 @@ fn eval_concat<R: RowLookup + Copy>(
             strings::value_to_text(&val)?
         } else {
             match val {
-                Value::Str(s) => s,
+                Value::Str(s) | Value::Json(s) => s,
                 Value::Bool(v) => u8::from(v).to_string(),
                 Value::I32(v) => v.to_string(),
                 Value::I64(v) => v.to_string(),
@@ -1650,7 +1664,7 @@ fn eval_func<R: RowLookup + Copy>(
             })?;
             match eval_expr_with_lookup(arg, row, params)? {
                 Value::Null => Ok(Value::Null),
-                Value::Str(mut s) => {
+                Value::Str(mut s) | Value::Json(mut s) => {
                     charge(s.len().saturating_mul(3), 1)?;
                     if s.is_ascii() {
                         if op == "lower" {
@@ -1691,7 +1705,7 @@ fn eval_func<R: RowLookup + Copy>(
             let input = eval_expr_with_lookup(arg, row, params)?;
             let bytes = match &input {
                 Value::Null => return Ok(Value::Null),
-                Value::Str(s) => s.as_bytes(),
+                Value::Str(s) | Value::Json(s) => s.as_bytes(),
                 Value::Bytes(b) => b.as_slice(),
                 _ => {
                     return Err(HpqlError::TypeMismatch {
@@ -1852,10 +1866,7 @@ fn eval_scalar_min_max<R: RowLookup + Copy>(
     row: R,
     params: &Params,
 ) -> Result<Value, HpqlError> {
-    let nocase = args
-        .iter()
-        .find_map(expr_collation)
-        .unwrap_or(false);
+    let nocase = args.iter().find_map(expr_collation).unwrap_or(false);
     let mut best: Option<Value> = None;
     for arg in args {
         let v = eval_expr_with_lookup(arg, row, params)?;
@@ -2037,7 +2048,11 @@ fn checked_like_mode(text: &str, pattern: &str, mode: LikeCase) -> Result<bool, 
         return Ok(pi == pb.len());
     }
     charge(
-        (text.len() + pattern.len()).saturating_mul(if mode == LikeCase::Sensitive { 4 } else { 8 }),
+        (text.len() + pattern.len()).saturating_mul(if mode == LikeCase::Sensitive {
+            4
+        } else {
+            8
+        }),
         0,
     )?;
     let t: Vec<char> = match mode {
@@ -2747,7 +2762,7 @@ pub fn encode_key_value_into(val: &Value, out: &mut Vec<u8>) {
             let bits = u32::from_be_bytes(days.to_be_bytes()) ^ 0x8000_0000;
             out.extend_from_slice(&bits.to_be_bytes());
         }
-        Value::Str(s) => {
+        Value::Str(s) | Value::Json(s) => {
             out.push(0x06);
             out.extend_from_slice(s.as_bytes());
         }
@@ -2876,7 +2891,7 @@ pub(crate) fn encode_index_component(val: &Value, order: hpql_core::SortOrder, o
             push_escaped_bytes(&bits.to_be_bytes(), out);
             out.extend_from_slice(&[0x00, 0x00]);
         }
-        Value::Str(s) => {
+        Value::Str(s) | Value::Json(s) => {
             let bytes = s.as_bytes();
             out.reserve(bytes.len() + 3);
             out.push(0x06);

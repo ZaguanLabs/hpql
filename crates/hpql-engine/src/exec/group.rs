@@ -671,11 +671,16 @@ impl Engine {
                     ..
                 } => "group_concat".into(),
                 SelectItem::Expr {
+                    expr: Expr::OrderedAgg(oa),
+                    ..
+                } => oa.name.to_ascii_lowercase(),
+                SelectItem::Expr {
                     expr: Expr::FilteredAgg { agg, .. },
                     ..
                 } => match agg.as_ref() {
                     Expr::FuncCall { name, .. } => name.to_ascii_lowercase(),
                     Expr::GroupConcat(_) => "group_concat".into(),
+                    Expr::OrderedAgg(oa) => oa.name.to_ascii_lowercase(),
                     _ => format!("col_{idx}"),
                 },
                 _ => format!("col_{idx}"),
@@ -731,9 +736,7 @@ impl Engine {
                     let take = match &best_val {
                         None => true,
                         Some(curr) => {
-                            let ord = if nocase
-                                && let (Value::Str(a), Value::Str(b)) = (&v, curr)
-                            {
+                            let ord = if nocase && let (Value::Str(a), Value::Str(b)) = (&v, curr) {
                                 a.as_bytes()
                                     .iter()
                                     .map(u8::to_ascii_lowercase)

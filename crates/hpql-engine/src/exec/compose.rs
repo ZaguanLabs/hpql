@@ -75,12 +75,14 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
         }
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_window),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, r)| expr_has_window(c) || expr_has_window(r))
+            subject.as_deref().is_some_and(expr_has_window)
+                || branches
+                    .iter()
+                    .any(|(c, r)| expr_has_window(c) || expr_has_window(r))
                 || else_expr.as_deref().is_some_and(expr_has_window)
         }
         _ => false,
@@ -297,9 +299,14 @@ fn collect_and_rewrite_expr<'a>(
             })
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            let new_subject = subject
+                .as_deref()
+                .map(|s| collect_and_rewrite_expr(s, None, plans).map(Box::new))
+                .transpose()?;
             let mut new_branches = Vec::with_capacity(branches.len());
             for (c, r) in branches {
                 new_branches.push((
@@ -312,6 +319,7 @@ fn collect_and_rewrite_expr<'a>(
                 .map(|e| collect_and_rewrite_expr(e, None, plans).map(Box::new))
                 .transpose()?;
             Ok(Expr::Case {
+                subject: new_subject,
                 branches: new_branches,
                 else_expr: new_else,
             })
@@ -1331,6 +1339,11 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
         Expr::InSubquery { expr, subquery, .. } => {
             expr_references_table(expr, name) || query_references_table(subquery, name)
         }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter().any(|e| expr_references_table(e, name))
+                || query_references_table(subquery, name)
+        }
         Expr::ScalarSubquery(q) | Expr::ExistsSubquery { subquery: q, .. } => {
             query_references_table(q, name)
         }
@@ -1356,17 +1369,22 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
                     .any(|o| expr_references_table(&o.expr, name))
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, r)| expr_references_table(c, name) || expr_references_table(r, name))
+            subject
+                .as_deref()
+                .is_some_and(|s| expr_references_table(s, name))
+                || branches
+                    .iter()
+                    .any(|(c, r)| expr_references_table(c, name) || expr_references_table(r, name))
                 || else_expr
                     .as_deref()
                     .is_some_and(|e| expr_references_table(e, name))
         }
         Expr::GroupConcat(gc) => gc.expressions().any(|e| expr_references_table(e, name)),
+        Expr::OrderedAgg(oa) => oa.expressions().any(|e| expr_references_table(e, name)),
         Expr::FilteredAgg { agg, filter } => {
             expr_references_table(agg, name) || expr_references_table(filter, name)
         }
@@ -3060,10 +3078,16 @@ impl Engine {
                 changed
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
                 let mut changed = false;
+                if let Some(s) = subject {
+                    changed |= self.inline_cte_in_expr_subqueries(
+                        session, s, cte_name, cte_query, col_map, outer_row,
+                    );
+                }
                 for (c, v) in branches {
                     changed |= self.inline_cte_in_expr_subqueries(
                         session, c, cte_name, cte_query, col_map, outer_row,
@@ -3099,6 +3123,23 @@ impl Engine {
                     session, subquery, cte_name, cte_query, col_map, outer_row,
                 );
                 a || b
+            }
+            Expr::TupleCmpSubquery { lhs, subquery, .. }
+            | Expr::TupleInSubquery { lhs, subquery, .. } => {
+                let mut changed = false;
+                for e in lhs {
+                    if self.inline_cte_in_expr_subqueries(
+                        session, e, cte_name, cte_query, col_map, outer_row,
+                    ) {
+                        changed = true;
+                    }
+                }
+                if self.inline_cte_in_query_tree(
+                    session, subquery, cte_name, cte_query, col_map, outer_row,
+                ) {
+                    changed = true;
+                }
+                changed
             }
             _ => false,
         }
@@ -3714,12 +3755,14 @@ fn expr_has_nondeterministic(expr: &Expr) -> bool {
             expr_has_nondeterministic(expr) || list.iter().any(expr_has_nondeterministic)
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_nondeterministic(c) || expr_has_nondeterministic(v))
+            subject.as_deref().is_some_and(expr_has_nondeterministic)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_nondeterministic(c) || expr_has_nondeterministic(v))
                 || else_expr.as_deref().is_some_and(expr_has_nondeterministic)
         }
         _ => false,
@@ -3785,13 +3828,19 @@ fn count_expr_table_refs(expr: &Expr, target: &str) -> usize {
         }
         Expr::FuncCall { args, .. } => args.iter().map(|a| count_expr_table_refs(a, target)).sum(),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .map(|(c, v)| count_expr_table_refs(c, target) + count_expr_table_refs(v, target))
-                .sum::<usize>()
+            subject
+                .as_deref()
+                .map_or(0, |s| count_expr_table_refs(s, target))
+                + branches
+                    .iter()
+                    .map(|(c, v)| {
+                        count_expr_table_refs(c, target) + count_expr_table_refs(v, target)
+                    })
+                    .sum::<usize>()
                 + else_expr
                     .as_deref()
                     .map_or(0, |e| count_expr_table_refs(e, target))
@@ -3804,6 +3853,13 @@ fn count_expr_table_refs(expr: &Expr, target: &str) -> usize {
         }
         Expr::InSubquery { expr, subquery, .. } => {
             count_expr_table_refs(expr, target) + count_query_table_refs(subquery, target)
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter()
+                .map(|e| count_expr_table_refs(e, target))
+                .sum::<usize>()
+                + count_query_table_refs(subquery, target)
         }
         _ => 0,
     }
@@ -3844,9 +3900,13 @@ fn qualify_unqualified_table_cols(
             }
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                qualify_unqualified_table_cols(s, tbl, base_qual, in_subquery);
+            }
             for (c, v) in branches {
                 qualify_unqualified_table_cols(c, tbl, base_qual, in_subquery);
                 qualify_unqualified_table_cols(v, tbl, base_qual, in_subquery);
@@ -3906,9 +3966,13 @@ fn collect_referenced_qualifiers_in_expr(expr: &Expr, out: &mut HashSet<String>)
             }
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                collect_referenced_qualifiers_in_expr(s, out);
+            }
             for (c, v) in branches {
                 collect_referenced_qualifiers_in_expr(c, out);
                 collect_referenced_qualifiers_in_expr(v, out);
@@ -3922,6 +3986,11 @@ fn collect_referenced_qualifiers_in_expr(expr: &Expr, out: &mut HashSet<String>)
             collect_referenced_qualifiers_in_expr(&gc.separator, out);
             for o in &gc.order_by {
                 collect_referenced_qualifiers_in_expr(&o.expr, out);
+            }
+        }
+        Expr::OrderedAgg(oa) => {
+            for e in oa.expressions() {
+                collect_referenced_qualifiers_in_expr(e, out);
             }
         }
         Expr::FilteredAgg { agg, filter } => {
@@ -3942,6 +4011,13 @@ fn collect_referenced_qualifiers_in_expr(expr: &Expr, out: &mut HashSet<String>)
         }
         Expr::InSubquery { expr, subquery, .. } => {
             collect_referenced_qualifiers_in_expr(expr, out);
+            collect_referenced_qualifiers_in_query(subquery, out);
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            for e in lhs {
+                collect_referenced_qualifiers_in_expr(e, out);
+            }
             collect_referenced_qualifiers_in_query(subquery, out);
         }
         _ => {}
@@ -4111,9 +4187,13 @@ fn rename_qualifier_in_expr(expr: &mut Expr, old_qual: &str, old_unaliased: &str
             }
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                rename_qualifier_in_expr(s, old_qual, old_unaliased, new_qual);
+            }
             for (c, v) in branches {
                 rename_qualifier_in_expr(c, old_qual, old_unaliased, new_qual);
                 rename_qualifier_in_expr(v, old_qual, old_unaliased, new_qual);
@@ -4126,6 +4206,14 @@ fn rename_qualifier_in_expr(expr: &mut Expr, old_qual: &str, old_unaliased: &str
             rename_qualifier_in_expr(&mut gc.value, old_qual, old_unaliased, new_qual);
             rename_qualifier_in_expr(&mut gc.separator, old_qual, old_unaliased, new_qual);
             for o in &mut gc.order_by {
+                rename_qualifier_in_expr(&mut o.expr, old_qual, old_unaliased, new_qual);
+            }
+        }
+        Expr::OrderedAgg(oa) => {
+            for a in &mut oa.args {
+                rename_qualifier_in_expr(a, old_qual, old_unaliased, new_qual);
+            }
+            for o in &mut oa.order_by {
                 rename_qualifier_in_expr(&mut o.expr, old_qual, old_unaliased, new_qual);
             }
         }
@@ -4147,6 +4235,13 @@ fn rename_qualifier_in_expr(expr: &mut Expr, old_qual: &str, old_unaliased: &str
         }
         Expr::InSubquery { expr, subquery, .. } => {
             rename_qualifier_in_expr(expr, old_qual, old_unaliased, new_qual);
+            rename_qualifier_in_subquery(subquery, old_qual, old_unaliased, new_qual);
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            for e in lhs {
+                rename_qualifier_in_expr(e, old_qual, old_unaliased, new_qual);
+            }
             rename_qualifier_in_subquery(subquery, old_qual, old_unaliased, new_qual);
         }
         _ => {}
@@ -4364,6 +4459,7 @@ impl Engine {
             Expr::Case {
                 branches,
                 else_expr,
+                ..
             } => {
                 branches.iter().all(|(_, res)| {
                     self.probe_is_guaranteed_text_or_null(
@@ -4644,10 +4740,20 @@ fn expr_references_join(
             )
         }),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().any(|(c, v)| {
+            subject.as_deref().is_some_and(|s| {
+                expr_references_join(
+                    s,
+                    right_prefix,
+                    right_table,
+                    right_tbl,
+                    base_tbl,
+                    outer_shadowed,
+                )
+            }) || branches.iter().any(|(c, v)| {
                 expr_references_join(
                     c,
                     right_prefix,
@@ -4700,6 +4806,16 @@ fn expr_references_join(
                 )
             })
         }
+        Expr::OrderedAgg(oa) => oa.expressions().any(|e| {
+            expr_references_join(
+                e,
+                right_prefix,
+                right_table,
+                right_tbl,
+                base_tbl,
+                outer_shadowed,
+            )
+        }),
         Expr::FilteredAgg { agg, filter } => {
             expr_references_join(
                 agg,
@@ -4757,6 +4873,19 @@ fn expr_references_join(
                 base_tbl,
                 outer_shadowed,
             ) || subquery_references_join(subquery, right_prefix, right_table, right_tbl, base_tbl)
+        }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter().any(|e| {
+                expr_references_join(
+                    e,
+                    right_prefix,
+                    right_table,
+                    right_tbl,
+                    base_tbl,
+                    outer_shadowed,
+                )
+            }) || subquery_references_join(subquery, right_prefix, right_table, right_tbl, base_tbl)
         }
         Expr::Exists { .. } => true,
         _ => false,
@@ -5121,14 +5250,20 @@ fn expr_has_unqualified_in_map(expr: &Expr, col_map: &[(String, Expr)]) -> bool 
         }
         Expr::FuncCall { args, .. } => args.iter().any(|a| expr_has_unqualified_in_map(a, col_map)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().any(|(c, v)| {
-                expr_has_unqualified_in_map(c, col_map) || expr_has_unqualified_in_map(v, col_map)
-            }) || else_expr
+            subject
                 .as_deref()
-                .is_some_and(|e| expr_has_unqualified_in_map(e, col_map))
+                .is_some_and(|s| expr_has_unqualified_in_map(s, col_map))
+                || branches.iter().any(|(c, v)| {
+                    expr_has_unqualified_in_map(c, col_map)
+                        || expr_has_unqualified_in_map(v, col_map)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_unqualified_in_map(e, col_map))
         }
         Expr::FilteredAgg { agg, filter } => {
             expr_has_unqualified_in_map(agg, col_map)
@@ -5176,9 +5311,13 @@ fn expr_ast_stats_capped(root: &Expr, cap_nodes: usize, cap_depth: usize) -> (us
                 }
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                if let Some(s) = subject {
+                    stack.push((s, d + 1));
+                }
                 for (w, t) in branches {
                     stack.push((w, d + 1));
                     stack.push((t, d + 1));
@@ -5198,6 +5337,11 @@ fn expr_ast_stats_capped(root: &Expr, cap_nodes: usize, cap_depth: usize) -> (us
             }
             Expr::GroupConcat(gc) => {
                 for ge in gc.expressions() {
+                    stack.push((ge, d + 1));
+                }
+            }
+            Expr::OrderedAgg(oa) => {
+                for ge in oa.expressions() {
                     stack.push((ge, d + 1));
                 }
             }
@@ -5269,10 +5413,14 @@ fn check_substituted_expr_budget(
                 }
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
                 *total_nodes = total_nodes.saturating_add(1);
+                if let Some(s) = subject {
+                    stack.push((s, d + 1));
+                }
                 for (w, t) in branches {
                     stack.push((w, d + 1));
                     stack.push((t, d + 1));
@@ -5294,6 +5442,12 @@ fn check_substituted_expr_budget(
             Expr::GroupConcat(gc) => {
                 *total_nodes = total_nodes.saturating_add(1);
                 for ge in gc.expressions() {
+                    stack.push((ge, d + 1));
+                }
+            }
+            Expr::OrderedAgg(oa) => {
+                *total_nodes = total_nodes.saturating_add(1);
+                for ge in oa.expressions() {
                     stack.push((ge, d + 1));
                 }
             }
@@ -5536,9 +5690,20 @@ fn substitute_cte_expr(
                 .collect(),
         },
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => Expr::Case {
+            subject: subject.as_deref().map(|s| {
+                Box::new(substitute_cte_expr(
+                    s,
+                    consumer_qual,
+                    consumer_unaliased,
+                    col_map,
+                    shadowed_unqual,
+                    in_subquery,
+                ))
+            }),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
@@ -5607,6 +5772,40 @@ fn substitute_cte_expr(
                 shadowed_unqual,
                 in_subquery,
             ),
+        })),
+        Expr::OrderedAgg(oa) => Expr::OrderedAgg(Box::new(hpql_lang::ast::OrderedAgg {
+            name: oa.name.clone(),
+            distinct: oa.distinct,
+            args: oa
+                .args
+                .iter()
+                .map(|a| {
+                    substitute_cte_expr(
+                        a,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    )
+                })
+                .collect(),
+            order_by: oa
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_cte_expr(
+                        &o.expr,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    ),
+                    order: o.order,
+                    nulls: o.nulls,
+                })
+                .collect(),
         })),
         Expr::FilteredAgg { agg, filter } => Expr::FilteredAgg {
             agg: Box::new(substitute_cte_expr(
@@ -5697,6 +5896,54 @@ fn substitute_cte_expr(
                 shadowed_unqual,
                 in_subquery,
             )),
+            subquery: Box::new(substitute_cte_in_subquery(
+                subquery,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+            )),
+            negated: *negated,
+        },
+        Expr::TupleCmpSubquery { lhs, op, subquery } => Expr::TupleCmpSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| {
+                    substitute_cte_expr(
+                        e,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    )
+                })
+                .collect(),
+            op: *op,
+            subquery: Box::new(substitute_cte_in_subquery(
+                subquery,
+                consumer_qual,
+                consumer_unaliased,
+                col_map,
+            )),
+        },
+        Expr::TupleInSubquery {
+            lhs,
+            subquery,
+            negated,
+        } => Expr::TupleInSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| {
+                    substitute_cte_expr(
+                        e,
+                        consumer_qual,
+                        consumer_unaliased,
+                        col_map,
+                        shadowed_unqual,
+                        in_subquery,
+                    )
+                })
+                .collect(),
             subquery: Box::new(substitute_cte_in_subquery(
                 subquery,
                 consumer_qual,

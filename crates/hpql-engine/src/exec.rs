@@ -123,6 +123,9 @@ pub struct Session {
     /// Last inserted integer primary key / rowid in this session (backing `SQLite`'s
     /// `last_insert_rowid()`).
     pub last_insert_rowid: Option<i64>,
+    /// Set to `true` whenever a top-level DML statement (`PUT`/`UPDATE`/`DELETE`) updates
+    /// `last_changes`/`total_changes`/`last_insert_rowid` on this session.
+    pub dml_recorded: bool,
     /// When `true`, `AUTO_INCREMENT` sequences follow `SQLite`'s transactional `sqlite_sequence`
     /// semantics (rolling back on `ROLLBACK` and `ROLLBACK TO SAVEPOINT`).
     pub sqlite_mode: bool,
@@ -151,6 +154,7 @@ impl Default for Session {
             last_changes: 0,
             total_changes: 0,
             last_insert_rowid: None,
+            dml_recorded: false,
             sqlite_mode: false,
             recursive_triggers: true,
             foreign_keys: true,
@@ -748,6 +752,83 @@ impl ResolvedPositionalIndex {
     }
 }
 
+#[derive(Clone)]
+struct ResolvedGeneratedCol {
+    col_idx: usize,
+    expr: Arc<Expr>,
+}
+
+#[derive(Clone, Copy)]
+struct PositionalSliceLookup<'a> {
+    tbl: &'a TableDef,
+    row: &'a [Value],
+}
+
+impl crate::eval::RowLookup for PositionalSliceLookup<'_> {
+    #[inline]
+    fn resolve_col(&self, col: &ColRef) -> Value {
+        if let Some(pos) = self.tbl.columns.iter().position(|c| c.name == col.name) {
+            return self.row.get(pos).cloned().unwrap_or(Value::Null);
+        }
+        if hpql_core::is_rowid_alias(&col.name)
+            && let Some(rid) = self.tbl.rowid_column_name()
+            && let Some(pos) = self.tbl.columns.iter().position(|c| c.name == rid)
+        {
+            return self.row.get(pos).cloned().unwrap_or(Value::Null);
+        }
+        Value::Null
+    }
+}
+
+fn resolve_generated_plan(tbl: &TableDef) -> Result<Vec<ResolvedGeneratedCol>, HpqlError> {
+    if !tbl.has_generated_columns() {
+        return Ok(Vec::new());
+    }
+    let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut parsed: HashMap<usize, Arc<Expr>> = HashMap::new();
+    for (idx, col) in tbl.columns.iter().enumerate() {
+        if let Some(gen_def) = &col.generated {
+            let expr = cached_partial_where_expr(&gen_def.expr_sql)?;
+            let mut refs = Vec::new();
+            validate_deterministic_row_expr(
+                tbl,
+                &expr,
+                &format!("generated column `{}`", col.name),
+                &mut refs,
+            )?;
+            deps.insert(idx, refs);
+            parsed.insert(idx, expr);
+        }
+    }
+    let order = generated_topo_order_from_deps(tbl, &deps)?;
+    let mut plan = Vec::with_capacity(order.len());
+    for col_idx in order {
+        plan.push(ResolvedGeneratedCol {
+            col_idx,
+            expr: Arc::clone(&parsed[&col_idx]),
+        });
+    }
+    Ok(plan)
+}
+
+fn eval_generated_positional(
+    tbl: &TableDef,
+    plan: &[ResolvedGeneratedCol],
+    vals: &mut [Value],
+) -> Result<(), HpqlError> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let empty_params = Params::new();
+    for g in plan {
+        let lookup = PositionalSliceLookup { tbl, row: vals };
+        let val = crate::eval::eval_expr_with_lookup(&g.expr, lookup, &empty_params)?;
+        let col = &tbl.columns[g.col_idx];
+        vals[g.col_idx] = coerce_value(val, &col.col_type, col.nullable, &col.name)?;
+    }
+    Ok(())
+}
+
 struct StreamingTableBuffer {
     table_name: String,
     tbl: Arc<TableDef>,
@@ -756,6 +837,7 @@ struct StreamingTableBuffer {
     data_table: String,
     resolved_indexes: Arc<[ResolvedPositionalIndex]>,
     resolved_fts: Arc<[fts::ResolvedFulltextIndex]>,
+    resolved_generated: Arc<[ResolvedGeneratedCol]>,
     data_pairs: FlatKvTable,
     idx_pairs: Vec<FlatKvTable>,
     fts_pairs: Vec<FlatKvTable>,
@@ -921,13 +1003,19 @@ impl StreamingBulkBatch {
         } else {
             fts::resolve_fulltext_indexes(db, &tbl)?
         };
-        let has_expr_eval = resolved_indexes.iter().any(|idx| {
-            idx.where_preds.is_some()
-                || idx
-                    .keys
-                    .iter()
-                    .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
-        });
+        let resolved_generated = if use_fallback {
+            Vec::new()
+        } else {
+            resolve_generated_plan(&tbl)?
+        };
+        let has_expr_eval = !resolved_generated.is_empty()
+            || resolved_indexes.iter().any(|idx| {
+                idx.where_preds.is_some()
+                    || idx
+                        .keys
+                        .iter()
+                        .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
+            });
         let idx_pairs = resolved_indexes
             .iter()
             .map(|_| FlatKvTable::new())
@@ -946,6 +1034,7 @@ impl StreamingBulkBatch {
             data_table,
             resolved_indexes: resolved_indexes.into(),
             resolved_fts: resolved_fts.into(),
+            resolved_generated: resolved_generated.into(),
             data_pairs: FlatKvTable::new(),
             idx_pairs,
             fts_pairs,
@@ -994,6 +1083,7 @@ impl StreamingBulkBatch {
         let _json_guard = tb
             .has_expr_eval
             .then(crate::eval::ScopedJsonCacheGuard::enter);
+        eval_generated_positional(&tb.tbl, &tb.resolved_generated, &mut vals)?;
 
         for (idx_pos, idx) in tb.resolved_indexes.iter().enumerate() {
             if let Some(preds) = &idx.where_preds
@@ -1121,12 +1211,14 @@ impl StreamingBulkBatch {
         let pk_arc = Arc::clone(&tb.pk_indices);
         let idx_arc = Arc::clone(&tb.resolved_indexes);
         let fts_arc = Arc::clone(&tb.resolved_fts);
+        let gen_arc = Arc::clone(&tb.resolved_generated);
         let part_results = hpql_storage::work_pool::map_parallel(chunks, move |chunk| {
             Engine::encode_sorted_chunk_static(
                 &tbl_arc,
                 &pk_arc,
                 &idx_arc,
                 &fts_arc,
+                &gen_arc,
                 chunk,
                 prevalidated_non_auto,
             )
@@ -1226,7 +1318,7 @@ impl StreamingBulkBatch {
             Engine::normalize_positional_row(tbl, vals)?;
             // Validate non-auto columns up front so malformed batches never burn sequence IDs.
             for (ci, col) in tbl.columns.iter().enumerate() {
-                if ci == auto_col_idx {
+                if ci == auto_col_idx || col.is_generated() {
                     continue;
                 }
                 let v = &vals[ci];
@@ -1390,7 +1482,15 @@ impl Engine {
     /// Opens an [`Engine`] backed by `storage`, loading catalog metadata and rebuilding vector indexes.
     pub fn open(storage: Arc<dyn StorageEngine>) -> Result<Self, HpqlError> {
         let read_only = storage.is_read_only();
-        let catalog = Catalog::load(storage.as_ref())?;
+        if !read_only {
+            let _ = Self::drop_temporary_tables_on_storage(storage.as_ref())?;
+        }
+        let mut catalog = Catalog::load(storage.as_ref())?;
+        if read_only {
+            for db_meta in catalog.databases.values_mut() {
+                db_meta.tables.retain(|_, t| !t.temporary);
+            }
+        }
         catalog.validate_open(read_only)?;
         let generation = Catalog::load_schema_generation(storage.as_ref())?;
         let needs_index_migration =
@@ -3325,6 +3425,7 @@ impl Engine {
             if let Some(id) = *last_insert_id {
                 session.last_insert_rowid = Some(id);
             }
+            session.dml_recorded = true;
             crate::eval::update_session_dml_state(
                 session.last_changes,
                 session.last_insert_rowid.unwrap_or(0),
@@ -3332,6 +3433,583 @@ impl Engine {
                 session.sqlite_mode,
             );
         }
+    }
+
+    /// Fast streaming execution for `GET fts_match(vtab, query[, lim]) [AS s] JOIN tbl [AS m]
+    /// ON m.<indexed_col> = s.<pk/rowid> [WHERE ...] [ORDER BY rank] [LIMIT n] SELECT ...`:
+    /// avoids materializing all FTS hits and avoids falling back to a full scan of `tbl` when
+    /// FTS hits exceed `MAX_PROBES` (e.g. SQLite-compat FTS5 `JOIN ... ON m.rowid = s.rowid`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn try_exec_fts_match_join_fast(
+        &self,
+        session: &Session,
+        tf: &hpql_lang::ast::TableFunc,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        ctes: &CteEnv,
+    ) -> Result<Option<QueryResult>, HpqlError> {
+        if outer_row.is_some()
+            || q.joins.len() != 1
+            || !q.group_by.is_empty()
+            || q.having.is_some()
+            || q.distinct
+            || !q.set_ops.is_empty()
+            || q.for_update
+            || has_aggregates(&q.select)
+            || has_window_functions(&q.select)
+            || q.filter.as_ref().is_some_and(expr_has_subquery)
+            || q.order_by.iter().any(|o| expr_has_subquery(&o.expr))
+            || q.select.iter().any(|item| {
+                matches!(item, SelectItem::Nested(_))
+                    || matches!(item, SelectItem::Expr { expr, .. } if expr_has_subquery(expr))
+            })
+        {
+            return Ok(None);
+        }
+        let join = &q.joins[0];
+        if !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
+            || join.subquery.is_some()
+            || join.table_func.is_some()
+            || join.index_hint.is_some()
+            || !join.using_cols.is_empty()
+            || ctes.contains_key(&join.table)
+            || sys_tables::is_virtual_system_table(&join.table)
+            || expr_has_subquery(&join.on)
+        {
+            return Ok(None);
+        }
+        let fts_qual = q.alias.as_deref().unwrap_or(&q.table);
+        let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+        let right_table_match = if join.alias.is_some() {
+            ""
+        } else {
+            &join.table
+        };
+
+        // Allow empty ORDER BY or natural BM25 rank order (`ORDER BY rank ASC`).
+        if !q.order_by.is_empty() {
+            let [ord] = q.order_by.as_slice() else {
+                return Ok(None);
+            };
+            if ord.order != SortOrder::Asc || ord.has_non_default_nulls() {
+                return Ok(None);
+            }
+            let is_rank = matches!(
+                &ord.expr,
+                Expr::Col(c)
+                    if c.name.eq_ignore_ascii_case("rank")
+                        && c.qualifier.as_deref().is_none_or(|cq| cq == fts_qual || cq == q.table)
+            );
+            if !is_rank {
+                return Ok(None);
+            }
+        }
+
+        if tf.args.len() < 2 || tf.args.len() > 3 {
+            return Ok(None);
+        }
+        let Value::Str(fts_table_name) = eval_expr(&tf.args[0], None, params)? else {
+            return Ok(None);
+        };
+        let query_str = match eval_expr(&tf.args[1], None, params)? {
+            Value::Str(s) => s,
+            Value::Null => String::new(),
+            _ => return Ok(None),
+        };
+        let fts_arg_limit = if let Some(lim_expr) = tf.args.get(2) {
+            match eval_expr(lim_expr, None, params)? {
+                Value::I64(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                Value::I32(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                Value::I64(_) | Value::I32(_) | Value::Null => usize::MAX,
+                _ => return Ok(None),
+            }
+        } else {
+            usize::MAX
+        };
+
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            &fts_table_name,
+            Privilege::Read,
+        )?;
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            &join.table,
+            Privilege::Read,
+        )?;
+        let fts_tbl = self.session_table(session, &session.database, &fts_table_name)?;
+        let Some(fidx) = fts_tbl.fulltext_indexes.first() else {
+            return Ok(None);
+        };
+        let fts_pk_col = Self::pk_col(&fts_tbl)?;
+        let right_tbl = self.session_table(session, &session.database, &join.table)?;
+        if right_tbl.ttl_column.is_some()
+            || right_tbl.has_virtual_generated_columns()
+            || right_tbl.is_composite_pk()
+        {
+            return Ok(None);
+        }
+
+        // Find an equijoin linking FTS rowid/PK to an indexed column on `right_tbl`.
+        let mut eqs = Vec::new();
+        collect_all_equijoin_cols(&join.on, right_prefix, right_table_match, &mut eqs);
+        if join.kind == JoinKind::Inner
+            && let Some(wf) = &q.filter
+        {
+            collect_all_equijoin_cols(wf, right_prefix, right_table_match, &mut eqs);
+        }
+        let chosen_eq = eqs.into_iter().find_map(|(lc, rc)| {
+            let l_is_fts_pk = lc
+                .qualifier
+                .as_deref()
+                .is_none_or(|lq| lq == fts_qual || lq == q.table || lq == fts_table_name)
+                && (lc.name == fts_pk_col.name || hpql_core::is_rowid_alias(&lc.name));
+            if !l_is_fts_pk {
+                return None;
+            }
+            let probe = join::resolve_probe_index(&right_tbl, &rc.name)?;
+            if matches!(probe.access, join::Lookup::CompositePkPrefix) {
+                return None;
+            }
+            Some((lc, rc, probe))
+        });
+        let Some((_lcol, _rcol, probe)) = chosen_eq else {
+            return Ok(None);
+        };
+
+        // Check if query references any non-PK/non-rank FTS columns (e.g. `s.body` or `*`).
+        let has_star = q
+            .select
+            .iter()
+            .any(|i| matches!(i, SelectItem::Star | SelectItem::TableStar(_)));
+        let fts_needs_all_cols = if has_star {
+            true
+        } else {
+            let mut non_pk = false;
+            let mut check_fts_col = |expr: &Expr| {
+                let mut stack = vec![expr];
+                while let Some(e) = stack.pop() {
+                    match e {
+                        Expr::Col(c) => {
+                            let matches_fts = c.qualifier.as_deref().is_some_and(|cq| {
+                                cq == fts_qual || cq == q.table || cq == fts_table_name
+                            });
+                            let is_pk_or_rank = c.name == fts_pk_col.name
+                                || hpql_core::is_rowid_alias(&c.name)
+                                || c.name.eq_ignore_ascii_case("rank");
+                            if !is_pk_or_rank
+                                && (matches_fts
+                                    || (c.qualifier.is_none()
+                                        && fts_tbl.columns.iter().any(|fc| fc.name == c.name)))
+                            {
+                                non_pk = true;
+                            }
+                        }
+                        Expr::Binary { left, right, .. } => {
+                            stack.push(left);
+                            stack.push(right);
+                        }
+                        Expr::Not(x)
+                        | Expr::IsNull { expr: x, .. }
+                        | Expr::Collate { expr: x, .. } => stack.push(x),
+                        Expr::InList { expr, list, .. } => {
+                            stack.push(expr);
+                            stack.extend(list.iter());
+                        }
+                        Expr::FuncCall { args, .. } => stack.extend(args.iter()),
+                        Expr::Case {
+                            subject,
+                            branches,
+                            else_expr,
+                        } => {
+                            if let Some(s) = subject {
+                                stack.push(s);
+                            }
+                            for (w, t) in branches {
+                                stack.push(w);
+                                stack.push(t);
+                            }
+                            if let Some(el) = else_expr {
+                                stack.push(el);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            check_fts_col(&join.on);
+            if let Some(f) = &q.filter {
+                check_fts_col(f);
+            }
+            for item in &q.select {
+                if let SelectItem::Expr { expr, .. } = item {
+                    check_fts_col(expr);
+                }
+            }
+            non_pk
+        };
+
+        // Determine selective right-table columns needed so wide untouched columns (e.g. 2KB JSON)
+        // are skipped via `IndexedRowView::decode_selected`.
+        let right_needed_indices: Option<Vec<usize>> = if has_star {
+            None
+        } else {
+            let mut needed = Vec::new();
+            let mut add_col = |name: &str| {
+                let resolved = right_tbl.resolve_column_name(name).unwrap_or(name);
+                if let Some(ci) = right_tbl.columns.iter().position(|c| c.name == resolved)
+                    && !needed.contains(&ci)
+                {
+                    needed.push(ci);
+                }
+            };
+            let mut walk_right = |expr: &Expr| {
+                let mut stack = vec![expr];
+                while let Some(e) = stack.pop() {
+                    match e {
+                        Expr::Col(c) => {
+                            let is_right_or_unqual = c.qualifier.as_deref().is_none_or(|cq| {
+                                cq == right_prefix
+                                    || (!right_table_match.is_empty() && cq == right_table_match)
+                            });
+                            if is_right_or_unqual {
+                                add_col(&c.name);
+                            }
+                        }
+                        Expr::Binary { left, right, .. } => {
+                            stack.push(left);
+                            stack.push(right);
+                        }
+                        Expr::Not(x)
+                        | Expr::IsNull { expr: x, .. }
+                        | Expr::Collate { expr: x, .. } => stack.push(x),
+                        Expr::InList { expr, list, .. } => {
+                            stack.push(expr);
+                            stack.extend(list.iter());
+                        }
+                        Expr::FuncCall { args, .. } => stack.extend(args.iter()),
+                        Expr::Case {
+                            subject,
+                            branches,
+                            else_expr,
+                        } => {
+                            if let Some(s) = subject {
+                                stack.push(s);
+                            }
+                            for (w, t) in branches {
+                                stack.push(w);
+                                stack.push(t);
+                            }
+                            if let Some(el) = else_expr {
+                                stack.push(el);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            walk_right(&join.on);
+            if let Some(f) = &q.filter {
+                walk_right(f);
+            }
+            for item in &q.select {
+                if let SelectItem::Expr { expr, .. } = item {
+                    walk_right(expr);
+                }
+            }
+            Some(needed)
+        };
+
+        let fts_visible_cols: Vec<String> = fts_tbl
+            .columns
+            .iter()
+            .filter(|c| !c.hidden)
+            .map(|c| c.name.clone())
+            .collect();
+        let offset = q.offset.unwrap_or(0);
+        let limit = q.limit;
+        if limit == Some(0) {
+            let right_schema = JoinedSchema {
+                qualifier: right_prefix.to_owned(),
+                unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+                columns: right_tbl
+                    .columns
+                    .iter()
+                    .filter(|c| !c.hidden)
+                    .map(|c| c.name.clone())
+                    .collect(),
+            };
+            let out_columns =
+                select_column_names(&fts_tbl, q.alias.as_deref(), &[right_schema], &q.select)?;
+            return Ok(Some(QueryResult::Rows {
+                columns: out_columns,
+                rows: Vec::new(),
+                next_cursor: None,
+                affected: 0,
+                last_insert_id: None,
+            }));
+        }
+        let target_total = limit.map(|l| offset.saturating_add(l));
+        let use_two_pass = target_total.is_some();
+        let pass1_fts_limit = target_total
+            .map_or(fts_arg_limit, |t| {
+                t.saturating_mul(2).max(t.saturating_add(16))
+            })
+            .min(fts_arg_limit);
+
+        let view = session.view(self);
+        let right_data_table = Self::data_table_name(&session.database, &right_tbl.name);
+        let mut right_data_cursor = hpql_storage::open_point_cursor(view, &right_data_table)?;
+        let right_idx_table = match &probe.access {
+            join::Lookup::Secondary(idx_name, _) => Some(Self::idx_table_name(
+                &session.database,
+                &right_tbl.name,
+                idx_name,
+            )),
+            _ => None,
+        };
+        let attach_right_rowid =
+            right_tbl.hidden_rowid_col().is_none() && right_tbl.rowid_column_name().is_some();
+        let select_fts_cols: Vec<&str> = if fts_needs_all_cols {
+            Vec::new()
+        } else {
+            vec![fts_pk_col.name.as_str()]
+        };
+
+        let mut pass = 0u8;
+        let final_joined_rows = loop {
+            let fts_opts = if pass == 0 && use_two_pass {
+                FtsSearchOptions::new(pass1_fts_limit).early_stop(true)
+            } else {
+                FtsSearchOptions::new(fts_arg_limit).early_stop(false)
+            };
+            let (fts_cols, fts_hits) = Self::fts_search_rows_in_view(
+                view,
+                &session.database,
+                &fts_tbl,
+                &fidx.name,
+                &query_str,
+                fts_opts,
+                None,
+                params,
+                &select_fts_cols,
+            )?;
+            let hits_len = fts_hits.len();
+            let mut matched: Vec<RowMap> =
+                Vec::with_capacity(target_total.unwrap_or(hits_len).min(hits_len));
+            let mut probe_key_buf = Vec::with_capacity(32);
+
+            for (hit, fts_row) in fts_hits {
+                hpql_core::budget::check_interrupt()?;
+                if target_total.is_some_and(|t| matched.len() >= t) {
+                    break;
+                }
+                let mut right_matches: Vec<RowMap> = Vec::new();
+                if !matches!(hit.pk, Value::Null) {
+                    probe_key_buf.clear();
+                    match &probe.access {
+                        join::Lookup::Primary => {
+                            if join::probe_key_for_pk_into(
+                                &hit.pk,
+                                probe.target,
+                                &mut probe_key_buf,
+                            ) {
+                                let _ = right_data_cursor.get_with(&probe_key_buf, &mut |raw| {
+                                    let row = decode_selected_or_full_row(
+                                        &right_tbl,
+                                        raw,
+                                        right_needed_indices.as_deref(),
+                                        attach_right_rowid,
+                                    )?;
+                                    right_matches.push(row);
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                        join::Lookup::Secondary(_, ord) => {
+                            if let Some(ref idx_tbl) = right_idx_table {
+                                let coerced = match (probe.target, &hit.pk) {
+                                    (ColumnType::U32 | ColumnType::I64, Value::I32(n)) => {
+                                        Value::I64(i64::from(*n))
+                                    }
+                                    (ColumnType::I16 | ColumnType::I32, Value::I64(n)) => {
+                                        i32::try_from(*n)
+                                            .map_or_else(|_| hit.pk.clone(), Value::I32)
+                                    }
+                                    _ => hit.pk.clone(),
+                                };
+                                encode_index_component(&coerced, *ord, &mut probe_key_buf);
+                                view.walk_prefix_raw(
+                                    idx_tbl,
+                                    &probe_key_buf,
+                                    false,
+                                    &mut |_, v| {
+                                        let pk_slice = if v.first()
+                                            == Some(&hpql_storage::COVERING_INDEX_MAGIC)
+                                            && v.len() >= 3
+                                        {
+                                            let pk_len =
+                                                usize::from(u16::from_le_bytes([v[1], v[2]]));
+                                            v.get(3..3 + pk_len).unwrap_or(v)
+                                        } else {
+                                            v
+                                        };
+                                        let _ =
+                                            right_data_cursor.get_with(pk_slice, &mut |raw| {
+                                                let row = decode_selected_or_full_row(
+                                                    &right_tbl,
+                                                    raw,
+                                                    right_needed_indices.as_deref(),
+                                                    attach_right_rowid,
+                                                )?;
+                                                right_matches.push(row);
+                                                Ok(())
+                                            })?;
+                                        Ok(true)
+                                    },
+                                )?;
+                            }
+                        }
+                        join::Lookup::CompositePkPrefix => unreachable!(),
+                    }
+                }
+
+                // Build left FTS row map once per hit.
+                let mut base_map = RowMap::new();
+                for (cname, val) in fts_cols.iter().zip(fts_row.values) {
+                    base_map.insert(format!("{fts_qual}.{cname}"), val.clone());
+                    base_map.insert(cname.clone(), val);
+                }
+                base_map.insert(format!("{fts_qual}.rank"), Value::F64(-hit.score));
+                base_map.insert("rank".to_owned(), Value::F64(-hit.score));
+                if !base_map.contains_key("rowid") {
+                    base_map.insert(format!("{fts_qual}.rowid"), hit.pk.clone());
+                    base_map.insert("rowid".to_owned(), hit.pk.clone());
+                }
+
+                let mut any_hit_match = false;
+                for rrow in right_matches {
+                    let mut combined = base_map.clone();
+                    for (k, v) in rrow {
+                        combined.insert(format!("{right_prefix}.{k}"), v.clone());
+                        combined.entry(k).or_insert(v);
+                    }
+                    if !is_truthy(&eval_expr(&join.on, Some(&combined), params)?) {
+                        continue;
+                    }
+                    any_hit_match = true;
+                    if let Some(flt) = &q.filter
+                        && !is_truthy(&eval_expr(flt, Some(&combined), params)?)
+                    {
+                        continue;
+                    }
+                    matched.push(combined);
+                    if target_total.is_some_and(|t| matched.len() >= t) {
+                        break;
+                    }
+                }
+                if !any_hit_match && join.kind == JoinKind::Left {
+                    if let Some(flt) = &q.filter
+                        && !is_truthy(&eval_expr(flt, Some(&base_map), params)?)
+                    {
+                        continue;
+                    }
+                    matched.push(base_map);
+                }
+            }
+
+            if pass == 0
+                && use_two_pass
+                && target_total.is_some_and(|t| matched.len() < t)
+                && hits_len >= pass1_fts_limit
+                && pass1_fts_limit < fts_arg_limit
+            {
+                pass = 1;
+                continue;
+            }
+            break matched;
+        };
+
+        let right_schema = JoinedSchema {
+            qualifier: right_prefix.to_owned(),
+            unaliased_table: join.alias.is_none().then(|| join.table.clone()),
+            columns: right_tbl
+                .columns
+                .iter()
+                .filter(|c| !c.hidden)
+                .map(|c| c.name.clone())
+                .collect(),
+        };
+        let joined_schemas = [right_schema];
+        let out_columns =
+            select_column_names(&fts_tbl, q.alias.as_deref(), &joined_schemas, &q.select)?;
+        let slice_start = offset.min(final_joined_rows.len());
+        let slice_end = match limit {
+            Some(l) => slice_start.saturating_add(l).min(final_joined_rows.len()),
+            None => final_joined_rows.len(),
+        };
+        let mut out_rows = Vec::with_capacity(slice_end.saturating_sub(slice_start));
+        for row in &final_joined_rows[slice_start..slice_end] {
+            let mut vals = Vec::with_capacity(out_columns.len());
+            for item in &q.select {
+                match item {
+                    SelectItem::Star => {
+                        for c in &fts_visible_cols {
+                            vals.push(
+                                row.get(&format!("{fts_qual}.{c}"))
+                                    .or_else(|| row.get(c))
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                        }
+                        for js in &joined_schemas {
+                            for c in &js.columns {
+                                vals.push(
+                                    row.get(&format!("{}.{c}", js.qualifier))
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                );
+                            }
+                        }
+                    }
+                    SelectItem::TableStar(qual) => {
+                        if qual == fts_qual || qual == &q.table || qual == &fts_table_name {
+                            for c in &fts_visible_cols {
+                                vals.push(
+                                    row.get(&format!("{fts_qual}.{c}"))
+                                        .or_else(|| row.get(c))
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                );
+                            }
+                        } else if qual == right_prefix || qual == &join.table {
+                            for c in &joined_schemas[0].columns {
+                                vals.push(
+                                    row.get(&format!("{right_prefix}.{c}"))
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                );
+                            }
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        vals.push(eval_expr(expr, Some(row), params)?);
+                    }
+                    SelectItem::Nested(_) => {}
+                }
+            }
+            out_rows.push(Row { values: vals });
+        }
+        Ok(Some(QueryResult::Rows {
+            columns: out_columns,
+            rows: out_rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        }))
     }
 
     fn eval_fts_match_table_func(
@@ -3473,17 +4151,12 @@ impl Engine {
                     )));
                 }
             }
-            if table.primary_key_columns.len() > 1
-                && table
-                    .columns
-                    .iter()
-                    .any(|c| c.auto_increment && !Self::is_hidden_rowid_col(c))
-            {
-                return Err(HpqlError::Storage(format!(
-                    "AUTO_INCREMENT is only supported on a single-column integer PRIMARY KEY on `{}`",
-                    table.name
-                )));
-            }
+        }
+        if table.columns.iter().filter(|c| c.auto_increment).count() > 1 {
+            return Err(HpqlError::Storage(format!(
+                "table `{}` cannot define more than one AUTO_INCREMENT column",
+                table.name
+            )));
         }
         Self::validate_table_indexes(table, &columns)?;
         if let Some(ttl_col) = &table.ttl_column {
@@ -3622,22 +4295,15 @@ impl Engine {
                 table.name, col.name
             )));
         }
-        if col.auto_increment {
-            let is_hidden_rowid = Self::is_hidden_rowid_col(col);
-            if !col.primary_key && !is_hidden_rowid {
-                return Err(HpqlError::Storage(format!(
-                    "AUTO_INCREMENT column `{}.{}` must be the PRIMARY KEY",
-                    table.name, col.name
-                )));
-            }
-            if !matches!(
+        if col.auto_increment
+            && !matches!(
                 col.col_type,
                 ColumnType::I16 | ColumnType::U32 | ColumnType::I32 | ColumnType::I64
-            ) {
-                return Err(HpqlError::Storage(
-                    "AUTO_INCREMENT requires an integer".into(),
-                ));
-            }
+            )
+        {
+            return Err(HpqlError::Storage(
+                "AUTO_INCREMENT requires an integer".into(),
+            ));
         }
         if let Some(fk) = &col.foreign_key {
             if fk.on_delete == FkAction::SetNull && !col.nullable {
@@ -3818,6 +4484,13 @@ impl Engine {
             let target_has_col = if fk.target_table == table.name {
                 table.columns.iter().any(|c| c.name == fk.target_column)
             } else {
+                if !table.temporary && db.tables.get(&fk.target_table).is_some_and(|t| t.temporary)
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "persistent table `{}` cannot declare a foreign key referencing TEMP table `{}`",
+                        table.name, fk.target_table
+                    )));
+                }
                 db.tables
                     .get(&fk.target_table)
                     .is_some_and(|t| t.columns.iter().any(|c| c.name == fk.target_column))
@@ -6389,6 +7062,44 @@ impl Engine {
         Err(HpqlError::TransactionConflict)
     }
 
+    /// Drops all `TEMP` / `TEMPORARY` tables and purges their data, indexes, and sequences
+    /// directly against `storage` (invoked on clean shutdown in `Engine::drop` and on startup
+    /// in `Engine::open` to recover from unclean crashes).
+    pub(super) fn drop_temporary_tables_on_storage(
+        storage: &dyn StorageEngine,
+    ) -> Result<bool, HpqlError> {
+        if storage.is_read_only() {
+            return Ok(false);
+        }
+        let mut catalog = Catalog::load(storage)?;
+        let mut to_drop: Vec<(String, TableDef)> = Vec::new();
+        for (db_name, db_meta) in &catalog.databases {
+            for tbl in db_meta.tables.values() {
+                if tbl.temporary {
+                    to_drop.push((db_name.clone(), tbl.clone()));
+                }
+            }
+        }
+        if to_drop.is_empty() {
+            return Ok(false);
+        }
+        let mut tx = storage.begin_transaction()?;
+        let mut ops = Vec::new();
+        for (db_name, tbl) in &to_drop {
+            Self::stage_purge_in_tx(&tx, tx.snapshot(), db_name, tbl, &mut ops)?;
+            if let Some(db_meta) = catalog.databases.get_mut(db_name) {
+                db_meta.tables.remove(&tbl.name);
+                db_meta.sequences.remove(&tbl.name);
+            }
+        }
+        tx.stage(ops)?;
+        catalog.sync_required_features();
+        let cur_gen = Catalog::load_schema_generation(storage)?;
+        catalog.stage_in_tx(&mut tx, Some(cur_gen.saturating_add(1)))?;
+        storage.commit(tx)?;
+        Ok(true)
+    }
+
     // --- Deterministic Planner ---
 
     fn plan_access(
@@ -6585,7 +7296,8 @@ impl Engine {
                 }
                 let candidate = crate::eval::apply_sqlite_numeric_affinity(v, &next_col.col_type)
                     .unwrap_or_else(|| v.clone());
-                let Ok(coerced) = coerce_value(candidate, &next_col.col_type, false, &next_col.name)
+                let Ok(coerced) =
+                    coerce_value(candidate, &next_col.col_type, false, &next_col.name)
                 else {
                     continue;
                 };
@@ -6730,6 +7442,24 @@ impl Engine {
             || (Vec::new(), Vec::new()),
             |f| collect_null_predicates(f, &table.name, alias),
         );
+        if let Some(f) = filter {
+            if is_statically_false_filter(f, &table.name, alias, joins, outer, params) {
+                return Ok(AccessPlan::PkMultiLookup {
+                    key_vals: Vec::new(),
+                });
+            }
+            collect_is_null_param_predicates(
+                f,
+                table,
+                &table.name,
+                alias,
+                joins,
+                outer,
+                params,
+                &mut is_null_cols,
+                &mut eq_preds,
+            );
+        }
         if let Some(f) = filter {
             let derived = crate::opt::derive_sargables(table, alias, f, joins, outer, params);
             for (c, v) in derived.eqs {
@@ -6956,7 +7686,9 @@ impl Engine {
                             && i.columns.first().is_some_and(|(c, _)| c == &pk_col.name)
                     })
             );
-            if (is_zero_eq_scan || is_redundant_pk_range) && let Some(pkr) = pk_range {
+            if (is_zero_eq_scan || is_redundant_pk_range)
+                && let Some(pkr) = pk_range
+            {
                 return Ok(pkr);
             }
             return Ok(best);
@@ -6983,8 +7715,9 @@ impl Engine {
             return Ok(multi_or);
         }
 
-        // 3. Explicit full scan, PK autoindex scan, or non-strict mode
-        if allow_scan || force_pk_index || !strict {
+        // 3. Explicit full scan, PK autoindex scan, O(1) MIN/MAX probe, or non-strict mode
+        let is_o1_minmax = get.is_some_and(|q| scan::minmax_spec(q, table).is_some());
+        if allow_scan || force_pk_index || !strict || is_o1_minmax {
             return Ok(AccessPlan::FullScan);
         }
 
@@ -7260,6 +7993,8 @@ impl Engine {
                         op,
                         BinOp::Eq
                             | BinOp::NotEq
+                            | BinOp::Is
+                            | BinOp::IsNot
                             | BinOp::Lt
                             | BinOp::LtEq
                             | BinOp::Gt
@@ -7313,9 +8048,13 @@ impl Engine {
                     collect(inner, tbl, alias, base, extra);
                 }
                 Expr::Case {
+                    subject,
                     branches,
                     else_expr,
                 } => {
+                    if let Some(s) = subject {
+                        collect(s, tbl, alias, base, extra);
+                    }
                     for (c, v) in branches {
                         collect(c, tbl, alias, base, extra);
                         collect(v, tbl, alias, base, extra);
@@ -7394,8 +8133,301 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_explain_outer_row(
+        &self,
+        session: &Session,
+        tbl: Option<&TableDef>,
+        table_name: &str,
+        alias: Option<&str>,
+        joins: &[hpql_lang::ast::JoinClause],
+        parent_outer: Option<&RowMap>,
+        ctes: &CteEnv,
+    ) -> RowMap {
+        let mut row = parent_outer.cloned().unwrap_or_default();
+        let insert_table = |row: &mut RowMap, t: &TableDef, qual: &str, unaliased: Option<&str>| {
+            for col in &t.columns {
+                let v = Self::dummy_value_for_col_type(&col.col_type);
+                row.insert(format!("{qual}.{}", col.name), v.clone());
+                if let Some(u) = unaliased {
+                    row.insert(format!("{u}.{}", col.name), v.clone());
+                }
+                row.entry(col.name.clone()).or_insert(v);
+            }
+            if t.rowid_column_name().is_some() {
+                let rv = Value::I64(1);
+                row.insert(format!("{qual}.rowid"), rv.clone());
+                if let Some(u) = unaliased {
+                    row.insert(format!("{u}.rowid"), rv.clone());
+                }
+                row.entry("rowid".to_owned()).or_insert(rv);
+            }
+        };
+        if let Some(t) = tbl {
+            let qual = alias.unwrap_or(&t.name);
+            let unaliased = alias.is_some().then_some(t.name.as_str());
+            insert_table(&mut row, t, qual, unaliased);
+        } else if let Some(cte) = ctes.get(table_name) {
+            let qual = alias.unwrap_or(table_name);
+            for c in &cte.columns {
+                let v = Value::Str("a".to_owned());
+                row.insert(format!("{qual}.{c}"), v.clone());
+                row.entry(c.clone()).or_insert(v);
+            }
+        }
+        for j in joins {
+            let jq = j.alias.as_deref().unwrap_or(&j.table);
+            if j.subquery.is_none()
+                && j.table_func.is_none()
+                && !ctes.contains_key(&j.table)
+                && !sys_tables::is_virtual_system_table(&j.table)
+                && let Ok(jtbl) = self.session_table(session, &session.database, &j.table)
+            {
+                let unaliased = j.alias.is_some().then_some(jtbl.name.as_str());
+                insert_table(&mut row, &jtbl, jq, unaliased);
+            } else if let Some(tf) = &j.table_func
+                && let Ok(cols) = table_func_columns(&tf.name)
+            {
+                for c in cols {
+                    let v = Value::Str("a".to_owned());
+                    row.insert(format!("{jq}.{c}"), v.clone());
+                    row.entry(c).or_insert(v);
+                }
+            }
+        }
+        row
+    }
+
+    fn collect_expr_subqueries<'a>(expr: &'a Expr, out: &mut Vec<(&'static str, &'a GetQuery)>) {
+        match expr {
+            Expr::ExistsSubquery { subquery, negated } => {
+                out.push((if *negated { "NOT EXISTS" } else { "EXISTS" }, subquery));
+            }
+            Expr::InSubquery {
+                expr: inner,
+                subquery,
+                negated,
+            } => {
+                Self::collect_expr_subqueries(inner, out);
+                out.push((if *negated { "NOT IN" } else { "IN" }, subquery));
+            }
+            Expr::TupleCmpSubquery { lhs, subquery, .. } => {
+                for e in lhs {
+                    Self::collect_expr_subqueries(e, out);
+                }
+                out.push(("TUPLE_CMP", subquery));
+            }
+            Expr::TupleInSubquery {
+                lhs,
+                subquery,
+                negated,
+            } => {
+                for e in lhs {
+                    Self::collect_expr_subqueries(e, out);
+                }
+                out.push((if *negated { "TUPLE NOT IN" } else { "TUPLE IN" }, subquery));
+            }
+            Expr::ScalarSubquery(sub) => {
+                out.push(("SCALAR", sub));
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::collect_expr_subqueries(left, out);
+                Self::collect_expr_subqueries(right, out);
+            }
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => {
+                Self::collect_expr_subqueries(inner, out);
+            }
+            Expr::InList { expr, list, .. } => {
+                Self::collect_expr_subqueries(expr, out);
+                for item in list {
+                    Self::collect_expr_subqueries(item, out);
+                }
+            }
+            Expr::FuncCall { args, .. } => {
+                for a in args {
+                    Self::collect_expr_subqueries(a, out);
+                }
+            }
+            Expr::Case {
+                subject,
+                branches,
+                else_expr,
+            } => {
+                if let Some(s) = subject {
+                    Self::collect_expr_subqueries(s, out);
+                }
+                for (c, v) in branches {
+                    Self::collect_expr_subqueries(c, out);
+                    Self::collect_expr_subqueries(v, out);
+                }
+                if let Some(e) = else_expr {
+                    Self::collect_expr_subqueries(e, out);
+                }
+            }
+            Expr::GroupConcat(gc) => {
+                for e in gc.expressions() {
+                    Self::collect_expr_subqueries(e, out);
+                }
+            }
+            Expr::OrderedAgg(oa) => {
+                for e in oa.expressions() {
+                    Self::collect_expr_subqueries(e, out);
+                }
+            }
+            Expr::FilteredAgg { agg, filter } => {
+                Self::collect_expr_subqueries(agg, out);
+                Self::collect_expr_subqueries(filter, out);
+            }
+            Expr::Window { func, over } => {
+                Self::collect_expr_subqueries(func, out);
+                for p in &over.partition_by {
+                    Self::collect_expr_subqueries(p, out);
+                }
+                for o in &over.order_by {
+                    Self::collect_expr_subqueries(&o.expr, out);
+                }
+            }
+            Expr::Exists {
+                filter: Some(f), ..
+            } => {
+                Self::collect_expr_subqueries(f, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn append_indented_plan(lines: &mut Vec<String>, plan: &str, indent: &str) {
+        for sub_line in plan.lines() {
+            lines.push(format!("{indent}{sub_line}"));
+        }
+    }
+
+    fn explain_non_table_joins(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        params: &Params,
+        ctes: &CteEnv,
+        lines: &mut Vec<String>,
+    ) -> Result<(), HpqlError> {
+        let synthetic_base = TableDef {
+            name: q.table.clone(),
+            columns: Vec::new(),
+            primary_key_columns: Vec::new(),
+            indexes: Vec::new(),
+            vector_indexes: Vec::new(),
+            fulltext_indexes: Vec::new(),
+            ttl_column: None,
+            triggers: Vec::new(),
+            check_constraints: Vec::new(),
+            without_rowid: true,
+            temporary: false,
+        };
+        for j in &q.joins {
+            charge(64, 1)?;
+            lines.push(self.explain_join(session, q, &synthetic_base, j, params, ctes)?);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explain_attached_subqueries(
+        &self,
+        session: &Session,
+        subqueries: &[(&'static str, &GetQuery)],
+        outer_row: &RowMap,
+        params: &Params,
+        outer_allow_scan: bool,
+        ctes: &CteEnv,
+        lines: &mut Vec<String>,
+    ) -> Result<(), HpqlError> {
+        for &(label, sub) in subqueries {
+            charge(64, 1)?;
+            let mut sub_q = sub.clone();
+            if outer_allow_scan {
+                sub_q.allow_scan = true;
+            }
+            match self.exec_explain_get_tree(session, &sub_q, Some(outer_row), params, ctes) {
+                Ok(plan) => {
+                    lines.push(format!("SUBQUERY ({label}):"));
+                    Self::append_indented_plan(lines, &plan, "  ");
+                }
+                Err(
+                    e @ (HpqlError::PermissionDenied(_)
+                    | HpqlError::AuthFailed
+                    | HpqlError::UnindexedQuery { .. }),
+                ) => return Err(e),
+                Err(_) => {
+                    lines.push(format!("SUBQUERY ({label})"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explain_cte_defs(
+        &self,
+        session: &Session,
+        with_recursive: bool,
+        cte_defs: &[hpql_lang::ast::CteDef],
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        base_ctes: &CteEnv,
+        lines: &mut Vec<String>,
+    ) -> Result<CteEnv, HpqlError> {
+        let mut env = base_ctes.clone();
+        for cte in cte_defs {
+            let is_rec = with_recursive && compose::query_references_table(&cte.query, &cte.name);
+            let rec_prefix = if is_rec { "RECURSIVE " } else { "" };
+            let dummy_cols: Vec<String> = if cte.columns.is_empty() {
+                cte.query
+                    .select
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| match item {
+                        SelectItem::Expr { alias: Some(a), .. } => Some(a.clone()),
+                        SelectItem::Expr {
+                            expr: Expr::Col(c), ..
+                        } => Some(c.name.clone()),
+                        SelectItem::Expr { .. } => Some(format!("col_{i}")),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                cte.columns.clone()
+            };
+            if is_rec {
+                env.insert(
+                    cte.name.clone(),
+                    Arc::new(compose::MaterializedCte::new(
+                        dummy_cols.clone(),
+                        Vec::new(),
+                    )),
+                );
+            }
+            lines.push(format!("CTE {rec_prefix}{}", cte.name));
+            match self.exec_explain_get_tree(session, &cte.query, outer_row, params, &env) {
+                Ok(inner) => Self::append_indented_plan(lines, &inner, "  "),
+                Err(
+                    e @ (HpqlError::PermissionDenied(_)
+                    | HpqlError::AuthFailed
+                    | HpqlError::UnindexedQuery { .. }),
+                ) => return Err(e),
+                Err(_) => {}
+            }
+            env.insert(
+                cte.name.clone(),
+                Arc::new(compose::MaterializedCte::new(dummy_cols, Vec::new())),
+            );
+        }
+        Ok(env)
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn exec_explain(
+    pub(super) fn exec_explain(
         &self,
         session: &Session,
         stmt: &Statement,
@@ -7404,137 +8436,502 @@ impl Engine {
         charge(256, 1)?;
         match stmt {
             Statement::Get(q) | Statement::Analyze(q) => {
-                let mut explain_owned;
-                let mut q = if q.ctes.is_empty() {
-                    q.as_ref()
-                } else {
-                    explain_owned = self.flatten_ctes_for_query(session, q, None);
-                    &explain_owned
-                };
-                if q.ctes.is_empty()
-                    && q.set_ops.is_empty()
-                    && q.derived.is_some()
-                    && let Some(flat_d) =
-                        self.try_flatten_derived_query(session, q, None, &CteEnv::new())
-                {
-                    explain_owned = flat_d;
-                    q = &explain_owned;
-                }
-                if !q.ctes.is_empty()
-                    || !q.set_ops.is_empty()
-                    || q.derived.is_some()
-                    || q.table_func.is_some()
-                {
-                    let mut lines = Vec::new();
-                    for cte in &q.ctes {
-                        let rec = if q.with_recursive
-                            && compose::query_references_table(&cte.query, &cte.name)
-                        {
-                            "RECURSIVE "
-                        } else {
-                            ""
-                        };
-                        lines.push(format!("CTE {rec}{}", cte.name));
-                    }
-                    if !q.set_ops.is_empty() {
-                        let mut first = q.clone();
-                        first.ctes.clear();
-                        first.set_ops.clear();
-                        if q.ctes.iter().any(|c| c.name == first.table)
-                            || first.derived.is_some()
-                            || first.table_func.is_some()
-                        {
-                            lines.push(format!("BRANCH 0: MATERIALIZED {}", first.table));
-                        } else {
-                            match self.exec_explain(session, &Statement::Get(Box::new(first)), params) {
-                                Ok(QueryResult::Explain(sub)) => {
-                                    lines.push(format!("BRANCH 0: {sub}"));
-                                }
-                                Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
-                                    return Err(e);
-                                }
-                                Ok(_) | Err(_) => {}
-                            }
-                        }
-                        for (i, b) in q.set_ops.iter().enumerate() {
-                            let op = match b.op {
-                                hpql_lang::ast::SetOpKind::Union => "UNION",
-                                hpql_lang::ast::SetOpKind::UnionAll => "UNION ALL",
-                                hpql_lang::ast::SetOpKind::Except => "EXCEPT",
-                                hpql_lang::ast::SetOpKind::Intersect => "INTERSECT",
-                            };
-                            if q.ctes.iter().any(|c| c.name == b.query.table)
-                                || b.query.derived.is_some()
-                                || b.query.table_func.is_some()
-                            {
-                                lines.push(format!(
-                                    "{op} BRANCH {}: MATERIALIZED {}",
-                                    i + 1,
-                                    b.query.table
-                                ));
-                            } else {
-                                match self.exec_explain(
-                                    session,
-                                    &Statement::Get(Box::new(b.query.clone())),
-                                    params,
-                                ) {
-                                    Ok(QueryResult::Explain(sub)) => {
-                                        lines.push(format!("{op} BRANCH {}: {sub}", i + 1));
-                                    }
-                                    Err(
-                                        e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed),
-                                    ) => return Err(e),
-                                    Ok(_) | Err(_) => {}
-                                }
-                            }
-                        }
-                    } else if q.derived.is_some() {
-                        lines.push(format!("DERIVED_SCAN ({})", q.table));
-                    } else if q.table_func.is_some() {
-                        lines.push(format!("TABLE_FUNC ({})", q.table));
-                    } else if q.ctes.iter().any(|c| c.name == q.table) {
-                        lines.push(format!("CTE_SCAN {}", q.table));
-                    } else {
-                        let mut base = q.clone();
-                        base.ctes.clear();
-                        base.with_recursive = false;
-                        let local_ctes = if base.filter.as_ref().is_some_and(expr_has_subquery) {
-                            match self.eval_ctes_for_query(
-                                session,
-                                q.with_recursive,
-                                &q.ctes,
-                                &base,
-                                None,
-                                params,
-                                base.allow_scan,
-                                &CteEnv::new(),
-                            ) {
-                                Ok(env) => env,
-                                Err(
-                                    e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed),
-                                ) => return Err(e),
-                                Err(_) => CteEnv::new(),
-                            }
-                        } else {
-                            CteEnv::new()
-                        };
-                        match self.exec_explain_get(session, &base, params, &local_ctes) {
-                            Ok(QueryResult::Explain(sub)) => lines.push(sub),
-                            Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
-                                return Err(e);
-                            }
-                            Ok(_) | Err(_) => {}
-                        }
-                    }
-                    return Ok(QueryResult::Explain(lines.join(" | ")));
-                }
-                self.exec_explain_get(session, q, params, &CteEnv::new())
+                let plan = self.exec_explain_get_tree(session, q, None, params, &CteEnv::new())?;
+                Ok(QueryResult::Explain(plan))
             }
-            Statement::CreateUser { .. }
-            | Statement::AlterUser { .. }
-            | Statement::Explain(_) => Ok(QueryResult::Explain("DIRECT_EXEC".into())),
+            Statement::Update(q) => self.exec_explain_update(session, q, params),
+            Statement::Delete(q) => self.exec_explain_delete(session, q, params),
+            Statement::CreateUser { .. } | Statement::AlterUser { .. } | Statement::Explain(_) => {
+                Ok(QueryResult::Explain("DIRECT_EXEC".into()))
+            }
             _ => Ok(QueryResult::Explain(format!("DIRECT_EXEC {stmt:?}"))),
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_explain_get_tree(
+        &self,
+        session: &Session,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        params: &Params,
+        incoming_ctes: &CteEnv,
+    ) -> Result<String, HpqlError> {
+        let mut explain_owned;
+        let mut q = if q.ctes.is_empty() {
+            q
+        } else {
+            explain_owned = self.flatten_ctes_for_query(session, q, outer_row);
+            &explain_owned
+        };
+        if q.ctes.is_empty()
+            && q.set_ops.is_empty()
+            && q.derived.is_some()
+            && let Some(flat_d) =
+                self.try_flatten_derived_query(session, q, outer_row, incoming_ctes)
+        {
+            explain_owned = flat_d;
+            q = &explain_owned;
+        }
+        if !q.ctes.is_empty()
+            || !q.set_ops.is_empty()
+            || q.derived.is_some()
+            || q.table_func.is_some()
+            || incoming_ctes.contains_key(&q.table)
+        {
+            let mut lines = Vec::new();
+            let active_ctes = if q.ctes.is_empty() {
+                incoming_ctes.clone()
+            } else {
+                self.explain_cte_defs(
+                    session,
+                    q.with_recursive,
+                    &q.ctes,
+                    outer_row,
+                    params,
+                    incoming_ctes,
+                    &mut lines,
+                )?
+            };
+            if !q.set_ops.is_empty() {
+                let mut first = q.clone();
+                first.ctes.clear();
+                first.with_recursive = false;
+                first.set_ops.clear();
+                match self.exec_explain_get_tree(session, &first, outer_row, params, &active_ctes) {
+                    Ok(sub) => {
+                        let mut sub_lines = sub.lines();
+                        if let Some(head) = sub_lines.next() {
+                            lines.push(format!("BRANCH 0: {head}"));
+                            for rest in sub_lines {
+                                lines.push(format!("  {rest}"));
+                            }
+                        }
+                    }
+                    Err(
+                        e @ (HpqlError::PermissionDenied(_)
+                        | HpqlError::AuthFailed
+                        | HpqlError::UnindexedQuery { .. }),
+                    ) => return Err(e),
+                    Err(_) => lines.push(format!("BRANCH 0: MATERIALIZED {}", first.table)),
+                }
+                for (i, b) in q.set_ops.iter().enumerate() {
+                    let op = match b.op {
+                        hpql_lang::ast::SetOpKind::Union => "UNION",
+                        hpql_lang::ast::SetOpKind::UnionAll => "UNION ALL",
+                        hpql_lang::ast::SetOpKind::Except => "EXCEPT",
+                        hpql_lang::ast::SetOpKind::Intersect => "INTERSECT",
+                    };
+                    match self.exec_explain_get_tree(
+                        session,
+                        &b.query,
+                        outer_row,
+                        params,
+                        &active_ctes,
+                    ) {
+                        Ok(sub) => {
+                            let mut sub_lines = sub.lines();
+                            if let Some(head) = sub_lines.next() {
+                                lines.push(format!("{op} BRANCH {}: {head}", i + 1));
+                                for rest in sub_lines {
+                                    lines.push(format!("  {rest}"));
+                                }
+                            }
+                        }
+                        Err(
+                            e @ (HpqlError::PermissionDenied(_)
+                            | HpqlError::AuthFailed
+                            | HpqlError::UnindexedQuery { .. }),
+                        ) => return Err(e),
+                        Err(_) => {
+                            lines.push(format!(
+                                "{op} BRANCH {}: MATERIALIZED {}",
+                                i + 1,
+                                b.query.table
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(derived) = &q.derived {
+                lines.push(format!("DERIVED_SCAN ({})", q.table));
+                match self.exec_explain_get_tree(
+                    session,
+                    &derived.query,
+                    outer_row,
+                    params,
+                    &active_ctes,
+                ) {
+                    Ok(inner) => Self::append_indented_plan(&mut lines, &inner, "  "),
+                    Err(
+                        e @ (HpqlError::PermissionDenied(_)
+                        | HpqlError::AuthFailed
+                        | HpqlError::UnindexedQuery { .. }),
+                    ) => return Err(e),
+                    Err(_) => {}
+                }
+                self.explain_non_table_joins(session, q, params, &active_ctes, &mut lines)?;
+                if !q.group_by.is_empty() {
+                    lines.push("HASH GROUP".into());
+                }
+                if q.distinct {
+                    lines.push("HASH DISTINCT".into());
+                }
+                if !q.order_by.is_empty() {
+                    lines.push("SORT".into());
+                }
+            } else if let Some(tf) = &q.table_func {
+                lines.push(format!("TABLE_FUNC ({})", tf.name));
+                self.explain_non_table_joins(session, q, params, &active_ctes, &mut lines)?;
+                if !q.group_by.is_empty() {
+                    lines.push("HASH GROUP".into());
+                }
+                if q.distinct {
+                    lines.push("HASH DISTINCT".into());
+                }
+                if !q.order_by.is_empty() {
+                    lines.push("SORT".into());
+                }
+            } else if active_ctes.contains_key(&q.table) {
+                lines.push(format!("CTE_SCAN {}", q.table));
+                self.explain_non_table_joins(session, q, params, &active_ctes, &mut lines)?;
+                if !q.group_by.is_empty() {
+                    lines.push("HASH GROUP".into());
+                }
+                if q.distinct {
+                    lines.push("HASH DISTINCT".into());
+                }
+                if !q.order_by.is_empty() {
+                    lines.push("SORT".into());
+                }
+            } else {
+                let mut base = q.clone();
+                base.ctes.clear();
+                base.with_recursive = false;
+                let local_ctes = if base.filter.as_ref().is_some_and(expr_has_subquery) {
+                    match self.eval_ctes_for_query(
+                        session,
+                        q.with_recursive,
+                        &q.ctes,
+                        &base,
+                        outer_row,
+                        params,
+                        base.allow_scan,
+                        incoming_ctes,
+                    ) {
+                        Ok(env) => env,
+                        Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                            return Err(e);
+                        }
+                        Err(_) => active_ctes.clone(),
+                    }
+                } else {
+                    active_ctes.clone()
+                };
+                let sub = self.exec_explain_get(session, &base, outer_row, params, &local_ctes)?;
+                lines.push(sub);
+            }
+            if q.set_ops.is_empty()
+                && (q.derived.is_some()
+                    || q.table_func.is_some()
+                    || active_ctes.contains_key(&q.table))
+            {
+                let mut subqs = Vec::new();
+                if let Some(f) = &q.filter {
+                    Self::collect_expr_subqueries(f, &mut subqs);
+                }
+                for j in &q.joins {
+                    Self::collect_expr_subqueries(&j.on, &mut subqs);
+                }
+                if let Some(h) = &q.having {
+                    Self::collect_expr_subqueries(h, &mut subqs);
+                }
+                for item in &q.select {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        Self::collect_expr_subqueries(expr, &mut subqs);
+                    }
+                }
+                if !subqs.is_empty() {
+                    let synth_outer = self.synthesize_explain_outer_row(
+                        session,
+                        None,
+                        &q.table,
+                        q.alias.as_deref(),
+                        &q.joins,
+                        outer_row,
+                        &active_ctes,
+                    );
+                    self.explain_attached_subqueries(
+                        session,
+                        &subqs,
+                        &synth_outer,
+                        params,
+                        q.allow_scan,
+                        &active_ctes,
+                        &mut lines,
+                    )?;
+                }
+            }
+            return Ok(lines.join("\n"));
+        }
+        self.exec_explain_get(session, q, outer_row, params, incoming_ctes)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_explain_update(
+        &self,
+        session: &Session,
+        q: &UpdateQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.session_table(session, &session.database, &q.table)?;
+        let _ = Self::pk_cols(&tbl)?;
+        if session.sqlite_mode {
+            validate_sqlite_dml_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &q.assignments,
+                &q.returning,
+            )?;
+        } else {
+            validate_native_dml_rowid_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &q.assignments,
+                &q.returning,
+            )?;
+        }
+        let mut lines = Vec::new();
+        let active_ctes = if q.ctes.is_empty() {
+            CteEnv::new()
+        } else {
+            self.explain_cte_defs(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                None,
+                params,
+                &CteEnv::new(),
+                &mut lines,
+            )?
+        };
+        let mut effective_filter = q.filter.clone();
+        if tbl.columns.iter().any(|c| c.collate_nocase) {
+            let specs = collect_single_table_nocase_specs(&tbl, q.alias.as_deref());
+            effective_filter = tag_nocase_expr(&effective_filter, &specs);
+        }
+        let subqs: Vec<(&'static str, GetQuery)> = {
+            let mut raw = Vec::new();
+            Self::collect_expr_subqueries(&effective_filter, &mut raw);
+            for (_, rhs) in &q.assignments {
+                Self::collect_expr_subqueries(rhs, &mut raw);
+            }
+            for item in &q.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    Self::collect_expr_subqueries(expr, &mut raw);
+                }
+            }
+            raw.into_iter().map(|(l, sq)| (l, sq.clone())).collect()
+        };
+        let mut explain_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if expr_has_subquery(&effective_filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                &[],
+                None,
+                &effective_filter,
+                params,
+                q.allow_scan,
+                &active_ctes,
+                true,
+            )?
+        {
+            always_false = pushed.always_false;
+            effective_filter = pushed.filter;
+            if let Some(lp) = pushed.params {
+                explain_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let partial_params_ref = explain_params.as_ref();
+        let probe_params_owned = Self::synthesize_explain_probe_params(
+            &tbl,
+            q.alias.as_deref(),
+            &effective_filter,
+            partial_params_ref,
+        );
+        let params_ref = probe_params_owned.as_ref().unwrap_or(partial_params_ref);
+        let mut plan = Self::plan_access_with_partial_params(
+            &tbl,
+            None,
+            Some(&effective_filter),
+            None,
+            q.allow_scan || always_false,
+            session.strict_indexes,
+            params_ref,
+            Some(partial_params_ref),
+        )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
+        lines.push(format!(
+            "ACCESS {}: {}",
+            tbl.name,
+            Self::format_access_plan(&plan)
+        ));
+        lines.push(format!("UPDATE {}", tbl.name));
+        if !subqs.is_empty() {
+            let synth_outer = self.synthesize_explain_outer_row(
+                session,
+                Some(&tbl),
+                &tbl.name,
+                q.alias.as_deref(),
+                &[],
+                None,
+                &active_ctes,
+            );
+            let sub_refs: Vec<(&'static str, &GetQuery)> =
+                subqs.iter().map(|(l, sq)| (*l, sq)).collect();
+            self.explain_attached_subqueries(
+                session,
+                &sub_refs,
+                &synth_outer,
+                params,
+                q.allow_scan,
+                &active_ctes,
+                &mut lines,
+            )?;
+        }
+        Ok(QueryResult::Explain(lines.join("\n")))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_explain_delete(
+        &self,
+        session: &Session,
+        q: &DeleteQuery,
+        params: &Params,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.session_table(session, &session.database, &q.table)?;
+        if session.sqlite_mode {
+            validate_sqlite_dml_columns(&tbl, q.alias.as_deref(), &q.filter, &[], &q.returning)?;
+        } else {
+            validate_native_dml_rowid_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &[],
+                &q.returning,
+            )?;
+        }
+        let mut lines = Vec::new();
+        let active_ctes = if q.ctes.is_empty() {
+            CteEnv::new()
+        } else {
+            self.explain_cte_defs(
+                session,
+                q.with_recursive,
+                &q.ctes,
+                None,
+                params,
+                &CteEnv::new(),
+                &mut lines,
+            )?
+        };
+        let mut effective_filter = q.filter.clone();
+        if tbl.columns.iter().any(|c| c.collate_nocase) {
+            let specs = collect_single_table_nocase_specs(&tbl, q.alias.as_deref());
+            effective_filter = tag_nocase_expr(&effective_filter, &specs);
+        }
+        let subqs: Vec<(&'static str, GetQuery)> = {
+            let mut raw = Vec::new();
+            Self::collect_expr_subqueries(&effective_filter, &mut raw);
+            for item in &q.returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    Self::collect_expr_subqueries(expr, &mut raw);
+                }
+            }
+            raw.into_iter().map(|(l, sq)| (l, sq.clone())).collect()
+        };
+        let mut explain_params = std::borrow::Cow::Borrowed(params);
+        let mut always_false = false;
+        if expr_has_subquery(&effective_filter)
+            && let Some(pushed) = self.push_uncorrelated_in_subqueries(
+                session,
+                &tbl,
+                q.alias.as_deref(),
+                &[],
+                None,
+                &effective_filter,
+                params,
+                q.allow_scan,
+                &active_ctes,
+                true,
+            )?
+        {
+            always_false = pushed.always_false;
+            effective_filter = pushed.filter;
+            if let Some(lp) = pushed.params {
+                explain_params = std::borrow::Cow::Owned(lp);
+            }
+        }
+        let partial_params_ref = explain_params.as_ref();
+        let probe_params_owned = Self::synthesize_explain_probe_params(
+            &tbl,
+            q.alias.as_deref(),
+            &effective_filter,
+            partial_params_ref,
+        );
+        let params_ref = probe_params_owned.as_ref().unwrap_or(partial_params_ref);
+        let mut plan = Self::plan_access_with_partial_params(
+            &tbl,
+            None,
+            Some(&effective_filter),
+            None,
+            q.allow_scan || always_false,
+            session.strict_indexes,
+            params_ref,
+            Some(partial_params_ref),
+        )?;
+        if always_false {
+            plan = AccessPlan::PkMultiLookup {
+                key_vals: Vec::new(),
+            };
+        }
+        lines.push(format!(
+            "ACCESS {}: {}",
+            tbl.name,
+            Self::format_access_plan(&plan)
+        ));
+        lines.push(format!("DELETE {}", tbl.name));
+        if !subqs.is_empty() {
+            let synth_outer = self.synthesize_explain_outer_row(
+                session,
+                Some(&tbl),
+                &tbl.name,
+                q.alias.as_deref(),
+                &[],
+                None,
+                &active_ctes,
+            );
+            let sub_refs: Vec<(&'static str, &GetQuery)> =
+                subqs.iter().map(|(l, sq)| (*l, sq)).collect();
+            self.explain_attached_subqueries(
+                session,
+                &sub_refs,
+                &synth_outer,
+                params,
+                q.allow_scan,
+                &active_ctes,
+                &mut lines,
+            )?;
+        }
+        Ok(QueryResult::Explain(lines.join("\n")))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -7542,14 +8939,12 @@ impl Engine {
         &self,
         session: &Session,
         q: &GetQuery,
+        outer_row: Option<&RowMap>,
         params: &Params,
         ctes: &CteEnv,
-    ) -> Result<QueryResult, HpqlError> {
+    ) -> Result<String, HpqlError> {
         if sys_tables::is_virtual_system_table(&q.table) {
-            return Ok(QueryResult::Explain(format!(
-                "VIRTUAL_SYSTEM_TABLE ({})",
-                q.table
-            )));
+            return Ok(format!("VIRTUAL_SYSTEM_TABLE ({})", q.table));
         }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let mut explain_q = std::borrow::Cow::Borrowed(q);
@@ -7565,9 +8960,22 @@ impl Engine {
                 explain_q = std::borrow::Cow::Owned(pruned);
             }
         }
+        if explain_q.limit_expr.is_some() || explain_q.offset_expr.is_some() {
+            let _strict = crate::eval::StrictUnboundParamsGuard::enter();
+            if let Ok(resolved) = self.resolve_query_limits(
+                session,
+                explain_q.as_ref(),
+                outer_row,
+                params,
+                explain_q.allow_scan,
+                ctes,
+            ) {
+                explain_q = std::borrow::Cow::Owned(resolved.into_owned());
+            }
+        }
         if let Some(filter) = &explain_q.filter {
             let known_cols =
-                self.collect_query_known_cols(session, &tbl, &explain_q.joins, None, ctes);
+                self.collect_query_known_cols(session, &tbl, &explain_q.joins, outer_row, ctes);
             if let Some(alias_plan) = plan_where_select_aliases(
                 &explain_q.select,
                 filter,
@@ -7580,6 +8988,29 @@ impl Engine {
                 explain_q = std::borrow::Cow::Owned(rewritten);
             }
         }
+        // Snapshot subqueries BEFORE uncorrelated pushdown rewrites them, so EXPLAIN displays
+        // inner subquery plans as well as verifying strict-index compliance inside subqueries.
+        let mut attached_subqs: Vec<(&'static str, GetQuery)> = Vec::new();
+        {
+            let mut raw_subqs = Vec::new();
+            if let Some(f) = &explain_q.filter {
+                Self::collect_expr_subqueries(f, &mut raw_subqs);
+            }
+            for j in &explain_q.joins {
+                Self::collect_expr_subqueries(&j.on, &mut raw_subqs);
+            }
+            if let Some(h) = &explain_q.having {
+                Self::collect_expr_subqueries(h, &mut raw_subqs);
+            }
+            for item in &explain_q.select {
+                if let SelectItem::Expr { expr, .. } = item {
+                    Self::collect_expr_subqueries(expr, &mut raw_subqs);
+                }
+            }
+            for (label, sq) in raw_subqs {
+                attached_subqs.push((label, sq.clone()));
+            }
+        }
         let mut explain_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
         if let Some(filter) = &explain_q.filter
@@ -7588,6 +9019,8 @@ impl Engine {
                 session,
                 &tbl,
                 explain_q.alias.as_deref(),
+                &explain_q.joins,
+                outer_row,
                 filter,
                 params,
                 explain_q.allow_scan,
@@ -7614,16 +9047,35 @@ impl Engine {
             )
         });
         let params_ref = probe_params_owned.as_ref().unwrap_or(partial_params_ref);
-        let mut plan = Self::plan_access_with_partial_params(
+        let plan_result = Self::plan_access_with_partial_params(
             &tbl,
-            None,
+            outer_row,
             q_ref.filter.as_ref(),
             Some(q_ref),
             q_ref.allow_scan || always_false,
             session.strict_indexes,
             params_ref,
             Some(partial_params_ref),
-        )?;
+        );
+        let reorder_driver = if always_false {
+            None
+        } else {
+            let probe_plan = match &plan_result {
+                Ok(p) => p,
+                Err(HpqlError::UnindexedQuery { .. }) => &AccessPlan::FullScan,
+                Err(_) => return Err(plan_result.unwrap_err()),
+            };
+            self.try_find_unique_rhs_inner_join(
+                session, &tbl, q_ref, probe_plan, outer_row, params_ref, ctes,
+            )?
+        };
+        let mut plan = match plan_result {
+            Ok(p) => p,
+            Err(HpqlError::UnindexedQuery { .. }) if reorder_driver.is_some() => {
+                AccessPlan::FullScan
+            }
+            Err(e) => return Err(e),
+        };
         if always_false {
             plan = AccessPlan::PkMultiLookup {
                 key_vals: Vec::new(),
@@ -7664,13 +9116,34 @@ impl Engine {
             charge(64, 1)?;
             lines.push(self.explain_join(session, q_ref, &tbl, j, params_ref, ctes)?);
         }
-        if let Ok(Some(driver)) =
-            self.try_find_unique_rhs_inner_join(session, &tbl, q_ref, &plan, None, params_ref, ctes)
-        {
+        if let Some(driver) = reorder_driver {
+            let rhs_desc = Self::format_access_plan(&driver.rhs_plan);
             lines.push(format!(
-                "REORDER INNER JOIN {} PK_LOOKUP -> {}",
+                "REORDER INNER JOIN {} {rhs_desc} -> {}",
                 driver.rhs_tbl.name, tbl.name
             ));
+        }
+        if !attached_subqs.is_empty() {
+            let synth_outer = self.synthesize_explain_outer_row(
+                session,
+                Some(&tbl),
+                &tbl.name,
+                q_ref.alias.as_deref(),
+                &q_ref.joins,
+                outer_row,
+                ctes,
+            );
+            let sub_refs: Vec<(&'static str, &GetQuery)> =
+                attached_subqs.iter().map(|(l, sq)| (*l, sq)).collect();
+            self.explain_attached_subqueries(
+                session,
+                &sub_refs,
+                &synth_outer,
+                params,
+                q_ref.allow_scan,
+                ctes,
+                &mut lines,
+            )?;
         }
         for item in &q_ref.select {
             if let SelectItem::Nested(n) = item {
@@ -7681,7 +9154,7 @@ impl Engine {
         if q_ref.for_update {
             lines.push("LOCK FOR_UPDATE".to_owned());
         }
-        Ok(QueryResult::Explain(lines.join("\n")))
+        Ok(lines.join("\n"))
     }
 
     // --- Row I/O & Index Helpers ---
@@ -8398,6 +9871,7 @@ impl Engine {
         pk_indices: &[usize],
         resolved_indexes: &[ResolvedPositionalIndex],
         resolved_fts: &[fts::ResolvedFulltextIndex],
+        resolved_generated: &[ResolvedGeneratedCol],
         rows: Vec<Vec<Value>>,
         prevalidated_non_auto: bool,
     ) -> Result<
@@ -8441,13 +9915,14 @@ impl Engine {
         let mut val_buf = Vec::with_capacity(512);
         let mut fts_scratch = fts::FtsDocScratch::default();
         let mut row_json = crate::eval::RowJsonCache::default();
-        let has_expr_eval = resolved_indexes.iter().any(|idx| {
-            idx.where_preds.is_some()
-                || idx
-                    .keys
-                    .iter()
-                    .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
-        });
+        let has_expr_eval = !resolved_generated.is_empty()
+            || resolved_indexes.iter().any(|idx| {
+                idx.where_preds.is_some()
+                    || idx
+                        .keys
+                        .iter()
+                        .any(|(k, _)| matches!(k, ResolvedIndexKey::Expr { .. }))
+            });
 
         for mut vals in rows {
             hpql_core::budget::check_interrupt()?;
@@ -8465,6 +9940,7 @@ impl Engine {
             Self::encode_pk_from_positional_into(tbl, pk_indices, &vals, &mut pk_buf);
             row_json.clear();
             let _json_guard = has_expr_eval.then(crate::eval::ScopedJsonCacheGuard::enter);
+            eval_generated_positional(tbl, resolved_generated, &mut vals)?;
 
             for (idx_pos, idx) in resolved_indexes.iter().enumerate() {
                 if let Some(preds) = &idx.where_preds
@@ -8520,12 +9996,12 @@ impl Engine {
         mut rows: Vec<Vec<Value>>,
         mut tracker: Option<&mut BulkUniqueTracker>,
     ) -> Result<(SortedTablePairs, Option<i64>), HpqlError> {
-        let expected_cols = tbl.columns.len();
         let pk_indices = Self::pk_col_indices(tbl)?;
         let count = rows.len();
         let data_table = Self::data_table_name(db, &tbl.name);
         let resolved_indexes = Self::resolve_positional_indexes(db, tbl)?;
         let resolved_fts = fts::resolve_fulltext_indexes(db, tbl)?;
+        let resolved_generated = resolve_generated_plan(tbl)?;
         // O(1) non-empty check (never calls row_count / merged_prefix over whole table!).
         let tracked_empty_start = tracker
             .as_deref()
@@ -8558,6 +10034,7 @@ impl Engine {
                 let pk_arc: Arc<[usize]> = pk_indices.clone().into();
                 let idx_arc: Arc<[ResolvedPositionalIndex]> = resolved_indexes.clone().into();
                 let fts_arc: Arc<[fts::ResolvedFulltextIndex]> = resolved_fts.clone().into();
+                let gen_arc: Arc<[ResolvedGeneratedCol]> = resolved_generated.clone().into();
                 let part_results_raw =
                     hpql_storage::work_pool::map_parallel(chunks, move |chunk| {
                         Self::encode_sorted_chunk_static(
@@ -8565,6 +10042,7 @@ impl Engine {
                             &pk_arc,
                             &idx_arc,
                             &fts_arc,
+                            &gen_arc,
                             chunk,
                             prevalidated,
                         )
@@ -8637,6 +10115,7 @@ impl Engine {
                     &pk_indices,
                     &resolved_indexes,
                     &resolved_fts,
+                    &resolved_generated,
                     rows,
                     prevalidated,
                 )?
@@ -8668,13 +10147,7 @@ impl Engine {
                 let mut fts_scratch = fts::FtsDocScratch::default();
 
                 for mut vals in rows {
-                    if vals.len() != expected_cols {
-                        return Err(HpqlError::Storage(format!(
-                            "positional row for `{}` has {} values, expected {expected_cols}",
-                            tbl.name,
-                            vals.len()
-                        )));
-                    }
+                    Self::normalize_positional_row(tbl, &mut vals)?;
                     self.coerce_positional_row(
                         db,
                         tbl,
@@ -8684,6 +10157,7 @@ impl Engine {
                         None,
                         false,
                     )?;
+                    eval_generated_positional(tbl, &resolved_generated, &mut vals)?;
                     pk_buf.clear();
                     Self::encode_pk_from_positional_into(tbl, &pk_indices, &vals, &mut pk_buf);
                     if existing.get_with(&data_table, &pk_buf, &mut |_| Ok(()))? {
@@ -9229,30 +10703,55 @@ impl Engine {
         col.hidden && col.auto_increment && col.name == hpql_core::HIDDEN_ROWID_COLUMN
     }
 
+    fn is_omittable_rowid_col(col: &ColumnDef) -> bool {
+        Self::is_hidden_rowid_col(col)
+            || (col.hidden && col.primary_key && col.auto_increment && col.name == "rowid")
+    }
+
     fn normalize_positional_row(tbl: &TableDef, vals: &mut Vec<Value>) -> Result<(), HpqlError> {
         let expected_cols = tbl.columns.len();
         if vals.len() == expected_cols {
             return Ok(());
         }
-        if vals.len() + 1 == expected_cols {
-            if let Some(hidden_idx) = tbl.hidden_rowid_col_index() {
-                vals.insert(hidden_idx, Value::Null);
-                return Ok(());
-            }
-            if let Some(synth_rowid_idx) = tbl
-                .columns
-                .iter()
-                .position(|c| c.hidden && c.primary_key && c.auto_increment && c.name == "rowid")
+        let non_gen = tbl.columns.iter().filter(|c| !c.is_generated()).count();
+        let non_rowid = tbl
+            .columns
+            .iter()
+            .filter(|c| !Self::is_omittable_rowid_col(c))
+            .count();
+        let non_gen_non_rowid = tbl
+            .columns
+            .iter()
+            .filter(|c| !c.is_generated() && !Self::is_omittable_rowid_col(c))
+            .count();
+
+        let (omit_gen, omit_rowid) =
+            if vals.len() == non_gen_non_rowid && non_gen_non_rowid < expected_cols {
+                (true, true)
+            } else if vals.len() == non_rowid && non_rowid < expected_cols {
+                (false, true)
+            } else if vals.len() == non_gen && non_gen < expected_cols {
+                (true, false)
+            } else {
+                return Err(HpqlError::Storage(format!(
+                    "positional row for `{}` has {} values, expected {expected_cols}",
+                    tbl.name,
+                    vals.len()
+                )));
+            };
+
+        let mut src = std::mem::take(vals).into_iter();
+        let mut expanded = Vec::with_capacity(expected_cols);
+        for col in &tbl.columns {
+            if (omit_gen && col.is_generated()) || (omit_rowid && Self::is_omittable_rowid_col(col))
             {
-                vals.insert(synth_rowid_idx, Value::Null);
-                return Ok(());
+                expanded.push(Value::Null);
+            } else {
+                expanded.push(src.next().unwrap_or(Value::Null));
             }
         }
-        Err(HpqlError::Storage(format!(
-            "positional row for `{}` has {} values, expected {expected_cols}",
-            tbl.name,
-            vals.len()
-        )))
+        *vals = expanded;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9289,7 +10788,7 @@ impl Engine {
     ) -> Result<(), HpqlError> {
         if !skip_non_auto_coercion {
             for (i, col) in tbl.columns.iter().enumerate() {
-                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
+                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) || col.is_generated() {
                     continue;
                 }
                 let v = &vals[i];
@@ -9356,7 +10855,7 @@ impl Engine {
         // Coerce all non-PK columns first so malformed rows never consume sequence IDs.
         if !skip_non_auto_coercion {
             for (i, col) in tbl.columns.iter().enumerate() {
-                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) {
+                if pk_indices.contains(&i) || Self::is_hidden_rowid_col(col) || col.is_generated() {
                     continue;
                 }
                 let v = &vals[i];
@@ -10370,13 +11869,24 @@ impl Engine {
                             _ => None,
                         }
                     };
-                    let row_id = pk_id.or_else(|| {
-                        tbl.hidden_rowid_col().and_then(|h| match row.get(&h.name) {
-                            Some(Value::I64(n)) => Some(*n),
-                            Some(Value::I32(n)) => Some(i64::from(*n)),
-                            _ => None,
+                    let row_id = pk_id
+                        .or_else(|| {
+                            tbl.hidden_rowid_col().and_then(|h| match row.get(&h.name) {
+                                Some(Value::I64(n)) => Some(*n),
+                                Some(Value::I32(n)) => Some(i64::from(*n)),
+                                _ => None,
+                            })
                         })
-                    });
+                        .or_else(|| {
+                            tbl.columns
+                                .iter()
+                                .find(|c| c.auto_increment)
+                                .and_then(|ac| match row.get(&ac.name) {
+                                    Some(Value::I64(n)) => Some(*n),
+                                    Some(Value::I32(n)) => Some(i64::from(*n)),
+                                    _ => None,
+                                })
+                        });
                     if row_id.is_some() {
                         last_insert_id = row_id;
                     }
@@ -10447,13 +11957,13 @@ impl Engine {
             }
         }
         let mut row = RowMap::new();
-        let mut hidden_rowid_col: Option<(usize, &ColumnDef)> = None;
+        let mut non_pk_auto_col: Option<(usize, &ColumnDef)> = None;
         for (idx, col) in tbl.columns.iter().enumerate() {
             if col.primary_key {
                 continue;
             }
-            if Self::is_hidden_rowid_col(col) {
-                hidden_rowid_col = Some((idx, col));
+            if col.auto_increment {
+                non_pk_auto_col = Some((idx, col));
                 continue;
             }
             if col.is_generated() {
@@ -10469,8 +11979,9 @@ impl Engine {
             row.insert(col.name.clone(), coerced);
         }
         let mut pk_inputs = Vec::with_capacity(pk_cols.len());
+        let has_hidden_rowid = non_pk_auto_col.is_some_and(|(_, c)| Self::is_hidden_rowid_col(c));
         let is_single_rowid_pk = !tbl.without_rowid
-            && hidden_rowid_col.is_none()
+            && !has_hidden_rowid
             && pk_cols.len() == 1
             && matches!(
                 pk_cols[0].col_type,
@@ -10495,13 +12006,17 @@ impl Engine {
             });
             pk_inputs.push((col_idx, pk_col, val));
         }
-        let hidden_rowid_in = hidden_rowid_col.and_then(|(_, hcol)| {
-            incoming.remove(&hcol.name).or_else(|| {
-                let alias = incoming
-                    .keys()
-                    .find(|k| hpql_core::is_rowid_alias(k))
-                    .cloned();
-                alias.and_then(|k| incoming.remove(&k))
+        let non_pk_auto_in = non_pk_auto_col.and_then(|(_, acol)| {
+            incoming.remove(&acol.name).or_else(|| {
+                if Self::is_hidden_rowid_col(acol) {
+                    let alias = incoming
+                        .keys()
+                        .find(|k| hpql_core::is_rowid_alias(k))
+                        .cloned();
+                    alias.and_then(|k| incoming.remove(&k))
+                } else {
+                    None
+                }
             })
         });
         if let Some((unknown, _)) = incoming.into_iter().next() {
@@ -10553,13 +12068,13 @@ impl Engine {
                 }
             }
         }
-        if let Some((col_idx, hcol)) = hidden_rowid_col {
-            match hidden_rowid_in {
+        if let Some((col_idx, acol)) = non_pk_auto_col {
+            match non_pk_auto_in {
                 Some(Value::Null) | None => {
                     pending_auto_cols.push(col_idx);
                 }
                 Some(value) => {
-                    let coerced = input_value(hcol, Some(value))?;
+                    let coerced = input_value(acol, Some(value))?;
                     let id = match &coerced {
                         Value::I64(n) => *n,
                         Value::I32(n) => i64::from(*n),
@@ -10570,7 +12085,7 @@ impl Engine {
                         }
                     };
                     explicit_auto_id = Some(id);
-                    row.insert(hcol.name.clone(), coerced);
+                    row.insert(acol.name.clone(), coerced);
                 }
             }
         }
@@ -11587,15 +13102,20 @@ impl Engine {
                     .any(|a| Self::expr_affected_by_changed_cols(a, changed))
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
-                branches.iter().any(|(c, v)| {
-                    Self::expr_affected_by_changed_cols(c, changed)
-                        || Self::expr_affected_by_changed_cols(v, changed)
-                }) || else_expr
+                subject
                     .as_deref()
-                    .is_some_and(|e| Self::expr_affected_by_changed_cols(e, changed))
+                    .is_some_and(|s| Self::expr_affected_by_changed_cols(s, changed))
+                    || branches.iter().any(|(c, v)| {
+                        Self::expr_affected_by_changed_cols(c, changed)
+                            || Self::expr_affected_by_changed_cols(v, changed)
+                    })
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| Self::expr_affected_by_changed_cols(e, changed))
             }
             Expr::Null
             | Expr::Bool(_)
@@ -11976,6 +13496,12 @@ impl Engine {
             );
         }
         if let Some(tf) = &q.table_func {
+            if tf.name.eq_ignore_ascii_case("fts_match")
+                && let Some(fast_res) =
+                    self.try_exec_fts_match_join_fast(session, tf, q, outer_row, params, ctes)?
+            {
+                return Ok(fast_res);
+            }
             let cte = if tf.name.eq_ignore_ascii_case("fts_match") {
                 self.eval_fts_match_table_func(session, tf, outer_row, params)?
             } else {
@@ -12017,6 +13543,38 @@ impl Engine {
                 top_n_hint,
             );
         }
+        if q.table_func.is_none()
+            && q.derived.is_none()
+            && q.joins.len() == 1
+            && q.joins[0].kind == JoinKind::Inner
+            && !q.select.iter().any(|i| matches!(i, SelectItem::Star))
+            && let Some(tf) = &q.joins[0].table_func
+            && tf.name.eq_ignore_ascii_case("fts_match")
+            && !ctes.contains_key(&q.table)
+            && !sys_tables::is_virtual_system_table(&q.table)
+        {
+            let j0 = &q.joins[0];
+            let mut swapped = q.clone();
+            swapped.table.clone_from(&j0.table);
+            swapped.alias.clone_from(&j0.alias);
+            swapped.table_func = Some(tf.clone());
+            swapped.index_hint = None;
+            swapped.joins = vec![hpql_lang::ast::JoinClause {
+                kind: JoinKind::Inner,
+                table: q.table.clone(),
+                alias: q.alias.clone(),
+                subquery: None,
+                table_func: None,
+                index_hint: q.index_hint.clone(),
+                on: j0.on.clone(),
+                using_cols: j0.using_cols.clone(),
+            }];
+            if let Some(fast_res) =
+                self.try_exec_fts_match_join_fast(session, tf, &swapped, outer_row, params, ctes)?
+            {
+                return Ok(fast_res);
+            }
+        }
         let tbl = self.session_table(session, &session.database, &q.table)?;
         let _ = Self::resolve_index_hint(&tbl, q.index_hint.as_ref())?;
         for j in &q.joins {
@@ -12031,6 +13589,8 @@ impl Engine {
         }
         if session.sqlite_mode {
             self.validate_sqlite_get_columns(session, &tbl, q, outer_row, ctes)?;
+        } else {
+            self.validate_native_rowid_columns(session, &tbl, q, outer_row, ctes)?;
         }
         let mut effective_q = std::borrow::Cow::Borrowed(q);
         if let Some(rewritten) = self.apply_column_collations_to_get(session, &tbl, &effective_q) {
@@ -12068,13 +13628,14 @@ impl Engine {
         let has_where_aliases = !where_aliases.is_empty();
         let mut effective_params = std::borrow::Cow::Borrowed(params);
         let mut always_false = false;
-        if outer_row.is_none()
-            && let Some(filter) = &effective_q.filter
+        if let Some(filter) = &effective_q.filter
             && expr_has_subquery(filter)
             && let Some(pushed) = self.push_uncorrelated_in_subqueries(
                 session,
                 &tbl,
                 effective_q.alias.as_deref(),
+                &effective_q.joins,
+                outer_row,
                 filter,
                 params,
                 effective_scan,
@@ -13266,7 +14827,71 @@ impl Engine {
             if !matches!(
                 resolved_hint,
                 ResolvedIndexHint::NotIndexed | ResolvedIndexHint::NamedIndex(_)
-            ) && let Some((left, right)) = equality
+            ) && right_tbl.is_composite_pk()
+                && !left_rows.is_empty()
+                && let Some(mut rows) = Self::composite_pk_join_candidates(
+                    view,
+                    &session.database,
+                    &right_tbl,
+                    join,
+                    where_filter,
+                    outer_row,
+                    left_rows,
+                    params,
+                )?
+            {
+                if right_tbl.hidden_rowid_col().is_none() && right_tbl.rowid_column_name().is_some()
+                {
+                    for r in &mut rows {
+                        attach_rowid_alias(&right_tbl, r);
+                    }
+                }
+                return Ok((cols, rows));
+            }
+
+            let effective_equality = if matches!(
+                resolved_hint,
+                ResolvedIndexHint::NotIndexed | ResolvedIndexHint::NamedIndex(_)
+            ) {
+                equality.cloned()
+            } else {
+                let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+                let right_table_match = if join.alias.is_some() {
+                    ""
+                } else {
+                    &join.table
+                };
+                if equality.is_some_and(|(_, r)| join::has_index(&right_tbl, &r.name)) {
+                    equality.cloned()
+                } else {
+                    let mut all_eqs = Vec::new();
+                    collect_all_equijoin_cols(
+                        &join.on,
+                        right_prefix,
+                        right_table_match,
+                        &mut all_eqs,
+                    );
+                    if join.kind == JoinKind::Inner
+                        && let Some(wf) = where_filter
+                    {
+                        collect_all_equijoin_cols(
+                            wf,
+                            right_prefix,
+                            right_table_match,
+                            &mut all_eqs,
+                        );
+                    }
+                    all_eqs
+                        .into_iter()
+                        .find(|(_, r)| join::has_index(&right_tbl, &r.name))
+                        .or_else(|| equality.cloned())
+                }
+            };
+
+            if !matches!(
+                resolved_hint,
+                ResolvedIndexHint::NotIndexed | ResolvedIndexHint::NamedIndex(_)
+            ) && let Some((ref left, ref right)) = effective_equality
             {
                 if let Some(mut rows) =
                     join::candidates(view, &session.database, &right_tbl, left_rows, left, right)?
@@ -13310,6 +14935,108 @@ impl Engine {
             }
             Ok((cols, r))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_pk_join_candidates(
+        view: &dyn ReadView,
+        db: &str,
+        right_tbl: &TableDef,
+        join: &hpql_lang::ast::JoinClause,
+        where_filter: Option<&Expr>,
+        outer_row: Option<&RowMap>,
+        left_rows: &[RowMap],
+        params: &Params,
+    ) -> Result<Option<Vec<RowMap>>, HpqlError> {
+        let pk_cols = Self::pk_cols(right_tbl)?;
+        if pk_cols.len() < 2 {
+            return Ok(None);
+        }
+        let right_prefix = join.alias.as_deref().unwrap_or(&join.table);
+        let right_table = if join.alias.is_some() {
+            ""
+        } else {
+            join.table.as_str()
+        };
+        let mut eqs = Vec::new();
+        collect_all_equijoin_cols(&join.on, right_prefix, right_table, &mut eqs);
+        if join.kind == JoinKind::Inner
+            && let Some(wf) = where_filter
+        {
+            collect_all_equijoin_cols(wf, right_prefix, right_table, &mut eqs);
+        }
+        let rhs_const_filter = extract_rhs_single_table_filter(join, where_filter, outer_row);
+        let rhs_const_eqs = rhs_const_filter.as_ref().map_or_else(Vec::new, |f| {
+            collect_eq_predicates_with_joins(
+                f,
+                Some(right_tbl),
+                &right_tbl.name,
+                join.alias.as_deref(),
+                &[],
+                outer_row,
+                params,
+            )
+        });
+        #[allow(clippy::items_after_statements)]
+        enum PkBinding<'a> {
+            LeftCol(&'a ColRef),
+            Const(&'a Value),
+        }
+        let mut bindings: Vec<PkBinding<'_>> = Vec::with_capacity(pk_cols.len());
+        let mut uses_left = false;
+        for pk_col in &pk_cols {
+            if let Some((lcol, _)) = eqs.iter().find(|(_, r)| r.name == pk_col.name) {
+                bindings.push(PkBinding::LeftCol(lcol));
+                uses_left = true;
+            } else if let Some((_, val)) = rhs_const_eqs.iter().find(|(c, _)| c == &pk_col.name) {
+                bindings.push(PkBinding::Const(val));
+            } else {
+                return Ok(None);
+            }
+        }
+        if !uses_left {
+            return Ok(None);
+        }
+        let mut seen = HashSet::with_capacity(left_rows.len().min(4096));
+        let mut keys = Vec::with_capacity(left_rows.len().min(4096));
+        let mut key_buf = Vec::with_capacity(pk_cols.len() * 16);
+        for lrow in left_rows {
+            key_buf.clear();
+            let mut skip_row = false;
+            for (pk_col, binding) in pk_cols.iter().zip(&bindings) {
+                let raw = match binding {
+                    PkBinding::LeftCol(lc) => crate::eval::resolve_col_ref(lc, Some(lrow)),
+                    PkBinding::Const(v) => v,
+                };
+                if matches!(raw, Value::Null) {
+                    skip_row = true;
+                    break;
+                }
+                let candidate = crate::eval::apply_sqlite_numeric_affinity(raw, &pk_col.col_type)
+                    .unwrap_or_else(|| raw.clone());
+                let Ok(coerced) = coerce_value(candidate, &pk_col.col_type, false, &pk_col.name)
+                else {
+                    skip_row = true;
+                    break;
+                };
+                encode_index_component(&coerced, SortOrder::Asc, &mut key_buf);
+            }
+            if !skip_row && !seen.contains(key_buf.as_slice()) {
+                charge(48 + key_buf.len(), 1)?;
+                seen.insert(key_buf.clone());
+                keys.push(key_buf.clone());
+            }
+        }
+        if keys.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let data = Self::data_table_name(db, &right_tbl.name);
+        let mut matched = Vec::new();
+        for chunk in keys.chunks(4096) {
+            let raw = view.get_many(&data, chunk)?;
+            matched.extend(decode_live_rows(right_tbl, &raw)?);
+        }
+        Ok(Some(matched))
     }
 
     fn join_schema_without_scan(
@@ -13603,10 +15330,34 @@ impl Engine {
                 false,
                 params,
             )?;
-            if matches!(
+            let is_unique_pk = matches!(
                 rhs_plan,
                 AccessPlan::PkLookup { .. } | AccessPlan::CompositePkLookup { .. }
-            ) {
+            );
+            let is_indexed_reorder = !is_unique_pk
+                && matches!(base_plan, AccessPlan::FullScan)
+                && !matches!(
+                    rhs_plan,
+                    AccessPlan::FullScan | AccessPlan::VectorSearch { .. }
+                )
+                && {
+                    let base_table_match = if q.alias.is_some() {
+                        ""
+                    } else {
+                        base_tbl.name.as_str()
+                    };
+                    let mut eqs = Vec::new();
+                    collect_all_equijoin_cols(&j.on, base_qual, base_table_match, &mut eqs);
+                    if let Some(wf) = &q.filter {
+                        collect_all_equijoin_cols(wf, base_qual, base_table_match, &mut eqs);
+                    }
+                    eqs.iter().any(|(lcol, bcol)| {
+                        lcol.qualifier.as_deref().is_some_and(|lq| {
+                            lq == rhs_qual || (j.alias.is_none() && lq == j.table)
+                        }) && join::has_index(base_tbl, &bcol.name)
+                    })
+                };
+            if is_unique_pk || is_indexed_reorder {
                 return Ok(Some(UniqueRhsJoinDriver {
                     join_idx: j_idx,
                     rhs_tbl,
@@ -13660,7 +15411,7 @@ impl Engine {
             }
         }
         // Verify all pushed single-table RHS predicates (e.g. run.thread_id = ?).
-        let mut matched_rhs: Option<RowMap> = None;
+        let mut matched_rhs: Vec<RowMap> = Vec::new();
         for rrow in rhs_rows {
             let mut eval_row = rrow.clone();
             qualify_base_rows(
@@ -13670,13 +15421,12 @@ impl Engine {
                 outer_row,
             )?;
             if is_truthy(&eval_expr(&driver.rhs_filter, Some(&eval_row), params)?) {
-                matched_rhs = Some(rrow);
-                break;
+                matched_rhs.push(rrow);
             }
         }
 
-        let Some(rhs_row) = matched_rhs else {
-            // 0 rows from unique PK lookup -> INNER JOIN produces 0 rows without touching base!
+        if matched_rhs.is_empty() {
+            // 0 rows from RHS lookup -> INNER JOIN produces 0 rows without touching base!
             let mut schemas = Vec::with_capacity(q.joins.len());
             for (k, other) in q.joins.iter().enumerate() {
                 if k == driver.join_idx {
@@ -13699,71 +15449,135 @@ impl Engine {
                 }
             }
             return Ok((Vec::new(), schemas));
-        };
-
-        // Bind the single RHS row as an outer scope so `plan_access` on the base table can fold
-        // expressions like `message.message_id = json_extract(run.payload_json, '$.userMessageId')`
-        // straight into `PK_LOOKUP`!
-        let mut augmented_outer = outer_row.cloned().unwrap_or_default();
-        for (k, v) in &rhs_row {
-            augmented_outer.insert(format!("{rhs_qual}.{k}"), v.clone());
         }
-        let mut reordered_q = q.clone();
-        reordered_q.joins.remove(driver.join_idx);
-        reordered_q.filter = Some(match reordered_q.filter {
-            Some(prev) => Expr::Binary {
-                left: Box::new(prev),
-                op: BinOp::And,
-                right: Box::new(j.on.clone()),
-            },
-            None => j.on.clone(),
-        });
 
-        let base_plan = Self::plan_access(
-            base_tbl,
-            Some(&augmented_outer),
-            reordered_q.filter.as_ref(),
-            Some(&reordered_q),
-            effective_scan,
-            session.strict_indexes,
-            params,
-        )?;
-        let mut rows = self.fetch_candidates(
-            session,
-            base_tbl,
-            &base_plan,
-            Some(&reordered_q),
-            outer_row.is_none(),
-            params,
-        )?;
-        if base_tbl.hidden_rowid_col().is_none() && base_tbl.rowid_column_name().is_some() {
-            for r in &mut rows {
-                attach_rowid_alias(base_tbl, r);
-            }
-        }
-        qualify_base_rows(&mut rows, &base_tbl.name, q.alias.as_deref(), outer_row)?;
-
-        // Merge the single matched RHS row onto each base row and verify `j.on`.
-        let mut joined_rows = Vec::with_capacity(rows.len());
-        let mut sub_cache = subquery::SubqueryCache::default();
-        for mut lrow in rows {
-            charge_join(&lrow, &rhs_row, rhs_qual)?;
+        let mut joined_rows = if matched_rhs.len() == 1 {
+            let rhs_row = matched_rhs.pop().expect("len == 1");
+            // Bind the single RHS row as an outer scope so `plan_access` on the base table can fold
+            // expressions like `message.message_id = json_extract(run.payload_json, '$.userMessageId')`
+            // straight into `PK_LOOKUP`!
+            let mut augmented_outer = outer_row.cloned().unwrap_or_default();
             for (k, v) in &rhs_row {
-                lrow.insert(format!("{rhs_qual}.{k}"), v.clone());
-                lrow.entry(k.clone()).or_insert_with(|| v.clone());
+                augmented_outer.insert(format!("{rhs_qual}.{k}"), v.clone());
             }
-            if self.eval_join_on(
-                session,
-                &j.on,
-                &lrow,
-                params,
+            let mut reordered_q = q.clone();
+            reordered_q.joins.remove(driver.join_idx);
+            reordered_q.filter = Some(match reordered_q.filter {
+                Some(prev) => Expr::Binary {
+                    left: Box::new(prev),
+                    op: BinOp::And,
+                    right: Box::new(j.on.clone()),
+                },
+                None => j.on.clone(),
+            });
+
+            let base_plan = Self::plan_access(
+                base_tbl,
+                Some(&augmented_outer),
+                reordered_q.filter.as_ref(),
+                Some(&reordered_q),
                 effective_scan,
-                &mut sub_cache,
-                ctes,
-            )? {
-                joined_rows.push(lrow);
+                session.strict_indexes,
+                params,
+            )?;
+            let mut rows = self.fetch_candidates(
+                session,
+                base_tbl,
+                &base_plan,
+                Some(&reordered_q),
+                outer_row.is_none(),
+                params,
+            )?;
+            if base_tbl.hidden_rowid_col().is_none() && base_tbl.rowid_column_name().is_some() {
+                for r in &mut rows {
+                    attach_rowid_alias(base_tbl, r);
+                }
             }
-        }
+            qualify_base_rows(&mut rows, &base_tbl.name, q.alias.as_deref(), outer_row)?;
+
+            // Merge the single matched RHS row onto each base row and verify `j.on`.
+            let mut out_rows = Vec::with_capacity(rows.len());
+            let mut sub_cache = subquery::SubqueryCache::default();
+            for mut lrow in rows {
+                charge_join(&lrow, &rhs_row, rhs_qual)?;
+                for (k, v) in &rhs_row {
+                    lrow.insert(format!("{rhs_qual}.{k}"), v.clone());
+                    lrow.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if self.eval_join_on(
+                    session,
+                    &j.on,
+                    &lrow,
+                    params,
+                    effective_scan,
+                    &mut sub_cache,
+                    ctes,
+                )? {
+                    out_rows.push(lrow);
+                }
+            }
+            out_rows
+        } else {
+            // Multiple indexed RHS rows: drive from `matched_rhs`, then join `base_tbl` via its index/PK!
+            qualify_base_rows(
+                &mut matched_rhs,
+                &driver.rhs_tbl.name,
+                j.alias.as_deref(),
+                outer_row,
+            )?;
+            let base_qual = q.alias.as_deref().unwrap_or(&base_tbl.name);
+            let base_table_match = if q.alias.is_some() {
+                ""
+            } else {
+                base_tbl.name.as_str()
+            };
+            let mut all_eqs = Vec::new();
+            collect_all_equijoin_cols(&j.on, base_qual, base_table_match, &mut all_eqs);
+            if let Some(wf) = &q.filter {
+                collect_all_equijoin_cols(wf, base_qual, base_table_match, &mut all_eqs);
+            }
+            let base_eq = all_eqs
+                .iter()
+                .find(|(l, r)| {
+                    l.qualifier
+                        .as_deref()
+                        .is_some_and(|lq| lq == rhs_qual || (j.alias.is_none() && lq == j.table))
+                        && join::has_index(base_tbl, &r.name)
+                })
+                .cloned()
+                .or_else(|| all_eqs.into_iter().next());
+            let base_join = hpql_lang::ast::JoinClause {
+                kind: JoinKind::Inner,
+                table: base_tbl.name.clone(),
+                alias: q.alias.clone(),
+                index_hint: q.index_hint.clone(),
+                subquery: None,
+                table_func: None,
+                on: j.on.clone(),
+                using_cols: Vec::new(),
+            };
+            let (mut out_rows, _) = self.apply_join(
+                session,
+                &matched_rhs,
+                &base_join,
+                q.filter.as_ref(),
+                outer_row,
+                params,
+                base_eq,
+                effective_scan,
+                ctes,
+            )?;
+            // Preserve base-table precedence on unqualified column names (matching left-to-right join).
+            for row in &mut out_rows {
+                for col in &base_tbl.columns {
+                    let qk = format!("{base_qual}.{}", col.name);
+                    if let Some(val) = row.get(&qk).cloned() {
+                        row.insert(col.name.clone(), val);
+                    }
+                }
+            }
+            out_rows
+        };
 
         // Execute any remaining joins while keeping `joined_schemas` in original JOIN order.
         let mut schemas: Vec<Option<JoinedSchema>> = vec![None; q.joins.len()];
@@ -14961,6 +16775,16 @@ impl Engine {
             } => self.eval_in_subquery_3vl(
                 session, lhs_expr, subquery, *negated, row, params, allow_scan, cache, ctes,
             ),
+            Expr::TupleCmpSubquery { lhs, op, subquery } => self.eval_tuple_cmp_subquery_3vl(
+                session, lhs, *op, subquery, row, params, allow_scan, cache, ctes,
+            ),
+            Expr::TupleInSubquery {
+                lhs,
+                subquery,
+                negated,
+            } => self.eval_tuple_in_subquery_3vl(
+                session, lhs, subquery, *negated, row, params, allow_scan, cache, ctes,
+            ),
             Expr::ExistsSubquery { subquery, negated } => self.eval_exists_subquery(
                 session, subquery, *negated, row, params, allow_scan, cache, ctes,
             ),
@@ -15289,26 +17113,59 @@ impl Engine {
                 eval_expr(&rewritten, Some(row), &local_params)
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } if expr_has_subquery(expr) => {
-                for (cond, result) in branches {
-                    if self
-                        .eval_filter_3vl(
-                            session,
-                            None,
-                            cond,
-                            row,
-                            params,
-                            allow_scan,
-                            cache.as_deref_mut(),
-                            ctes,
-                        )?
-                        .unwrap_or(false)
-                    {
-                        return self.eval_expr_with_subquery_and_ctes(
-                            session, result, row, params, allow_scan, cache, ctes,
-                        );
+                if let Some(subj_expr) = subject {
+                    let subj_val = self.eval_expr_with_subquery_and_ctes(
+                        session,
+                        subj_expr,
+                        row,
+                        params,
+                        allow_scan,
+                        cache.as_deref_mut(),
+                        ctes,
+                    )?;
+                    if !matches!(subj_val, Value::Null) {
+                        for (when_expr, result) in branches {
+                            let when_val = self.eval_expr_with_subquery_and_ctes(
+                                session,
+                                when_expr,
+                                row,
+                                params,
+                                allow_scan,
+                                cache.as_deref_mut(),
+                                ctes,
+                            )?;
+                            if !matches!(when_val, Value::Null)
+                                && values_equal(&subj_val, &when_val)
+                            {
+                                return self.eval_expr_with_subquery_and_ctes(
+                                    session, result, row, params, allow_scan, cache, ctes,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (cond, result) in branches {
+                        if self
+                            .eval_filter_3vl(
+                                session,
+                                None,
+                                cond,
+                                row,
+                                params,
+                                allow_scan,
+                                cache.as_deref_mut(),
+                                ctes,
+                            )?
+                            .unwrap_or(false)
+                        {
+                            return self.eval_expr_with_subquery_and_ctes(
+                                session, result, row, params, allow_scan, cache, ctes,
+                            );
+                        }
                     }
                 }
                 match else_expr {
@@ -15395,6 +17252,26 @@ impl Engine {
                     None => Value::Null,
                 },
             ),
+            Expr::TupleCmpSubquery { lhs, op, subquery } => Ok(
+                match self.eval_tuple_cmp_subquery_3vl(
+                    session, lhs, *op, subquery, row, params, allow_scan, cache, ctes,
+                )? {
+                    Some(b) => Value::Bool(b),
+                    None => Value::Null,
+                },
+            ),
+            Expr::TupleInSubquery {
+                lhs,
+                subquery,
+                negated,
+            } => Ok(
+                match self.eval_tuple_in_subquery_3vl(
+                    session, lhs, subquery, *negated, row, params, allow_scan, cache, ctes,
+                )? {
+                    Some(b) => Value::Bool(b),
+                    None => Value::Null,
+                },
+            ),
             Expr::Binary { left, op, right } => eval_binary_with(left, *op, right, &mut |e| {
                 self.eval_expr_with_subquery_and_ctes(
                     session,
@@ -15458,6 +17335,195 @@ impl Engine {
                 Ok(val)
             }
             _ => eval_expr(expr, Some(row), params),
+        }
+    }
+
+    fn eval_tuple_cmp_values(
+        lhs: &[Value],
+        op: BinOp,
+        rhs: &[Value],
+    ) -> Result<Option<bool>, HpqlError> {
+        if lhs.len() != rhs.len() || lhs.is_empty() {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!(
+                    "row-value comparison arity mismatch: left has {} columns, right has {}",
+                    lhs.len(),
+                    rhs.len()
+                ),
+            });
+        }
+        match op {
+            BinOp::Is | BinOp::IsNot => {
+                let all_eq = lhs.iter().zip(rhs).all(|(l, r)| match (l, r) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, _) | (_, Value::Null) => false,
+                    _ => values_equal(l, r),
+                });
+                Ok(Some(if op == BinOp::Is { all_eq } else { !all_eq }))
+            }
+            BinOp::Eq | BinOp::NotEq => {
+                let mut saw_null = false;
+                for (l, r) in lhs.iter().zip(rhs) {
+                    if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                        saw_null = true;
+                    } else if !values_equal(l, r) {
+                        return Ok(Some(op == BinOp::NotEq));
+                    }
+                }
+                if saw_null {
+                    Ok(None)
+                } else {
+                    Ok(Some(op == BinOp::Eq))
+                }
+            }
+            BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let strict = match op {
+                    BinOp::Lt | BinOp::LtEq => BinOp::Lt,
+                    _ => BinOp::Gt,
+                };
+                for (l, r) in lhs.iter().zip(rhs) {
+                    if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                        return Ok(None);
+                    }
+                    if values_equal(l, r) {
+                        continue;
+                    }
+                    let cmp_val = eval_binary_values(l, strict, r)?;
+                    return Ok(as_tribool(&cmp_val));
+                }
+                Ok(Some(matches!(op, BinOp::LtEq | BinOp::GtEq)))
+            }
+            _ => Err(HpqlError::Syntax {
+                offset: 0,
+                message: "unsupported operator for row-value tuple comparison".to_owned(),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tuple_cmp_subquery_3vl(
+        &self,
+        session: &Session,
+        lhs: &[Expr],
+        op: BinOp,
+        subquery: &GetQuery,
+        row: &RowMap,
+        params: &Params,
+        allow_scan: bool,
+        mut cache: Option<&mut subquery::SubqueryCache>,
+        ctes: &CteEnv,
+    ) -> Result<Option<bool>, HpqlError> {
+        let mut lhs_vals = Vec::with_capacity(lhs.len());
+        for e in lhs {
+            let v = if expr_has_subquery(e) {
+                self.eval_expr_with_subquery_and_ctes(
+                    session,
+                    e,
+                    row,
+                    params,
+                    allow_scan,
+                    cache.as_deref_mut(),
+                    ctes,
+                )?
+            } else {
+                eval_expr(e, Some(row), params)?
+            };
+            lhs_vals.push(v);
+        }
+        let is_uncorr = subquery::is_uncorrelated(self, session, subquery, ctes);
+        let outer = (!is_uncorr).then_some(row);
+        let QueryResult::Rows {
+            columns, mut rows, ..
+        } = self.exec_get_with_context(session, subquery, outer, params, allow_scan, ctes, None)?
+        else {
+            return Ok(None);
+        };
+        if columns.len() != lhs.len() {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!(
+                    "row-value subquery returned {} columns, expected {}",
+                    columns.len(),
+                    lhs.len()
+                ),
+            });
+        }
+        if rows.len() > 1 {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: "row-value subquery returned more than one row".to_owned(),
+            });
+        }
+        let rhs_vals = rows
+            .pop()
+            .map_or_else(|| vec![Value::Null; lhs.len()], |r| r.values);
+        Self::eval_tuple_cmp_values(&lhs_vals, op, &rhs_vals)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tuple_in_subquery_3vl(
+        &self,
+        session: &Session,
+        lhs: &[Expr],
+        subquery: &GetQuery,
+        negated: bool,
+        row: &RowMap,
+        params: &Params,
+        allow_scan: bool,
+        mut cache: Option<&mut subquery::SubqueryCache>,
+        ctes: &CteEnv,
+    ) -> Result<Option<bool>, HpqlError> {
+        let mut lhs_vals = Vec::with_capacity(lhs.len());
+        for e in lhs {
+            let v = if expr_has_subquery(e) {
+                self.eval_expr_with_subquery_and_ctes(
+                    session,
+                    e,
+                    row,
+                    params,
+                    allow_scan,
+                    cache.as_deref_mut(),
+                    ctes,
+                )?
+            } else {
+                eval_expr(e, Some(row), params)?
+            };
+            lhs_vals.push(v);
+        }
+        let is_uncorr = subquery::is_uncorrelated(self, session, subquery, ctes);
+        let outer = (!is_uncorr).then_some(row);
+        let QueryResult::Rows { columns, rows, .. } =
+            self.exec_get_with_context(session, subquery, outer, params, allow_scan, ctes, None)?
+        else {
+            return Ok(Some(negated));
+        };
+        if columns.len() != lhs.len() {
+            return Err(HpqlError::Syntax {
+                offset: 0,
+                message: format!(
+                    "row-value IN subquery returned {} columns, expected {}",
+                    columns.len(),
+                    lhs.len()
+                ),
+            });
+        }
+        if rows.is_empty() {
+            return Ok(Some(negated));
+        }
+        let mut saw_null = false;
+        for r in &rows {
+            charge(0, 1)?;
+            match Self::eval_tuple_cmp_values(&lhs_vals, BinOp::Eq, &r.values)? {
+                Some(true) => return Ok(Some(!negated)),
+                None => saw_null = true,
+                Some(false) => {}
+            }
+        }
+        if saw_null {
+            Ok(None)
+        } else {
+            Ok(Some(negated))
         }
     }
 
@@ -15850,6 +17916,14 @@ impl Engine {
                 &q.assignments,
                 &q.returning,
             )?;
+        } else {
+            validate_native_dml_rowid_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &q.assignments,
+                &q.returning,
+            )?;
         }
         let ctes = if q.ctes.is_empty() {
             CteEnv::new()
@@ -15878,6 +17952,8 @@ impl Engine {
                 session,
                 &tbl,
                 effective_q.alias.as_deref(),
+                &[],
+                None,
                 &effective_q.filter,
                 params,
                 effective_q.allow_scan,
@@ -16831,7 +18907,12 @@ impl Engine {
         set_cols: &[&str],
         updates: Vec<(Value, Vec<Value>)>,
     ) -> Result<usize, HpqlError> {
-        self.authorize_session_table_privilege(session, &session.database, table, Privilege::Write)?;
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            table,
+            Privilege::Write,
+        )?;
         self.authorize_session_table_privilege(session, &session.database, table, Privilege::Read)?;
         if set_cols.is_empty() || updates.is_empty() {
             return Ok(0);
@@ -17591,6 +19672,14 @@ impl Engine {
         let tbl = self.session_table(session, &session.database, &q.table)?;
         if session.sqlite_mode {
             validate_sqlite_dml_columns(&tbl, q.alias.as_deref(), &q.filter, &[], &q.returning)?;
+        } else {
+            validate_native_dml_rowid_columns(
+                &tbl,
+                q.alias.as_deref(),
+                &q.filter,
+                &[],
+                &q.returning,
+            )?;
         }
         let ctes = if q.ctes.is_empty() {
             CteEnv::new()
@@ -17619,6 +19708,8 @@ impl Engine {
                 session,
                 &tbl,
                 effective_q.alias.as_deref(),
+                &[],
+                None,
                 &effective_q.filter,
                 params,
                 effective_q.allow_scan,
@@ -18539,12 +20630,14 @@ fn expr_references_any_col(expr: &Expr) -> bool {
         }
         Expr::FuncCall { args, .. } => args.iter().any(expr_references_any_col),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, t)| expr_references_any_col(c) || expr_references_any_col(t))
+            subject.as_deref().is_some_and(expr_references_any_col)
+                || branches
+                    .iter()
+                    .any(|(c, t)| expr_references_any_col(c) || expr_references_any_col(t))
                 || else_expr.as_deref().is_some_and(expr_references_any_col)
         }
         _ => false,
@@ -18583,11 +20676,23 @@ pub(crate) fn encode_row_for_table(tbl: &TableDef, row: &RowMap) -> Result<Vec<u
         })
         .collect();
     let indexed = row_codec::encode_indexed_refs(&values)?;
+    if indexed.len() > MAX_DECOMPRESSED_ROW_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "row exceeds maximum size of 64 MiB".into(),
+        ));
+    }
     if indexed.len() >= 4096 {
         let raw = postcard::to_allocvec(&values)
             .map_err(|e| HpqlError::Storage(format!("positional row encoding failed: {e}")))?;
+        if raw.len() > MAX_DECOMPRESSED_ROW_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "row exceeds maximum size of 64 MiB".into(),
+            ));
+        }
         let compressed = lz4_flex::compress_prepend_size(&raw);
-        if compressed.len() + 1 < indexed.len() {
+        if compressed.len() + 1 < indexed.len()
+            && raw.len() <= compressed.len().saturating_mul(260).saturating_add(1024)
+        {
             let mut out = Vec::with_capacity(1 + compressed.len());
             out.push(ROW_CODEC_POS_LZ4);
             out.extend_from_slice(&compressed);
@@ -18658,6 +20763,36 @@ pub(crate) fn decode_positional_for_table(
             .collect();
     }
     Ok(vals)
+}
+
+/// Decodes only `needed` column indices via `IndexedRowView::decode_selected` when possible,
+/// falling back to full row decoding for legacy/LZ4 codecs or virtual generated columns.
+fn decode_selected_or_full_row(
+    tbl: &TableDef,
+    bytes: &[u8],
+    needed: Option<&[usize]>,
+    attach_rowid: bool,
+) -> Result<RowMap, HpqlError> {
+    let mut row = if let Some(indices) = needed
+        && !tbl.has_virtual_generated_columns()
+        && let Some(iv) = row_codec::IndexedRowView::parse(bytes)
+    {
+        charge(32 + indices.len() * 48, indices.len().max(1))?;
+        let vals = iv.decode_selected(indices)?;
+        let mut map = RowMap::new();
+        for (&ci, v) in indices.iter().zip(vals) {
+            if let Some(col) = tbl.columns.get(ci) {
+                map.insert(col.name.clone(), v);
+            }
+        }
+        map
+    } else {
+        decode_row_for_table(tbl, bytes)?
+    };
+    if attach_rowid {
+        attach_rowid_alias(tbl, &mut row);
+    }
+    Ok(row)
 }
 
 /// Decodes a row stored with `0x04`, `0x02`/`0x03`, or legacy map codecs (`0x00`/`0x01`).
@@ -18809,13 +20944,13 @@ pub(crate) fn verify_check_constraints(tbl: &TableDef, row: &RowMap) -> Result<(
     Ok(())
 }
 
-const MAX_DECOMPRESSED_ROW_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DECOMPRESSED_ROW_BYTES: usize = 64 * 1024 * 1024;
 
 fn charge_decompression(bytes: &[u8]) -> Result<(), HpqlError> {
     if let Some(len) = bytes.first_chunk::<4>() {
         let uncompressed = u32::from_le_bytes(*len) as usize;
         if uncompressed > MAX_DECOMPRESSED_ROW_BYTES
-            || uncompressed > bytes.len().saturating_mul(256).saturating_add(1024)
+            || uncompressed > bytes.len().saturating_mul(260).saturating_add(1024)
         {
             return Err(HpqlError::ResourceLimit(
                 "decompressed row exceeds bounds".into(),
@@ -18856,9 +20991,16 @@ fn hydrate_positional_row(tbl: &TableDef, vals: Vec<Value>) -> RowMap {
 pub(crate) fn encode_row_payload(row: &RowMap) -> Result<Vec<u8>, HpqlError> {
     let raw = postcard::to_allocvec(row)
         .map_err(|e| HpqlError::Storage(format!("row binary encoding failed: {e}")))?;
+    if raw.len() > MAX_DECOMPRESSED_ROW_BYTES {
+        return Err(HpqlError::ResourceLimit(
+            "row exceeds maximum size of 64 MiB".into(),
+        ));
+    }
     if raw.len() >= LZ4_MIN_ROW_BYTES {
         let compressed = lz4_flex::compress_prepend_size(&raw);
-        if compressed.len() < raw.len() {
+        if compressed.len() < raw.len()
+            && raw.len() <= compressed.len().saturating_mul(260).saturating_add(1024)
+        {
             let mut out = Vec::with_capacity(1 + compressed.len());
             out.push(ROW_CODEC_LZ4);
             out.extend_from_slice(&compressed);
@@ -19275,6 +21417,10 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
             Expr::InSubquery { expr, subquery, .. } => {
                 expr_has_for_update(expr) || query_has_for_update(subquery)
             }
+            Expr::TupleCmpSubquery { lhs, subquery, .. }
+            | Expr::TupleInSubquery { lhs, subquery, .. } => {
+                lhs.iter().any(expr_has_for_update) || query_has_for_update(subquery)
+            }
             Expr::Binary { left, right, .. } => {
                 expr_has_for_update(left) || expr_has_for_update(right)
             }
@@ -19285,12 +21431,14 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                 expr_has_for_update(expr) || list.iter().any(expr_has_for_update)
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
-                branches
-                    .iter()
-                    .any(|(c, r)| expr_has_for_update(c) || expr_has_for_update(r))
+                subject.as_deref().is_some_and(expr_has_for_update)
+                    || branches
+                        .iter()
+                        .any(|(c, r)| expr_has_for_update(c) || expr_has_for_update(r))
                     || else_expr.as_deref().is_some_and(expr_has_for_update)
             }
             Expr::Window { func, over } => {
@@ -19299,6 +21447,7 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                     || over.order_by.iter().any(|o| expr_has_for_update(&o.expr))
             }
             Expr::GroupConcat(group) => group.expressions().any(expr_has_for_update),
+            Expr::OrderedAgg(oa) => oa.expressions().any(expr_has_for_update),
             Expr::FilteredAgg { agg, filter } => {
                 expr_has_for_update(agg) || expr_has_for_update(filter)
             }
@@ -19427,8 +21576,7 @@ fn qualifier_matches_joins(qualifier: &str, joins: &[hpql_lang::ast::JoinClause]
 fn is_foldable_probe_func(name: &str, args: &[Expr]) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "count" | "sum" | "avg" | "total" | "json_group_array" | "json_group_object" | "uuid"
-        | "uuid7" | "random" | "randomblob" | "now" | "changes" | "total_changes"
-        | "last_insert_rowid" | "raise" => false,
+        | "uuid7" | "random" | "randomblob" | "now" | "raise" => false,
         "min" | "max" if args.len() <= 1 => false,
         "unix_timestamp" if args.is_empty() => false,
         "julianday" | "unixepoch" | "strftime" | "date" | "time" | "datetime" => {
@@ -19486,15 +21634,20 @@ fn is_foldable_probe_expr(
                     .all(|a| is_foldable_probe_expr(a, table, alias, joins, outer))
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().all(|(c, v)| {
-                is_foldable_probe_expr(c, table, alias, joins, outer)
-                    && is_foldable_probe_expr(v, table, alias, joins, outer)
-            }) && else_expr
+            subject
                 .as_deref()
-                .is_none_or(|e| is_foldable_probe_expr(e, table, alias, joins, outer))
+                .is_none_or(|s| is_foldable_probe_expr(s, table, alias, joins, outer))
+                && branches.iter().all(|(c, v)| {
+                    is_foldable_probe_expr(c, table, alias, joins, outer)
+                        && is_foldable_probe_expr(v, table, alias, joins, outer)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| is_foldable_probe_expr(e, table, alias, joins, outer))
         }
         Expr::InList { expr, list, .. } => {
             is_foldable_probe_expr(expr, table, alias, joins, outer)
@@ -19574,13 +21727,15 @@ fn collect_eq_predicates_with_joins(
         }
         Expr::Binary {
             left,
-            op: BinOp::Eq,
+            op: op @ (BinOp::Eq | BinOp::Is),
             right,
         } => {
+            let is_op = *op == BinOp::Is;
             if let Expr::Col(col) = left.as_ref()
                 && !matches!(right.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
+                && !(is_op && matches!(val, Value::Null))
                 && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, right, &val)
             {
                 out.push((col.name.clone(), val));
@@ -19588,6 +21743,7 @@ fn collect_eq_predicates_with_joins(
                 && !matches!(left.as_ref(), Expr::Collate { nocase: true, .. })
                 && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
                 && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
+                && !(is_op && matches!(val, Value::Null))
                 && !sqlite_numeric_affinity_blocks_text_index(table, &col.name, left, &val)
             {
                 out.push((col.name.clone(), val));
@@ -19679,7 +21835,7 @@ fn collect_table_schema_cols(tbl: &TableDef, joined_schemas: &[JoinedSchema]) ->
 
 fn expr_has_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => true,
+        Expr::GroupConcat(_) | Expr::OrderedAgg(_) | Expr::FilteredAgg { .. } => true,
         // Window functions (`... OVER (...)`) never trigger GROUP BY aggregation.
         Expr::FuncCall { name, args, .. } => match name.to_ascii_uppercase().as_str() {
             "COUNT" | "SUM" | "AVG" | "TOTAL" | "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => true,
@@ -19694,13 +21850,18 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
             expr_has_aggregate(expr) || list.iter().any(expr_has_aggregate)
         }
         Expr::InSubquery { expr, .. } => expr_has_aggregate(expr),
+        Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+            lhs.iter().any(expr_has_aggregate)
+        }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, r)| expr_has_aggregate(c) || expr_has_aggregate(r))
+            subject.as_deref().is_some_and(expr_has_aggregate)
+                || branches
+                    .iter()
+                    .any(|(c, r)| expr_has_aggregate(c) || expr_has_aggregate(r))
                 || else_expr.as_deref().is_some_and(expr_has_aggregate)
         }
         _ => false,
@@ -19835,6 +21996,7 @@ fn eval_having_expr_with_select(
     )?))
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_aggregate_expr(
     expr: &Expr,
     bucket: &[&RowMap],
@@ -19898,12 +22060,25 @@ fn eval_aggregate_expr(
             })
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            for (cond, result) in branches {
-                if is_truthy(&eval_aggregate_expr(cond, bucket, ctx)?) {
-                    return eval_aggregate_expr(result, bucket, ctx);
+            if let Some(subj_expr) = subject {
+                let subj_val = eval_aggregate_expr(subj_expr, bucket, ctx)?;
+                if !matches!(subj_val, Value::Null) {
+                    for (when_expr, result) in branches {
+                        let when_val = eval_aggregate_expr(when_expr, bucket, ctx)?;
+                        if !matches!(when_val, Value::Null) && values_equal(&subj_val, &when_val) {
+                            return eval_aggregate_expr(result, bucket, ctx);
+                        }
+                    }
+                }
+            } else {
+                for (cond, result) in branches {
+                    if is_truthy(&eval_aggregate_expr(cond, bucket, ctx)?) {
+                        return eval_aggregate_expr(result, bucket, ctx);
+                    }
                 }
             }
             match else_expr {
@@ -19912,6 +22087,7 @@ fn eval_aggregate_expr(
             }
         }
         Expr::GroupConcat(group) => group::concatenate(group, bucket, ctx),
+        Expr::OrderedAgg(oa) => eval_ordered_agg_aggregate(oa, bucket, ctx),
         Expr::FilteredAgg { agg, filter } => {
             let mut filtered: Vec<&RowMap> = Vec::with_capacity(bucket.len());
             for &row in bucket {
@@ -19932,6 +22108,47 @@ fn eval_aggregate_expr(
             ctx.eval_opt_row(expr, first)
         }
     }
+}
+
+fn eval_ordered_agg_aggregate(
+    oa: &hpql_lang::ast::OrderedAgg,
+    bucket: &[&RowMap],
+    ctx: &mut AggCtx<'_>,
+) -> Result<Value, HpqlError> {
+    let n = bucket.len();
+    let order = &oa.order_by;
+    let sorted_bucket: Vec<&RowMap> = if order.is_empty() || n <= 1 {
+        bucket.to_vec()
+    } else {
+        charge(
+            n.saturating_mul(64 + size_of::<Value>() * order.len()),
+            n.saturating_mul(order.len())
+                .saturating_mul(n.max(1).ilog2() as usize),
+        )?;
+        let mut keyed: Vec<(Vec<Value>, &RowMap)> = Vec::with_capacity(n);
+        for &row in bucket {
+            let keys = order
+                .iter()
+                .map(|item| ctx.eval_row(&item.expr, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            keyed.push((keys, row));
+        }
+        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, order));
+        keyed.into_iter().map(|(_, r)| r).collect()
+    };
+    let synthetic = Expr::FuncCall {
+        name: oa.name.clone(),
+        distinct: oa.distinct,
+        args: oa.args.clone(),
+    };
+    eval_aggregate_func(
+        &synthetic,
+        &oa.name,
+        oa.distinct,
+        &oa.args,
+        &sorted_bucket,
+        ctx,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -20493,7 +22710,7 @@ fn eval_vector_filter(
 }
 
 pub(super) fn table_func_columns(name: &str) -> Result<Vec<String>, HpqlError> {
-    if name.eq_ignore_ascii_case("json_each") {
+    if name.eq_ignore_ascii_case("json_each") || name.eq_ignore_ascii_case("json_tree") {
         Ok(crate::eval::JSON_EACH_COLUMNS
             .iter()
             .map(|c| (*c).to_owned())
@@ -20517,7 +22734,11 @@ fn eval_table_func(
         .iter()
         .map(|arg| eval_expr(arg, outer_row, params))
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = crate::eval::eval_json_each(&args)?;
+    let rows = if tf.name.eq_ignore_ascii_case("json_tree") {
+        crate::eval::eval_json_tree(&args)?
+    } else {
+        crate::eval::eval_json_each(&args)?
+    };
     Ok((cols, rows))
 }
 
@@ -20530,15 +22751,21 @@ fn expr_has_qualifier(expr: &Expr) -> bool {
             expr_has_qualifier(expr) || list.iter().any(expr_has_qualifier)
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_has_qualifier),
+        Expr::OrderedAgg(oa) => oa.expressions().any(expr_has_qualifier),
+        Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+            lhs.iter().any(expr_has_qualifier)
+        }
         Expr::FilteredAgg { agg, filter } => expr_has_qualifier(agg) || expr_has_qualifier(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_qualifier),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_qualifier(c) || expr_has_qualifier(v))
+            subject.as_deref().is_some_and(expr_has_qualifier)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_qualifier(c) || expr_has_qualifier(v))
                 || else_expr.as_deref().is_some_and(expr_has_qualifier)
         }
         _ => false,
@@ -20595,6 +22822,8 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         Expr::ScalarSubquery(_)
         | Expr::ExistsSubquery { .. }
         | Expr::InSubquery { .. }
+        | Expr::TupleCmpSubquery { .. }
+        | Expr::TupleInSubquery { .. }
         | Expr::Exists { .. } => true,
         Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
             expr_has_subquery(inner)
@@ -20604,15 +22833,18 @@ fn expr_has_subquery(expr: &Expr) -> bool {
             expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
         }
         Expr::GroupConcat(group) => group.expressions().any(expr_has_subquery),
+        Expr::OrderedAgg(oa) => oa.expressions().any(expr_has_subquery),
         Expr::FilteredAgg { agg, filter } => expr_has_subquery(agg) || expr_has_subquery(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_has_subquery),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_subquery(c) || expr_has_subquery(v))
+            subject.as_deref().is_some_and(expr_has_subquery)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_subquery(c) || expr_has_subquery(v))
                 || else_expr.as_deref().is_some_and(expr_has_subquery)
         }
         _ => false,
@@ -20800,10 +23032,28 @@ pub(super) fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
             subquery: subquery.clone(),
             negated: *negated,
         },
+        Expr::TupleCmpSubquery { lhs, op, subquery } => Expr::TupleCmpSubquery {
+            lhs: lhs.iter().map(|e| tag_nocase_expr(e, specs)).collect(),
+            op: *op,
+            subquery: subquery.clone(),
+        },
+        Expr::TupleInSubquery {
+            lhs,
+            subquery,
+            negated,
+        } => Expr::TupleInSubquery {
+            lhs: lhs.iter().map(|e| tag_nocase_expr(e, specs)).collect(),
+            subquery: subquery.clone(),
+            negated: *negated,
+        },
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => Expr::Case {
+            subject: subject
+                .as_deref()
+                .map(|s| Box::new(tag_nocase_expr(s, specs))),
             branches: branches
                 .iter()
                 .map(|(c, v)| (tag_nocase_expr(c, specs), tag_nocase_expr(v, specs)))
@@ -20854,6 +23104,20 @@ pub(super) fn tag_nocase_expr(expr: &Expr, specs: &NocaseColSpecs) -> Expr {
                 })
                 .collect(),
             separator: tag_nocase_expr(&g.separator, specs),
+        })),
+        Expr::OrderedAgg(oa) => Expr::OrderedAgg(Box::new(hpql_lang::ast::OrderedAgg {
+            name: oa.name.clone(),
+            distinct: oa.distinct,
+            args: oa.args.iter().map(|a| tag_nocase_expr(a, specs)).collect(),
+            order_by: oa
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: tag_nocase_expr(&o.expr, specs),
+                    order: o.order,
+                    nulls: o.nulls,
+                })
+                .collect(),
         })),
         Expr::FilteredAgg { agg, filter } => Expr::FilteredAgg {
             agg: Box::new(tag_nocase_expr(agg, specs)),
@@ -21062,12 +23326,14 @@ fn expr_has_values_call(expr: &Expr) -> bool {
             expr_has_values_call(expr) || list.iter().any(expr_has_values_call)
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_has_values_call(c) || expr_has_values_call(v))
+            subject.as_deref().is_some_and(expr_has_values_call)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_values_call(c) || expr_has_values_call(v))
                 || else_expr.as_deref().is_some_and(expr_has_values_call)
         }
         Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
@@ -21076,12 +23342,17 @@ fn expr_has_values_call(expr: &Expr) -> bool {
         Expr::InSubquery { expr, subquery, .. } => {
             expr_has_values_call(expr) || get_has_values_call(subquery)
         }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter().any(expr_has_values_call) || get_has_values_call(subquery)
+        }
         Expr::Window { func, over } => {
             expr_has_values_call(func)
                 || over.partition_by.iter().any(expr_has_values_call)
                 || over.order_by.iter().any(|o| expr_has_values_call(&o.expr))
         }
         Expr::GroupConcat(g) => g.expressions().any(expr_has_values_call),
+        Expr::OrderedAgg(oa) => oa.expressions().any(expr_has_values_call),
         Expr::FilteredAgg { agg, filter } => {
             expr_has_values_call(agg) || expr_has_values_call(filter)
         }
@@ -21224,9 +23495,15 @@ fn bind_conflict_values(
             negated: *negated,
         }),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            let bound_subject = subject
+                .as_deref()
+                .map(|s| bind_conflict_values(s, incoming, params, next_id))
+                .transpose()?
+                .map(Box::new);
             let mut bound_branches = Vec::with_capacity(branches.len());
             for (c, v) in branches {
                 bound_branches.push((
@@ -21240,6 +23517,7 @@ fn bind_conflict_values(
                 .transpose()?
                 .map(Box::new);
             Ok(Expr::Case {
+                subject: bound_subject,
                 branches: bound_branches,
                 else_expr: bound_else,
             })
@@ -21259,6 +23537,30 @@ fn bind_conflict_values(
             negated,
         } => Ok(Expr::InSubquery {
             expr: Box::new(bind_conflict_values(expr, incoming, params, next_id)?),
+            subquery: Box::new(bind_conflict_values_get(
+                subquery, incoming, params, next_id,
+            )?),
+            negated: *negated,
+        }),
+        Expr::TupleCmpSubquery { lhs, op, subquery } => Ok(Expr::TupleCmpSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| bind_conflict_values(e, incoming, params, next_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            op: *op,
+            subquery: Box::new(bind_conflict_values_get(
+                subquery, incoming, params, next_id,
+            )?),
+        }),
+        Expr::TupleInSubquery {
+            lhs,
+            subquery,
+            negated,
+        } => Ok(Expr::TupleInSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| bind_conflict_values(e, incoming, params, next_id))
+                .collect::<Result<Vec<_>, _>>()?,
             subquery: Box::new(bind_conflict_values_get(
                 subquery, incoming, params, next_id,
             )?),
@@ -21301,6 +23603,26 @@ fn bind_conflict_values(
                 })
                 .collect::<Result<Vec<_>, HpqlError>>()?,
             separator: bind_conflict_values(&g.separator, incoming, params, next_id)?,
+        }))),
+        Expr::OrderedAgg(oa) => Ok(Expr::OrderedAgg(Box::new(hpql_lang::ast::OrderedAgg {
+            name: oa.name.clone(),
+            distinct: oa.distinct,
+            args: oa
+                .args
+                .iter()
+                .map(|a| bind_conflict_values(a, incoming, params, next_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            order_by: oa
+                .order_by
+                .iter()
+                .map(|o| {
+                    Ok(OrderItem {
+                        expr: bind_conflict_values(&o.expr, incoming, params, next_id)?,
+                        order: o.order,
+                        nulls: o.nulls,
+                    })
+                })
+                .collect::<Result<Vec<_>, HpqlError>>()?,
         }))),
         Expr::FilteredAgg { agg, filter } => Ok(Expr::FilteredAgg {
             agg: Box::new(bind_conflict_values(agg, incoming, params, next_id)?),
@@ -21380,9 +23702,13 @@ pub(crate) fn validate_deterministic_row_expr(
             Ok(())
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                validate_deterministic_row_expr(tbl, s, context, out_cols)?;
+            }
             for (cond, val) in branches {
                 validate_deterministic_row_expr(tbl, cond, context, out_cols)?;
                 validate_deterministic_row_expr(tbl, val, context, out_cols)?;
@@ -21453,17 +23779,20 @@ pub(crate) fn validate_deterministic_row_expr(
         }
         Expr::ScalarSubquery(_)
         | Expr::InSubquery { .. }
+        | Expr::TupleCmpSubquery { .. }
+        | Expr::TupleInSubquery { .. }
         | Expr::ExistsSubquery { .. }
         | Expr::Exists { .. } => Err(HpqlError::Storage(format!(
             "subqueries are not allowed in {context} on `{}`",
             tbl.name
         ))),
-        Expr::Window { .. } | Expr::GroupConcat(_) | Expr::FilteredAgg { .. } => {
-            Err(HpqlError::Storage(format!(
-                "window/aggregate expressions are not allowed in {context} on `{}`",
-                tbl.name
-            )))
-        }
+        Expr::Window { .. }
+        | Expr::GroupConcat(_)
+        | Expr::OrderedAgg(_)
+        | Expr::FilteredAgg { .. } => Err(HpqlError::Storage(format!(
+            "window/aggregate expressions are not allowed in {context} on `{}`",
+            tbl.name
+        ))),
         _ => Err(HpqlError::Storage(format!(
             "unsupported expression in {context} on `{}`",
             tbl.name
@@ -21569,9 +23898,16 @@ fn canonicalize_table_expr_with_params(
             })
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            let csubject = match subject.as_deref() {
+                Some(s) => Some(Box::new(canonicalize_table_expr_with_params(
+                    s, table, alias, params,
+                )?)),
+                None => None,
+            };
             let mut cbranches = Vec::with_capacity(branches.len());
             for (c, v) in branches {
                 cbranches.push((
@@ -21586,6 +23922,7 @@ fn canonicalize_table_expr_with_params(
                 None => None,
             };
             Some(Expr::Case {
+                subject: csubject,
                 branches: cbranches,
                 else_expr: celse,
             })
@@ -21703,10 +24040,34 @@ fn canonicalize_partial_expr_lenient(
             subquery: subquery.clone(),
             negated: *negated,
         },
+        Expr::TupleCmpSubquery { lhs, op, subquery } => Expr::TupleCmpSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| canonicalize_partial_expr_lenient(e, table, alias, params))
+                .collect(),
+            op: *op,
+            subquery: subquery.clone(),
+        },
+        Expr::TupleInSubquery {
+            lhs,
+            subquery,
+            negated,
+        } => Expr::TupleInSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| canonicalize_partial_expr_lenient(e, table, alias, params))
+                .collect(),
+            subquery: subquery.clone(),
+            negated: *negated,
+        },
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => Expr::Case {
+            subject: subject
+                .as_deref()
+                .map(|s| Box::new(canonicalize_partial_expr_lenient(s, table, alias, params))),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
@@ -22741,6 +25102,13 @@ pub(super) fn compute_col_range_bounds(
         if is_lower {
             let candidate = if inclusive {
                 full
+            } else if is_pk {
+                // Single-column PK keys are exact full keys (no trailing suffix or terminator).
+                // In lexicographical byte order, `full || 0x00` is the exact immediate successor
+                // of `full` (so e.g. `id > ''` seeks `[0x06, 0x00]` and `id > 'a'` seeks
+                // `[0x06, b'a', 0x00]`, including `'aa'`).
+                full.push(0x00);
+                full
             } else {
                 match next_key_prefix(&full) {
                     Some(k) => k,
@@ -22756,7 +25124,12 @@ pub(super) fn compute_col_range_bounds(
             }
         } else {
             let candidate = if inclusive {
-                next_key_prefix(&full)
+                if is_pk {
+                    full.push(0x00);
+                    Some(full)
+                } else {
+                    next_key_prefix(&full)
+                }
             } else {
                 Some(full)
             };
@@ -23379,6 +25752,103 @@ fn normalize_expr_index_val(expr: &Expr, val: Value) -> Value {
     val
 }
 
+fn expr_produces_str(expr: &Expr) -> bool {
+    match expr {
+        Expr::Str(_) | Expr::Collate { .. } => true,
+        Expr::FuncCall { name, .. } => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "lower"
+                | "upper"
+                | "trim"
+                | "ltrim"
+                | "rtrim"
+                | "substr"
+                | "substring"
+                | "replace"
+                | "json_type"
+                | "typeof"
+                | "hex"
+                | "quote"
+                | "printf"
+                | "char"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns all type-tagged index key variants that are semantically `=` to `val`
+/// under [`crate::eval::values_equal`] when seeking a dynamically typed expression index
+/// (such as `json_extract(p, '$.b')`, which may store `Bool(true)` while the query seeks `= 1`,
+/// or `I64(1)`/`F64(1.0)` while the query seeks `= true`).
+fn expr_index_probe_variants(expr: &Expr, val: &Value) -> Vec<Value> {
+    if matches!(expr, Expr::Collate { nocase: true, .. })
+        || expr_produces_bool(expr)
+        || expr_produces_str(expr)
+    {
+        return vec![coerce_expr_index_probe(expr, val)];
+    }
+    let mut out = Vec::with_capacity(4);
+    match val {
+        Value::Bool(b) => {
+            let n = i64::from(*b);
+            out.push(Value::Bool(*b));
+            out.push(Value::I64(n));
+            out.push(Value::I32(i32::from(*b)));
+            out.push(Value::F64(f64::from(u8::from(*b))));
+        }
+        Value::I64(n) => {
+            out.push(Value::I64(*n));
+            if *n == 0 {
+                out.push(Value::Bool(false));
+            } else if *n == 1 {
+                out.push(Value::Bool(true));
+            }
+            if let Ok(i) = i32::try_from(*n) {
+                out.push(Value::I32(i));
+            }
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            if n.unsigned_abs() <= (1_u64 << 53) {
+                let f = *n as f64;
+                if (f as i64) == *n {
+                    out.push(Value::F64(f));
+                }
+            }
+        }
+        Value::I32(n) => {
+            let n64 = i64::from(*n);
+            out.push(Value::I32(*n));
+            out.push(Value::I64(n64));
+            if *n == 0 {
+                out.push(Value::Bool(false));
+            } else if *n == 1 {
+                out.push(Value::Bool(true));
+            }
+            out.push(Value::F64(f64::from(*n)));
+        }
+        Value::F64(f) if f.is_finite() => {
+            let canon = if *f == 0.0 { 0.0 } else { *f };
+            out.push(Value::F64(canon));
+            if canon.fract() == 0.0
+                && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&canon)
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                let n64 = canon as i64;
+                out.push(Value::I64(n64));
+                if let Ok(i) = i32::try_from(n64) {
+                    out.push(Value::I32(i));
+                }
+                if n64 == 0 {
+                    out.push(Value::Bool(false));
+                } else if n64 == 1 {
+                    out.push(Value::Bool(true));
+                }
+            }
+        }
+        other => out.push(other.clone()),
+    }
+    out
+}
+
 fn coerce_expr_index_probe(expr: &Expr, val: &Value) -> Value {
     if matches!(expr, Expr::Collate { nocase: true, .. })
         && let Value::Str(s) = val
@@ -23531,11 +26001,18 @@ fn select_best_index_plan(
                     break;
                 };
                 if let Some((_, val)) = eq_expr_preds.iter().find(|(e, _)| *e == idx_canon) {
-                    let coerced = coerce_expr_index_probe(&parsed, val);
-                    if in_slots.is_empty() {
-                        eq.push(MatchedEq::Expr(coerced));
+                    let variants = expr_index_probe_variants(&parsed, val);
+                    if variants.len() == 1 && in_slots.is_empty() {
+                        eq.push(MatchedEq::Expr(
+                            variants.into_iter().next().expect("variants len == 1"),
+                        ));
                     } else {
-                        in_slots.push(InSlot::Expr(vec![coerced]));
+                        let next_prod = in_product.saturating_mul(variants.len().max(1));
+                        if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
+                            break;
+                        }
+                        in_product = next_prod;
+                        in_slots.push(InSlot::Expr(variants));
                     }
                 } else if expr_is_column_or_collate(&idx_canon, col)
                     && is_null_cols.iter().any(|c| c == col)
@@ -23550,16 +26027,16 @@ fn select_best_index_plan(
                     .filter(|(e, _)| *e == idx_canon)
                     .min_by_key(|(_, v)| v.len())
                 {
-                    let next_prod = in_product.saturating_mul(vals.len().max(1));
+                    let mut expanded = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        expanded.extend(expr_index_probe_variants(&parsed, v));
+                    }
+                    let next_prod = in_product.saturating_mul(expanded.len().max(1));
                     if !in_slots.is_empty() && next_prod > MAX_MULTI_SCAN_PREFIXES {
                         break;
                     }
-                    let coerced: Vec<Value> = vals
-                        .iter()
-                        .map(|v| coerce_expr_index_probe(&parsed, v))
-                        .collect();
                     in_product = next_prod;
-                    in_slots.push(InSlot::Expr(coerced));
+                    in_slots.push(InSlot::Expr(expanded));
                 } else if in_slots.is_empty() {
                     let expr_bounds: Vec<(BinOp, Value)> = range_expr_preds
                         .iter()
@@ -23669,9 +26146,7 @@ fn select_best_index_plan(
         let has_trailing_in = in_matched_cols > 0;
         let has_trailing_range = matches!(
             trailing,
-            Trailing::RangeCol { .. }
-                | Trailing::RangeExpr { .. }
-                | Trailing::RangeNotNull { .. }
+            Trailing::RangeCol { .. } | Trailing::RangeExpr { .. } | Trailing::RangeNotNull { .. }
         );
         let is_trailing_not_null = matches!(trailing, Trailing::RangeNotNull { .. });
         let count = eq.len() + in_matched_cols + usize::from(has_trailing_range);
@@ -24060,6 +26535,8 @@ impl Engine {
         session: &Session,
         tbl: &TableDef,
         alias: Option<&str>,
+        joins: &[hpql_lang::ast::JoinClause],
+        outer_row: Option<&RowMap>,
         filter: &Expr,
         params: &Params,
         allow_scan: bool,
@@ -24076,6 +26553,8 @@ impl Engine {
             session,
             tbl,
             alias,
+            joins,
+            outer_row,
             filter,
             params,
             allow_scan,
@@ -24109,6 +26588,8 @@ impl Engine {
         session: &Session,
         tbl: &TableDef,
         alias: Option<&str>,
+        joins: &[hpql_lang::ast::JoinClause],
+        outer_row: Option<&RowMap>,
         expr: &'a Expr,
         params: &Params,
         allow_scan: bool,
@@ -24132,6 +26613,8 @@ impl Engine {
                     session,
                     tbl,
                     alias,
+                    joins,
+                    outer_row,
                     left,
                     params,
                     allow_scan,
@@ -24152,6 +26635,8 @@ impl Engine {
                         session,
                         tbl,
                         alias,
+                        joins,
+                        outer_row,
                         right,
                         params,
                         allow_scan,
@@ -24176,6 +26661,8 @@ impl Engine {
                 session,
                 tbl,
                 alias,
+                joins,
+                outer_row,
                 inner,
                 params,
                 allow_scan,
@@ -24197,6 +26684,8 @@ impl Engine {
                     session,
                     tbl,
                     alias,
+                    joins,
+                    outer_row,
                     inner,
                     params,
                     allow_scan,
@@ -24220,6 +26709,8 @@ impl Engine {
                     session,
                     tbl,
                     alias,
+                    joins,
+                    outer_row,
                     inner,
                     params,
                     allow_scan,
@@ -24246,6 +26737,8 @@ impl Engine {
                         session,
                         tbl,
                         alias,
+                        joins,
+                        outer_row,
                         arg,
                         params,
                         allow_scan,
@@ -24275,6 +26768,8 @@ impl Engine {
                     session,
                     tbl,
                     alias,
+                    joins,
+                    outer_row,
                     lhs,
                     params,
                     allow_scan,
@@ -24294,6 +26789,8 @@ impl Engine {
                         session,
                         tbl,
                         alias,
+                        joins,
+                        outer_row,
                         item,
                         params,
                         allow_scan,
@@ -24315,9 +26812,32 @@ impl Engine {
                 })
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                let new_subject = match subject {
+                    Some(s) => Some(Box::new(self.rewrite_top_level_in_subqueries(
+                        session,
+                        tbl,
+                        alias,
+                        joins,
+                        outer_row,
+                        s,
+                        params,
+                        allow_scan,
+                        ctes,
+                        false,
+                        true,
+                        explain_mode,
+                        changed,
+                        always_false,
+                        extra_params,
+                        param_seq,
+                        scalar_cache,
+                    )?)),
+                    None => None,
+                };
                 let mut new_branches = Vec::with_capacity(branches.len());
                 for (cond, val) in branches {
                     new_branches.push((
@@ -24325,6 +26845,8 @@ impl Engine {
                             session,
                             tbl,
                             alias,
+                            joins,
+                            outer_row,
                             cond,
                             params,
                             allow_scan,
@@ -24342,6 +26864,8 @@ impl Engine {
                             session,
                             tbl,
                             alias,
+                            joins,
+                            outer_row,
                             val,
                             params,
                             allow_scan,
@@ -24362,6 +26886,8 @@ impl Engine {
                         session,
                         tbl,
                         alias,
+                        joins,
+                        outer_row,
                         e,
                         params,
                         allow_scan,
@@ -24378,12 +26904,15 @@ impl Engine {
                     None => None,
                 };
                 Ok(Expr::Case {
+                    subject: new_subject,
                     branches: new_branches,
                     else_expr: new_else,
                 })
             }
             Expr::ScalarSubquery(subquery)
-                if subquery::is_uncorrelated(self, session, subquery, ctes) =>
+                if subquery::is_foldable_for_outer(
+                    self, session, subquery, tbl, alias, joins, outer_row, ctes,
+                ) =>
             {
                 if let Some((_, cached)) =
                     scalar_cache.iter().find(|(q, _)| *q == subquery.as_ref())
@@ -24403,7 +26932,7 @@ impl Engine {
                 } = ({
                     let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
                     match self.exec_get_with_context(
-                        session, subquery, None, params, allow_scan, ctes, None,
+                        session, subquery, outer_row, params, allow_scan, ctes, None,
                     ) {
                         Ok(res) => res,
                         Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
@@ -24411,7 +26940,8 @@ impl Engine {
                         }
                         Err(_) => return Ok(expr.clone()),
                     }
-                }) else {
+                })
+                else {
                     return Ok(expr.clone());
                 };
                 // Leave multi-row or multi-column scalar subqueries unfolded so runtime
@@ -24443,6 +26973,8 @@ impl Engine {
                     session,
                     tbl,
                     alias,
+                    joins,
+                    outer_row,
                     lhs,
                     params,
                     allow_scan,
@@ -24459,7 +26991,9 @@ impl Engine {
                 if !at_top_bool
                     || *negated
                     || !Self::lhs_is_indexable_for_table(&new_lhs, tbl, alias)
-                    || !subquery::is_uncorrelated(self, session, subquery, ctes)
+                    || !subquery::is_foldable_for_outer(
+                        self, session, subquery, tbl, alias, joins, outer_row, ctes,
+                    )
                 {
                     return Ok(Expr::InSubquery {
                         expr: Box::new(new_lhs),
@@ -24470,7 +27004,7 @@ impl Engine {
                 let sub_res = {
                     let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
                     self.exec_get_with_context(
-                        session, subquery, None, params, allow_scan, ctes, None,
+                        session, subquery, outer_row, params, allow_scan, ctes, None,
                     )
                 };
                 let QueryResult::Rows { rows: sub_rows, .. } = (match sub_res {
@@ -24546,7 +27080,273 @@ impl Engine {
                     negated: false,
                 })
             }
+            Expr::TupleCmpSubquery { lhs, op, subquery }
+                if lhs.len() >= 2
+                    && subquery::is_foldable_for_outer(
+                        self, session, subquery, tbl, alias, joins, outer_row, ctes,
+                    ) =>
+            {
+                let sub_res = {
+                    let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
+                    self.exec_get_with_context(
+                        session, subquery, outer_row, params, allow_scan, ctes, None,
+                    )
+                };
+                let rhs_exprs: Option<Vec<Expr>> = match sub_res {
+                    Ok(QueryResult::Rows {
+                        columns, mut rows, ..
+                    }) => {
+                        if columns.len() != lhs.len() || rows.len() > 1 {
+                            return Ok(expr.clone());
+                        }
+                        if rows.is_empty() {
+                            if matches!(op, BinOp::Is | BinOp::IsNot) {
+                                Some(vec![Expr::Null; lhs.len()])
+                            } else {
+                                *changed = true;
+                                if at_top_bool && !in_or_branch {
+                                    *always_false = true;
+                                    return Ok(Expr::Bool(false));
+                                }
+                                return Ok(Expr::Null);
+                            }
+                        } else {
+                            let vals = rows.pop().expect("checked len == 1").values;
+                            let mut out = Vec::with_capacity(vals.len());
+                            for v in vals {
+                                charge(64 + heap_bytes(&v), 1)?;
+                                out.push(Self::value_to_const_expr(
+                                    v,
+                                    params,
+                                    extra_params,
+                                    param_seq,
+                                ));
+                            }
+                            Some(out)
+                        }
+                    }
+                    Err(HpqlError::Syntax { message, .. })
+                        if explain_mode
+                            && (message.contains("unbound parameter")
+                                || message.contains("unbound FTS MATCH parameter")) =>
+                    {
+                        Some(
+                            lhs.iter()
+                                .map(|e| Self::dummy_const_expr_for_lhs(e, tbl))
+                                .collect(),
+                        )
+                    }
+                    Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                        return Err(e);
+                    }
+                    Err(_) | Ok(_) => None,
+                };
+                let Some(rhs) = rhs_exprs else {
+                    return Ok(expr.clone());
+                };
+                *changed = true;
+                Ok(Self::desugar_tuple_cmp_exprs(lhs, *op, &rhs))
+            }
+            Expr::TupleInSubquery {
+                lhs,
+                subquery,
+                negated,
+            } if at_top_bool
+                && !*negated
+                && !lhs.is_empty()
+                && Self::lhs_is_indexable_for_table(&lhs[0], tbl, alias)
+                && subquery::is_foldable_for_outer(
+                    self, session, subquery, tbl, alias, joins, outer_row, ctes,
+                ) =>
+            {
+                let sub_res = {
+                    let _strict = explain_mode.then(crate::eval::StrictUnboundParamsGuard::enter);
+                    self.exec_get_with_context(
+                        session, subquery, outer_row, params, allow_scan, ctes, None,
+                    )
+                };
+                let QueryResult::Rows {
+                    columns,
+                    rows: sub_rows,
+                    ..
+                } = (match sub_res {
+                    Ok(res) => res,
+                    Err(HpqlError::Syntax { message, .. })
+                        if explain_mode
+                            && (message.contains("unbound parameter")
+                                || message.contains("unbound FTS MATCH parameter")) =>
+                    {
+                        *changed = true;
+                        let dummy = Self::dummy_const_expr_for_lhs(&lhs[0], tbl);
+                        return Ok(Expr::Binary {
+                            left: Box::new(Expr::InList {
+                                expr: Box::new(lhs[0].clone()),
+                                list: vec![dummy],
+                                negated: false,
+                            }),
+                            op: BinOp::And,
+                            right: Box::new(expr.clone()),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                })
+                else {
+                    return Ok(expr.clone());
+                };
+                if columns.len() != lhs.len() {
+                    return Ok(expr.clone());
+                }
+                if sub_rows.is_empty() {
+                    *changed = true;
+                    if !in_or_branch {
+                        *always_false = true;
+                    }
+                    return Ok(Expr::Bool(false));
+                }
+                let mut distinct_first: Vec<Value> = Vec::with_capacity(sub_rows.len().min(256));
+                let mut seen = std::collections::HashSet::with_capacity(sub_rows.len().min(256));
+                let mut overflow = false;
+                for r in &sub_rows {
+                    let Some(v0) = r.values.first() else {
+                        continue;
+                    };
+                    if matches!(v0, Value::Null) {
+                        continue;
+                    }
+                    let Some(dv) = group::DistinctValue::new(v0.clone()) else {
+                        overflow = true;
+                        break;
+                    };
+                    if seen.insert(dv) {
+                        if distinct_first.len() >= MAX_IN_SUBQUERY_PUSH {
+                            overflow = true;
+                            break;
+                        }
+                        charge(64 + heap_bytes(v0), 1)?;
+                        distinct_first.push(v0.clone());
+                    }
+                }
+                if overflow {
+                    return Ok(expr.clone());
+                }
+                *changed = true;
+                if distinct_first.is_empty() {
+                    if !in_or_branch {
+                        *always_false = true;
+                    }
+                    return Ok(Expr::Bool(false));
+                }
+                let first_list: Vec<Expr> = distinct_first
+                    .into_iter()
+                    .map(|v| Self::value_to_const_expr(v, params, extra_params, param_seq))
+                    .collect();
+                let leading_in = Expr::InList {
+                    expr: Box::new(lhs[0].clone()),
+                    list: first_list,
+                    negated: false,
+                };
+                // Inline small tuple sets directly so the subquery never executes twice.
+                if sub_rows.len() <= 64
+                    && !sub_rows
+                        .iter()
+                        .any(|r| r.values.iter().any(|v| matches!(v, Value::Null)))
+                {
+                    let mut disjuncts = Vec::with_capacity(sub_rows.len());
+                    for r in sub_rows {
+                        let rhs_consts: Vec<Expr> = r
+                            .values
+                            .into_iter()
+                            .map(|v| Self::value_to_const_expr(v, params, extra_params, param_seq))
+                            .collect();
+                        disjuncts.push(Self::desugar_tuple_cmp_exprs(lhs, BinOp::Eq, &rhs_consts));
+                    }
+                    let tuple_or = build_balanced_or(disjuncts).unwrap_or(Expr::Bool(false));
+                    return Ok(Expr::Binary {
+                        left: Box::new(leading_in),
+                        op: BinOp::And,
+                        right: Box::new(tuple_or),
+                    });
+                }
+                Ok(Expr::Binary {
+                    left: Box::new(leading_in),
+                    op: BinOp::And,
+                    right: Box::new(expr.clone()),
+                })
+            }
             _ => Ok(expr.clone()),
+        }
+    }
+
+    fn desugar_tuple_cmp_exprs(lhs: &[Expr], op: BinOp, rhs: &[Expr]) -> Expr {
+        let k = lhs.len();
+        match op {
+            BinOp::Eq | BinOp::Is => {
+                let terms: Vec<Expr> = lhs
+                    .iter()
+                    .zip(rhs)
+                    .map(|(l, r)| Expr::Binary {
+                        left: Box::new(l.clone()),
+                        op,
+                        right: Box::new(r.clone()),
+                    })
+                    .collect();
+                build_balanced_and(terms).unwrap_or(Expr::Bool(true))
+            }
+            BinOp::NotEq | BinOp::IsNot => {
+                let terms: Vec<Expr> = lhs
+                    .iter()
+                    .zip(rhs)
+                    .map(|(l, r)| Expr::Binary {
+                        left: Box::new(l.clone()),
+                        op,
+                        right: Box::new(r.clone()),
+                    })
+                    .collect();
+                build_balanced_or(terms).unwrap_or(Expr::Bool(false))
+            }
+            BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let (strict, loose) = match op {
+                    BinOp::Lt | BinOp::LtEq => (BinOp::Lt, BinOp::LtEq),
+                    _ => (BinOp::Gt, BinOp::GtEq),
+                };
+                let leading_bound = Expr::Binary {
+                    left: Box::new(lhs[0].clone()),
+                    op: loose,
+                    right: Box::new(rhs[0].clone()),
+                };
+                let mut acc = Expr::Binary {
+                    left: Box::new(lhs[k - 1].clone()),
+                    op,
+                    right: Box::new(rhs[k - 1].clone()),
+                };
+                for i in (0..k - 1).rev() {
+                    let strict_cmp = Expr::Binary {
+                        left: Box::new(lhs[i].clone()),
+                        op: strict,
+                        right: Box::new(rhs[i].clone()),
+                    };
+                    let eq_cmp = Expr::Binary {
+                        left: Box::new(lhs[i].clone()),
+                        op: BinOp::Eq,
+                        right: Box::new(rhs[i].clone()),
+                    };
+                    acc = Expr::Binary {
+                        left: Box::new(strict_cmp),
+                        op: BinOp::Or,
+                        right: Box::new(Expr::Binary {
+                            left: Box::new(eq_cmp),
+                            op: BinOp::And,
+                            right: Box::new(acc),
+                        }),
+                    };
+                }
+                Expr::Binary {
+                    left: Box::new(leading_bound),
+                    op: BinOp::And,
+                    right: Box::new(acc),
+                }
+            }
+            _ => Expr::Null,
         }
     }
 
@@ -24815,10 +27615,13 @@ fn expr_refs_right_cols(
             expr_refs_right_cols(a, right_prefix, right_table, right_has_col, in_subquery)
         }),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().any(|(c, v)| {
+            subject.as_deref().is_some_and(|s| {
+                expr_refs_right_cols(s, right_prefix, right_table, right_has_col, in_subquery)
+            }) || branches.iter().any(|(c, v)| {
                 expr_refs_right_cols(c, right_prefix, right_table, right_has_col, in_subquery)
                     || expr_refs_right_cols(
                         v,
@@ -24838,8 +27641,15 @@ fn expr_refs_right_cols(
             expr_refs_right_cols(expr, right_prefix, right_table, right_has_col, in_subquery)
                 || get_refs_right_outer_cols(subquery, right_prefix, right_table, right_has_col)
         }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            lhs.iter().any(|e| {
+                expr_refs_right_cols(e, right_prefix, right_table, right_has_col, in_subquery)
+            }) || get_refs_right_outer_cols(subquery, right_prefix, right_table, right_has_col)
+        }
         Expr::Window { .. }
         | Expr::GroupConcat(_)
+        | Expr::OrderedAgg(_)
         | Expr::FilteredAgg { .. }
         | Expr::Exists { .. } => true,
         _ => false,
@@ -24987,6 +27797,22 @@ pub(super) fn build_balanced_and(terms: Vec<Expr>) -> Option<Expr> {
     (n > 0).then(|| combine(&mut terms.into_iter(), n))
 }
 
+fn build_balanced_or(terms: Vec<Expr>) -> Option<Expr> {
+    fn combine(iter: &mut std::vec::IntoIter<Expr>, n: usize) -> Expr {
+        if n == 1 {
+            return iter.next().expect("counted disjunct");
+        }
+        let left = n.div_ceil(2);
+        Expr::Binary {
+            left: Box::new(combine(iter, left)),
+            op: BinOp::Or,
+            right: Box::new(combine(iter, n - left)),
+        }
+    }
+    let n = terms.len();
+    (n > 0).then(|| combine(&mut terms.into_iter(), n))
+}
+
 #[allow(clippy::type_complexity)]
 fn extract_right_index_probe<'a>(
     on: &Expr,
@@ -25035,6 +27861,7 @@ fn extract_right_index_probe<'a>(
         };
         let mut score = match probe_idx.access {
             join::Lookup::Primary => 100,
+            join::Lookup::CompositePkPrefix => 80,
             join::Lookup::Secondary(_, _) if !probe_idx.composite => 60,
             join::Lookup::Secondary(_, _) => 40,
         };
@@ -25059,6 +27886,124 @@ fn extract_right_index_probe<'a>(
         build_balanced_and(residual_terms),
         probe_idx,
     ))
+}
+
+fn collect_all_equijoin_cols(
+    expr: &Expr,
+    right_prefix: &str,
+    right_table: &str,
+    out: &mut Vec<(ColRef, ColRef)>,
+) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinOp::And,
+            right,
+        } => {
+            collect_all_equijoin_cols(left, right_prefix, right_table, out);
+            collect_all_equijoin_cols(right, right_prefix, right_table, out);
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Eq,
+            right,
+        } => {
+            if let (Expr::Col(lc), Expr::Col(rc)) = (left.as_ref(), right.as_ref()) {
+                let l_is_right = lc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                let r_is_right = rc.qualifier.as_deref().is_some_and(|q| {
+                    q == right_prefix || (!right_table.is_empty() && q == right_table)
+                });
+                if r_is_right && !l_is_right {
+                    out.push((lc.clone(), rc.clone()));
+                } else if l_is_right && !r_is_right {
+                    out.push((rc.clone(), lc.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_statically_false_filter(
+    filter: &Expr,
+    table_name: &str,
+    alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
+    outer: Option<&RowMap>,
+    params: &Params,
+) -> bool {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(filter, &mut conjuncts);
+    for c in conjuncts {
+        if matches!(c, Expr::InList { list, negated: false, .. } if list.is_empty()) {
+            return true;
+        }
+        if let Some(val) = probe_value(c, table_name, alias, joins, outer, params)
+            && !is_truthy(&val)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_is_null_param_predicates(
+    expr: &Expr,
+    table: &TableDef,
+    table_name: &str,
+    alias: Option<&str>,
+    joins: &[hpql_lang::ast::JoinClause],
+    outer: Option<&RowMap>,
+    params: &Params,
+    is_null_cols: &mut Vec<String>,
+    eq_preds: &mut Vec<(String, Value)>,
+) {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+    for c in conjuncts {
+        let Expr::Binary {
+            left,
+            op: BinOp::Is,
+            right,
+        } = c
+        else {
+            continue;
+        };
+        let col_and_val = if let Expr::Col(col) = left.as_ref()
+            && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+            && let Some(val) = probe_value(right, table_name, alias, joins, outer, params)
+        {
+            Some((col, val))
+        } else if let Expr::Col(col) = right.as_ref()
+            && qualifier_matches_table(col.qualifier.as_deref(), table_name, alias)
+            && let Some(val) = probe_value(left, table_name, alias, joins, outer, params)
+        {
+            Some((col, val))
+        } else {
+            None
+        };
+        if let Some((col, Value::Null)) = col_and_val {
+            let resolved = table
+                .resolve_column_name(&col.name)
+                .unwrap_or(col.name.as_str());
+            let is_nullable = table
+                .columns
+                .iter()
+                .find(|cd| cd.name == resolved)
+                .is_some_and(|cd| cd.nullable);
+            if is_nullable {
+                if !is_null_cols.iter().any(|x| x == &col.name) {
+                    is_null_cols.push(col.name.clone());
+                }
+            } else {
+                // `non_nullable_col IS NULL` is statically empty -> signal empty lookup.
+                eq_preds.push((col.name.clone(), Value::Null));
+            }
+        }
+    }
 }
 
 fn extract_equijoin_cols(
@@ -25183,10 +28128,13 @@ fn expr_only_refs_right_or_outer(
             .iter()
             .all(|a| expr_only_refs_right_or_outer(a, right_prefix, right_table, outer_row)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches.iter().all(|(c, v)| {
+            subject.as_deref().is_none_or(|s| {
+                expr_only_refs_right_or_outer(s, right_prefix, right_table, outer_row)
+            }) && branches.iter().all(|(c, v)| {
                 expr_only_refs_right_or_outer(c, right_prefix, right_table, outer_row)
                     && expr_only_refs_right_or_outer(v, right_prefix, right_table, outer_row)
             }) && else_expr.as_deref().is_none_or(|e| {
@@ -25211,12 +28159,16 @@ fn expr_uses_qualifier(expr: &Expr, target: &str) -> bool {
         }
         Expr::FuncCall { args, .. } => args.iter().any(|a| expr_uses_qualifier(a, target)),
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
-            branches
-                .iter()
-                .any(|(c, v)| expr_uses_qualifier(c, target) || expr_uses_qualifier(v, target))
+            subject
+                .as_deref()
+                .is_some_and(|s| expr_uses_qualifier(s, target))
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_uses_qualifier(c, target) || expr_uses_qualifier(v, target))
                 || else_expr
                     .as_deref()
                     .is_some_and(|e| expr_uses_qualifier(e, target))
@@ -25228,6 +28180,10 @@ fn expr_uses_qualifier(expr: &Expr, target: &str) -> bool {
                     .order_by
                     .iter()
                     .any(|o| expr_uses_qualifier(&o.expr, target))
+        }
+        Expr::OrderedAgg(oa) => oa.expressions().any(|e| expr_uses_qualifier(e, target)),
+        Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+            lhs.iter().any(|e| expr_uses_qualifier(e, target))
         }
         Expr::FilteredAgg { agg, filter } => {
             expr_uses_qualifier(agg, target) || expr_uses_qualifier(filter, target)
@@ -25422,15 +28378,24 @@ fn collect_unqualified_col_names(expr: &Expr, out: &mut Vec<String>) {
             // Only inspect the outer LHS expression; the subquery has its own column scope.
             collect_unqualified_col_names(expr, out);
         }
+        Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+            for e in lhs {
+                collect_unqualified_col_names(e, out);
+            }
+        }
         Expr::FuncCall { args, .. } => {
             for a in args {
                 collect_unqualified_col_names(a, out);
             }
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                collect_unqualified_col_names(s, out);
+            }
             for (c, v) in branches {
                 collect_unqualified_col_names(c, out);
                 collect_unqualified_col_names(v, out);
@@ -25444,6 +28409,11 @@ fn collect_unqualified_col_names(expr: &Expr, out: &mut Vec<String>) {
                 collect_unqualified_col_names(e, out);
             }
         }
+        Expr::OrderedAgg(oa) => {
+            for e in oa.expressions() {
+                collect_unqualified_col_names(e, out);
+            }
+        }
         Expr::FilteredAgg { agg, filter } => {
             collect_unqualified_col_names(agg, out);
             collect_unqualified_col_names(filter, out);
@@ -25452,6 +28422,7 @@ fn collect_unqualified_col_names(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn rewrite_unqualified_cols(expr: &Expr, replacements: &[(String, Expr)]) -> Expr {
     if replacements.is_empty() {
         return expr.clone();
@@ -25507,6 +28478,26 @@ fn rewrite_unqualified_cols(expr: &Expr, replacements: &[(String, Expr)]) -> Exp
             subquery: subquery.clone(),
             negated: *negated,
         },
+        Expr::TupleCmpSubquery { lhs, op, subquery } => Expr::TupleCmpSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| rewrite_unqualified_cols(e, replacements))
+                .collect(),
+            op: *op,
+            subquery: subquery.clone(),
+        },
+        Expr::TupleInSubquery {
+            lhs,
+            subquery,
+            negated,
+        } => Expr::TupleInSubquery {
+            lhs: lhs
+                .iter()
+                .map(|e| rewrite_unqualified_cols(e, replacements))
+                .collect(),
+            subquery: subquery.clone(),
+            negated: *negated,
+        },
         Expr::FuncCall {
             name,
             distinct,
@@ -25520,9 +28511,13 @@ fn rewrite_unqualified_cols(expr: &Expr, replacements: &[(String, Expr)]) -> Exp
                 .collect(),
         },
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => Expr::Case {
+            subject: subject
+                .as_deref()
+                .map(|s| Box::new(rewrite_unqualified_cols(s, replacements))),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
@@ -26179,9 +29174,13 @@ impl SqliteColScope {
                 Ok(())
             }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                if let Some(s) = subject {
+                    self.validate_expr(s, allow_select_aliases)?;
+                }
                 for (cond, val) in branches {
                     self.validate_expr(cond, allow_select_aliases)?;
                     self.validate_expr(val, allow_select_aliases)?;
@@ -26207,6 +29206,18 @@ impl SqliteColScope {
                     self.validate_expr(&o.expr, allow_select_aliases)?;
                 }
                 self.validate_expr(&gc.separator, allow_select_aliases)
+            }
+            Expr::OrderedAgg(oa) => {
+                for e in oa.expressions() {
+                    self.validate_expr(e, allow_select_aliases)?;
+                }
+                Ok(())
+            }
+            Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+                for e in lhs {
+                    self.validate_expr(e, allow_select_aliases)?;
+                }
+                Ok(())
             }
             Expr::FilteredAgg { agg, filter } => {
                 self.validate_expr(agg, allow_select_aliases)?;
@@ -26383,6 +29394,199 @@ impl Engine {
         };
         validate_get_query_clauses(&scope, q)
     }
+
+    /// Rejects references to `rowid` / `_rowid_` / `oid` in native HPQL queries when no in-scope
+    /// table has a rowid column or explicit column of that name, avoiding silent `NULL` masking
+    /// during SQLite-to-native migrations.
+    fn validate_native_rowid_columns(
+        &self,
+        session: &Session,
+        tbl: &TableDef,
+        q: &GetQuery,
+        outer_row: Option<&RowMap>,
+        ctes: &CteEnv,
+    ) -> Result<(), HpqlError> {
+        let mut tables = Vec::with_capacity(1 + q.joins.len());
+        let mut dynamic_quals = HashSet::new();
+        let base_qual = q.alias.as_deref().unwrap_or(&tbl.name).to_ascii_lowercase();
+        tables.push((base_qual, table_sqlite_col_set(tbl)));
+        for j in &q.joins {
+            let j_qual = j.alias.as_deref().unwrap_or(&j.table).to_ascii_lowercase();
+            if j.subquery.is_some() || j.table_func.is_some() {
+                dynamic_quals.insert(j_qual);
+            } else if let Some(cte) = ctes.get(&j.table) {
+                let cset: HashSet<String> = cte
+                    .columns
+                    .iter()
+                    .take(cte.visible_cols)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                tables.push((j_qual, cset));
+            } else if let Ok(jtbl) = self.session_table(session, &session.database, &j.table) {
+                tables.push((j_qual, table_sqlite_col_set(&jtbl)));
+            } else {
+                dynamic_quals.insert(j_qual);
+            }
+        }
+        let outer_cols = outer_row
+            .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let scope = SqliteColScope {
+            tables,
+            dynamic_quals,
+            outer_cols,
+            select_aliases: collect_select_aliases(&q.select),
+        };
+        validate_get_rowid_only_clauses(&scope, q)
+    }
+}
+
+fn validate_rowid_only_expr(
+    scope: &SqliteColScope,
+    expr: &Expr,
+    allow_select_aliases: bool,
+) -> Result<(), HpqlError> {
+    match expr {
+        Expr::Col(col) if hpql_core::is_rowid_alias(&col.name) => {
+            scope.validate_col(col, allow_select_aliases)
+        }
+        Expr::Not(inner)
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::InSubquery { expr: inner, .. } => {
+            validate_rowid_only_expr(scope, inner, allow_select_aliases)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_rowid_only_expr(scope, left, allow_select_aliases)?;
+            validate_rowid_only_expr(scope, right, allow_select_aliases)
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            validate_rowid_only_expr(scope, inner, allow_select_aliases)?;
+            for item in list {
+                validate_rowid_only_expr(scope, item, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::FuncCall { args, .. } => {
+            for arg in args {
+                validate_rowid_only_expr(scope, arg, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            subject,
+            branches,
+            else_expr,
+        } => {
+            if let Some(s) = subject {
+                validate_rowid_only_expr(scope, s, allow_select_aliases)?;
+            }
+            for (cond, val) in branches {
+                validate_rowid_only_expr(scope, cond, allow_select_aliases)?;
+                validate_rowid_only_expr(scope, val, allow_select_aliases)?;
+            }
+            if let Some(el) = else_expr {
+                validate_rowid_only_expr(scope, el, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::Window { func, over } => {
+            validate_rowid_only_expr(scope, func, allow_select_aliases)?;
+            for p in &over.partition_by {
+                validate_rowid_only_expr(scope, p, allow_select_aliases)?;
+            }
+            for o in &over.order_by {
+                validate_rowid_only_expr(scope, &o.expr, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::GroupConcat(gc) => {
+            validate_rowid_only_expr(scope, &gc.value, allow_select_aliases)?;
+            for o in &gc.order_by {
+                validate_rowid_only_expr(scope, &o.expr, allow_select_aliases)?;
+            }
+            validate_rowid_only_expr(scope, &gc.separator, allow_select_aliases)
+        }
+        Expr::OrderedAgg(oa) => {
+            for e in oa.expressions() {
+                validate_rowid_only_expr(scope, e, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+            for e in lhs {
+                validate_rowid_only_expr(scope, e, allow_select_aliases)?;
+            }
+            Ok(())
+        }
+        Expr::FilteredAgg { agg, filter } => {
+            validate_rowid_only_expr(scope, agg, allow_select_aliases)?;
+            validate_rowid_only_expr(scope, filter, allow_select_aliases)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_get_rowid_only_clauses(scope: &SqliteColScope, q: &GetQuery) -> Result<(), HpqlError> {
+    let mut select_scope = SqliteColScope {
+        tables: scope.tables.clone(),
+        dynamic_quals: scope.dynamic_quals.clone(),
+        outer_cols: scope.outer_cols.clone(),
+        select_aliases: HashSet::new(),
+    };
+    for item in &q.select {
+        if let SelectItem::Expr { expr, alias } = item {
+            validate_rowid_only_expr(&select_scope, expr, !select_scope.select_aliases.is_empty())?;
+            if let Some(a) = alias {
+                select_scope.select_aliases.insert(a.to_ascii_lowercase());
+            }
+        }
+    }
+    for j in &q.joins {
+        validate_rowid_only_expr(scope, &j.on, false)?;
+    }
+    if let Some(filter) = &q.filter {
+        validate_rowid_only_expr(scope, filter, true)?;
+    }
+    for g in &q.group_by {
+        validate_rowid_only_expr(scope, g, true)?;
+    }
+    if let Some(having) = &q.having {
+        validate_rowid_only_expr(scope, having, true)?;
+    }
+    for o in &q.order_by {
+        validate_rowid_only_expr(scope, &o.expr, true)?;
+    }
+    Ok(())
+}
+
+fn validate_native_dml_rowid_columns(
+    tbl: &TableDef,
+    alias: Option<&str>,
+    filter: &Expr,
+    assignments: &[(String, Expr)],
+    returning: &[SelectItem],
+) -> Result<(), HpqlError> {
+    let cols = table_sqlite_col_set(tbl);
+    let qual = alias.unwrap_or(&tbl.name).to_ascii_lowercase();
+    let scope = SqliteColScope {
+        tables: vec![(qual, cols)],
+        dynamic_quals: HashSet::new(),
+        outer_cols: HashSet::new(),
+        select_aliases: HashSet::new(),
+    };
+    validate_rowid_only_expr(&scope, filter, false)?;
+    for (_, val_expr) in assignments {
+        validate_rowid_only_expr(&scope, val_expr, false)?;
+    }
+    for item in returning {
+        if let SelectItem::Expr { expr, .. } = item {
+            validate_rowid_only_expr(&scope, expr, false)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

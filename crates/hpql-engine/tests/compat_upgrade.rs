@@ -353,7 +353,11 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
         )?);
         let engine = Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>)?;
         let mut s = Session::default();
-        exec(&engine, &mut s, "TABLE plain_t { id i64 PRIMARY KEY, v str };");
+        exec(
+            &engine,
+            &mut s,
+            "TABLE plain_t { id i64 PRIMARY KEY, v str };",
+        );
         assert_eq!(store.header_features(), HeaderFeatures::ZERO);
         let snap = engine.snapshot()?;
         assert_eq!(snap.catalog().ro_compat_features, 0);
@@ -403,7 +407,10 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
             }
         );
         let snap = engine.snapshot()?;
-        assert_eq!(snap.catalog().ro_compat_features, Catalog::RO_COMPAT_SCHEMA_META);
+        assert_eq!(
+            snap.catalog().ro_compat_features,
+            Catalog::RO_COMPAT_SCHEMA_META
+        );
         assert_eq!(snap.catalog().incompat_features, 0);
     }
     let pragma_path = dir.path().join("pragma_meta.hpqldb");
@@ -473,7 +480,8 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
     //    `HPQLFT01 == ZERO` is automatically upgraded on RW `Engine::open`!
     let reconcile_path = dir.path().join("reconcile_prepatch.hpqldb");
     {
-        let store = PackedStorage::open_unencrypted(&reconcile_path, 1 << 20, Durability::Full, true)?;
+        let store =
+            PackedStorage::open_unencrypted(&reconcile_path, 1 << 20, Durability::Full, true)?;
         let mut cat = Catalog::default();
         let tbl = hpql_core::TableDef {
             name: "kv".into(),
@@ -513,6 +521,7 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
             triggers: Vec::new(),
             check_constraints: Vec::new(),
             without_rowid: true,
+            temporary: false,
         };
         cat.databases
             .get_mut("default")
@@ -554,7 +563,10 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
         drop(engine);
 
         // Open a concurrent RO Engine BEFORE mutating the catalog on disk.
-        let ro_store = Arc::new(PackedStorage::open_unencrypted_read_only(&future_path, 1 << 20)?);
+        let ro_store = Arc::new(PackedStorage::open_unencrypted_read_only(
+            &future_path,
+            1 << 20,
+        )?);
         let ro_engine = Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>)?;
 
         // (a) Future `index_encoding_version = 2`: rejected by open (RO & RW), reload_catalog, restore_batches.
@@ -570,7 +582,11 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
         assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
         assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_err());
         let staging = Engine::open(Arc::new(hpql_storage::RedbStorage::in_memory()?))?;
-        assert!(staging.restore_batches::<HpqlError>(future_v2, |_, _| Ok(None)).is_err());
+        assert!(
+            staging
+                .restore_batches::<HpqlError>(future_v2, |_, _| Ok(None))
+                .is_err()
+        );
 
         // (b) Unknown `Catalog.incompat_features`: rejected by open (RO & RW), reload_catalog, restore_batches.
         let mut future_incompat = Catalog::load(store.as_ref())?;
@@ -585,7 +601,11 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
         assert!(ro_engine.reload_catalog().is_err());
         assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
         assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_err());
-        assert!(staging.restore_batches::<HpqlError>(future_incompat, |_, _| Ok(None)).is_err());
+        assert!(
+            staging
+                .restore_batches::<HpqlError>(future_incompat, |_, _| Ok(None))
+                .is_err()
+        );
 
         // (c) Unknown `Catalog.ro_compat_features`: ALLOWED on RO open & reload_catalog,
         //     REJECTED on RW open & restore_batches!
@@ -601,7 +621,11 @@ fn catalog_features_and_header_flags_enforce_ddl_rollback_refresh_and_restore()
         ro_engine.reload_catalog()?;
         assert!(Engine::open(Arc::clone(&ro_store) as Arc<dyn StorageEngine>).is_ok());
         assert!(Engine::open(Arc::clone(&store) as Arc<dyn StorageEngine>).is_err());
-        assert!(staging.restore_batches::<HpqlError>(future_ro, |_, _| Ok(None)).is_err());
+        assert!(
+            staging
+                .restore_batches::<HpqlError>(future_ro, |_, _| Ok(None))
+                .is_err()
+        );
 
         // (d) Legacy v0 catalog (`index_encoding_version = 0`): rejected on RO open & RO reload_catalog!
         let mut legacy_v0 = Catalog::load(store.as_ref())?;

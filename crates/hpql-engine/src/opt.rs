@@ -233,13 +233,32 @@ fn hoist_expr_literals(expr: &mut Expr, params: &mut Params, next_id: &mut usize
             hoist_expr_literals(target, params, next_id);
             hoist_query_literals(subquery, params, next_id);
         }
+        Expr::TupleCmpSubquery { lhs, subquery, .. }
+        | Expr::TupleInSubquery { lhs, subquery, .. } => {
+            for e in lhs {
+                hoist_expr_literals(e, params, next_id);
+            }
+            hoist_query_literals(subquery, params, next_id);
+        }
+        Expr::OrderedAgg(oa) => {
+            for arg in &mut oa.args {
+                hoist_expr_literals(arg, params, next_id);
+            }
+            for item in &mut oa.order_by {
+                hoist_expr_literals(&mut item.expr, params, next_id);
+            }
+        }
         Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
             hoist_query_literals(sub, params, next_id);
         }
         Expr::Case {
+            subject,
             branches,
             else_expr,
         } => {
+            if let Some(s) = subject {
+                hoist_expr_literals(s, params, next_id);
+            }
             for (cond, val) in branches {
                 hoist_expr_literals(cond, params, next_id);
                 hoist_expr_literals(val, params, next_id);

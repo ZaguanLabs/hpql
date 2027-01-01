@@ -12,7 +12,7 @@ license: Apache-2.0
 
 # HPQL
 
-Start with the call site, package and schema. Preserve the project's dialect, connection type and durability requirements. Examples target HPQL 0.9.1. Check the installed version, SDK signatures and `hpql <command> --help` if they differ. In a source checkout, resolve syntax questions with `crates/hpql-lang/src/parser.rs` and behavior questions with the matching engine or embedded tests.
+Start with the call site, package and schema. Preserve the project's dialect, connection type and durability requirements. Examples target HPQL 0.9.2. Check the installed version, SDK signatures and `hpql <command> --help` if they differ. In a source checkout, resolve syntax questions with `crates/hpql-lang/src/parser.rs` and behavior questions with the matching engine or embedded tests.
 
 ## Choose the interface
 
@@ -30,12 +30,14 @@ Use native HPQL for the CLI, direct wire clients and embedded `execute` / `query
 
 ## Write native HPQL
 
-For an existing database, inspect migrations or use `SHOW TABLES;`, `SHOW COLUMNS FROM orders;` and `SHOW INDEXES ON orders;` in the intended database. Check keys, relation names, defaults, nullability and index order before choosing predicates. For a programmatic inventory or session limits, query the [`_hpql_*` system tables](references/health-and-shutdown.md).
+For an existing database, inspect migrations or use `SHOW TABLES;`, `SHOW COLUMNS FROM orders;` and `SHOW INDEXES ON orders;` in the intended database. Check keys, relation names, defaults, nullability and index order before choosing predicates. For a programmatic inventory or session limits, query the [`_hpql_*` system tables](references/health-and-shutdown.md) (note that `SHOW COLUMNS` uses `column`/`type` while `_hpql_columns` uses `column_name`/`col_type`).
 
 | SQL intent | Native spelling |
 | --- | --- |
 | Define a table | `TABLE t { id i64 PRIMARY KEY, note str? };` Columns are non-null unless marked `?`. |
+| Temporary table | `CREATE TEMP TABLE scratch { id i64 PRIMARY KEY, note str? };` Dropped on close/reopen; omitted from backups. |
 | Read by key | `GET t WHERE id = $id SELECT id, note;` |
+| Read JSON fields | `GET t WHERE id = $id SELECT doc -> '$.meta' ->> '$.tag' AS tag;` |
 | Read a bounded sample | `GET t SCAN LIMIT 10 SELECT *;` |
 | Evaluate an expression once | `GET json_each('[null]') SELECT 1 + 1 AS answer;` |
 | Insert | `PUT t { id: $id, note: $note } RETURN id;` |
@@ -81,8 +83,8 @@ Expect Dee with one paid child (10, 500). The plan should use `by_user` and stre
 
 ## Verify the result
 
-- **Native queries default to strict indexing.** For `UnindexedQuery` / 422, check the leading key and any partial predicate. Match equality columns first, then range or order columns. Use `EXPLAIN` to confirm. Reserve `SCAN` for intentional scans. A small `LIMIT` alone can still require reading or sorting the whole table.
-- **Check the data too.** Exercise representative matches, an empty result and relevant boundaries such as nulls or tied sort keys. For mutations check affected rows or `RETURN`, then read back the changed state. Test rollback in a disposable database.
+- **Native queries default to strict indexing.** For `UnindexedQuery` / 422, check the leading key and any partial predicate. Match equality columns first, then range or order columns. Use `EXPLAIN` on `GET`, `UPDATE` or `DELETE` with representative bindings (including bound `LIMIT $n`) to confirm index access, CTE/subquery plans and `STREAM PAGE`. Reserve `SCAN` for intentional scans. A small `LIMIT` alone can still require reading or sorting the whole table.
+- **Check the data too.** Exercise representative matches, an empty result and relevant boundaries such as nulls or tied sort keys. Native tables have no hidden `rowid`; declare an explicit key or a non-PK `AUTO_INCREMENT` column when needed. For mutations check affected rows (`changes()`), or `RETURN`, then read back the changed state. Test rollback in a disposable database.
 - **Keep transactions on one session.** Use the transaction handle for every call, including prepared queries. Retry a confirmed conflict from the beginning with a bound on attempts. On `CommitOutcomeUnknown` / 504 or a lost commit reply, reconcile by a durable operation ID before repeating a write.
 - **Respect the storage boundary.** Use the live socket or TLS for a running daemon. Stop it before offline access to its directory. Keep keys and passwords out of code, logs and command arguments.
 

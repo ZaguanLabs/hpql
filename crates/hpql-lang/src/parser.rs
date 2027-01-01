@@ -11,8 +11,7 @@ use hpql_core::{
 use crate::ast::{
     AlterAction, BinOp, ColRef, ConflictAction, ConflictPolicy, CursorSpec, DeleteQuery, Expr,
     GetQuery, Grouping, JoinClause, JoinKind, NearClause, NestedSelect, NullsOrder, OnConflict,
-    OrderItem,
-    PutQuery, SelectItem, Statement, UpdateQuery,
+    OrderItem, PutQuery, SelectItem, Statement, UpdateQuery,
 };
 use crate::{Token, TokenKind};
 
@@ -152,10 +151,17 @@ fn expr_node_count_capped(root: &Expr, cap: usize) -> usize {
                 stack.extend(list.iter());
             }
             Expr::InSubquery { expr, .. } => stack.push(expr),
+            Expr::TupleCmpSubquery { lhs, .. } | Expr::TupleInSubquery { lhs, .. } => {
+                stack.extend(lhs.iter());
+            }
             Expr::Case {
+                subject,
                 branches,
                 else_expr,
             } => {
+                if let Some(s) = subject {
+                    stack.push(s);
+                }
                 for (w, t) in branches {
                     stack.push(w);
                     stack.push(t);
@@ -171,6 +177,7 @@ fn expr_node_count_capped(root: &Expr, cap: usize) -> usize {
                 stack.extend(over.order_by.iter().map(|o| &o.expr));
             }
             Expr::GroupConcat(gc) => stack.extend(gc.expressions()),
+            Expr::OrderedAgg(oa) => stack.extend(oa.expressions()),
             Expr::FilteredAgg { agg, filter } => {
                 stack.push(agg);
                 stack.push(filter);
@@ -387,8 +394,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw("REVOKE") {
             return self.parse_grant_or_revoke(false);
         }
+        if self.eat_kw("TEMPORARY") || self.eat_kw("TEMP") {
+            self.expect_kw("TABLE")?;
+            return self.parse_create_table(true);
+        }
         if self.eat_kw("TABLE") {
-            return self.parse_create_table();
+            return self.parse_create_table(false);
         }
         if self.eat_kw("ALTER") {
             return self.parse_alter();
@@ -488,7 +499,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create(&mut self) -> Result<Statement, HpqlError> {
-        let _ = self.eat_kw("TEMPORARY") || self.eat_kw("TEMP");
+        let is_temp = self.eat_kw("TEMPORARY") || self.eat_kw("TEMP");
+        if is_temp && !self.is_kw("TABLE") {
+            return Err(self.err("TEMP / TEMPORARY is only supported with TABLE"));
+        }
         if self.eat_kw("DATABASE") {
             let if_not_exists = self.eat_if_not_exists()?;
             let name = self.expect_ident()?;
@@ -509,7 +523,7 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             })
         } else if self.eat_kw("TABLE") {
-            self.parse_create_table()
+            self.parse_create_table(is_temp)
         } else if self.eat_kw("TRIGGER") {
             self.parse_create_trigger()
         } else {
@@ -821,7 +835,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_create_table(&mut self) -> Result<Statement, HpqlError> {
+    fn parse_create_table(&mut self, temporary: bool) -> Result<Statement, HpqlError> {
         let if_not_exists = self.eat_if_not_exists()?;
         let name = self.expect_ident()?;
         self.expect_kind(&TokenKind::LBrace)?;
@@ -921,6 +935,7 @@ impl<'a> Parser<'a> {
                 triggers: Vec::new(),
                 check_constraints,
                 without_rowid,
+                temporary,
             },
             if_not_exists,
         })
@@ -2621,13 +2636,45 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn try_parse_paren_subquery(&mut self) -> Result<Option<GetQuery>, HpqlError> {
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+            return Ok(None);
+        }
+        let starts_subq = matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::Ident(s),
+                ..
+            }) if s.eq_ignore_ascii_case("GET") || s.eq_ignore_ascii_case("WITH")
+        );
+        if !starts_subq {
+            return Ok(None);
+        }
+        self.bump();
+        let sub = if self.eat_kw("WITH") {
+            self.nested(Self::parse_with_get)?
+        } else {
+            self.expect_kw("GET")?;
+            self.nested(Self::parse_get)?
+        };
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(Some(sub))
+    }
+
     #[inline(never)]
     fn parse_tuple_cmp(&mut self) -> Result<Expr, HpqlError> {
         let lhs = self.parse_tuple_exprs()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
-            let rhs = self.parse_tuple_exprs()?;
             let op = if negated { BinOp::IsNot } else { BinOp::Is };
+            if let Some(sub) = self.try_parse_paren_subquery()? {
+                return Ok(Expr::TupleCmpSubquery {
+                    lhs,
+                    op,
+                    subquery: Box::new(sub),
+                });
+            }
+            let rhs = self.parse_tuple_exprs()?;
             return self.desugar_tuple_cmp(lhs, op, rhs);
         }
         let negated_in = self.is_kw("NOT")
@@ -2642,6 +2689,13 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.eat_kw("IN") {
+            if let Some(sub) = self.try_parse_paren_subquery()? {
+                return Ok(Expr::TupleInSubquery {
+                    lhs,
+                    subquery: Box::new(sub),
+                    negated: negated_in,
+                });
+            }
             self.expect_kind(&TokenKind::LParen)?;
             let remaining = MAX_EXPRESSION_OPERATORS.saturating_sub(self.operators);
             let mut lhs_nodes = 0usize;
@@ -2680,6 +2734,13 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.err("expected comparison operator after row-value tuple"));
         };
+        if let Some(sub) = self.try_parse_paren_subquery()? {
+            return Ok(Expr::TupleCmpSubquery {
+                lhs,
+                op,
+                subquery: Box::new(sub),
+            });
+        }
         let rhs = self.parse_tuple_exprs()?;
         self.desugar_tuple_cmp(lhs, op, rhs)
     }
@@ -2883,6 +2944,23 @@ impl<'a> Parser<'a> {
         let saved_chain = self.chain_height;
         let res = (|| {
             let mut left = self.parse_primary()?;
+            while let Some(op_name) = if self.eat_kind(&TokenKind::ArrowText) {
+                Some("json_arrow_text")
+            } else if self.eat_kind(&TokenKind::Arrow) {
+                Some("json_arrow")
+            } else {
+                None
+            } {
+                hpql_core::budget::check_interrupt()?;
+                self.count_operator()?;
+                self.extend_chain(1)?;
+                let right = self.parse_primary()?;
+                left = Expr::FuncCall {
+                    name: op_name.into(),
+                    distinct: false,
+                    args: vec![left, right],
+                };
+            }
             while self.eat_kw("COLLATE") {
                 self.count_operator()?;
                 self.extend_chain(1)?;
@@ -3270,6 +3348,7 @@ impl<'a> Parser<'a> {
                 return self.parse_group_concat_call(distinct);
             }
             let mut args = Vec::new();
+            let mut order_by = Vec::new();
             if !self.eat_kind(&TokenKind::RParen) {
                 loop {
                     if self.eat_kind(&TokenKind::Star) {
@@ -3281,12 +3360,24 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+                if self.is_kw("ORDER") {
+                    order_by = self.parse_order_by()?;
+                }
                 self.expect_kind(&TokenKind::RParen)?;
             }
-            let call = Expr::FuncCall {
-                name,
-                distinct,
-                args,
+            let call = if order_by.is_empty() {
+                Expr::FuncCall {
+                    name,
+                    distinct,
+                    args,
+                }
+            } else {
+                Expr::OrderedAgg(Box::new(crate::ast::OrderedAgg {
+                    name,
+                    distinct,
+                    args,
+                    order_by,
+                }))
             };
             self.parse_optional_filter_and_over(call)
         } else if self.eat_kind(&TokenKind::Dot) {
@@ -3371,20 +3462,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_case(&mut self) -> Result<Expr, HpqlError> {
-        // A column is stable within a row. Do not duplicate arbitrary
-        // expressions (especially volatile functions) for every branch.
-        let subject = if self.is_kw("WHEN") {
-            None
+        // Desugar `CASE col WHEN v` into searched `CASE WHEN col = v` to preserve
+        // column-predicate optimizations; keep arbitrary expressions (e.g. function calls)
+        // in `subject` so they are evaluated exactly once per row.
+        let (col_subject, expr_subject) = if self.is_kw("WHEN") {
+            (None, None)
         } else {
-            let Expr::Col(col) = self.parse_expr()? else {
-                return Err(self.err("expected a column or WHEN after CASE"));
-            };
-            Some(col)
+            let expr = self.parse_expr()?;
+            match expr {
+                Expr::Col(col) => (Some(col), None),
+                other => (None, Some(Box::new(other))),
+            }
         };
         let mut branches = Vec::new();
         while self.eat_kw("WHEN") {
             let mut cond = self.parse_expr()?;
-            if let Some(col) = &subject {
+            if let Some(col) = &col_subject {
                 cond = Expr::Binary {
                     left: Box::new(Expr::Col(col.clone())),
                     op: BinOp::Eq,
@@ -3405,6 +3498,7 @@ impl<'a> Parser<'a> {
         };
         self.expect_kw("END")?;
         Ok(Expr::Case {
+            subject: expr_subject,
             branches,
             else_expr,
         })

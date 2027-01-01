@@ -138,6 +138,8 @@ pub enum TokenKind {
     BitAnd,
     BitOr,
     Concat,
+    Arrow,
+    ArrowText,
     At,
 }
 
@@ -474,6 +476,20 @@ fn lex_number(input: &str, bytes: &[u8], start: usize) -> (Token, usize) {
 }
 
 fn lex_operator(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize), HpqlError> {
+    if start + 2 < bytes.len()
+        && bytes[start] == b'-'
+        && bytes[start + 1] == b'>'
+        && bytes[start + 2] == b'>'
+    {
+        let end = start + 3;
+        return Ok((
+            Token {
+                kind: TokenKind::ArrowText,
+                span: Span { start, end },
+            },
+            end,
+        ));
+    }
     if start + 1 < bytes.len() {
         let two = match (bytes[start], bytes[start + 1]) {
             (b'!', b'=') | (b'<', b'>') => Some(TokenKind::NotEq),
@@ -482,6 +498,7 @@ fn lex_operator(input: &str, bytes: &[u8], start: usize) -> Result<(Token, usize
             (b'<', b'<') => Some(TokenKind::Shl),
             (b'>', b'>') => Some(TokenKind::Shr),
             (b'|', b'|') => Some(TokenKind::Concat),
+            (b'-', b'>') => Some(TokenKind::Arrow),
             _ => None,
         };
         if let Some(kind) = two {

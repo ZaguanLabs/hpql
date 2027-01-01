@@ -442,6 +442,10 @@ pub struct TableDef {
     /// When `true`, this table was declared `WITHOUT ROWID` and has no implicit rowid alias.
     #[serde(default)]
     pub without_rowid: bool,
+    /// When `true`, this table was created as `TEMP` / `TEMPORARY` and is automatically
+    /// purged on clean close (and on startup after crash recovery) and excluded from snapshots.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 impl TableDef {

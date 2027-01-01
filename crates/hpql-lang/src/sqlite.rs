@@ -2832,16 +2832,19 @@ fn translate_create(
         })?
         .trim_start();
     // Optional `TEMP` / `TEMPORARY`
-    if let Some(after) =
+    let is_temp = if let Some(after) =
         strip_kw_prefix(rest, "TEMPORARY").or_else(|| strip_kw_prefix(rest, "TEMP"))
     {
         rest = after.trim_start();
-    }
+        true
+    } else {
+        false
+    };
     if let Some(after) = strip_kw_prefix(rest, "VIRTUAL") {
         return translate_create_virtual_table(after.trim_start());
     }
     if let Some(after) = strip_kw_prefix(rest, "TABLE") {
-        return translate_create_table(after.trim_start());
+        return translate_create_table(after.trim_start(), is_temp);
     }
     if let Some(after) = strip_kw_prefix(rest, "UNIQUE") {
         let after_idx =
@@ -2881,7 +2884,7 @@ struct ParsedSqliteCol {
 }
 
 #[allow(clippy::too_many_lines)]
-fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
+fn translate_create_table(rest: &str, is_temp: bool) -> Result<SqlitePlan, HpqlError> {
     let mut s = rest.trim_start();
     let if_not_exists = if let Some(after) = strip_kw_prefix(s, "IF")
         .and_then(|r| strip_kw_prefix(r.trim_start(), "NOT"))
@@ -2896,11 +2899,13 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     let table_name = unquote_ident(tbl_tok);
     let after_tbl = after_tbl.trim_start();
 
-    // Already native HPQL `CREATE TABLE t { ... }`?
+    let temp_kw = if is_temp { "TEMP " } else { "" };
+
+    // Already native HPQL `CREATE [TEMP] TABLE t { ... }`?
     if after_tbl.starts_with('{') {
         let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
         return Ok(SqlitePlan::Hpql(format!(
-            "CREATE TABLE {ine}{} {after_tbl};",
+            "CREATE {temp_kw}TABLE {ine}{} {after_tbl};",
             quote_hpql_ident(&table_name)
         )));
     }
@@ -3275,7 +3280,7 @@ fn translate_create_table(rest: &str) -> Result<SqlitePlan, HpqlError> {
     let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
     let wr_suffix = if without_rowid { " WITHOUT ROWID" } else { "" };
     Ok(SqlitePlan::Hpql(format!(
-        "CREATE TABLE {ine}{} {{ {} }}{wr_suffix};",
+        "CREATE {temp_kw}TABLE {ine}{} {{ {} }}{wr_suffix};",
         quote_hpql_ident(&table_name),
         hpql_items.join(", ")
     )))

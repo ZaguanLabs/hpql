@@ -19,13 +19,16 @@
 //!   row copying cleanly, standalone `FTS5` reads `<vtab>_content`, external-content `FTS5`
 //!   streams from its backing table, and triggers are installed after `loader.finish()`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Instant;
 
-use hpql_core::{ColumnDef, ColumnType, HpqlError, TableDef, Value};
+use hpql_core::{
+    ColumnDef, ColumnType, FulltextTokenizer, HpqlError, TableDef, TriggerEvent, TriggerTiming,
+    Value,
+};
 use hpql_engine::Params;
 use hpql_storage::Durability;
 
@@ -1569,8 +1572,9 @@ impl Database {
             }
         }
 
-        // 4. Populate readable FTS5 virtual tables (standalone via `<vtab>_content`, external
-        //    content via backing physical table; skip contentless `content = ''`).
+        // 4. Populate FTS5 virtual tables (standalone via `<vtab>_content`, external
+        //    content via backing physical table, and contentless `content = ''` via
+        //    trigger replay or `<vtab>_data` shadow-table reconstruction).
         for vtab in &virtual_tables {
             hpql_core::budget::check_interrupt_now()?;
             if !vtab.sql.to_ascii_lowercase().contains("fts5") {
@@ -1579,7 +1583,61 @@ impl Database {
             let content_opt = parse_fts5_content_option(&vtab.sql);
             match content_opt.as_deref() {
                 Some("") => {
-                    // Contentless FTS5 (`content = ''`): skip row reads cleanly.
+                    // Contentless FTS5 (`content = ''`):
+                    // 1) Collect live docids from `<vtab>_docsize` (when present) so deleted docs stay absent.
+                    let docsize_name = format!("{}_docsize", vtab.name);
+                    let live_docids: Option<HashSet<i64>> =
+                        if let Some(&docsize_root) = shadow_rootpages.get(&docsize_name) {
+                            let mut ids = HashSet::new();
+                            reader.walk_table_btree_raw(
+                                docsize_root,
+                                &mut |cell_rowid, _payload, _encoding, _serial_buf| {
+                                    ids.insert(cell_rowid);
+                                    Ok(())
+                                },
+                            )?;
+                            Some(ids)
+                        } else {
+                            None
+                        };
+                    if live_docids.as_ref().is_some_and(HashSet::is_empty) {
+                        continue;
+                    }
+                    let vtab_def = engine.get_table(&self.default_db, &vtab.name)?;
+                    let mut populated = self.import_contentless_fts5_from_triggers(
+                        &mut reader,
+                        &mut loader,
+                        &vtab_def,
+                        &triggers,
+                        &physical_by_name,
+                        live_docids.as_ref(),
+                        batch_rows,
+                        batch_byte_limit,
+                        flush_bytes,
+                        &mut total_rows,
+                    )?;
+                    if !populated {
+                        let data_name = format!("{}_data", vtab.name);
+                        if let Some(&data_root) = shadow_rootpages.get(&data_name) {
+                            populated = import_contentless_fts5_from_data(
+                                &mut reader,
+                                &mut loader,
+                                &vtab_def,
+                                data_root,
+                                live_docids.as_ref(),
+                                batch_rows,
+                                batch_byte_limit,
+                                flush_bytes,
+                                &mut total_rows,
+                            )?;
+                        }
+                    }
+                    if populated {
+                        loader.finish_table(&vtab.name);
+                        if loader.buffered_bytes() >= flush_bytes {
+                            loader.flush_chunk()?;
+                        }
+                    }
                 }
                 Some(backing_name) => {
                     let Some(&backing_entry) = physical_by_name.get(backing_name) else {
@@ -1807,6 +1865,507 @@ impl Database {
             duration_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
     }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn import_contentless_fts5_from_triggers(
+        &self,
+        reader: &mut SqliteFileReader,
+        loader: &mut crate::BulkLoader<'_>,
+        vtab_def: &TableDef,
+        triggers: &[MasterEntry],
+        physical_by_name: &HashMap<&str, &MasterEntry>,
+        live_docids: Option<&HashSet<i64>>,
+        batch_rows: usize,
+        batch_byte_limit: usize,
+        flush_bytes: usize,
+        total_rows: &mut usize,
+    ) -> Result<bool, HpqlError> {
+        struct TriggerRule {
+            backing_table: String,
+            when_expr: Option<hpql_lang::ast::Expr>,
+            put_rows: Vec<Vec<(String, hpql_lang::ast::Expr)>>,
+        }
+
+        let mut rules: Vec<TriggerRule> = Vec::new();
+        for trg in triggers {
+            let Ok(hpql_lang::sqlite::SqlitePlan::Hpql(hpql_sql)) =
+                hpql_lang::sqlite::translate_sqlite_with_schema(&trg.sql, |t| {
+                    self.table_column_names(t)
+                })
+            else {
+                continue;
+            };
+            let Ok(hpql_lang::Statement::CreateTrigger { trigger, .. }) =
+                hpql_lang::parse_statement(&hpql_sql)
+            else {
+                continue;
+            };
+            if trigger.timing != TriggerTiming::After || trigger.event != TriggerEvent::Insert {
+                continue;
+            }
+            let mut put_rows = Vec::new();
+            for body_stmt in &trigger.body_statements {
+                if let Ok(hpql_lang::Statement::Put(put_q)) = hpql_lang::parse_statement(body_stmt)
+                    && put_q.table.eq_ignore_ascii_case(&vtab_def.name)
+                    && !put_q.rows.is_empty()
+                {
+                    put_rows.extend(put_q.rows);
+                }
+            }
+            if put_rows.is_empty() {
+                continue;
+            }
+            let when_expr = trigger
+                .when_expr
+                .as_deref()
+                .and_then(|w| hpql_lang::parse_expr(w).ok());
+            rules.push(TriggerRule {
+                backing_table: trigger.table,
+                when_expr,
+                put_rows,
+            });
+        }
+        if rules.is_empty() {
+            return Ok(false);
+        }
+
+        #[allow(clippy::items_after_statements)]
+        #[derive(Clone, Copy)]
+        struct NewRowLookup<'a> {
+            tbl: &'a TableDef,
+            vals: &'a [Value],
+            rowid: i64,
+        }
+
+        impl hpql_engine::eval::RowLookup for NewRowLookup<'_> {
+            fn resolve_col(&self, col: &hpql_lang::ast::ColRef) -> Value {
+                if let Some(q) = &col.qualifier
+                    && !q.eq_ignore_ascii_case("NEW")
+                {
+                    return Value::Null;
+                }
+                if let Some(pos) = self
+                    .tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&col.name))
+                {
+                    return self.vals.get(pos).cloned().unwrap_or(Value::Null);
+                }
+                if hpql_core::is_rowid_alias(&col.name) {
+                    return Value::I64(self.rowid);
+                }
+                Value::Null
+            }
+        }
+
+        let engine = self.engine()?;
+        let empty_params = Params::new();
+        let mut any_rule_matched = false;
+
+        for rule in &rules {
+            let Some(&backing_entry) = physical_by_name.get(rule.backing_table.as_str()) else {
+                continue;
+            };
+            if backing_entry.rootpage == 0 || is_without_rowid_ddl(&backing_entry.sql) {
+                continue;
+            }
+            let backing_def = engine.get_table(&self.default_db, &rule.backing_table)?;
+            let backing_layout = RowidTableLayout::from_table_def(&backing_def, &backing_entry.sql);
+            let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(1_024));
+            let mut batch_bytes: usize = 0;
+            let mut seen_docids: HashSet<i64> = HashSet::new();
+
+            reader.walk_table_btree_raw(
+                backing_entry.rootpage,
+                &mut |cell_rowid, payload, encoding, serial_buf| {
+                    let _ = parse_record_header(payload, serial_buf)?;
+                    let row_vals = backing_layout.decode_direct(
+                        cell_rowid,
+                        payload,
+                        encoding,
+                        serial_buf,
+                        &backing_def,
+                    )?;
+                    let lookup = NewRowLookup {
+                        tbl: &backing_def,
+                        vals: &row_vals,
+                        rowid: cell_rowid,
+                    };
+                    if let Some(when) = &rule.when_expr {
+                        let cond =
+                            hpql_engine::eval::eval_expr_with_lookup(when, lookup, &empty_params)?;
+                        if !hpql_engine::eval::is_truthy(&cond) {
+                            return Ok(());
+                        }
+                    }
+                    for fields in &rule.put_rows {
+                        let mut fts_row = vec![Value::Null; vtab_def.columns.len()];
+                        let mut doc_rowid = cell_rowid;
+                        let mut has_explicit_rowid = false;
+                        for (cname, expr) in fields {
+                            let val = hpql_engine::eval::eval_expr_with_lookup(
+                                expr,
+                                lookup,
+                                &empty_params,
+                            )?;
+                            if hpql_core::is_rowid_alias(cname) {
+                                match &val {
+                                    Value::I64(n) => {
+                                        doc_rowid = *n;
+                                        has_explicit_rowid = true;
+                                    }
+                                    Value::I32(n) => {
+                                        doc_rowid = i64::from(*n);
+                                        has_explicit_rowid = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(ci) = vtab_def
+                                .columns
+                                .iter()
+                                .position(|c| c.name.eq_ignore_ascii_case(cname))
+                            {
+                                fts_row[ci] =
+                                    coerce_sqlite_import_value(val, &vtab_def.columns[ci]);
+                            }
+                        }
+                        if !has_explicit_rowid {
+                            fts_row[0] = Value::I64(doc_rowid);
+                        }
+                        if let Some(live) = live_docids
+                            && !live.contains(&doc_rowid)
+                        {
+                            continue;
+                        }
+                        if !seen_docids.insert(doc_rowid) {
+                            continue;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&fts_row));
+                        batch.push(fts_row);
+                        *total_rows += 1;
+                        if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+                            let next_cap = batch.len().clamp(64, batch_rows);
+                            let chunk = std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+                            batch_bytes = 0;
+                            loader.extend(&vtab_def.name, chunk);
+                            if loader.buffered_bytes() >= flush_bytes {
+                                loader.flush_chunk()?;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if !batch.is_empty() {
+                loader.extend(&vtab_def.name, batch);
+            }
+            any_rule_matched = true;
+        }
+        Ok(any_rule_matched)
+    }
+}
+
+/// Reconstructs contentless FTS5 rows directly from `SQLite`'s `<vtab>_data` inverted-index
+/// leaf pages when no `AFTER INSERT` trigger populates the table.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn import_contentless_fts5_from_data(
+    reader: &mut SqliteFileReader,
+    loader: &mut crate::BulkLoader<'_>,
+    vtab_def: &TableDef,
+    data_root: u32,
+    live_docids: Option<&HashSet<i64>>,
+    batch_rows: usize,
+    batch_byte_limit: usize,
+    flush_bytes: usize,
+    total_rows: &mut usize,
+) -> Result<bool, HpqlError> {
+    let is_trigram = vtab_def
+        .fulltext_indexes
+        .first()
+        .is_some_and(|fi| fi.tokenizer == FulltextTokenizer::Trigram);
+    let num_text_cols = vtab_def.columns.len().saturating_sub(1);
+    if num_text_cols == 0 {
+        return Ok(false);
+    }
+
+    // Collect `(docid -> Vec<Vec<(pos, term)>>)` indexed by FTS5 column index `0..num_text_cols`.
+    let mut docs: BTreeMap<i64, Vec<Vec<(u32, String)>>> = BTreeMap::new();
+    let mut prev_seg: i64 = -1;
+    let mut carry_term: Vec<u8> = Vec::new();
+    let mut carry_rowid: i64 = 0;
+
+    let parse_doclist = |term: &[u8],
+                         slice: &[u8],
+                         mut cur_rowid: i64,
+                         docs: &mut BTreeMap<i64, Vec<Vec<(u32, String)>>>|
+     -> i64 {
+        if term.first() != Some(&b'0') || term.len() <= 1 {
+            return cur_rowid;
+        }
+        let Ok(token) = std::str::from_utf8(&term[1..]) else {
+            return cur_rowid;
+        };
+        let mut p = 0usize;
+        while p < slice.len() {
+            let Ok((delta, n1)) = read_varint(&slice[p..]) else {
+                break;
+            };
+            p += n1;
+            let Ok(delta_i64) = i64::try_from(delta) else {
+                break;
+            };
+            cur_rowid = cur_rowid.saturating_add(delta_i64);
+            if p >= slice.len() {
+                break;
+            }
+            let Ok((pos_hdr, n2)) = read_varint(&slice[p..]) else {
+                break;
+            };
+            p += n2;
+            let is_delete = (pos_hdr & 1) != 0;
+            let pos_bytes = usize::try_from(pos_hdr >> 1).unwrap_or(usize::MAX);
+            if p.saturating_add(pos_bytes) > slice.len() {
+                break;
+            }
+            let pos_slice = &slice[p..p + pos_bytes];
+            p += pos_bytes;
+            if is_delete {
+                continue;
+            }
+            if let Some(live) = live_docids
+                && !live.contains(&cur_rowid)
+            {
+                continue;
+            }
+            let entry = docs
+                .entry(cur_rowid)
+                .or_insert_with(|| vec![Vec::new(); num_text_cols]);
+            if pos_slice.is_empty() {
+                // `detail=none` or `detail=column`: attach token at end of col 0.
+                let next_pos = u32::try_from(entry[0].len()).unwrap_or(u32::MAX);
+                entry[0].push((next_pos, token.to_owned()));
+                continue;
+            }
+            let mut q = 0usize;
+            let mut col: usize = 0;
+            let mut cur_pos: u32 = 0;
+            let mut has_pos_in_col = false;
+            while q < pos_slice.len() {
+                if pos_slice[q] == 0x01 {
+                    q += 1;
+                    let Ok((c, nc)) = read_varint(&pos_slice[q..]) else {
+                        break;
+                    };
+                    q += nc;
+                    col = usize::try_from(c).unwrap_or(usize::MAX);
+                    cur_pos = 0;
+                    has_pos_in_col = false;
+                    continue;
+                }
+                let Ok((v, nv)) = read_varint(&pos_slice[q..]) else {
+                    break;
+                };
+                q += nv;
+                if v < 2 {
+                    continue;
+                }
+                let step = u32::try_from(v - 2).unwrap_or(0);
+                cur_pos = if has_pos_in_col {
+                    cur_pos.saturating_add(step)
+                } else {
+                    step
+                };
+                has_pos_in_col = true;
+                if col < num_text_cols {
+                    entry[col].push((cur_pos, token.to_owned()));
+                }
+            }
+        }
+        cur_rowid
+    };
+
+    reader.walk_table_btree_raw(
+        data_root,
+        &mut |cell_rowid, payload, encoding, serial_buf| {
+            // Leaf pages in SQLite FTS5 `<vtab>_data` have `segid = rowid >> 37 >= 1`
+            // and `height = (rowid >> 31) & 0x3F == 0`.
+            let seg = cell_rowid >> 37;
+            let height = (cell_rowid >> 31) & 0x3F;
+            if seg < 1 || height != 0 {
+                return Ok(());
+            }
+            let mut body_pos = parse_record_header(payload, serial_buf)?;
+            let mut blk: Option<Vec<u8>> = None;
+            for (ci, &st) in serial_buf.iter().enumerate() {
+                if ci == 1 {
+                    if let Value::Bytes(b) =
+                        decode_serial_value(st, payload, &mut body_pos, encoding)?
+                    {
+                        blk = Some(b);
+                    }
+                    break;
+                }
+                let len = serial_type_body_len(st)?;
+                body_pos = body_pos.checked_add(len).ok_or_else(|| {
+                    HpqlError::Corrupt("SQLite FTS5 _data skip overflow".to_owned())
+                })?;
+            }
+            let Some(blk) = blk else {
+                return Ok(());
+            };
+            if blk.len() < 4 {
+                return Ok(());
+            }
+            let i_row = usize::from(u16::from_be_bytes([blk[0], blk[1]]));
+            let pgidx = usize::from(u16::from_be_bytes([blk[2], blk[3]]));
+            if pgidx < 4 || pgidx > blk.len() {
+                return Ok(());
+            }
+            if seg != prev_seg {
+                prev_seg = seg;
+                carry_term.clear();
+                carry_rowid = 0;
+            }
+            let mut offs: Vec<usize> = Vec::new();
+            let mut pos = pgidx;
+            let mut cur_off = 0usize;
+            while pos < blk.len() {
+                let Ok((delta, n)) = read_varint(&blk[pos..]) else {
+                    break;
+                };
+                pos += n;
+                let Ok(d) = usize::try_from(delta) else {
+                    break;
+                };
+                cur_off = cur_off.saturating_add(d);
+                if cur_off > pgidx {
+                    break;
+                }
+                offs.push(cur_off);
+            }
+            let first_term_off = offs.first().copied().unwrap_or(pgidx);
+            if i_row >= 4 && i_row < first_term_off && !carry_term.is_empty() {
+                carry_rowid = parse_doclist(
+                    &carry_term,
+                    &blk[i_row..first_term_off],
+                    carry_rowid,
+                    &mut docs,
+                );
+            }
+            let mut prev_term: Vec<u8> = Vec::new();
+            for (idx, &off) in offs.iter().enumerate() {
+                let end = offs.get(idx + 1).copied().unwrap_or(pgidx);
+                if off >= end || end > blk.len() {
+                    continue;
+                }
+                let mut p = off;
+                let nkeep = if idx == 0 {
+                    0usize
+                } else {
+                    let Ok((k, nk)) = read_varint(&blk[p..end]) else {
+                        break;
+                    };
+                    p += nk;
+                    usize::try_from(k).unwrap_or(usize::MAX)
+                };
+                let Ok((nadd_u64, na)) = read_varint(&blk[p..end]) else {
+                    break;
+                };
+                p += na;
+                let Ok(nadd) = usize::try_from(nadd_u64) else {
+                    break;
+                };
+                if nkeep > prev_term.len() || p.saturating_add(nadd) > end {
+                    break;
+                }
+                let mut term = Vec::with_capacity(nkeep + nadd);
+                term.extend_from_slice(&prev_term[..nkeep]);
+                term.extend_from_slice(&blk[p..p + nadd]);
+                p += nadd;
+                prev_term = term;
+                carry_rowid = parse_doclist(&prev_term, &blk[p..end], 0, &mut docs);
+            }
+            if !prev_term.is_empty() {
+                carry_term = prev_term;
+            }
+            Ok(())
+        },
+    )?;
+
+    if docs.is_empty() {
+        return Ok(false);
+    }
+
+    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_rows.min(1_024));
+    let mut batch_bytes: usize = 0;
+    for (doc_rowid, mut cols_tokens) in docs {
+        let mut fts_row = vec![Value::Null; vtab_def.columns.len()];
+        fts_row[0] = Value::I64(doc_rowid);
+        for (c_idx, tokens) in cols_tokens.iter_mut().enumerate() {
+            if tokens.is_empty() {
+                continue;
+            }
+            tokens.sort_by_key(|(pos, _)| *pos);
+            let mut text = String::new();
+            if is_trigram {
+                let mut prev_pos: Option<u32> = None;
+                let mut prev_tail: [char; 2] = ['\0', '\0'];
+                let mut prev_was_tri = false;
+                for (pos, tok) in tokens.iter() {
+                    let chars: Vec<char> = tok.chars().collect();
+                    if prev_was_tri
+                        && prev_pos.is_some_and(|pp| *pos == pp.saturating_add(1))
+                        && chars.len() == 3
+                        && chars[0] == prev_tail[0]
+                        && chars[1] == prev_tail[1]
+                    {
+                        text.push(chars[2]);
+                        prev_tail = [chars[1], chars[2]];
+                        prev_pos = Some(*pos);
+                    } else {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(tok);
+                        if chars.len() == 3 {
+                            prev_tail = [chars[1], chars[2]];
+                            prev_was_tri = true;
+                        } else {
+                            prev_was_tri = false;
+                        }
+                        prev_pos = Some(*pos);
+                    }
+                }
+            } else {
+                for (i, (_, tok)) in tokens.iter().enumerate() {
+                    if i > 0 {
+                        text.push(' ');
+                    }
+                    text.push_str(tok);
+                }
+            }
+            fts_row[c_idx + 1] =
+                coerce_sqlite_import_value(Value::Str(text), &vtab_def.columns[c_idx + 1]);
+        }
+        batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&fts_row));
+        batch.push(fts_row);
+        *total_rows += 1;
+        if batch.len() >= batch_rows || batch_bytes >= batch_byte_limit {
+            let next_cap = batch.len().clamp(64, batch_rows);
+            let chunk = std::mem::replace(&mut batch, Vec::with_capacity(next_cap));
+            batch_bytes = 0;
+            loader.extend(&vtab_def.name, chunk);
+            if loader.buffered_bytes() >= flush_bytes {
+                loader.flush_chunk()?;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        loader.extend(&vtab_def.name, batch);
+    }
+    Ok(true)
 }
 
 /// Maps `WITHOUT ROWID` index B-tree record slots (`[PK cols..., remaining stored cols...]`)

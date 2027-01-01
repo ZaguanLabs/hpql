@@ -255,6 +255,11 @@ const fn is_cjk_char(c: char) -> bool {
 }
 
 /// Maps a single character into case- and diacritic-folded output characters for trigram indexing.
+///
+/// Covers Latin-1, Latin Extended-A/B, Latin Extended Additional (including Vietnamese `U+1EA0`–`U+1EF9`),
+/// Greek (tonos, dialytika, final sigma `ς` → `σ`, and polytonic Greek Extended `U+1F00`–`U+1FFF`),
+/// Cyrillic precomposed diacritics, and NFD combining-mark stripping.
+#[allow(clippy::too_many_lines)]
 fn fold_char_diacritic(c: char, out: &mut Vec<char>) {
     if c == '\0' || is_combining_diacritic(c) {
         return;
@@ -268,37 +273,99 @@ fn fold_char_diacritic(c: char, out: &mut Vec<char>) {
             continue;
         }
         match lc {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
-            'æ' => {
+            // Latin-1 + Latin Extended-A + Latin Extended-B + Latin Extended Additional (incl. Vietnamese)
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǟ' | 'ǡ' | 'ǻ' | 'ȁ'
+            | 'ȃ' | 'ȧ' | 'ḁ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ'
+            | 'ặ' => out.push('a'),
+            'æ' | 'ǣ' | 'ǽ' => {
                 out.push('a');
                 out.push('e');
             }
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
-            'ð' | 'ď' | 'đ' => out.push('d'),
-            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
-            'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
-            'ĥ' | 'ħ' => out.push('h'),
-            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
-            'ĵ' => out.push('j'),
-            'ķ' => out.push('k'),
-            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
-            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+            'ḃ' | 'ḅ' | 'ḇ' => out.push('b'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'ḉ' => out.push('c'),
+            'ð' | 'ď' | 'đ' | 'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => out.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' | 'ḕ' | 'ḗ'
+            | 'ḙ' | 'ḛ' | 'ḝ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' =>
+            {
+                out.push('e');
+            }
+            'ḟ' => out.push('f'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'ḡ' => out.push('g'),
+            'ĥ' | 'ħ' | 'ȟ' | 'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' | 'ẖ' => out.push('h'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ḭ' | 'ḯ'
+            | 'ỉ' | 'ị' => out.push('i'),
+            'ĵ' | 'ǰ' => out.push('j'),
+            'ķ' | 'ǩ' | 'ḱ' | 'ḳ' | 'ḵ' => out.push('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => out.push('l'),
+            'ḿ' | 'ṁ' | 'ṃ' => out.push('m'),
+            'ñ' | 'ń' | 'ņ' | 'ň' | 'ǹ' | 'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ǫ' | 'ǭ' | 'ǿ'
+            | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ṍ' | 'ṏ' | 'ṑ' | 'ṓ' | 'ọ' | 'ỏ' | 'ố' | 'ồ'
+            | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => out.push('o'),
             'œ' => {
                 out.push('o');
                 out.push('e');
             }
-            'ŕ' | 'ŗ' | 'ř' => out.push('r'),
-            'ś' | 'ŝ' | 'ş' | 'š' => out.push('s'),
+            'ṕ' | 'ṗ' => out.push('p'),
+            'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' | 'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => out.push('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ſ' | 'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' | 'ẛ' =>
+            {
+                out.push('s');
+            }
             'ß' => {
                 out.push('s');
                 out.push('s');
             }
-            'ţ' | 'ť' | 'ŧ' => out.push('t'),
-            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
-            'ŵ' => out.push('w'),
-            'ý' | 'ÿ' | 'ŷ' => out.push('y'),
-            'ź' | 'ż' | 'ž' => out.push('z'),
+            'ţ' | 'ť' | 'ŧ' | 'ț' | 'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' | 'ẗ' => out.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ǖ' | 'ǘ'
+            | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' | 'ṳ' | 'ṵ' | 'ṷ' | 'ṹ' | 'ṻ' | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử'
+            | 'ữ' | 'ự' => out.push('u'),
+            'ṽ' | 'ṿ' => out.push('v'),
+            'ŵ' | 'ẁ' | 'ẃ' | 'ẅ' | 'ẇ' | 'ẉ' | 'ẘ' => out.push('w'),
+            'ẋ' | 'ẍ' => out.push('x'),
+            'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ẏ' | 'ẙ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => {
+                out.push('y');
+            }
+            'ź' | 'ż' | 'ž' | 'ẑ' | 'ẓ' | 'ẕ' => out.push('z'),
+            // Greek tonos, dialytika, final sigma, and polytonic Greek Extended (U+1F00..=U+1FFF)
+            'ς' => out.push('σ'),
+            'ά' | 'ἀ' | 'ἁ' | 'ἂ' | 'ἃ' | 'ἄ' | 'ἅ' | 'ἆ' | 'ἇ' | 'ὰ' | 'ά' | 'ᾀ' | 'ᾁ' | 'ᾂ'
+            | 'ᾃ' | 'ᾄ' | 'ᾅ' | 'ᾆ' | 'ᾇ' | 'ᾰ' | 'ᾱ' | 'ᾲ' | 'ᾳ' | 'ᾴ' | 'ᾶ' | 'ᾷ' =>
+            {
+                out.push('α');
+            }
+            'έ' | 'ἐ' | 'ἑ' | 'ἒ' | 'ἓ' | 'ἔ' | 'ἕ' | 'ὲ' | 'έ' => out.push('ε'),
+            'ή' | 'ἠ' | 'ἡ' | 'ἢ' | 'ἣ' | 'ἤ' | 'ἥ' | 'ἦ' | 'ἧ' | 'ὴ' | 'ή' | 'ᾐ' | 'ᾑ' | 'ᾒ'
+            | 'ᾓ' | 'ᾔ' | 'ᾕ' | 'ᾖ' | 'ᾗ' | 'ῂ' | 'ῃ' | 'ῄ' | 'ῆ' | 'ῇ' => {
+                out.push('η');
+            }
+            'ΐ' | 'ί' | 'ϊ' | 'ἰ' | 'ἱ' | 'ἲ' | 'ἳ' | 'ἴ' | 'ἵ' | 'ἶ' | 'ἷ' | 'ὶ' | 'ί' | 'ι'
+            | 'ῐ' | 'ῑ' | 'ῒ' | 'ΐ' | 'ῖ' | 'ῗ' => out.push('ι'),
+            'ό' | 'ὀ' | 'ὁ' | 'ὂ' | 'ὃ' | 'ὄ' | 'ὅ' | 'ὸ' | 'ό' => out.push('ο'),
+            'ῤ' | 'ῥ' => out.push('ρ'),
+            'ΰ' | 'ϋ' | 'ύ' | 'ὐ' | 'ὑ' | 'ὒ' | 'ὓ' | 'ὔ' | 'ὕ' | 'ὖ' | 'ὗ' | 'ὺ' | 'ύ' | 'ῠ'
+            | 'ῡ' | 'ῢ' | 'ΰ' | 'ῦ' | 'ῧ' => out.push('υ'),
+            'ώ' | 'ὠ' | 'ὡ' | 'ὢ' | 'ὣ' | 'ὤ' | 'ὥ' | 'ὦ' | 'ὧ' | 'ὼ' | 'ώ' | 'ᾠ' | 'ᾡ' | 'ᾢ'
+            | 'ᾣ' | 'ᾤ' | 'ᾥ' | 'ᾦ' | 'ᾧ' | 'ῲ' | 'ῳ' | 'ῴ' | 'ῶ' | 'ῷ' => {
+                out.push('ω');
+            }
+            // Cyrillic precomposed diacritics
+            'ӑ' | 'ӓ' => out.push('а'),
+            'ѓ' => out.push('г'),
+            'ѐ' | 'ё' | 'ӗ' => out.push('е'),
+            'ӂ' | 'ӝ' => out.push('ж'),
+            'ӟ' => out.push('з'),
+            'й' | 'ѝ' | 'ӣ' | 'ӥ' => out.push('и'),
+            'ќ' => out.push('к'),
+            'ӧ' => out.push('о'),
+            'ў' | 'ӯ' | 'ӱ' | 'ӳ' => out.push('у'),
+            'ӵ' => out.push('ч'),
+            'ӹ' => out.push('ы'),
+            'ӭ' => out.push('э'),
+            'ї' => out.push('і'),
+            'ѷ' => out.push('ѵ'),
+            'ӛ' => out.push('ә'),
+            'ӫ' => out.push('ө'),
             other => out.push(other),
         }
     }
@@ -2243,7 +2310,7 @@ impl Engine {
         clippy::too_many_lines,
         clippy::type_complexity
     )]
-    fn fts_search_rows_in_view(
+    pub(super) fn fts_search_rows_in_view(
         view: &dyn hpql_storage::ReadView,
         db: &str,
         tbl: &TableDef,
@@ -2254,7 +2321,12 @@ impl Engine {
         params: &Params,
         select_cols: &[&str],
     ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
-        let _pk_col = Self::pk_col(tbl)?;
+        let pk_col = Self::pk_col(tbl)?;
+        let pk_idx = tbl
+            .columns
+            .iter()
+            .position(|c| c.name == pk_col.name)
+            .ok_or_else(|| HpqlError::Storage(format!("missing primary key on `{}`", tbl.name)))?;
         let fidx = tbl
             .fulltext_indexes
             .iter()
@@ -2318,92 +2390,338 @@ impl Engine {
         let need_exact_trigram_verify =
             !trigram_segments.is_empty() && trigram_segments.iter().any(|s| s.chars().count() >= 4);
         let need_row_text_verify = need_exact_trigram_verify || need_near_verify;
-        // Disable early-stop when post-filtering could drop hits before reaching `options.limit`.
-        let cand_opts = if filter_expr.is_some() || need_row_text_verify {
-            options.early_stop(false)
-        } else {
-            options
-        };
 
-        let candidates = Self::score_fts_candidates_in_view(
-            view,
-            db,
-            tbl,
-            index_name,
-            effective_query,
-            cand_opts,
-            need_exact_trigram_verify,
-        )?;
-        if candidates.is_empty() {
-            return Ok((out_cols, Vec::new()));
+        // Fast zero-table-read path when only the PK column is projected and no filter/text-verify is needed.
+        if filter_expr.is_none()
+            && !need_row_text_verify
+            && proj_indices.len() == 1
+            && proj_indices[0] == pk_idx
+        {
+            let mut candidates = Self::score_fts_candidates_in_view(
+                view,
+                db,
+                tbl,
+                index_name,
+                effective_query,
+                options,
+                false,
+            )?;
+            candidates.truncate(options.limit);
+            let out = candidates
+                .into_iter()
+                .map(|hit| {
+                    let v = hit.pk.clone();
+                    (hit, Row { values: vec![v] })
+                })
+                .collect();
+            return Ok((out_cols, out));
         }
 
-        let data_table = Self::data_table_name(db, &tbl.name);
-        let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
-        let mut pk_buf = Vec::with_capacity(32);
-        let mut fold_buf = Vec::new();
-        let mut folded_str = String::new();
-        let mut out = Vec::with_capacity(options.limit.min(candidates.len()));
-
-        for hit in candidates {
-            hpql_core::budget::check_interrupt()?;
-            if out.len() >= options.limit {
-                break;
-            }
-            pk_buf.clear();
-            encode_key_value_into(&hit.pk, &mut pk_buf);
-            let mut matched_row: Option<Row> = None;
-            let _ = data_cursor.get_with(&pk_buf, &mut |raw| {
-                if use_fast_preds {
-                    if let Some(iv) = IndexedRowView::parse(raw) {
-                        if !fast_preds.is_empty()
-                            && !super::fast_read::eval_delete_preds_indexed(&fast_preds, &iv)?
-                        {
-                            return Ok(());
-                        }
-                        if need_row_text_verify {
-                            let fts_vals = iv.decode_selected(&fts_col_indices)?;
-                            let texts: Vec<Option<&str>> = fts_vals
-                                .iter()
-                                .map(|v| match v {
-                                    Value::Str(s) => Some(s.as_str()),
-                                    _ => None,
-                                })
-                                .collect();
-                            if need_exact_trigram_verify
-                                && !row_matches_trigram_segments(
-                                    &texts,
-                                    &trigram_segments,
-                                    &mut fold_buf,
-                                    &mut folded_str,
-                                )
-                            {
-                                return Ok(());
-                            }
-                            if need_near_verify
-                                && !row_matches_near_groups(
-                                    fidx.tokenizer,
-                                    &texts,
-                                    &near.groups,
-                                    &mut fold_buf,
-                                )
-                            {
-                                return Ok(());
-                            }
-                        }
-                        let values = iv.decode_selected(&proj_indices)?;
-                        matched_row = Some(Row { values });
+        // Check if a narrow covering secondary index on `(pk_col, ...)` + `INCLUDE (...)` covers
+        // every projected column (when no filter and no row-text verification require unindexed cols).
+        #[allow(clippy::items_after_statements)]
+        #[derive(Clone)]
+        enum CovSource {
+            Pk,
+            KeySlot(usize),
+            IncludeSlot(usize),
+        }
+        #[allow(clippy::items_after_statements)]
+        struct CoveringLookup {
+            idx_table: String,
+            pk_order: hpql_core::SortOrder,
+            key_cols: Vec<(hpql_core::ColumnType, hpql_core::SortOrder)>,
+            proj_sources: Vec<CovSource>,
+        }
+        let covering_lookup: Option<CoveringLookup> = if filter_expr.is_none()
+            && !need_row_text_verify
+            && !tbl.is_composite_pk()
+            && !proj_indices.is_empty()
+        {
+            let mut found: Option<(usize, CoveringLookup)> = None;
+            for idx in Self::all_indexes(tbl) {
+                if idx.where_sql.is_some() || idx.has_expr_keys() {
+                    continue;
+                }
+                let Some((first_col, first_ord)) = idx.columns.first() else {
+                    continue;
+                };
+                if first_col != &pk_col.name {
+                    continue;
+                }
+                let mut key_cols = Vec::with_capacity(idx.columns.len());
+                let mut key_col_indices = Vec::with_capacity(idx.columns.len());
+                let mut valid_keys = true;
+                for (cname, ord) in &idx.columns {
+                    if let Some(ci) = tbl.columns.iter().position(|c| &c.name == cname) {
+                        key_cols.push((tbl.columns[ci].col_type.clone(), *ord));
+                        key_col_indices.push(ci);
                     } else {
-                        let vals = decode_positional_for_table(tbl, raw)?;
-                        if !fast_preds.is_empty()
-                            && !super::fast_read::eval_delete_preds_slice(&fast_preds, &vals)?
+                        valid_keys = false;
+                        break;
+                    }
+                }
+                if !valid_keys {
+                    continue;
+                }
+                let inc_col_indices: Vec<usize> = idx
+                    .include
+                    .iter()
+                    .filter_map(|n| tbl.columns.iter().position(|c| &c.name == n))
+                    .collect();
+                if inc_col_indices.len() != idx.include.len() {
+                    continue;
+                }
+                let mut proj_sources = Vec::with_capacity(proj_indices.len());
+                let mut all_covered = true;
+                for &ci in &proj_indices {
+                    if ci == pk_idx {
+                        proj_sources.push(CovSource::Pk);
+                    } else if let Some(ks) = key_col_indices.iter().position(|&k| k == ci) {
+                        proj_sources.push(CovSource::KeySlot(ks));
+                    } else if let Some(inc_s) = inc_col_indices.iter().position(|&k| k == ci) {
+                        proj_sources.push(CovSource::IncludeSlot(inc_s));
+                    } else {
+                        all_covered = false;
+                        break;
+                    }
+                }
+                if all_covered {
+                    let width = idx.columns.len() + idx.include.len();
+                    if found.as_ref().is_none_or(|(bw, _)| width < *bw) {
+                        found = Some((
+                            width,
+                            CoveringLookup {
+                                idx_table: Self::idx_table_name(db, &tbl.name, &idx.name),
+                                pk_order: *first_ord,
+                                key_cols,
+                                proj_sources,
+                            },
+                        ));
+                    }
+                }
+            }
+            found.map(|(_, cov)| cov)
+        } else {
+            None
+        };
+
+        // Two-pass early-stop: keep `early_stop` enabled on pass 1 with a small headroom so
+        // 4+ char trigram queries and filtered queries avoid scoring thousands of excess postings;
+        // only fall back to uncapped scoring in the rare case pass 1 hits its cap before filling `limit`.
+        let use_two_pass = options.early_stop
+            && options.limit < usize::MAX
+            && (filter_expr.is_some() || need_row_text_verify);
+        let pass1_limit = if use_two_pass {
+            options
+                .limit
+                .saturating_mul(2)
+                .max(options.limit.saturating_add(16))
+        } else {
+            options.limit
+        };
+
+        let mut pass = 0u8;
+        loop {
+            let cand_opts = if pass == 0 {
+                if use_two_pass {
+                    FtsSearchOptions {
+                        limit: pass1_limit,
+                        early_stop: true,
+                        ..options
+                    }
+                } else {
+                    options
+                }
+            } else {
+                options.early_stop(false)
+            };
+
+            let candidates = Self::score_fts_candidates_in_view(
+                view,
+                db,
+                tbl,
+                index_name,
+                effective_query,
+                cand_opts,
+                false,
+            )?;
+            if candidates.is_empty() {
+                return Ok((out_cols, Vec::new()));
+            }
+            let cand_count = candidates.len();
+
+            if let Some(ref cov) = covering_lookup {
+                let mut idx_prefix = Vec::with_capacity(32);
+                let mut out = Vec::with_capacity(options.limit.min(cand_count));
+                for hit in candidates {
+                    hpql_core::budget::check_interrupt()?;
+                    if out.len() >= options.limit {
+                        break;
+                    }
+                    idx_prefix.clear();
+                    crate::eval::encode_index_component(&hit.pk, cov.pk_order, &mut idx_prefix);
+                    let mut matched_row: Option<Row> = None;
+                    view.walk_prefix_raw(&cov.idx_table, &idx_prefix, false, &mut |k, v| {
+                        let mut key_vals: Vec<Option<Value>> = vec![None; cov.key_cols.len()];
+                        let need_key_decode = cov
+                            .proj_sources
+                            .iter()
+                            .any(|s| matches!(s, CovSource::KeySlot(_)));
+                        if need_key_decode {
+                            let mut rem = k;
+                            for (slot, (ct, ord)) in cov.key_cols.iter().enumerate() {
+                                if let Some((val, next)) =
+                                    crate::eval::decode_index_component(rem, ct, *ord)
+                                {
+                                    key_vals[slot] = Some(val);
+                                    rem = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let inc_view = if v.first() == Some(&hpql_storage::COVERING_INDEX_MAGIC)
+                            && v.len() >= 3
                         {
+                            let pk_len = usize::from(u16::from_le_bytes([v[1], v[2]]));
+                            v.get(3 + pk_len..).and_then(IndexedRowView::parse)
+                        } else {
+                            None
+                        };
+                        let mut values = Vec::with_capacity(cov.proj_sources.len());
+                        for src in &cov.proj_sources {
+                            match src {
+                                CovSource::Pk => values.push(hit.pk.clone()),
+                                CovSource::KeySlot(s) => {
+                                    values.push(key_vals[*s].clone().unwrap_or(Value::Null));
+                                }
+                                CovSource::IncludeSlot(s) => {
+                                    let val = match inc_view {
+                                        Some(iv) => iv.decode_col(*s)?,
+                                        None => Value::Null,
+                                    };
+                                    values.push(val);
+                                }
+                            }
+                        }
+                        matched_row = Some(Row { values });
+                        Ok(false)
+                    })?;
+                    if let Some(row) = matched_row {
+                        out.push((hit, row));
+                    }
+                }
+                return Ok((out_cols, out));
+            }
+
+            let data_table = Self::data_table_name(db, &tbl.name);
+            let mut data_cursor = hpql_storage::open_point_cursor(view, &data_table)?;
+            let mut pk_buf = Vec::with_capacity(32);
+            let mut fold_buf = Vec::new();
+            let mut folded_str = String::new();
+            let mut out = Vec::with_capacity(options.limit.min(cand_count));
+
+            for hit in candidates {
+                hpql_core::budget::check_interrupt()?;
+                if out.len() >= options.limit {
+                    break;
+                }
+                pk_buf.clear();
+                encode_key_value_into(&hit.pk, &mut pk_buf);
+                let mut matched_row: Option<Row> = None;
+                let _ = data_cursor.get_with(&pk_buf, &mut |raw| {
+                    if use_fast_preds {
+                        if let Some(iv) = IndexedRowView::parse(raw) {
+                            if !fast_preds.is_empty()
+                                && !super::fast_read::eval_delete_preds_indexed(&fast_preds, &iv)?
+                            {
+                                return Ok(());
+                            }
+                            if need_row_text_verify {
+                                let fts_vals = iv.decode_selected(&fts_col_indices)?;
+                                let texts: Vec<Option<&str>> = fts_vals
+                                    .iter()
+                                    .map(|v| match v {
+                                        Value::Str(s) => Some(s.as_str()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if need_exact_trigram_verify
+                                    && !row_matches_trigram_segments(
+                                        &texts,
+                                        &trigram_segments,
+                                        &mut fold_buf,
+                                        &mut folded_str,
+                                    )
+                                {
+                                    return Ok(());
+                                }
+                                if need_near_verify
+                                    && !row_matches_near_groups(
+                                        fidx.tokenizer,
+                                        &texts,
+                                        &near.groups,
+                                        &mut fold_buf,
+                                    )
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            let values = iv.decode_selected(&proj_indices)?;
+                            matched_row = Some(Row { values });
+                        } else {
+                            let vals = decode_positional_for_table(tbl, raw)?;
+                            if !fast_preds.is_empty()
+                                && !super::fast_read::eval_delete_preds_slice(&fast_preds, &vals)?
+                            {
+                                return Ok(());
+                            }
+                            if need_row_text_verify {
+                                let texts: Vec<Option<&str>> = fts_col_indices
+                                    .iter()
+                                    .map(|&ci| match vals.get(ci) {
+                                        Some(Value::Str(s)) => Some(s.as_str()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if need_exact_trigram_verify
+                                    && !row_matches_trigram_segments(
+                                        &texts,
+                                        &trigram_segments,
+                                        &mut fold_buf,
+                                        &mut folded_str,
+                                    )
+                                {
+                                    return Ok(());
+                                }
+                                if need_near_verify
+                                    && !row_matches_near_groups(
+                                        fidx.tokenizer,
+                                        &texts,
+                                        &near.groups,
+                                        &mut fold_buf,
+                                    )
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            let values = proj_indices
+                                .iter()
+                                .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                                .collect();
+                            matched_row = Some(Row { values });
+                        }
+                    } else if let Some(expr) = &filter_expr {
+                        let row_map = decode_row_for_table(tbl, raw)?;
+                        if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
                             return Ok(());
                         }
                         if need_row_text_verify {
-                            let texts: Vec<Option<&str>> = fts_col_indices
+                            let texts: Vec<Option<&str>> = fidx
+                                .columns
                                 .iter()
-                                .map(|&ci| match vals.get(ci) {
+                                .map(|(cname, _)| match row_map.get(cname) {
                                     Some(Value::Str(s)) => Some(s.as_str()),
                                     _ => None,
                                 })
@@ -2429,60 +2747,24 @@ impl Engine {
                                 return Ok(());
                             }
                         }
-                        let values = proj_indices
+                        let values = out_cols
                             .iter()
-                            .map(|&i| vals.get(i).cloned().unwrap_or(Value::Null))
+                            .map(|c| row_map.get(c).cloned().unwrap_or(Value::Null))
                             .collect();
                         matched_row = Some(Row { values });
                     }
-                } else if let Some(expr) = &filter_expr {
-                    let row_map = decode_row_for_table(tbl, raw)?;
-                    if !is_truthy(&eval_expr(expr, Some(&row_map), params)?) {
-                        return Ok(());
-                    }
-                    if need_row_text_verify {
-                        let texts: Vec<Option<&str>> = fidx
-                            .columns
-                            .iter()
-                            .map(|(cname, _)| match row_map.get(cname) {
-                                Some(Value::Str(s)) => Some(s.as_str()),
-                                _ => None,
-                            })
-                            .collect();
-                        if need_exact_trigram_verify
-                            && !row_matches_trigram_segments(
-                                &texts,
-                                &trigram_segments,
-                                &mut fold_buf,
-                                &mut folded_str,
-                            )
-                        {
-                            return Ok(());
-                        }
-                        if need_near_verify
-                            && !row_matches_near_groups(
-                                fidx.tokenizer,
-                                &texts,
-                                &near.groups,
-                                &mut fold_buf,
-                            )
-                        {
-                            return Ok(());
-                        }
-                    }
-                    let values = out_cols
-                        .iter()
-                        .map(|c| row_map.get(c).cloned().unwrap_or(Value::Null))
-                        .collect();
-                    matched_row = Some(Row { values });
+                    Ok(())
+                })?;
+                if let Some(row) = matched_row {
+                    out.push((hit, row));
                 }
-                Ok(())
-            })?;
-            if let Some(row) = matched_row {
-                out.push((hit, row));
             }
+            if pass == 0 && use_two_pass && out.len() < options.limit && cand_count >= pass1_limit {
+                pass = 1;
+                continue;
+            }
+            return Ok((out_cols, out));
         }
-        Ok((out_cols, out))
     }
 
     fn score_fts_candidates(

@@ -200,6 +200,11 @@ pub(crate) fn encode_indexed_values_into(
     out[1..3].copy_from_slice(&ncols.to_le_bytes());
     for (i, val) in values.iter().enumerate() {
         encode_one_value(val, out)?;
+        if out.len() > super::MAX_DECOMPRESSED_ROW_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "row exceeds maximum size of 64 MiB".into(),
+            ));
+        }
         let end_rel = u32::try_from(out.len() - header_len_32)
             .map_err(|_| HpqlError::Storage("row payload exceeds 4 GiB".into()))?;
         let off_pos = 3 + i * 4;
@@ -308,6 +313,11 @@ pub(crate) fn encode_indexed_refs(values: &[&Value]) -> Result<Vec<u8>, HpqlErro
 
     for (i, val) in values.iter().enumerate() {
         encode_one_value(val, &mut out)?;
+        if out.len() > super::MAX_DECOMPRESSED_ROW_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "row exceeds maximum size of 64 MiB".into(),
+            ));
+        }
         let end_rel = u32::try_from(out.len() - header_len)
             .map_err(|_| HpqlError::Storage("row payload exceeds 4 GiB".into()))?;
         let off_pos = 3 + i * 4;
@@ -371,6 +381,11 @@ pub(crate) fn patch_indexed_row_into(
         }
         let end_rel = u32::try_from(out.len() - header_len_32)
             .map_err(|_| HpqlError::Storage("row payload exceeds 4 GiB".into()))?;
+        if out.len() > super::MAX_DECOMPRESSED_ROW_BYTES {
+            return Err(HpqlError::ResourceLimit(
+                "row exceeds maximum size of 64 MiB".into(),
+            ));
+        }
         let off_pos = 3 + col_idx * 4;
         out[off_pos..off_pos + 4].copy_from_slice(&end_rel.to_le_bytes());
     }

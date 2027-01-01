@@ -6,7 +6,7 @@ The examples extend the [users and orders fixture](../SKILL.md). For embedded SQ
 
 Keywords are case-insensitive. Use simple identifiers such as `order_id` or backticks around reserved names. Separate statements with `;`. Comments use `--` or `/* ... */`. Literal forms include `'it''s'`, `-7`, `3.14`, `TRUE`, `FALSE`, `NULL`, `UNHEX('deadbeef')` and `[0.1, -0.2]`. Bind `$name` or `$1` through the caller. A value parameter cannot substitute for a table, column, sort direction or expression.
 
-A statement is limited to 8 MiB and 524,288 tokens. The parser bounds statement nesting at 32, expression nesting at 128, operator chains at 256 and expression operators at 16,384. Split huge writes into batches.
+A statement is limited to 8 MiB and 524,288 tokens. The parser bounds statement nesting at 32, expression nesting at 128, operator chains at 256 and expression operators at 16,384. Decompressed row payloads are capped symmetrically at 64 MiB on writes, updates and reads. Split huge writes into batches.
 
 ## Columns and tables
 
@@ -45,9 +45,11 @@ TABLE lines {
 PUT lines { qty: 2, cents: 55 } RETURN id, subtotal;
 ```
 
-- Use one inline `PRIMARY KEY` or one table-level `PRIMARY KEY (a, b)`. Reserve `AUTO_INCREMENT` for a single integer key without a default. Use `UNIQUE` inline or `UNIQUE name (a, b)` at table level.
+- Use one inline `PRIMARY KEY` or one table-level `PRIMARY KEY (a, b)`. `AUTO_INCREMENT` is allowed on at most one integer column per table — either as the primary key or as a **non-PK column** (e.g. `seq i64 AUTO_INCREMENT` alongside a `str` or composite primary key) — and cannot be combined with `DEFAULT` or `GENERATED`. Use `UNIQUE` inline or `UNIQUE name (a, b)` at table level.
+- Native tables do **not** have an implicit hidden `rowid`. Referencing `rowid`, `_rowid_` or `oid` on a native table without such a column raises an unknown-column error; declare an explicit key or non-PK `AUTO_INCREMENT` column instead.
+- Create session-scoped temporary tables with `CREATE TEMP TABLE t { ... };` (or `CREATE TEMPORARY TABLE` / `TEMP TABLE`). They drop automatically on close or reopen, are excluded from logical snapshots and backups, and cannot be targeted by persistent table foreign keys.
 - Omission uses the default. Explicit null still obeys nullability. Defaults can be compatible literals, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME` or parenthesized scalar expressions without column references or subqueries. Check the target type.
-- Column and table `CHECK` constraints are enforced. Generated expressions can reference other columns, must be deterministic and acyclic, and can be `VIRTUAL` or `STORED`. Omit them from writes. Generated columns cannot have a default, auto-increment or participate in the primary key. The example returns 110 cents.
+- Column and table `CHECK` constraints are enforced. Generated expressions can reference other columns, must be deterministic and acyclic, and can be `VIRTUAL` or `STORED`. Omit them from `PUT`/`UPDATE`; `BulkLoader` evaluates `STORED` generated columns (and updates their secondary and `FULLTEXT` indexes) whether omitted or passed as `NULL`. Generated columns cannot have a default, auto-increment or participate in the primary key. The example returns 110 cents.
 - Foreign key actions follow `ON DELETE` or `ON UPDATE` and support `RESTRICT`, `CASCADE` and `SET NULL`. The latter requires a nullable child. Index the referencing column for child lookups.
 - For expiry add a timestamp column and a table item such as `expires_at timestamp, TTL expires_at`. Expiry follows wall time even during a pinned snapshot.
 - Use `COLLATE NOCASE` or `COLLATE BINARY` on text columns where appropriate. For a transformed lookup, index and query the same expression.
@@ -95,9 +97,27 @@ GET orders WHERE user_id = 1 ORDER BY id DESC LIMIT 1 SELECT id, status;
 - A projection can include `*`, `alias.*`, expressions with `AS`, and nested relations such as `orders(WHERE status = 'paid' ORDER BY id DESC LIMIT 5) { id, total_cents }`. Follow declared foreign keys. Nested options apply per parent. Check the SDK's nested row shape before indexing by field name.
 - Place `WHERE` before grouping, `HAVING` after `GROUP BY ... [WITH ROLLUP]`. Write ordinary ordering and paging before `SELECT` for clarity. Simple queries also accept trailing modifiers. Order expressions accept `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST`.
 - For the last read, take the opaque next cursor from the full result (`nextCursor`, `next_cursor` or Rust embedded `rows.next_cursor()`). Repeat the same query with `ORDER BY id DESC AFTER $cursor LIMIT 1 SELECT id, status` until there is no cursor. Expect IDs 11 then 10. Row-only helpers may discard pagination metadata. This cursor differs from a change-feed checkpoint.
-- Alternative keyset page with a stable tie breaker and matching index, e.g. `GET events WHERE (created_at, id) > ($ts, $id) ORDER BY created_at, id LIMIT 50 SELECT created_at, id;`. For descending order reverse the comparison. Use a short transaction if pages must share a snapshot.
-- Ordinary `LIMIT $n OFFSET $skip` supports bindings. The limits **inside** a nested projection and `NEAR` require integer literals in 0.9.1. Use a fixed bound or choose from validated query templates.
+- Alternative keyset page with a stable tie breaker and matching index, e.g. `GET events WHERE (created_at, id) > ($ts, $id) ORDER BY created_at, id LIMIT 50 SELECT created_at, id;`. For descending order reverse the comparison. Row-valued tuple comparisons and `IN` against subqueries are also supported, e.g. `WHERE (seq, id) < (GET events WHERE id = $cursor SELECT seq, id)` and `WHERE (a, b) IN (GET ... SELECT a, b)`; uncorrelated forms push down to `INDEX_RANGE_SCAN` / `INDEX_MULTI_SCAN` under `strictIndexes`. Use a short transaction if pages must share a snapshot.
+- Ordinary `LIMIT $n OFFSET $skip` supports bindings and preserves `STREAM PAGE` index streaming. The limits **inside** a nested projection and `NEAR` require integer literals in 0.9.2. Use a fixed bound or choose from validated query templates.
 - Use `IN (GET ... SELECT key)`, `EXISTS (GET ... SELECT 1)` or a scalar `(GET ... SELECT expr)` for subqueries. A scalar subquery must return one column and at most one row. An empty result yields null. Qualify correlated references. Use `IS NULL` and account for unknown results from nullable `NOT IN` inputs.
+
+```hpql
+CREATE TEMP TABLE events_demo {
+  id str PRIMARY KEY,
+  seq i64 AUTO_INCREMENT,
+  meta json,
+  INDEX by_seq (seq, id)
+};
+PUT events_demo { id: 'e1', meta: '{"kind":"ok","tags":["a","b"]}' },
+                { id: 'e2', meta: '{"kind":"warn","tags":["c"]}' };
+GET events_demo WHERE (seq, id) < (GET events_demo WHERE id = 'e2' SELECT seq, id)
+  SELECT id, seq, meta -> '$.kind' AS kind_json, meta ->> '$.kind' AS kind_text,
+         CASE meta ->> '$.kind' WHEN 'ok' THEN 1 ELSE 0 END AS is_ok;
+GET events_demo SCAN
+  SELECT json_group_array(id ORDER BY seq DESC) AS ids,
+         json_group_object(id, seq ORDER BY seq ASC) AS by_id;
+GET json_tree('{"a":[1,2]}') SELECT fullkey, type, atom;
+```
 
 ### CTEs, set operations and windows
 
@@ -136,36 +156,38 @@ COMMIT;
 - `BEGIN` pins a snapshot. Use one connection and `GET ... FOR UPDATE SELECT ...` to lock matching base rows. Acquire locks in consistent order. Scanned ranges enlarge the conflict set. Keep external work outside transactions. `ROLLBACK TO` retains that savepoint and drops inner ones. Row locks can remain until final commit or rollback.
 - Table and trigger DDL, including index changes via `ALTER TABLE`, can be staged in an explicit transaction. Database and account administration, grants and `TRACK` require autocommit. The server's separate bulk-insert frame also needs autocommit. Use multi-row `PUT` inside a wire transaction.
 - After a failed mutation or locking read, roll back outstanding work. A commit conflict ends the transaction. Retry only a confirmed conflict, including all reads, with bounded backoff. A lost commit acknowledgment requires reconciliation. [Wire error codes](server-sdks-and-retrieval.md) distinguish these cases.
-- Read generated IDs from `RETURN id` or insertion metadata. Native sequence reservations can leave gaps after rollback or crash. SQLite-compatible `AUTOINCREMENT` has different rollback semantics.
+- Read generated IDs from `RETURN id` or insertion metadata. Standalone autocommit writes (`execute`, `execute_prepared`, `executeMany({ atomic: false })`) update `changes()`, `total_changes()` and `last_insert_rowid()`, resetting `changes()` to `0` on a zero-row `UPDATE` or `DELETE`. Native sequence reservations can leave gaps after rollback or crash. SQLite-compatible `AUTOINCREMENT` has different rollback semantics.
 
 ## Expressions and functions
 
 | Purpose | Forms |
 | --- | --- |
-| Predicates | `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`, `[NOT] IN`, `BETWEEN`, `LIKE`, `ILIKE`, `GLOB`, `CONTAINS`, `STARTS WITH` |
-| Arithmetic and branching | `+`, `-`, `*`, `/`, `%`, bit operations, `ABS`, `ROUND`, `FLOOR`, `CASE WHEN ... THEN ... ELSE ... END`, `IF`, `IIF`, `COALESCE`, `IFNULL`, `NULLIF`, multi-argument `MIN` / `MAX` |
+| Predicates | `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`, `IS` / `IS NOT`, `[NOT] IN`, `BETWEEN`, `LIKE`, `ILIKE`, `GLOB`, `CONTAINS`, `STARTS WITH` |
+| Arithmetic and branching | `+`, `-`, `*`, `/`, `%`, bit operations, `ABS`, `ROUND`, `FLOOR`, `CASE [expr] WHEN ... THEN ... ELSE ... END` (searched and simple), `IF`, `IIF`, `COALESCE`, `IFNULL`, `NULLIF`, multi-argument `MIN` / `MAX` |
 | Conversion and binary | `TYPEOF`, `CAST(x AS INTEGER)` (also SIGNED, INT, REAL, TEXT, BLOB, NUMERIC), `UUID()`, `UUID7()`, `CRC32`, `RANDOMBLOB`, `ZEROBLOB`, `HEX`, `UNHEX`, `CHAR` |
-| Text | `LOWER`, `UPPER`, `LENGTH` (native bytes), `OCTET_LENGTH`, `CHAR_LENGTH`, `CHARACTER_LENGTH`, `SUBSTR` / `SUBSTRING(s,pos,len)`, `LOCATE(needle,s)`, `INSTR(s,needle)`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `CONCAT`, `PRINTF` |
+| Text | `LOWER`, `UPPER`, `LENGTH` (native bytes), `OCTET_LENGTH`, `CHAR_LENGTH`, `CHARACTER_LENGTH`, `SUBSTR` / `SUBSTRING(s,pos,len)`, `LOCATE(needle,s)`, `INSTR(s,needle)`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `CONCAT`, `PRINTF` (including `*`/`.*` dynamic width/precision, `%c` repeat, `%u`, `%o`) |
 | Time | `NOW()`, `UNIX_TIMESTAMP()`, `HOUR`, `ADD_SECONDS`, `SUB_SECONDS`, `DATE`, `TIME`, `DATETIME`, `STRFTIME(fmt,t,...)`, `UNIXEPOCH`, `JULIANDAY`. Distinguish Unix seconds from native microseconds. |
-| JSON | `JSON`, `JSON_VALID`, `JSON_TYPE`, `JSON_EXTRACT(doc,'$.key')`, `JSON_ARRAY_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_PATCH`, `JSON_QUOTE`, `GET json_each('[1,2]') SELECT key, value;` |
-| Aggregates | `COUNT(*)`, `COUNT(DISTINCT col)`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `JSON_GROUP_ARRAY`, `JSON_GROUP_OBJECT`. Restrict an aggregate with `FILTER (WHERE ...)`. |
+| JSON | `->` (JSON subdocument), `->>` (unquoted typed scalar), `JSON`, `JSON_VALID` (128-level max depth matching `JSON_EXTRACT`), `JSON_TYPE`, `JSON_EXTRACT(doc,'$.key')`, `JSON_ARRAY_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_PATCH`, `JSON_QUOTE`, `GET json_each('[1,2]') SELECT key, value;`, `GET json_tree(doc[, path]) SELECT fullkey, value, type;` |
+| Aggregates | `COUNT(*)`, `COUNT(DISTINCT col)`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT(expr ORDER BY ... SEPARATOR ',')`, `JSON_GROUP_ARRAY(expr ORDER BY ...)`, `JSON_GROUP_OBJECT(k, v ORDER BY ...)`. Restrict an aggregate with `FILTER (WHERE ...)`. |
 | Session values | `CHANGES()`, `TOTAL_CHANGES()`, `LAST_INSERT_ROWID()`, MySQL-style `LAST_INSERT_ID(expr)` |
 
 Integer-only `SUM` returns an exact i64 or an overflow error. Floating input produces f64. Non-null `AVG` is f64. Use `COALESCE(SUM(amount), 0)` for a zero result on empty input.
+
+`json` columns and JSON-producing functions (`json_set`, `json_patch`, `json_object`, etc.) interoperate directly with `->`/`->>`, string functions (`LOWER`, `UPPER`, `SUBSTR`, `TRIM`, `REPLACE`, `CONCAT`, `CRC32`), text predicates (`LIKE`, `ILIKE`, `GLOB`, `CONTAINS`, `STARTS WITH`, `COLLATE NOCASE`), and secondary or expression indexes without manual `CAST(... AS TEXT)`.
 
 For concatenation use `a || b` or `CONCAT(a, b)`. Bit operators include `&`, `|`, `<<` and `>>`. For dates, examples of modifiers include `'unixepoch'`, `'+1 day'`, `'start of month'`, `'weekday 1'`, `'utc'` and `'localtime'`.
 
 ## Diagnose an access plan
 
-Run `EXPLAIN GET ...;` with representative bindings. `EXPLAIN ANALYZE GET ...;` actually runs a non-locking read and returns JSON text with work and retrieval counters. On a rejected query inspect the leading indexed predicate first.
+Run `EXPLAIN GET ...;`, `EXPLAIN UPDATE ...;` or `EXPLAIN DELETE ...;` with representative bindings (including bound `LIMIT $n`). `EXPLAIN UPDATE` and `EXPLAIN DELETE` show structured `ACCESS <table>: ...` plans and enforce `strictIndexes`. `EXPLAIN GET` expands CTE bodies, derived tables (`DERIVED_SCAN`), table functions (`TABLE_FUNC` joins) and correlated/uncorrelated subqueries. `EXPLAIN ANALYZE GET ...;` runs a non-locking read and returns JSON text with work and retrieval counters. On a rejected query inspect the leading indexed predicate first.
 
 | Observation | Next check |
 | --- | --- |
-| `PK_LOOKUP`, `PK_PREFIX_SCAN`, `PK_RANGE_SCAN` | Verify exact, prefix or range use of the primary key. |
-| `INDEX_SCAN`, `INDEX_MULTI_SCAN`, `INDEX_RANGE_SCAN` | Match equality prefixes, `IN` and ranges. Include the partial predicate in the query. Match indexed expressions precisely. |
-| `STREAM PAGE Asc` / `Desc` versus `SORT` | Align indexed columns after the equality prefix with the requested ordering. Check mixed directions and ties. |
-| `COVERING`, `INDEX_COUNT`, `TABLE_MIN_MAX` | Check projection and residual filters. `INCLUDE` can avoid extra row fetches but adds write cost. |
-| `PROBE PRIMARY` or a named probe index | Check the join's right-hand key and type. Index child foreign keys for repeated lookups. |
-| 422 or unexpected full scan | Check `SHOW INDEXES ON t;`, then test a candidate `ALTER TABLE t ADD INDEX by_key (key_col);` on representative data. Compare results and work before shipping. |
+| `PK_LOOKUP`, `PK_PREFIX_SCAN`, `PK_RANGE_SCAN` | Verify exact, prefix or range use of the primary key (including exclusive bounds such as `pk > ''`). |
+| `INDEX_SCAN`, `INDEX_MULTI_SCAN`, `INDEX_RANGE_SCAN` | Match equality prefixes, `IN`, `IS`, tuple subqueries and ranges. Include the partial predicate in the query. Match indexed expressions precisely; boolean/integer probes (`= true` / `= 1`) seek JSON expression indexes cleanly. |
+| `STREAM PAGE Asc` / `Desc` versus `SORT` | Align indexed columns after the equality prefix with the requested ordering. Pass representative `LIMIT $n` bindings to `EXPLAIN` to confirm streaming without `SORT`. |
+| `COVERING`, `INDEX_COUNT`, `TABLE_MIN_MAX` | Check projection and residual filters. `INCLUDE` can avoid extra row fetches but adds write cost. O(1) `MIN(pk)` / `MAX(pk)` satisfies `strictIndexes` without `SCAN`. |
+| `PROBE PRIMARY` or a named probe index | Check the join's right-hand key and type (composite PK prefix probes and reversed `INNER JOIN` reorders are supported). Index child foreign keys for repeated lookups. |
+| 422 or unexpected full scan | Check `SHOW INDEXES ON t;`, then test a candidate `ALTER TABLE t ADD INDEX by_key (key_col);` on representative data. Session-counter probes (`changes()`, `last_insert_rowid()`) and statically false filters (`1 = 0`, `pk IN ()`) pass `strictIndexes`. |
 
 An explicit `SCAN` permits a scan on one statement. `SET strict_indexes = false;` changes a session. Avoid leaking session settings across pooled users. Embedded callers control the default at open time.

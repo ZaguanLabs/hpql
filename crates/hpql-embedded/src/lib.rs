@@ -1242,6 +1242,9 @@ impl Database {
         }
         let mut session = self.new_session();
         let res = engine.execute(&mut session, &prepared.stmt, params)?;
+        if session.dml_recorded {
+            self.sync_sqlite_session(&session);
+        }
         Ok(map_query_result(res))
     }
 
@@ -1674,6 +1677,9 @@ impl Database {
         let res = self
             .engine()?
             .execute_str(&mut session, statement, params)?;
+        if session.dml_recorded {
+            self.sync_sqlite_session(&session);
+        }
         Ok(map_query_result(res))
     }
 
@@ -1687,6 +1693,10 @@ impl Database {
         let engine = self.engine()?;
         for stmt in &statements {
             engine.execute_str(&mut session, stmt, &empty)?;
+            if session.dml_recorded {
+                self.sync_sqlite_session(&session);
+                session.dml_recorded = false;
+            }
         }
         Ok(statements.len())
     }
@@ -1850,7 +1860,9 @@ impl Database {
         match f(&mut tx) {
             Ok(val) => {
                 tx.commit()?;
-                self.sync_sqlite_session(&tx.session);
+                if tx.session.dml_recorded {
+                    self.sync_sqlite_session(&tx.session);
+                }
                 Ok(val)
             }
             Err(err) => {
@@ -1887,7 +1899,9 @@ impl Database {
         match f(&mut tx) {
             Ok(val) => {
                 tx.commit()?;
-                self.sync_sqlite_session(&tx.session);
+                if tx.session.dml_recorded {
+                    self.sync_sqlite_session(&tx.session);
+                }
                 Ok(val)
             }
             Err(err) => {

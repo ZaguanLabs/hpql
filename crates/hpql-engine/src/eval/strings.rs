@@ -500,24 +500,49 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
             }
             i += 1;
         }
-        // Optional width
-        let w_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        // Optional width (`digits` or `*`)
+        let width: Option<usize> = if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
-        }
-        let width: Option<usize> = if i > w_start {
-            fmt[w_start..i].parse::<usize>().ok().map(|w| w.min(4096))
+            let w_val = args.get(arg_idx).unwrap_or(&Value::Null);
+            arg_idx += 1;
+            let n = match signed(w_val)? {
+                Value::I64(n) => n,
+                _ => 0,
+            };
+            if n < 0 {
+                left_align = true;
+            }
+            Some(usize::try_from(n.unsigned_abs()).unwrap_or(4096).min(4096))
         } else {
-            None
-        };
-        // Optional precision
-        let precision: Option<usize> = if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            let p_start = i;
+            let w_start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            Some(fmt[p_start..i].parse::<usize>().unwrap_or(0).min(128))
+            if i > w_start {
+                fmt[w_start..i].parse::<usize>().ok().map(|w| w.min(4096))
+            } else {
+                None
+            }
+        };
+        // Optional precision (`.digits` or `.*`)
+        let precision: Option<usize> = if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+                let p_val = args.get(arg_idx).unwrap_or(&Value::Null);
+                arg_idx += 1;
+                let n = match signed(p_val)? {
+                    Value::I64(n) => n,
+                    _ => 0,
+                };
+                Some(usize::try_from(n.max(0)).unwrap_or(0))
+            } else {
+                let p_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                Some(fmt[p_start..i].parse::<usize>().unwrap_or(0))
+            }
         } else {
             None
         };
@@ -555,6 +580,30 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
                 }
                 s
             }
+            b'c' => {
+                let repeat = precision.unwrap_or(1);
+                if repeat == 0 || matches!(val, Value::Null) {
+                    String::new()
+                } else {
+                    let text = value_to_text(val)?;
+                    if let Some(ch) = text.chars().next() {
+                        let total_bytes = repeat.saturating_mul(ch.len_utf8());
+                        if total_bytes > 64 * 1024 * 1024 {
+                            return Err(HpqlError::ResourceLimit(
+                                "printf output exceeds maximum length".into(),
+                            ));
+                        }
+                        charge(total_bytes, 1 + repeat / 64)?;
+                        let mut s = String::with_capacity(total_bytes);
+                        for _ in 0..repeat {
+                            s.push(ch);
+                        }
+                        s
+                    } else {
+                        String::new()
+                    }
+                }
+            }
             b'd' | b'i' => {
                 let n = match signed(val)? {
                     Value::I64(n) => n,
@@ -565,6 +614,20 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
                 } else {
                     format!("{n}")
                 }
+            }
+            b'u' => {
+                let n = match signed(val)? {
+                    Value::I64(n) => n.cast_unsigned(),
+                    _ => 0,
+                };
+                format!("{n}")
+            }
+            b'o' => {
+                let n = match signed(val)? {
+                    Value::I64(n) => n.cast_unsigned(),
+                    _ => 0,
+                };
+                format!("{n:o}")
             }
             b'x' | b'X' => {
                 let n = match signed(val)? {
@@ -582,7 +645,7 @@ fn eval_printf(values: &[Value]) -> Result<Value, HpqlError> {
                     Value::F64(f) => f,
                     _ => 0.0,
                 };
-                let p = precision.unwrap_or(6);
+                let p = precision.unwrap_or(6).min(128);
                 if plus_sign && f >= 0.0 {
                     format!("+{f:.p$}")
                 } else {
@@ -885,13 +948,13 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             }
         }
         ("octet_length", [v]) => value_to_text(v)?.len(),
-        ("substring" | "substr", [Value::Str(s), pos]) => {
+        ("substring" | "substr", [Value::Str(s) | Value::Json(s), pos]) => {
             if super::is_sqlite_mode() {
                 return substring_sqlite(s, integer(pos)?, None);
             }
             return substring(s, integer(pos)?, i64::MAX);
         }
-        ("substring" | "substr", [Value::Str(s), pos, len]) => {
+        ("substring" | "substr", [Value::Str(s) | Value::Json(s), pos, len]) => {
             if super::is_sqlite_mode() {
                 return substring_sqlite(s, integer(pos)?, Some(integer(len)?));
             }
@@ -911,13 +974,25 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
             let s = value_to_text(v)?;
             return substring_sqlite(&s, integer(pos)?, Some(integer(len)?));
         }
-        ("locate", [Value::Str(needle), Value::Str(haystack)]) => {
+        (
+            "locate",
+            [
+                Value::Str(needle) | Value::Json(needle),
+                Value::Str(haystack) | Value::Json(haystack),
+            ],
+        ) => {
             charge(0, 1 + (needle.len() + haystack.len()) / 64)?;
             haystack
                 .find(needle)
                 .map_or(0, |i| haystack[..i].chars().count() + 1)
         }
-        ("instr", [Value::Str(haystack), Value::Str(needle)]) => {
+        (
+            "instr",
+            [
+                Value::Str(haystack) | Value::Json(haystack),
+                Value::Str(needle) | Value::Json(needle),
+            ],
+        ) => {
             charge(0, 1 + (needle.len() + haystack.len()) / 64)?;
             if needle.is_empty() {
                 1
@@ -975,19 +1050,44 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, HpqlError>
                 found
             }
         }
-        ("trim", [Value::Str(s)]) => return trim_str(s, None, true, true),
-        ("trim", [Value::Str(s), Value::Str(chars)]) => {
+        ("trim", [Value::Str(s) | Value::Json(s)]) => return trim_str(s, None, true, true),
+        (
+            "trim",
+            [
+                Value::Str(s) | Value::Json(s),
+                Value::Str(chars) | Value::Json(chars),
+            ],
+        ) => {
             return trim_str(s, Some(chars), true, true);
         }
-        ("ltrim", [Value::Str(s)]) => return trim_str(s, None, true, false),
-        ("ltrim", [Value::Str(s), Value::Str(chars)]) => {
+        ("ltrim", [Value::Str(s) | Value::Json(s)]) => return trim_str(s, None, true, false),
+        (
+            "ltrim",
+            [
+                Value::Str(s) | Value::Json(s),
+                Value::Str(chars) | Value::Json(chars),
+            ],
+        ) => {
             return trim_str(s, Some(chars), true, false);
         }
-        ("rtrim", [Value::Str(s)]) => return trim_str(s, None, false, true),
-        ("rtrim", [Value::Str(s), Value::Str(chars)]) => {
+        ("rtrim", [Value::Str(s) | Value::Json(s)]) => return trim_str(s, None, false, true),
+        (
+            "rtrim",
+            [
+                Value::Str(s) | Value::Json(s),
+                Value::Str(chars) | Value::Json(chars),
+            ],
+        ) => {
             return trim_str(s, Some(chars), false, true);
         }
-        ("replace", [Value::Str(s), Value::Str(from), Value::Str(to)]) => {
+        (
+            "replace",
+            [
+                Value::Str(s) | Value::Json(s),
+                Value::Str(from) | Value::Json(from),
+                Value::Str(to) | Value::Json(to),
+            ],
+        ) => {
             return replace_str(s, from, to);
         }
         ("hex", [Value::Bytes(b)]) => return encode_hex(b),
