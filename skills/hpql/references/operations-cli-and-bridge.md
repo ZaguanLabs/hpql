@@ -1,115 +1,124 @@
-# Operations: `hpql` CLI, `hpqld`, `hpql-mysql-bridge`, Backups & MariaDB Sync
+# CLI, deployment, migrations and recovery
 
-This guide covers server deployment, CLI workflows, encrypted backups/restores, offline compaction, and MariaDB/Gitea migrations. For authenticated readiness probes, server metrics, slow-query logging, and graceful shutdown order, see [health-and-shutdown.md](health-and-shutdown.md).
+For application code see [server SDKs](server-sdks-and-retrieval.md). For probes, resource budgets and shutdown order see [health and shutdown](health-and-shutdown.md). For packed embedded files use [the embedded library](embedded-rust-and-node.md). Use CLI tools from the same release as the server.
 
----
+## Temporary CLI database
 
-## 1. Single-Socket Production Architecture (`hpqld` + `hpql-mysql-bridge`)
-
-Run **one** `hpqld` daemon on `/run/hpqld/hpql.sock` (`0600 hpql:hpql`) and **one** stateless, zero-secret `hpql-mysql-bridge` on `/run/hpqld/mysql.sock` (`0660 hpql:hpql-clients`).
-- Every MySQL/MariaDB client app (such as Gitea/XORM) connects directly to `/run/hpqld/mysql.sock` using its normal DB credentials (`CREATE DATABASE`, `CREATE USER`, `GRANT ...`).
-- `hpqld` enforces per-database RBAC via `Argon2id` + `mysql_native_password` challenge verification over the local Unix socket — zero bridge user files, zero restarts when adding databases or users!
-- **Secret Hygiene:** Always pass `HPQL_ROOT_PASSWORD` and `HPQL_PASSWORD` through a mode-`0600` systemd `EnvironmentFile` or stdin (never CLI argv flags visible in `ps`).
-- **Network Listeners:** Use TLS 1.3 (`--listen-tls`) across networks. Only enable `--listen-insecure --allow-insecure-tcp` on isolated private networks.
+From the repository, build with `cargo build --locked --bin hpql` and use `target/debug/hpql` if `hpql` is absent from PATH. Save the [native starter](../SKILL.md) as `example.hpql` and run the following in Bash with the CLI on PATH. This opens a fresh encrypted server-format file. It can execute native scripts without a daemon.
 
 ```bash
-# 1. Generate a 256-bit master encryption key (mode 0600; never commit!)
-hpql keygen /etc/hpqld/master.key
-
-# 2. Boot hpqld (encrypted at rest is mandatory for server mode)
-hpqld \
-  --data-dir /var/lib/hpqld \
-  --key-file /etc/hpqld/master.key \
-  --unix-socket /run/hpqld/hpql.sock \
-  --max-memory-mb 256 \
-  --search-cache-mb 64
-
-# 3. Boot stateless, zero-secret hpql-mysql-bridge
-hpql-mysql-bridge \
-  --hpql-socket /run/hpqld/hpql.sock \
-  --mysql-socket /run/hpqld/mysql.sock \
-  --socket-mode 0660
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -r -- "$scratch"' EXIT
+  hpql keygen "$scratch/key"
+  hpql --local "$scratch/demo.hpqldb" --key-file "$scratch/key" -d default query - < example.hpql
+)
 ```
 
----
+Use literal test data and a quoted heredoc or file to protect dollar signs from shell expansion. For bound statements use a client. `hpql lex 'GET users WHERE id = $id SELECT id;'` tokenizes only. Test schema changes and query semantics by executing against representative fixtures.
 
-## 2. Complete `hpql` CLI Reference
+## Connect to a running daemon
 
-### Global Connection Flags
-- **Remote `hpqld`:** `-S /run/hpqld/hpql.sock` (or `--host` / `--port` / `--ca-cert` / `--insecure`), `-u <user>` (`HPQL_USER`), `HPQL_PASSWORD` env var, `-d <database>` (`HPQL_DATABASE`).
-- **Offline local file/dir:** `--local /path/to/data_dir_or_file --key-file /etc/hpqld/master.key` (**stop `hpqld` before any `--local` operation on its data directory!**).
+- Supply `HPQL_USER` and `HPQL_PASSWORD` through a protected environment. Use `-S` / `--socket` or `HPQL_SOCKET` for Unix sockets. For TLS remove socket overrides and use `--host`, `--port` and `--ca-cert`. Select the logical database with `-d` / `--database` or `HPQL_DATABASE`.
+- Check inherited `HPQL_LOCAL_DB`, `HPQL_KEY_FILE`, `HPQL_SOCKET` and `HPQL_DATABASE` before connecting. A local path selects offline operation. Never open a live daemon's storage directly. Local query mode can create a file at a mistyped path.
+- Put connection flags before the command. Each CLI invocation starts a new session. Remote `query` sends **one** statement even with `query -` on stdin. Use `migrate` for multi-statement scripts and `repl` for successive interactive commands. Local `query` can parse multiple statements.
 
-### Subcommands
 ```bash
-# Readiness & metrics (see health-and-shutdown.md)
-hpql -S /run/hpqld/hpql.sock health --timeout-secs 5
-hpql -S /run/hpqld/hpql.sock health --metrics          # requires global ADMIN/ALL
-
-# Interactive REPL, single/script queries, EXPLAIN, tokenizer
+hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW TABLES;'
+hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW COLUMNS FROM orders;'
+hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW INDEXES ON orders;'
+hpql -S /run/hpqld/hpql.sock -d myapp explain 'GET orders WHERE user_id = 1 SELECT id;'
 hpql -S /run/hpqld/hpql.sock -d myapp repl
-hpql -S /run/hpqld/hpql.sock -d myapp query "SHOW TABLES;"
-hpql -S /run/hpqld/hpql.sock -d myapp query - < schema.hpql
-hpql -S /run/hpqld/hpql.sock -d myapp explain "GET orders WHERE user_id = 1 SELECT id;"
-hpql lex "GET users WHERE id = 1 SELECT id;"
-
-# Schema migrations & TypeScript interface codegen
-hpql -S /run/hpqld/hpql.sock -d myapp migrate schema.hpql
-hpql codegen ts schema.hpql -o types.ts
-
-# Imports: .hpql dump, MariaDB schema, Prisma schema, online/offline NDJSON bulk load
-hpql -S /run/hpqld/hpql.sock -d myapp import hpql dump.hpql
-hpql import mariadb --dump schema.sql -o schema.hpql
-hpql import prisma prisma/schema.prisma -o schema.hpql
-hpql -S /run/hpqld/hpql.sock -d myapp import ndjson --table sessions --input sessions.ndjson --chunk-size 2500
-
-# Logical dumps (portable .hpql, NDJSON per table, or online zero-downtime MariaDB SQL stream)
-hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key -d myapp dump -o dump.hpql
-hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key -d myapp dump --table users --format ndjson -o users.ndjson
-hpql -S /run/hpqld/hpql.sock -d myapp dump --format mariadb | mysql myapp
-
-# Built-in read/write latency & throughput benchmarker
-hpql -S /run/hpqld/hpql.sock -d myapp bench --query "GET users WHERE id = 1 SELECT id;" --concurrency 8 --requests 10000
 ```
 
----
+`explain` adds the keyword. For executed read statistics use `query 'EXPLAIN ANALYZE GET ...;'`. For a disposable load test use `hpql -S "$sock" -d myapp bench --query 'GET users WHERE id = 1 SELECT id;' --concurrency 4 --requests 1000`. Adding `--write-query` and `--write-ratio` can change data.
 
-## 3. Encrypted Backups, Differential Chains, Key Rotation & Compaction
+## Start hpqld and the optional MySQL bridge
 
-Stop `hpqld` before running offline `--local` backup, restore, migrate-layout, or compact commands against its data directory. Always write to fresh output filenames.
+Build from source with `cargo build --locked --release --bin hpql --bin hpqld --bin hpql-mysql-bridge`. In an HPQL checkout review `deploy/hpqld.service`, `deploy/hpqld.env.example`, `deploy/hpql-mysql-bridge.service` and `docs/DEPLOYMENT.md` before installing. Match runtime directory ownership to the service users.
 
-- **Default archive formats:** Encrypted `HPQLBAK5` (master), `HPQLDIF1` (differential), and `HPQLIDX1` (compact offsite index so differentials never need the full master archive on disk).
-- **Backward compatibility:** `restore` accepts `HPQLBAK5`, `HPQLBAK4`, `HPQLBAK3`, `HPQLBAK2`, and `HPQLBAK1` and fails closed on tampering, wrong lineage, or key mismatch.
+1. For a new installation generate the key once with `hpql keygen /etc/hpqld/master.key`. Preserve the existing key for existing storage. Keep a recoverable copy of the key independently of the data.
+2. On the first boot of an empty catalog supply a unique `HPQL_ROOT_PASSWORD` via a protected environment, then remove the bootstrap setting. It does not rotate existing credentials. Start the server with its key file and a private socket.
 
 ```bash
-# 1. Full encrypted master backup + compact offsite index
-hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key \
-  backup /backups/master.hpqlbak --write-index /backups/master.hpqlidx
-
-# 2. Daily differential backup against the compact index
-hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key \
-  backup /backups/day1.hpqldiff --base /backups/master.hpqlidx
-
-# 3. Restore (with optional key rotation to a fresh master key!)
-hpql --local /var/lib/hpqld-restored --key-file /etc/hpqld/new-master.key \
-  restore /backups/master.hpqlbak --apply /backups/day1.hpqldiff \
-  --backup-key-file /etc/hpqld/master.key --multi-db
-
-# 4. Synthetic merge (consolidate master + diffs into one standalone HPQLBAK5 without opening a DB)
-hpql backup-merge /backups/master.hpqlbak --apply /backups/day1.hpqldiff \
-  -o /backups/consolidated.hpqlbak --backup-key-file /etc/hpqld/master.key
-
-# 5. Offline in-place compaction & legacy single-file -> multi-DB directory split
-hpql --local /var/lib/hpqld --key-file /etc/hpqld/master.key compact
-hpql --key-file /etc/hpqld/master.key migrate-layout --from /var/lib/hpqld/old.hpqldb --to /var/lib/hpqld-multi
+hpqld --data-dir /var/lib/hpqld --key-file /etc/hpqld/master.key \
+  --unix-socket /run/hpqld/hpql.sock --max-memory-mb 256 --search-cache-mb 64
 ```
 
----
+The native socket defaults to 0600. A separate bridge account needs directory traversal and connect permission, such as the supplied units' 0660 native socket with a dedicated group. Keep data and keys private to the daemon. For remote clients configure `--listen-tls`, `--tls-cert` and `--tls-key`. Plaintext TCP requires both `--listen-insecure` and `--allow-insecure-tcp`.
 
-## 4. Bidirectional MariaDB / Gitea Standby Sync (`deploy/sync-gitea-db.sh`)
+3. Verify native `health` and provision scoped logins. Start a bridge only for MySQL/MariaDB protocol clients. Upgrade the daemon before the bridge. The example service uses a separate socket directory.
 
 ```bash
-sync-gitea-db.sh status             # Compare row counts across all tables
-sync-gitea-db.sh hpql-to-mariadb    # Online zero-downtime sync: live hpqld -> MariaDB standby
-sync-gitea-db.sh switch mariadb     # Stop Gitea -> final sync -> switch app.ini -> start
-sync-gitea-db.sh switch hpql        # Offline copy & import back to HPQL (pauses HPQL during refresh)
+hpql-mysql-bridge --hpql-socket /run/hpqld/hpql.sock \
+  --mysql-socket /run/hpql-mysql-bridge/mysql.sock --socket-mode 0660
 ```
+
+Point the application at the **MySQL** socket. A custom installation may choose another path. The bridge supports Unix sockets or loopback TCP and forwards authentication to the native Unix socket. Use a scoped application account. Global administrators use the native interface. Verify actual ORM SQL, prepared statements, schema upgrades, `LastInsertId`, savepoints and reconnects. Use explicit transactions. The bridge rejects disabling autocommit and unsupported controls such as XA.
+
+## Accounts and grants
+
+Use a native administrative session. Process the following as separate statements. Send a password-bearing statement through protected stdin, e.g. `hpql -S "$sock" query - < "$private_statement"`. The password placeholder is for illustration only. Avoid passing credentials in command arguments, logs or checked-in files.
+
+```hpql
+CREATE DATABASE IF NOT EXISTS myapp;
+CREATE USER 'app'@'localhost' IDENTIFIED BY '<unique generated password>';
+GRANT READ, WRITE ON myapp.* TO 'app'@'localhost';
+SHOW GRANTS FOR 'app'@'localhost';
+```
+
+- `SHOW DATABASES`, `SHOW TABLES` and the catalog views reflect visibility. Use `SHOW GRANTS;` as the application account. Account host matching prefers specific matches. The bridge appears local to the daemon.
+- Scope privileges to `myapp.orders`, `myapp.*` or `*.*`. Returning data requires READ. A locking read requires READ and WRITE. Check joins, nested reads, FK parents, cascades and trigger targets. Give a migration account DDL on its database when needed.
+- ADMIN and METRICS are global. For monitoring use `GRANT METRICS ON *.* TO 'monitor'@'localhost';` on an existing account. Global ALL includes administrative access.
+- Use `ALTER USER ... IDENTIFIED BY ...` to rotate a password. Inspect `SHOW USERS;` and `SHOW GRANTS FOR ...;` before changing access. `REVOKE WRITE ON myapp.* FROM 'app'@'localhost';` removes the exact scope. A broader grant can still supply access. Changes may invalidate transactions.
+
+## Migrate and verify
+
+For SQLite use [the embedded importer](sqlite-compat.md). For MariaDB or Prisma, the CLI translates a **schema** and writes a new file. Pick the appropriate source.
+
+```bash
+hpql import mariadb --dump schema.sql -o from-mariadb.hpql
+hpql import prisma prisma/schema.prisma -o from-prisma.hpql
+```
+
+1. For MariaDB start with a schema-only SQL dump. Review translator warnings, types, defaults, generated columns, keys, foreign key actions, collations, partial indexes and application-specific objects. Save the reviewed script as `schema.hpql`. Generate TypeScript types with `hpql codegen ts schema.hpql -o types.ts`.
+2. Apply to a fresh staging database. `migrate` executes statements in order without an automatic enclosing transaction or a migration ledger. Use an explicit transaction for compatible table/trigger changes. Keep database and user administration and `TRACK` outside it. Check existing state before reapplying a partially completed migration.
+3. For NDJSON provide one row object per line, create tables first and load parents before children. Each chunk commits separately. Compare the printed total table count with the expected count and account for any existing rows.
+
+**Check the translated primary key.** The 0.9.1 MariaDB importer looks for a table-level `PRIMARY KEY (id)`. Inline `id BIGINT PRIMARY KEY AUTO_INCREMENT` can produce a synthetic `_hpql_id` and an invalid auto-increment column. Use a table-level key in the input copy or correct the translated schema to `id i64 PRIMARY KEY AUTO_INCREMENT`. Composite keys can become a synthetic ID plus a unique index. Review identity and references before loading data.
+
+```bash
+hpql -S "$sock" -d staging migrate schema.hpql
+hpql -S "$sock" -d staging import ndjson --table users --input users.ndjson --chunk-size 2500 --verify
+```
+
+For a portable HPQL script containing both schema and rows use `hpql -S "$sock" -d staging import hpql dump.hpql` on a suitable fresh target instead. Verify counts, representative values, generated IDs, FK behavior, index plans and application reads and writes. Keep the source recoverable until cutover and reconcile intervening writes.
+
+### Exports and standby sync
+
+- Native and NDJSON dumps use **offline** storage. For example, with the daemon stopped run `hpql --local "$data" --key-file "$key" -d myapp dump -o dump.hpql`. For NDJSON add `--table users --format ndjson` and use a new output file. Native dumps support `--schema-only` and `--data-only`.
+- `hpql -S "$sock" -d myapp dump --format mariadb -o sync.sql` streams a live transactional snapshot. **The SQL deletes and reinserts rows in existing destination tables.** Review the file, target schema and recovery plan before applying. Protect plaintext exports. A long export can exceed the server transaction lifetime.
+- For Gitea, inspect `deploy/sync-gitea-db.sh` and the configured socket paths. `status` compares counts. `hpql-to-mariadb` refreshes a standby from the live server. `mariadb-to-hpql` requires quiesced source writes and stops the bridge and daemon for all databases during refresh. `switch mariadb` and `switch hpql` also stop the app, sync, edit configuration and restart. Rehearse on a copy and keep independent backups. Counts alone miss changed values.
+
+## Offline backup, restore and compaction
+
+Stop application writes, bridge and daemon before offline access. Verify the actual data path, available space, key, matching CLI and fresh output names. A server backup covers **all databases, users, grants, sequences and live rows** even with a default database configured. It omits expired rows and internal change history. The archive uses the data key by default. If using a separate `--backup-key-file`, retain that key for the whole archive set.
+
+```bash
+hpql --local "$data" --key-file "$key" backup "$master" --write-index "$index"
+# At a later offline checkpoint
+hpql --local "$data" --key-file "$key" backup "$diff" --base "$index"
+
+# Rehearse into a fresh directory using the original key to read the archive
+trial=$(mktemp -d)
+hpql keygen "$trial/new.key"
+hpql --local "$trial/restored" --key-file "$trial/new.key" \
+  restore "$master" --apply "$diff" --backup-key-file "$key" --multi-db
+hpql --local "$trial/restored" --key-file "$trial/new.key" query 'SHOW DATABASES;'
+```
+
+- The encrypted master is `HPQLBAK5`. `HPQLIDX1` is a compact base index for creating diffs when the master is offsite. Keep the master for restore. A differential `HPQLDIF1` is relative to its chosen base. For incremental chains use the matching `--base-apply` history and apply diffs in lineage order. Do not stack independent diffs that share the same master.
+- Merge a verified chain without opening a database using `hpql backup-merge "$master" --apply "$diff" -o "$merged" --backup-key-file "$key"`. Restore accepts older encrypted master versions 1–4 with the matching key. Keep pre-upgrade backups and matching binaries. For schema adaptation inspect `restore --help` and the reference-schema procedure in `docs/DEPLOYMENT.md`.
+- Verify restored records, expected counts, permissions and representative indexed queries. Re-enable change tracking and bootstrap consumers. Preserve later writes before cutover. `restore --force` replaces **all databases and users** in the target.
+- For server maintenance use `hpql --local "$data" --key-file "$key" compact` offline. To split a legacy server file use `hpql --key-file "$key" migrate-layout --from "$old_file" --to "$new_dir"`. Keep the old layout and key until verification.

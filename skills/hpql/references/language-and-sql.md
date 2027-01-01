@@ -1,121 +1,74 @@
-# Native HPQL Language, Type System, Functions & Query Planner Reference
+# Native HPQL language and query plans
 
-This reference documents the **native HPQL dialect** verified directly against `hpql-lang` and `hpql-engine`. For drop-in SQLite SQL (`SELECT`/`INSERT`/`CREATE TABLE`/`FTS5`/`PRAGMA`), see [sqlite-compat.md](sqlite-compat.md).
+The examples extend the [users and orders fixture](../SKILL.md). For embedded SQL, see [SQLite compatibility](sqlite-compat.md). For native search, graph and change requests use [retrieval](retrieval.md). For users and grants see [operations](operations-cli-and-bridge.md).
 
----
+## Names, literals and parameters
 
-## 1. Lexical Rules & Identifiers
+Keywords are case-insensitive. Use simple identifiers such as `order_id` or backticks around reserved names. Separate statements with `;`. Comments use `--` or `/* ... */`. Literal forms include `'it''s'`, `-7`, `3.14`, `TRUE`, `FALSE`, `NULL`, `UNHEX('deadbeef')` and `[0.1, -0.2]`. Bind `$name` or `$1` through the caller. A value parameter cannot substitute for a table, column, sort direction or expression.
 
-- **Keywords:** Case-insensitive (`GET`, `get`, `TABLE`, `table`). Canonical style: `UPPERCASE` keywords, `snake_case` identifiers.
-- **Identifiers:** `[a-zA-Z_][a-zA-Z0-9_]*` or backtick-quoted `` `identifier` `` (escape reserved words like `` `index` ``, `` `order` ``, `` `group` ``).
-- **Parameters:** Named `$name` (`$[a-zA-Z_][a-zA-Z0-9_]*`) or positional `$1`, `$2`, ... Always bind values via params instead of string interpolation.
-- **Literals:**
-  - Strings: `'hello'`, supports `''`, `\'`, and `\\` escapes.
-  - Numbers: integers (`42`, `-7`), floats (`3.14`, `1e-5`).
-  - Booleans & Null: `true`, `false`, `null`.
-  - Binary hex: `0xdeadbeef`.
-  - Vector literal: `[0.1, -0.2, 0.3]`.
-- **Comments:** `-- line comment` and `/* block comment */`.
-- **Nesting & Limits:** Statement/subquery nesting up to `32`, expression nesting up to `128`, operator chain height `256` (up to `16,384` expression operators), max statement `8 MiB` / `524,288` tokens.
+A statement is limited to 8 MiB and 524,288 tokens. The parser bounds statement nesting at 32, expression nesting at 128, operator chains at 256 and expression operators at 16,384. Split huge writes into batches.
 
----
+## Columns and tables
 
-## 2. Complete Type System (All 22 Types)
+Choose a non-null primary key for every native table. Add `?` to a type to allow null. Type bounds can exceed row, transport and memory limits.
 
-Every column is **`NOT NULL` by default**. Append `?` to allow `NULL` (e.g., `bio str?`, `vec<f32, 384>?`). Out-of-range values fail closed without silent truncation.
+| Declaration | Meaning |
+| --- | --- |
+| `bool` | Boolean |
+| `i16`, `i32`, `i64`, `u32` | Signed integers or unsigned 32-bit integer |
+| `f64`, `decimal(p,s)` | Floating point or exact fixed point with precision 1–38 and scale 0–p. Preserve decimal precision in the client. |
+| `str`, `str(N)`, `char(N)` | UTF-8. Width counts Unicode scalar values. `char` accepts 1–255 and preserves trailing spaces without padding. |
+| `mediumtext`, `longtext` | UTF-8 up to 16,777,215 or 4,294,967,295 bytes |
+| `bytes`, `varbinary(N)`, `blob` | Binary. `varbinary` width 1–65,535. `blob` up to 65,535 bytes. |
+| `uuid`, `uuid7` | 16-byte IDs. An omitted `uuid7` primary key generates a time-sortable ID. |
+| `timestamp`, `date` | UTC epoch microseconds or calendar days since epoch. Use ISO timestamp strings or microseconds, and `'YYYY-MM-DD'` dates. |
+| `enum('pending','paid')`, `json` | Declared variants or a validated JSON document |
+| `vec<f32, N>`, `vec<f16, N>` | Fixed-dimensional vectors. Use matching dimension and element type throughout. |
 
-| HPQL Type | Semantics / Bounds | Notes |
-| :--- | :--- | :--- |
-| `bool` | 1-byte boolean (`true` / `false`) | SQLite mode also coerces `0`/`1` |
-| `i16` | Signed 16-bit (`-32768..32767`, stored as `I32`) | MariaDB `SMALLINT` |
-| `i32` | Signed 32-bit integer | MariaDB `INT` / `MEDIUMINT` |
-| `u32` | Unsigned 32-bit (`0..4294967295`, stored as `I64`) | MariaDB `INT UNSIGNED` |
-| `i64` | Signed 64-bit integer | Primary key `AUTO_INCREMENT` type |
-| `f64` | IEEE 754 64-bit float | `DOUBLE` / `FLOAT` |
-| `decimal(p, s)` | Exact fixed-point decimal (`i128` mantissa + scale) | Preserves full precision; SDKs format exact strings / `Decimal` |
-| `str` / `str(N)` | Valid UTF-8 string (optional max char/len bound `N`) | `VARCHAR` / `TEXT` |
-| `char(N)` | UTF-8 string, `1 <= N <= 255` Unicode scalar values | Preserves trailing spaces (no right-padding) |
-| `mediumtext` | UTF-8 up to `16,777,215` bytes | MariaDB `MEDIUMTEXT` |
-| `longtext` | UTF-8 up to `4,294,967,295` bytes | MariaDB `LONGTEXT` |
-| `bytes` | Arbitrary binary byte slice | `LONGBLOB` / `BINARY` / `Uint8Array` |
-| `varbinary(N)` | Binary bytes, `1 <= N <= 65,535` | MariaDB `VARBINARY(N)` |
-| `blob` | Binary bytes, max `65,535` bytes | MariaDB `BLOB` |
-| `uuid` | 16-byte RFC 9562 UUID | Accepts canonical UUID strings |
-| `uuid7` | 16-byte time-sortable UUIDv7 | Auto-generates UUIDv7 if omitted on `PUT` PK |
-| `timestamp` | UTC microsecond epoch (`i64`) | ISO-8601 strings & epoch values coerce cleanly |
-| `date` | Calendar date (`YYYY-MM-DD`, days since epoch) | Compact `i32` day count |
-| `enum('a', 'b')` | Compact 1–2 byte discriminated enum | Validates variant membership on write |
-| `json` | Validated JSON document | Queried/mutated via JSON1 functions |
-| `vec<f32, N>` | Fixed-dimension `N` float32 embedding | `Float32Array` in JS; indexable with `VECTOR INDEX` |
-| `vec<f16, N>` | Fixed-dimension `N` float16 embedding | Compact half-precision embeddings |
-
-**Column defaults (`DEFAULT`):** Accept constant `NULL`, `TRUE`, `FALSE`, integer, or string literals compatible with the column type (plus `DEFAULT CURRENT_TIMESTAMP` in SQLite-SQL DDL). Cannot combine `DEFAULT` with `AUTO_INCREMENT`. Note: `CHECK` constraints are not supported; enforce invariants via `enum`, types, `BEFORE` triggers with `RAISE(ABORT, ...)`, or application logic.
-
----
-
-## 3. Schema DDL, Indexes, Triggers & Admin
-
-### Tables, Composite PKs, Foreign Keys, TTL, Covering/Partial/Expression/FTS/Vector Indexes
 ```hpql
-TABLE users {
-  id         uuid7 PRIMARY KEY,
-  email      str UNIQUE,
-  name       str,
-  bio        str?,
-  role       enum('member', 'admin') DEFAULT 'member',
-  created_at timestamp?,
-
-  -- Functional / expression index (double parens around expression)
-  INDEX idx_email_lower ((lower(email)))
-};
-
 TABLE memberships {
-  org_id     uuid7,
-  user_id    uuid7 REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
-  role       str DEFAULT 'member',
+  org_id i64,
+  user_id i64 REFERENCES users(id) ON DELETE CASCADE,
+  role str DEFAULT 'member',
   deleted_at timestamp?,
-
-  -- Composite PRIMARY KEY
   PRIMARY KEY (org_id, user_id),
-
-  -- Covering index (INCLUDE avoids main data table lookups) + general partial predicate (WHERE)
-  INDEX idx_active_org (org_id, role) INCLUDE (user_id) WHERE deleted_at IS NULL,
-  UNIQUE uq_live_member (org_id, user_id) WHERE deleted_at IS NULL
+  INDEX by_member (user_id),
+  INDEX active_roles (org_id, role) INCLUDE (user_id) WHERE deleted_at IS NULL
 };
-
-TABLE messages {
-  id         uuid7 PRIMARY KEY,
-  room_id    str,
-  body       str,
-  embedding  vec<f32, 384>,
-  expires_at timestamp,
-
-  -- Persistent BM25F full-text index: TOKENIZER code (default) | trigram | unicode_cjk
-  -- Supported PK types: i32, i64, str, uuid, uuid7
-  FULLTEXT INDEX idx_body (body WEIGHT 4) TOKENIZER trigram,
-
-  -- Vector index: METRIC cosine | l2 | dot
-  VECTOR INDEX idx_emb (embedding) USING HNSW METRIC cosine,
-
-  -- Native row TTL (timestamp column; expired rows are hidden and purged on overwrite/compaction)
-  TTL expires_at
+TABLE lines {
+  id i64 PRIMARY KEY AUTO_INCREMENT,
+  qty i64 CHECK (qty > 0),
+  cents i64,
+  subtotal i64 GENERATED ALWAYS AS (qty * cents) STORED,
+  CONSTRAINT min_total CHECK (subtotal >= 100)
 };
+PUT lines { qty: 2, cents: 55 } RETURN id, subtotal;
 ```
 
-### Online `ALTER TABLE` & `DROP TABLE`
+- Use one inline `PRIMARY KEY` or one table-level `PRIMARY KEY (a, b)`. Reserve `AUTO_INCREMENT` for a single integer key without a default. Use `UNIQUE` inline or `UNIQUE name (a, b)` at table level.
+- Omission uses the default. Explicit null still obeys nullability. Defaults can be compatible literals, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME` or parenthesized scalar expressions without column references or subqueries. Check the target type.
+- Column and table `CHECK` constraints are enforced. Generated expressions can reference other columns, must be deterministic and acyclic, and can be `VIRTUAL` or `STORED`. Omit them from writes. Generated columns cannot have a default, auto-increment or participate in the primary key. The example returns 110 cents.
+- Foreign key actions follow `ON DELETE` or `ON UPDATE` and support `RESTRICT`, `CASCADE` and `SET NULL`. The latter requires a nullable child. Index the referencing column for child lookups.
+- For expiry add a timestamp column and a table item such as `expires_at timestamp, TTL expires_at`. Expiry follows wall time even during a pinned snapshot.
+- Use `COLLATE NOCASE` or `COLLATE BINARY` on text columns where appropriate. For a transformed lookup, index and query the same expression.
+
+### Change a schema
+
 ```hpql
-ALTER TABLE users ADD phone str?, ADD INDEX idx_name (name);
-ALTER TABLE users ALTER COLUMN role SET DEFAULT 'admin';
-ALTER TABLE users ALTER COLUMN bio DROP DEFAULT;
-ALTER TABLE users RENAME COLUMN bio TO summary;
-ALTER TABLE users RENAME TO accounts;
-ALTER TABLE accounts DROP INDEX idx_name;
-ALTER TABLE accounts DROP COLUMN phone;
-DROP TABLE IF EXISTS legacy_tmp;
+ALTER TABLE users ADD phone str?, ADD INDEX by_name (name);
+ALTER TABLE users ADD INDEX by_email_lower ((lower(email)));
+GET users WHERE lower(email) = 'dev@example.org' SELECT id;
+ALTER TABLE users ALTER COLUMN phone SET DEFAULT 'unknown';
+ALTER TABLE users ALTER COLUMN phone DROP DEFAULT;
+ALTER TABLE users RENAME COLUMN phone TO mobile;
+ALTER TABLE users DROP INDEX by_name;
+ALTER TABLE users DROP COLUMN mobile;
 ```
-> Inside an active transaction (`BEGIN; ... COMMIT;`), `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` (including `RENAME`), `CREATE/DROP INDEX`, and `CREATE/DROP TRIGGER` are **transactional** and roll back atomically on `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
 
-### Triggers (`BEFORE` / `AFTER`, `WHEN`, `OLD`/`NEW`, `RAISE`)
+Use `TABLE IF NOT EXISTS` only when an existing table's shape is acceptable. Inspect the result with `SHOW COLUMNS FROM users;` and `SHOW INDEXES ON users;`. Adding a required column to populated data needs a suitable default and can incur a backfill. Changing a default affects future inserts. Other forms include `ALTER TABLE old_name RENAME TO new_name;` and `DROP TABLE IF EXISTS old_name;`.
+
+### Triggers
+
 ```hpql
 CREATE TRIGGER IF NOT EXISTS guard_delete
 BEFORE DELETE ON orders
@@ -123,125 +76,96 @@ WHEN OLD.status = 'paid'
 BEGIN
   GET json_each('[null]') SELECT RAISE(ABORT, 'cannot delete paid order');
 END;
-
-DROP TRIGGER IF EXISTS guard_delete;
-```
-- Trigger body statements in **native HPQL** must be `PUT`, `UPDATE`, `DELETE`, or `GET`. Because HPQL has no built-in `dual` table, use `GET json_each('[null]') SELECT RAISE(...)` for tableless expressions/guards (in SQLite-SQL mode, `SELECT RAISE(...)` is translated automatically).
-- `RAISE(IGNORE)` aborts only the current row action silently.
-- `RAISE(ABORT, 'msg')` / `RAISE(ROLLBACK, 'msg')` / `RAISE(FAIL, 'msg')` rejects the statement with `'msg'`.
-- Triggers support `WHEN` subqueries and `OLD.rowid` / `NEW.rowid` (including hidden monotonic `rowid` on `str` PK tables in SQLite mode).
-
-### MariaDB-Style Databases, Users & RBAC (`hpqld`)
-```hpql
-CREATE DATABASE IF NOT EXISTS myapp;
-USE myapp;
-CREATE USER IF NOT EXISTS 'app'@'localhost' IDENTIFIED BY 'strong-password';
-ALTER USER 'app'@'localhost' IDENTIFIED BY 'rotated-password';
-GRANT READ, WRITE ON myapp.* TO 'app'@'localhost';
-GRANT READ ON myapp.orders TO 'analytics'@'10.0.0.%';
-REVOKE WRITE ON myapp.* FROM 'app'@'localhost';
-DROP USER IF EXISTS 'old'@'localhost';
-DROP DATABASE IF EXISTS scratch;
-
-SHOW DATABASES;
-SHOW TABLES;
-SHOW COLUMNS FROM orders;
-SHOW INDEXES ON orders;
-SHOW USERS;
-```
-Privileges: `ALL`, `READ`, `WRITE`, `DDL`, `ADMIN`.
-
----
-
-## 4. Complete DML Reference (`GET`, `PUT`, `UPDATE`, `DELETE`, `WITH`, `SAVEPOINT`)
-
-### `GET` Clause Order (Strict Order!)
-```hpql
-[WITH [RECURSIVE] cte_name [(c1, c2)] AS (GET ...), ...]
-GET [DISTINCT] <table | (GET ...) | table_func(...)> [[AS] alias] [SCAN]
-  [{ [INNER | LEFT | CROSS] JOIN <table | (GET ...) | table_func(...)> [[AS] alias] (ON expr | USING (c1, ...)) }]
-  [WHERE expr]
-  [NEAR(vec_col, $vec, LIMIT k)]
-  [GROUP BY expr, ... [WITH ROLLUP]]
-  [HAVING expr]
-  [ORDER BY expr [ASC | DESC], ...]
-  [AFTER $cursor]
-  [LIMIT n | $limit]
-  [OFFSET n | $offset]
-  [FOR UPDATE]
-  SELECT <* | alias.* | expr [AS name] | child_rel([WHERE ...] [ORDER BY ...] [LIMIT ...]) { ... }>, ...
-[UNION [ALL] | INTERSECT | EXCEPT GET ...]
-[ORDER BY ...] [LIMIT ...] [OFFSET ...];
 ```
 
-Key query patterns:
-- **Nested FK projections:** `GET users WHERE id = $id SELECT id, name, orders(WHERE status = 'paid' ORDER BY created_at DESC LIMIT 5) { id, total_cents };`
-- **Tuple keyset pagination:** `GET events WHERE (created_at, id) > ($last_ts, $last_id) ORDER BY created_at ASC, id ASC LIMIT 50 SELECT id, created_at;`
-- **Cursor pagination:** `GET orders WHERE user_id = $uid ORDER BY created_at DESC AFTER $cursor LIMIT 25 SELECT id, total_cents;` (reads `next_cursor` from the previous result).
-- **Set operations:** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`, with optional outer `ORDER BY` / `LIMIT` / `OFFSET`.
-- **CTEs:** `WITH` and `WITH RECURSIVE` (multi-anchor `UNION` / `UNION ALL`, up to `100,000` iterations; unreferenced read-only CTEs are pruned automatically). Writable CTEs (`WITH moved AS (DELETE ... RETURN ...) PUT archive (id) FROM GET moved SELECT id;`) run inside the write transaction.
-- **Window functions:** `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `COUNT(* | expr)`, `SUM(expr)`, `AVG(expr)`, `MIN(expr)`, `MAX(expr)`, `LAG(expr [, offset [, default]])`, `LEAD(expr [, offset [, default]])` with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS BETWEEN <bound> AND <bound>])` where bounds are `UNBOUNDED PRECEDING`, `N PRECEDING`, `CURRENT ROW`, `N FOLLOWING`, `UNBOUNDED FOLLOWING`.
-- **Table-valued functions:** `json_each(json_expr [, path])` (columns: `key`, `value`, `type`, `atom`, `id`, `parent`, `fullkey`, `path`) and `fts_match('table', query [, limit])` (adds `rank` column).
+Use `BEFORE` or `AFTER` with `INSERT`, `UPDATE [OF columns]` or `DELETE`. Use `OLD` for the previous row and `NEW` for the incoming one. The body accepts native `GET`, `PUT`, `UPDATE` and `DELETE`. The single-row `json_each` source lets a guard evaluate once. Use `RAISE(IGNORE)` to skip a row or `RAISE(ABORT, 'message')` to reject a statement. Test partial effects before choosing `FAIL` or `ROLLBACK`. Remove with `DROP TRIGGER IF EXISTS guard_delete;`.
 
-### `PUT`, `UPDATE`, `DELETE` & Transactions
+## Read, join, group and paginate
+
 ```hpql
--- Single or multi-row PUT + ON CONFLICT + RETURN
-PUT users { email: $e1, name: $n1 }, { email: $e2, name: $n2 }
-  ON CONFLICT (email) UPDATE { name: VALUES(name) } WHERE users.name != VALUES(name)
-  RETURN id, email;
+GET orders AS o INNER JOIN users AS u ON u.id = o.user_id
+  WHERE o.user_id = 1 ORDER BY o.id SELECT o.id, u.name;
+GET orders WHERE user_id = 1
+  GROUP BY status HAVING SUM(total_cents) > 0
+  ORDER BY status SELECT status, SUM(total_cents) AS cents;
+GET orders WHERE user_id = 1 ORDER BY id DESC LIMIT 1 SELECT id, status;
+```
 
--- INSERT-from-SELECT
-PUT archive (id, total_cents) FROM GET orders WHERE status = 'refunded' SELECT id, total_cents;
+- `GET [DISTINCT]` accepts a table, `(GET ...)` derived source or table function. Prefer explicit aliases. Place `SCAN` after the source alias and before joins. Join forms include bare `JOIN`, `INNER JOIN`, `LEFT JOIN`, `CROSS JOIN` and `USING (col, ...)`. Qualify ambiguous columns and alias duplicate field names. Keep optional right-hand filters in `ON` to retain unmatched left rows.
+- A projection can include `*`, `alias.*`, expressions with `AS`, and nested relations such as `orders(WHERE status = 'paid' ORDER BY id DESC LIMIT 5) { id, total_cents }`. Follow declared foreign keys. Nested options apply per parent. Check the SDK's nested row shape before indexing by field name.
+- Place `WHERE` before grouping, `HAVING` after `GROUP BY ... [WITH ROLLUP]`. Write ordinary ordering and paging before `SELECT` for clarity. Simple queries also accept trailing modifiers. Order expressions accept `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST`.
+- For the last read, take the opaque next cursor from the full result (`nextCursor`, `next_cursor` or Rust embedded `rows.next_cursor()`). Repeat the same query with `ORDER BY id DESC AFTER $cursor LIMIT 1 SELECT id, status` until there is no cursor. Expect IDs 11 then 10. Row-only helpers may discard pagination metadata. This cursor differs from a change-feed checkpoint.
+- Alternative keyset page with a stable tie breaker and matching index, e.g. `GET events WHERE (created_at, id) > ($ts, $id) ORDER BY created_at, id LIMIT 50 SELECT created_at, id;`. For descending order reverse the comparison. Use a short transaction if pages must share a snapshot.
+- Ordinary `LIMIT $n OFFSET $skip` supports bindings. The limits **inside** a nested projection and `NEAR` require integer literals in 0.9.1. Use a fixed bound or choose from validated query templates.
+- Use `IN (GET ... SELECT key)`, `EXISTS (GET ... SELECT 1)` or a scalar `(GET ... SELECT expr)` for subqueries. A scalar subquery must return one column and at most one row. An empty result yields null. Qualify correlated references. Use `IS NULL` and account for unknown results from nullable `NOT IN` inputs.
 
--- UPDATE: WHERE comes BEFORE SET; optional AS alias; two-phase Halloween-safe; simultaneous pre-row SET evaluation
-UPDATE orders AS o
-  WHERE o.id = $id AND EXISTS (GET users WHERE id = o.user_id SELECT 1)
-  SET status = 'paid', prev_status = o.status
-  RETURN o.id, o.status;
+### CTEs, set operations and windows
 
--- DELETE: no FROM keyword; optional AS alias; two-phase snapshot-safe
-DELETE orders AS o
-  WHERE o.id = $id AND NOT EXISTS (GET shipments WHERE order_id = o.id SELECT 1)
-  RETURN o.id;
+```hpql
+WITH RECURSIVE seq(n) AS (
+  GET json_each('[null]') SELECT 1
+  UNION ALL
+  GET seq WHERE n < 3 SELECT n + 1
+)
+GET seq ORDER BY n
+  SELECT n, SUM(n) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running;
+```
 
--- Interactive transactions & nested savepoints
+The running totals are 1, 3 and 6. Use a termination predicate for recursion. `WITH` supports multiple named CTEs, including writes with `RETURN`. A CTE consumer cannot combine `FOR UPDATE`, `NEAR` or `AFTER` in this version. Set operations include `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`. Match result columns, then apply final ordering and paging to the combined result.
+
+Window choices include `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(expr, offset, default)`, `LEAD(expr, offset, default)` and aggregates. Use `OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN ... AND ...)` with a deterministic tie breaker when row order matters. Frame bounds include `CURRENT ROW`, numeric `PRECEDING` / `FOLLOWING` and unbounded endpoints.
+
+## Write and recover
+
+```hpql
 BEGIN;
-PUT orders { user_id: $uid, status: 'pending', total_cents: 500 };
-SAVEPOINT sp1;
-PUT orders { user_id: $uid, status: 'pending', total_cents: 999 };
-ROLLBACK TO SAVEPOINT sp1;
-RELEASE SAVEPOINT sp1;
+PUT users { id: 2, email: 'two@example.org', name: 'Mo' }
+  ON CONFLICT (email) UPDATE { name: VALUES(name) } WHERE users.name != VALUES(name)
+  RETURN id, name;
+SAVEPOINT trial;
+UPDATE users WHERE id = 2 SET name = 'Test' RETURN id, name;
+ROLLBACK TO SAVEPOINT trial;
+RELEASE SAVEPOINT trial;
+GET users WHERE id = 2 FOR UPDATE SELECT name;
+DELETE users WHERE id = 2 RETURN id;
 COMMIT;
 ```
 
----
+- `PUT` accepts comma-separated row blocks in one atomic statement. For existing keys choose `ON CONFLICT (key) NOTHING` or `UPDATE { ... }`. `VALUES(col)` reads the incoming value. The optional update predicate can leave the row unchanged. To copy a query result use `PUT archive (id, name) FROM GET users SCAN SELECT id, name;` with a compatible destination.
+- `UPDATE` and `DELETE` require `WHERE` even with `SCAN`. Place aliases before `SCAN`. Assignments such as `SET a = b, b = a` use the pre-update row. Self-referencing selection uses the pre-mutation snapshot. Do not rely on updating a primary key in place.
+- `BEGIN` pins a snapshot. Use one connection and `GET ... FOR UPDATE SELECT ...` to lock matching base rows. Acquire locks in consistent order. Scanned ranges enlarge the conflict set. Keep external work outside transactions. `ROLLBACK TO` retains that savepoint and drops inner ones. Row locks can remain until final commit or rollback.
+- Table and trigger DDL, including index changes via `ALTER TABLE`, can be staged in an explicit transaction. Database and account administration, grants and `TRACK` require autocommit. The server's separate bulk-insert frame also needs autocommit. Use multi-row `PUT` inside a wire transaction.
+- After a failed mutation or locking read, roll back outstanding work. A commit conflict ends the transaction. Retry only a confirmed conflict, including all reads, with bounded backoff. A lost commit acknowledgment requires reconciliation. [Wire error codes](server-sdks-and-retrieval.md) distinguish these cases.
+- Read generated IDs from `RETURN id` or insertion metadata. Native sequence reservations can leave gaps after rollback or crash. SQLite-compatible `AUTOINCREMENT` has different rollback semantics.
 
-## 5. Complete Built-In Function Catalog (Verified)
+## Expressions and functions
 
-- **Operators:** `OR`, `AND`, `NOT`, `=`, `!=`/`<>`, `IS`, `IS NOT`, `<`, `<=`, `>`, `>=`, `BETWEEN ... AND ...`, `IN (...)`, `NOT IN (...)`, `IS [NOT] NULL`, `LIKE`, `ILIKE`, `GLOB`, `CONTAINS`, `STARTS WITH`, `COLLATE NOCASE`, `||` (string concat), `+`, `-`, `*`, `/`, `%`, `|`, `&`, `<<`, `>>`, `CASE WHEN ... THEN ... [ELSE ...] END`.
-- **Conditional / Null / Utility:** `COALESCE(...)`, `IFNULL(a, b)`, `NULLIF(a, b)`, `IF(cond, a, b)`, `IIF(cond, a, b)`, `MIN(a, b, ...)` / `MAX(a, b, ...)` (2+ scalar args), `CAST(x AS SIGNED|INT|INTEGER|REAL|TEXT|BLOB|NUMERIC)`, `UUID()`, `UUID7()`, `CRC32(x)`, `RANDOMBLOB(n)`, `HEX(x)`, `UNHEX(s)`, `CHAR(c1, ...)`, `RAISE(IGNORE | ABORT|ROLLBACK|FAIL, msg)`.
-- **Strings:** `LOWER(s)`, `UPPER(s)`, `LENGTH(x)` (bytes in native/MySQL mode; Unicode chars for `TEXT` in SQLite mode; bytes for `BLOB`), `OCTET_LENGTH(x)` (always bytes), `CHAR_LENGTH(s)` / `CHARACTER_LENGTH(s)` (always Unicode chars), `SUBSTRING(s, pos [, len])` / `SUBSTR(s, pos [, len])` (1-based, supports negative `pos`), `LOCATE(needle, haystack)`, `INSTR(haystack, needle)`, `TRIM(s [, chars])`, `LTRIM(s [, chars])`, `RTRIM(s [, chars])`, `REPLACE(s, from, to)`, `CONCAT(...)`, `PRINTF(fmt, ...)`.
-- **Math:** `ABS(x)`, `ROUND(x [, digits])`, `FLOOR(x)`.
-- **Date & Time:** `NOW()`, `UNIX_TIMESTAMP()`, `HOUR(ts)`, `ADD_SECONDS(ts, n)`, `SUB_SECONDS(ts, n)`, `DATE(t [, mod...])`, `TIME(t [, mod...])`, `DATETIME(t [, mod...])`, `STRFTIME(fmt, t [, mod...])`, `UNIXEPOCH(t [, mod...])`, `JULIANDAY(t [, mod...])` (modifiers: `'utc'`, `'localtime'`, `'unixepoch'`, `'auto'`, `'subsec'`, `'+/-N second(s)|minute(s)|hour(s)|day(s)|month(s)|year(s)'`, `'start of day|month|year'`, `'weekday N'`).
-- **JSON1:** `JSON(x)`, `JSON_VALID(x)`, `JSON_EXTRACT(doc, path [, ...])` (and `->` / `->>` in SQLite mode), `JSON_TYPE(doc [, path])`, `JSON_ARRAY_LENGTH(doc [, path])`, `JSON_OBJECT(k1, v1, ...)`, `JSON_ARRAY(v1, ...)`, `JSON_SET(doc, path, val, ...)` & `JSON_INSERT(doc, path, val, ...)` (both auto-create missing intermediate objects & `[0]`/`[#]` arrays), `JSON_REPLACE(doc, path, val, ...)` (never creates missing paths), `JSON_REMOVE(doc, path, ...)`, `JSON_PATCH(target, patch)`, `JSON_QUOTE(x)`, `JSON_GROUP_ARRAY(val)`, `JSON_GROUP_OBJECT(k, v)`, and TVF `json_each(doc [, path])`.
-- **Aggregates:** `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM([DISTINCT] expr)` (exact `i64` for integer-only sums; `f64` if float inputs), `AVG([DISTINCT] expr)` (`f64`), `MIN(expr)`, `MAX(expr)`, `GROUP_CONCAT([DISTINCT] expr [ORDER BY ...] [SEPARATOR sep])`, `JSON_GROUP_ARRAY(expr)`, `JSON_GROUP_OBJECT(k, v)`.
-- **Session Counters:** `CHANGES()`, `TOTAL_CHANGES()`, `LAST_INSERT_ROWID()`, `LAST_INSERT_ID(expr)` (atomic MySQL-style sequence update in `UPDATE SET`).
+| Purpose | Forms |
+| --- | --- |
+| Predicates | `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`, `[NOT] IN`, `BETWEEN`, `LIKE`, `ILIKE`, `GLOB`, `CONTAINS`, `STARTS WITH` |
+| Arithmetic and branching | `+`, `-`, `*`, `/`, `%`, bit operations, `ABS`, `ROUND`, `FLOOR`, `CASE WHEN ... THEN ... ELSE ... END`, `IF`, `IIF`, `COALESCE`, `IFNULL`, `NULLIF`, multi-argument `MIN` / `MAX` |
+| Conversion and binary | `TYPEOF`, `CAST(x AS INTEGER)` (also SIGNED, INT, REAL, TEXT, BLOB, NUMERIC), `UUID()`, `UUID7()`, `CRC32`, `RANDOMBLOB`, `ZEROBLOB`, `HEX`, `UNHEX`, `CHAR` |
+| Text | `LOWER`, `UPPER`, `LENGTH` (native bytes), `OCTET_LENGTH`, `CHAR_LENGTH`, `CHARACTER_LENGTH`, `SUBSTR` / `SUBSTRING(s,pos,len)`, `LOCATE(needle,s)`, `INSTR(s,needle)`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `CONCAT`, `PRINTF` |
+| Time | `NOW()`, `UNIX_TIMESTAMP()`, `HOUR`, `ADD_SECONDS`, `SUB_SECONDS`, `DATE`, `TIME`, `DATETIME`, `STRFTIME(fmt,t,...)`, `UNIXEPOCH`, `JULIANDAY`. Distinguish Unix seconds from native microseconds. |
+| JSON | `JSON`, `JSON_VALID`, `JSON_TYPE`, `JSON_EXTRACT(doc,'$.key')`, `JSON_ARRAY_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_PATCH`, `JSON_QUOTE`, `GET json_each('[1,2]') SELECT key, value;` |
+| Aggregates | `COUNT(*)`, `COUNT(DISTINCT col)`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `JSON_GROUP_ARRAY`, `JSON_GROUP_OBJECT`. Restrict an aggregate with `FILTER (WHERE ...)`. |
+| Session values | `CHANGES()`, `TOTAL_CHANGES()`, `LAST_INSERT_ROWID()`, MySQL-style `LAST_INSERT_ID(expr)` |
 
----
+Integer-only `SUM` returns an exact i64 or an overflow error. Floating input produces f64. Non-null `AVG` is f64. Use `COALESCE(SUM(amount), 0)` for a zero result on empty input.
 
-## 6. Query Planner & `EXPLAIN` Tuning Guide
+For concatenation use `a || b` or `CONCAT(a, b)`. Bit operators include `&`, `|`, `<<` and `>>`. For dates, examples of modifiers include `'unixepoch'`, `'+1 day'`, `'start of month'`, `'weekday 1'`, `'utc'` and `'localtime'`.
 
-Always check hot queries with `EXPLAIN <stmt>;` (or `EXPLAIN ANALYZE GET ...;` for vector/retrieval counters):
-- **Fastest plans to aim for:**
-  - `PK_LOOKUP` / `PK_PREFIX_SCAN` / `PK_RANGE_SCAN`
-  - `INDEX_SCAN` / `INDEX_MULTI_SCAN` (for `IN (...)`) / `INDEX_RANGE_SCAN`
-  - `COVERING` (when `INCLUDE (...)` covers every referenced column — zero data-table reads!)
-  - `INDEX_COUNT` (for `COUNT(*)` covered by an index prefix — zero row decoding!)
-  - `TABLE_MIN_MAX` (O(1) unfiltered `MIN`/`MAX` on PK or leading index col) and O(log N) filtered range `MIN`/`MAX`
-  - `STREAM PAGE Asc|Desc` (forward or reverse index streaming for `ORDER BY trailing_col [ASC|DESC] LIMIT K`, including queries with `EXISTS`/subquery `WHERE` filters — zero `SORT`, stops immediately once `K` rows match!)
-  - `PROBE PRIMARY` / `PROBE <idx>` (O(log N) per-left-row index probe join for `JOIN rhs ON rhs.col = <left-expr>`, plus O(L + R) hash-probe join when RHS is a CTE/derived table)
-  - Correlated subqueries constant-fold deterministic outer expressions (e.g. `msg.id = json_extract(outer.payload, '$.id')` → `PK_LOOKUP`) and stream `EXISTS`/`NOT EXISTS` with `LIMIT 1` early-exit (stopping on the first matching row).
-- **Partial & Expression Index rules:**
-  - Partial indexes (`WHERE ...`) are only chosen when the query's `WHERE` implies the partial predicate; JOIN lookups never erroneously pick partial or expression indexes.
-  - Expression indexes (`INDEX idx ((lower(email)))` or `INDEX idx (thread_id, (completed_at IS NULL))`) match identical AST expressions in `WHERE` (including SQLite `= 1`/`= 0` probes on boolean expression indexes).
-- **Session override for ORMs / ad-hoc reporting:** `SET strict_indexes = false;` (or `SCAN` on individual statements).
+## Diagnose an access plan
+
+Run `EXPLAIN GET ...;` with representative bindings. `EXPLAIN ANALYZE GET ...;` actually runs a non-locking read and returns JSON text with work and retrieval counters. On a rejected query inspect the leading indexed predicate first.
+
+| Observation | Next check |
+| --- | --- |
+| `PK_LOOKUP`, `PK_PREFIX_SCAN`, `PK_RANGE_SCAN` | Verify exact, prefix or range use of the primary key. |
+| `INDEX_SCAN`, `INDEX_MULTI_SCAN`, `INDEX_RANGE_SCAN` | Match equality prefixes, `IN` and ranges. Include the partial predicate in the query. Match indexed expressions precisely. |
+| `STREAM PAGE Asc` / `Desc` versus `SORT` | Align indexed columns after the equality prefix with the requested ordering. Check mixed directions and ties. |
+| `COVERING`, `INDEX_COUNT`, `TABLE_MIN_MAX` | Check projection and residual filters. `INCLUDE` can avoid extra row fetches but adds write cost. |
+| `PROBE PRIMARY` or a named probe index | Check the join's right-hand key and type. Index child foreign keys for repeated lookups. |
+| 422 or unexpected full scan | Check `SHOW INDEXES ON t;`, then test a candidate `ALTER TABLE t ADD INDEX by_key (key_col);` on representative data. Compare results and work before shipping. |
+
+An explicit `SCAN` permits a scan on one statement. `SET strict_indexes = false;` changes a session. Avoid leaking session settings across pooled users. Embedded callers control the default at open time.
