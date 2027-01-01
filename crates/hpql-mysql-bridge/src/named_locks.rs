@@ -61,14 +61,21 @@ impl LockCall {
 }
 
 impl NamedLocks {
-    pub(crate) async fn execute(&mut self, call: &LockCall, params: &[Value]) -> Value {
+    pub(crate) async fn execute(
+        &mut self,
+        database: &str,
+        call: &LockCall,
+        params: &[Value],
+    ) -> Value {
         let Some(Value::Str(name)) = params.first() else {
             return Value::Null;
         };
         if name.is_empty() || name.len() > 256 || name.chars().count() > 64 {
             return Value::Null;
         }
-        let key = name.to_lowercase();
+        // Scope advisory lock keys to the caller's active logical database so
+        // tenants sharing a bridge cannot contend on or probe each other's locks.
+        let key = format!("{database}\0{}", name.to_lowercase());
         match call {
             LockCall::Acquire(wait) => {
                 let Some(seconds) = (if wait == "?" {
@@ -159,27 +166,37 @@ mod tests {
     async fn locks_are_recursive_timed_and_released_at_disconnect() {
         let mut a = NamedLocks::default();
         let mut b = NamedLocks::default();
+        let mut tenant_b = NamedLocks::default();
         let lock = LockCall::parse("GET_LOCK(?, 0)").unwrap();
         let release = LockCall::parse("RELEASE_LOCK(?)").unwrap();
         let name = [Value::Str("Archive1".into())];
-        assert_eq!(a.execute(&lock, &name).await, Value::I64(1));
-        assert_eq!(a.execute(&lock, &name).await, Value::I64(1));
-        assert_eq!(b.execute(&release, &name).await, Value::I64(0));
-        assert_eq!(a.execute(&release, &name).await, Value::I64(1));
-        assert_eq!(b.execute(&lock, &name).await, Value::I64(0));
+        assert_eq!(a.execute("db_a", &lock, &name).await, Value::I64(1));
+        assert_eq!(a.execute("db_a", &lock, &name).await, Value::I64(1));
+        // Another tenant database must NOT contend with or observe `db_a`'s lock.
+        assert_eq!(tenant_b.execute("db_b", &release, &name).await, Value::Null);
+        assert_eq!(tenant_b.execute("db_b", &lock, &name).await, Value::I64(1));
         assert_eq!(
-            b.acquire("archive1".into(), Duration::from_millis(1)).await,
+            tenant_b.execute("db_b", &release, &name).await,
+            Value::I64(1)
+        );
+
+        assert_eq!(b.execute("db_a", &release, &name).await, Value::I64(0));
+        assert_eq!(a.execute("db_a", &release, &name).await, Value::I64(1));
+        assert_eq!(b.execute("db_a", &lock, &name).await, Value::I64(0));
+        assert_eq!(
+            b.acquire("db_a\0archive1".into(), Duration::from_millis(1))
+                .await,
             Value::I64(0)
         );
         let waiting = LockCall::parse("GET_LOCK(?,?)").unwrap();
         let args = [Value::Str("archive1".into()), Value::Str("1".into())];
-        let (result, ()) = tokio::join!(b.execute(&waiting, &args), async {
+        let (result, ()) = tokio::join!(b.execute("db_a", &waiting, &args), async {
             tokio::task::yield_now().await;
             drop(a);
         });
         assert_eq!(result, Value::I64(1));
-        assert_eq!(b.execute(&release, &name).await, Value::I64(1));
-        assert_eq!(b.execute(&release, &name).await, Value::Null);
+        assert_eq!(b.execute("db_a", &release, &name).await, Value::I64(1));
+        assert_eq!(b.execute("db_a", &release, &name).await, Value::Null);
         assert!(LockCall::parse("GET_LOCK(?,0); SELECT 1").is_none());
     }
 }

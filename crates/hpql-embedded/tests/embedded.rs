@@ -14065,3 +14065,57 @@ fn embedded_sqlite_ddl_header_features_rollback_and_ro_refresh_fail_closed()
 
     Ok(())
 }
+
+#[test]
+fn prepared_statements_and_traverse_reject_cross_database_and_cross_engine_reuse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db_a = OpenOptions::new()
+        .unencrypted()
+        .database("tenant_a")
+        .open_in_memory()?;
+    let db_b = OpenOptions::new()
+        .unencrypted()
+        .database("tenant_b")
+        .open_in_memory()?;
+    let db_a2 = OpenOptions::new()
+        .unencrypted()
+        .database("tenant_a")
+        .open_in_memory()?;
+
+    for (db, tag) in [(&db_a, "from-a"), (&db_b, "from-b"), (&db_a2, "from-a2")] {
+        db.execute(
+            "TABLE items { id i64 PRIMARY KEY, val str };",
+            &params! {},
+        )?;
+        db.execute(
+            "PUT items { id: 1, val: $v };",
+            &params! { "v" => tag },
+        )?;
+        db.execute(
+            "TABLE edges { id i64 PRIMARY KEY, src i64, dst i64, INDEX idx_src (src) INCLUDE (dst) };",
+            &params! {},
+        )?;
+        db.execute("PUT edges { id: 1, src: 1, dst: 2 };", &params! {})?;
+    }
+
+    // Cross-database PreparedTraverseI64 fails closed with PermissionDenied.
+    let trav_a = db_a.prepare_traverse_i64("edges", "src", "dst", None)?;
+    assert!(matches!(
+        db_b.execute_traverse_i64(&trav_a, 1, None, 2, 16, 64),
+        Err(hpql_embedded::Error::PermissionDenied(_))
+    ));
+    // Cross-engine PreparedTraverseI64 (even same logical db name!) fails closed with TransactionState.
+    assert!(matches!(
+        db_a2.execute_traverse_i64(&trav_a, 1, None, 2, 16, 64),
+        Err(hpql_embedded::Error::TransactionState(_))
+    ));
+
+    // Cross-engine PreparedStatement (same logical db name!) fails closed instead of reading wrong schema.
+    let prep_a = db_a.prepare("GET items WHERE id = $id SELECT val;")?;
+    assert!(matches!(
+        db_a2.query_prepared_1(&prep_a, "id", &Value::I64(1)),
+        Err(hpql_embedded::Error::TransactionState(_))
+    ));
+
+    Ok(())
+}

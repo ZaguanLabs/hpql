@@ -1497,6 +1497,7 @@ enum CompiledAccess {
 /// table-name formatting, and `HashMap` parameter construction on repeated queries.
 #[derive(Debug, Clone)]
 pub struct CompiledGet {
+    engine_id: u64,
     pub(crate) schema_generation: u64,
     database: String,
     table: Arc<TableDef>,
@@ -2587,6 +2588,7 @@ impl Engine {
             || q.after.is_some()
             || q.near.is_some()
             || q.index_hint.is_some()
+            || super::sys_tables::is_virtual_system_table(&q.table)
             || super::has_window_functions(&q.select)
             || q.filter.as_ref().is_some_and(expr_has_subquery)
         {
@@ -2625,6 +2627,7 @@ impl Engine {
             };
             if q.filter.is_none() {
                 return Ok(Some(CompiledGet {
+                    engine_id: self.id,
                     schema_generation: schema_gen,
                     database: db.to_owned(),
                     data_table: Self::data_table_name(db, &tbl.name),
@@ -2744,6 +2747,7 @@ impl Engine {
                 return Ok(None);
             };
             return Ok(Some(CompiledGet {
+                engine_id: self.id,
                 schema_generation: schema_gen,
                 database: db.to_owned(),
                 data_table: Self::data_table_name(db, &tbl.name),
@@ -2781,6 +2785,7 @@ impl Engine {
                 return Ok(None);
             }
             return Ok(Some(CompiledGet {
+                engine_id: self.id,
                 schema_generation: schema_gen,
                 database: db.to_owned(),
                 data_table: Self::data_table_name(db, &tbl.name),
@@ -3032,6 +3037,7 @@ impl Engine {
         };
 
         Ok(Some(CompiledGet {
+            engine_id: self.id,
             schema_generation: schema_gen,
             database: db.to_owned(),
             data_table: Self::data_table_name(db, &tbl.name),
@@ -3089,6 +3095,65 @@ impl Engine {
         self.execute_compiled_get_fast_on_view(self.storage.as_ref(), false, false, plan, params)
     }
 
+    /// Validates engine ownership, active transaction health, live RBAC grants, and
+    /// tenant/database isolation before running a pre-compiled [`CompiledGet`] on `session`.
+    ///
+    /// Returns `Ok(true)` when safe to execute `plan` directly, `Ok(false)` when the plan
+    /// does not apply to `session.database` or pending DDL (requiring fallback to `execute`),
+    /// and `Err(...)` (fail-closed) on cross-engine, failed-transaction, or unauthorized access.
+    fn authorize_compiled_get_in_session(
+        &self,
+        session: &Session,
+        plan: &CompiledGet,
+    ) -> Result<bool, HpqlError> {
+        if plan.engine_id != self.id {
+            return Err(HpqlError::TransactionState(
+                "compiled statement belongs to another engine",
+            ));
+        }
+        if let Some(tx) = &session.tx {
+            if !Arc::ptr_eq(&tx.locks.manager, &self.locks) {
+                return Err(HpqlError::TransactionState(
+                    "transaction belongs to another engine",
+                ));
+            }
+            if tx.failed {
+                return Err(HpqlError::TransactionState(
+                    "transaction failed, rollback required",
+                ));
+            }
+            if tx.generation != self.schema_generation() {
+                return Err(HpqlError::TransactionConflict);
+            }
+        }
+        if session.is_authenticated() {
+            let _ = self.quiescent_seq()?;
+            self.authorize_session_table_privilege(
+                session,
+                &session.database,
+                &plan.table.name,
+                super::Privilege::Read,
+            )?;
+            if plan.database != session.database {
+                // Fail closed with PermissionDenied if the caller also lacks Read on the
+                // plan's compiled database; otherwise force fallback to `session.database`.
+                self.authorize_session_table_privilege(
+                    session,
+                    &plan.database,
+                    &plan.table.name,
+                    super::Privilege::Read,
+                )?;
+                return Ok(false);
+            }
+        } else if plan.database != session.database {
+            return Ok(false);
+        }
+        if session.has_pending_catalog() {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Executes a pre-compiled [`CompiledGet`] inside an active `Session` (including open ACID
     /// transactions, reading uncommitted staged writes via `session.view(self)`).
     #[allow(clippy::type_complexity)]
@@ -3098,22 +3163,36 @@ impl Engine {
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
-        if session.has_pending_catalog() {
+        if !self.authorize_compiled_get_in_session(session, plan)? {
             return Ok(None);
         }
+        let seq_before = if session.tx.is_none() {
+            Some(self.quiescent_seq()?)
+        } else {
+            None
+        };
         let _guard = crate::eval::SessionDmlGuard::enter(
             session.last_changes,
             session.last_insert_rowid.unwrap_or(0),
             session.total_changes,
             session.sqlite_mode,
         );
-        self.execute_compiled_get_fast_on_view(
+        let res = self.execute_compiled_get_fast_on_view(
             session.view(self),
             session.strict_indexes,
             !session.sqlite_mode,
             plan,
             params,
-        )
+        )?;
+        if let Some(seq) = seq_before
+            && self
+                .schema_commit_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                != seq
+        {
+            return Ok(None);
+        }
+        Ok(res)
     }
 
     /// Streams rows of a pre-compiled [`CompiledGet`] directly into `callback` with O(1) memory
@@ -3146,7 +3225,7 @@ impl Engine {
         params: &(impl ParamLookup + ?Sized),
         callback: &mut RowStreamCallback<'_>,
     ) -> Result<bool, HpqlError> {
-        if session.has_pending_catalog() {
+        if !self.authorize_compiled_get_in_session(session, plan)? {
             return Ok(false);
         }
         let _guard = crate::eval::SessionDmlGuard::enter(
@@ -3173,6 +3252,11 @@ impl Engine {
         params: &(impl ParamLookup + ?Sized),
         callback: &mut RowStreamCallback<'_>,
     ) -> Result<bool, HpqlError> {
+        if plan.engine_id != self.id {
+            return Err(HpqlError::TransactionState(
+                "compiled statement belongs to another engine",
+            ));
+        }
         if self.schema_generation() != plan.schema_generation {
             return Ok(false);
         }
@@ -3699,6 +3783,11 @@ impl Engine {
         plan: &CompiledGet,
         params: &(impl ParamLookup + ?Sized),
     ) -> Result<Option<(Arc<[String]>, Vec<Row>, Option<String>)>, HpqlError> {
+        if plan.engine_id != self.id {
+            return Err(HpqlError::TransactionState(
+                "compiled statement belongs to another engine",
+            ));
+        }
         if self.schema_generation() != plan.schema_generation {
             return Ok(None);
         }

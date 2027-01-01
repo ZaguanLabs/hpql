@@ -556,3 +556,99 @@ async fn revoke_cascades_account_lifecycle_and_fk_redaction() {
     assert!(users.contains(&Value::Str("default_local".into())));
     run(&mut admin, "DROP USER 'default_local'@'localhost';").await;
 }
+
+#[tokio::test]
+async fn metrics_role_virtual_tables_explain_and_hints_fail_closed_over_wire() {
+    let f = Fixture::new();
+    let mut admin = f.admin().await;
+    let mut app = f.app().await;
+
+    // Before METRICS is granted, `_hpql_metrics` and `_hpql_live_subscriptions` fail closed
+    // even when disguised inside `WITH RECURSIVE` self-shadowing or `EXPLAIN`.
+    for stmt in [
+        "GET _hpql_metrics SELECT *;",
+        "GET _hpql_live_subscriptions SELECT *;",
+        "EXPLAIN GET _hpql_metrics SELECT *;",
+        "WITH RECURSIVE _hpql_metrics AS (GET _hpql_metrics SELECT *) GET _hpql_metrics SELECT *;",
+        "WITH RECURSIVE users AS (GET users SCAN SELECT *) GET users SELECT *;",
+    ] {
+        denied(&mut app, stmt).await;
+    }
+
+    // Grant METRICS ON *.* to app (who only has READ on default.posts).
+    run(&mut admin, "GRANT METRICS ON *.* TO 'app'@'localhost';").await;
+
+    // METRICS must NOT grant cross-tenant database or hidden-table schema visibility.
+    assert_eq!(
+        names(&mut app, "SHOW DATABASES;").await,
+        [Value::Str("default".into())]
+    );
+    assert_eq!(
+        names(&mut app, "GET _hpql_tables SELECT table_name;").await,
+        [Value::Str("posts".into())]
+    );
+    assert!(
+        names(&mut app, "GET _hpql_columns SELECT table_name;")
+            .await
+            .iter()
+            .all(|v| v == &Value::Str("posts".into()))
+    );
+    for stmt in [
+        "USE hidden;",
+        "SHOW COLUMNS FROM users;",
+        "SHOW INDEXES ON notes;",
+        "EXPLAIN USE hidden;",
+        "EXPLAIN SHOW COLUMNS FROM users;",
+        "WITH RECURSIVE users AS (GET users SCAN SELECT *) GET users SELECT *;",
+    ] {
+        denied(&mut app, stmt).await;
+    }
+
+    // EXPLAIN ALTER USER must never echo the password over the wire.
+    let QueryResponse::Explain(plan) = run(
+        &mut app,
+        "EXPLAIN ALTER USER 'app'@'localhost' IDENTIFIED BY 'wire-secret-pw';",
+    )
+    .await
+    else {
+        panic!("expected explain");
+    };
+    assert_eq!(plan, "DIRECT_EXEC");
+    assert!(!plan.contains("wire-secret-pw"));
+
+    // Relation oracle via EXPLAIN and GET returns identical redacted errors.
+    let err_hidden = app
+        .query(
+            "EXPLAIN GET posts WHERE id = 2 SELECT notes { id };",
+            HashMap::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    let err_missing = app
+        .query(
+            "EXPLAIN GET posts WHERE id = 2 SELECT nonexistent { id };",
+            HashMap::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err_hidden, err_missing);
+    assert!(!err_hidden.contains("notes"), "{err_hidden}");
+
+    // Stale/typo table grant must not suggest hidden sibling table `users`.
+    run(
+        &mut admin,
+        "GRANT READ ON default.usrs TO 'app'@'localhost';",
+    )
+    .await;
+    let hint_err = app
+        .query("GET usrs SCAN SELECT *;", HashMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !hint_err.contains("users") && !hint_err.contains("did you mean"),
+        "hidden table leaked in error hint: {hint_err}"
+    );
+}

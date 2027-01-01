@@ -827,7 +827,7 @@ async fn execute_plan(
         SqlPlan::NamedLock(call) => {
             // A waiter must not occupy the backend slot its owner may need to finish.
             drop(slot);
-            let value = session.locks.execute(call, &bound).await;
+            let value = session.locks.execute(&session.database, call, &bound).await;
             Ok(scalar_result(call.column(), value))
         }
         SqlPlan::OkNoOp => Ok(ExecOutcome::Ok {

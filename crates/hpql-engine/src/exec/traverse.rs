@@ -481,7 +481,7 @@ impl Engine {
         {
             return Err(invalid("invalid traversal limits or missing edge types"));
         }
-        let tbl = self.get_table(&s.database, table)?;
+        let tbl = self.session_table(s, &s.database, table)?;
         let pk = &Self::pk_col(&tbl)?.name;
         if column(&tbl, &q.source)?.col_type != column(&tbl, &q.target)?.col_type {
             return Err(invalid("incompatible endpoints"));
@@ -642,6 +642,7 @@ impl Engine {
                 Some((t_inc, k_inc))
             });
         Ok(PreparedTraverseI64 {
+            engine_id: self.id,
             schema_generation,
             database: db.to_owned(),
             table_name: table.to_owned(),
@@ -662,6 +663,39 @@ impl Engine {
         })
     }
 
+    /// Executes a pre-compiled [`PreparedTraverseI64`] inside `session`, enforcing engine
+    /// ownership, tenant/database scoping, and live `Privilege::Read` grants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_traverse_i64_in_session(
+        &self,
+        session: &Session,
+        plan: &PreparedTraverseI64,
+        start: i64,
+        allowed_kind: Option<&str>,
+        max_hops: usize,
+        fan_out: usize,
+        max_visited: usize,
+    ) -> Result<Vec<(i64, usize)>, HpqlError> {
+        if plan.engine_id != self.id {
+            return Err(HpqlError::TransactionState(
+                "prepared traverse plan belongs to another engine",
+            ));
+        }
+        if plan.database != session.database {
+            return Err(HpqlError::PermissionDenied(format!(
+                "prepared traverse plan targets database `{}` but session is bound to `{}`",
+                plan.database, session.database
+            )));
+        }
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            &plan.table_name,
+            super::Privilege::Read,
+        )?;
+        self.execute_traverse_i64(plan, start, allowed_kind, max_hops, fan_out, max_visited)
+    }
+
     /// Executes a pre-compiled [`PreparedTraverseI64`] using sorted frontier batching,
     /// reusable point cursors, and inline/sticky-spilled adjacency caching.
     pub fn execute_traverse_i64(
@@ -673,6 +707,11 @@ impl Engine {
         fan_out: usize,
         max_visited: usize,
     ) -> Result<Vec<(i64, usize)>, HpqlError> {
+        if plan.engine_id != self.id {
+            return Err(HpqlError::TransactionState(
+                "prepared traverse plan belongs to another engine",
+            ));
+        }
         if self.schema_generation() != plan.schema_generation {
             let fresh = self.prepare_traverse_i64(
                 &plan.database,
@@ -794,6 +833,7 @@ impl Engine {
 /// write-generation-coherent `StickyAdjacencyCache`.
 #[derive(Debug, Clone)]
 pub struct PreparedTraverseI64 {
+    engine_id: u64,
     schema_generation: u64,
     database: String,
     table_name: String,
@@ -811,6 +851,18 @@ pub struct PreparedTraverseI64 {
 }
 
 impl PreparedTraverseI64 {
+    /// Returns the logical database name this traversal plan was compiled against.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Returns the edge table name this traversal plan was compiled against.
+    #[must_use]
+    pub fn table(&self) -> &str {
+        &self.table_name
+    }
+
     /// Returns a snapshot of inline-cached vs sticky-spilled nodes held by this plan.
     #[must_use]
     pub fn cache_stats(&self) -> TraverseCacheStats {

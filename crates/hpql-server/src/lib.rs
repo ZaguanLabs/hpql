@@ -911,17 +911,17 @@ async fn handle_health_frame(
     let eng = Arc::clone(engine);
     let (returned, health_res, degraded_databases) = tokio::task::spawn_blocking(move || {
         let res = eng.check_health(&owned, metrics);
-        let degraded = eng
-            .degraded_databases()
-            .into_iter()
-            .map(|(db, _)| db)
-            .collect();
+        let degraded = match res {
+            Ok(_) => eng.degraded_databases_for_session(&owned, metrics),
+            Err(_) => Ok(Vec::new()),
+        };
         (owned, res, degraded)
     })
     .await
     .map_err(|e| HpqlError::Storage(e.to_string()))?;
     *session = Some(returned);
     let ready = health_res? && !policy.connections.is_stopping();
+    let degraded_databases = degraded_databases?;
     Frame::from_json(
         frame.stream_id,
         Opcode::HealthStatus,

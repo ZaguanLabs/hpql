@@ -253,7 +253,7 @@ impl Engine {
         table: &str,
         req: Track,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&s.database, table)?;
+        let tbl = self.session_table(s, &s.database, table)?;
         if let Some(col) = &req.version {
             use hpql_core::ColumnType;
             let version = column(&tbl, col)?;
@@ -319,7 +319,7 @@ impl Engine {
         table: &str,
         req: &Changes,
     ) -> Result<QueryResult, HpqlError> {
-        self.get_table(&s.database, table)?;
+        self.session_table(s, &s.database, table)?;
         let view = committed(self, s);
         let log = name(&s.database, table);
         let head: Head = read(view, &log, HEAD)?;
@@ -361,7 +361,7 @@ impl Engine {
         table: &str,
         req: History,
     ) -> Result<QueryResult, HpqlError> {
-        let tbl = self.get_table(&s.database, table)?;
+        let tbl = self.session_table(s, &s.database, table)?;
         let log = name(&s.database, table);
         let view = committed(self, s);
         let head: Head = read(view, &log, HEAD)?;

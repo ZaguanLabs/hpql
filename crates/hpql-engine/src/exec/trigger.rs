@@ -867,6 +867,9 @@ impl Engine {
                     let mut when_binder =
                         TriggerBinder::new(tbl, cur_old.as_deref(), cur_new.as_deref());
                     let bound_when = when_binder.rewrite_expr(&parsed_when)?;
+                    if expr_has_subquery(&bound_when) {
+                        self.authorize_expr(session, &tbl.name, &bound_when)?;
+                    }
                     let cond_res = if expr_has_subquery(&bound_when) {
                         let empty_row = RowMap::new();
                         self.eval_filter_3vl(
@@ -901,6 +904,7 @@ impl Engine {
                         let mut binder =
                             TriggerBinder::new(tbl, cur_old.as_deref(), cur_new.as_deref());
                         let bound_stmt = binder.rewrite_stmt(&parsed_stmt)?;
+                        self.authorize(session, &bound_stmt)?;
                         let is_dml = matches!(
                             bound_stmt,
                             Statement::Put(_) | Statement::Update(_) | Statement::Delete(_)

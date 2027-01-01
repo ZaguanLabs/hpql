@@ -70,6 +70,7 @@ use crate::transaction::{ActiveTx, Locks};
 use compose::{CteEnv, evaluate_windows, extract_top_n_window_hint, has_window_functions};
 
 static NEXT_LOCAL_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Result returned by executing an HPQL statement.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1318,6 +1319,7 @@ impl Drop for CommitSeqGuard<'_> {
 
 /// Core `hpql` execution engine.
 pub struct Engine {
+    id: u64,
     storage: Arc<dyn StorageEngine>,
     catalog: RwLock<Catalog>,
     table_cache: RwLock<TableCacheMap>,
@@ -1392,6 +1394,7 @@ impl Engine {
             }
         }
         let engine = Self {
+            id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             storage,
             catalog: RwLock::new(catalog),
             table_cache: RwLock::new(HashMap::new()),
@@ -1443,6 +1446,35 @@ impl Engine {
     /// Returns `(database_name, reason)` for any quarantined/degraded databases.
     pub fn degraded_databases(&self) -> Vec<(String, String)> {
         self.storage.degraded_databases()
+    }
+
+    /// Returns degraded database names visible to `session`.
+    ///
+    /// Global admins (and `METRICS` callers when `include_global` is `true`) see all
+    /// degraded databases; ordinary tenant callers only see databases they can access.
+    pub fn degraded_databases_for_session(
+        &self,
+        session: &Session,
+        include_global: bool,
+    ) -> Result<Vec<String>, HpqlError> {
+        let degraded = self.storage.degraded_databases();
+        if degraded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cat = self
+            .catalog
+            .read()
+            .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+        let Some(user) = session.user(&cat)? else {
+            return Ok(degraded.into_iter().map(|(db, _)| db).collect());
+        };
+        let can_see_all = user.is_global_admin()
+            || (include_global
+                && Self::authorize_table_privilege(user, "*", "*", Privilege::Metrics).is_ok());
+        Ok(degraded
+            .into_iter()
+            .filter_map(|(db, _)| (can_see_all || user.sees_database(&db)).then_some(db))
+            .collect())
     }
 
     /// Reloads catalog metadata and clears cached table definitions after an external
@@ -1876,10 +1908,79 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn authorize_expr(
+        &self,
+        session: &Session,
+        table: &str,
+        expr: &Expr,
+    ) -> Result<(), HpqlError> {
+        if let Some(identity) = &session.identity {
+            if let Some(pending) = session.pending_catalog() {
+                Access {
+                    catalog: pending,
+                    user: identity.current(pending)?,
+                    db: &session.database,
+                }
+                .expr(table, expr)?;
+                return Ok(());
+            }
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            Access {
+                catalog: &cat,
+                user: identity.current(&cat)?,
+                db: &session.database,
+            }
+            .expr(table, expr)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_session_table_privilege(
+        &self,
+        session: &Session,
+        db: &str,
+        table: &str,
+        needed: Privilege,
+    ) -> Result<(), HpqlError> {
+        if let Some(identity) = &session.identity {
+            if let Some(pending) = session.pending_catalog() {
+                let user = identity.current(pending)?;
+                return Self::authorize_table_privilege(user, db, table, needed);
+            }
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let user = identity.current(&cat)?;
+            return Self::authorize_table_privilege(user, db, table, needed);
+        }
+        Ok(())
+    }
+
+    fn authorize_session_db_access(&self, session: &Session, db: &str) -> Result<(), HpqlError> {
+        if let Some(identity) = &session.identity {
+            if let Some(pending) = session.pending_catalog() {
+                let user = identity.current(pending)?;
+                return Self::authorize_db_access(user, db);
+            }
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let user = identity.current(&cat)?;
+            return Self::authorize_db_access(user, db);
+        }
+        Ok(())
+    }
+
     /// Clears all rows, secondary index entries, and full-text postings for `table`
     /// (used by `SQLite` FTS5 `'delete-all'` commands). Works both inside and outside transactions.
     pub fn fts_delete_all(&self, session: &mut Session, table: &str) -> Result<(), HpqlError> {
         let db = session.database.clone();
+        self.authorize_session_table_privilege(session, &db, table, Privilege::Write)?;
         let tbl = self.session_table(session, &db, table)?;
         if session.in_transaction() {
             let mut ops = Vec::new();
@@ -1912,6 +2013,8 @@ impl Engine {
     /// (used by `SQLite` FTS5 `'rebuild'` commands). Works both inside and outside transactions.
     pub fn fts_rebuild(&self, session: &mut Session, table: &str) -> Result<(), HpqlError> {
         let db = session.database.clone();
+        self.authorize_session_table_privilege(session, &db, table, Privilege::Read)?;
+        self.authorize_session_table_privilege(session, &db, table, Privilege::Write)?;
         let tbl = self.session_table(session, &db, table)?;
         if tbl.fulltext_indexes.is_empty() {
             return Ok(());
@@ -2686,7 +2789,7 @@ impl Engine {
                 _ => None,
             };
             if let Some((table, filter)) = target {
-                let tbl = self.get_table(&session.database, table)?;
+                let tbl = self.session_table(session, &session.database, table)?;
                 let preds = collect_eq_predicates(filter, table, None, None, params);
                 let pk_cols = Self::pk_cols(&tbl)?;
                 if pk_cols.len() == 1 {
@@ -3260,6 +3363,12 @@ impl Engine {
     /// Validates that a table definition is well-formed.
     pub fn validate_table(table: &TableDef) -> Result<(), HpqlError> {
         Self::validate_storage_name(&table.name)?;
+        if sys_tables::is_reserved_virtual_table_name(&table.name) {
+            return Err(HpqlError::InvalidIdentifier(format!(
+                "table name `{}` is reserved for virtual system tables",
+                table.name
+            )));
+        }
         if table.columns.is_empty() {
             return Err(HpqlError::Storage(format!(
                 "table `{}` must define at least one column",
@@ -3933,6 +4042,23 @@ impl Engine {
         }
     }
 
+    fn missing_table_error(
+        db: &str,
+        table: &str,
+        db_meta: &DatabaseMeta,
+        caller: Option<&UserRecord>,
+    ) -> HpqlError {
+        let hint = hpql_core::suggest::format_did_you_mean(
+            table,
+            db_meta
+                .tables
+                .keys()
+                .filter(|t| caller.is_none_or(|u| u.sees_table(db, t)))
+                .map(String::as_str),
+        );
+        HpqlError::Storage(format!("table `{db}.{table}` does not exist{hint}"))
+    }
+
     pub(super) fn session_table(
         &self,
         session: &Session,
@@ -3940,20 +4066,57 @@ impl Engine {
         table: &str,
     ) -> Result<Arc<TableDef>, HpqlError> {
         if let Some(pending) = session.pending_catalog() {
+            let caller = session.user(pending)?;
             let db_meta = pending
                 .databases
                 .get(db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
-            let tbl = db_meta.tables.get(table).cloned().ok_or_else(|| {
-                let hint = hpql_core::suggest::format_did_you_mean(
-                    table,
-                    db_meta.tables.keys().map(String::as_str),
-                );
-                HpqlError::Storage(format!("table `{db}.{table}` does not exist{hint}"))
-            })?;
+            let tbl = db_meta
+                .tables
+                .get(table)
+                .cloned()
+                .ok_or_else(|| Self::missing_table_error(db, table, db_meta, caller))?;
             return Ok(Arc::new(tbl));
         }
-        self.get_table(db, table)
+        if !session.is_authenticated() {
+            return self.get_table(db, table);
+        }
+        let seq_before = self.quiescent_seq()?;
+        if let Ok(cache) = self.table_cache.read()
+            && let Some((cached_seq, def)) = cache.get(db).and_then(|tables| tables.get(table))
+            && *cached_seq == seq_before
+        {
+            return Ok(Arc::clone(def));
+        }
+        let (seq, def) = {
+            let cat = self
+                .catalog
+                .read()
+                .map_err(|_| HpqlError::Storage("catalog lock poisoned".to_owned()))?;
+            let caller = session.user(&cat)?;
+            let db_meta = cat
+                .databases
+                .get(db)
+                .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
+            let tbl = db_meta
+                .tables
+                .get(table)
+                .cloned()
+                .ok_or_else(|| Self::missing_table_error(db, table, db_meta, caller))?;
+            let seq = self.schema_commit_seq.load(Ordering::Acquire);
+            (seq, Arc::new(tbl))
+        };
+        if seq & 1 == 0
+            && self.schema_commit_seq.load(Ordering::Acquire) == seq
+            && let Ok(mut cache) = self.table_cache.write()
+            && self.schema_commit_seq.load(Ordering::Acquire) == seq
+        {
+            cache
+                .entry(db.into())
+                .or_default()
+                .insert(table.into(), (seq, Arc::clone(&def)));
+        }
+        Ok(def)
     }
 
     fn get_table_in_cat(
@@ -4028,6 +4191,25 @@ impl Engine {
         db: &str,
         table: &str,
     ) -> Option<Vec<String>> {
+        if let Some(s) = session
+            && s.is_authenticated()
+        {
+            let visible = if let Some(pcat) = s.pending_catalog() {
+                s.user(pcat)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.sees_table(db, table))
+            } else {
+                let cat = self.catalog.read().ok()?;
+                s.user(&cat)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.sees_table(db, table))
+            };
+            if !visible {
+                return None;
+            }
+        }
         if let Some(pcat) = session.and_then(Session::pending_catalog) {
             let tbl = pcat.databases.get(db)?.tables.get(table)?;
             return Some(
@@ -4893,6 +5075,15 @@ impl Engine {
             .filter(|u| u.username == username && u.host == host)
             .ok_or_else(|| HpqlError::Storage(format!("user `{key}` does not exist")))?;
         if grant {
+            if (database != "*" || table != "*")
+                && parsed
+                    .iter()
+                    .any(|p| matches!(p, Privilege::Admin | Privilege::Metrics))
+            {
+                return Err(HpqlError::PermissionDenied(
+                    "ADMIN and METRICS privileges can only be granted on `*.*`".into(),
+                ));
+            }
             for privilege in parsed {
                 let rec = GrantRecord {
                     privilege,
@@ -5032,6 +5223,11 @@ impl Engine {
         new_name: &str,
     ) -> Result<QueryResult, HpqlError> {
         Self::validate_storage_name(new_name)?;
+        if sys_tables::is_reserved_virtual_table_name(new_name) {
+            return Err(HpqlError::InvalidIdentifier(format!(
+                "table name `{new_name}` is reserved for virtual system tables"
+            )));
+        }
         if old_name == new_name {
             return Ok(QueryResult::Message(format!(
                 "RENAMED TABLE `{old_name}` TO `{new_name}`"
@@ -5145,7 +5341,7 @@ impl Engine {
             )));
         }
 
-        let old_tbl = (*self.get_table(&db_name, old_name)?).clone();
+        let old_tbl = (*self.session_table(session, &db_name, old_name)?).clone();
         for attempt in 0..8u64 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
@@ -5372,7 +5568,10 @@ impl Engine {
                 if tbl.columns.len() == before {
                     let hint = hpql_core::suggest::format_did_you_mean(
                         col_name,
-                        tbl.columns.iter().map(|c| c.name.as_str()),
+                        tbl.columns
+                            .iter()
+                            .filter(|c| !c.hidden)
+                            .map(|c| c.name.as_str()),
                     );
                     return Err(HpqlError::Storage(format!(
                         "column `{col_name}` does not exist on `{table_name}`{hint}"
@@ -5407,7 +5606,10 @@ impl Engine {
                 }
                 let col_hint = hpql_core::suggest::format_did_you_mean(
                     old_col,
-                    tbl.columns.iter().map(|c| c.name.as_str()),
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
                 );
                 let is_comp = tbl.is_composite_pk();
                 let col = tbl
@@ -5494,6 +5696,7 @@ impl Engine {
         dropped_cols: &BTreeSet<String>,
     ) -> Result<(), HpqlError> {
         let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
         let db_meta = cat
             .databases
             .get(db)
@@ -5509,9 +5712,14 @@ impl Engine {
                         fk.target_table == table_name && fk.target_column == *dropped
                     })
                 }) {
+                    if caller.is_none_or(|u| u.sees_table(db, &other_tbl.name)) {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot drop column `{table_name}.{dropped}`: referenced by foreign key `{}.{}`",
+                            other_tbl.name, ref_col.name
+                        )));
+                    }
                     return Err(HpqlError::Storage(format!(
-                        "cannot drop column `{table_name}.{dropped}`: referenced by foreign key `{}.{}`",
-                        other_tbl.name, ref_col.name
+                        "cannot drop column `{table_name}.{dropped}`: referenced by a foreign key on another table"
                     )));
                 }
             }
@@ -5986,6 +6194,11 @@ impl Engine {
         if session.in_transaction() {
             let db_name = session.database.clone();
             let mut next = self.session_catalog_snapshot(session)?;
+            let caller_sees = |tbl_name: &str| -> Result<bool, HpqlError> {
+                Ok(session
+                    .user(&next)?
+                    .is_none_or(|u| u.sees_table(&db_name, tbl_name)))
+            };
             let db = next.databases.get(&db_name).ok_or_else(|| {
                 HpqlError::Storage(format!("database `{db_name}` does not exist"))
             })?;
@@ -6006,9 +6219,14 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|fk| fk.target_table == name)
                 }) {
+                    if caller_sees(&other_tbl.name)? {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
+                            other_tbl.name, ref_col.name
+                        )));
+                    }
                     return Err(HpqlError::Storage(format!(
-                        "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
-                        other_tbl.name, ref_col.name
+                        "cannot drop table `{name}`: referenced by a foreign key on another table"
                     )));
                 }
             }
@@ -6046,6 +6264,7 @@ impl Engine {
                 .catalog
                 .read()
                 .map_err(|_| HpqlError::Storage("catalog lock poisoned".into()))?;
+            let caller = session.user(&cat)?;
             let db = cat.databases.get(&session.database).ok_or_else(|| {
                 HpqlError::Storage(format!("database `{}` does not exist", session.database))
             })?;
@@ -6066,9 +6285,14 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|fk| fk.target_table == name)
                 }) {
+                    if caller.is_none_or(|u| u.sees_table(&session.database, &other_tbl.name)) {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
+                            other_tbl.name, ref_col.name
+                        )));
+                    }
                     return Err(HpqlError::Storage(format!(
-                        "cannot drop table `{name}`: referenced by foreign key `{}.{}`",
-                        other_tbl.name, ref_col.name
+                        "cannot drop table `{name}`: referenced by a foreign key on another table"
                     )));
                 }
             }
@@ -7178,10 +7402,16 @@ impl Engine {
                             || first.table_func.is_some()
                         {
                             lines.push(format!("BRANCH 0: MATERIALIZED {}", first.table));
-                        } else if let Ok(QueryResult::Explain(sub)) =
-                            self.exec_explain(session, &Statement::Get(Box::new(first)), params)
-                        {
-                            lines.push(format!("BRANCH 0: {sub}"));
+                        } else {
+                            match self.exec_explain(session, &Statement::Get(Box::new(first)), params) {
+                                Ok(QueryResult::Explain(sub)) => {
+                                    lines.push(format!("BRANCH 0: {sub}"));
+                                }
+                                Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                                    return Err(e);
+                                }
+                                Ok(_) | Err(_) => {}
+                            }
                         }
                         for (i, b) in q.set_ops.iter().enumerate() {
                             let op = match b.op {
@@ -7199,12 +7429,20 @@ impl Engine {
                                     i + 1,
                                     b.query.table
                                 ));
-                            } else if let Ok(QueryResult::Explain(sub)) = self.exec_explain(
-                                session,
-                                &Statement::Get(Box::new(b.query.clone())),
-                                params,
-                            ) {
-                                lines.push(format!("{op} BRANCH {}: {sub}", i + 1));
+                            } else {
+                                match self.exec_explain(
+                                    session,
+                                    &Statement::Get(Box::new(b.query.clone())),
+                                    params,
+                                ) {
+                                    Ok(QueryResult::Explain(sub)) => {
+                                        lines.push(format!("{op} BRANCH {}: {sub}", i + 1));
+                                    }
+                                    Err(
+                                        e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed),
+                                    ) => return Err(e),
+                                    Ok(_) | Err(_) => {}
+                                }
                             }
                         }
                     } else if q.derived.is_some() {
@@ -7218,7 +7456,7 @@ impl Engine {
                         base.ctes.clear();
                         base.with_recursive = false;
                         let local_ctes = if base.filter.as_ref().is_some_and(expr_has_subquery) {
-                            self.eval_ctes_for_query(
+                            match self.eval_ctes_for_query(
                                 session,
                                 q.with_recursive,
                                 &q.ctes,
@@ -7227,24 +7465,31 @@ impl Engine {
                                 params,
                                 base.allow_scan,
                                 &CteEnv::new(),
-                            )
-                            .unwrap_or_default()
+                            ) {
+                                Ok(env) => env,
+                                Err(
+                                    e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed),
+                                ) => return Err(e),
+                                Err(_) => CteEnv::new(),
+                            }
                         } else {
                             CteEnv::new()
                         };
-                        if let Ok(QueryResult::Explain(sub)) =
-                            self.exec_explain_get(session, &base, params, &local_ctes)
-                        {
-                            lines.push(sub);
+                        match self.exec_explain_get(session, &base, params, &local_ctes) {
+                            Ok(QueryResult::Explain(sub)) => lines.push(sub),
+                            Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                                return Err(e);
+                            }
+                            Ok(_) | Err(_) => {}
                         }
                     }
                     return Ok(QueryResult::Explain(lines.join(" | ")));
                 }
                 self.exec_explain_get(session, q, params, &CteEnv::new())
             }
-            Statement::CreateUser { .. } | Statement::Explain(_) => {
-                Ok(QueryResult::Explain("DIRECT_EXEC".into()))
-            }
+            Statement::CreateUser { .. }
+            | Statement::AlterUser { .. }
+            | Statement::Explain(_) => Ok(QueryResult::Explain("DIRECT_EXEC".into())),
             _ => Ok(QueryResult::Explain(format!("DIRECT_EXEC {stmt:?}"))),
         }
     }
@@ -7374,7 +7619,7 @@ impl Engine {
         }
         for j in &q_ref.joins {
             charge(64, 1)?;
-            lines.push(self.explain_join(session, q_ref, &tbl, j, params_ref)?);
+            lines.push(self.explain_join(session, q_ref, &tbl, j, params_ref, ctes)?);
         }
         if let Ok(Some(driver)) =
             self.try_find_unique_rhs_inner_join(session, &tbl, q_ref, &plan, None, params_ref, ctes)
@@ -8668,10 +8913,19 @@ impl Engine {
         table_name: &str,
         rows: Vec<Vec<Value>>,
     ) -> Result<usize, HpqlError> {
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            table_name,
+            Privilege::Write,
+        )?;
         if rows.is_empty() {
             return Ok(0);
         }
         if session.tx.is_none() {
+            if session.is_authenticated() {
+                let _ = self.session_table(session, &session.database, table_name)?;
+            }
             return self.bulk_insert_positional(&session.database, table_name, rows);
         }
         if session.writer()?.failed {
@@ -9472,9 +9726,13 @@ impl Engine {
             let user = session.user(&cat)?.ok_or(HpqlError::AuthFailed)?;
             Self::authorize_table_privilege(user, &session.database, table, Privilege::Write)?;
         }
+        if !rows.is_empty() {
+            let _ = self.session_table(session, &session.database, table)?;
+        }
         self.insert_chunk(&session.database, table, rows, generation, true)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn insert_chunk(
         &self,
         db: &str,
@@ -9532,7 +9790,10 @@ impl Engine {
             if let Some((unknown, _)) = incoming.into_iter().next() {
                 let hint = hpql_core::suggest::format_did_you_mean(
                     &unknown,
-                    tbl.columns.iter().map(|c| c.name.as_str()),
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
                 );
                 return Err(HpqlError::Storage(format!(
                     "unknown column `{unknown}` on table `{table_name}`{hint}"
@@ -10182,7 +10443,10 @@ impl Engine {
         if let Some((unknown, _)) = incoming.into_iter().next() {
             let hint = hpql_core::suggest::format_did_you_mean(
                 &unknown,
-                tbl.columns.iter().map(|c| c.name.as_str()),
+                tbl.columns
+                    .iter()
+                    .filter(|c| !c.hidden)
+                    .map(|c| c.name.as_str()),
             );
             return Err(HpqlError::Storage(format!(
                 "unknown column `{unknown}` on table `{}`{hint}",
@@ -15994,7 +16258,10 @@ impl Engine {
                 .ok_or_else(|| {
                     let hint = hpql_core::suggest::format_did_you_mean(
                         col_name,
-                        tbl.columns.iter().map(|c| c.name.as_str()),
+                        tbl.columns
+                            .iter()
+                            .filter(|c| !c.hidden)
+                            .map(|c| c.name.as_str()),
                     );
                     HpqlError::Storage(format!("unknown column `{col_name}`{hint}"))
                 })?;
@@ -16450,6 +16717,8 @@ impl Engine {
         set_cols: &[&str],
         updates: Vec<(Value, Vec<Value>)>,
     ) -> Result<usize, HpqlError> {
+        self.authorize_session_table_privilege(session, &session.database, table, Privilege::Write)?;
+        self.authorize_session_table_privilege(session, &session.database, table, Privilege::Read)?;
         if set_cols.is_empty() || updates.is_empty() {
             return Ok(0);
         }
@@ -17730,6 +17999,9 @@ impl Engine {
         key: &str,
         session: Option<&Session>,
     ) -> Result<i64, HpqlError> {
+        if let Some(s) = session {
+            self.authorize_session_db_access(s, db)?;
+        }
         let cat = match session {
             Some(s) => self.session_catalog_snapshot(s)?,
             None => self.catalog_snapshot()?,
@@ -17753,6 +18025,9 @@ impl Engine {
         val: i64,
         session: Option<&mut Session>,
     ) -> Result<(), HpqlError> {
+        if let Some(s) = session.as_deref() {
+            self.authorize_session_table_privilege(s, db, "*", Privilege::Ddl)?;
+        }
         if let Some(sess) = session
             && sess.in_transaction()
         {
@@ -18755,7 +19030,19 @@ fn is_session_meta_stmt(stmt: &Statement) -> bool {
 }
 
 /// Returns true if a statement (including any nested subquery) uses `FOR UPDATE`.
+#[allow(clippy::too_many_lines)]
 pub fn statement_has_for_update(stmt: &Statement) -> bool {
+    fn items_have_for_update(items: &[SelectItem]) -> bool {
+        items.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => expr_has_for_update(expr),
+            SelectItem::Nested(n) => {
+                n.filter.as_ref().is_some_and(expr_has_for_update)
+                    || n.order_by.iter().any(|o| expr_has_for_update(&o.expr))
+                    || items_have_for_update(&n.items)
+            }
+            SelectItem::Star | SelectItem::TableStar(_) => false,
+        })
+    }
     fn query_has_for_update(q: &GetQuery) -> bool {
         if q.for_update
             || q.derived
@@ -18781,17 +19068,30 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
         if q.filter.as_ref().is_some_and(expr_has_for_update)
             || q.having.as_ref().is_some_and(expr_has_for_update)
             || q.group_by.iter().any(expr_has_for_update)
+            || q.near
+                .as_ref()
+                .is_some_and(|n| expr_has_for_update(&n.query_vec))
+            || q.order_by.iter().any(|o| expr_has_for_update(&o.expr))
+            || q.set_order_by.iter().any(|o| expr_has_for_update(&o.expr))
+            || q.limit_expr.as_ref().is_some_and(expr_has_for_update)
+            || q.offset_expr.as_ref().is_some_and(expr_has_for_update)
+            || q.set_limit_expr.as_ref().is_some_and(expr_has_for_update)
+            || q.set_offset_expr.as_ref().is_some_and(expr_has_for_update)
         {
             return true;
         }
-        q.select.iter().any(|item| match item {
-            SelectItem::Expr { expr, .. } => expr_has_for_update(expr),
-            SelectItem::Nested(n) => n.filter.as_ref().is_some_and(expr_has_for_update),
-            _ => false,
-        })
+        items_have_for_update(&q.select)
     }
     fn expr_has_for_update(expr: &Expr) -> bool {
         match expr {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::VecLit(_)
+            | Expr::Param(_)
+            | Expr::Col(_) => false,
             Expr::ScalarSubquery(sub) | Expr::ExistsSubquery { subquery: sub, .. } => {
                 query_has_for_update(sub)
             }
@@ -18801,7 +19101,9 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
             Expr::Binary { left, right, .. } => {
                 expr_has_for_update(left) || expr_has_for_update(right)
             }
-            Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_has_for_update(inner),
+            Expr::Not(inner)
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => expr_has_for_update(inner),
             Expr::InList { expr, list, .. } => {
                 expr_has_for_update(expr) || list.iter().any(expr_has_for_update)
             }
@@ -18814,30 +19116,53 @@ pub fn statement_has_for_update(stmt: &Statement) -> bool {
                     .any(|(c, r)| expr_has_for_update(c) || expr_has_for_update(r))
                     || else_expr.as_deref().is_some_and(expr_has_for_update)
             }
+            Expr::Window { func, over } => {
+                expr_has_for_update(func)
+                    || over.partition_by.iter().any(expr_has_for_update)
+                    || over.order_by.iter().any(|o| expr_has_for_update(&o.expr))
+            }
             Expr::GroupConcat(group) => group.expressions().any(expr_has_for_update),
             Expr::FilteredAgg { agg, filter } => {
                 expr_has_for_update(agg) || expr_has_for_update(filter)
             }
             Expr::FuncCall { args, .. } => args.iter().any(expr_has_for_update),
             Expr::Exists { filter, .. } => filter.as_deref().is_some_and(expr_has_for_update),
-            _ => false,
+            // Fail closed on any future expression variant.
+            _ => true,
         }
     }
     match stmt {
         Statement::Get(q) | Statement::Analyze(q) => query_has_for_update(q),
         Statement::Update(q) => {
-            expr_has_for_update(&q.filter)
+            q.ctes.iter().any(|c| query_has_for_update(&c.query))
+                || expr_has_for_update(&q.filter)
                 || q.assignments.iter().any(|(_, e)| expr_has_for_update(e))
+                || items_have_for_update(&q.returning)
         }
-        Statement::Delete(q) => expr_has_for_update(&q.filter),
+        Statement::Delete(q) => {
+            q.ctes.iter().any(|c| query_has_for_update(&c.query))
+                || expr_has_for_update(&q.filter)
+                || items_have_for_update(&q.returning)
+        }
         Statement::Put(q) => {
-            q.source
-                .as_ref()
-                .is_some_and(|(_, source)| query_has_for_update(source))
+            q.ctes.iter().any(|c| query_has_for_update(&c.query))
+                || q.source
+                    .as_ref()
+                    .is_some_and(|(_, source)| query_has_for_update(source))
                 || q.rows
                     .iter()
                     .flat_map(|r| r.iter())
                     .any(|(_, e)| expr_has_for_update(e))
+                || q.on_conflict.as_ref().is_some_and(|oc| {
+                    oc.target_where.as_ref().is_some_and(expr_has_for_update)
+                        || oc.filter.as_ref().is_some_and(expr_has_for_update)
+                        || matches!(
+                            &oc.action,
+                            ConflictAction::Update(ups)
+                                if ups.iter().any(|(_, e)| expr_has_for_update(e))
+                        )
+                })
+                || items_have_for_update(&q.returning)
         }
         _ => false,
     }
@@ -20846,7 +21171,10 @@ pub(crate) fn validate_deterministic_row_expr(
                 .ok_or_else(|| {
                     let hint = hpql_core::suggest::format_did_you_mean(
                         &col.name,
-                        tbl.columns.iter().map(|c| c.name.as_str()),
+                        tbl.columns
+                            .iter()
+                            .filter(|c| !c.hidden)
+                            .map(|c| c.name.as_str()),
                     );
                     HpqlError::Storage(format!(
                         "{context} references unknown column `{}` on `{}`{hint}",
@@ -23891,12 +24219,19 @@ impl Engine {
                         param_seq,
                     ));
                 }
-                let Ok(QueryResult::Rows {
+                let QueryResult::Rows {
                     columns,
                     rows: sub_rows,
                     ..
-                }) = self
-                    .exec_get_with_context(session, subquery, None, params, allow_scan, ctes, None)
+                } = (match self.exec_get_with_context(
+                    session, subquery, None, params, allow_scan, ctes, None,
+                ) {
+                    Ok(res) => res,
+                    Err(e @ (HpqlError::PermissionDenied(_) | HpqlError::AuthFailed)) => {
+                        return Err(e);
+                    }
+                    Err(_) => return Ok(expr.clone()),
+                })
                 else {
                     return Ok(expr.clone());
                 };

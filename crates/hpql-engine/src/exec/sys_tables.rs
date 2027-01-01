@@ -55,6 +55,18 @@ pub(crate) fn is_catalog_scoped(name: &str) -> bool {
         || name.eq_ignore_ascii_case("_hpql_indexes")
 }
 
+/// Returns `true` for session-local virtual tables visible to any authenticated caller.
+#[inline]
+pub(crate) fn is_session_scoped(name: &str) -> bool {
+    name.eq_ignore_ascii_case("_hpql_budget")
+}
+
+/// Returns `true` if `name` uses the reserved `_hpql_*` virtual system table namespace.
+#[inline]
+pub(crate) fn is_reserved_virtual_table_name(name: &str) -> bool {
+    name.len() >= 6 && name.as_bytes()[..6].eq_ignore_ascii_case(b"_hpql_")
+}
+
 /// Returns the static column names for a virtual system table (for join schema planning).
 pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
     let cols: &[&str] = if name.eq_ignore_ascii_case("_hpql_tables") {
@@ -151,11 +163,13 @@ impl Engine {
         } else if name.eq_ignore_ascii_case("_hpql_budget") {
             Self::build_sys_budget(session)
         } else if name.eq_ignore_ascii_case("_hpql_metrics") {
-            self.build_sys_metrics()
+            self.build_sys_metrics(session)?
         } else if name.eq_ignore_ascii_case("_hpql_live_subscriptions") {
-            self.build_sys_live_subscriptions()
+            self.build_sys_live_subscriptions(session)?
         } else {
-            return Ok(None);
+            return Err(HpqlError::PermissionDenied(format!(
+                "unsupported virtual system table `{name}`"
+            )));
         };
         Ok(Some(cte))
     }
@@ -165,6 +179,9 @@ impl Engine {
         let cat = self.session_catalog_snapshot(session)?;
         let caller = session.user(&cat)?;
         let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
         let mut rows = Vec::new();
         if let Some(db_meta) = cat.databases.get(db) {
             for tbl in db_meta.tables.values() {
@@ -197,6 +214,9 @@ impl Engine {
         let cat = self.session_catalog_snapshot(session)?;
         let caller = session.user(&cat)?;
         let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
         let mut rows = Vec::new();
         if let Some(db_meta) = cat.databases.get(db) {
             for tbl in db_meta.tables.values() {
@@ -232,6 +252,9 @@ impl Engine {
         let cat = self.session_catalog_snapshot(session)?;
         let caller = session.user(&cat)?;
         let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
         let mut rows = Vec::new();
         if let Some(db_meta) = cat.databases.get(db) {
             for tbl in db_meta.tables.values() {
@@ -330,7 +353,17 @@ impl Engine {
         MaterializedCte::new(cols, rows)
     }
 
-    fn build_sys_metrics(&self) -> MaterializedCte {
+    fn build_sys_metrics(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
+        let cat = self.session_catalog_snapshot(session)?;
+        if let Some(user) = session.user(&cat)?
+            && Self::authorize_table_privilege(user, "*", "*", super::Privilege::Metrics).is_err()
+            && Self::authorize_table_privilege(user, "*", "*", super::Privilege::Admin).is_err()
+        {
+            return Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks Metrics or Admin privilege for virtual table `_hpql_metrics`",
+                user.username, user.host
+            )));
+        }
         let cols = virtual_system_columns("_hpql_metrics").expect("sys columns");
         let obs = self.observer();
         let snap = obs.snapshot().unwrap_or_default();
@@ -386,15 +419,37 @@ impl Engine {
                 values: vec![Value::Str(k.to_owned()), Value::I64(v)],
             })
             .collect();
-        MaterializedCte::new(cols, rows)
+        Ok(MaterializedCte::new(cols, rows))
     }
 
-    fn build_sys_live_subscriptions(&self) -> MaterializedCte {
+    fn build_sys_live_subscriptions(
+        &self,
+        session: &Session,
+    ) -> Result<MaterializedCte, HpqlError> {
+        let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
+        if let Some(user) = caller
+            && Self::authorize_table_privilege(user, "*", "*", super::Privilege::Metrics).is_err()
+            && Self::authorize_table_privilege(user, "*", "*", super::Privilege::Admin).is_err()
+        {
+            return Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks Metrics or Admin privilege for virtual table `_hpql_live_subscriptions`",
+                user.username, user.host
+            )));
+        }
         let cols = virtual_system_columns("_hpql_live_subscriptions").expect("sys columns");
         let rows = self
             .live_hub
             .subscriptions_info()
             .into_iter()
+            .filter(|info| match caller {
+                None => true,
+                Some(user) if user.is_global_admin() => true,
+                Some(user) => {
+                    info.database == session.database
+                        && user.sees_table(&info.database, &info.table)
+                }
+            })
             .map(|info| Row {
                 values: vec![
                     Value::I64(u64_to_i64(info.subscription_id)),
@@ -405,7 +460,7 @@ impl Engine {
                 ],
             })
             .collect();
-        MaterializedCte::new(cols, rows)
+        Ok(MaterializedCte::new(cols, rows))
     }
 }
 

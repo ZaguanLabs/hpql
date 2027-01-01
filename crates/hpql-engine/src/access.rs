@@ -128,24 +128,37 @@ impl UserRecord {
         )))
     }
 
+    pub(crate) fn is_global_admin(&self) -> bool {
+        self.grants.iter().any(|g| {
+            g.database == "*"
+                && g.table == "*"
+                && matches!(g.privilege, Privilege::All | Privilege::Admin)
+        })
+    }
+
     pub(crate) fn allows_native_login(&self) -> bool {
-        self.mysql_native_hash.is_some()
-            && !self.grants.iter().any(|g| {
-                g.database == "*"
-                    && g.table == "*"
-                    && matches!(g.privilege, Privilege::All | Privilege::Admin)
-            })
+        self.mysql_native_hash.is_some() && !self.is_global_admin()
+    }
+
+    fn grant_confers_catalog_visibility(grant: &GrantRecord) -> bool {
+        match grant.privilege {
+            Privilege::All | Privilege::Read | Privilege::Write | Privilege::Ddl => true,
+            Privilege::Admin => grant.database == "*" && grant.table == "*",
+            Privilege::Metrics => false,
+        }
     }
 
     pub(crate) fn sees_database(&self, db: &str) -> bool {
-        self.grants
-            .iter()
-            .any(|g| g.database == "*" || g.database == db)
+        self.grants.iter().any(|g| {
+            Self::grant_confers_catalog_visibility(g) && (g.database == "*" || g.database == db)
+        })
     }
 
     pub(crate) fn sees_table(&self, db: &str, table: &str) -> bool {
         self.grants.iter().any(|g| {
-            (g.database == "*" || g.database == db) && (g.table == "*" || g.table == table)
+            Self::grant_confers_catalog_visibility(g)
+                && (g.database == "*" || g.database == db)
+                && (g.table == "*" || g.table == table)
         })
     }
 }
@@ -207,18 +220,8 @@ impl Access<'_> {
                 Ok(())
             }
             Statement::DropTable { name, .. } => self.require(name, Ddl),
-            Statement::CreateTrigger { trigger, .. } => self.require(&trigger.table, Ddl),
-            Statement::DropTrigger { name, .. } => {
-                if let Some(tbl) = self.catalog.databases.get(self.db).and_then(|db| {
-                    db.tables
-                        .values()
-                        .find(|t| t.triggers.iter().any(|tr| tr.name == *name))
-                }) {
-                    self.require(&tbl.name, Ddl)
-                } else {
-                    self.require("*", Ddl)
-                }
-            }
+            Statement::CreateTrigger { trigger, .. } => self.create_trigger(trigger),
+            Statement::DropTrigger { name, .. } => self.drop_trigger(name),
             Statement::Explain(inner) => self.check(inner),
             Statement::UseDatabase { name } => Engine::authorize_db_access(self.user, name),
             Statement::ShowColumns { table } | Statement::ShowIndexes { table } => {
@@ -262,19 +265,53 @@ impl Access<'_> {
         }
     }
 
+    fn drop_trigger(&self, name: &str) -> Result<(), HpqlError> {
+        if let Some(tbl) = self.catalog.databases.get(self.db).and_then(|db| {
+            db.tables
+                .values()
+                .find(|t| t.triggers.iter().any(|tr| tr.name == *name))
+        }) && self.user.sees_table(self.db, &tbl.name)
+        {
+            return self.require(&tbl.name, Privilege::Ddl);
+        }
+        self.require("*", Privilege::Ddl)
+    }
+
+    fn create_trigger(&self, trigger: &hpql_core::TriggerDef) -> Result<(), HpqlError> {
+        self.require(&trigger.table, Privilege::Ddl)?;
+        if let Some(when_sql) = &trigger.when_expr {
+            let expr = hpql_lang::parse_expr(when_sql)?;
+            self.expr(&trigger.table, &expr)?;
+        }
+        for body_sql in &trigger.body_statements {
+            let body_stmt = hpql_lang::parse_statement(body_sql)?;
+            self.check(&body_stmt)?;
+        }
+        Ok(())
+    }
+
+    fn authorize_cte_list(
+        &self,
+        with_recursive: bool,
+        cte_defs: &[hpql_lang::ast::CteDef],
+        ctes: &mut std::collections::HashSet<String>,
+    ) -> Result<(), HpqlError> {
+        for cte in cte_defs {
+            let recursive_self =
+                (with_recursive && !cte.query.set_ops.is_empty()).then_some(cte.name.as_str());
+            self.get_with_ctes_inner(&cte.query, ctes, recursive_self)?;
+            ctes.insert(cte.name.clone());
+        }
+        Ok(())
+    }
+
     fn authorize_dml_ctes(
         &self,
         with_recursive: bool,
         cte_defs: &[hpql_lang::ast::CteDef],
     ) -> Result<std::collections::HashSet<String>, HpqlError> {
         let mut ctes = std::collections::HashSet::new();
-        for cte in cte_defs {
-            if with_recursive {
-                ctes.insert(cte.name.clone());
-            }
-            self.get_with_ctes(&cte.query, &mut ctes)?;
-            ctes.insert(cte.name.clone());
-        }
+        self.authorize_cte_list(with_recursive, cte_defs, &mut ctes)?;
         Ok(ctes)
     }
 
@@ -363,7 +400,14 @@ impl Access<'_> {
                         && fk.target_column == parent_col
                         && matches!(fk.on_update, FkAction::Cascade | FkAction::SetNull)
                     {
-                        self.require(&child.name, Privilege::Write)?;
+                        if let Err(err) = self.require(&child.name, Privilege::Write) {
+                            if self.user.sees_table(self.db, &child.name) {
+                                return Err(err);
+                            }
+                            return Err(HpqlError::PermissionDenied(
+                                "insufficient privilege for foreign key cascade target".into(),
+                            ));
+                        }
                         pending.push((&child.name, &col.name));
                     }
                 }
@@ -411,7 +455,14 @@ impl Access<'_> {
                         && fk.target_table == parent
                         && matches!(fk.on_delete, FkAction::Cascade | FkAction::SetNull)
                     {
-                        self.require(&child.name, Privilege::Write)?;
+                        if let Err(err) = self.require(&child.name, Privilege::Write) {
+                            if self.user.sees_table(self.db, &child.name) {
+                                return Err(err);
+                            }
+                            return Err(HpqlError::PermissionDenied(
+                                "insufficient privilege for foreign key cascade target".into(),
+                            ));
+                        }
                         if fk.on_delete == FkAction::Cascade {
                             pending.push(&child.name);
                         }
@@ -442,8 +493,13 @@ impl Access<'_> {
         if crate::exec::sys_tables::is_catalog_scoped(table) {
             return Engine::authorize_db_access(self.user, self.db);
         }
-        // Session-local tables such as `_hpql_budget` are visible to any authenticated caller.
-        Ok(())
+        if crate::exec::sys_tables::is_session_scoped(table) {
+            return Ok(());
+        }
+        Err(HpqlError::PermissionDenied(format!(
+            "user `{}@{}` lacks privilege for virtual table `{table}`",
+            self.user.username, self.user.host
+        )))
     }
 
     fn get_with_ctes(
@@ -451,27 +507,31 @@ impl Access<'_> {
         q: &GetQuery,
         ctes: &mut std::collections::HashSet<String>,
     ) -> Result<(), HpqlError> {
+        self.get_with_ctes_inner(q, ctes, None)
+    }
+
+    fn get_with_ctes_inner(
+        &self,
+        q: &GetQuery,
+        ctes: &mut std::collections::HashSet<String>,
+        recursive_self: Option<&str>,
+    ) -> Result<(), HpqlError> {
         let saved_ctes = if q.ctes.is_empty() {
             None
         } else {
             let prev = ctes.clone();
-            for cte in &q.ctes {
-                if q.with_recursive {
-                    ctes.insert(cte.name.clone());
-                }
-                self.get_with_ctes(&cte.query, ctes)?;
-                ctes.insert(cte.name.clone());
-            }
+            self.authorize_cte_list(q.with_recursive, &q.ctes, ctes)?;
             Some(prev)
         };
         let res = (|| {
             if let Some(source) = &q.derived {
                 self.get_with_ctes(&source.query, ctes)?;
             } else if let Some(tf) = &q.table_func {
-                if tf.name.eq_ignore_ascii_case("fts_match")
-                    && let Some(Expr::Str(tbl_name)) = tf.args.first()
-                {
-                    self.require(tbl_name, Privilege::Read)?;
+                if tf.name.eq_ignore_ascii_case("fts_match") {
+                    match tf.args.first() {
+                        Some(Expr::Str(tbl_name)) => self.require(tbl_name, Privilege::Read)?,
+                        _ => self.require("*", Privilege::Read)?,
+                    }
                 }
                 for arg in &tf.args {
                     self.expr_with_ctes(&q.table, arg, ctes)?;
@@ -496,10 +556,11 @@ impl Access<'_> {
                 if let Some(sub) = &join.subquery {
                     self.get_with_ctes(sub, ctes)?;
                 } else if let Some(tf) = &join.table_func {
-                    if tf.name.eq_ignore_ascii_case("fts_match")
-                        && let Some(Expr::Str(tbl_name)) = tf.args.first()
-                    {
-                        self.require(tbl_name, Privilege::Read)?;
+                    if tf.name.eq_ignore_ascii_case("fts_match") {
+                        match tf.args.first() {
+                            Some(Expr::Str(tbl_name)) => self.require(tbl_name, Privilege::Read)?,
+                            _ => self.require("*", Privilege::Read)?,
+                        }
                     }
                     for arg in &tf.args {
                         self.expr_with_ctes(&q.table, arg, ctes)?;
@@ -528,10 +589,21 @@ impl Access<'_> {
             }
             self.order_with_ctes(&q.table, &q.order_by, ctes)?;
             self.items_with_ctes(&q.table, &q.select, ctes)?;
-            for branch in &q.set_ops {
-                self.get_with_ctes(&branch.query, ctes)?;
+            self.order_with_ctes(&q.table, &q.set_order_by, ctes)?;
+            if !q.set_ops.is_empty() {
+                let inserted_self = recursive_self.is_some_and(|name| ctes.insert(name.to_owned()));
+                let branch_res = (|| {
+                    for branch in &q.set_ops {
+                        self.get_with_ctes(&branch.query, ctes)?;
+                    }
+                    Ok(())
+                })();
+                if inserted_self && let Some(name) = recursive_self {
+                    ctes.remove(name);
+                }
+                branch_res?;
             }
-            self.order_with_ctes(&q.table, &q.set_order_by, ctes)
+            Ok(())
         })();
         if let Some(prev) = saved_ctes {
             *ctes = prev;
@@ -569,7 +641,12 @@ impl Access<'_> {
             .relation(self.db, table, name)
             .ok_or_else(|| HpqlError::PermissionDenied("unavailable relation".into()))?
             .target;
-        self.require(target, Privilege::Read)?;
+        if let Err(err) = self.require(target, Privilege::Read) {
+            if self.user.sees_table(self.db, target) {
+                return Err(err);
+            }
+            return Err(HpqlError::PermissionDenied("unavailable relation".into()));
+        }
         Ok(target)
     }
 
@@ -596,7 +673,7 @@ impl Access<'_> {
         Ok(())
     }
 
-    fn expr(&self, table: &str, expr: &Expr) -> Result<(), HpqlError> {
+    pub(crate) fn expr(&self, table: &str, expr: &Expr) -> Result<(), HpqlError> {
         let mut ctes = std::collections::HashSet::new();
         self.expr_with_ctes(table, expr, &mut ctes)
     }
@@ -685,13 +762,20 @@ impl Access<'_> {
 
 fn expr_reads_columns(expr: &Expr) -> bool {
     match expr {
-        Expr::Col(_) => true,
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::VecLit(_)
+        | Expr::Param(_) => false,
         Expr::Binary { left, right, .. } => expr_reads_columns(left) || expr_reads_columns(right),
-        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => expr_reads_columns(inner),
+        Expr::Not(inner) | Expr::IsNull { expr: inner, .. } | Expr::Collate { expr: inner, .. } => {
+            expr_reads_columns(inner)
+        }
         Expr::InList { expr, list, .. } => {
             expr_reads_columns(expr) || list.iter().any(expr_reads_columns)
         }
-        Expr::InSubquery { expr, .. } => expr_reads_columns(expr),
         Expr::Case {
             branches,
             else_expr,
@@ -701,9 +785,16 @@ fn expr_reads_columns(expr: &Expr) -> bool {
                 .any(|(c, v)| expr_reads_columns(c) || expr_reads_columns(v))
                 || else_expr.as_deref().is_some_and(expr_reads_columns)
         }
+        Expr::Window { func, over } => {
+            expr_reads_columns(func)
+                || over.partition_by.iter().any(expr_reads_columns)
+                || over.order_by.iter().any(|o| expr_reads_columns(&o.expr))
+        }
         Expr::GroupConcat(group) => group.expressions().any(expr_reads_columns),
         Expr::FilteredAgg { agg, filter } => expr_reads_columns(agg) || expr_reads_columns(filter),
         Expr::FuncCall { args, .. } => args.iter().any(expr_reads_columns),
-        _ => false,
+        // `Col`, subqueries (`ScalarSubquery`, `ExistsSubquery`, `InSubquery`, `Exists`),
+        // and any future expression variant fail closed as reading table columns.
+        _ => true,
     }
 }

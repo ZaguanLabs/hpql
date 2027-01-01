@@ -130,6 +130,11 @@ pub(crate) async fn apply_column_types(
         if validate_ident(table).is_none() {
             return Err(HpqlError::InvalidIdentifier(table.clone()));
         }
+        // Virtual `_hpql_*` system tables are not physical catalog tables; let `hpqld`
+        // authorize and evaluate them directly without a `SHOW COLUMNS` round-trip.
+        if table.len() >= 6 && table.as_bytes()[..6].eq_ignore_ascii_case(b"_hpql_") {
+            return Ok(());
+        }
         let response = client
             .query(&format!("SHOW COLUMNS FROM `{table}`;"), HashMap::new())
             .await?;

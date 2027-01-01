@@ -2173,10 +2173,16 @@ impl Engine {
         &self,
         session: &super::Session,
         table: &str,
-        query: &str,
+        options_query: &str,
         options: FtsSearchOptions,
         params: &Params,
     ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            table,
+            super::Privilege::Read,
+        )?;
         let tbl = self.session_table(session, &session.database, table)?;
         let fidx = tbl.fulltext_indexes.first().ok_or_else(|| {
             HpqlError::Storage(format!(
@@ -2189,7 +2195,7 @@ impl Engine {
             &session.database,
             &tbl,
             &fidx.name,
-            query,
+            options_query,
             options,
             None,
             params,
@@ -2212,6 +2218,12 @@ impl Engine {
         params: &Params,
         select_cols: &[&str],
     ) -> Result<(Vec<String>, Vec<(FtsHit, Row)>), HpqlError> {
+        self.authorize_session_table_privilege(
+            session,
+            &session.database,
+            table,
+            super::Privilege::Read,
+        )?;
         let tbl = self.session_table(session, &session.database, table)?;
         Self::fts_search_rows_in_view(
             session.view(self),

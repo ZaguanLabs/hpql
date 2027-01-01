@@ -540,7 +540,7 @@ impl Engine {
             check_deadline(deadline)
         };
         check()?;
-        let tbl = self.get_table(&session.database, table)?;
+        let tbl = self.session_table(session, &session.database, table)?;
         let pin = session.pinned()?;
         let pk = &Self::pk_col(&tbl)?.name;
         if !(1..=128).contains(&req.inputs.len())
@@ -957,7 +957,7 @@ impl Engine {
                     )?;
                 }
             }
-            let source = self.get_table(&s.database, &dependency.table)?;
+            let source = self.session_table(s, &s.database, &dependency.table)?;
             if column(table, &dependency.source_id)?.col_type != Self::pk_col(&source)?.col_type
                 || column(table, &dependency.source_version)?.col_type
                     != column(&source, &dependency.version)?.col_type

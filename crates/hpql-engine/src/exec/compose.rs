@@ -1370,8 +1370,27 @@ fn expr_references_table(expr: &Expr, name: &str) -> bool {
         Expr::FilteredAgg { agg, filter } => {
             expr_references_table(agg, name) || expr_references_table(filter, name)
         }
+        Expr::Exists { filter, .. } => filter
+            .as_deref()
+            .is_some_and(|e| expr_references_table(e, name)),
         _ => false,
     }
+}
+
+fn select_items_reference_table(items: &[SelectItem], name: &str) -> bool {
+    items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_references_table(expr, name),
+        SelectItem::Nested(n) => {
+            n.filter
+                .as_ref()
+                .is_some_and(|e| expr_references_table(e, name))
+                || n.order_by
+                    .iter()
+                    .any(|o| expr_references_table(&o.expr, name))
+                || select_items_reference_table(&n.items, name)
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn query_references_table(q: &GetQuery, name: &str) -> bool {
@@ -1428,18 +1447,10 @@ pub(super) fn query_references_table(q: &GetQuery, name: &str) -> bool {
         || q.set_offset_expr
             .as_ref()
             .is_some_and(|e| expr_references_table(e, name))
-        || q.select.iter().any(|item| match item {
-            SelectItem::Expr { expr, .. } => expr_references_table(expr, name),
-            SelectItem::Nested(n) => {
-                n.filter
-                    .as_ref()
-                    .is_some_and(|e| expr_references_table(e, name))
-                    || n.order_by
-                        .iter()
-                        .any(|o| expr_references_table(&o.expr, name))
-            }
-            _ => false,
-        })
+        || q.near
+            .as_ref()
+            .is_some_and(|n| expr_references_table(&n.query_vec, name))
+        || select_items_reference_table(&q.select, name)
     {
         return true;
     }

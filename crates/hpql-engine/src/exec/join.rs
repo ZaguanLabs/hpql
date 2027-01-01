@@ -498,9 +498,18 @@ impl Engine {
         base: &TableDef,
         join: &JoinClause,
         params: &super::Params,
+        ctes: &super::compose::CteEnv,
     ) -> Result<String, HpqlError> {
         let mut line = format!("JOIN {:?} {}", join.kind, join.table);
         if join.subquery.is_none() && join.table_func.is_none() {
+            if ctes.contains_key(&join.table) {
+                let _ = write!(line, " CTE");
+                return Ok(line);
+            }
+            if super::sys_tables::is_virtual_system_table(&join.table) {
+                let _ = write!(line, " VIRTUAL_SYSTEM_TABLE");
+                return Ok(line);
+            }
             let table = self.session_table(session, &session.database, &join.table)?;
             let prefix = join.alias.as_deref().unwrap_or(&join.table);
             let right_table_match = if join.alias.is_some() {

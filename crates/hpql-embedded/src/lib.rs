@@ -1414,6 +1414,13 @@ impl Database {
         fan_out: usize,
         max_visited: usize,
     ) -> Result<Vec<(i64, usize)>, HpqlError> {
+        if plan.database() != self.default_db {
+            return Err(HpqlError::PermissionDenied(format!(
+                "prepared traverse plan targets database `{}` but handle is bound to `{}`",
+                plan.database(),
+                self.default_db
+            )));
+        }
         self.engine()?.execute_traverse_i64(
             plan,
             start,
