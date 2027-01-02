@@ -1402,6 +1402,40 @@ pub(crate) fn resolve_fulltext_indexes(
     Ok(out)
 }
 
+pub(crate) fn emit_fts_put_ops_for_index(
+    db: &str,
+    tbl: &TableDef,
+    fidx: &FulltextIndexDef,
+    pk_val: &Value,
+    row: &RowMap,
+    ops: &mut Vec<BatchOp>,
+) -> Result<(), HpqlError> {
+    let pk_col = Engine::pk_col(tbl)?;
+    let pk_kind = FtsPkKind::from_col_type(&pk_col.col_type).ok_or_else(|| {
+        HpqlError::Storage(format!(
+            "FULLTEXT INDEX on `{}` requires an i32, i64, uuid, uuid7, or str primary key",
+            tbl.name
+        ))
+    })?;
+    let mut pk_suffix = Vec::with_capacity(24);
+    if !pk_kind.encode_suffix_into(pk_val, &mut pk_suffix) {
+        return Ok(());
+    }
+    let fts_tbl = fts_table_name(db, &tbl.name, &fidx.name);
+    let (new_postings, new_len) = extract_doc_postings_map(fidx, row);
+    for (tok, wtf) in new_postings {
+        let key = encode_posting_key(&tok, &pk_suffix);
+        let value = encode_posting_val(wtf, new_len);
+        hpql_core::budget::charge(96 + fts_tbl.len() + key.len() + value.len(), 1)?;
+        ops.push(BatchOp::Put {
+            table: fts_tbl.clone(),
+            key,
+            value,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn emit_fts_put_ops_map(
     db: &str,
     tbl: &TableDef,

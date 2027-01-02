@@ -54,6 +54,23 @@ try {
   );
   assert.equal(db.query('GET json_tree(\'{"a":[1,2]}\') SELECT fullkey;').length, 4);
 
+  // Composite-PK cursor pagination (#83)
+  db.execute('PUT users { id: 2, email: \'two@example.org\', name: \'Two\' }, { id: 3, email: \'three@example.org\', name: \'Three\' };');
+  db.execute('PUT memberships { org_id: 1, user_id: 1 }, { org_id: 1, user_id: 2 }, { org_id: 1, user_id: 3 };');
+  const compP0 = db.execute('GET memberships SCAN LIMIT 2 SELECT org_id, user_id;');
+  assert.equal(compP0.rows.length, 2);
+  assert.ok(compP0.nextCursor);
+  const compP1 = db.execute('GET memberships SCAN AFTER $1 LIMIT 2 SELECT org_id, user_id;', [compP0.nextCursor]);
+  assert.deepEqual(compP1.rows, [{ org_id: 1, user_id: 3 }]);
+  assert.equal(compP1.nextCursor, null);
+
+  // Schema introspection (#85): SHOW CREATE TABLE, SHOW TRIGGERS, SHOW COLUMNS enum, and _hpql_* views
+  const statusCol = db.query('SHOW COLUMNS FROM orders;').find(c => c.column === 'status');
+  assert.equal(statusCol?.type, "enum('pending', 'paid')");
+  assert.match(db.queryOne('SHOW CREATE TABLE orders;').create_table, /TABLE orders \{/);
+  assert.equal(db.query('SHOW TRIGGERS ON orders;').length, 1);
+  for (const script of examples('references/health-and-shutdown')) db.executeBatch(script);
+
   for (const sql of examples('references/sqlite-compat', 'sql')) db.executeSqlBatch(sql);
   assert.deepEqual(db.queryValuesSql('SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?', ['sky']), [[7]]);
 

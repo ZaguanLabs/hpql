@@ -9,7 +9,7 @@ The examples below read Dee from the [users fixture](../SKILL.md). Supply `HPQL_
 | TypeScript `@hpql/client` | `sdk/ts` | `queryRows` | `query` → `affected`, `lastInsertId`, `nextCursor` for `kind === "rows"` |
 | Python `hpql` | `sdk/python` | `query_rows` | `query` → `affected`, `last_insert_id`, `next_cursor` |
 | Go `hpql` | `sdk/go` | `QueryRows` | `Query` → `Affected`, `LastInsertID`, `NextCursor` |
-| PHP `hpql/php-client` | `sdk/php` | `queryRows` | `query` → `affected`, `lastInsertId`, `nextCursor` |
+| PHP `hpql/php-client` | `sdk/php` | `queryRows` | `query` → `rows`, `positionalRows`, `affected`, `lastInsertId`, `nextCursor`; `queryRaw` → positional `rows`, wire `types`, `rawRows` |
 | Rust `hpql-client` | `crates/hpql-client` | `query` | `hpql_wire::QueryResponse::Rows` → `affected`, `last_insert_id`, `next_cursor` |
 
 Send one statement per call. Bind without the dollar sign in parameter keys. Choose the full result method for messages, plans, counts and pagination. Use a reserved connection for session settings, transactions, savepoints and related reads. Avoid `USE` on arbitrary pooled calls. Set the database when connecting.
@@ -137,7 +137,13 @@ try {
 }
 ```
 
-Keep PHP query strings single quoted so PHP leaves `$email` intact. Use `$db->transaction(function (HpqlClient $tx) { ... })` and `$tx->savepoint('edit', $callback)`. Throw on failure. Other methods include `bulkInsert`, `health`, `estimateSearch`, `search` and `changes`. Wrap binary data with `Hpql\HpqlBytes`.
+Keep PHP query strings single quoted so PHP leaves `$email` intact.
+
+- **TLS options:** omit `socketPath` and set `host`, `port`, and optionally `caCertPath`, `verifyPeer` (default `true`), `verifyPeerName` (default `true`), `allowSelfSigned` (default `false`), and `peerName` (defaults to `host`). Persistent streams are intentionally disabled.
+- **Database switching:** `$db->currentDatabase()` (and `$db->database`) updates automatically after `USE <db>;` or `$db->useDatabase($name)`.
+- **Duplicate columns & wire types:** `query()` returns both associative `rows` and lossless positional `positionalRows`. Use `$db->queryRaw($sql, $params)` for positional decoded `rows`, per-cell wire type tags (`types`, e.g. `Json` vs `Str`, `Bytes` vs `Str`, `Timestamp` vs `I64`, `Date` vs `I32`), and `rawRows`.
+- **Explicit parameter wrappers:** bare nonempty numeric lists encode as `VecF32` for backward compatibility. Wrap binary data with `Hpql\HpqlBytes`, JSON parameters (especially numeric arrays such as `new HpqlJson([1, 2, 3])` or `HpqlJson::fromRaw('[1,2,3]')`) with `Hpql\HpqlJson`, and explicit vectors with `Hpql\HpqlVector`.
+- **Transactions & retrieval helpers:** use `$db->transaction(function (HpqlClient $tx) { ... })` and `$tx->savepoint('edit', $callback)` (throw on failure). Other methods include `bulkInsert`, `health`, `search`, `estimateSearch`, `changes`, `track`, `history`, and `traverse`. Backtick identifiers support up to 256 non-control UTF-8 bytes.
 
 ## Async Rust
 

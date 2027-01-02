@@ -12,7 +12,7 @@ license: Apache-2.0
 
 # HPQL
 
-Start with the call site, package and schema. Preserve the project's dialect, connection type and durability requirements. Examples target HPQL 0.9.2. Check the installed version, SDK signatures and `hpql <command> --help` if they differ. In a source checkout, resolve syntax questions with `crates/hpql-lang/src/parser.rs` and behavior questions with the matching engine or embedded tests.
+Start with the call site, package and schema. Preserve the project's dialect, connection type and durability requirements. Examples target HPQL 0.9.4. Check the installed version, SDK signatures and `hpql <command> --help` if they differ. In a source checkout, resolve syntax questions with `crates/hpql-lang/src/parser.rs` and behavior questions with the matching engine or embedded tests.
 
 ## Choose the interface
 
@@ -30,7 +30,7 @@ Use native HPQL for the CLI, direct wire clients and embedded `execute` / `query
 
 ## Write native HPQL
 
-For an existing database, inspect migrations or use `SHOW TABLES;`, `SHOW COLUMNS FROM orders;` and `SHOW INDEXES ON orders;` in the intended database. Check keys, relation names, defaults, nullability and index order before choosing predicates. For a programmatic inventory or session limits, query the [`_hpql_*` system tables](references/health-and-shutdown.md) (note that `SHOW COLUMNS` uses `column`/`type` while `_hpql_columns` uses `column_name`/`col_type`).
+For an existing database, inspect migrations or use `SHOW TABLES;`, `SHOW CREATE TABLE orders;`, `SHOW COLUMNS FROM orders;`, `SHOW INDEXES ON orders;` and `SHOW TRIGGERS [ON orders];` in the intended database. Check keys, relation names, defaults, nullability and index order before choosing predicates. For a programmatic inventory, session limits or live sessions, query the [`_hpql_*` system tables](references/health-and-shutdown.md) (`_hpql_tables`, `_hpql_columns`, `_hpql_indexes`, `_hpql_triggers`, `_hpql_foreign_keys`, `_hpql_checks`, `_hpql_budget`, `_hpql_metrics`, `_hpql_live_subscriptions`, and Admin-only `_hpql_sessions`/`_hpql_processes`; note `SHOW COLUMNS` uses `column`/`type` while `_hpql_columns` uses `column_name`/`col_type`/`type_sql`).
 
 | SQL intent | Native spelling |
 | --- | --- |

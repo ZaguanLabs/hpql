@@ -636,44 +636,16 @@ impl<'a> Parser<'a> {
         let mut actions = Vec::new();
         loop {
             if self.eat_kw("ADD") {
-                if self.eat_kw("INDEX") {
-                    actions.push(AlterAction::AddIndex(self.parse_index_def(false)?));
-                } else if self.eat_kw("UNIQUE") {
-                    actions.push(AlterAction::AddIndex(self.parse_index_def(true)?));
-                } else if self.eat_kw("VECTOR") {
-                    self.expect_kw("INDEX")?;
-                    actions.push(AlterAction::AddVectorIndex(self.parse_vector_index_def()?));
-                } else {
-                    let _ = self.eat_kw("COLUMN");
-                    let mut col_checks = Vec::new();
-                    let col = self.parse_column_def(&mut col_checks)?;
-                    if !col_checks.is_empty() {
-                        return Err(self.err(
-                            "column-level CHECK constraints are not supported in ALTER TABLE ADD COLUMN",
-                        ));
-                    }
-                    actions.push(AlterAction::AddColumn(col));
-                }
+                self.parse_alter_add(&mut actions)?;
+            } else if self.eat_kw("SET") {
+                self.expect_kw("TTL")?;
+                actions.push(AlterAction::SetTtl(Some(self.expect_ident()?)));
             } else if self.eat_kw("DROP") {
-                if self.eat_kw("COLUMN") {
-                    actions.push(AlterAction::DropColumn(self.expect_ident()?));
-                } else if self.eat_kw("INDEX") {
-                    actions.push(AlterAction::DropIndex(self.expect_ident()?));
-                } else {
-                    return Err(self.err("expected COLUMN or INDEX after DROP"));
-                }
+                actions.push(self.parse_alter_drop()?);
             } else if self.eat_kw("ALTER") {
-                self.eat_kw("COLUMN");
-                let name = self.expect_ident()?;
-                let default = if self.eat_kw("SET") {
-                    self.expect_kw("DEFAULT")?;
-                    Some(self.parse_default()?)
-                } else {
-                    self.expect_kw("DROP")?;
-                    self.expect_kw("DEFAULT")?;
-                    None
-                };
-                actions.push(AlterAction::AlterDefault(name, default));
+                actions.push(self.parse_alter_column()?);
+            } else if self.eat_kw("MODIFY") {
+                self.parse_alter_modify(&mut actions)?;
             } else if self.eat_kw("RENAME") {
                 if self.eat_kw("TO") {
                     actions.push(AlterAction::RenameTable(self.expect_ident()?));
@@ -685,13 +657,196 @@ impl<'a> Parser<'a> {
                     actions.push(AlterAction::RenameColumn(old_col, new_col));
                 }
             } else {
-                return Err(self.err("expected ADD, ALTER, RENAME or DROP in ALTER TABLE"));
+                return Err(
+                    self.err("expected ADD, SET, ALTER, MODIFY, RENAME or DROP in ALTER TABLE")
+                );
             }
             if !self.eat_kind(&TokenKind::Comma) {
                 break;
             }
         }
         Ok(Statement::AlterTable { table, actions })
+    }
+
+    fn parse_alter_add(&mut self, actions: &mut Vec<AlterAction>) -> Result<(), HpqlError> {
+        if self.eat_kw("INDEX") {
+            actions.push(AlterAction::AddIndex(self.parse_index_def(false)?));
+        } else if self.eat_kw("UNIQUE") {
+            actions.push(AlterAction::AddIndex(self.parse_index_def(true)?));
+        } else if self.eat_kw("VECTOR") {
+            self.expect_kw("INDEX")?;
+            actions.push(AlterAction::AddVectorIndex(self.parse_vector_index_def()?));
+        } else if self.eat_kw("FULLTEXT") {
+            self.expect_kw("INDEX")?;
+            actions.push(AlterAction::AddFulltextIndex(
+                self.parse_fulltext_index_def()?,
+            ));
+        } else if self.eat_kw("TTL") {
+            actions.push(AlterAction::SetTtl(Some(self.expect_ident()?)));
+        } else if self.eat_kw("CONSTRAINT") {
+            let cname = self.expect_ident()?;
+            if self.eat_kw("CHECK") {
+                let expr_sql = self.parse_paren_expr_sql("CHECK")?;
+                actions.push(AlterAction::AddCheck(CheckConstraintDef {
+                    name: Some(cname),
+                    expr_sql,
+                }));
+            } else if self.eat_kw("FOREIGN") {
+                self.expect_kw("KEY")?;
+                self.expect_kind(&TokenKind::LParen)?;
+                let column = self.expect_ident()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                self.expect_kw("REFERENCES")?;
+                let fk = self.parse_fk_def()?;
+                actions.push(AlterAction::AddForeignKey { column, fk });
+            } else {
+                return Err(self.err("expected CHECK or FOREIGN KEY after ADD CONSTRAINT <name>"));
+            }
+        } else if self.eat_kw("CHECK") {
+            let expr_sql = self.parse_paren_expr_sql("CHECK")?;
+            actions.push(AlterAction::AddCheck(CheckConstraintDef {
+                name: None,
+                expr_sql,
+            }));
+        } else if self.eat_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            self.expect_kind(&TokenKind::LParen)?;
+            let column = self.expect_ident()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            self.expect_kw("REFERENCES")?;
+            let fk = self.parse_fk_def()?;
+            actions.push(AlterAction::AddForeignKey { column, fk });
+        } else {
+            let _ = self.eat_kw("COLUMN");
+            let mut col_checks = Vec::new();
+            let col = self.parse_column_def(&mut col_checks)?;
+            actions.push(AlterAction::AddColumn(col));
+            for ck in col_checks {
+                actions.push(AlterAction::AddCheck(ck));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_alter_drop(&mut self) -> Result<AlterAction, HpqlError> {
+        if self.eat_kw("COLUMN") {
+            Ok(AlterAction::DropColumn(self.expect_ident()?))
+        } else if self.eat_kw("INDEX") {
+            Ok(AlterAction::DropIndex(self.expect_ident()?))
+        } else if self.eat_kw("VECTOR") {
+            self.expect_kw("INDEX")?;
+            Ok(AlterAction::DropVectorIndex(self.expect_ident()?))
+        } else if self.eat_kw("FULLTEXT") {
+            self.expect_kw("INDEX")?;
+            Ok(AlterAction::DropFulltextIndex(self.expect_ident()?))
+        } else if self.eat_kw("TTL") {
+            Ok(AlterAction::SetTtl(None))
+        } else if self.eat_kw("CONSTRAINT") {
+            Ok(AlterAction::DropCheck(self.expect_ident()?))
+        } else if self.eat_kw("CHECK") {
+            if matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::LParen,
+                    ..
+                })
+            ) {
+                Ok(AlterAction::DropCheckExpr(
+                    self.parse_paren_expr_sql("CHECK")?,
+                ))
+            } else {
+                Ok(AlterAction::DropCheck(self.expect_ident()?))
+            }
+        } else if self.eat_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            let column = if self.eat_kind(&TokenKind::LParen) {
+                let c = self.expect_ident()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                c
+            } else {
+                self.expect_ident()?
+            };
+            Ok(AlterAction::DropForeignKey(column))
+        } else {
+            Err(self.err(
+                "expected COLUMN, INDEX, VECTOR INDEX, FULLTEXT INDEX, TTL, CONSTRAINT, CHECK, or FOREIGN KEY after DROP",
+            ))
+        }
+    }
+
+    fn parse_alter_column(&mut self) -> Result<AlterAction, HpqlError> {
+        let _ = self.eat_kw("COLUMN");
+        let name = self.expect_ident()?;
+        if self.eat_kw("SET") {
+            if self.eat_kw("DEFAULT") {
+                Ok(AlterAction::AlterDefault(name, Some(self.parse_default()?)))
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                Ok(AlterAction::AlterColumnNullability {
+                    column: name,
+                    nullable: false,
+                })
+            } else {
+                let _ = self.eat_kw("DATA");
+                self.expect_kw("TYPE")?;
+                let col_type = self.parse_type_spec()?;
+                let nullable = self.eat_kind(&TokenKind::Question).then_some(true);
+                Ok(AlterAction::AlterColumnType {
+                    column: name,
+                    col_type,
+                    nullable,
+                })
+            }
+        } else if self.eat_kw("DROP") {
+            if self.eat_kw("DEFAULT") {
+                Ok(AlterAction::AlterDefault(name, None))
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                Ok(AlterAction::AlterColumnNullability {
+                    column: name,
+                    nullable: true,
+                })
+            } else {
+                Err(self.err("expected DEFAULT or NOT NULL after ALTER COLUMN ... DROP"))
+            }
+        } else if self.eat_kw("TYPE") {
+            let col_type = self.parse_type_spec()?;
+            let nullable = self.eat_kind(&TokenKind::Question).then_some(true);
+            Ok(AlterAction::AlterColumnType {
+                column: name,
+                col_type,
+                nullable,
+            })
+        } else {
+            Err(self.err(
+                "expected SET DEFAULT, DROP DEFAULT, SET NOT NULL, DROP NOT NULL, or [SET DATA] TYPE after ALTER COLUMN",
+            ))
+        }
+    }
+
+    fn parse_alter_modify(&mut self, actions: &mut Vec<AlterAction>) -> Result<(), HpqlError> {
+        let _ = self.eat_kw("COLUMN");
+        let name = self.expect_ident()?;
+        let col_type = self.parse_type_spec()?;
+        let nullable = if self.eat_kind(&TokenKind::Question) {
+            Some(true)
+        } else if self.eat_kw("NOT") {
+            self.expect_kw("NULL")?;
+            Some(false)
+        } else if self.eat_kw("NULL") {
+            Some(true)
+        } else {
+            Some(false)
+        };
+        actions.push(AlterAction::AlterColumnType {
+            column: name.clone(),
+            col_type,
+            nullable,
+        });
+        if self.eat_kw("DEFAULT") {
+            actions.push(AlterAction::AlterDefault(name, Some(self.parse_default()?)));
+        }
+        Ok(())
     }
 
     fn parse_drop(&mut self) -> Result<Statement, HpqlError> {
@@ -744,9 +899,22 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowColumns {
                 table: self.expect_ident()?,
             })
+        } else if self.eat_kw("TRIGGERS") {
+            let table = if self.eat_kw("ON") || self.eat_kw("FROM") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Ok(Statement::ShowTriggers { table })
+        } else if self.eat_kw("CREATE") {
+            self.expect_kw("TABLE")?;
+            Ok(Statement::ShowCreateTable {
+                table: self.expect_ident()?,
+            })
         } else {
-            Err(self
-                .err("expected DATABASES, TABLES, USERS, GRANTS, INDEXES, or COLUMNS after SHOW"))
+            Err(self.err(
+                "expected DATABASES, TABLES, USERS, GRANTS, INDEXES, COLUMNS, TRIGGERS, or CREATE TABLE after SHOW",
+            ))
         }
     }
 

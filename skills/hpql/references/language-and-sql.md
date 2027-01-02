@@ -62,12 +62,23 @@ ALTER TABLE users ADD INDEX by_email_lower ((lower(email)));
 GET users WHERE lower(email) = 'dev@example.org' SELECT id;
 ALTER TABLE users ALTER COLUMN phone SET DEFAULT 'unknown';
 ALTER TABLE users ALTER COLUMN phone DROP DEFAULT;
+UPDATE users WHERE id = 1 SET phone = '555-0100';
+ALTER TABLE users ALTER COLUMN phone SET NOT NULL;
+ALTER TABLE users ALTER COLUMN phone DROP NOT NULL;
+ALTER TABLE users ALTER COLUMN phone TYPE str(64);
+ALTER TABLE users ADD CONSTRAINT chk_name CHECK (LENGTH(name) > 0);
+ALTER TABLE users DROP CONSTRAINT chk_name;
+ALTER TABLE users ADD FULLTEXT INDEX ft_users (name WEIGHT 2) TOKENIZER code;
+ALTER TABLE users DROP INDEX ft_users;
 ALTER TABLE users RENAME COLUMN phone TO mobile;
 ALTER TABLE users DROP INDEX by_name;
 ALTER TABLE users DROP COLUMN mobile;
 ```
 
-Use `TABLE IF NOT EXISTS` only when an existing table's shape is acceptable. Inspect the result with `SHOW COLUMNS FROM users;` and `SHOW INDEXES ON users;`. Adding a required column to populated data needs a suitable default and can incur a backfill. Changing a default affects future inserts. Other forms include `ALTER TABLE old_name RENAME TO new_name;` and `DROP TABLE IF EXISTS old_name;`.
+- `ALTER TABLE` supports adding and dropping columns, B-tree/unique/expression/partial indexes, `VECTOR INDEX` (`ADD VECTOR INDEX` / `DROP VECTOR INDEX`), and `FULLTEXT INDEX` (`ADD FULLTEXT INDEX <name> (col [WEIGHT n], ...) [TOKENIZER code|trigram|unicode_cjk]` / `DROP FULLTEXT INDEX`). Generic `DROP INDEX <name>` removes B-tree, vector or full-text indexes by name.
+- Schema constraints and expiry can be altered online: `SET TTL <col>` / `ADD TTL <col>` / `DROP TTL`, `ADD [CONSTRAINT <name>] CHECK (<expr>)`, `DROP CONSTRAINT <name>`, `DROP CHECK <name> | (<expr>)`, `ADD [CONSTRAINT <name>] FOREIGN KEY (<col>) REFERENCES target(col) [ON DELETE ...] [ON UPDATE ...]`, and `DROP FOREIGN KEY <col>`. Existing non-expired rows are validated atomically before commit.
+- Column nullability and compatible types can be altered via `ALTER [COLUMN] <col> SET/DROP NOT NULL`, `ALTER [COLUMN] <col> [SET DATA] TYPE <type>`, or `MODIFY [COLUMN] <col> <type>[?] [NOT NULL | NULL] [DEFAULT ...]` (rewriting rows and dependent secondary, full-text and vector indexes atomically; primary-key and generated column types cannot be altered in place).
+- Use `TABLE IF NOT EXISTS` only when an existing table's shape is acceptable. Inspect full DDL and metadata with `SHOW CREATE TABLE users;`, `SHOW COLUMNS FROM users;` (renders full `enum('a', 'b')` variants), `SHOW INDEXES ON users;` (lists B-tree, vector and full-text indexes), and `SHOW TRIGGERS [ON users];`. Adding a required column to populated data needs a suitable default and can incur a backfill. Other forms include `ALTER TABLE old_name RENAME TO new_name;` and `DROP TABLE IF EXISTS old_name;`.
 
 ### Triggers
 
@@ -96,9 +107,9 @@ GET orders WHERE user_id = 1 ORDER BY id DESC LIMIT 1 SELECT id, status;
 - `GET [DISTINCT]` accepts a table, `(GET ...)` derived source or table function. Prefer explicit aliases. Place `SCAN` after the source alias and before joins. Join forms include bare `JOIN`, `INNER JOIN`, `LEFT JOIN`, `CROSS JOIN` and `USING (col, ...)`. Qualify ambiguous columns and alias duplicate field names. Keep optional right-hand filters in `ON` to retain unmatched left rows.
 - A projection can include `*`, `alias.*`, expressions with `AS`, and nested relations such as `orders(WHERE status = 'paid' ORDER BY id DESC LIMIT 5) { id, total_cents }`. Follow declared foreign keys. Nested options apply per parent. Check the SDK's nested row shape before indexing by field name.
 - Place `WHERE` before grouping, `HAVING` after `GROUP BY ... [WITH ROLLUP]`. Write ordinary ordering and paging before `SELECT` for clarity. Simple queries also accept trailing modifiers. Order expressions accept `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST`.
-- For the last read, take the opaque next cursor from the full result (`nextCursor`, `next_cursor` or Rust embedded `rows.next_cursor()`). Repeat the same query with `ORDER BY id DESC AFTER $cursor LIMIT 1 SELECT id, status` until there is no cursor. Expect IDs 11 then 10. Row-only helpers may discard pagination metadata. This cursor differs from a change-feed checkpoint.
+- For the last read, take the opaque next cursor from the full result (`nextCursor`, `next_cursor` or Rust embedded `rows.next_cursor()`). Repeat the same query with `ORDER BY id DESC AFTER $cursor LIMIT 1 SELECT id, status` until there is no cursor. Expect IDs 11 then 10. Single-column PK cursors return the raw key string; composite-PK tables return a JSON array string (e.g. `["t1","i1"]`) encoding the full ordered primary key, advancing cleanly past deleted keys and never restarting at row 0 on malformed cursors. Row-only helpers may discard pagination metadata. This cursor differs from a change-feed checkpoint.
 - Alternative keyset page with a stable tie breaker and matching index, e.g. `GET events WHERE (created_at, id) > ($ts, $id) ORDER BY created_at, id LIMIT 50 SELECT created_at, id;`. For descending order reverse the comparison. Row-valued tuple comparisons and `IN` against subqueries are also supported, e.g. `WHERE (seq, id) < (GET events WHERE id = $cursor SELECT seq, id)` and `WHERE (a, b) IN (GET ... SELECT a, b)`; uncorrelated forms push down to `INDEX_RANGE_SCAN` / `INDEX_MULTI_SCAN` under `strictIndexes`. Use a short transaction if pages must share a snapshot.
-- Ordinary `LIMIT $n OFFSET $skip` supports bindings and preserves `STREAM PAGE` index streaming. The limits **inside** a nested projection and `NEAR` require integer literals in 0.9.2. Use a fixed bound or choose from validated query templates.
+- Ordinary `LIMIT $n OFFSET $skip` supports bindings and preserves `STREAM PAGE` index streaming. The limits **inside** a nested projection and `NEAR` require integer literals in 0.9.4. Use a fixed bound or choose from validated query templates.
 - Use `IN (GET ... SELECT key)`, `EXISTS (GET ... SELECT 1)` or a scalar `(GET ... SELECT expr)` for subqueries. A scalar subquery must return one column and at most one row. An empty result yields null. Qualify correlated references. Use `IS NULL` and account for unknown results from nullable `NOT IN` inputs.
 
 ```hpql
@@ -151,7 +162,7 @@ DELETE users WHERE id = 2 RETURN id;
 COMMIT;
 ```
 
-- `PUT` accepts comma-separated row blocks in one atomic statement. For existing keys choose `ON CONFLICT (key) NOTHING` or `UPDATE { ... }`. `VALUES(col)` reads the incoming value. The optional update predicate can leave the row unchanged. To copy a query result use `PUT archive (id, name) FROM GET users SCAN SELECT id, name;` with a compatible destination.
+- `PUT` accepts comma-separated row blocks in one atomic statement. For existing keys choose `ON CONFLICT (key) NOTHING` or `UPDATE { ... }`. `VALUES(col)` reads the incoming value. The optional update predicate can leave the row unchanged. To copy a query result use `PUT archive (id, name) FROM GET users SCAN SELECT id, name;` with a compatible destination (including bulk batches assigning non-PK `AUTO_INCREMENT` sequences).
 - `UPDATE` and `DELETE` require `WHERE` even with `SCAN`. Place aliases before `SCAN`. Assignments such as `SET a = b, b = a` use the pre-update row. Self-referencing selection uses the pre-mutation snapshot. Do not rely on updating a primary key in place.
 - `BEGIN` pins a snapshot. Use one connection and `GET ... FOR UPDATE SELECT ...` to lock matching base rows. Acquire locks in consistent order. Scanned ranges enlarge the conflict set. Keep external work outside transactions. `ROLLBACK TO` retains that savepoint and drops inner ones. Row locks can remain until final commit or rollback.
 - Table and trigger DDL, including index changes via `ALTER TABLE`, can be staged in an explicit transaction. Database and account administration, grants and `TRACK` require autocommit. The server's separate bulk-insert frame also needs autocommit. Use multi-row `PUT` inside a wire transaction.
@@ -179,7 +190,7 @@ For concatenation use `a || b` or `CONCAT(a, b)`. Bit operators include `&`, `|`
 
 ## Diagnose an access plan
 
-Run `EXPLAIN GET ...;`, `EXPLAIN UPDATE ...;` or `EXPLAIN DELETE ...;` with representative bindings (including bound `LIMIT $n`). `EXPLAIN UPDATE` and `EXPLAIN DELETE` show structured `ACCESS <table>: ...` plans and enforce `strictIndexes`. `EXPLAIN GET` expands CTE bodies, derived tables (`DERIVED_SCAN`), table functions (`TABLE_FUNC` joins) and correlated/uncorrelated subqueries. `EXPLAIN ANALYZE GET ...;` runs a non-locking read and returns JSON text with work and retrieval counters. On a rejected query inspect the leading indexed predicate first.
+Run `EXPLAIN GET ...;`, `EXPLAIN UPDATE ...;` or `EXPLAIN DELETE ...;` with representative bindings (including bound `LIMIT $n`). `EXPLAIN UPDATE` and `EXPLAIN DELETE` show structured `ACCESS <table>: ...` plans and enforce `strictIndexes`. `EXPLAIN GET` expands CTE bodies, derived tables (`DERIVED_SCAN`), table functions (`TABLE_FUNC` joins) and correlated/uncorrelated subqueries (adapting outer columns from `json_each`, derived tables and CTEs to indexed predicates). `EXPLAIN ANALYZE GET ...;` runs a non-locking read and returns JSON text with work and retrieval counters. On a rejected query inspect the leading indexed predicate first.
 
 | Observation | Next check |
 | --- | --- |

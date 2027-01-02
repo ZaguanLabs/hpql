@@ -8,25 +8,265 @@
 //! - `_hpql_tables`: tables in the active database visible to the caller.
 //! - `_hpql_columns`: column definitions for visible tables in the active database.
 //! - `_hpql_indexes`: btree, vector, and full-text indexes for visible tables.
+//! - `_hpql_triggers`: trigger definitions for visible tables in the active database.
+//! - `_hpql_foreign_keys`: foreign key definitions for visible tables in the active database.
+//! - `_hpql_checks`: check constraint definitions for visible tables in the active database.
 //! - `_hpql_budget`: active session budget limits, work used, and dialect policy.
 //! - `_hpql_metrics`: point-in-time observer counters and engine diagnostics.
 //! - `_hpql_live_subscriptions`: active off-write live change-stream subscriptions.
+//! - `_hpql_sessions` / `_hpql_processes`: active server sessions and running queries (Admin-only).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use hpql_core::{HpqlError, Row, Value};
+use hpql_core::{FkAction, GeneratedStorage, HpqlError, Row, TriggerEvent, TriggerTiming, Value};
 
 use super::compose::MaterializedCte;
-use super::{Engine, Session};
+use super::{Engine, Session, format_col_type};
+
+/// Snapshot of one active client session registered with the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSessionInfo {
+    pub session_id: u64,
+    pub username: String,
+    pub client_host: String,
+    pub database: String,
+    pub in_transaction: bool,
+    pub state: String,
+    pub current_query: Option<String>,
+    pub connected_at_ms: i64,
+    pub last_active_at_ms: i64,
+    pub query_started_at_ms: Option<i64>,
+    pub queries_executed: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionRegistry {
+    sessions: RwLock<BTreeMap<u64, ActiveSessionInfo>>,
+}
+
+/// RAII guard unregistering an active session on drop.
+#[derive(Debug)]
+pub struct ActiveSessionGuard {
+    registry: Arc<SessionRegistry>,
+    session_id: u64,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.sessions.write() {
+            map.remove(&self.session_id);
+        }
+    }
+}
+
+/// RAII guard marking a session as running a query and reverting to idle on drop.
+#[derive(Debug)]
+pub struct ActiveQueryGuard {
+    registry: Arc<SessionRegistry>,
+    session_id: u64,
+    finished: bool,
+}
+
+impl ActiveQueryGuard {
+    /// Marks the query finished and records the post-statement database and transaction state.
+    pub fn finish(mut self, database: &str, in_transaction: bool) {
+        self.finished = true;
+        self.registry
+            .finish_query(self.session_id, Some(database), Some(in_transaction));
+    }
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.registry.finish_query(self.session_id, None, None);
+        }
+    }
+}
+
+#[inline]
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn redact_session_query(sql: &str) -> String {
+    const MAX_QUERY_BYTES: usize = 512;
+    let trimmed = sql.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("IDENTIFIED BY") {
+        return "<redacted credential statement>".to_owned();
+    }
+    if trimmed.len() <= MAX_QUERY_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_QUERY_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+impl SessionRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        session_id: u64,
+        username: String,
+        client_host: String,
+        database: String,
+    ) -> ActiveSessionGuard {
+        let now = now_epoch_ms();
+        if let Ok(mut map) = self.sessions.write() {
+            map.insert(
+                session_id,
+                ActiveSessionInfo {
+                    session_id,
+                    username,
+                    client_host,
+                    database,
+                    in_transaction: false,
+                    state: "idle".to_owned(),
+                    current_query: None,
+                    connected_at_ms: now,
+                    last_active_at_ms: now,
+                    query_started_at_ms: None,
+                    queries_executed: 0,
+                },
+            );
+        }
+        ActiveSessionGuard {
+            registry: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    pub(crate) fn begin_query(
+        self: &Arc<Self>,
+        session_id: u64,
+        database: &str,
+        in_transaction: bool,
+        query: &str,
+    ) -> ActiveQueryGuard {
+        let now = now_epoch_ms();
+        let redacted = redact_session_query(query);
+        if let Ok(mut map) = self.sessions.write()
+            && let Some(entry) = map.get_mut(&session_id)
+        {
+            database.clone_into(&mut entry.database);
+            entry.in_transaction = in_transaction;
+            entry.state.clear();
+            entry.state.push_str("running");
+            entry.current_query = Some(redacted);
+            entry.last_active_at_ms = now;
+            entry.query_started_at_ms = Some(now);
+        }
+        ActiveQueryGuard {
+            registry: Arc::clone(self),
+            session_id,
+            finished: false,
+        }
+    }
+
+    fn finish_query(&self, session_id: u64, database: Option<&str>, in_transaction: Option<bool>) {
+        let now = now_epoch_ms();
+        if let Ok(mut map) = self.sessions.write()
+            && let Some(entry) = map.get_mut(&session_id)
+        {
+            if let Some(db) = database {
+                db.clone_into(&mut entry.database);
+            }
+            if let Some(in_tx) = in_transaction {
+                entry.in_transaction = in_tx;
+            }
+            entry.state.clear();
+            entry.state.push_str("idle");
+            entry.current_query = None;
+            entry.last_active_at_ms = now;
+            entry.query_started_at_ms = None;
+            entry.queries_executed = entry.queries_executed.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn update_state(&self, session_id: u64, database: &str, in_transaction: bool) {
+        let now = now_epoch_ms();
+        if let Ok(mut map) = self.sessions.write()
+            && let Some(entry) = map.get_mut(&session_id)
+        {
+            database.clone_into(&mut entry.database);
+            entry.in_transaction = in_transaction;
+            entry.last_active_at_ms = now;
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<ActiveSessionInfo> {
+        self.sessions
+            .read()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) fn format_fk_action(action: FkAction) -> &'static str {
+    match action {
+        FkAction::Cascade => "CASCADE",
+        FkAction::SetNull => "SET NULL",
+        FkAction::NoAction => "NO ACTION",
+        _ => "RESTRICT",
+    }
+}
+
+pub(super) fn format_trigger_timing(timing: TriggerTiming) -> &'static str {
+    match timing {
+        TriggerTiming::Before => "BEFORE",
+        _ => "AFTER",
+    }
+}
+
+pub(super) fn format_trigger_event(event: &TriggerEvent) -> (&'static str, Option<String>) {
+    match event {
+        TriggerEvent::Insert => ("INSERT", None),
+        TriggerEvent::Delete => ("DELETE", None),
+        TriggerEvent::Update { columns } => ("UPDATE", columns.as_ref().map(|c| c.join(", "))),
+        _ => ("UNKNOWN", None),
+    }
+}
+
+pub(super) fn format_trigger_body(stmts: &[String]) -> String {
+    stmts
+        .iter()
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.ends_with(';') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed};")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Canonical virtual read-only system table names.
 pub(crate) const VIRTUAL_SYSTEM_TABLES: &[&str] = &[
     "_hpql_tables",
     "_hpql_columns",
     "_hpql_indexes",
+    "_hpql_triggers",
+    "_hpql_foreign_keys",
+    "_hpql_checks",
     "_hpql_budget",
     "_hpql_metrics",
     "_hpql_live_subscriptions",
+    "_hpql_sessions",
+    "_hpql_processes",
 ];
 
 /// Returns `true` if `name` identifies a built-in read-only virtual system table.
@@ -38,6 +278,12 @@ pub(crate) fn is_virtual_system_table(name: &str) -> bool {
     VIRTUAL_SYSTEM_TABLES
         .iter()
         .any(|&t| t.eq_ignore_ascii_case(name))
+}
+
+/// Returns `true` for operational virtual tables strictly requiring `ADMIN` privilege.
+#[inline]
+pub(crate) fn requires_admin_privilege(name: &str) -> bool {
+    name.eq_ignore_ascii_case("_hpql_sessions") || name.eq_ignore_ascii_case("_hpql_processes")
 }
 
 /// Returns `true` for operational virtual tables requiring `METRICS` or `ADMIN` privilege.
@@ -53,6 +299,9 @@ pub(crate) fn is_catalog_scoped(name: &str) -> bool {
     name.eq_ignore_ascii_case("_hpql_tables")
         || name.eq_ignore_ascii_case("_hpql_columns")
         || name.eq_ignore_ascii_case("_hpql_indexes")
+        || name.eq_ignore_ascii_case("_hpql_triggers")
+        || name.eq_ignore_ascii_case("_hpql_foreign_keys")
+        || name.eq_ignore_ascii_case("_hpql_checks")
 }
 
 /// Returns `true` for session-local virtual tables visible to any authenticated caller.
@@ -68,6 +317,7 @@ pub(crate) fn is_reserved_virtual_table_name(name: &str) -> bool {
 }
 
 /// Returns the static column names for a virtual system table (for join schema planning).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
     let cols: &[&str] = if name.eq_ignore_ascii_case("_hpql_tables") {
         &[
@@ -80,6 +330,12 @@ pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
             "trigger_count",
             "check_count",
             "has_ttl",
+            "ttl_column",
+            "without_rowid",
+            "temporary",
+            "primary_key",
+            "foreign_key_count",
+            "row_count",
         ]
     } else if name.eq_ignore_ascii_case("_hpql_columns") {
         &[
@@ -94,6 +350,12 @@ pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
             "auto_increment",
             "generated",
             "has_default",
+            "type_sql",
+            "pk_ordinal",
+            "default_sql",
+            "generated_expr",
+            "generated_storage",
+            "collation",
         ]
     } else if name.eq_ignore_ascii_case("_hpql_indexes") {
         &[
@@ -105,6 +367,38 @@ pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
             "unique",
             "partial",
             "include_columns",
+            "where_sql",
+            "has_expr_keys",
+            "key_exprs",
+        ]
+    } else if name.eq_ignore_ascii_case("_hpql_triggers") {
+        &[
+            "database",
+            "table_name",
+            "trigger_name",
+            "timing",
+            "event",
+            "update_columns",
+            "when_expr",
+            "body",
+        ]
+    } else if name.eq_ignore_ascii_case("_hpql_foreign_keys") {
+        &[
+            "database",
+            "table_name",
+            "column_name",
+            "referenced_table",
+            "referenced_column",
+            "on_delete",
+            "on_update",
+        ]
+    } else if name.eq_ignore_ascii_case("_hpql_checks") {
+        &[
+            "database",
+            "table_name",
+            "ordinal",
+            "constraint_name",
+            "expression",
         ]
     } else if name.eq_ignore_ascii_case("_hpql_budget") {
         &[
@@ -126,6 +420,22 @@ pub(crate) fn virtual_system_columns(name: &str) -> Option<Vec<String>> {
             "table_name",
             "capacity",
             "lagged_dropped",
+        ]
+    } else if name.eq_ignore_ascii_case("_hpql_sessions")
+        || name.eq_ignore_ascii_case("_hpql_processes")
+    {
+        &[
+            "session_id",
+            "username",
+            "client_host",
+            "database",
+            "in_transaction",
+            "state",
+            "current_query",
+            "connected_at_ms",
+            "last_active_at_ms",
+            "query_elapsed_ms",
+            "queries_executed",
         ]
     } else {
         return None;
@@ -160,12 +470,22 @@ impl Engine {
             self.build_sys_columns(session)?
         } else if name.eq_ignore_ascii_case("_hpql_indexes") {
             self.build_sys_indexes(session)?
+        } else if name.eq_ignore_ascii_case("_hpql_triggers") {
+            self.build_sys_triggers(session)?
+        } else if name.eq_ignore_ascii_case("_hpql_foreign_keys") {
+            self.build_sys_foreign_keys(session)?
+        } else if name.eq_ignore_ascii_case("_hpql_checks") {
+            self.build_sys_checks(session)?
         } else if name.eq_ignore_ascii_case("_hpql_budget") {
             self.build_sys_budget(session)?
         } else if name.eq_ignore_ascii_case("_hpql_metrics") {
             self.build_sys_metrics(session)?
         } else if name.eq_ignore_ascii_case("_hpql_live_subscriptions") {
             self.build_sys_live_subscriptions(session)?
+        } else if name.eq_ignore_ascii_case("_hpql_sessions")
+            || name.eq_ignore_ascii_case("_hpql_processes")
+        {
+            self.build_sys_sessions(session, name)?
         } else {
             return Err(HpqlError::PermissionDenied(format!(
                 "unsupported virtual system table `{name}`"
@@ -182,6 +502,7 @@ impl Engine {
         if let Some(user) = caller {
             Self::authorize_db_access(user, db)?;
         }
+        let view = session.view(self);
         let mut rows = Vec::new();
         if let Some(db_meta) = cat.databases.get(db) {
             for tbl in db_meta.tables.values() {
@@ -191,6 +512,14 @@ impl Engine {
                     continue;
                 }
                 let visible_cols = tbl.columns.iter().filter(|c| !c.hidden).count();
+                let fk_count = tbl
+                    .columns
+                    .iter()
+                    .filter(|c| !c.hidden && c.foreign_key.is_some())
+                    .count();
+                let data_tbl = Self::data_table_name(db, &tbl.name);
+                let row_count = view.row_count(&data_tbl).unwrap_or(0);
+                let pk_cols = tbl.pk_column_names().join(", ");
                 rows.push(Row {
                     values: vec![
                         Value::Str(db.clone()),
@@ -202,6 +531,14 @@ impl Engine {
                         Value::I64(to_i64(tbl.triggers.len())),
                         Value::I64(to_i64(tbl.check_constraints.len())),
                         Value::Bool(tbl.ttl_column.is_some()),
+                        tbl.ttl_column
+                            .as_ref()
+                            .map_or(Value::Null, |c| Value::Str(c.clone())),
+                        Value::Bool(tbl.without_rowid),
+                        Value::Bool(tbl.temporary),
+                        Value::Str(pk_cols),
+                        Value::I64(to_i64(fk_count)),
+                        Value::I64(u64_to_i64(row_count)),
                     ],
                 });
             }
@@ -225,7 +562,34 @@ impl Engine {
                 {
                     continue;
                 }
+                let pk_names = tbl.pk_column_names();
                 for (ord, col) in tbl.columns.iter().filter(|c| !c.hidden).enumerate() {
+                    let pk_ordinal = pk_names
+                        .iter()
+                        .position(|&p| p == col.name)
+                        .map_or(Value::Null, |pos| Value::I64(to_i64(pos + 1)));
+                    let default_sql = col
+                        .default_value
+                        .as_ref()
+                        .map_or(Value::Null, |d| Value::Str(d.literal()));
+                    let (gen_expr, gen_storage) = match &col.generated {
+                        Some(g) => (
+                            Value::Str(g.expr_sql.clone()),
+                            Value::Str(
+                                match g.storage {
+                                    GeneratedStorage::Stored => "STORED",
+                                    _ => "VIRTUAL",
+                                }
+                                .to_owned(),
+                            ),
+                        ),
+                        None => (Value::Null, Value::Null),
+                    };
+                    let collation = if col.collate_nocase {
+                        "NOCASE"
+                    } else {
+                        "BINARY"
+                    };
                     rows.push(Row {
                         values: vec![
                             Value::Str(db.clone()),
@@ -239,6 +603,12 @@ impl Engine {
                             Value::Bool(col.auto_increment),
                             Value::Bool(col.generated.is_some()),
                             Value::Bool(col.default_value.is_some()),
+                            Value::Str(format_col_type(&col.col_type)),
+                            pk_ordinal,
+                            default_sql,
+                            gen_expr,
+                            gen_storage,
+                            Value::Str(collation.to_owned()),
                         ],
                     });
                 }
@@ -269,6 +639,12 @@ impl Engine {
                         .iter()
                         .map(|(name, order)| format!("{name} {order:?}"))
                         .collect();
+                    let has_expr_keys = idx.has_expr_keys();
+                    let key_exprs = if has_expr_keys {
+                        serde_json::to_string(&idx.key_exprs).map_or(Value::Null, Value::Str)
+                    } else {
+                        Value::Null
+                    };
                     rows.push(Row {
                         values: vec![
                             Value::Str(db.clone()),
@@ -279,6 +655,11 @@ impl Engine {
                             Value::Bool(idx.unique),
                             Value::Bool(idx.where_sql.is_some()),
                             Value::Str(idx.include.join(", ")),
+                            idx.where_sql
+                                .as_ref()
+                                .map_or(Value::Null, |w| Value::Str(w.clone())),
+                            Value::Bool(has_expr_keys),
+                            key_exprs,
                         ],
                     });
                 }
@@ -293,6 +674,9 @@ impl Engine {
                             Value::Bool(false),
                             Value::Bool(false),
                             Value::Str(format!("{:?}", vidx.metric)),
+                            Value::Null,
+                            Value::Bool(false),
+                            Value::Null,
                         ],
                     });
                 }
@@ -312,11 +696,167 @@ impl Engine {
                             Value::Bool(false),
                             Value::Bool(false),
                             Value::Str(format!("{:?}", fidx.tokenizer)),
+                            Value::Null,
+                            Value::Bool(false),
+                            Value::Null,
                         ],
                     });
                 }
             }
         }
+        Ok(MaterializedCte::new(cols, rows))
+    }
+
+    fn build_sys_triggers(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
+        let cols = virtual_system_columns("_hpql_triggers").expect("sys columns");
+        let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
+        let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
+        let mut rows = Vec::new();
+        if let Some(db_meta) = cat.databases.get(db) {
+            for tbl in db_meta.tables.values() {
+                if let Some(user) = caller
+                    && !user.sees_table(db, &tbl.name)
+                {
+                    continue;
+                }
+                for tr in &tbl.triggers {
+                    let (ev, upd_cols) = format_trigger_event(&tr.event);
+                    rows.push(Row {
+                        values: vec![
+                            Value::Str(db.clone()),
+                            Value::Str(tbl.name.clone()),
+                            Value::Str(tr.name.clone()),
+                            Value::Str(format_trigger_timing(tr.timing).to_owned()),
+                            Value::Str(ev.to_owned()),
+                            upd_cols.map_or(Value::Null, Value::Str),
+                            tr.when_expr
+                                .as_ref()
+                                .map_or(Value::Null, |w| Value::Str(w.clone())),
+                            Value::Str(format_trigger_body(&tr.body_statements)),
+                        ],
+                    });
+                }
+            }
+        }
+        Ok(MaterializedCte::new(cols, rows))
+    }
+
+    fn build_sys_foreign_keys(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
+        let cols = virtual_system_columns("_hpql_foreign_keys").expect("sys columns");
+        let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
+        let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
+        let mut rows = Vec::new();
+        if let Some(db_meta) = cat.databases.get(db) {
+            for tbl in db_meta.tables.values() {
+                if let Some(user) = caller
+                    && !user.sees_table(db, &tbl.name)
+                {
+                    continue;
+                }
+                for col in tbl.columns.iter().filter(|c| !c.hidden) {
+                    let Some(fk) = &col.foreign_key else {
+                        continue;
+                    };
+                    rows.push(Row {
+                        values: vec![
+                            Value::Str(db.clone()),
+                            Value::Str(tbl.name.clone()),
+                            Value::Str(col.name.clone()),
+                            Value::Str(fk.target_table.clone()),
+                            Value::Str(fk.target_column.clone()),
+                            Value::Str(format_fk_action(fk.on_delete).to_owned()),
+                            Value::Str(format_fk_action(fk.on_update).to_owned()),
+                        ],
+                    });
+                }
+            }
+        }
+        Ok(MaterializedCte::new(cols, rows))
+    }
+
+    fn build_sys_checks(&self, session: &Session) -> Result<MaterializedCte, HpqlError> {
+        let cols = virtual_system_columns("_hpql_checks").expect("sys columns");
+        let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
+        let db = &session.database;
+        if let Some(user) = caller {
+            Self::authorize_db_access(user, db)?;
+        }
+        let mut rows = Vec::new();
+        if let Some(db_meta) = cat.databases.get(db) {
+            for tbl in db_meta.tables.values() {
+                if let Some(user) = caller
+                    && !user.sees_table(db, &tbl.name)
+                {
+                    continue;
+                }
+                for (ord, ck) in tbl.check_constraints.iter().enumerate() {
+                    rows.push(Row {
+                        values: vec![
+                            Value::Str(db.clone()),
+                            Value::Str(tbl.name.clone()),
+                            Value::I64(to_i64(ord)),
+                            ck.name
+                                .as_ref()
+                                .map_or(Value::Null, |n| Value::Str(n.clone())),
+                            Value::Str(ck.expr_sql.clone()),
+                        ],
+                    });
+                }
+            }
+        }
+        Ok(MaterializedCte::new(cols, rows))
+    }
+
+    fn build_sys_sessions(
+        &self,
+        session: &Session,
+        table_name: &str,
+    ) -> Result<MaterializedCte, HpqlError> {
+        let cat = self.session_catalog_snapshot(session)?;
+        if let Some(user) = session.user(&cat)?
+            && Self::authorize_table_privilege(user, "*", "*", super::Privilege::Admin).is_err()
+        {
+            return Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks Admin privilege for virtual table `{table_name}`",
+                user.username, user.host
+            )));
+        }
+        let cols = virtual_system_columns("_hpql_sessions").expect("sys columns");
+        let now = now_epoch_ms();
+        let rows = self
+            .sessions
+            .snapshot()
+            .into_iter()
+            .map(|info| {
+                let elapsed = info.query_started_at_ms.map_or(Value::Null, |started| {
+                    Value::I64(now.saturating_sub(started))
+                });
+                Row {
+                    values: vec![
+                        Value::I64(u64_to_i64(info.session_id)),
+                        Value::Str(info.username),
+                        Value::Str(info.client_host),
+                        Value::Str(info.database),
+                        Value::Bool(info.in_transaction),
+                        Value::Str(info.state),
+                        info.current_query.map_or(Value::Null, Value::Str),
+                        Value::I64(info.connected_at_ms),
+                        Value::I64(info.last_active_at_ms),
+                        elapsed,
+                        Value::I64(u64_to_i64(info.queries_executed)),
+                    ],
+                }
+            })
+            .collect();
         Ok(MaterializedCte::new(cols, rows))
     }
 

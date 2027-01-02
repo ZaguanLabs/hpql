@@ -3,7 +3,8 @@
 //! Abstract Syntax Tree (AST) for HPQL statements and expressions.
 
 use hpql_core::{
-    ColumnDef, ColumnDefault, IndexDef, SortOrder, TableDef, TriggerDef, VectorIndexDef,
+    CheckConstraintDef, ColumnDef, ColumnDefault, ColumnType, ForeignKeyDef, FulltextIndexDef,
+    IndexDef, SortOrder, TableDef, TriggerDef, VectorIndexDef,
 };
 
 /// Top-level HPQL statement.
@@ -31,6 +32,12 @@ pub enum Statement {
         table: String,
     },
     ShowColumns {
+        table: String,
+    },
+    ShowTriggers {
+        table: Option<String>,
+    },
+    ShowCreateTable {
         table: String,
     },
     CreateUser {
@@ -135,8 +142,29 @@ pub enum AlterAction {
     AlterDefault(String, Option<ColumnDefault>),
     AddIndex(IndexDef),
     AddVectorIndex(VectorIndexDef),
+    AddFulltextIndex(FulltextIndexDef),
     DropColumn(String),
     DropIndex(String),
+    DropVectorIndex(String),
+    DropFulltextIndex(String),
+    SetTtl(Option<String>),
+    AddCheck(CheckConstraintDef),
+    DropCheck(String),
+    DropCheckExpr(String),
+    AddForeignKey {
+        column: String,
+        fk: ForeignKeyDef,
+    },
+    DropForeignKey(String),
+    AlterColumnNullability {
+        column: String,
+        nullable: bool,
+    },
+    AlterColumnType {
+        column: String,
+        col_type: ColumnType,
+        nullable: Option<bool>,
+    },
     RenameTable(String),
     RenameColumn(String, String),
 }

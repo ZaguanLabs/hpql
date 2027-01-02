@@ -12,7 +12,7 @@ Use the [embedded libraries](embedded-rust-and-node.md) for SQL translation. The
 | Repeated statement | `db.prepare_sql(sql)?`, then `db.query_prepared_sql(&ps, &args)?` or `execute_prepared_sql` | `db.prepareSql(sql)`, then `ps.query(args)`, `ps.queryOne(args)`, `ps.queryValues(args)` or `ps.execute(args)` |
 | Transaction callback | `tx.execute_sql`, `tx.query_sql` | `tx.executeSql`, `tx.querySql`, `tx.executePreparedSql`, `tx.queryOnePreparedSql`, `tx.queryPreparedSql` |
 
-- In 0.9.2 SQL methods permit scans internally, even on a handle with strict native indexes. Keep strict native checks unless the native workload needs a different policy. Use `EXPLAIN QUERY PLAN SELECT ...` to identify costly scans. Inspect the `detail` field.
+- In 0.9.4 SQL methods permit scans internally, even on a handle with strict native indexes. Keep strict native checks unless the native workload needs a different policy. Use `EXPLAIN QUERY PLAN SELECT ...` to identify costly scans. Inspect the `detail` field.
 - Bind `?` from one-based Rust keys (`params! { "1" => value }`) or a JS array (`[value]`). Bind `:name`, `@name`, `$name` by bare name. An omitted `?` can silently yield null, including in prepared queries. Check parameter counts. A missing native `$name` raises an error.
 - SQL batches share a session. Include `BEGIN` and `COMMIT` when the whole script needs to be atomic. For bound statements use a transaction callback and its handle. In Rust the borrowed `EmbeddedTx` accepts SQL strings. For prepared SQL inside a transaction call `db.begin_transaction_owned()?` on an `Arc<Database>`, then use `execute_prepared_sql` or `query_prepared_sql` on the resulting `OwnedEmbeddedTx` and commit explicitly. Node also has asynchronous `*Async` variants for execution and queries.
 
@@ -95,7 +95,7 @@ Expect rowid 7. Use `MATCH ?` in the application. FTS5 proximity uses intervenin
 - Query `sqlite_master` / `sqlite_schema`, `PRAGMA table_info(t)`, `PRAGMA table_xinfo(t)`, `PRAGMA index_list(t)`, `PRAGMA index_info(idx)` or `PRAGMA foreign_key_list(t)`. `table_info` omits generated columns. `table_xinfo` uses hidden 2 for virtual and 3 for stored.
 - Table-valued forms include `pragma_table_info('t')`, `pragma_table_xinfo('t')`, `pragma_index_list('t')`, `pragma_index_info('idx')`, `pragma_foreign_key_list('t')`, `pragma_database_list`, `pragma_data_version`, `pragma_page_size`, `pragma_page_count`, `pragma_freelist_count`, `pragma_user_version`, `pragma_application_id`, `pragma_foreign_keys`, `pragma_synchronous` and `pragma_journal_mode`.
 - Check `foreign_keys`, `recursive_triggers`, `busy_timeout`, `user_version`, `application_id` and `synchronous` on the intended handle. `synchronous` changes durability. `VACUUM` compacts. Other compatibility settings include `cache_size`, `temp_store`, `auto_vacuum`, `wal_checkpoint` and `incremental_vacuum`.
-- Some answers are compatibility values. In 0.9.2 `journal_mode` reports `wal` and `integrity_check` / `quick_check` return a fixed `ok`. Verify migrated data by reopening and comparing real queries.
+- Some answers are compatibility values. In 0.9.4 `journal_mode` reports `wal` and `integrity_check` / `quick_check` return a fixed `ok`. Verify migrated data by reopening and comparing real queries.
 
 ## Import a SQLite file
 

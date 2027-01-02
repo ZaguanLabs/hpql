@@ -17,7 +17,7 @@ final class HpqlClient
     private bool $poisoned = false;
     public readonly string $serverVersion;
     public readonly int $sessionId;
-    public readonly string $database;
+    public string $database;
 
     /**
      * @param resource $stream
@@ -27,6 +27,24 @@ final class HpqlClient
         $this->stream = $stream;
         $this->serverVersion = $serverVersion;
         $this->sessionId = $sessionId;
+        $this->database = $database;
+    }
+
+    /**
+     * Returns the session's current active database (updated automatically on `USE` and `useDatabase()`).
+     */
+    public function currentDatabase(): string
+    {
+        return $this->database;
+    }
+
+    /**
+     * Switches the active database for this connection (`USE <database>;`).
+     */
+    public function useDatabase(string $database): void
+    {
+        $ident = Protocol::validateTableIdentifier($database);
+        $this->query("USE {$ident};");
         $this->database = $database;
     }
 
@@ -42,7 +60,10 @@ final class HpqlClient
      *   port?: int,
      *   insecure?: bool,
      *   caCertPath?: string,
-     *   persistent?: bool,
+     *   verifyPeer?: bool,
+     *   verifyPeerName?: bool,
+     *   allowSelfSigned?: bool,
+     *   peerName?: string,
      *   timeoutSeconds?: float,
      *   username: string,
      *   password: string,
@@ -65,14 +86,18 @@ final class HpqlClient
                 $uri = "tcp://{$host}:{$port}";
             } else {
                 $uri = "tls://{$host}:{$port}";
+                $peerName = isset($config['peerName']) && $config['peerName'] !== ''
+                    ? (string) $config['peerName']
+                    : $host;
                 $ssl = [
-                    'verify_peer' => true,
-                    'verify_peer_name' => true,
-                    'peer_name' => $host,
+                    'verify_peer' => (bool) ($config['verifyPeer'] ?? true),
+                    'verify_peer_name' => (bool) ($config['verifyPeerName'] ?? true),
+                    'allow_self_signed' => (bool) ($config['allowSelfSigned'] ?? false),
+                    'peer_name' => $peerName,
                     'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
                 ];
                 if (!empty($config['caCertPath'])) {
-                    $ssl['cafile'] = $config['caCertPath'];
+                    $ssl['cafile'] = (string) $config['caCertPath'];
                 }
                 $contextOptions['ssl'] = $ssl;
             }
@@ -250,12 +275,12 @@ final class HpqlClient
     }
 
     /**
-     * Executes an HPQL statement with bound `$params`.
+     * Sends an `OP_QUERY` frame and returns the decoded wire `ResultSet` JSON envelope.
      *
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
-    public function query(string $statement, array $params = []): array
+    private function executeQueryEnvelope(string $statement, array $params = []): array
     {
         if ($this->poisoned || !is_resource($this->stream)) {
             throw new HpqlException(503, 'HPQL connection is closed or poisoned');
@@ -306,6 +331,30 @@ final class HpqlClient
         $this->poisoned = false;
 
         $body = json_decode($payload, true, 512, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        if (!is_array($body)) {
+            throw new HpqlException(500, 'Malformed ResultSet payload');
+        }
+        if (isset($body['Message'])) {
+            $text = (string) $body['Message'];
+            if (preg_match('/^USING DATABASE `([^`]+)`$/', $text, $matches) === 1) {
+                $this->database = $matches[1];
+            }
+        }
+        return $body;
+    }
+
+    /**
+     * Executes an HPQL statement with bound `$params`.
+     *
+     * Row results include both associative `rows` (keyed by column name) and
+     * lossless positional `positionalRows` (preserving duplicate column names).
+     *
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public function query(string $statement, array $params = []): array
+    {
+        $body = $this->executeQueryEnvelope($statement, $params);
         if (isset($body['Message'])) {
             return ['kind' => 'message', 'text' => (string) $body['Message']];
         }
@@ -315,17 +364,77 @@ final class HpqlClient
         if (isset($body['Rows'])) {
             $cols = $body['Rows']['columns'] ?? [];
             $rows = [];
+            $positionalRows = [];
             foreach ($body['Rows']['rows'] ?? [] as $row) {
                 $assoc = [];
+                $pos = [];
                 foreach ($cols as $idx => $col) {
-                    $assoc[$col] = Protocol::decodeValue($row['values'][$idx] ?? null);
+                    $decoded = Protocol::decodeValue($row['values'][$idx] ?? null);
+                    $assoc[$col] = $decoded;
+                    $pos[] = $decoded;
                 }
                 $rows[] = $assoc;
+                $positionalRows[] = $pos;
             }
             return [
                 'kind' => 'rows',
                 'columns' => $cols,
                 'rows' => $rows,
+                'positionalRows' => $positionalRows,
+                'nextCursor' => $body['Rows']['next_cursor'] ?? null,
+                'affected' => (int) ($body['Rows']['affected'] ?? 0),
+                'lastInsertId' => isset($body['Rows']['last_insert_id'])
+                    ? (int) $body['Rows']['last_insert_id']
+                    : null,
+            ];
+        }
+
+        throw new HpqlException(500, 'Malformed ResultSet payload');
+    }
+
+    /**
+     * Executes an HPQL statement returning lossless positional decoded `rows`, per-cell wire
+     * type tags (`types`, e.g. `Json` vs `Str`, `Bytes` vs `Str`, `Timestamp` vs `I64`), and
+     * raw wire payloads (`rawRows`), preserving duplicate column names without overwriting.
+     *
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public function queryRaw(string $statement, array $params = []): array
+    {
+        $body = $this->executeQueryEnvelope($statement, $params);
+        if (isset($body['Message'])) {
+            return ['kind' => 'message', 'text' => (string) $body['Message']];
+        }
+        if (isset($body['Explain'])) {
+            return ['kind' => 'explain', 'text' => (string) $body['Explain']];
+        }
+        if (isset($body['Rows'])) {
+            $cols = $body['Rows']['columns'] ?? [];
+            $positionalRows = [];
+            $typeRows = [];
+            $rawRows = [];
+            foreach ($body['Rows']['rows'] ?? [] as $row) {
+                $values = $row['values'] ?? [];
+                $pos = [];
+                $types = [];
+                $raw = [];
+                foreach ($cols as $idx => $_col) {
+                    $cell = $values[$idx] ?? null;
+                    $raw[] = $cell;
+                    $types[] = Protocol::valueTypeTag($cell);
+                    $pos[] = Protocol::decodeValue($cell);
+                }
+                $positionalRows[] = $pos;
+                $typeRows[] = $types;
+                $rawRows[] = $raw;
+            }
+            return [
+                'kind' => 'rows',
+                'columns' => $cols,
+                'rows' => $positionalRows,
+                'types' => $typeRows,
+                'rawRows' => $rawRows,
                 'nextCursor' => $body['Rows']['next_cursor'] ?? null,
                 'affected' => (int) ($body['Rows']['affected'] ?? 0),
                 'lastInsertId' => isset($body['Rows']['last_insert_id'])
@@ -404,6 +513,57 @@ final class HpqlClient
         $result = $rows[0]['result'] ?? null;
         if (!is_array($result)) {
             throw new HpqlException(500, 'Invalid changes response');
+        }
+        return $result;
+    }
+
+    /**
+     * Configures or disables change tracking / point-in-time history on `$table` (`TRACK`).
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function track(string $table, array $request = []): array
+    {
+        $ident = Protocol::validateTableIdentifier($table);
+        $rows = $this->queryRows("TRACK {$ident} \$request;", ['request' => $request === [] ? (object) [] : $request]);
+        $result = $rows[0]['result'] ?? null;
+        if (!is_array($result)) {
+            throw new HpqlException(500, 'Invalid track response');
+        }
+        return $result;
+    }
+
+    /**
+     * Reads a historical point-in-time snapshot of a row on `$table` (`HISTORY`).
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function history(string $table, array $request): array
+    {
+        $ident = Protocol::validateTableIdentifier($table);
+        $rows = $this->queryRows("HISTORY {$ident} \$request;", ['request' => $request === [] ? (object) [] : $request]);
+        $result = $rows[0]['result'] ?? null;
+        if (!is_array($result)) {
+            throw new HpqlException(500, 'Invalid history response');
+        }
+        return $result;
+    }
+
+    /**
+     * Runs a bounded multi-hop graph traversal starting from `$table` (`TRAVERSE`).
+     *
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    public function traverse(string $table, array $request): array
+    {
+        $ident = Protocol::validateTableIdentifier($table);
+        $rows = $this->queryRows("TRAVERSE {$ident} \$request;", ['request' => $request === [] ? (object) [] : $request]);
+        $result = $rows[0]['result'] ?? null;
+        if (!is_array($result)) {
+            throw new HpqlException(500, 'Invalid traverse response');
         }
         return $result;
     }

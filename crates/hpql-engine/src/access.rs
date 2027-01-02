@@ -12,6 +12,7 @@ use crate::{Catalog, Engine, GrantRecord, Privilege, UserRecord};
 /// Grants are read under the same schema lock as the operation they authorize.
 pub(crate) struct Identity {
     key: String,
+    username: String,
     password_hash: String,
     native: bool,
 }
@@ -28,9 +29,14 @@ impl Identity {
     pub(crate) fn new(user: UserRecord, native: bool) -> Self {
         Self {
             key: Catalog::user_key(&user.username, &user.host),
+            username: user.username,
             password_hash: user.password_hash,
             native,
         }
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        &self.username
     }
 
     pub(crate) fn current<'a>(&self, catalog: &'a Catalog) -> Result<&'a UserRecord, HpqlError> {
@@ -174,6 +180,7 @@ impl Access<'_> {
         Engine::authorize_table_privilege(self.user, self.db, table, privilege)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn check(&self, stmt: &Statement) -> Result<(), HpqlError> {
         use Privilege::{Ddl, Read};
         if self
@@ -211,6 +218,9 @@ impl Access<'_> {
                         AlterAction::AddColumn(col) => {
                             self.foreign_key(table, col)?;
                         }
+                        AlterAction::AddForeignKey { fk, .. } if fk.target_table != *table => {
+                            self.require(&fk.target_table, Privilege::Read)?;
+                        }
                         AlterAction::RenameTable(new_name) => {
                             self.require(new_name, Ddl)?;
                         }
@@ -224,13 +234,25 @@ impl Access<'_> {
             Statement::DropTrigger { name, .. } => self.drop_trigger(name),
             Statement::Explain(inner) => self.check(inner),
             Statement::UseDatabase { name } => Engine::authorize_db_access(self.user, name),
-            Statement::ShowColumns { table } | Statement::ShowIndexes { table } => {
+            Statement::ShowColumns { table }
+            | Statement::ShowIndexes { table }
+            | Statement::ShowCreateTable { table } => {
                 if self.user.sees_table(self.db, table) {
                     Ok(())
                 } else {
                     self.require(table, Read)
                 }
             }
+            Statement::ShowTriggers { table } => match table {
+                Some(t) => {
+                    if self.user.sees_table(self.db, t) {
+                        Ok(())
+                    } else {
+                        self.require(t, Read)
+                    }
+                }
+                None => Engine::authorize_db_access(self.user, self.db),
+            },
             Statement::ShowTables => Engine::authorize_db_access(self.user, self.db),
             Statement::ShowDatabases
             | Statement::Begin
@@ -479,6 +501,15 @@ impl Access<'_> {
     }
 
     fn authorize_virtual_system_table(&self, table: &str) -> Result<(), HpqlError> {
+        if crate::exec::sys_tables::requires_admin_privilege(table) {
+            if Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Admin).is_ok() {
+                return Ok(());
+            }
+            return Err(HpqlError::PermissionDenied(format!(
+                "user `{}@{}` lacks Admin privilege for virtual table `{table}`",
+                self.user.username, self.user.host
+            )));
+        }
         if crate::exec::sys_tables::requires_metrics_privilege(table) {
             if Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Metrics).is_ok()
                 || Engine::authorize_table_privilege(self.user, "*", "*", Privilege::Admin).is_ok()

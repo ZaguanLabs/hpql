@@ -26,8 +26,10 @@ Use literal test data and a quoted heredoc or file to protect dollar signs from 
 
 ```bash
 hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW TABLES;'
+hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW CREATE TABLE orders;'
 hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW COLUMNS FROM orders;'
 hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW INDEXES ON orders;'
+hpql -S /run/hpqld/hpql.sock -d myapp query 'SHOW TRIGGERS ON orders;'
 hpql -S /run/hpqld/hpql.sock -d myapp explain 'GET orders WHERE user_id = 1 SELECT id;'
 hpql -S /run/hpqld/hpql.sock -d myapp repl
 ```
@@ -86,7 +88,7 @@ hpql import prisma prisma/schema.prisma -o from-prisma.hpql
 2. Apply to a fresh staging database. `migrate` executes statements in order without an automatic enclosing transaction or a migration ledger. Use an explicit transaction for compatible table/trigger changes. Keep database and user administration and `TRACK` outside it. Check existing state before reapplying a partially completed migration.
 3. For NDJSON provide one row object per line, create tables first and load parents before children. Each chunk commits separately. Compare the printed total table count with the expected count and account for any existing rows.
 
-**Check the translated primary key.** The 0.9.2 MariaDB importer looks for a table-level `PRIMARY KEY (id)`. Inline `id BIGINT PRIMARY KEY AUTO_INCREMENT` can produce a synthetic `_hpql_id` primary key and leave `id` as a non-PK auto-increment column instead of the primary key. Use a table-level key in the input copy or correct the translated schema to `id i64 PRIMARY KEY AUTO_INCREMENT`. Composite keys can become a synthetic ID plus a unique index. Review identity and references before loading data.
+**Check the translated primary key.** The 0.9.4 MariaDB importer looks for a table-level `PRIMARY KEY (id)`. Inline `id BIGINT PRIMARY KEY AUTO_INCREMENT` can produce a synthetic `_hpql_id` primary key and leave `id` as a non-PK auto-increment column instead of the primary key. Use a table-level key in the input copy or correct the translated schema to `id i64 PRIMARY KEY AUTO_INCREMENT`. Composite keys can become a synthetic ID plus a unique index. Review identity and references before loading data.
 
 ```bash
 hpql -S "$sock" -d staging migrate schema.hpql

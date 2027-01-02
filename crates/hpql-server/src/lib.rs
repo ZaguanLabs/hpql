@@ -484,16 +484,17 @@ async fn verify_login(
             let user_fast = username.clone();
             let pass_fast = password.clone();
             let db_fast = database.clone();
-            let fast = tokio::task::spawn_blocking(move || -> Result<Option<Session>, HpqlError> {
-                if let Some(user) =
-                    AuthCache::global().try_fast_auth(&eng_fast, &user_fast, &pass_fast, &host_fast)
-                {
-                    return Ok(Some(eng_fast.authenticated_session(user, false, db_fast)?));
-                }
-                Ok(None)
-            })
-            .await
-            .map_err(|e| HpqlError::Storage(e.to_string()))??;
+            let fast =
+                tokio::task::spawn_blocking(move || -> Result<Option<Session>, HpqlError> {
+                    if let Some(user) = AuthCache::global()
+                        .try_fast_auth(&eng_fast, &user_fast, &pass_fast, &host_fast)
+                    {
+                        return Ok(Some(eng_fast.authenticated_session(user, false, db_fast)?));
+                    }
+                    Ok(None)
+                })
+                .await
+                .map_err(|e| HpqlError::Storage(e.to_string()))??;
             if let Some(session) = fast {
                 return Ok(session);
             }
@@ -640,6 +641,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     else {
         return Ok(());
     };
+    let _session_guard = engine.register_active_session(
+        session.id,
+        session.username().unwrap_or("unknown").to_owned(),
+        client_host.to_owned(),
+        session.database.clone(),
+    );
     let mut session = Some(session);
     // Most queries fit in one socket read, including the frame header.
     let mut stream = tokio::io::BufReader::with_capacity(1024, stream);
@@ -970,6 +977,10 @@ async fn dispatch_frame(
                 [1] => true,
                 _ => return Err(HpqlError::Wire("invalid transaction flags".into())),
             };
+            let session_id = session.as_ref().map(|s| s.id);
+            let qguard = session.as_ref().map(|s| {
+                engine.begin_session_query(s.id, &s.database, s.in_transaction(), "BEGIN")
+            });
             run_statement(
                 engine,
                 session,
@@ -978,6 +989,11 @@ async fn dispatch_frame(
                 limits,
             )
             .await?;
+            if let (Some(g), Some(s)) = (qguard, session.as_ref()) {
+                g.finish(&s.database, s.in_transaction());
+            } else if let (Some(sid), Some(s)) = (session_id, session.as_ref()) {
+                engine.update_session_state(sid, &s.database, s.in_transaction());
+            }
             let tx_id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
             *wire_tx = Some(WireTransaction {
                 id: tx_id,
@@ -996,12 +1012,24 @@ async fn dispatch_frame(
             if !wire_tx.is_some_and(|tx| frame.payload.as_ref() == tx.id.to_le_bytes()) {
                 return Err(HpqlError::TransactionState("invalid transaction ID"));
             }
-            let stmt = if frame.opcode == Opcode::TxCommit {
-                Arc::clone(STMT_COMMIT.get_or_init(|| Arc::new(Statement::Commit)))
+            let (stmt, label) = if frame.opcode == Opcode::TxCommit {
+                (
+                    Arc::clone(STMT_COMMIT.get_or_init(|| Arc::new(Statement::Commit))),
+                    "COMMIT",
+                )
             } else {
-                Arc::clone(STMT_ROLLBACK.get_or_init(|| Arc::new(Statement::Rollback)))
+                (
+                    Arc::clone(STMT_ROLLBACK.get_or_init(|| Arc::new(Statement::Rollback))),
+                    "ROLLBACK",
+                )
             };
+            let qguard = session
+                .as_ref()
+                .map(|s| engine.begin_session_query(s.id, &s.database, s.in_transaction(), label));
             let result = run_statement(engine, session, stmt, HashMap::new(), limits).await;
+            if let (Some(g), Some(s)) = (qguard, session.as_ref()) {
+                g.finish(&s.database, s.in_transaction());
+            }
             if !session.as_ref().is_some_and(Session::in_transaction) {
                 *wire_tx = None;
             }
@@ -1045,6 +1073,12 @@ async fn dispatch_bulk(
     if !owned.is_authenticated() {
         return Err(HpqlError::AuthFailed);
     }
+    let qguard = Some(engine.begin_session_query(
+        owned.id,
+        &owned.database,
+        owned.in_transaction(),
+        &format!("BULK_INSERT `{}`", req.table),
+    ));
     let (returned, result) = tokio::task::spawn_blocking(move || {
         let (_, result) =
             budget.run(|| engine.bulk_insert_for_session(&owned, &req.table, row_maps));
@@ -1052,6 +1086,9 @@ async fn dispatch_bulk(
     })
     .await
     .map_err(|e| HpqlError::Storage(e.to_string()))?;
+    if let Some(g) = qguard {
+        g.finish(&returned.database, returned.in_transaction());
+    }
     *session = Some(returned);
     let resp = QueryResponse::Rows {
         columns: Vec::new(),
@@ -1124,6 +1161,8 @@ async fn execute_authorized(
             | Statement::ShowTables
             | Statement::ShowIndexes { .. }
             | Statement::ShowColumns { .. }
+            | Statement::ShowTriggers { .. }
+            | Statement::ShowCreateTable { .. }
             | Statement::ShowUsers
             | Statement::ShowGrants { .. }
             | Statement::Savepoint { .. }
@@ -1133,7 +1172,14 @@ async fn execute_authorized(
             _ => (),
         }
     }
-    let res = run_statement(engine, session, stmt, req.params, limits).await?;
+    let qguard = session
+        .as_ref()
+        .map(|s| engine.begin_session_query(s.id, &s.database, s.in_transaction(), &req.statement));
+    let res = run_statement(engine, session, stmt, req.params, limits).await;
+    if let (Some(g), Some(s)) = (qguard, session.as_ref()) {
+        g.finish(&s.database, s.in_transaction());
+    }
+    let res = res?;
     Ok(match res {
         QueryResult::Message(m) => QueryResponse::Message(m),
         QueryResult::Explain(e) => QueryResponse::Explain(e),

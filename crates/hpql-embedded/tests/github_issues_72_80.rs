@@ -1280,3 +1280,51 @@ fn issue_82_explain_correlated_indexed_subquery_under_strict_indexes() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn issue_83_embedded_composite_pk_cursor_pagination() -> Result<(), HpqlError> {
+    let db = OpenOptions::new().strict_indexes(false).open_in_memory()?;
+    db.execute_batch("TABLE t { a str, b str, v i64, PRIMARY KEY (a, b) };")?;
+    for i in 0..6i64 {
+        let mut p = QueryParams::new();
+        p.insert("1".into(), Value::Str("t1".into()));
+        p.insert("2".into(), Value::Str(format!("i{i}")));
+        p.insert("3".into(), Value::I64(i));
+        db.execute("PUT t { a: $1, b: $2, v: $3 }", &p)?;
+    }
+
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..6 {
+        let out = match &cursor {
+            None => db.query("GET t SCAN LIMIT 2 SELECT a, b, v", &QueryParams::new())?,
+            Some(c) => {
+                let mut p = QueryParams::new();
+                p.insert("1".into(), Value::Str(c.clone()));
+                db.query("GET t SCAN AFTER $1 LIMIT 2 SELECT a, b, v", &p)?
+            }
+        };
+        let mut vals = Vec::new();
+        for row in out.iter() {
+            vals.push((
+                row.get::<String>("a")?,
+                row.get::<String>("b")?,
+                row.get::<i64>("v")?,
+            ));
+        }
+        pages.push(vals);
+        cursor = out.next_cursor().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        pages,
+        vec![
+            vec![("t1".into(), "i0".into(), 0), ("t1".into(), "i1".into(), 1),],
+            vec![("t1".into(), "i2".into(), 2), ("t1".into(), "i3".into(), 3),],
+            vec![("t1".into(), "i4".into(), 4), ("t1".into(), "i5".into(), 5),],
+        ]
+    );
+    Ok(())
+}

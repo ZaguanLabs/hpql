@@ -372,3 +372,85 @@ async fn typed_search_negotiates_packed_f32_and_rechecks_grants()
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn live_hpql_sessions_and_processes_over_wire_enforce_admin_rbac()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("sessions.sock");
+    let engine = Arc::new(Engine::open(Arc::new(RedbStorage::in_memory()?))?);
+    engine.ensure_bootstrap_admin("root", "root-test")?;
+    let server = spawn_unix_accept_loop(engine, bind_unix(&socket)?);
+    let base_cfg = ClientConfig {
+        endpoint: Endpoint::UnixSocket(socket),
+        username: "root".into(),
+        password: "root-test".into(),
+        database: None,
+    };
+    let mut admin = Client::connect(&base_cfg).await?;
+    admin
+        .query(
+            "CREATE USER 'viewer'@'localhost' IDENTIFIED BY 'viewer-pw';",
+            HashMap::new(),
+        )
+        .await?;
+    admin
+        .query(
+            "GRANT METRICS ON *.* TO 'viewer'@'localhost';",
+            HashMap::new(),
+        )
+        .await?;
+
+    let mut viewer_cfg = base_cfg.clone();
+    viewer_cfg.username = "viewer".into();
+    viewer_cfg.password = "viewer-pw".into();
+    let mut viewer = Client::connect(&viewer_cfg).await?;
+
+    // Non-admin (even with METRICS) is denied _hpql_sessions and _hpql_processes.
+    assert!(matches!(
+        viewer.query("GET _hpql_sessions;", HashMap::new()).await,
+        Err(HpqlError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        viewer.query("GET _hpql_processes;", HashMap::new()).await,
+        Err(HpqlError::PermissionDenied(_))
+    ));
+
+    // Admin sees both active connections: itself (running) and viewer (idle).
+    let resp = admin
+        .query(
+            "GET _hpql_sessions ORDER BY username ASC SELECT username, state, current_query;",
+            HashMap::new(),
+        )
+        .await?;
+    let QueryResponse::Rows { rows, .. } = resp else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values[0], Value::Str("root".into()));
+    assert_eq!(rows[0].values[1], Value::Str("running".into()));
+    assert!(matches!(&rows[0].values[2], Value::Str(q) if q.contains("_hpql_sessions")));
+    assert_eq!(rows[1].values[0], Value::Str("viewer".into()));
+    assert_eq!(rows[1].values[1], Value::Str("idle".into()));
+    assert_eq!(rows[1].values[2], Value::Null);
+
+    // Dropping viewer disconnects and removes it from _hpql_sessions.
+    drop(viewer);
+    let mut seen_one = false;
+    for _ in 0..40 {
+        let resp = admin
+            .query("GET _hpql_processes SELECT username;", HashMap::new())
+            .await?;
+        if let QueryResponse::Rows { rows, .. } = resp
+            && rows.len() == 1
+        {
+            seen_one = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(seen_one, "disconnected session should unregister promptly");
+
+    server.abort();
+    Ok(())
+}

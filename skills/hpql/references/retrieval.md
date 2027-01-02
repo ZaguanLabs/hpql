@@ -41,7 +41,7 @@ The literal table name in `fts_match('passages', $text, 10)` identifies the inde
 `SEARCH passages $r;`, `TRACK passages $r;`, `CHANGES passages $r;`, `HISTORY passages $r;` and `TRAVERSE edges $r;` each take **one** JSON parameter. Bind `r` to an object or serialized JSON string. Read the first row's `result`, decoding JSON if the driver returns text. Use a fixed or validated table name. The CLI has no binding channel.
 
 - Rust embedded has `search`, `estimate_search`, `track`, `changes`, `history`, `traverse` on `Database`. Node embedded has `db.search("passages", request)` and generic `db.queryOne("CHANGES passages $r;", { r: {} })?.result`.
-- [Server clients](server-sdks-and-retrieval.md) have search and estimate helpers. Use a bound query when a helper is absent. With Python, `client.query_rows("HISTORY passages $r;", {"r": request})[0]["result"]` works on a connected session. Keep all related reads on the same transaction handle.
+- [Server clients](server-sdks-and-retrieval.md) have search and estimate helpers (`hpql/php-client` also exposes `track`, `history`, `traverse`, and `changes`). Use a bound query when a helper is absent. With Python, `client.query_rows("HISTORY passages $r;", {"r": request})[0]["result"]` works on a connected session. Keep all related reads on the same transaction handle.
 
 ## Hybrid or batched SEARCH
 

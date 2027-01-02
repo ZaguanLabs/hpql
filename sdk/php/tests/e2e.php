@@ -3,12 +3,16 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../src/HpqlBytes.php';
+require_once __DIR__ . '/../src/HpqlJson.php';
+require_once __DIR__ . '/../src/HpqlVector.php';
 require_once __DIR__ . '/../src/HpqlException.php';
 require_once __DIR__ . '/../src/Protocol.php';
 require_once __DIR__ . '/../src/HpqlClient.php';
 
 use Hpql\HpqlBytes;
 use Hpql\HpqlClient;
+use Hpql\HpqlJson;
+use Hpql\HpqlVector;
 use Hpql\Protocol;
 
 $socket = getenv('HPQL_TEST_SOCKET') ?: throw new RuntimeException('Set HPQL_TEST_SOCKET');
@@ -29,6 +33,59 @@ if (($health['ready'] ?? false) !== true || !isset($health['metrics']['max_conne
 $encodedBytes = Protocol::encodeParam(new HpqlBytes("\x01\x02\xff"));
 if ($encodedBytes !== ['Bytes' => [1, 2, 255]]) {
     throw new RuntimeException('Unexpected HpqlBytes encoding: ' . json_encode($encodedBytes));
+}
+
+$encodedJsonNums = Protocol::encodeParam(new HpqlJson([1, 2, 3]));
+if ($encodedJsonNums !== ['Json' => '[1,2,3]']) {
+    throw new RuntimeException('Unexpected HpqlJson encoding: ' . json_encode($encodedJsonNums));
+}
+$encodedRawJson = Protocol::encodeParam(HpqlJson::fromRaw('[4, 5]'));
+if ($encodedRawJson !== ['Json' => '[4, 5]']) {
+    throw new RuntimeException('Unexpected HpqlJson::fromRaw encoding: ' . json_encode($encodedRawJson));
+}
+$encodedVec = Protocol::encodeParam(new HpqlVector([1, 2.5, 3]));
+if ($encodedVec !== ['VecF32' => [1.0, 2.5, 3.0]]) {
+    throw new RuntimeException('Unexpected HpqlVector encoding: ' . json_encode($encodedVec));
+}
+if (Protocol::validateTableIdentifier('my-table 1') !== '`my-table 1`') {
+    throw new RuntimeException('Expected relaxed backtick identifier validation');
+}
+try {
+    Protocol::validateTableIdentifier("bad`name");
+    throw new RuntimeException('Expected backtick rejection');
+} catch (\InvalidArgumentException) {
+    // expected
+}
+
+// Verify USE sync + useDatabase()
+$initialDb = $client->currentDatabase();
+$client->query('USE default;');
+if ($client->currentDatabase() !== 'default' || $client->database !== 'default') {
+    throw new RuntimeException('Expected database to sync after USE default');
+}
+$client->useDatabase($initialDb);
+if ($client->currentDatabase() !== $initialDb || $client->database !== $initialDb) {
+    throw new RuntimeException('Expected useDatabase() to switch back');
+}
+
+// Verify duplicate column preservation via positionalRows and queryRaw()
+$dup = $client->query(
+    'GET users u INNER JOIN orders o ON o.user_id = u.id WHERE u.email = $email SELECT u.id, o.id;',
+    ['email' => 'stig@giggin.es'],
+);
+if (($dup['columns'] ?? []) !== ['id', 'id'] || count($dup['positionalRows'][0] ?? []) !== 2) {
+    throw new RuntimeException('Expected lossless positionalRows for duplicate columns: ' . json_encode($dup));
+}
+$rawDup = $client->queryRaw(
+    'GET users u INNER JOIN orders o ON o.user_id = u.id WHERE u.email = $email SELECT u.id, o.id, u.email;',
+    ['email' => 'stig@giggin.es'],
+);
+if (
+    ($rawDup['columns'] ?? []) !== ['id', 'id', 'email']
+    || ($rawDup['types'][0] ?? []) !== ['I64', 'I64', 'Str']
+    || ($rawDup['rows'][0][0] ?? null) === ($rawDup['rows'][0][1] ?? null)
+) {
+    throw new RuntimeException('Unexpected queryRaw result: ' . json_encode($rawDup));
 }
 
 $rows = $client->queryRows(

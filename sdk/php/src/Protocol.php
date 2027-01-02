@@ -32,7 +32,15 @@ final class Protocol
 
     public static function validateTableIdentifier(string $table): string
     {
-        if (preg_match('/^[a-zA-Z_][a-zA-Z_0-9]{0,127}$/', $table) !== 1) {
+        $len = strlen($table);
+        if (
+            $len === 0
+            || $len > 256
+            || str_contains($table, '`')
+            || preg_match('//u', $table) !== 1
+            || preg_match('/[\x00-\x1F\x7F]/', $table) === 1
+            || preg_match('/\p{Cc}/u', $table) === 1
+        ) {
             throw new \InvalidArgumentException("Invalid table name: {$table}");
         }
         return '`' . $table . '`';
@@ -80,6 +88,12 @@ final class Protocol
             $unpacked = unpack('C*', $value->bytes);
             return ['Bytes' => $unpacked === false ? [] : array_values($unpacked)];
         }
+        if ($value instanceof HpqlJson) {
+            return ['Json' => $value->json];
+        }
+        if ($value instanceof HpqlVector) {
+            return ['VecF32' => $value->values];
+        }
         if (is_string($value)) {
             return ['Str' => $value];
         }
@@ -114,6 +128,24 @@ final class Protocol
         }
         $split = $len - $scale;
         return $sign . substr($digits, 0, $split) . '.' . substr($digits, $split);
+    }
+
+    /**
+     * Returns the HPQL wire type tag for a raw tagged Value (`Null`, `Bool`, `I32`, `I64`,
+     * `F64`, `Decimal`, `Str`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Json`, `VecF32`, `NestedRows`).
+     */
+    public static function valueTypeTag(mixed $raw): string
+    {
+        if ($raw === 'Null' || $raw === null) {
+            return 'Null';
+        }
+        if (is_array($raw) && count($raw) === 1) {
+            $key = array_key_first($raw);
+            if (is_string($key)) {
+                return $key;
+            }
+        }
+        return 'Unknown';
     }
 
     /**

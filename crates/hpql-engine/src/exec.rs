@@ -31,6 +31,7 @@ pub use live::{
     compute_row_diff,
 };
 pub use snapshot::Snapshot;
+pub use sys_tables::{ActiveQueryGuard, ActiveSessionGuard, ActiveSessionInfo};
 pub use traverse::{PreparedTraverseI64, TraverseCacheStats};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -199,6 +200,12 @@ impl Session {
     /// should construct an unrestricted session with `Session::default()`.
     pub fn is_authenticated(&self) -> bool {
         self.identity.is_some()
+    }
+
+    /// Returns the authenticated username for this session, if any.
+    #[must_use]
+    pub fn username(&self) -> Option<&str> {
+        self.identity.as_ref().map(Identity::username)
     }
 
     fn user<'a>(&self, catalog: &'a Catalog) -> Result<Option<&'a UserRecord>, HpqlError> {
@@ -1426,10 +1433,19 @@ struct PrefetchedNested {
 #[derive(Default)]
 struct AlterPlan {
     changed_indexes: BTreeSet<String>,
+    changed_fulltext_indexes: BTreeSet<String>,
     rebuild_vectors: bool,
     // Preserve the defaults at ADD time. A later SET DEFAULT in the
     // same statement affects future inserts, not the existing rows.
     backfill: BTreeMap<String, Option<ColumnDef>>,
+    /// Columns whose type changed: `(original_type, final_column_def)`.
+    altered_cols: BTreeMap<String, (ColumnType, ColumnDef)>,
+    /// Columns tightened to `NOT NULL` whose existing rows must be verified non-null.
+    verify_not_null: BTreeSet<String>,
+    /// Whether existing rows must be checked against `tbl.check_constraints`.
+    verify_checks: bool,
+    /// Whether existing rows must be checked against `tbl`'s foreign keys.
+    verify_fks: bool,
     non_null_no_default: Option<String>,
     dropped_cols: BTreeSet<String>,
     renamed_cols: Vec<(String, String)>,
@@ -1470,6 +1486,7 @@ pub struct Engine {
     observer: RwLock<Arc<dyn hpql_core::observe::ExecutionObserver>>,
     observer_active: AtomicBool,
     live_hub: LiveHub,
+    sessions: Arc<sys_tables::SessionRegistry>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1553,6 +1570,7 @@ impl Engine {
             observer: RwLock::new(Arc::new(hpql_core::observe::NoopObserver)),
             observer_active: AtomicBool::new(false),
             live_hub: LiveHub::new(),
+            sessions: sys_tables::SessionRegistry::new(),
         };
         if engine.storage.is_multi_db() {
             let degraded: BTreeSet<String> = engine
@@ -3309,6 +3327,8 @@ impl Engine {
             Statement::ShowGrants { target } => self.exec_show_grants(session, target.as_ref()),
             Statement::ShowIndexes { table } => self.exec_show_indexes(session, table),
             Statement::ShowColumns { table } => self.exec_show_columns(session, table),
+            Statement::ShowTriggers { table } => self.exec_show_triggers(session, table.as_deref()),
+            Statement::ShowCreateTable { table } => self.exec_show_create_table(session, table),
             Statement::DropUser {
                 username,
                 host,
@@ -5497,6 +5517,21 @@ impl Engine {
                 ],
             });
         }
+        for fidx in &tbl.fulltext_indexes {
+            let fcols = fidx
+                .columns
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(Row {
+                values: vec![
+                    Value::Str(fidx.name.clone()),
+                    Value::Str(format!("FULLTEXT({:?})", fidx.tokenizer)),
+                    Value::Str(fcols),
+                ],
+            });
+        }
         Ok(QueryResult::Rows {
             columns: vec!["index".to_owned(), "kind".to_owned(), "columns".to_owned()],
             rows,
@@ -5504,6 +5539,120 @@ impl Engine {
             affected: 0,
             last_insert_id: None,
         })
+    }
+
+    fn exec_show_triggers(
+        &self,
+        session: &Session,
+        table: Option<&str>,
+    ) -> Result<QueryResult, HpqlError> {
+        let cat = self.session_catalog_snapshot(session)?;
+        let caller = session.user(&cat)?;
+        let db = cat.databases.get(&session.database).ok_or_else(|| {
+            HpqlError::Storage(format!("database `{}` does not exist", session.database))
+        })?;
+        let mut rows = Vec::new();
+        let tables: Vec<&TableDef> = if let Some(table_name) = table {
+            let tbl = db.tables.get(table_name).ok_or_else(|| {
+                HpqlError::Storage(format!("table `{table_name}` does not exist"))
+            })?;
+            vec![tbl]
+        } else {
+            db.tables
+                .values()
+                .filter(|t| caller.is_none_or(|u| u.sees_table(&session.database, &t.name)))
+                .collect()
+        };
+        for tbl in tables {
+            for tr in &tbl.triggers {
+                let (ev, upd_cols) = sys_tables::format_trigger_event(&tr.event);
+                rows.push(Row {
+                    values: vec![
+                        Value::Str(tr.name.clone()),
+                        Value::Str(tbl.name.clone()),
+                        Value::Str(sys_tables::format_trigger_timing(tr.timing).to_owned()),
+                        Value::Str(ev.to_owned()),
+                        upd_cols.map_or(Value::Null, Value::Str),
+                        tr.when_expr
+                            .as_ref()
+                            .map_or(Value::Null, |w| Value::Str(w.clone())),
+                        Value::Str(sys_tables::format_trigger_body(&tr.body_statements)),
+                    ],
+                });
+            }
+        }
+        Ok(QueryResult::Rows {
+            columns: vec![
+                "trigger".to_owned(),
+                "table".to_owned(),
+                "timing".to_owned(),
+                "event".to_owned(),
+                "update_columns".to_owned(),
+                "when_expr".to_owned(),
+                "body".to_owned(),
+            ],
+            rows,
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
+
+    fn exec_show_create_table(
+        &self,
+        session: &Session,
+        table: &str,
+    ) -> Result<QueryResult, HpqlError> {
+        let tbl = self.session_table(session, &session.database, table)?;
+        let ddl = format_create_table_ddl(&tbl);
+        Ok(QueryResult::Rows {
+            columns: vec!["table".to_owned(), "create_table".to_owned()],
+            rows: vec![Row {
+                values: vec![Value::Str(tbl.name.clone()), Value::Str(ddl)],
+            }],
+            next_cursor: None,
+            affected: 0,
+            last_insert_id: None,
+        })
+    }
+
+    /// Registers an active network/client session for `_hpql_sessions` introspection.
+    /// The returned guard automatically unregisters the session when dropped.
+    #[must_use]
+    pub fn register_active_session(
+        &self,
+        session_id: u64,
+        username: String,
+        client_host: String,
+        database: String,
+    ) -> ActiveSessionGuard {
+        self.sessions
+            .register(session_id, username, client_host, database)
+    }
+
+    /// Marks an active session as currently executing `query` until the returned guard drops.
+    #[must_use]
+    pub fn begin_session_query(
+        &self,
+        session_id: u64,
+        database: &str,
+        in_transaction: bool,
+        query: &str,
+    ) -> ActiveQueryGuard {
+        self.sessions
+            .begin_query(session_id, database, in_transaction, query)
+    }
+
+    /// Updates a registered session's active database and transaction status.
+    pub fn update_session_state(&self, session_id: u64, database: &str, in_transaction: bool) {
+        self.sessions
+            .update_state(session_id, database, in_transaction);
+    }
+
+    /// Returns a point-in-time snapshot of all registered active sessions.
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveSessionInfo> {
+        self.sessions.snapshot()
     }
 
     fn exec_show_columns(&self, session: &Session, table: &str) -> Result<QueryResult, HpqlError> {
@@ -6182,6 +6331,7 @@ impl Engine {
             table_name,
             &tbl,
             &plan.dropped_cols,
+            &plan.altered_cols,
         )?;
         if !plan.dropped_cols.is_empty() {
             self.check_tracking(&session.database, table_name, &plan.dropped_cols)?;
@@ -6191,27 +6341,9 @@ impl Engine {
             || (!tbl.vector_indexes.is_empty() && old_tbl.columns != tbl.columns);
 
         if session.in_transaction() {
-            self.stage_alter_in_active_tx(
-                session,
-                &old_tbl,
-                &tbl,
-                &plan.changed_indexes,
-                &plan.backfill,
-                &plan.renamed_cols,
-                plan.non_null_no_default.as_deref(),
-                rebuild_vectors,
-            )?;
+            self.stage_alter_in_active_tx(session, &old_tbl, &tbl, &plan, rebuild_vectors)?;
         } else {
-            self.publish_alter(
-                &session.database,
-                &old_tbl,
-                &tbl,
-                &plan.changed_indexes,
-                &plan.backfill,
-                &plan.renamed_cols,
-                plan.non_null_no_default.as_deref(),
-                rebuild_vectors,
-            )?;
+            self.publish_alter(&session.database, &old_tbl, &tbl, &plan, rebuild_vectors)?;
         }
         Ok(QueryResult::Message(format!(
             "ALTERED TABLE `{table_name}`"
@@ -6257,7 +6389,10 @@ impl Engine {
             }
             AlterAction::AddIndex(idx) => {
                 Self::validate_storage_name(&idx.name)?;
-                if tbl.indexes.iter().any(|i| i.name == idx.name) {
+                if tbl.indexes.iter().any(|i| i.name == idx.name)
+                    || tbl.vector_indexes.iter().any(|i| i.name == idx.name)
+                    || tbl.fulltext_indexes.iter().any(|i| i.name == idx.name)
+                {
                     return Err(HpqlError::Storage(format!(
                         "index `{}` already exists on `{table_name}`",
                         idx.name
@@ -6267,8 +6402,32 @@ impl Engine {
                 plan.changed_indexes.insert(idx.name.clone());
             }
             AlterAction::AddVectorIndex(vidx) => {
+                Self::validate_storage_name(&vidx.name)?;
+                if tbl.indexes.iter().any(|i| i.name == vidx.name)
+                    || tbl.vector_indexes.iter().any(|i| i.name == vidx.name)
+                    || tbl.fulltext_indexes.iter().any(|i| i.name == vidx.name)
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "index `{}` already exists on `{table_name}`",
+                        vidx.name
+                    )));
+                }
                 tbl.vector_indexes.push(vidx.clone());
                 plan.rebuild_vectors = true;
+            }
+            AlterAction::AddFulltextIndex(fidx) => {
+                Self::validate_storage_name(&fidx.name)?;
+                if tbl.indexes.iter().any(|i| i.name == fidx.name)
+                    || tbl.vector_indexes.iter().any(|i| i.name == fidx.name)
+                    || tbl.fulltext_indexes.iter().any(|i| i.name == fidx.name)
+                {
+                    return Err(HpqlError::Storage(format!(
+                        "index `{}` already exists on `{table_name}`",
+                        fidx.name
+                    )));
+                }
+                tbl.fulltext_indexes.push(fidx.clone());
+                plan.changed_fulltext_indexes.insert(fidx.name.clone());
             }
             AlterAction::DropColumn(col_name) => {
                 let before = tbl.columns.len();
@@ -6296,21 +6455,276 @@ impl Engine {
                 if plan.non_null_no_default.as_deref() == Some(col_name.as_str()) {
                     plan.non_null_no_default = None;
                 }
+                plan.altered_cols.remove(col_name);
+                plan.verify_not_null.remove(col_name);
                 plan.dropped_cols.insert(col_name.clone());
                 plan.backfill.insert(col_name.clone(), None);
             }
             AlterAction::DropIndex(idx_name) => {
-                plan.changed_indexes.insert(idx_name.clone());
-                let before = tbl.indexes.len();
-                tbl.indexes.retain(|i| &i.name != idx_name);
-                if tbl.indexes.len() == before {
+                if let Some(pos) = tbl.indexes.iter().position(|i| &i.name == idx_name) {
+                    tbl.indexes.remove(pos);
+                    plan.changed_indexes.insert(idx_name.clone());
+                } else if let Some(pos) =
+                    tbl.vector_indexes.iter().position(|i| &i.name == idx_name)
+                {
+                    tbl.vector_indexes.remove(pos);
+                    plan.rebuild_vectors = true;
+                } else if let Some(pos) = tbl
+                    .fulltext_indexes
+                    .iter()
+                    .position(|i| &i.name == idx_name)
+                {
+                    tbl.fulltext_indexes.remove(pos);
+                    plan.changed_fulltext_indexes.insert(idx_name.clone());
+                } else {
                     let hint = hpql_core::suggest::format_did_you_mean(
                         idx_name,
-                        tbl.indexes.iter().map(|i| i.name.as_str()),
+                        tbl.indexes
+                            .iter()
+                            .map(|i| i.name.as_str())
+                            .chain(tbl.vector_indexes.iter().map(|i| i.name.as_str()))
+                            .chain(tbl.fulltext_indexes.iter().map(|i| i.name.as_str())),
                     );
                     return Err(HpqlError::Storage(format!(
                         "index `{idx_name}` does not exist on `{table_name}`{hint}"
                     )));
+                }
+            }
+            AlterAction::DropVectorIndex(idx_name) => {
+                let before = tbl.vector_indexes.len();
+                tbl.vector_indexes.retain(|i| &i.name != idx_name);
+                if tbl.vector_indexes.len() == before {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        idx_name,
+                        tbl.vector_indexes.iter().map(|i| i.name.as_str()),
+                    );
+                    return Err(HpqlError::Storage(format!(
+                        "vector index `{idx_name}` does not exist on `{table_name}`{hint}"
+                    )));
+                }
+                plan.rebuild_vectors = true;
+            }
+            AlterAction::DropFulltextIndex(idx_name) => {
+                let before = tbl.fulltext_indexes.len();
+                tbl.fulltext_indexes.retain(|i| &i.name != idx_name);
+                if tbl.fulltext_indexes.len() == before {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        idx_name,
+                        tbl.fulltext_indexes.iter().map(|i| i.name.as_str()),
+                    );
+                    return Err(HpqlError::Storage(format!(
+                        "fulltext index `{idx_name}` does not exist on `{table_name}`{hint}"
+                    )));
+                }
+                plan.changed_fulltext_indexes.insert(idx_name.clone());
+            }
+            AlterAction::SetTtl(col) => {
+                tbl.ttl_column.clone_from(col);
+            }
+            AlterAction::AddCheck(ck) => {
+                if let Some(name) = &ck.name {
+                    Self::validate_storage_name(name)?;
+                    if tbl
+                        .check_constraints
+                        .iter()
+                        .any(|c| c.name.as_deref() == Some(name.as_str()))
+                    {
+                        return Err(HpqlError::Storage(format!(
+                            "check constraint `{name}` already exists on `{table_name}`"
+                        )));
+                    }
+                }
+                tbl.check_constraints.push(ck.clone());
+                plan.verify_checks = true;
+            }
+            AlterAction::DropCheck(name) => {
+                let before = tbl.check_constraints.len();
+                tbl.check_constraints
+                    .retain(|c| c.name.as_deref() != Some(name.as_str()));
+                if tbl.check_constraints.len() == before {
+                    let hint = hpql_core::suggest::format_did_you_mean(
+                        name,
+                        tbl.check_constraints
+                            .iter()
+                            .filter_map(|c| c.name.as_deref()),
+                    );
+                    return Err(HpqlError::Storage(format!(
+                        "check constraint `{name}` does not exist on `{table_name}`{hint}"
+                    )));
+                }
+            }
+            AlterAction::DropCheckExpr(expr_sql) => {
+                let target = expr_sql.trim();
+                let before = tbl.check_constraints.len();
+                tbl.check_constraints
+                    .retain(|c| c.expr_sql.trim() != target);
+                if tbl.check_constraints.len() == before {
+                    return Err(HpqlError::Storage(format!(
+                        "check constraint `({target})` does not exist on `{table_name}`"
+                    )));
+                }
+            }
+            AlterAction::AddForeignKey { column, fk } => {
+                let col_hint = hpql_core::suggest::format_did_you_mean(
+                    column,
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
+                );
+                let col = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| &c.name == column)
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "column `{column}` does not exist on `{table_name}`{col_hint}"
+                        ))
+                    })?;
+                if col.foreign_key.is_some() {
+                    return Err(HpqlError::Storage(format!(
+                        "column `{table_name}.{column}` already defines a foreign key"
+                    )));
+                }
+                col.foreign_key = Some(fk.clone());
+                plan.verify_fks = true;
+            }
+            AlterAction::DropForeignKey(column) => {
+                let col_hint = hpql_core::suggest::format_did_you_mean(
+                    column,
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
+                );
+                let col = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| &c.name == column)
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "column `{column}` does not exist on `{table_name}`{col_hint}"
+                        ))
+                    })?;
+                if col.foreign_key.is_none() {
+                    return Err(HpqlError::Storage(format!(
+                        "column `{table_name}.{column}` does not have a foreign key"
+                    )));
+                }
+                col.foreign_key = None;
+            }
+            AlterAction::AlterColumnNullability { column, nullable } => {
+                let col_hint = hpql_core::suggest::format_did_you_mean(
+                    column,
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
+                );
+                let col = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| &c.name == column)
+                    .ok_or_else(|| {
+                        HpqlError::Storage(format!(
+                            "column `{column}` does not exist on `{table_name}`{col_hint}"
+                        ))
+                    })?;
+                if col.nullable && !*nullable {
+                    plan.verify_not_null.insert(column.clone());
+                }
+                col.nullable = *nullable;
+                if let Some((_, altered_def)) = plan.altered_cols.get_mut(column) {
+                    altered_def.nullable = *nullable;
+                }
+            }
+            AlterAction::AlterColumnType {
+                column,
+                col_type,
+                nullable,
+            } => {
+                let col_hint = hpql_core::suggest::format_did_you_mean(
+                    column,
+                    tbl.columns
+                        .iter()
+                        .filter(|c| !c.hidden)
+                        .map(|c| c.name.as_str()),
+                );
+                let is_comp = tbl.is_composite_pk();
+                let (orig_type, final_col, type_changed) = {
+                    let col = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|c| &c.name == column)
+                        .ok_or_else(|| {
+                            HpqlError::Storage(format!(
+                                "column `{column}` does not exist on `{table_name}`{col_hint}"
+                            ))
+                        })?;
+                    if col.col_type != *col_type {
+                        if col.primary_key {
+                            return Err(HpqlError::Storage(format!(
+                                "cannot alter type of PRIMARY KEY column `{table_name}.{column}`"
+                            )));
+                        }
+                        if col.is_generated() {
+                            return Err(HpqlError::Storage(format!(
+                                "cannot alter type of generated column `{table_name}.{column}`"
+                            )));
+                        }
+                        if !is_compatible_column_type_change(&col.col_type, col_type) {
+                            return Err(HpqlError::TypeMismatch {
+                                expected: format!(
+                                    "compatible type for `{table_name}.{column}` (currently {})",
+                                    format_col_type(&col.col_type)
+                                ),
+                                actual: format_col_type(col_type),
+                            });
+                        }
+                    }
+                    let orig_type = plan
+                        .altered_cols
+                        .get(column)
+                        .map_or_else(|| col.col_type.clone(), |(orig, _)| orig.clone());
+                    col.col_type = col_type.clone();
+                    if let Some(n) = nullable {
+                        if col.nullable && !*n {
+                            plan.verify_not_null.insert(column.clone());
+                        }
+                        col.nullable = *n;
+                    }
+                    let changed = orig_type != col.col_type;
+                    (orig_type, col.clone(), changed)
+                };
+                if type_changed {
+                    plan.altered_cols
+                        .insert(column.clone(), (orig_type, final_col.clone()));
+                    if (final_col.unique && (!final_col.primary_key || is_comp))
+                        || (final_col.primary_key && !is_comp && final_col.collate_nocase)
+                    {
+                        plan.changed_indexes.insert(format!("__uq_{column}"));
+                    }
+                    for idx in &tbl.indexes {
+                        if index_references_column(idx, column) {
+                            plan.changed_indexes.insert(idx.name.clone());
+                        }
+                    }
+                    for fidx in &tbl.fulltext_indexes {
+                        if fidx.columns.iter().any(|(c, _)| c == column) {
+                            plan.changed_fulltext_indexes.insert(fidx.name.clone());
+                        }
+                    }
+                    if tbl.vector_indexes.iter().any(|v| &v.column == column) {
+                        plan.rebuild_vectors = true;
+                    }
+                    if tbl.has_check_constraints() {
+                        plan.verify_checks = true;
+                    }
+                    if final_col.foreign_key.is_some() {
+                        plan.verify_fks = true;
+                    }
+                } else if let Some((_, altered_def)) = plan.altered_cols.get_mut(column) {
+                    *altered_def = final_col;
                 }
             }
             AlterAction::RenameColumn(old_col, new_col) => {
@@ -6343,6 +6757,22 @@ impl Engine {
                 if had_auto_unique {
                     plan.changed_indexes.insert(format!("__uq_{old_col}"));
                     plan.changed_indexes.insert(format!("__uq_{new_col}"));
+                }
+                if let Some((orig, mut def)) = plan.altered_cols.remove(old_col) {
+                    def.name.clone_from(new_col);
+                    plan.altered_cols.insert(new_col.clone(), (orig, def));
+                }
+                if plan.verify_not_null.remove(old_col) {
+                    plan.verify_not_null.insert(new_col.clone());
+                }
+                if let Some(bf) = plan.backfill.remove(old_col) {
+                    plan.backfill.insert(
+                        new_col.clone(),
+                        bf.map(|mut c| {
+                            c.name.clone_from(new_col);
+                            c
+                        }),
+                    );
                 }
                 plan.renamed_cols.push((old_col.clone(), new_col.clone()));
                 for pk in &mut tbl.primary_key_columns {
@@ -6410,6 +6840,7 @@ impl Engine {
         table_name: &str,
         tbl: &TableDef,
         dropped_cols: &BTreeSet<String>,
+        altered_cols: &BTreeMap<String, (ColumnType, ColumnDef)>,
     ) -> Result<(), HpqlError> {
         let cat = self.session_catalog_snapshot(session)?;
         let caller = session.user(&cat)?;
@@ -6440,10 +6871,37 @@ impl Engine {
                 }
             }
         }
+        for (col_name, (old_ty, new_col)) in altered_cols {
+            if same_fk_value_family(old_ty, &new_col.col_type) {
+                continue;
+            }
+            for (other_name, other_tbl) in &db_meta.tables {
+                if other_name == table_name {
+                    continue;
+                }
+                if let Some(ref_col) = other_tbl.columns.iter().find(|c| {
+                    c.foreign_key.as_ref().is_some_and(|fk| {
+                        fk.target_table == table_name && fk.target_column == *col_name
+                    })
+                }) {
+                    if caller.is_none_or(|u| u.sees_table(db, &other_tbl.name)) {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot alter column `{table_name}.{col_name}` to incompatible type {}: referenced by foreign key `{}.{}`",
+                            format_col_type(&new_col.col_type),
+                            other_tbl.name,
+                            ref_col.name
+                        )));
+                    }
+                    return Err(HpqlError::Storage(format!(
+                        "cannot alter column `{table_name}.{col_name}` to incompatible type: referenced by a foreign key on another table"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn stage_alter_rows(
         &self,
         view: &dyn ReadView,
@@ -6451,24 +6909,34 @@ impl Engine {
         db: &str,
         old: &TableDef,
         tbl: &TableDef,
+        plan: &AlterPlan,
         new_indexes: &[IndexDef],
-        backfill: &BTreeMap<String, Option<ColumnDef>>,
-        renamed_cols: &[(String, String)],
+        new_fts: &[&hpql_core::FulltextIndexDef],
         additions: &[(String, Arc<FlatVectorIndex>)],
         ops: &mut Vec<BatchOp>,
     ) -> Result<(), HpqlError> {
         let data = Self::data_table_name(db, &tbl.name);
         let mut seen_unique = BTreeSet::new();
-        let has_fk_backfill = backfill.values().flatten().any(|c| c.foreign_key.is_some());
+        let has_fk_backfill = plan
+            .backfill
+            .values()
+            .flatten()
+            .any(|c| c.foreign_key.is_some());
+        let needs_rewrite = !plan.backfill.is_empty() || !plan.altered_cols.is_empty();
+        let fts_pk_name = if new_fts.is_empty() {
+            None
+        } else {
+            Some(Self::pk_col(tbl)?.name.clone())
+        };
         view.visit(&data, &mut |key, raw| {
             let mut row = decode_row_for_table(old, raw)?;
-            for (old_c, new_c) in renamed_cols {
+            for (old_c, new_c) in &plan.renamed_cols {
                 if let Some(val) = row.remove(old_c) {
                     row.insert(new_c.clone(), val);
                 }
             }
-            if !backfill.is_empty() {
-                for (field, col) in backfill {
+            if !plan.backfill.is_empty() {
+                for (field, col) in &plan.backfill {
                     if let Some(col) = col {
                         if !col.is_generated() {
                             row.insert(field.clone(), input_value(col, None)?);
@@ -6477,14 +6945,36 @@ impl Engine {
                         row.remove(field);
                     }
                 }
+            }
+            if !plan.altered_cols.is_empty() {
+                for (field, (_, new_col)) in &plan.altered_cols {
+                    let cur = row.get(field).cloned().unwrap_or(Value::Null);
+                    let converted = convert_altered_column_value(cur, new_col)?;
+                    row.insert(field.clone(), converted);
+                }
+            }
+            let expired = Self::is_expired(old, &row, now_micros());
+            if !expired {
+                for col_name in &plan.verify_not_null {
+                    if matches!(row.get(col_name), None | Some(Value::Null)) {
+                        return Err(HpqlError::Storage(format!(
+                            "cannot set column `{}.{col_name}` NOT NULL: existing row contains NULL",
+                            tbl.name
+                        )));
+                    }
+                }
+            }
+            if needs_rewrite {
                 if tbl.has_generated_columns() {
                     materialize_generated_columns(tbl, &mut row)?;
                 }
-                if tbl.has_check_constraints() {
-                    verify_check_constraints(tbl, &row)?;
-                }
-                if has_fk_backfill {
-                    self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &row)?;
+                if !expired {
+                    if tbl.has_check_constraints() {
+                        verify_check_constraints(tbl, &row)?;
+                    }
+                    if has_fk_backfill || plan.verify_fks {
+                        self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &row)?;
+                    }
                 }
                 let value = encode_row_for_table(tbl, &row)?;
                 charge(96 + key.len() + value.len(), 1)?;
@@ -6493,8 +6983,15 @@ impl Engine {
                     key: key.to_vec(),
                     value,
                 });
+            } else if !expired {
+                if plan.verify_checks && tbl.has_check_constraints() {
+                    verify_check_constraints(tbl, &row)?;
+                }
+                if plan.verify_fks {
+                    self.verify_foreign_keys_in_cat(view, cat_override, db, tbl, &row)?;
+                }
             }
-            if !Self::is_expired(old, &row, now_micros()) {
+            if !expired {
                 for idx in new_indexes {
                     if !Self::index_matches_row_map(idx, &row)? {
                         continue;
@@ -6523,6 +7020,13 @@ impl Engine {
                         value: index_val,
                     });
                 }
+                if let Some(pk_name) = &fts_pk_name
+                    && let Some(pk_val) = row.get(pk_name)
+                {
+                    for fidx in new_fts {
+                        fts::emit_fts_put_ops_for_index(db, tbl, fidx, pk_val, &row, ops)?;
+                    }
+                }
                 for (column, index) in additions {
                     if let Some(Value::VecF32(v)) = row.get(column) {
                         charge(64 + key.len() + v.len() * 4, 1)?;
@@ -6534,24 +7038,39 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     fn stage_alter_in_active_tx(
         &self,
         session: &mut Session,
         old: &TableDef,
         tbl: &TableDef,
-        changed_indexes: &BTreeSet<String>,
-        backfill: &BTreeMap<String, Option<ColumnDef>>,
-        renamed_cols: &[(String, String)],
-        non_null_no_default: Option<&str>,
+        plan: &AlterPlan,
         rebuild_vectors: bool,
     ) -> Result<(), HpqlError> {
         let db = session.database.clone();
         let name = tbl.name.clone();
         let data = Self::data_table_name(&db, &name);
         let mut new_indexes = Self::all_indexes(tbl);
-        new_indexes.retain(|idx| changed_indexes.contains(&idx.name));
-        let needs_row_scan = !backfill.is_empty() || !new_indexes.is_empty() || rebuild_vectors;
+        new_indexes.retain(|idx| plan.changed_indexes.contains(&idx.name));
+        let new_fts: Vec<&hpql_core::FulltextIndexDef> = tbl
+            .fulltext_indexes
+            .iter()
+            .filter(|f| plan.changed_fulltext_indexes.contains(&f.name))
+            .collect();
+        let removed_vec_cols: Vec<String> = old
+            .vector_indexes
+            .iter()
+            .filter(|ov| !tbl.vector_indexes.iter().any(|nv| nv.column == ov.column))
+            .map(|ov| ov.column.clone())
+            .collect();
+        let needs_row_scan = !plan.backfill.is_empty()
+            || !plan.altered_cols.is_empty()
+            || !plan.verify_not_null.is_empty()
+            || plan.verify_checks
+            || plan.verify_fks
+            || !new_indexes.is_empty()
+            || !new_fts.is_empty()
+            || (rebuild_vectors && !tbl.vector_indexes.is_empty());
 
         let mut additions = Vec::new();
         if rebuild_vectors {
@@ -6566,10 +7085,10 @@ impl Engine {
         let mut ops = Vec::new();
         {
             let tx = session.writer()?;
-            if non_null_no_default.is_some() || needs_row_scan {
+            if plan.non_null_no_default.is_some() || needs_row_scan {
                 tx.data.watch_prefix(&data, &[])?;
             }
-            if let Some(col_name) = non_null_no_default {
+            if let Some(col_name) = plan.non_null_no_default.as_deref() {
                 let mut has_any = false;
                 tx.data.visit(&data, &mut |_, _| {
                     has_any = true;
@@ -6581,10 +7100,15 @@ impl Engine {
                     )));
                 }
             }
-            for index in changed_indexes {
+            for index in &plan.changed_indexes {
                 let idx_tbl = Self::idx_table_name(&db, &name, index);
                 tx.data.watch_prefix(&idx_tbl, &[])?;
                 Self::stage_clear(&tx.data, &idx_tbl, &mut ops)?;
+            }
+            for fts_name in &plan.changed_fulltext_indexes {
+                let fts_tbl = fts::fts_table_name(&db, &name, fts_name);
+                tx.data.watch_prefix(&fts_tbl, &[])?;
+                Self::stage_clear(&tx.data, &fts_tbl, &mut ops)?;
             }
             if needs_row_scan {
                 self.stage_alter_rows(
@@ -6593,9 +7117,9 @@ impl Engine {
                     &db,
                     old,
                     tbl,
+                    plan,
                     &new_indexes,
-                    backfill,
-                    renamed_cols,
+                    &new_fts,
                     &additions,
                     &mut ops,
                 )?;
@@ -6606,13 +7130,13 @@ impl Engine {
                 .get_mut(&db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
             db_meta.tables.insert(name.clone(), tbl.clone());
-            if !renamed_cols.is_empty() {
+            if !plan.renamed_cols.is_empty() {
                 for other in db_meta.tables.values_mut() {
                     for col in &mut other.columns {
                         if let Some(fk) = &mut col.foreign_key
                             && fk.target_table == name
                         {
-                            for (old_c, new_c) in renamed_cols {
+                            for (old_c, new_c) in &plan.renamed_cols {
                                 if fk.target_column == *old_c {
                                     new_c.clone_into(&mut fk.target_column);
                                 }
@@ -6622,6 +7146,10 @@ impl Engine {
                 }
             }
             tx.pending_catalog = Some(next);
+            for col in removed_vec_cols {
+                tx.pending_vector_defs
+                    .insert((db.clone(), name.clone(), col), None);
+            }
             if rebuild_vectors {
                 for (column, index) in additions {
                     tx.pending_vector_defs
@@ -6632,24 +7160,39 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn publish_alter(
         &self,
         db: &str,
         old: &TableDef,
         tbl: &TableDef,
-        changed_indexes: &BTreeSet<String>,
-        backfill: &BTreeMap<String, Option<ColumnDef>>,
-        renamed_cols: &[(String, String)],
-        non_null_no_default: Option<&str>,
+        plan: &AlterPlan,
         rebuild_vectors: bool,
     ) -> Result<(), HpqlError> {
         let name = tbl.name.clone();
         let data = Self::data_table_name(db, &name);
         // A DROP/ADD in one ALTER only needs the final definition.
         let mut new_indexes = Self::all_indexes(tbl);
-        new_indexes.retain(|idx| changed_indexes.contains(&idx.name));
-        let needs_row_scan = !backfill.is_empty() || !new_indexes.is_empty() || rebuild_vectors;
+        new_indexes.retain(|idx| plan.changed_indexes.contains(&idx.name));
+        let new_fts: Vec<&hpql_core::FulltextIndexDef> = tbl
+            .fulltext_indexes
+            .iter()
+            .filter(|f| plan.changed_fulltext_indexes.contains(&f.name))
+            .collect();
+        let removed_vec_cols: Vec<String> = old
+            .vector_indexes
+            .iter()
+            .filter(|ov| !tbl.vector_indexes.iter().any(|nv| nv.column == ov.column))
+            .map(|ov| ov.column.clone())
+            .collect();
+        let needs_row_scan = !plan.backfill.is_empty()
+            || !plan.altered_cols.is_empty()
+            || !plan.verify_not_null.is_empty()
+            || plan.verify_checks
+            || plan.verify_fks
+            || !new_indexes.is_empty()
+            || !new_fts.is_empty()
+            || (rebuild_vectors && !tbl.vector_indexes.is_empty());
 
         for attempt in 0..8u64 {
             if attempt > 0 {
@@ -6666,20 +7209,25 @@ impl Engine {
                 }
             }
             let mut tx = self.storage.begin_transaction()?;
-            if non_null_no_default.is_some() || needs_row_scan {
+            if plan.non_null_no_default.is_some() || needs_row_scan {
                 tx.watch_prefix(&data, &[])?;
             }
-            if let Some(col_name) = non_null_no_default
+            if let Some(col_name) = plan.non_null_no_default.as_deref()
                 && tx.snapshot().row_count(&data)? > 0
             {
                 return Err(HpqlError::Storage(format!(
                     "cannot add non-nullable column `{col_name}` without DEFAULT to non-empty table `{name}`"
                 )));
             }
-            for index in changed_indexes {
+            for index in &plan.changed_indexes {
                 let idx_tbl = Self::idx_table_name(db, &name, index);
                 tx.watch_prefix(&idx_tbl, &[])?;
                 Self::stage_clear(tx.snapshot(), &idx_tbl, &mut ops)?;
+            }
+            for fts_name in &plan.changed_fulltext_indexes {
+                let fts_tbl = fts::fts_table_name(db, &name, fts_name);
+                tx.watch_prefix(&fts_tbl, &[])?;
+                Self::stage_clear(tx.snapshot(), &fts_tbl, &mut ops)?;
             }
             if needs_row_scan {
                 self.stage_alter_rows(
@@ -6688,9 +7236,9 @@ impl Engine {
                     db,
                     old,
                     tbl,
+                    plan,
                     &new_indexes,
-                    backfill,
-                    renamed_cols,
+                    &new_fts,
                     &additions,
                     &mut ops,
                 )?;
@@ -6706,13 +7254,13 @@ impl Engine {
                 .get_mut(db)
                 .ok_or_else(|| HpqlError::Storage(format!("database `{db}` does not exist")))?;
             db_meta.tables.insert(name.clone(), tbl.clone());
-            if !renamed_cols.is_empty() {
+            if !plan.renamed_cols.is_empty() {
                 for other in db_meta.tables.values_mut() {
                     for col in &mut other.columns {
                         if let Some(fk) = &mut col.foreign_key
                             && fk.target_table == name
                         {
-                            for (old_c, new_c) in renamed_cols {
+                            for (old_c, new_c) in &plan.renamed_cols {
                                 if fk.target_column == *old_c {
                                     new_c.clone_into(&mut fk.target_column);
                                 }
@@ -6737,11 +7285,14 @@ impl Engine {
                     }
                     self.schema_generation.store(next_gen, Ordering::Release);
                     self.invalidate_table_cache(db, Some(&name));
-                    if rebuild_vectors {
+                    if rebuild_vectors || !removed_vec_cols.is_empty() {
                         let mut vectors = self
                             .vectors
                             .write()
                             .map_err(|_| HpqlError::Storage("vector map lock poisoned".into()))?;
+                        for col in &removed_vec_cols {
+                            vectors.remove(&(db.into(), name.clone(), col.clone()));
+                        }
                         for (column, index) in additions {
                             vectors.insert((db.into(), name.clone(), column), index);
                         }
@@ -14612,7 +15163,7 @@ impl Engine {
             } else {
                 group::deduplicate(&mut projected, Some(&mut rows))?;
             }
-            let (range, cursor) = page_range(&rows, pk_name, q, params, false)?;
+            let (range, cursor) = page_range(&rows, tbl, q, params, false)?;
             if q.for_update {
                 self.acquire_for_update_locks(session, tbl, pk_name, &rows[range.clone()])?;
             }
@@ -14620,7 +15171,7 @@ impl Engine {
             projected.drain(..range.start);
             (columns, projected, cursor)
         } else {
-            let (range, cursor) = page_range(&rows, pk_name, q, params, offset_applied)?;
+            let (range, cursor) = page_range(&rows, tbl, q, params, offset_applied)?;
             if q.for_update {
                 self.acquire_for_update_locks(session, tbl, pk_name, &rows[range.clone()])?;
             }
@@ -21498,6 +22049,15 @@ fn format_cursor_value(key: &Value) -> String {
         Value::I64(n) | Value::Timestamp(n) => n.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Bool(b) => b.to_string(),
+        Value::F64(f) => f.to_string(),
+        Value::Bytes(bytes) => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
         Value::Decimal { mantissa, scale } => {
             if *scale == 0 {
                 mantissa.to_string()
@@ -21517,28 +22077,221 @@ fn format_cursor_value(key: &Value) -> String {
     }
 }
 
-fn parse_cursor_for_sample(raw: Value, sample: Option<&Value>) -> Value {
+fn format_row_cursor(row: &RowMap, pk_cols: &[&ColumnDef]) -> Option<String> {
+    if let [pk] = pk_cols {
+        return row.get(&pk.name).map(format_cursor_value);
+    }
+    let mut parts = Vec::with_capacity(pk_cols.len());
+    for col in pk_cols {
+        parts.push(format_cursor_value(row.get(&col.name)?));
+    }
+    serde_json::to_string(&parts).ok()
+}
+
+fn decode_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(u8::try_from((hi << 4) | lo).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_cursor_component(raw: Value, col: &ColumnDef, sample: Option<&Value>) -> Value {
     let Value::Str(text) = &raw else {
-        return raw;
+        return match (&col.col_type, &raw) {
+            (ColumnType::Timestamp, Value::I64(n)) => Value::Timestamp(*n),
+            (ColumnType::Timestamp, Value::I32(n)) => Value::Timestamp(i64::from(*n)),
+            (ColumnType::Date, Value::I64(n)) => i32::try_from(*n).map_or(raw, Value::Date),
+            (ColumnType::Date, Value::I32(n)) => Value::Date(*n),
+            _ => raw,
+        };
     };
-    match sample {
-        Some(Value::I32(_) | Value::I64(_) | Value::Timestamp(_)) => {
+    match &col.col_type {
+        ColumnType::I16 | ColumnType::I32 | ColumnType::U32 | ColumnType::I64 => {
             text.parse::<i64>().map_or(raw, Value::I64)
         }
-        Some(Value::Date(_)) => text.parse::<i32>().map_or(raw, Value::Date),
-        Some(Value::Uuid(_)) => Uuid::parse_str(text).map_or(raw, Value::Uuid),
-        Some(Value::Bool(_)) => text.parse::<bool>().map_or(raw, Value::Bool),
-        _ => raw,
+        ColumnType::Timestamp => text.parse::<i64>().map_or(raw, Value::Timestamp),
+        ColumnType::Date => text.parse::<i32>().map_or(raw, Value::Date),
+        ColumnType::Uuid | ColumnType::Uuid7 => Uuid::parse_str(text).map_or(raw, Value::Uuid),
+        ColumnType::Bool => text.parse::<bool>().map_or(raw, Value::Bool),
+        ColumnType::F64 => text
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map_or(raw, Value::F64),
+        ColumnType::Decimal { precision, scale } => crate::eval::coerce_value(
+            Value::Str(text.clone()),
+            &ColumnType::Decimal {
+                precision: *precision,
+                scale: *scale,
+            },
+            false,
+            &col.name,
+        )
+        .unwrap_or(raw),
+        ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_) => {
+            decode_hex_bytes(text).map_or(raw, Value::Bytes)
+        }
+        _ => match sample {
+            Some(Value::I32(_) | Value::I64(_) | Value::Timestamp(_)) => {
+                text.parse::<i64>().map_or(raw, Value::I64)
+            }
+            Some(Value::Date(_)) => text.parse::<i32>().map_or(raw, Value::Date),
+            Some(Value::Uuid(_)) => Uuid::parse_str(text).map_or(raw, Value::Uuid),
+            Some(Value::Bool(_)) => text.parse::<bool>().map_or(raw, Value::Bool),
+            _ => raw,
+        },
     }
+}
+
+fn parse_cursor_values(
+    raw: Value,
+    pk_cols: &[&ColumnDef],
+    first_row: Option<&RowMap>,
+) -> Option<Vec<Value>> {
+    if let [pk] = pk_cols {
+        return Some(vec![parse_cursor_component(
+            raw,
+            pk,
+            first_row.and_then(|r| r.get(&pk.name)),
+        )]);
+    }
+    let text = match &raw {
+        Value::Str(s) | Value::Json(s) => s.as_str(),
+        _ => return None,
+    };
+    let serde_json::Value::Array(elems) = serde_json::from_str::<serde_json::Value>(text).ok()?
+    else {
+        return None;
+    };
+    if elems.len() != pk_cols.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pk_cols.len());
+    for (elem, col) in elems.into_iter().zip(pk_cols.iter()) {
+        let sample = first_row.and_then(|r| r.get(&col.name));
+        let elem_val = match elem {
+            serde_json::Value::String(s) => Value::Str(s),
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    match col.col_type {
+                        ColumnType::Timestamp => Value::Timestamp(i),
+                        ColumnType::Date => i32::try_from(i).map_or(Value::I64(i), Value::Date),
+                        ColumnType::Decimal { .. } => Value::Str(n.to_string()),
+                        _ => Value::I64(i),
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    if matches!(col.col_type, ColumnType::Decimal { .. }) {
+                        Value::Str(n.to_string())
+                    } else {
+                        Value::F64(f)
+                    }
+                } else {
+                    Value::Str(n.to_string())
+                }
+            }
+            serde_json::Value::Null => Value::Null,
+            _ => return None,
+        };
+        out.push(parse_cursor_component(elem_val, col, sample));
+    }
+    Some(out)
+}
+
+fn pk_values_match(col: &ColumnDef, row_val: &Value, cursor_val: &Value) -> bool {
+    if col.collate_nocase
+        && let (Value::Str(a), Value::Str(b)) = (row_val, cursor_val)
+    {
+        return a.eq_ignore_ascii_case(b);
+    }
+    values_equal(row_val, cursor_val)
+}
+
+fn pk_values_cmp(col: &ColumnDef, row_val: &Value, cursor_val: &Value) -> std::cmp::Ordering {
+    if col.collate_nocase
+        && let (Value::Str(a), Value::Str(b)) = (row_val, cursor_val)
+    {
+        return a
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(b.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    compare_values(row_val, cursor_val)
+}
+
+fn pk_order_directions(
+    rows: &[RowMap],
+    pk_cols: &[&ColumnDef],
+    cursor_vals: &[Value],
+    q: &GetQuery,
+) -> Option<Vec<SortOrder>> {
+    if q.order_by.is_empty() {
+        return Some(vec![SortOrder::Asc; pk_cols.len()]);
+    }
+    let matches_col = |item: &OrderItem, col: &ColumnDef| {
+        matches!(
+            &item.expr,
+            Expr::Col(c)
+                if c.name == col.name
+                    && qualifier_matches_table(
+                        c.qualifier.as_deref(),
+                        &q.table,
+                        q.alias.as_deref()
+                    )
+        )
+    };
+    if q.order_by.len() == pk_cols.len()
+        && q.order_by
+            .iter()
+            .zip(pk_cols.iter())
+            .all(|(item, col)| matches_col(item, col))
+    {
+        return Some(q.order_by.iter().map(|i| i.order).collect());
+    }
+    // Filtered composite-PK pagination (e.g. `WHERE a = 't1' ORDER BY b ASC`):
+    // when every row shares the leading PK prefix with the cursor and ORDER BY matches
+    // the remaining PK suffix, rows are strictly ordered by the composite PK.
+    if q.order_by.len() < pk_cols.len() {
+        let prefix_len = pk_cols.len() - q.order_by.len();
+        let suffix_matches = q
+            .order_by
+            .iter()
+            .zip(&pk_cols[prefix_len..])
+            .all(|(item, col)| matches_col(item, col));
+        if suffix_matches
+            && rows.iter().all(|r| {
+                pk_cols[..prefix_len]
+                    .iter()
+                    .zip(&cursor_vals[..prefix_len])
+                    .all(|(col, cv)| {
+                        r.get(&col.name)
+                            .is_some_and(|v| pk_values_match(col, v, cv))
+                    })
+            })
+        {
+            let mut dirs = vec![SortOrder::Asc; prefix_len];
+            dirs.extend(q.order_by.iter().map(|i| i.order));
+            return Some(dirs);
+        }
+    }
+    None
 }
 
 fn page_range(
     rows: &[RowMap],
-    pk_name: &str,
+    tbl: &TableDef,
     q: &GetQuery,
     params: &Params,
     offset_applied: bool,
 ) -> Result<(std::ops::Range<usize>, Option<String>), HpqlError> {
+    let pk_cols = Engine::pk_cols(tbl)?;
     let mut start = 0usize;
     if let Some(cursor_spec) = &q.after {
         let raw_cursor = match cursor_spec {
@@ -21550,47 +22303,41 @@ fn page_range(
             }
             CursorSpec::Literal(lit) => Value::Str(lit.clone()),
         };
-        let cursor_val =
-            parse_cursor_for_sample(raw_cursor, rows.first().and_then(|r| r.get(pk_name)));
-        if let Some(pos) = rows
-            .iter()
-            .position(|r| r.get(pk_name).is_some_and(|v| values_equal(v, &cursor_val)))
-        {
-            start = pos + 1;
-        } else {
-            // Cursor row was deleted or does not exist: advance past it in PK order if
-            // the result is ordered by PK, rather than silently restarting from offset 0.
-            let pk_dir = if q.order_by.is_empty() {
-                Some(SortOrder::Asc)
-            } else if let [
-                OrderItem {
-                    expr: Expr::Col(c),
-                    order,
-                    ..
-                },
-            ] = q.order_by.as_slice()
-                && c.name == pk_name
-                && qualifier_matches_table(c.qualifier.as_deref(), &q.table, q.alias.as_deref())
-            {
-                Some(*order)
-            } else {
-                None
-            };
-            start = if let Some(dir) = pk_dir {
-                rows.iter()
+        if let Some(cursor_vals) = parse_cursor_values(raw_cursor, &pk_cols, rows.first()) {
+            if let Some(pos) = rows.iter().position(|r| {
+                pk_cols.iter().zip(&cursor_vals).all(|(col, cv)| {
+                    r.get(&col.name)
+                        .is_some_and(|v| pk_values_match(col, v, cv))
+                })
+            }) {
+                start = pos + 1;
+            } else if let Some(dirs) = pk_order_directions(rows, &pk_cols, &cursor_vals, q) {
+                // Cursor row was deleted or does not exist: advance past it in PK order
+                // rather than silently restarting from offset 0.
+                start = rows
+                    .iter()
                     .position(|r| {
-                        r.get(pk_name).is_some_and(|v| {
-                            let ord = compare_values(v, &cursor_val);
-                            match dir {
-                                SortOrder::Asc => ord.is_gt(),
-                                SortOrder::Desc => ord.is_lt(),
+                        for ((col, cv), dir) in pk_cols.iter().zip(&cursor_vals).zip(&dirs) {
+                            let Some(v) = r.get(&col.name) else {
+                                return false;
+                            };
+                            let ord = pk_values_cmp(col, v, cv);
+                            if ord != std::cmp::Ordering::Equal {
+                                return match dir {
+                                    SortOrder::Asc => ord.is_gt(),
+                                    SortOrder::Desc => ord.is_lt(),
+                                };
                             }
-                        })
+                        }
+                        false
                     })
-                    .unwrap_or(rows.len())
+                    .unwrap_or(rows.len());
             } else {
-                rows.len()
-            };
+                start = rows.len();
+            }
+        } else {
+            // Malformed composite cursor cannot match any row; never restart at 0.
+            start = rows.len();
         }
     }
     if !offset_applied {
@@ -21604,7 +22351,7 @@ fn page_range(
         .unwrap_or(usize::MAX);
     let end = start.saturating_add(limit).min(rows.len());
     let cursor = if start < end && end < rows.len() {
-        rows[end - 1].get(pk_name).map(format_cursor_value)
+        format_row_cursor(&rows[end - 1], &pk_cols)
     } else {
         None
     };
@@ -21718,6 +22465,8 @@ fn is_session_meta_stmt(stmt: &Statement) -> bool {
             | Statement::ShowGrants { .. }
             | Statement::ShowIndexes { .. }
             | Statement::ShowColumns { .. }
+            | Statement::ShowTriggers { .. }
+            | Statement::ShowCreateTable { .. }
     )
 }
 
@@ -22911,7 +23660,7 @@ fn eval_sum_avg_aggregate(
     }
 }
 
-fn format_col_type(ty: &ColumnType) -> String {
+pub(super) fn format_col_type(ty: &ColumnType) -> String {
     match ty {
         ColumnType::Bool => "bool".to_owned(),
         ColumnType::I16 => "i16".to_owned(),
@@ -22931,12 +23680,242 @@ fn format_col_type(ty: &ColumnType) -> String {
         ColumnType::Uuid7 => "uuid7".to_owned(),
         ColumnType::Timestamp => "timestamp".to_owned(),
         ColumnType::Date => "date".to_owned(),
-        ColumnType::Enum(_) => "enum".to_owned(),
+        ColumnType::Enum(variants) => {
+            let quoted: Vec<String> = variants
+                .iter()
+                .map(|v| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")))
+                .collect();
+            format!("enum({})", quoted.join(", "))
+        }
         ColumnType::Json => "json".to_owned(),
         ColumnType::VecF32(d) => format!("vec<f32,{d}>"),
         ColumnType::VecF16(d) => format!("vec<f16,{d}>"),
         _ => "str".to_owned(),
     }
+}
+
+fn quote_hpql_ident(name: &str) -> String {
+    const CLAUSE_KEYWORDS: &[&str] = &[
+        "PRIMARY",
+        "KEY",
+        "INDEX",
+        "UNIQUE",
+        "VECTOR",
+        "FULLTEXT",
+        "CONSTRAINT",
+        "CHECK",
+        "TTL",
+        "TABLE",
+        "TEMP",
+        "TEMPORARY",
+        "WITHOUT",
+        "ROWID",
+        "DEFAULT",
+        "REFERENCES",
+        "ON",
+        "DELETE",
+        "UPDATE",
+        "GENERATED",
+        "ALWAYS",
+        "AS",
+        "STORED",
+        "VIRTUAL",
+        "COLLATE",
+        "AUTO_INCREMENT",
+        "AUTOINCR",
+        "HIDDEN",
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "WHERE",
+        "INCLUDE",
+        "USING",
+        "METRIC",
+        "TOKENIZER",
+        "WEIGHT",
+    ];
+    let simple = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !CLAUSE_KEYWORDS
+            .iter()
+            .any(|kw| kw.eq_ignore_ascii_case(name));
+    if simple {
+        name.to_owned()
+    } else {
+        format!("`{name}`")
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn format_create_table_ddl(tbl: &TableDef) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let is_comp = tbl.is_composite_pk();
+    for col in tbl.columns.iter().filter(|c| !c.hidden) {
+        let mut line = format!(
+            "    {} {}{}",
+            quote_hpql_ident(&col.name),
+            format_col_type(&col.col_type),
+            if col.nullable { "?" } else { "" }
+        );
+        if !is_comp && col.primary_key {
+            line.push_str(" PRIMARY KEY");
+        }
+        if col.auto_increment {
+            line.push_str(" AUTO_INCREMENT");
+        }
+        if col.unique {
+            line.push_str(" UNIQUE");
+        }
+        if col.collate_nocase {
+            line.push_str(" COLLATE NOCASE");
+        }
+        if let Some(default) = &col.default_value {
+            line.push_str(" DEFAULT ");
+            line.push_str(&default.literal());
+        }
+        if let Some(gen_col) = &col.generated {
+            line.push_str(" GENERATED ALWAYS AS (");
+            line.push_str(&gen_col.expr_sql);
+            line.push_str(") ");
+            line.push_str(match gen_col.storage {
+                hpql_core::GeneratedStorage::Stored => "STORED",
+                _ => "VIRTUAL",
+            });
+        }
+        if let Some(fk) = &col.foreign_key {
+            line.push_str(" REFERENCES ");
+            line.push_str(&quote_hpql_ident(&fk.target_table));
+            line.push('(');
+            line.push_str(&quote_hpql_ident(&fk.target_column));
+            line.push(')');
+            if fk.on_delete != FkAction::Restrict {
+                line.push_str(" ON DELETE ");
+                line.push_str(sys_tables::format_fk_action(fk.on_delete));
+            }
+            if fk.on_update != FkAction::Restrict {
+                line.push_str(" ON UPDATE ");
+                line.push_str(sys_tables::format_fk_action(fk.on_update));
+            }
+        }
+        entries.push(line);
+    }
+    if is_comp {
+        let pk_list = tbl
+            .pk_column_names()
+            .into_iter()
+            .map(quote_hpql_ident)
+            .collect::<Vec<_>>()
+            .join(", ");
+        entries.push(format!("    PRIMARY KEY ({pk_list})"));
+    }
+    for ck in &tbl.check_constraints {
+        if let Some(name) = &ck.name {
+            entries.push(format!(
+                "    CONSTRAINT {} CHECK ({})",
+                quote_hpql_ident(name),
+                ck.expr_sql
+            ));
+        } else {
+            entries.push(format!("    CHECK ({})", ck.expr_sql));
+        }
+    }
+    for idx in &tbl.indexes {
+        let mut line = String::from("    ");
+        if idx.unique {
+            line.push_str("UNIQUE INDEX ");
+        } else {
+            line.push_str("INDEX ");
+        }
+        line.push_str(&quote_hpql_ident(&idx.name));
+        line.push_str(" (");
+        let keys: Vec<String> = idx
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(slot, (col_name, order))| {
+                let expr_str = idx
+                    .key_expr_at(slot)
+                    .map_or_else(|| quote_hpql_ident(col_name), str::to_owned);
+                match order {
+                    SortOrder::Desc => format!("{expr_str} DESC"),
+                    SortOrder::Asc => expr_str,
+                }
+            })
+            .collect();
+        line.push_str(&keys.join(", "));
+        line.push(')');
+        if !idx.include.is_empty() {
+            let inc: Vec<String> = idx.include.iter().map(|c| quote_hpql_ident(c)).collect();
+            line.push_str(" INCLUDE (");
+            line.push_str(&inc.join(", "));
+            line.push(')');
+        }
+        if let Some(where_sql) = &idx.where_sql {
+            line.push_str(" WHERE ");
+            line.push_str(where_sql);
+        }
+        entries.push(line);
+    }
+    for vidx in &tbl.vector_indexes {
+        let metric = match vidx.metric {
+            VectorMetric::L2 => "l2",
+            VectorMetric::Dot => "dot",
+            _ => "cosine",
+        };
+        entries.push(format!(
+            "    VECTOR INDEX {} ({}) USING HNSW METRIC {metric}",
+            quote_hpql_ident(&vidx.name),
+            quote_hpql_ident(&vidx.column)
+        ));
+    }
+    for fidx in &tbl.fulltext_indexes {
+        let cols: Vec<String> = fidx
+            .columns
+            .iter()
+            .map(|(col, w)| {
+                let ident = quote_hpql_ident(col);
+                if *w == 10 {
+                    ident
+                } else if *w % 10 == 0 {
+                    format!("{ident} WEIGHT {}", *w / 10)
+                } else {
+                    format!("{ident} WEIGHT {}.{}", *w / 10, *w % 10)
+                }
+            })
+            .collect();
+        let tok = match fidx.tokenizer {
+            hpql_core::FulltextTokenizer::Trigram => "trigram",
+            hpql_core::FulltextTokenizer::UnicodeCjk => "unicode_cjk",
+            _ => "code",
+        };
+        entries.push(format!(
+            "    FULLTEXT INDEX {} ({}) TOKENIZER {tok}",
+            quote_hpql_ident(&fidx.name),
+            cols.join(", ")
+        ));
+    }
+    if let Some(ttl) = &tbl.ttl_column {
+        entries.push(format!("    TTL {}", quote_hpql_ident(ttl)));
+    }
+    let prefix = if tbl.temporary {
+        "TEMP TABLE "
+    } else {
+        "TABLE "
+    };
+    let suffix = if tbl.without_rowid {
+        "\n} WITHOUT ROWID;"
+    } else {
+        "\n};"
+    };
+    format!(
+        "{prefix}{} {{\n{}{suffix}",
+        quote_hpql_ident(&tbl.name),
+        entries.join(",\n")
+    )
 }
 
 fn row_bytes(row: &RowMap) -> usize {
@@ -25150,6 +26129,202 @@ pub(super) fn next_key_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix[..=last].to_vec();
     end[last] += 1;
     Some(end)
+}
+
+const fn is_int_col_type(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::I16 | ColumnType::I32 | ColumnType::U32 | ColumnType::I64
+    )
+}
+
+const fn is_text_col_type(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Str { .. }
+            | ColumnType::Char(_)
+            | ColumnType::MediumText
+            | ColumnType::LongText
+            | ColumnType::Enum(_)
+    )
+}
+
+const fn is_binary_col_type(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Bytes | ColumnType::Blob | ColumnType::VarBinary(_)
+    )
+}
+
+fn is_compatible_column_type_change(old: &ColumnType, new: &ColumnType) -> bool {
+    if old == new {
+        return true;
+    }
+    if (is_int_col_type(old) && is_int_col_type(new))
+        || (is_text_col_type(old) && is_text_col_type(new))
+        || (is_binary_col_type(old) && is_binary_col_type(new))
+    {
+        return true;
+    }
+    match (old, new) {
+        (o, ColumnType::F64 | ColumnType::Decimal { .. }) if is_int_col_type(o) => true,
+        (
+            ColumnType::F64 | ColumnType::Decimal { .. },
+            ColumnType::F64 | ColumnType::Decimal { .. },
+        )
+        | (ColumnType::Uuid | ColumnType::Uuid7, ColumnType::Uuid | ColumnType::Uuid7)
+        | (ColumnType::Timestamp, ColumnType::I64)
+        | (ColumnType::I64, ColumnType::Timestamp) => true,
+        (ColumnType::Bool, n) | (n, ColumnType::Bool) if is_int_col_type(n) => true,
+        (ColumnType::Json, n) | (n, ColumnType::Json) if is_text_col_type(n) => true,
+        (
+            ColumnType::Bool
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::U32
+            | ColumnType::I64
+            | ColumnType::F64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Uuid
+            | ColumnType::Uuid7
+            | ColumnType::Timestamp
+            | ColumnType::Date,
+            n,
+        ) if is_text_col_type(n) => true,
+        (
+            o,
+            ColumnType::Bool
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::U32
+            | ColumnType::I64
+            | ColumnType::F64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Uuid
+            | ColumnType::Uuid7
+            | ColumnType::Timestamp
+            | ColumnType::Date,
+        ) if is_text_col_type(o) => true,
+        _ => false,
+    }
+}
+
+fn same_fk_value_family(old: &ColumnType, new: &ColumnType) -> bool {
+    old == new
+        || (is_int_col_type(old) && is_int_col_type(new))
+        || (is_text_col_type(old) && is_text_col_type(new))
+        || (is_binary_col_type(old) && is_binary_col_type(new))
+        || matches!(
+            (old, new),
+            (
+                ColumnType::Uuid | ColumnType::Uuid7,
+                ColumnType::Uuid | ColumnType::Uuid7
+            ) | (ColumnType::Decimal { .. }, ColumnType::Decimal { .. })
+        )
+}
+
+fn convert_altered_column_value(val: Value, new_col: &ColumnDef) -> Result<Value, HpqlError> {
+    if matches!(val, Value::Null) {
+        if new_col.nullable {
+            return Ok(Value::Null);
+        }
+        return Err(HpqlError::Storage(format!(
+            "cannot alter column `{}` to NOT NULL: existing row contains NULL",
+            new_col.name
+        )));
+    }
+    if let Ok(coerced) = coerce_value(
+        val.clone(),
+        &new_col.col_type,
+        new_col.nullable,
+        &new_col.name,
+    ) {
+        return Ok(coerced);
+    }
+    if is_text_col_type(&new_col.col_type) {
+        let text = match &val {
+            Value::Json(s) => s.clone(),
+            other => format_cursor_value(other),
+        };
+        return coerce_value(
+            Value::Str(text),
+            &new_col.col_type,
+            new_col.nullable,
+            &new_col.name,
+        );
+    }
+    if let Value::Str(ref s) = val {
+        let trimmed = s.trim();
+        match &new_col.col_type {
+            ColumnType::I16 | ColumnType::I32 | ColumnType::U32 | ColumnType::I64 => {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    return coerce_value(
+                        Value::I64(n),
+                        &new_col.col_type,
+                        new_col.nullable,
+                        &new_col.name,
+                    );
+                }
+            }
+            ColumnType::F64 => {
+                if let Ok(f) = trimmed.parse::<f64>() {
+                    return coerce_value(
+                        Value::F64(f),
+                        &new_col.col_type,
+                        new_col.nullable,
+                        &new_col.name,
+                    );
+                }
+            }
+            ColumnType::Bool => {
+                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                    return Ok(Value::Bool(true));
+                }
+                if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                    return Ok(Value::Bool(false));
+                }
+            }
+            ColumnType::Timestamp => {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    return Ok(Value::Timestamp(n));
+                }
+            }
+            ColumnType::Date => {
+                if let Ok(n) = trimmed.parse::<i32>() {
+                    return Ok(Value::Date(n));
+                }
+            }
+            ColumnType::Json => {
+                serde_json::from_str::<serde_json::Value>(s).map_err(|e| {
+                    HpqlError::TypeMismatch {
+                        expected: format!("valid json for `{}`", new_col.name),
+                        actual: format!("invalid json ({e})"),
+                    }
+                })?;
+                return Ok(Value::Json(s.clone()));
+            }
+            _ => {}
+        }
+    }
+    coerce_value(val, &new_col.col_type, new_col.nullable, &new_col.name)
+}
+
+fn index_references_column(idx: &IndexDef, col: &str) -> bool {
+    if idx.columns.iter().any(|(c, _)| c == col) || idx.include.iter().any(|c| c == col) {
+        return true;
+    }
+    let sentinel = "__hpql_col_probe_sentinel__";
+    if idx
+        .key_exprs
+        .iter()
+        .flatten()
+        .any(|e| rewrite_sql_column_ident(e, col, sentinel) != *e)
+    {
+        return true;
+    }
+    idx.where_sql
+        .as_deref()
+        .is_some_and(|w| rewrite_sql_column_ident(w, col, sentinel) != w)
 }
 
 fn rewrite_sql_column_ident(sql: &str, old_col: &str, new_col: &str) -> String {

@@ -14,10 +14,11 @@ pub use catalog::{Catalog, GrantRecord, Privilege, UserRecord};
 pub use eval::jsonb::Jsonb;
 pub use eval::{Params, RowMap};
 pub use exec::{
-    BulkUniqueTracker, CompiledGet, Engine, FieldDiff, FtsHit, FtsQueryMode, FtsSearchOptions,
-    LiveEvent, LiveHub, LiveMessage, LiveOp, LiveSubscription, LiveSubscriptionInfo, ParamLookup,
-    PreparedTraverseI64, QueryResult, Session, StreamRow, StreamingBulkBatch, TraverseCacheStats,
-    compute_row_diff, statement_has_for_update,
+    ActiveQueryGuard, ActiveSessionGuard, ActiveSessionInfo, BulkUniqueTracker, CompiledGet,
+    Engine, FieldDiff, FtsHit, FtsQueryMode, FtsSearchOptions, LiveEvent, LiveHub, LiveMessage,
+    LiveOp, LiveSubscription, LiveSubscriptionInfo, ParamLookup, PreparedTraverseI64, QueryResult,
+    Session, StreamRow, StreamingBulkBatch, TraverseCacheStats, compute_row_diff,
+    statement_has_for_update,
 };
 pub use opt::{VerifyFlags, VerifyScope, reset_zonemap_stats, zonemap_stats};
 

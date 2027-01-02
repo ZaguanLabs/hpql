@@ -14,25 +14,41 @@ The server checks the current account, live catalog metadata, commit thread and 
 
 ## Inspect limits and system tables
 
-Use the [native CLI](operations-cli-and-bridge.md) or a [server SDK](server-sdks-and-retrieval.md) and send each statement separately. The `_hpql_` prefix is reserved. The catalog views `_hpql_tables`, `_hpql_columns` and `_hpql_indexes` reflect the caller's visible schema.
+Use the [native CLI](operations-cli-and-bridge.md) or a [server SDK](server-sdks-and-retrieval.md) and send each statement separately. The `_hpql_` prefix is reserved. The catalog views `_hpql_tables`, `_hpql_columns`, `_hpql_indexes`, `_hpql_triggers`, `_hpql_foreign_keys` and `_hpql_checks` reflect the caller's visible schema in the active database.
 
 ```hpql
+GET _hpql_tables WHERE table_name = 'orders'
+  SELECT table_name, primary_key, foreign_key_count, check_count, trigger_count, ttl_column, row_count;
 GET _hpql_columns WHERE table_name = 'orders'
-  SELECT ordinal, column_name, col_type, nullable, primary_key, auto_increment;
+  SELECT ordinal, column_name, type_sql, nullable, pk_ordinal, default_sql, generated_storage, collation;
 GET _hpql_indexes WHERE table_name = 'orders'
-  SELECT index_name, index_kind, columns, include_columns;
+  SELECT index_name, index_kind, columns, include_columns, where_sql, has_expr_keys;
+GET _hpql_foreign_keys WHERE table_name = 'orders'
+  SELECT column_name, referenced_table, referenced_column, on_delete, on_update;
+GET _hpql_checks WHERE table_name = 'orders'
+  SELECT ordinal, constraint_name, expression;
+GET _hpql_triggers WHERE table_name = 'orders'
+  SELECT trigger_name, timing, event, update_columns, when_expr, body;
 GET _hpql_budget
   SELECT budget_active, work_used, pool_bytes_limit, memory_bytes_limit,
          work_units_limit, strict_indexes, sqlite_mode, dialect;
 GET _hpql_metrics WHERE metric = 'queries_total' SELECT value;
 GET _hpql_live_subscriptions SELECT database, table_name, capacity, lagged_dropped;
+GET _hpql_sessions SELECT session_id, username, database, in_transaction, state, current_query, query_elapsed_ms;
 ```
 
-Note the column-naming difference between `SHOW COLUMNS FROM <table>` (`column`, `type`, `nullable`, `primary_key`, `auto_increment`, `unique`, `default`, `default_sql`) and `GET _hpql_columns` (`database`, `table_name`, `ordinal`, `column_name`, `col_type`, `nullable`, `primary_key`, `unique`, `auto_increment`, `generated`, `has_default`). Temporary (`TEMP`) tables appear in `_hpql_tables`/`_hpql_columns` while open and drop automatically on close or reopen.
+- **Catalog column schemas:**
+  - `SHOW COLUMNS FROM <table>` returns `column`, `type` (including full `enum('a', 'b')` variants), `nullable`, `primary_key`, `auto_increment`, `unique`, `default`, `default_sql`. Use `SHOW CREATE TABLE <table>;` for lossless native DDL and `SHOW TRIGGERS [ON <table>];` to list triggers.
+  - `_hpql_tables`: `database`, `table_name`, `column_count`, `index_count`, `vector_index_count`, `fulltext_index_count`, `trigger_count`, `check_count`, `has_ttl`, `ttl_column`, `without_rowid`, `temporary`, `primary_key`, `foreign_key_count`, `row_count`.
+  - `_hpql_columns`: `database`, `table_name`, `ordinal`, `column_name`, `col_type` (Rust debug), `nullable`, `primary_key`, `unique`, `auto_increment`, `generated`, `has_default`, `type_sql` (native HPQL type), `pk_ordinal` (1-based PK position or null), `default_sql`, `generated_expr`, `generated_storage` (`VIRTUAL`/`STORED`), `collation` (`NOCASE`/`BINARY`).
+  - `_hpql_indexes`: `database`, `table_name`, `index_name`, `index_kind`, `columns`, `unique`, `partial`, `include_columns`, `where_sql`, `has_expr_keys`, `key_exprs` (JSON array when present).
+  - `_hpql_triggers`: `database`, `table_name`, `trigger_name`, `timing`, `event`, `update_columns`, `when_expr`, `body`.
+  - `_hpql_foreign_keys`: `database`, `table_name`, `column_name`, `referenced_table`, `referenced_column`, `on_delete`, `on_update`.
+  - `_hpql_checks`: `database`, `table_name`, `ordinal`, `constraint_name`, `expression`.
+  - Temporary (`TEMP`) tables appear in the catalog views while open and drop automatically on close or reopen.
+- **Operational views & RBAC:** `_hpql_budget` describes the current request (inactive limits or restricted shared pool size appear as null). `_hpql_metrics` and `_hpql_live_subscriptions` require global `METRICS` or `ADMIN` privilege (subscriptions are also filtered by table visibility). `_hpql_sessions` (and alias `_hpql_processes`) requires global `ADMIN` privilege and exposes `session_id`, `username`, `client_host`, `database`, `in_transaction`, `state`, `current_query` (redacts `IDENTIFIED BY` statements), `connected_at_ms`, `last_active_at_ms`, `query_elapsed_ms`, `queries_executed`.
 
-`_hpql_budget` describes the current request. Inactive limits or a restricted shared pool size can appear as null. Access to metrics requires monitoring or administrative grants. A METRICS-only account can inspect metrics without gaining access to application data. Subscription entries are also limited by object visibility.
-
-On 413 inspect the [query plan](language-and-sql.md), reduce the work or result size and check transaction duration. Defaults on hpqld 0.9.2 include the following independent limits.
+On 413 inspect the [query plan](language-and-sql.md), reduce the work or result size and check transaction duration. Defaults on hpqld 0.9.4 include the following independent limits.
 
 | Setting | Default | Covers |
 | --- | --- | --- |
